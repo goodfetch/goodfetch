@@ -440,13 +440,36 @@ fn discover_smoke_journey_ids(root: &Path) -> Result<Option<BTreeSet<String>>> {
     Ok(Some(ids))
 }
 
-/// Discovers every workspace package integration test binary laid out as
-/// `tests/<target>/main.rs` and reads its declared top-level test modules
-/// (keyed by nextest `binary_id`, `<package>::<target>`).
-fn discover_workspace_it_modules(
-    packages: &[metadata::Package],
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut map = BTreeMap::new();
+/// One integration test unit discovered from workspace `tests/` targets or
+/// parsed from a `.config/nextest.toml` cost-tier `default-filter`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ItTarget {
+    /// A top-level `mod <module>;` inside a `tests/<target>/main.rs` binary
+    /// (or a `tests/<target>.rs` binary that declares external modules),
+    /// classified via `(binary_id(<pkg>::<target>) & test(/^(...|mod|...)::/))`.
+    Module { binary_id: String, module: String },
+    /// A standalone `tests/<target>.rs` integration binary with no external
+    /// `mod <name>;` declarations, classified as a whole via
+    /// `binary_id(<pkg>::<target>)`.
+    StandaloneBinary { binary_id: String },
+}
+
+impl ItTarget {
+    fn subject(&self) -> String {
+        match self {
+            Self::Module { binary_id, module } => format!("{binary_id}::{module}"),
+            Self::StandaloneBinary { binary_id } => binary_id.clone(),
+        }
+    }
+}
+
+/// Discovers every workspace package integration test binary — both multi-module
+/// `tests/<target>/main.rs` binaries (returning each declared top-level `mod`)
+/// and standalone `tests/<target>.rs` binaries (returning the whole binary
+/// unless it declares external `mod <name>;` items) — keyed by nextest
+/// `binary_id` (`<package>::<target>`).
+fn discover_workspace_it_modules(packages: &[metadata::Package]) -> Result<BTreeSet<ItTarget>> {
+    let mut targets = BTreeSet::new();
     for package in packages {
         for target in &package.targets {
             if !target.kind.iter().any(|kind| kind == "test") || target.name == "common" {
@@ -463,16 +486,31 @@ fn discover_workspace_it_modules(
                     .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .is_some_and(|dir| dir == "tests");
-            if !is_it_main {
+            let is_standalone_test = src.extension().is_some_and(|ext| ext == "rs")
+                && src
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|dir| dir == "tests");
+            if !is_it_main && !is_standalone_test {
                 continue;
             }
+            let binary_id = format!("{}::{}", package.name, target.name);
             let source = std::fs::read_to_string(src)
                 .with_context(|| format!("reading {}", src.display()))?;
             let modules = parse_mod_declarations(&source);
-            map.insert(format!("{}::{}", package.name, target.name), modules);
+            if is_it_main || !modules.is_empty() {
+                for module in modules {
+                    targets.insert(ItTarget::Module {
+                        binary_id: binary_id.clone(),
+                        module,
+                    });
+                }
+            } else {
+                targets.insert(ItTarget::StandaloneBinary { binary_id });
+            }
         }
     }
-    Ok(map)
+    Ok(targets)
 }
 
 /// Fail-closed soundness check for `_test-doctests`'s `doctest_crates=(...)`
@@ -938,21 +976,21 @@ fn is_rustdoc_token(token: &str) -> bool {
 }
 
 /// Pure validation core comparing `.config/nextest.toml` against the workspace
-/// `tests/it/main.rs` module inventory.
+/// `tests/` integration target inventory.
 #[cfg(test)]
 pub(crate) fn check_workspace(
     nextest_toml: &str,
-    workspace_modules: &BTreeMap<String, BTreeSet<String>>,
+    workspace_targets: &BTreeSet<ItTarget>,
 ) -> Result<Vec<Finding>> {
-    check_workspace_with_smoke(nextest_toml, workspace_modules, None)
+    check_workspace_with_smoke(nextest_toml, workspace_targets, None)
 }
 
 /// Pure validation core comparing `.config/nextest.toml` against the workspace
-/// `tests/it/main.rs` module inventory, `[profile.t2]`/`[profile.hermetic]`
+/// `tests/` integration target inventory, `[profile.t2]`/`[profile.hermetic]`
 /// parity, and optional `[profile.smoke]` Journey ID parity.
 pub(crate) fn check_workspace_with_smoke(
     nextest_toml: &str,
-    workspace_modules: &BTreeMap<String, BTreeSet<String>>,
+    workspace_targets: &BTreeSet<ItTarget>,
     smoke_journey_ids: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Finding>> {
     let config: Table =
@@ -974,8 +1012,8 @@ pub(crate) fn check_workspace_with_smoke(
         }
     }
 
-    let mut assigned: BTreeMap<(String, String), CostTier> = BTreeMap::new();
-    let mut hermetic_raw: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut assigned: BTreeMap<ItTarget, CostTier> = BTreeMap::new();
+    let mut hermetic_raw: BTreeSet<ItTarget> = BTreeSet::new();
     for tier in CostTier::RUST_TIERS {
         let Some(filter) = profile_default_filter(profiles, tier.name()) else {
             findings.push(Finding::new(
@@ -999,51 +1037,47 @@ pub(crate) fn check_workspace_with_smoke(
                 continue;
             }
         };
-        for (binary_id, modules) in parsed {
-            for module in modules {
-                let key = (binary_id.clone(), module.clone());
-                if tier == CostTier::Hermetic {
-                    hermetic_raw.insert(key.clone());
-                }
-                if let Some(previous) = assigned.insert(key, tier) {
-                    findings.push(Finding::new(
-                        "overlapping-it-module",
-                        format!("{binary_id}::{module}"),
-                        format!(
-                            "classified in both `{}` and `{}`; each integration test module must belong to exactly one cost tier",
-                            previous.name(),
-                            tier.name()
-                        ),
-                    ));
-                }
-                let known = workspace_modules
-                    .get(&binary_id)
-                    .is_some_and(|mods| mods.contains(&module));
-                if !known {
-                    findings.push(Finding::new(
-                        "unknown-it-module",
-                        format!("{binary_id}::{module}"),
-                        format!(
-                            "listed in profile `{}` but no `mod {module};` exists in {binary_id}'s main.rs",
-                            tier.name()
-                        ),
-                    ));
-                }
+        for target in parsed {
+            if tier == CostTier::Hermetic {
+                hermetic_raw.insert(target.clone());
+            }
+            if let Some(previous) = assigned.insert(target.clone(), tier) {
+                findings.push(Finding::new(
+                    "overlapping-it-module",
+                    target.subject(),
+                    format!(
+                        "classified in both `{}` and `{}`; each integration test module or standalone binary must belong to exactly one cost tier",
+                        previous.name(),
+                        tier.name()
+                    ),
+                ));
+            }
+            if !workspace_targets.contains(&target) {
+                let message = match &target {
+                    ItTarget::Module { binary_id, module } => format!(
+                        "listed in profile `{}` but no `mod {module};` exists in {binary_id}'s main.rs",
+                        tier.name()
+                    ),
+                    ItTarget::StandaloneBinary { binary_id } => format!(
+                        "listed in profile `{}` but no standalone tests/*.rs binary `{binary_id}` exists in the workspace",
+                        tier.name()
+                    ),
+                };
+                findings.push(Finding::new("unknown-it-module", target.subject(), message));
             }
         }
     }
 
-    for (binary_id, modules) in workspace_modules {
-        for module in modules {
-            if !assigned.contains_key(&(binary_id.clone(), module.clone())) {
-                findings.push(Finding::new(
-                    "unclassified-it-module",
-                    format!("{binary_id}::{module}"),
-                    format!(
-                        "no cost tier profile (hermetic, browser, container, heavy) in {NEXTEST_CONFIG} classifies `{binary_id}::{module}`"
-                    ),
-                ));
-            }
+    for target in workspace_targets {
+        if !assigned.contains_key(target) {
+            findings.push(Finding::new(
+                "unclassified-it-module",
+                target.subject(),
+                format!(
+                    "no cost tier profile (hermetic, browser, container, heavy) in {NEXTEST_CONFIG} classifies `{}`",
+                    target.subject()
+                ),
+            ));
         }
     }
 
@@ -1055,52 +1089,63 @@ pub(crate) fn check_workspace_with_smoke(
     Ok(findings)
 }
 
-/// Verifies that `[profile.t2]`'s `tests/it/` modules match `[profile.hermetic]`
-/// exactly so adding or reclassifying a hermetic module cannot drift out of T2.
+/// Verifies that `[profile.t2]`'s `tests/` targets match `[profile.hermetic]`
+/// exactly so adding or reclassifying a hermetic module or standalone binary
+/// cannot drift out of T2.
 fn check_t2_hermetic_parity(
     profiles: &Table,
-    hermetic_set: &BTreeSet<(String, String)>,
+    hermetic_set: &BTreeSet<ItTarget>,
     findings: &mut Vec<Finding>,
 ) {
     let Some(t2_filter) = profile_default_filter(profiles, "t2") else {
         return;
     };
-    let stripped = t2_filter
-        .find("(binary_id(")
-        .map_or(t2_filter, |idx| &t2_filter[idx..]);
-    let parsed_t2 = match parse_tier_filter(stripped) {
+    let parsed_t2 = match parse_t2_it_targets(t2_filter) {
         Ok(parsed) => parsed,
         Err(error) => {
             findings.push(Finding::new(
                 "t2-hermetic-drift",
                 format!("{NEXTEST_CONFIG}#profile.t2"),
-                format!("could not parse [profile.t2] tests/it/ terms: {error:#}"),
+                format!("could not parse [profile.t2] tests/ terms: {error:#}"),
             ));
             return;
         }
     };
-    let t2_set: BTreeSet<(String, String)> = parsed_t2
-        .into_iter()
-        .flat_map(|(pkg, mods)| mods.into_iter().map(move |m| (pkg.clone(), m)))
-        .collect();
-    for (binary_id, module) in hermetic_set.difference(&t2_set) {
+    let t2_set: BTreeSet<ItTarget> = parsed_t2.into_iter().collect();
+    for target in hermetic_set.difference(&t2_set) {
         findings.push(Finding::new(
             "t2-hermetic-drift",
-            format!("{binary_id}::{module}"),
+            target.subject(),
             format!(
                 "classified in [profile.hermetic] but missing from [profile.t2] in {NEXTEST_CONFIG}"
             ),
         ));
     }
-    for (binary_id, module) in t2_set.difference(hermetic_set) {
+    for target in t2_set.difference(hermetic_set) {
         findings.push(Finding::new(
             "t2-hermetic-drift",
-            format!("{binary_id}::{module}"),
+            target.subject(),
             format!(
                 "listed in [profile.t2] but not classified in [profile.hermetic] in {NEXTEST_CONFIG}"
             ),
         ));
     }
+}
+
+fn parse_t2_it_targets(t2_filter: &str) -> Result<Vec<ItTarget>> {
+    let trimmed = t2_filter.trim();
+    if trimmed == "none()" {
+        return Ok(Vec::new());
+    }
+    let mut targets = Vec::new();
+    for raw_clause in split_top_level_or(trimmed)? {
+        let clause = raw_clause.trim();
+        if clause.starts_with("kind(") && clause.ends_with(')') {
+            continue;
+        }
+        targets.extend(parse_tier_clause(clause)?);
+    }
+    Ok(targets)
 }
 
 /// Verifies that `[profile.smoke]`'s Journey ID alternation matches the active
@@ -1235,32 +1280,53 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// Parses a structured cost-tier nextest filterset of the form:
-/// `(binary_id(<pkg>::it) & test(/^(mod1|mod2|...)::/)) | ...`
-/// or `none()`.
-pub(crate) fn parse_tier_filter(expr: &str) -> Result<BTreeMap<String, Vec<String>>> {
+/// Parses a structured cost-tier nextest filterset whose clauses are either:
+/// - `(binary_id(<pkg>::<target>) & test(/^(mod1|mod2|...)::/))`, or
+/// - `binary_id(<pkg>::<target>)` (standalone `tests/*.rs` binary).
+///
+/// Clauses are joined with `|`; an empty tier is `none()`.
+pub(crate) fn parse_tier_filter(expr: &str) -> Result<Vec<ItTarget>> {
     let trimmed = expr.trim();
     if trimmed == "none()" {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
-    let mut result: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut result = Vec::new();
     for raw_clause in split_top_level_or(trimmed)? {
-        let clause = raw_clause.trim();
-        let inner = clause
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .with_context(|| {
-                format!("expected parenthesized clause `(binary_id(<pkg>::it) & test(...))`, got `{clause}`")
-            })?
-            .trim();
-        let (lhs, rhs) = inner.split_once('&').with_context(|| {
-            format!("expected `binary_id(<pkg>::it) & test(...)`, got `{inner}`")
-        })?;
-        let pkg = parse_binary_id(lhs.trim())?;
-        let mods = parse_module_regex(rhs.trim())?;
-        result.entry(pkg).or_default().extend(mods);
+        result.extend(parse_tier_clause(raw_clause.trim())?);
     }
     Ok(result)
+}
+
+fn parse_tier_clause(clause: &str) -> Result<Vec<ItTarget>> {
+    if clause.starts_with("binary_id(") && clause.ends_with(')') && !clause.contains('&') {
+        let binary_id = parse_binary_id(clause)?;
+        return Ok(vec![ItTarget::StandaloneBinary { binary_id }]);
+    }
+    let inner = clause
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .with_context(|| {
+            format!(
+                "expected `binary_id(<pkg>::<target>)` or `(binary_id(<pkg>::<target>) & test(...))`, got `{clause}`"
+            )
+        })?
+        .trim();
+    if inner.starts_with("binary_id(") && inner.ends_with(')') && !inner.contains('&') {
+        let binary_id = parse_binary_id(inner)?;
+        return Ok(vec![ItTarget::StandaloneBinary { binary_id }]);
+    }
+    let (lhs, rhs) = inner.split_once('&').with_context(|| {
+        format!("expected `binary_id(<pkg>::<target>) & test(...)`, got `{inner}`")
+    })?;
+    let binary_id = parse_binary_id(lhs.trim())?;
+    let mods = parse_module_regex(rhs.trim())?;
+    Ok(mods
+        .into_iter()
+        .map(|module| ItTarget::Module {
+            binary_id: binary_id.clone(),
+            module,
+        })
+        .collect())
 }
 
 fn split_top_level_or(expr: &str) -> Result<Vec<&str>> {
@@ -1709,16 +1775,28 @@ fn format_module_prefix(mod_stack: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn sample_modules() -> BTreeMap<String, BTreeSet<String>> {
-        BTreeMap::from([
-            (
-                "crate-a::it".to_owned(),
-                BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]),
-            ),
-            (
-                "crate-b::it".to_owned(),
-                BTreeSet::from(["chrome".to_owned(), "pg".to_owned(), "soak".to_owned()]),
-            ),
+    fn sample_modules() -> BTreeSet<ItTarget> {
+        BTreeSet::from([
+            ItTarget::Module {
+                binary_id: "crate-a::it".to_owned(),
+                module: "alpha".to_owned(),
+            },
+            ItTarget::Module {
+                binary_id: "crate-a::it".to_owned(),
+                module: "beta".to_owned(),
+            },
+            ItTarget::Module {
+                binary_id: "crate-b::it".to_owned(),
+                module: "chrome".to_owned(),
+            },
+            ItTarget::Module {
+                binary_id: "crate-b::it".to_owned(),
+                module: "pg".to_owned(),
+            },
+            ItTarget::Module {
+                binary_id: "crate-b::it".to_owned(),
+                module: "soak".to_owned(),
+            },
         ])
     }
 
@@ -1763,14 +1841,100 @@ default-filter = "all()"
     #[test]
     fn unclassified_module_produces_finding() {
         let mut modules = sample_modules();
-        modules
-            .get_mut("crate-a::it")
-            .unwrap()
-            .insert("untagged_new_mod".to_owned());
+        modules.insert(ItTarget::Module {
+            binary_id: "crate-a::it".to_owned(),
+            module: "untagged_new_mod".to_owned(),
+        });
         let findings = check_workspace(valid_nextest_toml(), &modules).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "unclassified-it-module");
         assert_eq!(findings[0].subject, "crate-a::it::untagged_new_mod");
+    }
+
+    #[test]
+    fn standalone_binaries_classify_and_detect_drift_overlap_and_missing() {
+        let mut targets = sample_modules();
+        targets.insert(ItTarget::StandaloneBinary {
+            binary_id: "crate-c::it".to_owned(),
+        });
+        targets.insert(ItTarget::StandaloneBinary {
+            binary_id: "crate-d::usl_sweep".to_owned(),
+        });
+
+        // Unclassified standalone binaries fail.
+        let missing = check_workspace(valid_nextest_toml(), &targets).unwrap();
+        let subjects: Vec<(&str, &str)> = missing
+            .iter()
+            .map(|f| (f.kind, f.subject.as_str()))
+            .collect();
+        assert_eq!(
+            subjects,
+            vec![
+                ("unclassified-it-module", "crate-c::it"),
+                ("unclassified-it-module", "crate-d::usl_sweep"),
+            ]
+        );
+
+        // Classifying both in hermetic/heavy + t2 passes cleanly.
+        let valid = valid_nextest_toml()
+            .replace(
+                r#"[profile.hermetic]
+default-filter = "(binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                r#"[profile.hermetic]
+default-filter = "binary_id(crate-c::it) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+            )
+            .replace(
+                r#"[profile.heavy]
+default-filter = "(binary_id(crate-b::it) & test(/^soak::/))""#,
+                r#"[profile.heavy]
+default-filter = "(binary_id(crate-b::it) & test(/^soak::/)) | binary_id(crate-d::usl_sweep)""#,
+            )
+            .replace(
+                r#"[profile.t2]
+default-filter = "kind(lib) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                r#"[profile.t2]
+default-filter = "kind(lib) | binary_id(crate-c::it) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+            );
+        let findings = check_workspace(&valid, &targets).unwrap();
+        assert!(
+            findings.is_empty(),
+            "unexpected findings: {:?}",
+            findings
+                .iter()
+                .map(|f| (f.kind, &f.subject))
+                .collect::<Vec<_>>()
+        );
+
+        // Dropping standalone binary from t2 fails with t2-hermetic-drift.
+        let drifted = valid.replace(" | binary_id(crate-c::it)", "");
+        let drift_findings = check_workspace(&drifted, &targets).unwrap();
+        assert!(
+            drift_findings
+                .iter()
+                .any(|f| f.kind == "t2-hermetic-drift" && f.subject == "crate-c::it"),
+            "{:?}",
+            drift_findings
+                .iter()
+                .map(|f| (f.kind, &f.subject))
+                .collect::<Vec<_>>()
+        );
+
+        // Overlapping standalone binary across tiers fails.
+        let overlapped = valid.replace(
+            "binary_id(crate-d::usl_sweep)",
+            "binary_id(crate-d::usl_sweep) | binary_id(crate-c::it)",
+        );
+        let overlap_findings = check_workspace(&overlapped, &targets).unwrap();
+        assert!(
+            overlap_findings
+                .iter()
+                .any(|f| f.kind == "overlapping-it-module" && f.subject == "crate-c::it"),
+            "{:?}",
+            overlap_findings
+                .iter()
+                .map(|f| (f.kind, &f.subject))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

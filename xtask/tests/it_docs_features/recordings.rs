@@ -383,3 +383,89 @@ fn record_captures_gateway_exchange_scrubs_at_write_time_and_updates_matrix() {
     assert!(matrix.contains("via = \"vercel-ai-gateway\""), "{matrix}");
     assert!(matrix.contains(recorded_path), "{matrix}");
 }
+
+#[test]
+fn check_reports_sanitization_pass_separately_from_zero_recorded_cell_coverage() {
+    let workspace = Workspace::from_fixture("empty");
+    let committed = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(MATRIX),
+    )
+    .unwrap();
+    workspace.write(MATRIX, committed.as_bytes());
+
+    let outcome = workspace.xtask(&["recordings", "check"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), vec![]);
+    assert!(
+        outcome.notes().contains(&finding("sanitization", MATRIX)),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.notes().contains(&finding("coverage", MATRIX)),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("passed (0 committed recordings checked, 0 findings)"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("0/55 matrix cells recorded (55 waiting)"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn check_surfaces_recorded_cell_coverage_alongside_sanitization_status() {
+    let workspace = workspace();
+
+    let clean = workspace.xtask(&["recordings", "check"]);
+    assert_eq!(clean.code, 0, "{}", clean.stderr);
+    assert!(
+        clean
+            .stdout
+            .contains("passed (1 committed recording checked, 0 findings)"),
+        "{}",
+        clean.stdout
+    );
+    assert!(
+        clean
+            .stdout
+            .contains("1/55 matrix cells recorded (54 waiting)"),
+        "{}",
+        clean.stdout
+    );
+
+    workspace.edit(
+        RECORDING,
+        r#""headers": { "content-type": "application/json" }"#,
+        r#""headers": { "content-type": "application/json", "Authorization": "Bearer <key>" }"#,
+    );
+    let dirty = workspace.xtask(&["recordings", "check"]);
+    assert_eq!(dirty.code, 1);
+    assert_eq!(dirty.findings(), vec![finding("header", RECORDING)]);
+    assert!(
+        dirty
+            .stdout
+            .contains("failed (1 committed recording checked, 1 finding)"),
+        "{}",
+        dirty.stdout
+    );
+    assert!(
+        dirty
+            .stdout
+            .contains("1/55 matrix cells recorded (54 waiting)"),
+        "{}",
+        dirty.stdout
+    );
+}

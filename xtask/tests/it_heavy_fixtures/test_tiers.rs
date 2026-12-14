@@ -64,6 +64,64 @@ default-filter = "all()"
 }
 
 #[test]
+fn unclassified_standalone_test_binary_fails_and_classified_passes_test_tiers_check() {
+    let nextest_missing = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    let workspace = minimal_workspace(nextest_missing, "mod fast;\n");
+    workspace.write("sample/tests/standalone.rs", b"#[test]\nfn solo() {}\n");
+
+    let missing = workspace.xtask(&["test-tiers"]);
+    assert_eq!(
+        missing.code, 1,
+        "stdout:\n{}\nstderr:\n{}",
+        missing.stdout, missing.stderr
+    );
+    assert_eq!(
+        missing.findings(),
+        vec![finding("unclassified-it-module", "sample::standalone")]
+    );
+
+    let nextest_classified = r#"
+[profile.hermetic]
+default-filter = "(binary_id(sample::it) & test(/^fast::/)) | binary_id(sample::standalone)"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/)) | binary_id(sample::standalone)"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+    workspace.write(".config/nextest.toml", nextest_classified.as_bytes());
+    let passing = workspace.xtask(&["test-tiers"]);
+    assert_eq!(
+        passing.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        passing.stdout, passing.stderr
+    );
+    assert_eq!(passing.findings(), vec![]);
+}
+
+#[test]
 fn overlapping_it_module_fails_test_tiers_check() {
     let nextest = r#"
 [profile.hermetic]
@@ -354,6 +412,13 @@ fn assert_nextest_profile_list(
 #[case::heavy_counted_work(
     "goodfetch-counted-work",
     &[("heavy", Some("compile_fail::"))],
+)]
+#[case::standalone_hermetic_filter_broker(
+    "goodfetch-filter-broker",
+    &[
+        ("hermetic", Some("broker_authenticates_attested_goodfetch_caller_and_refuses_others")),
+        ("t2", Some("broker_authenticates_attested_goodfetch_caller_and_refuses_others")),
+    ],
 )]
 fn nextest_cost_and_suite_profiles_resolve_expected_tests(
     #[case] package: &str,

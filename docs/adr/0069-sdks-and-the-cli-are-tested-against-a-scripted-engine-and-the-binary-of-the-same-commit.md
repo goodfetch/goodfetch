@@ -191,3 +191,5 @@ Skew against released versions stays ADR 0066's. No runtime or platform is allow
 - **Adds to `goodfetch-protocol`:** the case-log entry type, emitted into the bundle; `goodfetch-conformance` gains the Rust case-log writer.
 - **ADR 0037's area table lists this ADR** for areas 1 (Repository, CI and release), 2 (Proving ground and conformance) and 11 (Client surfaces).
 - **The "Test infrastructure" spec** builds: the script format and its validation check, the three players, `goodfetch-scripted-engine`, the case-log writers and the case-list check, the process-leak check, the CLI helper and its filters, the Verdaccio and fresh-environment install harness, and the matrix jobs.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -95,6 +95,11 @@ pub const LABEL_UNKNOWN: ErrorCode = ErrorCode::from_static("label_unknown");
 /// The attempt's lease ended before it committed: its handler answered after the lease's end, or the run file holds a later lease of its work item. Its outputs are discarded, and the commit of the work item's next attempt is the one that counts.
 pub const LEASE_LOST: ErrorCode = ErrorCode::from_static("lease_lost");
 
+/// `partition_forward_incomplete`, in the `unavailable` group, not retryable.
+///
+/// Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.
+pub const PARTITION_FORWARD_INCOMPLETE: ErrorCode = ErrorCode::from_static("partition_forward_incomplete");
+
 /// `partitions_exceed_group_members`, in the `refused` group, not retryable.
 ///
 /// The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members.
@@ -201,4 +206,4 @@ pub const STAGING_FULL: ErrorCode = ErrorCode::from_static("staging_full");
 pub const WEBSUB_LISTENER_REQUIRED: ErrorCode = ErrorCode::from_static("websub_listener_required");
 
 /// Every Error code only Foxhound's catalog carries, in the catalog's order.
-pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RESPONSES_NOT_KEPT, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];
+pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITION_FORWARD_INCOMPLETE, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RESPONSES_NOT_KEPT, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];

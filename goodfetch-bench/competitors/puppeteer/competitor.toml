@@ -47,6 +47,10 @@ guarantees = ["executes-java-script"]
 supported = true
 guarantees = ["executes-java-script"]
 
+[scenarios.w8-antibot]
+supported = true
+guarantees = ["executes-java-script"]
+
 [scenarios.raw]
 supported = false
 not_supported_reason = "Puppeteer is a Chromium browser automation library, not a static HTTP crawler."

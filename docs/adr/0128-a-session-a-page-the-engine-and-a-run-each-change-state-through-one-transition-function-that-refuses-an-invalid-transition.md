@@ -51,3 +51,5 @@ Decided in [An invalid lifecycle transition has no refusal rule](https://github.
 - **`STYLE.md`.** Async and concurrency states the rule; Design's "state with one owner is an actor" names who owns the state.
 - **`TESTING.md`.** The review checklist checks that a new state or event adds its named cases.
 - **ADR 0037.** Areas 3 (Engine runtime) and 5 (Site access) list this ADR. Their specs list the states, events and tables.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

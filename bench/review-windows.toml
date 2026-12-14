@@ -19,3 +19,17 @@
 #   announced_date = "YYYY-MM-DD"
 #   announcement_url = "https://github.com/<owner>/<repo>/issues/<n>"
 #   maintainer_corrected = false
+#
+# Pending 14-day maintainer-review entries (ADR 0025; held until owner
+# checkpoint #4676 opens the public announcement issues and sets
+# `repository_public_date` and `announced_date`).
+
+[[competitor]]
+name = "webclaw"
+config_digest = "sha256:70c89d1c5bb753f9796a3ec2507cf55a262c199efaa1e17947cf755eabf62611"
+maintainer_corrected = false
+
+[[competitor]]
+name = "firecrawl"
+config_digest = "sha256:d2395730b6d598401b735908bc772703ac3a70d4a54fe75c2e1eb7725f42c175"
+maintainer_corrected = false

@@ -118,3 +118,5 @@ A program says how long things may take with one `timeout`, a duration in its la
 - **ADR 0037's matrix**: whole-run and phase timeouts (RT-06) and waits (SA-14) are decided here.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `time` files for each language. If golden scenarios 02, 08 or 11 show that a Run of its own is a clumsy way to cap one AI step, a call scope for Limits returns to the map as a ticket of its own.
   > Amended by [ADR 0107](0107-a-runs-model-allowance-refuses-its-model-calls-once-spent-while-the-run-goes-on.md): scenario 08 showed the need, answered by the Model allowance rather than a call scope, which is declined; the map's fog item is closed.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

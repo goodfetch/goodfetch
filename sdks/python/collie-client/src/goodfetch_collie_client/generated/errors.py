@@ -811,6 +811,14 @@ class GroupMemberUnknownError(RefusedError):
         super().__init__(message, code="group_member_unknown", group="refused", retryable=False, **fields)
 
 
+class GroupMemberUnreachableError(UnavailableError):
+    """Nothing answered at the Group member's peer address, or the peer link closed before its answer: check the address and that the Group member runs, then try again."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_member_unreachable", group="unavailable", retryable=True, **fields)
+
+
 class GroupPolitenessUnsharedError(RefusedError):
     """A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon."""
 
@@ -1003,7 +1011,7 @@ class LiveViewViewerLimitError(RefusedError):
 
 
 class LocalAddressUnavailableError(UnavailableError):
-    """`egress.local_addresses` yields no address this host can send from: a listed address the host does not hold, an interface it does not have or that holds no address, or an IPv6 prefix with none of the host's addresses in it and, on Linux, not routed locally with `net.ipv6.ip_nonlocal_bind` on; or a Session whose browser this engine does not launch on this machine (a Borrowed browser, a third-party CDP browser, a Browser host's) or whose `https://` proxy the egress relay does not chain through. The binding is never ignored: assign the address, correct the value, route the prefix to the host, or open the Session on a browser the engine launches here."""
+    """`egress.local_addresses` yields no address this host can send from: a listed address the host does not hold, an interface it does not have or that holds no address, or an IPv6 prefix with none of the host's addresses in it and, on Linux, not routed locally with `net.ipv6.ip_nonlocal_bind` on; or a Session whose browser this engine does not launch on this machine (a Borrowed browser, a third-party CDP browser, a Browser host's). The binding is never ignored: assign the address, correct the value, route the prefix to the host, or open the Session on a browser the engine launches here."""
 
     typed_details: LocalAddressUnavailableDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
@@ -2510,6 +2518,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "group_lead_unreachable": GroupLeadUnreachableError,
     "group_member_exists": GroupMemberExistsError,
     "group_member_unknown": GroupMemberUnknownError,
+    "group_member_unreachable": GroupMemberUnreachableError,
     "group_politeness_unshared": GroupPolitenessUnsharedError,
     "header_forbidden": HeaderForbiddenError,
     "header_value_invalid": HeaderValueInvalidError,

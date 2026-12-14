@@ -1,0 +1,62 @@
+name = "agent-browser"
+display_name = "agent-browser"
+ecosystem = "node"
+tier = "full"
+version = "0.45.0"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://agent-browser.dev"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "--dir", "{dir}", "install", "--frozen-lockfile"]
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[run_cmd.env]
+AGENT_BROWSER_NO_VERSION_CHECK = "1"
+
+[profiles.base_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "agent-browser 0.45.0 headless Chromium CLI with native defaults on canonical CHROME_BIN."
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "agent-browser 0.45.0 headless Chromium CLI on canonical CHROME_BIN with matched viewport and sandbox."
+
+[profiles.peak_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "agent-browser 0.45.0 headless Chromium CLI with native defaults on canonical CHROME_BIN."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "agent-browser 0.45.0 headless Chromium CLI tuned for matched guarantees on canonical CHROME_BIN."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "agent-browser is a Chromium browser automation CLI for AI agents, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "agent-browser has no built-in multi-domain crawler frontier or robots.txt engine."

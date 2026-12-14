@@ -128,7 +128,7 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
         .in_mode(CacheMode::of(read_only))
         .with_verify(VerifyMode::of(verify));
     let fetching = match run.settings() {
-        Some(settings) => Fetching::of(settings.resolved(), run.clock(), run.owner()).await,
+        Some(settings) => Fetching::of(settings.resolved(), run.clock(), run.owner(), None).await,
         None => Fetching::new(run.clock()),
     };
     let pin = cursory_pin();

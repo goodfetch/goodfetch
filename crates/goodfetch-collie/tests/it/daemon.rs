@@ -300,6 +300,13 @@ fn a_daemon_under_a_deep_home_and_temporary_folder_serves_on_a_socket_the_os_tak
         home: deep.join("home"),
         temporary: deep.join("tmp"),
     };
+    let under_layout = HomeLayout::of(&under.home);
+    std::fs::create_dir_all(under_layout.per_major()).unwrap();
+    std::fs::copy(
+        HomeLayout::of(env.home()).user_configuration(),
+        under_layout.user_configuration(),
+    )
+    .unwrap();
 
     let started = under.run(&["daemon", "start", "--json"]);
     let found = RuntimeFile::read(&RuntimeFile::path(&under.home, VERSION));

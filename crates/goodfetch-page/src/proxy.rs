@@ -1092,12 +1092,8 @@ impl SessionProxy {
     /// How the Session's egress relay chains through the proxy, telling it
     /// what each connection met: inside TLS for an `https://` proxy (issue
     /// 1609), plain for the others and for the loopback relay that
-    /// authenticates to the proxy. Always some.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the Session's dead `None` arm goes with issue 3753, and this Option with it"
-    )]
-    pub(crate) fn chain(self: &Arc<Self>) -> Option<Chain> {
+    /// authenticates to the proxy.
+    pub(crate) fn chain(self: &Arc<Self>) -> Chain {
         let authorization = || {
             self.credentials().map(|(username, password)| {
                 let password = password.map_or("", |password| password.expose_secret());
@@ -1112,7 +1108,7 @@ impl SessionProxy {
             let upstream = Upstream::Http {
                 authorization: authorization(),
             };
-            return Some(self.chained(upstream, (address.ip().to_string(), address.port()), false));
+            return self.chained(upstream, (address.ip().to_string(), address.port()), false);
         }
         let upstream = match self.server.scheme {
             ProxyScheme::Http | ProxyScheme::Https => Upstream::Http {
@@ -1120,11 +1116,11 @@ impl SessionProxy {
             },
             ProxyScheme::Socks5 | ProxyScheme::Socks5h => Upstream::Socks5,
         };
-        Some(self.chained(
+        self.chained(
             upstream,
             (self.server.host.clone(), self.server.port),
             self.server.scheme == ProxyScheme::Https,
-        ))
+        )
     }
 
     /// The chain through `address` speaking `upstream`, inside TLS when

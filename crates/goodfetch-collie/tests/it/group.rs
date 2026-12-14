@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use data_encoding::BASE64;
 use goodfetch_engine::home::Home;
-use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::catalog::{ErrorGroup, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::group::PEER_PROTOCOL_VERSION;
 use goodfetch_protocol::home::GROUP_STORE;
@@ -967,11 +967,7 @@ executable_path = "/opt/browsers/worker-b"
 "#,
     )
     .unwrap();
-    std::fs::write(
-        lead_layout.user_configuration(),
-        "version = \"0.1\"\n\n[settings.timeout]\naction = 12000\n",
-    )
-    .unwrap();
+    lead.append_user_configuration("timeout.action = 12000\n");
 
     let formed = formed(&lead);
     let minted = answered(&lead, &["group", "token"], "JoinTokenMinted");
@@ -1212,5 +1208,74 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
         run_index_owner(&lead, "stay-on-a-1").map(|(o, _)| o),
         Some(Some(json!({ "group_member": "worker-a" }))),
         "restarted worker-a keeps stay-on-a-1 assigned to it"
+    );
+}
+
+/// Forwarding a unary Client RPC from the Lead Daemon to a stopped non-Lead
+/// Group member emits `group_member_unreachable` (`Unavailable`,
+/// `retryable: true`) with Group-member-scoped prose rather than
+/// `group_lead_unreachable` (issue 4427).
+///
+/// Covers: error:group_member_unreachable
+#[test]
+fn unreachable_group_member_rpc_forward_emits_group_member_unreachable() {
+    let (lead, worker_a) = (home(), home());
+    let _stops = [&lead, &worker_a].map(|env| StopsTheDaemon::of(env, COLLIE));
+    let formed = formed(&lead);
+    let joined_a = joined_as(&lead, &formed, &worker_a, "worker-a", "127.0.0.1:0");
+    let worker_peer_address = joined_a["peer_address"].as_str().unwrap().to_owned();
+
+    let worker_rt = RuntimeFile::read(&runtime_file(&worker_a)).unwrap();
+    let mut worker_client = DaemonClient::connect(&worker_rt.endpoint);
+    let hello = worker_client.open(
+        &Hello::needing(Product::Collie)
+            .id("hello")
+            .token(&worker_rt.token),
+    );
+    assert!(hello.get("result").is_some(), "{hello}");
+    let started = worker_client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "unreachable-member-run-1", "group_member": "worker-a" }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    drop(worker_client);
+
+    wait_for_member_owners(&lead, "worker-a", &["unreachable-member-run-1"]);
+
+    stop_daemon(&worker_a);
+
+    let lead_rt = RuntimeFile::read(&runtime_file(&lead)).unwrap();
+    let mut lead_client = DaemonClient::connect(&lead_rt.endpoint);
+    let lead_hello = lead_client.open(
+        &Hello::needing(Product::Collie)
+            .id("hello")
+            .token(&lead_rt.token),
+    );
+    assert!(lead_hello.get("result").is_some(), "{lead_hello}");
+    let reply = lead_client.call(
+        1,
+        "key_value_store.get",
+        &json!({ "run_id": "unreachable-member-run-1", "key": "state" }),
+    );
+    let error = reply.get("error").unwrap_or_else(|| {
+        panic!("expected JSON-RPC error forwarding to stopped worker-a, got {reply}")
+    });
+    assert_eq!(
+        error["data"]["code"],
+        json!("group_member_unreachable"),
+        "{reply}"
+    );
+    assert_eq!(
+        error["code"],
+        json!(ErrorGroup::Unavailable.json_rpc_class()),
+        "{reply}"
+    );
+    assert_eq!(error["data"]["retryable"], json!(true), "{reply}");
+    let message = error["message"].as_str().unwrap_or_default();
+    let expected_prose = format!("No Group member answered at `{worker_peer_address}`:");
+    assert!(
+        message.contains(&expected_prose),
+        "expected message containing `{expected_prose}`, got `{message}` ({reply})"
     );
 }

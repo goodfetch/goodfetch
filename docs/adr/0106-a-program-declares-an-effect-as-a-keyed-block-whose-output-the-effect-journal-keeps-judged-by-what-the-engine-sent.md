@@ -140,3 +140,5 @@ ADR 0100 left to this ticket whether an Agent tool takes a function that tells w
 - **Amends ADR 0105.** `runHandler` takes `effects` and reports the attempt's `effects`, and the test engine gains `reconcile`. Notes sit under `runHandler`'s input and under `TestEngine`.
 - **Amends ADR 0099.** `effect.open` and `effect.close` join its list of entries kept off agent surfaces; a note sits there.
 - **The `prototype/sdk-api` sketch** holds `run.effect`, `Effect`, `EffectResult`, `UncertainEffect`, the codes and `effect.output.max_size` in each language, Agent tools' `repeatable` and `AgentToolCall`, and the testing kit's `PriorEffect`, `DeclaredEffect` and `reconcile`, with a snippet that places an order, subscribes with an idempotency key and contacts sellers from a crawl. No golden scenario places an order, and no row of the pain coverage matrix names this ticket.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

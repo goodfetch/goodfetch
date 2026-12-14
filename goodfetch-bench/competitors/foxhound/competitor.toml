@@ -74,6 +74,10 @@ guarantees = ["no-browser-on-http", "extracts-main-content"]
 supported = true
 guarantees = ["executes-java-script"]
 
+[scenarios.w8-antibot]
+supported = true
+guarantees = ["executes-java-script"]
+
 [scenarios.browser]
 supported = false
 not_supported_reason = "Single-page browser benchmark belongs to the Collie Product adapter."

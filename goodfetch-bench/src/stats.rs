@@ -2438,7 +2438,9 @@ fn assign_final_verdict(
         comp.tost90_log_high,
     ) else {
         comp.verdict = StandingVerdict::Inconclusive;
-        "missing sign-flip inversion confidence intervals".clone_into(&mut comp.reason);
+        if comp.reason.is_empty() {
+            "missing sign-flip inversion confidence intervals".clone_into(&mut comp.reason);
+        }
         return;
     };
     let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
@@ -2645,6 +2647,7 @@ mod tests {
             rendered_lifetime: None,
             action_witness: None,
             provenance: None,
+            antibot_w8: None,
         }
     }
 

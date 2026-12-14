@@ -226,3 +226,5 @@ A test fabricates a version by writing the header, or by sending its own `hello`
   - the generated refusal cases;
   - the group upgrade harness;
   - the generator of the Release suite's skew and upgrade jobs from `compat/releases.toml`.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

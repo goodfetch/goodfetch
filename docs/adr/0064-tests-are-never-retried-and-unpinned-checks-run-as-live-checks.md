@@ -196,3 +196,5 @@ This settles the map's fog "Where test results are kept over time and shown".
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): the live-model rows of the Live check table and the live-model measurement rule, left to [#281](https://github.com/goodfetch/goodfetch/issues/281), are decided since in [ADR 0065](0065-ai-features-are-tested-without-live-models-and-measured-by-oracle-graded-evaluations.md), which lists the live-model checks; `TESTING.md` says the Live checks are listed in ADRs 0064 and 0065.
 
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): the 2,000 included minutes are GitHub Free's, and every ceiling here assumes the account stays on it: GitHub Pro bills, so it is declined (ADR 0076).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

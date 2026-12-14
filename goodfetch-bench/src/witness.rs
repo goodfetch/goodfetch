@@ -6,6 +6,7 @@
 //! stay isolated and independently testable.
 
 pub mod action;
+pub mod antibot_w8;
 pub mod handled;
 pub mod raw_visit;
 pub mod rendered;

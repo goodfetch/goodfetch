@@ -472,6 +472,85 @@ pub struct BuildAllocatorVariant {
     pub notes: Option<String>,
 }
 
+/// Role of one container service inside a containerized competitor pod (`#4672`, `#4744`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerServiceRole {
+    /// Primary HTTP/CDP service container under benchmark.
+    Primary,
+    /// Auxiliary or sidecar service container (for example Redis, PostgreSQL, RabbitMQ, browser worker).
+    Sidecar,
+}
+
+impl ContainerServiceRole {
+    /// Stable kebab-case role label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Sidecar => "sidecar",
+        }
+    }
+}
+
+const fn default_service_required() -> bool {
+    true
+}
+
+/// One pinned container service declared inside a containerized competitor pod (`#4672`, `#4744`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerServiceSpec {
+    /// Service name within the pod (for example `"firecrawl-local"`, `"redis"`, `"nuq-postgres"`).
+    pub name: String,
+    /// Role (`primary` or `sidecar`).
+    pub role: ContainerServiceRole,
+    /// Pinned OCI image reference (or local tag built from a declared `containerfile`).
+    pub image: String,
+    /// Pinned `sha256:<64 hex>` digest of the upstream image or pinned build base/artifact.
+    pub image_digest: String,
+    /// Executable invoked inside this container service.
+    pub executable: String,
+    /// Whether this service is mandatory for valid pod execution.
+    #[serde(default = "default_service_required")]
+    pub required: bool,
+    /// Effective runtime options/flags/env applied to this service.
+    #[serde(default)]
+    pub effective_options: BTreeMap<String, String>,
+}
+
+/// Out-of-process container scaffold metadata for `AGPL-3.0` and containerized
+/// HTTP/CDP competitors (`#4672`, `#4744`, ADR 0018, ADR 0025).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerScaffoldManifest {
+    /// Deployment shape distinguishing standalone binaries from multi-service stacks
+    /// (for example `"standalone-zero-db-local"` vs `"self-hosted-multi-service-pod"`).
+    pub deployment_shape: String,
+    /// Competitor slugs that this configuration must never be conflated with
+    /// (for example `firecrawl-local` declares `distinct_from = ["firecrawl"]`).
+    #[serde(default)]
+    pub distinct_from: Vec<String>,
+    /// Primary executable invoked inside the primary container.
+    pub executable: String,
+    /// Primary pinned OCI image reference.
+    pub image: String,
+    /// Pinned `sha256:<64 hex>` digest for the primary image or pinned upstream build source.
+    pub image_digest: String,
+    /// Optional relative path to a pinned `Containerfile` when upstream publishes a
+    /// source/crate release rather than a prebuilt OCI image (for example `firecrawl-local`).
+    #[serde(default)]
+    pub containerfile: Option<String>,
+    /// Every container service in the pod (primary plus every auxiliary/sidecar service).
+    pub services: Vec<ContainerServiceSpec>,
+    /// Effective runtime options/flags/environment applied to the scaffold.
+    #[serde(default)]
+    pub effective_options: BTreeMap<String, String>,
+    /// Hosted-only features explicitly marked unavailable to local comparison.
+    #[serde(default)]
+    pub unavailable_hosted_features: Vec<String>,
+}
+
 /// Complete declarative `competitor.toml` manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -509,6 +588,9 @@ pub struct CompetitorManifest {
     /// Workload-preselected documented primary allocator map (`scenario -> allocator`, `#4790`).
     #[serde(default)]
     pub primary_allocator_by_workload: BTreeMap<String, String>,
+    /// Optional out-of-process container scaffold configuration (`#4672`, `#4744`).
+    #[serde(default)]
+    pub container: Option<ContainerScaffoldManifest>,
     /// Explicit per-scenario capability matrix.
     pub scenarios: BTreeMap<String, ScenarioCapability>,
 }
@@ -650,6 +732,7 @@ pub fn validate_manifest(
 
     validate_two_axis_profiles(&manifest.profiles, &mut violations);
     validate_build_variants(manifest, &mut violations);
+    validate_container_scaffold(manifest, dir, &mut violations);
 
     if manifest.scenarios.is_empty() {
         violations.push("scenarios capability matrix must not be empty".to_owned());
@@ -791,6 +874,113 @@ fn validate_build_variants(manifest: &CompetitorManifest, violations: &mut Vec<S
     }
 }
 
+fn is_valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_container_scaffold(
+    manifest: &CompetitorManifest,
+    dir: &Path,
+    violations: &mut Vec<String>,
+) {
+    let is_agpl = manifest.license.to_ascii_uppercase().contains("AGPL");
+    if is_agpl {
+        if manifest.ecosystem != Ecosystem::Http {
+            violations.push(format!(
+                "AGPL competitor `{}` must use `ecosystem = \"http\"` out-of-process container isolation (ADR 0018)",
+                manifest.name
+            ));
+        }
+        if manifest.lockfile != "stdlib" {
+            violations.push(format!(
+                "AGPL competitor `{}` must use `lockfile = \"stdlib\"` so zero AGPL packages enter any lockfile (ADR 0018)",
+                manifest.name
+            ));
+        }
+        if manifest.container.is_none() {
+            violations.push(format!(
+                "AGPL competitor `{}` must declare a `[container]` scaffold table with pinned image digests and services (ADR 0018)",
+                manifest.name
+            ));
+        }
+    }
+
+    let Some(container) = &manifest.container else {
+        return;
+    };
+    if container.deployment_shape.trim().is_empty() {
+        violations.push("container.deployment_shape must be non-empty".to_owned());
+    }
+    if container.executable.trim().is_empty() {
+        violations.push("container.executable must be non-empty".to_owned());
+    }
+    if container.image.trim().is_empty() {
+        violations.push("container.image must be non-empty".to_owned());
+    }
+    if !is_valid_sha256_digest(&container.image_digest) {
+        violations.push(format!(
+            "container.image_digest `{}` must be a pinned `sha256:<64 hex>` digest",
+            container.image_digest
+        ));
+    }
+    if container.distinct_from.iter().any(|s| s == &manifest.name) {
+        violations.push(format!(
+            "container.distinct_from must not contain self slug `{}`",
+            manifest.name
+        ));
+    }
+    if let Some(cf) = &container.containerfile {
+        let cf_path = dir.join(cf);
+        if !cf_path.is_file() {
+            violations.push(format!(
+                "container.containerfile `{cf}` does not exist at `{}`",
+                cf_path.display()
+            ));
+        }
+    }
+    if container.services.is_empty() {
+        violations.push("container.services must declare at least one primary service".to_owned());
+    }
+    let mut primary_count = 0usize;
+    let mut seen_services = std::collections::BTreeSet::new();
+    for (idx, svc) in container.services.iter().enumerate() {
+        if svc.name.trim().is_empty() {
+            violations.push(format!("container.services[{idx}].name must be non-empty"));
+        } else if !seen_services.insert(svc.name.as_str()) {
+            violations.push(format!(
+                "container.services[{idx}].name `{}` is duplicated",
+                svc.name
+            ));
+        }
+        if svc.role == ContainerServiceRole::Primary {
+            primary_count += 1;
+        }
+        if svc.image.trim().is_empty() {
+            violations.push(format!("container.services[{idx}].image must be non-empty"));
+        }
+        if !is_valid_sha256_digest(&svc.image_digest) {
+            violations.push(format!(
+                "container.services[{idx}].image_digest `{}` must be a pinned `sha256:<64 hex>` digest",
+                svc.image_digest
+            ));
+        }
+        if svc.executable.trim().is_empty() {
+            violations.push(format!(
+                "container.services[{idx}].executable must be non-empty"
+            ));
+        }
+    }
+    if primary_count == 0 {
+        violations.push(
+            "container.services must include at least one service with role = \"primary\""
+                .to_owned(),
+        );
+    }
+}
+
 fn validate_build_guarantee_orthogonality(
     axis_label: &str,
     default_profile: &ProfileMapping,
@@ -904,11 +1094,25 @@ pub struct ResolvedArmPaths {
 pub fn competitor_dir_candidates(arm: &str) -> Vec<String> {
     let norm = arm.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "foxhound" | "goodfetch-foxhound" => vec!["foxhound".to_owned()],
-        "collie" | "goodfetch-collie" | "collie-guard-off" | "goodfetch-collie-guard-off" => {
+        "foxhound"
+        | "foxhound-stealth-engine"
+        | "foxhound-stealth-basic"
+        | "foxhound-stealth-js"
+        | "foxhound-identified"
+        | "goodfetch-foxhound" => vec!["foxhound".to_owned()],
+        "collie"
+        | "collie-stealth-engine"
+        | "collie-stealth-basic"
+        | "collie-stealth-js"
+        | "collie-identified"
+        | "goodfetch-collie"
+        | "collie-guard-off"
+        | "goodfetch-collie-guard-off" => {
             vec!["collie".to_owned()]
         }
-        "playwright" | "playwright-guard-off" => vec!["playwright".to_owned()],
+        "playwright" | "playwright-guard-off" | "stock-headful-chrome" => {
+            vec!["playwright".to_owned()]
+        }
         "puppeteer" | "puppeteer-guard-off" => {
             vec!["puppeteer".to_owned(), "puppeteer-stagehand".to_owned()]
         }
@@ -1162,6 +1366,7 @@ mod tests {
             },
             build_variants: Vec::new(),
             primary_allocator_by_workload: BTreeMap::new(),
+            container: None,
             scenarios,
         }
     }
@@ -1300,5 +1505,79 @@ mod tests {
         let loaded_pw =
             resolve_competitor("playwright-guard-off", &reg, &scaffolds, tmp.path()).expect("pw");
         assert_eq!(loaded_pw.manifest.name, "playwright");
+
+        assert_eq!(
+            competitor_dir_candidates("stock-headful-chrome"),
+            vec!["playwright".to_owned()]
+        );
+        let headful_paths = resolve_arm_paths("stock-headful-chrome", &reg)
+            .expect("stock-headful-chrome resolves to playwright");
+        assert_eq!(headful_paths.competitor_dir, "playwright");
+        assert_eq!(
+            headful_paths.licenses_path,
+            Some(reg.join("playwright").join(COMPETITOR_LICENSES_FILE))
+        );
+    }
+
+    #[test]
+    fn agpl_competitor_requires_http_stdlib_and_pinned_container_manifest() {
+        let mut m = sample_manifest();
+        m.name = "agpl-sample".to_owned();
+        m.license = "AGPL-3.0-only".to_owned();
+        let err = validate_manifest(&m, Path::new("."), Path::new(".")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("ecosystem = \"http\"")),
+            "expected ecosystem = http violation, got {err:?}"
+        );
+        assert!(
+            err.iter().any(|e| e.contains("[container]")),
+            "expected missing [container] violation, got {err:?}"
+        );
+
+        let digest = format!("sha256:{}", "a".repeat(64));
+        m.ecosystem = Ecosystem::Http;
+        m.lockfile = "stdlib".to_owned();
+        m.container = Some(ContainerScaffoldManifest {
+            deployment_shape: "standalone-zero-db-local".to_owned(),
+            distinct_from: vec!["firecrawl".to_owned()],
+            executable: "firecrawl-local".to_owned(),
+            image: "localhost/goodfetch-firecrawl-local:0.1.1".to_owned(),
+            image_digest: digest.clone(),
+            containerfile: None,
+            services: vec![ContainerServiceSpec {
+                name: "firecrawl-local".to_owned(),
+                role: ContainerServiceRole::Primary,
+                image: "localhost/goodfetch-firecrawl-local:0.1.1".to_owned(),
+                image_digest: digest,
+                executable: "firecrawl-local".to_owned(),
+                required: true,
+                effective_options: BTreeMap::from([(
+                    "FIRECRAWL_CLOUD".to_owned(),
+                    "off".to_owned(),
+                )]),
+            }],
+            effective_options: BTreeMap::from([("FIRECRAWL_CLOUD".to_owned(), "off".to_owned())]),
+            unavailable_hosted_features: vec!["firecrawl-cloud-search".to_owned()],
+        });
+        assert!(
+            validate_manifest(&m, Path::new("."), Path::new(".")).is_ok(),
+            "valid AGPL container manifest should pass"
+        );
+
+        // Reject unpinned digest and missing primary service.
+        let mut bad = m.clone();
+        if let Some(c) = &mut bad.container {
+            c.image_digest = "latest".to_owned();
+            c.services[0].role = ContainerServiceRole::Sidecar;
+        }
+        let err = validate_manifest(&bad, Path::new("."), Path::new(".")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("sha256:<64 hex>")),
+            "expected unpinned digest rejection, got {err:?}"
+        );
+        assert!(
+            err.iter().any(|e| e.contains("role = \"primary\"")),
+            "expected missing primary service rejection, got {err:?}"
+        );
     }
 }

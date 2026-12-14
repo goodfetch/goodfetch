@@ -1874,12 +1874,7 @@ export type LoadState = "domcontentloaded" | "load" | "networkidle";
  * via the `definition` "LocalAddressFailure".
  */
 export type LocalAddressFailure =
-  | "not_held"
-  | "unknown_interface"
-  | "interface_without_address"
-  | "prefix_unusable"
-  | "not_launched_here"
-  | "proxy_not_relayed";
+  "not_held" | "unknown_interface" | "interface_without_address" | "prefix_unusable" | "not_launched_here";
 /**
  * How one step of the lost-login recovery ladder ended.
  *

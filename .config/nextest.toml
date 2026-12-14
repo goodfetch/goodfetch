@@ -257,7 +257,8 @@ threads-required = 6
 
 [[profile.default.overrides]]
 filter = """
-(binary_id(goodfetch-collie::it) & test(/^checkpoint_object_storage::/))
+(binary_id(goodfetch-bench::it) & test(/^validate_core_competitors::agpl_containers::/))
+| (binary_id(goodfetch-collie::it) & test(/^checkpoint_object_storage::/))
 | (binary_id(goodfetch-engine::it) & test(/^politeness_store::/))
 | (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|cloud_stores|files|mysql_duckdb_smtp|postgres|sftp_ftp)::/))
 | (binary_id(xtask::it_release) & test(/^(release_clean_up_pin|release_oci_helm|release_publish)::/))

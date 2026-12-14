@@ -160,3 +160,5 @@ Decided in [Protocol, Operation catalog and SDKs across two products](https://gi
   - [Mapping the catalog to each language and surface](https://github.com/goodfetch/goodfetch/issues/471) (ADR 0099) names the shared connection type.
   - [API sketch: type-checked stubs and golden scenarios](https://github.com/goodfetch/goodfetch/issues/483) replaces the sketch's `goodfetch` placeholder with the three packages per language.
   - [Apply the product-line decisions to the affected specs and tickets](https://github.com/goodfetch/goodfetch/issues/460) carries this into the specs and tickets.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -3,6 +3,10 @@
 //! (zero AGPL/GPL linked into Foxhound/Collie), and live Proving ground
 //! validation.
 
+mod agpl_containers;
+mod late_2026;
+mod w8_antibot;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -684,9 +688,11 @@ def crawl_bfs(pg_addr: str, seed_url: str, target_pages: int, timeout_s: float, 
                 title = extract_title(body)
                 item["title"] = title
                 item["main_text"] = title
+                item["format"] = "text"
             elif mode == "extraction-full-body":
                 item["title"] = extract_title(body)
                 item["main_text"] = extract_article_body(body)
+                item["format"] = "text"
             elif mode in ("handled-clean", "handled-with-404", "handled-false-success", "handled-browser-launch", "handled-altered-field"):
                 fields = extract_handled_fields(body)
                 if mode == "handled-altered-field" and len(items) == 0:
@@ -861,10 +867,13 @@ fn validate_extraction_rejects_title_only_and_accepts_full_proving_ground_body()
     assert!(sc.same_work_ok && sc.oracle_ok);
     assert!(!sc.guarantees_ok);
     assert!(
-        sc.violations
-            .iter()
-            .any(|v| v.contains("main_text body below threshold")),
-        "expected full-body threshold violation, got {:?}",
+        sc.violations.iter().any(|v| {
+            v.contains("content marker failures")
+                && v.contains("recall=")
+                && v.contains("f1=")
+                && !v.contains("format mismatches")
+        }),
+        "expected full-body recall/F1 violation without format mismatch, got {:?}",
         sc.violations
     );
 

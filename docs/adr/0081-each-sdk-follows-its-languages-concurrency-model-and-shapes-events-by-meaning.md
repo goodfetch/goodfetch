@@ -151,3 +151,5 @@ Bound each Session listener independently, by default at 1,024 events, through T
 [#4769](https://github.com/goodfetch/goodfetch/issues/4769) adds a rule for a selection of independent starts. Expose a distinct planned Run ID for each entry before dispatch. Recheck authority before sending. An unused ID proves no acceptance. After a lost reply keep the ID, report uncertainty and reconcile by authorized reads only. Suppress automatic resubmission even on reconnect. Ordinary single starts remain unchanged.
 
 At the owner applying a selected stop, recheck permission and continuity with the selected Run, including after forwarding. If the ID has been reused after discard or continuity is unproved, require fresh selection. A resume can change the epoch without replacing the Run.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

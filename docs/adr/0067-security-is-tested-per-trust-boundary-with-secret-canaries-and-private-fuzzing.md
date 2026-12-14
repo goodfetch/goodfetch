@@ -281,3 +281,5 @@ Only these stay manual:
   - whether Chromium validates header values passed through CDP.
 
   A negative answer returns to the owner as a decision, never as a skipped test.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -143,3 +143,5 @@ ADR 0085 handed `page.clock`, `routeFromHAR` and `routeWebSocket` to this decisi
 ## Scope of the Testing kit (2026-12-12)
 
 The exclusions in the November note stand. The program chooses its runner and any additional tools for reporting, suite distribution, watch and UI modes, development server startup, component testing and test-writing agents. A runner need not provide each facility itself. Goodfetch’s conformance tools remain internal.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

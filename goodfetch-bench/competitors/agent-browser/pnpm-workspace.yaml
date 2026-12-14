@@ -1,0 +1,8 @@
+# Isolated pnpm workspace for the agent-browser competitor adapter
+# (spec #4667, ticket #4671) so its dependencies never enter the workspace
+# `pnpm-lock.yaml`.
+packages: []
+
+# Install scripts never run (STYLE.md, Dependencies: nothing a build downloads).
+allowBuilds:
+  agent-browser: false

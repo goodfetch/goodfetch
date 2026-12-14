@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, CacheError, CleanUp, MaxUnusedAge,
     PROVING_GROUND, PROVING_GROUND_SEED, Pins, Platform, VerifyMode, kept_artifacts,
@@ -27,6 +27,7 @@ use goodfetch_engine::plugin_runtime::RuntimePlatform;
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::{Dependencies, Identity};
 use goodfetch_protocol::browser_cache::{
     ArtifactId, ArtifactKind, BrowserCleaned, BrowserInstalled, InstallOutcome, InstalledBuild,
     MAX_UNUSED_AGE, NotCleaned, PinnedBy, RemovedBuild,
@@ -104,6 +105,7 @@ fn to_install(pins: &Pins, names: &[String]) -> Pins {
 /// it names none, into the Browser cache of `machine`'s Goodfetch home.
 pub(super) fn install(
     machine: &Machine<'_>,
+    dependencies: Dependencies,
     (names, json): (&[String], bool),
     human: &Human,
 ) -> ExitCode {
@@ -113,7 +115,8 @@ pub(super) fn install(
         Err(failure) => return failure.print(json, human),
     };
     let pinned_by = pinned_by(identity);
-    let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let keys = super::carried_driver_slot(dependencies, Arc::clone(&owner));
     let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads()).with_verify(
         VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
     );
@@ -124,7 +127,7 @@ pub(super) fn install(
     let now = now(clock);
     let max_unused_age = max_unused_age(settings);
     let installed = runtime().block_on(async {
-        let fetching = Fetching::of(settings, clock, &owner).await;
+        let fetching = Fetching::of(settings, clock, &owner, Some(&keys)).await;
         let outcomes = cache
             .install(
                 &to_install(&pins, names),

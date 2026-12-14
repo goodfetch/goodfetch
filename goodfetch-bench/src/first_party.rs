@@ -14,6 +14,7 @@
 )]
 
 mod collie_actions;
+mod w8_antibot;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -117,6 +118,27 @@ where
         let _ = server.join_next().await;
         outcome
     })
+}
+
+fn build_linked_collie_engine(
+    label: &str,
+) -> Result<(Engine, CountedWork, CountingVfs), MicroError> {
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_collie::composition();
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
+    let vfs = CountingVfs::register();
+    let engine = Engine::new(identity, &composition)
+        .map(|e| e.with_metrics(metrics))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Collie Engine::new failed: {err}"),
+        })?;
+    Ok((engine, work, vfs))
 }
 
 fn build_linked_engine_deps(
@@ -255,6 +277,36 @@ pub struct FoxhoundScenarioSettings {
     pub settings_json: Value,
 }
 
+fn foxhound_scenario_profile(
+    scenario: &str,
+    guarantee_axis: GuaranteeAxis,
+) -> (&'static str, &'static str, bool, &'static str, bool, bool) {
+    match (scenario, guarantee_axis) {
+        // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
+        // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
+        ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
+        ("auto" | "handled", GuaranteeAxis::Default) => {
+            ("auto", "batch", true, "shared", false, false)
+        }
+        // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
+        ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
+        // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
+        ("extraction", GuaranteeAxis::Matched) => ("http", "off", false, "run", false, true),
+        ("extraction", GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, true),
+        // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
+        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
+            ("browser", "off", false, "run", false, false)
+        }
+        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
+            ("browser", "batch", true, "shared", false, false)
+        }
+        // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
+        (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
+        // General Default: `durability = "batch"` (never `full`) and default switches.
+        (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
+    }
+}
+
 /// Builds canonical Foxhound settings for `(scenario, guarantee_axis)` fixing `A1`-`A5`.
 #[must_use]
 pub fn foxhound_settings_for_scenario(
@@ -267,30 +319,7 @@ pub fn foxhound_settings_for_scenario(
 ) -> FoxhoundScenarioSettings {
     let matched = guarantee_axis == GuaranteeAxis::Matched;
     let (fetch_tier, durability, respect_robots_txt, politeness_sharing, tls_aligned, extraction) =
-        match (scenario, guarantee_axis) {
-            // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
-            // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
-            ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
-            ("auto" | "handled", GuaranteeAxis::Default) => {
-                ("auto", "batch", true, "shared", false, false)
-            }
-            // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
-            ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
-            // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
-            ("extraction", GuaranteeAxis::Matched) => ("http", "off", false, "run", false, true),
-            ("extraction", GuaranteeAxis::Default) => {
-                ("http", "batch", true, "shared", false, true)
-            }
-            // M1 #2183: `rendered` forces the browser tier on both axes.
-            ("rendered", GuaranteeAxis::Matched) => ("browser", "off", false, "run", false, false),
-            ("rendered", GuaranteeAxis::Default) => {
-                ("browser", "batch", true, "shared", false, false)
-            }
-            // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
-            (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
-            // General Default: `durability = "batch"` (never `full`) and default switches.
-            (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
-        };
+        foxhound_scenario_profile(scenario, guarantee_axis);
 
     let mut resolve_map = serde_json::Map::new();
     for host in hosts {
@@ -668,6 +697,7 @@ fn trial_output_from_result(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         },
     }
 }
@@ -1664,6 +1694,9 @@ impl FoxhoundWarmRunner {
         spec: &AdapterTrialSpec,
         started: Instant,
     ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+        if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+            return self.run_warm_w8(spec, started);
+        }
         let prep = prepare_foxhound_trial(spec)?;
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-layer3-warm-{}", self.run_seq);
@@ -1713,6 +1746,114 @@ impl FoxhoundWarmRunner {
         );
         out.rendered_lifetime = Some(lifetime);
         Ok(out)
+    }
+
+    fn run_warm_w8(
+        &mut self,
+        spec: &AdapterTrialSpec,
+        started: Instant,
+    ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+        let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
+            MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
+        })?;
+        let label = "compare/foxhound/w8-antibot";
+        let browsers_path = Some(resolve_verified_first_party_browsers_path(spec, label)?);
+        let shipped_bin = spec_shipped_bin(spec, label)?;
+        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
+            Some("attached") => EngineTransportMode::Attached,
+            _ => EngineTransportMode::Linked,
+        };
+        let ablation_row = match spec.guarantee_axis {
+            GuaranteeAxis::Matched => CollieRow::Row0,
+            GuaranteeAxis::Default => CollieRow::Default,
+        };
+        let prepared =
+            w8_antibot::prepare_first_party_w8_plan("foxhound", spec, pg_addr, ablation_row)?;
+        self.run_seq = self.run_seq.saturating_add(1);
+        let run_id = format!("compare-w8-foxhound-warm-{}", self.run_seq);
+
+        let attached_bin = match (shipped_bin, transport) {
+            (Some(bin), _) => Some(bin),
+            (None, EngineTransportMode::Attached) => {
+                Some(resolve_foxhound_engine_bin(None, label)?)
+            }
+            (None, EngineTransportMode::Linked) => None,
+        };
+        let (items, first_ms, last_ms, browser_launched) = if let Some(bin) = attached_bin {
+            let needs_reopen = self.attached.as_ref().is_none_or(|a| {
+                a.bin_path != bin
+                    || a.browsers_path.as_deref() != browsers_path.as_deref()
+                    || a.browser_sandbox.is_some()
+            });
+            if needs_reopen {
+                self.attached = None;
+                let (opened, _, _) =
+                    PersistentAttachedFoxhound::open(&bin, browsers_path.as_deref(), None, label)?;
+                self.attached = Some(opened);
+            }
+            let attached = self.attached.as_mut().expect("invariant: opened above");
+            let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+                &mut attached.lines,
+                &mut attached.writer,
+                &mut attached.next_rpc_id,
+                &run_id,
+                &prepared,
+                started,
+                label,
+            ));
+            match res {
+                Ok((items, first_ms, last_ms)) => {
+                    let launched = !items.is_empty();
+                    (items, first_ms, last_ms, launched)
+                }
+                Err(err) => {
+                    self.attached = None;
+                    return Err(err.into());
+                }
+            }
+        } else {
+            let needs_reopen = self.linked.as_ref().is_none_or(|l| {
+                l.browsers_path.as_deref() != browsers_path.as_deref()
+                    || l.browser_sandbox.is_some()
+            });
+            if needs_reopen {
+                self.linked = None;
+                let (opened, _, _) =
+                    PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)?;
+                self.linked = Some(opened);
+            }
+            let linked = self.linked.as_mut().expect("invariant: opened above");
+            let work_ref = linked.work.clone();
+            let res = linked.runtime.block_on(w8_antibot::drive_w8_on_session(
+                &mut linked.lines,
+                &mut linked.writer,
+                &mut linked.next_rpc_id,
+                &run_id,
+                &prepared,
+                started,
+                label,
+            ));
+            match res {
+                Ok((items, first_ms, last_ms)) => {
+                    let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
+                    (items, first_ms, last_ms, launched)
+                }
+                Err(err) => {
+                    self.linked = None;
+                    return Err(err.into());
+                }
+            }
+        };
+
+        Ok(w8_antibot::finalize_w8_trial_output(
+            "Foxhound",
+            spec,
+            items,
+            browser_launched,
+            first_ms,
+            last_ms,
+            started,
+        ))
     }
 }
 
@@ -1888,6 +2029,12 @@ fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
     started: Instant,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+        let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
+            MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
+        })?;
+        return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
+    }
     let prep = prepare_foxhound_trial(spec)?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Foxhound competitive trial".to_owned(),
@@ -1971,6 +2118,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
     }
 
@@ -1999,6 +2147,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
     }
 
@@ -2022,6 +2171,7 @@ fn build_foxhound_trial_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        container_pod: None,
     }
 }
 
@@ -3078,6 +3228,7 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         },
     }
 }
@@ -3090,6 +3241,10 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
 
     if spec.scenario == "collie" {
         return collie_actions::execute_collie_actions_trial(spec, pg_addr, cfg.ablation_row);
+    }
+
+    if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row);
     }
 
     if spec.scenario == "browser" {
@@ -3139,6 +3294,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             });
         }
         let worker = run_collie_worker_with_site_ip(
@@ -3170,6 +3326,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         });
     }
 
@@ -3249,21 +3406,7 @@ fn execute_collie_extraction(
         let launched = !items.is_empty();
         (items, launched)
     } else {
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
-            channel: Channel::CratesIo,
-        };
-        let composition = goodfetch_collie::composition();
-        let metrics = Metrics::default();
-        let work = metrics.counted_work().clone();
-        let vfs = CountingVfs::register();
-        let engine = Engine::new(identity, &composition)
-            .map(|e| e.with_metrics(metrics))
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("Collie Engine::new failed: {err}"),
-            })?;
+        let (engine, work, vfs) = build_linked_collie_engine(label)?;
 
         let deps =
             build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);
@@ -3301,6 +3444,7 @@ fn execute_collie_extraction(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        container_pod: None,
     })
 }
 

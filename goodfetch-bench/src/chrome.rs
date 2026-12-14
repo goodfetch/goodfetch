@@ -47,7 +47,10 @@ pub struct CanonicalChrome {
 /// requires canonical `CHROME_BIN` resolution and version parity enforcement.
 #[must_use]
 pub fn scenario_requires_canonical_chrome(scenario: &str) -> bool {
-    matches!(scenario, "rendered" | "browser" | "collie" | "auto")
+    matches!(
+        scenario,
+        "rendered" | "browser" | "collie" | "auto" | "w8-antibot" | "w8"
+    )
 }
 
 /// Resolves the canonical Chromium binary once upfront for a `compare` or

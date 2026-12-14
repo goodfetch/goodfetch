@@ -146,3 +146,5 @@ No parity row and none of the 24 ranked pains asks for getting past a paywall (A
   - cache entries never reach a run without the allowance, refetched entries never reach a run without `wall_refetch_domains`, none is served for a denied domain, and a refetch never reads the Response cache;
   - no Human pause or "Needs you" item offers to add a domain to `wall_refetch_domains`, or a denied domain to `wall_domains`, the Recipe and run layers cannot widen `wall_refetch_domains`, and locking it empty leaves the rest of the allowance working;
   - widening `wall_refetch_domains` and changing `wall_denied_domains` each write an Audit log entry with the warning or the reason.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the Anti-Bot Reference Wiki cited above (`rnd/research/anti-bot-and-web-access/wiki/09-measurement-benchmarking-legal-governance.md`) moved to the private repository `goodfetch/research` at `anti-bot-and-web-access/wiki/09-measurement-benchmarking-legal-governance.md`.

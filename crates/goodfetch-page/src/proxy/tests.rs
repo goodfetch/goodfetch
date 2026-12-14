@@ -564,3 +564,33 @@ fn parse_sdk_proxy_server_never_leaks_embedded_credentials(#[case] raw: &str) {
         "exception_message leaked credentials: {exception_message}"
     );
 }
+
+/// Every proxy scheme yields an egress-relay [`Chain`] directly (issue #3753):
+/// `https://` chains inside TLS (`tls = true`) as HTTP upstream, `http://`
+/// chains in plain HTTP, and `socks5://` / `socks5h://` chain as SOCKS5.
+///
+/// Covers: story:4-10, story:4-45
+#[rstest]
+#[case::http("http://fwd.example:3128", "fwd.example", 3128, false, false)]
+#[case::https("https://fwd.example:8443", "fwd.example", 8443, true, false)]
+#[case::socks5("socks5://fwd.example:1080", "fwd.example", 1080, false, true)]
+#[case::socks5h("socks5h://fwd.example:1080", "fwd.example", 1080, false, true)]
+fn every_proxy_scheme_yields_a_relay_chain(
+    #[case] server: &str,
+    #[case] host: &str,
+    #[case] port: u16,
+    #[case] expect_tls: bool,
+    #[case] expect_socks: bool,
+) {
+    use std::sync::Arc;
+
+    use crate::egress_relay::Chain;
+    use crate::egress_relay::serve::Upstream;
+
+    let proxy = Arc::new(proxy(server, None));
+    let chain: Chain = proxy.chain();
+
+    assert_eq!(chain.address, (host.to_owned(), port));
+    assert_eq!(chain.tls, expect_tls);
+    assert_eq!(matches!(chain.upstream, Upstream::Socks5), expect_socks);
+}

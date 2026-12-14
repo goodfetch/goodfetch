@@ -110,6 +110,7 @@ const B3: Family = Family {
             (DEFAULT_CELL, ""),
             ("log_off", "_log_off"),
             ("websocket", "_websocket"),
+            ("http_rpc", "_http_rpc"),
         ],
     }),
     bypasses: &[],
@@ -192,18 +193,21 @@ enum UnderValgrind {
 }
 
 /// Which B3 Valgrind transport cell a figure applies to: `stdio` (`default`
-/// and `log_off`) or `websocket` (`websocket`, `#3629`).
+/// and `log_off`), `websocket` (`websocket`, `#3629`), or `http_rpc`
+/// (`http_rpc`, `#4056`).
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ValgrindTransport {
     Stdio,
     WebSocket,
+    HttpRpc,
 }
 
 impl ValgrindTransport {
     fn matches_cell(self, cell: &str) -> bool {
         match self {
-            Self::Stdio => cell != "websocket",
+            Self::Stdio => cell != "websocket" && cell != "http_rpc",
             Self::WebSocket => cell == "websocket",
+            Self::HttpRpc => cell == "http_rpc",
         }
     }
 }
@@ -221,11 +225,12 @@ struct ValgrindFigure {
     transport: ValgrindTransport,
 }
 
-const fn message_row(
+const fn message_row_for_transport(
     name: &'static str,
     target: &'static str,
     figure: Figure,
     scenario: &'static str,
+    transport: ValgrindTransport,
 ) -> Row {
     Row {
         name,
@@ -236,9 +241,18 @@ const fn message_row(
             target,
             figure,
             scenario,
-            transport: ValgrindTransport::Stdio,
+            transport,
         })),
     }
+}
+
+const fn message_row(
+    name: &'static str,
+    target: &'static str,
+    figure: Figure,
+    scenario: &'static str,
+) -> Row {
+    message_row_for_transport(name, target, figure, scenario, ValgrindTransport::Stdio)
 }
 
 const fn message_row_websocket(
@@ -247,18 +261,16 @@ const fn message_row_websocket(
     figure: Figure,
     scenario: &'static str,
 ) -> Row {
-    Row {
-        name,
-        family: "B3",
-        unit: "messages",
-        happens: true,
-        valgrind: Some(UnderValgrind::Benchmark(ValgrindFigure {
-            target,
-            figure,
-            scenario,
-            transport: ValgrindTransport::WebSocket,
-        })),
-    }
+    message_row_for_transport(name, target, figure, scenario, ValgrindTransport::WebSocket)
+}
+
+const fn message_row_http_rpc(
+    name: &'static str,
+    target: &'static str,
+    figure: Figure,
+    scenario: &'static str,
+) -> Row {
+    message_row_for_transport(name, target, figure, scenario, ValgrindTransport::HttpRpc)
 }
 
 /// The two scenarios of [`message_row`]s.
@@ -267,7 +279,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 190] = [
+static ROWS: [Row; 196] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -937,6 +949,42 @@ static ROWS: [Row; 190] = [
     ),
     message_row_websocket(
         "E1.bytes_allocated_large.websocket",
+        "heap",
+        Figure::TotalBytes,
+        LARGE,
+    ),
+    message_row_http_rpc(
+        "E1.instructions.http_rpc",
+        "instructions",
+        Figure::Instructions,
+        SMALL,
+    ),
+    message_row_http_rpc(
+        "E1.instructions_large.http_rpc",
+        "instructions",
+        Figure::Instructions,
+        LARGE,
+    ),
+    message_row_http_rpc(
+        "E1.allocations.http_rpc",
+        "heap",
+        Figure::TotalAllocations,
+        SMALL,
+    ),
+    message_row_http_rpc(
+        "E1.allocations_large.http_rpc",
+        "heap",
+        Figure::TotalAllocations,
+        LARGE,
+    ),
+    message_row_http_rpc(
+        "E1.bytes_allocated.http_rpc",
+        "heap",
+        Figure::TotalBytes,
+        SMALL,
+    ),
+    message_row_http_rpc(
+        "E1.bytes_allocated_large.http_rpc",
         "heap",
         Figure::TotalBytes,
         LARGE,

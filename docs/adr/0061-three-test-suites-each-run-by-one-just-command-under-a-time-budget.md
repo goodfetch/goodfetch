@@ -209,3 +209,5 @@ A budget is the median (p50) of a job's last 20 runs in its own tier, on GitHub-
   - the local skip list of each recipe;
   - mold for Linux test links and a Dev Drive on Windows, which the Rust tooling findings suggest;
   - each runner's quick selection, once [Test layout, naming, shared helpers and the test-first process](https://github.com/goodfetch/goodfetch/issues/277) names it.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -145,10 +145,6 @@ entry = "typescript @goodfetch/collie-client/runtime CollieWireType"
 reason = "`hook_failed`'s details are typed in the client package (issue 3169): `HookFailedDetails` joins the wire types."
 
 [[announced]]
-entry = "typescript @goodfetch/foxhound/generated SinkReport"
-reason = "A Sink report's `guaranteeClass` is the Guarantee class's own type, no longer any string (issue 1121)."
-
-[[announced]]
 entry = "typescript @goodfetch/collie BlockCause"
 reason = "The six Block causes keep their values and stay open, now listed in the catalog's order, as the SDKs' typed details read them (issue 3603); no cause is added or removed."
 
@@ -309,10 +305,6 @@ entry = "typescript @goodfetch/foxhound/testing FoxhoundConnectOverOptions"
 reason = "Foxhound's connect options register the program's Fetch backends and Sinks by name (issue 3310): the options also extend `FoxhoundHandlers`."
 
 [[announced]]
-entry = "typescript @goodfetch/foxhound/generated FoxhoundOperationTypes"
-reason = "Foxhound's operation map gains full-text search in a run, `dataset.search`, and search across runs, `record.search` (ADR 0031, issue 1217): a type written to the map needs both entries."
-
-[[announced]]
 entry = "typescript @goodfetch/collie-client/generated DEPLOYMENT_VARIABLES"
 reason = "A deployment variable joins the list, `GOODFETCH_EKS_FARGATE_PROFILE`, which names EKS on Fargate to Chromium's sandbox probe (issue 1619): the tuple type gains an element."
 
@@ -389,22 +381,6 @@ entry = "typescript @goodfetch/foxhound HandlerlessStartOptions"
 reason = "A Run's start takes every start option, its Plan file, Plugin changes and signal among them, which a Recipe's or catalog run's start does not (issue 2888): `HandlerlessStartOptions` extends what every start takes in place of `StartOptions`, and its `recording` and `timeout` come from there, with the same types, so a program that sets them still compiles."
 
 [[announced]]
-entry = "typescript @goodfetch/collie-client/generated RunUsage"
-reason = "A Run report's durations are each language's duration type (ADR 0080, issue 1282): `RunUsage.browserTime` is `Milliseconds`, the alias of `number` that names a count of milliseconds, in place of a bare `number`; a program reads and writes the same values."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types RunUsage"
-reason = "A Run report's durations are each language's duration type (ADR 0080, issue 1282): `RunUsage.browserTime` is `Milliseconds`, the alias of `number` that names a count of milliseconds, in place of a bare `number`; a program reads and writes the same values."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated RunOwner"
-reason = "The group Run index names a run's owning Group member (ADR 0055, issue 242): `RunOwner` gains the `{ groupMember: string }` variant beside `daemon` and `attached`."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types RunOwner"
-reason = "The group Run index names a run's owning Group member (ADR 0055, issue 242): `RunOwner` gains the `{ groupMember: string }` variant beside `daemon` and `attached`."
-
-[[announced]]
 entry = "typescript @goodfetch/collie SettingsLayer"
 reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
 
@@ -431,26 +407,6 @@ reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run n
 [[announced]]
 entry = "python goodfetch_collie_client.generated.models StopReason11"
 reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258): generated union member numbering shifts."
-
-[[announced]]
-entry = "typescript @goodfetch/collie StopReason"
-reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client StopReason"
-reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated StopReason"
-reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types StopReason"
-reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
-
-[[announced]]
-entry = "typescript @goodfetch/foxhound StopReason"
-reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
 
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated ArtifactKind"
@@ -557,10 +513,6 @@ entry = "python goodfetch_foxhound.generated.models CrawlRequestOutcome5"
 reason = "`Ending` gains the `unchanged` variant for Continuous crawl revisits (ADR 0139, issue 1841), shifting the generated union's unknown-member fallback model."
 
 [[announced]]
-entry = "typescript @goodfetch/foxhound/generated OutcomeKind"
-reason = "`OutcomeKind` gains `unchanged` for Continuous crawl revisits (ADR 0139, issue 1841): the open union's known members gain it; a program reading any kind still reads it."
-
-[[announced]]
 entry = "typescript @goodfetch/collie-client/generated Seed"
 reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
 
@@ -579,22 +531,6 @@ reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated RunWarningCode"
 reason = "The `gpc_forced` warning code joins the open list of Run warning codes (ADR 0048, issue 758): the type's closed members gain it; a program that reads any warning code still reads it."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated SessionSource"
-reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types SessionSource"
-reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated EngineStep"
-reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types EngineStep"
-reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
 
 [[announced]]
 entry = "typescript @goodfetch/collie ConnectOverOptions"
@@ -641,20 +577,12 @@ entry = "foxhound settings governor.browser.recycle_pages"
 reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::CountFromOne`, ADR 0143, issue 3242): `0` retired fresh browsers before opening a page; unset (`null`) turns page-count recycling off."
 
 [[announced]]
-entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandleParams"
-reason = "`crawl_request.handle` requires `tier` and `pageId` on every handler call (issue 2511): both fields are no longer optional."
-
-[[announced]]
 entry = "collie settings session.page_check"
 reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run (ADR 0023, issue 3107)."
 
 [[announced]]
 entry = "foxhound settings session.page_check"
 reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run and sets a crawl's Verdict to `needs_review` (ADRs 0023 and 0029, issue 3107)."
-
-[[announced]]
-entry = "typescript @goodfetch/foxhound/generated InFlightPhase"
-reason = "`InFlightPhase` gains `\"waiting_for_admission\"` to name a handler waiting on the Resource governor for a browser page in `run.progress` (ADR 0040, issue 1627): a switch over every phase gains that member."
 
 [[announced]]
 entry = "python goodfetch_foxhound.generated.models CrawlRequestHandled"
@@ -713,20 +641,8 @@ entry = "typescript @goodfetch/foxhound EnqueueLinksOptions"
 reason = "`EnqueueLinksOptions.include` and `.exclude` widen from `readonly string[]` to `readonly LinkPattern[]` so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
 
 [[announced]]
-entry = "typescript @goodfetch/foxhound/generated CrawlRequestEnqueueLinksParams"
-reason = "`CrawlRequestEnqueueLinksParams.include` and `.exclude` widen from `string[]` to `LinkPattern[]` so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
-
-[[announced]]
 entry = "typescript @goodfetch/foxhound/generated SitemapRule"
 reason = "`SitemapRule.pattern` widens from `string` to `LinkPattern` (`string | UrlMatcher`) so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated SigningKeyDirectory"
-reason = "Exported Web Bot Auth key directories bind the JSON key set body via RFC 9530 `Content-Digest` (ADR 0045, issue 4609): `SigningKeyDirectory` gains required `contentDigest`."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated/types SigningKeyDirectory"
-reason = "Exported Web Bot Auth key directories bind the JSON key set body via RFC 9530 `Content-Digest` (ADR 0045, issue 4609): `SigningKeyDirectory` gains required `contentDigest`."
 
 [[announced]]
 entry = "collie settings proxy.providers"

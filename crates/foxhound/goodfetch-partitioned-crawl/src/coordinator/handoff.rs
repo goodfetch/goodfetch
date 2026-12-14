@@ -527,7 +527,9 @@ impl PeerExtensionHandler for ActivateDomainHandler {
             };
             if !state.is_activated(&activated_key) {
                 if req.reconcile_withdrawn_source && !state.is_acked(&activated_key) {
-                    return Ok(json!({ "ok": true, "activated": false }));
+                    return Ok(
+                        json!({ "ok": true, "activated": state.activated_since(&activated_key) }),
+                    );
                 }
                 if !state.has_newer_held_incoming(
                     &req.target_run_id,
@@ -650,7 +652,8 @@ async fn remove_member(
     let domains = state.known_domains_of(crawl_id).await;
     let removed = member.to_owned();
     let ((), updated) = state
-        .change_assignment(crawl_id, move |record, sources| {
+        .change_assignment(crawl_id, move |record, sources, deferred| {
+            deferred.remove(&removed);
             record.known_domains.extend(moving);
             if let Some(new_map) = map_without_member(&record.map, &removed) {
                 let mut keys: BTreeSet<_> = domains.into_iter().collect();
@@ -807,6 +810,7 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
                 .await?;
             if let Some(peer) = state.peer() {
                 publish_assignment(&state, Some(&peer), &updated.crawl_id, &updated.map).await?;
+                wake_or_spawn_added_handoff_reconciler(&state, &updated.crawl_id, None);
                 let record_json = serde_json::to_value(&updated)
                     .expect("invariant: PartitionedCrawlRecord encodes");
                 for slot in &updated.map.slots {
@@ -858,7 +862,7 @@ async fn commit_domain_override_at_epoch(
 ) -> Result<Option<PartitionMap>, CallError> {
     let domain_key = domain_key.to_owned();
     let (commit_result, updated_record) = state
-        .change_assignment(crawl_id, move |current, sources| {
+        .change_assignment(crawl_id, move |current, sources, _| {
             if current.map.map_epoch != base_epoch {
                 return None;
             }
@@ -1016,7 +1020,7 @@ async fn commit_and_broadcast_drained_owner(
     let destination = target.clone();
     let domain = domain_key.to_owned();
     let (outcome, updated) = state
-        .change_assignment(crawl_id, move |current, sources| {
+        .change_assignment(crawl_id, move |current, sources, _| {
             let slot = current.map.slot(destination.partition)?;
             if slot.run_id != destination.run_id {
                 return None;
@@ -2017,7 +2021,7 @@ async fn reconcile_withdrawn_target_moves(
     if moves.is_empty() {
         return Ok(Vec::new());
     }
-    let outbound_lock = state.outbound_handoff_lock(source_run_id);
+    let outbound_lock = state.outbound_handoff_locks.one(source_run_id);
     let _outbound_guard = outbound_lock.lock().await;
     let mut reconciled = Vec::with_capacity(moves.len());
     for mv in moves {
@@ -2231,7 +2235,7 @@ async fn execute_domain_handoffs(
     if moves.is_empty() {
         return Ok(Vec::new());
     }
-    let outbound_lock = state.outbound_handoff_lock(source_run_id);
+    let outbound_lock = state.outbound_handoff_locks.one(source_run_id);
     let _outbound_guard = outbound_lock.lock().await;
 
     let (mut handed_off, fresh_moves) = resume_prior_outbound_handoffs(
@@ -2491,103 +2495,153 @@ async fn abort_and_unprepare_orphan_slot(peer: &Arc<dyn GroupPeer>, slot: &Parti
     best_effort_unprepare_slot(peer, slot).await;
 }
 
-async fn rebalance_crawl_for_added_member(
-    state: &Arc<State>,
-    record: PartitionedCrawlRecord,
-    member: &str,
-    peer_address: &str,
-    ctx: &GroupMembershipContext,
-) {
-    let Some(params) = state
-        .get_start_params(&record.crawl_id)
-        .or_else(|| record.start_params.clone())
-    else {
-        return;
-    };
-    if !any_partition_running(&ctx.peer, &record.map).await {
-        return;
+/// The engine notifies a join once. Remember a conflicting join before
+/// preparing any Partition so it can be reconsidered after a restart.
+async fn defer_join(state: &Arc<State>, crawl_id: &RunId, member: String) {
+    match state
+        .commit_known_record(crawl_id, move |record, pending| {
+            if record.map.slots.iter().any(|slot| slot.member == member)
+                || pending.deferred.contains(&member)
+            {
+                return true;
+            }
+            if pending.deferred.len() >= super::MAX_PARTITION_RUN_ENTRIES {
+                return false;
+            }
+            pending.deferred.insert(member);
+            true
+        })
+        .await
+    {
+        Ok((true, _)) => {}
+        Ok((false, _)) => tracing::error!(%crawl_id, "too many deferred Partition additions"),
+        Err(error) => {
+            tracing::error!(%crawl_id, %error, "could not record the deferred Partition addition");
+        }
     }
-    let old_map = record.map;
-    let Some((new_map, new_slot)) = map_with_added_member(
-        &old_map,
-        &record.crawl_id,
-        member.to_owned(),
-        peer_address.to_owned(),
-    ) else {
-        return;
+}
+
+/// The original member could have left or reconnected during a restart.
+async fn resume_join(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    member: &str,
+) -> bool {
+    match peer.member_route(member.to_owned()).await {
+        Ok(Some(route)) => {
+            add_partition(state, peer, crawl_id, member, route.peer_address, true).await
+        }
+        Ok(None) => {
+            let departed = member.to_owned();
+            match state
+                .commit_known_record(crawl_id, move |_, pending| {
+                    pending.deferred.remove(&departed)
+                })
+                .await
+            {
+                Ok((removed, _)) => removed,
+                Err(error) => {
+                    tracing::warn!(%crawl_id, %error, "could not clear a departed member");
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%crawl_id, %error, "could not resolve deferred member");
+            false
+        }
+    }
+}
+
+/// Return true only if this attempt advanced durable state.
+async fn add_partition(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    member: &str,
+    peer_address: String,
+    replay: bool,
+) -> bool {
+    let lock = state.addition_locks.one(crawl_id);
+    let _guard = lock.lock().await;
+    let Some(record) = state.get_known(crawl_id) else {
+        return false;
     };
-    let domains = domains_for_rebalance(state, &ctx.peer, &record.crawl_id, &old_map).await;
+    let Some(params) = state.get_start_params(crawl_id).or(record.start_params) else {
+        return false;
+    };
+    let old_map = record.map;
+    let pending = state.pending_added_handoffs(crawl_id);
+    if replay && !pending.deferred.contains(member) {
+        return false;
+    }
+    let Some((new_map, new_slot)) =
+        map_with_added_member(&old_map, crawl_id, member.to_owned(), peer_address)
+    else {
+        return false;
+    };
+    if pending.conflicts(&old_map, &new_map) {
+        if !replay {
+            defer_join(state, crawl_id, member.to_owned()).await;
+        }
+        return false;
+    }
+    if !any_partition_running(peer, &old_map).await {
+        return false;
+    }
+    let domains = domains_for_rebalance(state, peer, crawl_id, &old_map).await;
     let moves = compute_moves(&old_map, &new_map, &domains);
     let held_for_new: Vec<String> = moves.iter().map(|m| m.domain_key.clone()).collect();
-
     if !prepare_and_start_added_partition(
-        &record.crawl_id,
+        crawl_id,
         &new_map,
         &new_slot,
         &held_for_new,
         &params,
-        ctx,
+        peer,
+        state.clock().unwrap_or_else(Clock::system),
     )
     .await
     {
-        return;
+        return false;
     }
-
-    let transfers: Vec<_> = moves
-        .into_iter()
-        .map(|mv| {
-            (
-                mv.domain_key,
-                PublicationSource {
-                    member: mv.from_member,
-                    drain: Some(mv.from_run_id),
-                },
-            )
-        })
-        .collect();
+    let added = member.to_owned();
     let commit = state
-        .change_assignment(&record.crawl_id, move |current, sources| {
-            current.known_domains.extend(domains);
-            if current.map.map_epoch != old_map.map_epoch {
+        .change_assignment(crawl_id, move |current, sources, deferred| {
+            if current.map.map_epoch != old_map.map_epoch || (replay && !deferred.contains(&added))
+            {
                 return false;
             }
-            for (domain, source) in transfers {
-                sources.entry(domain).or_insert(source);
+            deferred.remove(&added);
+            current.known_domains.extend(domains);
+            for mv in moves {
+                sources.entry(mv.domain_key).or_insert(PublicationSource {
+                    member: mv.from_member,
+                    drain: Some(mv.from_run_id),
+                });
             }
             current.map = new_map;
             true
         })
         .await;
-    let (has_remaining, _) = match commit {
-        Ok((true, _)) => reconcile_added_handoffs_once(state, &ctx.peer, &record.crawl_id).await,
-        other => {
-            // A failed local hold can follow a successful map commit. Never
-            // abort a registered slot, including a concurrent winner (#4512).
-            let registered = state.get_known(&record.crawl_id).filter(|current| {
-                current
-                    .map
-                    .slot_by_run(&new_slot.run_id)
-                    .is_some_and(|slot| slot.member == new_slot.member)
-            });
-            match (other, registered) {
-                (Err(error), Some(_)) => {
-                    tracing::warn!(%error, "could not finish the local hold for the added Partition");
-                    (true, false)
-                }
-                (Ok(_), Some(_)) => return,
-                (failure, None) => {
-                    if let Err(error) = failure {
-                        tracing::error!(%error, "could not commit the added Partition");
-                    }
-                    abort_and_unprepare_orphan_slot(&ctx.peer, &new_slot).await;
-                    return;
-                }
-            }
-        }
-    };
-    if has_remaining {
-        ensure_added_handoff_reconciler(Arc::clone(state), record.crawl_id, ctx);
+    if matches!(commit, Ok((true, _))) {
+        return true;
     }
+    if let Err(error) = commit {
+        tracing::error!(%error, "could not commit the added Partition");
+    }
+    // A failed local hold can follow a successful map commit. Never
+    // abort a registered slot, including a concurrent winner (#4512).
+    if !state.get_known(crawl_id).is_some_and(|current| {
+        current
+            .map
+            .slot_for(&new_slot.run_id, &new_slot.member)
+            .is_some()
+    }) {
+        abort_and_unprepare_orphan_slot(peer, &new_slot).await;
+    }
+    false
 }
 
 async fn any_partition_running(peer: &Arc<dyn GroupPeer>, map: &PartitionMap) -> bool {
@@ -2641,7 +2695,8 @@ async fn prepare_and_start_added_partition(
     new_slot: &PartitionSlot,
     held_for_new: &[String],
     params: &CrawlStartParams,
-    ctx: &GroupMembershipContext,
+    peer: &Arc<dyn GroupPeer>,
+    clock: Clock,
 ) -> bool {
     let prepared = PreparedPartition {
         crawl_id: crawl_id.clone(),
@@ -2655,8 +2710,7 @@ async fn prepare_and_start_added_partition(
         serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
     let mut prepare_response = None;
     for attempt in 0..30_u32 {
-        if let Ok(resp) = ctx
-            .peer
+        if let Ok(resp) = peer
             .call_member_extension(
                 new_slot.member.clone(),
                 new_slot.peer_address.clone(),
@@ -2669,17 +2723,16 @@ async fn prepare_and_start_added_partition(
             break;
         }
         if attempt + 1 < 30 {
-            ctx.clock.sleep(Duration::from_millis(100)).await;
+            clock.sleep(Duration::from_millis(100)).await;
         }
     }
     let Some(prepare_response) = prepare_response else {
-        best_effort_unprepare_slot(&ctx.peer, new_slot).await;
+        best_effort_unprepare_slot(peer, new_slot).await;
         return false;
     };
     let include_marker = prepare_response_supports_marker(&prepare_response);
     let member_params = build_member_start_params(params, &new_slot.run_id, include_marker);
-    let started = ctx
-        .peer
+    let started = peer
         .call_member_rpc(
             new_slot.member.clone(),
             new_slot.peer_address.clone(),
@@ -2689,7 +2742,7 @@ async fn prepare_and_start_added_partition(
         .await
         .is_ok();
     if !started {
-        best_effort_unprepare_slot(&ctx.peer, new_slot).await;
+        best_effort_unprepare_slot(peer, new_slot).await;
     }
     started
 }
@@ -3014,7 +3067,7 @@ async fn reconcile_withdrawn_source_item(
         serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
     )
     .await
-    .is_ok()
+    .is_ok_and(|reply| reply["activated"] == true && reply.get("ok").is_none_or(|ok| ok == true))
 }
 
 type ResolvedAddedKey = (u64, u32, u32, String);
@@ -3116,6 +3169,15 @@ async fn reconcile_added_handoffs_once(
     // publication succeeded and only drains remain.
     if !matches!(peer.is_lead().await, Ok(true)) {
         return (true, false);
+    }
+    // A prior sweep may have finished the only transfer blocking this
+    // member. The next sweep publishes its new assignment before draining.
+    if pending.publication.is_none() {
+        for member in &pending.deferred {
+            if resume_join(state, peer, crawl_id, member).await {
+                return (state.has_pending_added_handoffs(crawl_id), true);
+            }
+        }
     }
     let current_map = record.map;
     let published = pending.publication.is_some();
@@ -3228,8 +3290,20 @@ impl GroupMembershipHook for PartitionMembershipHook {
                         let _ = state.resolve_run_folder(&slot.run_id).await;
                     }
                 }
-                rebalance_crawl_for_added_member(&state, record, &member, &peer_address, &ctx)
-                    .await;
+                let id = record.crawl_id;
+                let added =
+                    add_partition(&state, &ctx.peer, &id, &member, peer_address.clone(), false)
+                        .await;
+                let remaining = if added {
+                    reconcile_added_handoffs_once(&state, &ctx.peer, &id)
+                        .await
+                        .0
+                } else {
+                    state.has_pending_added_handoffs(&id)
+                };
+                if remaining {
+                    ensure_added_handoff_reconciler(Arc::clone(&state), id, &ctx);
+                }
             }
         })
     }

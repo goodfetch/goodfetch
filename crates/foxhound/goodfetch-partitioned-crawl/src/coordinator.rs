@@ -742,7 +742,16 @@ impl DomainHandoffLocks {
     }
 }
 
-type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
+#[derive(Default)]
+struct RunLocks(Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>);
+
+impl RunLocks {
+    fn one(&self, id: &RunId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.0.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(locks.entry(id.clone()).or_default())
+    }
+}
 
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
@@ -770,7 +779,10 @@ struct State {
     /// Per-`source_run_id` async serialization locks for outbound
     /// `DrainDomainsHandler` retries so a repeated `partition.drain_domains`
     /// waits for an in-flight call and observes its recorded phase (#4512).
-    outbound_handoff_locks: OutboundRunLocks,
+    outbound_handoff_locks: RunLocks,
+    /// Two independent admission hooks must not prepare the same next slot.
+    /// This lock is never held when publishing or draining.
+    addition_locks: RunLocks,
     /// Active per-Partition link forwarder handles keyed by Partition Run ID
     /// (#4478).
     active_forwarders: Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>,
@@ -793,7 +805,8 @@ impl State {
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: DomainHandoffLocks::default(),
             resolve_owner_locks: DomainHandoffLocks::default(),
-            outbound_handoff_locks: Mutex::new(BTreeMap::new()),
+            outbound_handoff_locks: RunLocks::default(),
+            addition_locks: RunLocks::default(),
             active_forwarders: Mutex::new(BTreeMap::new()),
             reconcilers: Mutex::new(ReconcilerTable::default()),
             start_token_nonce: AtomicU64::new(0),
@@ -950,16 +963,6 @@ impl State {
                 target.push(entry);
             }
         }
-    }
-
-    fn outbound_handoff_lock(&self, source_run_id: &RunId) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.outbound_handoff_locks.lock();
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        Arc::clone(
-            locks
-                .entry(source_run_id.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
     }
 
     fn outbound_handoff_phase(&self, key: &OutboundHandoffKey) -> Option<OutboundHandoffPhase> {
@@ -1132,6 +1135,21 @@ impl State {
 
     fn is_activated(&self, key: &ActivatedHandoffKey) -> bool {
         self.registry.read().activated_domains.contains(key)
+    }
+
+    // Adoption under a later map can finish the interrupted transfer.
+    // A different source Partition can never confirm it (#4505).
+    fn activated_since(&self, key: &ActivatedHandoffKey) -> bool {
+        let end = ActivatedHandoffKey {
+            map_epoch: u64::MAX,
+            from_partition: u32::MAX,
+            ..key.clone()
+        };
+        self.registry
+            .read()
+            .activated_domains
+            .range(key.clone()..=end)
+            .any(|done| done.from_partition == key.from_partition)
     }
 
     // A publish request identifies the source member but has no Partition
@@ -1851,6 +1869,7 @@ impl State {
         change: impl FnOnce(
             &mut PartitionedCrawlRecord,
             &mut BTreeMap<String, store::PublicationSource>,
+            &mut BTreeSet<String>,
         ) -> R
         + Send
         + 'static,
@@ -1883,7 +1902,7 @@ impl State {
                     .take()
                     .map(|item| item.sources)
                     .unwrap_or_default();
-                let result = change(&mut record, &mut sources);
+                let result = change(&mut record, &mut sources, &mut pending.deferred);
                 if outstanding || record.map.map_epoch != epoch {
                     // An unacknowledged addition cannot have started a drain.
                     // If its target left and the exact source now owns the
@@ -6398,6 +6417,7 @@ mod tests {
         state.cache_rebalance(
             &added_rec.crawl_id,
             PendingRebalance {
+                deferred: BTreeSet::new(),
                 publication: None,
                 domains: vec![DomainMove {
                     domain_key: "alpha.test".to_owned(),

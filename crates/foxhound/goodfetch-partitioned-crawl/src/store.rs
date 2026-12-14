@@ -368,11 +368,25 @@ pub(crate) struct PendingRebalance {
     pub(crate) publication: Option<PendingPublication>,
     /// Keep both original Runs until confirmed. A lost reply can follow activation.
     pub(crate) domains: Vec<DomainMove>,
+    /// Joining members whose slots would move an unconfirmed domain.
+    /// Resolve their current route on the Lead before retrying.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) deferred: BTreeSet<String>,
 }
 
 impl PendingRebalance {
     pub(crate) fn is_empty(&self) -> bool {
-        self.publication.is_none() && self.domains.is_empty()
+        self.publication.is_none() && self.domains.is_empty() && self.deferred.is_empty()
+    }
+
+    /// A prepared receiver cannot hand a domain to a third member until
+    /// the first source confirms. Other domains can move independently.
+    pub(crate) fn conflicts(&self, current: &PartitionMap, next: &PartitionMap) -> bool {
+        self.publication
+            .iter()
+            .flat_map(|item| item.sources.keys())
+            .chain(self.domains.iter().map(|item| &item.domain_key))
+            .any(|domain| current.owner_of(domain).member != next.owner_of(domain).member)
     }
 
     /// The map acknowledgement and the obligation to drain must commit

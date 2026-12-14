@@ -2035,14 +2035,11 @@ async fn reserve_request(
 
 async fn admit_navigation(
     page: &OpenPage,
-    destination: Destination<'_>,
+    url: &str,
     navigator: Navigator,
     charge: Charge,
     context: &CallContext,
 ) -> Result<Option<goodfetch_engine::ledger::Reservation>, CallError> {
-    let Destination::Url(url) = destination else {
-        return Ok(None);
-    };
     match egress::navigation(url, navigator).map_err(|refused| refused.error())? {
         egress::Destination::JavaScript => {
             let document = page_reads::document_url(&CdpPage::of(&page.driver)).await?;
@@ -2054,6 +2051,83 @@ async fn admit_navigation(
         }
         egress::Destination::Network | egress::Destination::Blank | egress::Destination::Local => {
             Ok(None)
+        }
+    }
+}
+
+struct AdmittedDestination {
+    reservation: Option<goodfetch_engine::ledger::Reservation>,
+    going: Option<crate::cdp::Going>,
+}
+
+async fn admit_destination(
+    page: &OpenPage,
+    destination: Destination<'_>,
+    navigator: Navigator,
+    charge: Charge,
+    context: &CallContext,
+    span: &tracing::Span,
+) -> Result<Option<AdmittedDestination>, CallError> {
+    let offset = match destination {
+        Destination::Url(url) => {
+            let reservation = admit_navigation(page, url, navigator, charge, context).await?;
+            return Ok(Some(AdmittedDestination {
+                reservation,
+                going: None,
+            }));
+        }
+        Destination::Reload => 0,
+        Destination::Back => -1,
+        Destination::Forward => 1,
+    };
+    let Some(going) = CdpPage::of(&page.driver).history_entry(offset).await? else {
+        return Ok(None);
+    };
+    span.record("url.origin", goodfetch_engine::log::origin(going.url()));
+    let reservation = admit_navigation(page, going.url(), navigator, charge, context).await?;
+    Ok(Some(AdmittedDestination {
+        reservation,
+        going: Some(going),
+    }))
+}
+
+async fn run_navigation(
+    page: &OpenPage,
+    spent: Duration,
+    destination: Destination<'_>,
+    resolved_going: Option<crate::cdp::Going>,
+    wait_until: WaitUntil,
+    deadline: Option<Deadline>,
+) -> Result<page_navigation::NavigationArrived, CallError> {
+    let driver = page.driver.having_spent(spent).into_owned();
+    match resolved_going {
+        Some(going) => {
+            page.life
+                .call(
+                    PageEvent::Goto,
+                    page_navigation::navigate_going(
+                        &page.owner,
+                        driver,
+                        going,
+                        wait_until,
+                        deadline,
+                    ),
+                )
+                .await
+        }
+        None => {
+            page.life
+                .call(
+                    PageEvent::Goto,
+                    page_navigation::navigate(
+                        &page.owner,
+                        driver,
+                        destination,
+                        wait_until,
+                        deadline,
+                    ),
+                )
+                .await
         }
     }
 }
@@ -2177,15 +2251,14 @@ impl Pages {
             )
             .await?;
         span.record("run_id", page.run.identity.id().as_str());
-        let navigator = Navigator {
-            acting_for_model: context.surface().acts_for_model(),
-            recipe_run: page.run.identity.is_recipe_run(),
-            // No engine serves accounts before area 12's: a person's own
-            // engine serves the program's own code alone (`engine_context::CALLER`).
-            accounts: false,
+        let navigator = context.navigator(&page.run.identity);
+        let Some(AdmittedDestination {
+            reservation: request_reservation,
+            going: resolved_going,
+        }) = admit_destination(&page, destination, navigator, charge, context, &span).await?
+        else {
+            return Ok(Navigated { response: None });
         };
-        let request_reservation =
-            admit_navigation(&page, destination, navigator, charge, context).await?;
         let _files = navigator
             .reads_files()
             .then(|| page.owner.interception().allow_files(navigator));
@@ -2208,19 +2281,15 @@ impl Pages {
             settle_request(&page, request_reservation, true).await;
             return Err(error);
         }
-        let navigated = page
-            .life
-            .call(
-                PageEvent::Goto,
-                page_navigation::navigate(
-                    &page.owner,
-                    page.driver.having_spent(spent).into_owned(),
-                    destination,
-                    wait_until,
-                    deadline,
-                ),
-            )
-            .await;
+        let navigated = run_navigation(
+            &page,
+            spent,
+            destination,
+            resolved_going,
+            wait_until,
+            deadline,
+        )
+        .await;
         settle_request(
             &page,
             request_reservation,

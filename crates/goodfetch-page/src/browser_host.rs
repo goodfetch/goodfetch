@@ -44,6 +44,7 @@ use goodfetch_engine::blocking_off::BLOCKING_OFF_LEARNED_NOTIFICATION;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::egress;
 use goodfetch_engine::events::Events;
 use goodfetch_engine::framing::{Frame, Framer, Incoming, MAX_MESSAGE_BYTES, Received, decode};
 use goodfetch_engine::governor::{HostGovernor, Permit, RunShare};
@@ -101,7 +102,9 @@ use goodfetch_protocol::page::session::{
     RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY, SessionClosed,
 };
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageClosed, SESSION_PAGES};
-use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageId, RUN_NEW_PAGE, SessionId};
+use goodfetch_protocol::page::{
+    BROWSER_HOST_UNREACHABLE, PAGE_GOTO, PageId, RUN_NEW_PAGE, SessionId,
+};
 use goodfetch_protocol::run::{
     EngineStep, HumanPause, PauseOrigin, RUN_FINISH, RUN_START, RunId, RunWarning,
 };
@@ -714,10 +717,15 @@ impl BrowserHostLink {
     }
 
     async fn start_remote_run(self: &Arc<Self>) -> Result<(), CallError> {
-        let start_params = json!({
+        let mut start_params = json!({
             "run_id": self.run_id,
             "settings": self.run_settings,
         });
+        if self.run_identity.is_recipe_run()
+            && let Some(obj) = start_params.as_object_mut()
+        {
+            obj.insert("tags".to_owned(), json!(["goodfetch.recipe:browser-host"]));
+        }
         self.call_raw(RUN_START.name, start_params, CancellationToken::new(), true)
             .await
             .map(drop)
@@ -2618,6 +2626,27 @@ impl RemoteSessions {
             .map(|(link, _)| link.run_id.clone())
     }
 
+    /// Refuses a remote `page.goto` whose URL fails shared-host navigation egress
+    /// before forwarding it over the Browser host link.
+    fn refuse_remote_goto(
+        operation_name: &str,
+        parsed: &Value,
+        context: &CallContext,
+        run_identity: &RunIdentity,
+    ) -> Option<CallError> {
+        if operation_name != PAGE_GOTO.name {
+            return None;
+        }
+        let url = parsed.get("url").and_then(Value::as_str)?;
+        let navigator = egress::Navigator {
+            accounts: true,
+            ..context.navigator(run_identity)
+        };
+        egress::navigation(url, navigator)
+            .err()
+            .map(|refused| refused.error())
+    }
+
     /// Returns a `Guard` that routes any page/Session operation targeting a
     /// Browser host Session over its `BrowserHostLink` as one JSON-RPC message.
     ///
@@ -2652,6 +2681,12 @@ impl RemoteSessions {
             }
             state.translate_outbound(link.link_id, &mut parsed);
             drop(state);
+
+            if let Some(error) =
+                Self::refuse_remote_goto(operation.name, &parsed, context, &link.run_identity)
+            {
+                return Some(Box::pin(std::future::ready(Err(error))));
+            }
 
             let is_streaming = operation.kind == OperationKind::Event;
             let handler = if operation.name == PAGE_ROUTE.name
@@ -4117,12 +4152,20 @@ mod tests {
     }
 
     async fn start_unit_test_run(context: &CallContext) -> Result<RunParts, CallError> {
-        let run_id = RunId::parse("bh-unit-run").expect("invariant: run id");
+        start_unit_test_run_with_tags(context, "bh-unit-run", Tags::default()).await
+    }
+
+    async fn start_unit_test_run_with_tags(
+        context: &CallContext,
+        run_id: &str,
+        tags: Tags,
+    ) -> Result<RunParts, CallError> {
+        let run_id = RunId::parse(run_id).expect("invariant: run id");
         let started = context
             .runs()
             .start(Start {
                 run_id: Some(run_id),
-                tags: Tags::default(),
+                tags,
                 kind: RunKind::Collie,
                 needs: Product::Collie,
                 inputs: BTreeMap::new(),
@@ -4145,13 +4188,41 @@ mod tests {
         Ok(run)
     }
 
-    /// Runs `body` inside a cancellable, settling-guard in-process Engine call
-    /// so unit tests can trigger `$/cancel` on `context` (and optionally stall
-    /// the Client reader until `resume_reads` fires) under `CancelMode::Settle`.
+    fn unit_test_engine(extra: goodfetch_engine::Contribution) -> Engine {
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(extra);
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
+            channel: Channel::CratesIo,
+        };
+        Engine::new(identity, &composition)
+            .expect("invariant: composition")
+            .with_metrics(Metrics::none())
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "unit tests run on the paused test Clock and seeded Entropy (ADR 0059)"
     )]
+    fn unit_test_deps(env: &TestEnv) -> Dependencies {
+        Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        }
+    }
+
+    /// Runs `body` inside a cancellable, settling-guard in-process Engine call
+    /// so unit tests can trigger `$/cancel` on `context` (and optionally stall
+    /// the Client reader until `resume_reads` fires) under `CancelMode::Settle`.
     fn run_with_cancellable_context<F, Fut>(streaming: bool, body: F)
     where
         F: FnOnce(RunParts, CallContext, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) -> Fut
@@ -4210,34 +4281,14 @@ mod tests {
                 Ok(json!({}))
             })
         };
-        let composition = Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(
-                goodfetch_engine::Contribution::new("test")
-                    .with_handler(handler)
-                    .guarded_settling_cancellation(&guard),
-            );
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
-            channel: Channel::CratesIo,
-        };
-        let engine = Engine::new(identity, &composition)
-            .expect("invariant: composition")
-            .with_metrics(Metrics::none());
+        let engine = unit_test_engine(
+            goodfetch_engine::Contribution::new("test")
+                .with_handler(handler)
+                .guarded_settling_cancellation(&guard),
+        );
 
         goodfetch_test_support::runtime().block_on(async {
-            let deps = Dependencies {
-                environment: BTreeMap::new(),
-                keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
-                clock: Clock::paused(env.start_time()),
-                entropy: Entropy::seeded(env.seed()),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-            };
+            let deps = unit_test_deps(&env);
             let (network, dialer) = transport::in_memory();
             let (served, ()) = tokio::join!(
                 engine.run_attached(Network::InMemory(network), deps),
@@ -5141,5 +5192,272 @@ mod tests {
             (pid == "bh-page-2").then(|| (2, "page-1".to_owned()))
         });
         assert_eq!(obj.get("page_id").and_then(Value::as_str), Some("page-1"));
+    }
+
+    async fn capture_remote_run_start(host_link: &Arc<BrowserHostLink>, peer: Connection) -> Value {
+        let (peer_reader, mut peer_writer) = peer.split();
+        let mut peer_lines = BufReader::new(peer_reader).lines();
+        let start_fut = host_link.start_remote_run();
+        let peer_fut = async {
+            let line = peer_lines
+                .next_line()
+                .await
+                .expect("read run.start")
+                .expect("run.start line");
+            let msg: Value = serde_json::from_str(&line).expect("json");
+            let mut reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {}
+            }))
+            .expect("encode reply");
+            reply.push(b'\n');
+            peer_writer.write_all(&reply).await.expect("write reply");
+            peer_writer.flush().await.expect("flush reply");
+            msg
+        };
+        let (started, req) = tokio::join!(start_fut, peer_fut);
+        started.expect("start_remote_run succeeds");
+        req
+    }
+
+    #[test]
+    fn start_remote_run_forwards_recipe_tag_only_for_recipe_runs() {
+        run_with_context(|_run, context| async move {
+            let recipe_tags = Tags::parse(["goodfetch.recipe:unit-test"]).expect("recipe tag");
+            let recipe_run = start_unit_test_run_with_tags(&context, "bh-recipe-run", recipe_tags)
+                .await
+                .expect("start recipe run");
+            let (_remote, recipe_link, peer) =
+                test_link_with_in_memory_peer(HostKind::Hosted, &recipe_run, &context).await;
+            let req = capture_remote_run_start(&recipe_link, peer).await;
+            assert_eq!(req["method"], json!(RUN_START.name));
+            assert_eq!(
+                req["params"]["tags"],
+                json!(["goodfetch.recipe:browser-host"])
+            );
+            recipe_link.shutdown().await;
+            recipe_run.end.end(Ending::Finished(Vec::new())).await;
+
+            // Control: non-recipe run omits tags.
+            let plain_run =
+                start_unit_test_run_with_tags(&context, "bh-plain-run", Tags::default())
+                    .await
+                    .expect("start plain run");
+            let (_remote, plain_link, plain_peer) =
+                test_link_with_in_memory_peer(HostKind::Hosted, &plain_run, &context).await;
+            let plain_req = capture_remote_run_start(&plain_link, plain_peer).await;
+            assert!(
+                plain_req["params"].get("tags").is_none(),
+                "plain run must omit recipe tags: {plain_req}"
+            );
+            plain_link.shutdown().await;
+            plain_run.end.end(Ending::Finished(Vec::new())).await;
+        });
+    }
+
+    type PeerSlot = Arc<StdMutex<Option<(Arc<BrowserHostLink>, Connection)>>>;
+    type RunEndSlot = Arc<StdMutex<Option<goodfetch_engine::runs::RunEnd>>>;
+
+    async fn drive_guard_file_goto_client(
+        dialer: transport::InMemoryDialer,
+        setup_op: &str,
+        hello_params: Value,
+        peer_holder: &PeerSlot,
+        run_end_holder: &RunEndSlot,
+        label: &str,
+    ) {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut rpc = async |id: i64, method: &str, params: Value| -> Value {
+            let mut bytes = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            writer.flush().await.unwrap();
+            let line = lines.next_line().await.unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let hello = rpc(0, "hello", hello_params).await;
+        assert!(hello.get("result").is_some(), "{label}: hello={hello}");
+        let setup = rpc(1, setup_op, json!({})).await;
+        assert!(setup.get("result").is_some(), "{label}: setup={setup}");
+
+        let goto = tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc(
+                2,
+                goodfetch_protocol::page::PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-1", "url": "file:///etc/passwd" }),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{label}: guard forwarded file: goto to peer instead of refusing immediately")
+        });
+        assert_eq!(
+            goto["error"]["data"]["code"],
+            json!("egress_refused"),
+            "{label}: expected egress_refused, got {goto}"
+        );
+        assert_eq!(
+            goto["error"]["data"]["rule"],
+            json!("scheme"),
+            "{label}: expected rule=scheme, got {goto}"
+        );
+
+        // Shut down link and prove zero bytes were sent to the Browser host peer.
+        let (link, peer_conn) = peer_holder.lock().take().expect("peer");
+        link.shutdown().await;
+        let (mut peer_reader, _peer_writer) = peer_conn.split();
+        let mut written = Vec::new();
+        peer_reader
+            .read_to_end(&mut written)
+            .await
+            .expect("read peer");
+        assert!(
+            written.is_empty(),
+            "{label}: refused page.goto must not send over link, got: {}",
+            String::from_utf8_lossy(&written)
+        );
+
+        if let Some(run_end) = run_end_holder.lock().take() {
+            run_end.end(Ending::Finished(Vec::new())).await;
+        }
+        writer.shutdown().await.unwrap();
+    }
+
+    fn assert_guard_refuses_file_goto_without_wire_send(
+        hello_params: Value,
+        tags: Tags,
+        label: &str,
+    ) {
+        static SETUP_OP: Operation = Operation {
+            name: "test.bh_guard_setup",
+            description: "Sets up a remote page on RemoteSessions for guard unit testing.",
+            cancellable: false,
+            ..RUN_START
+        };
+        let env = TestEnv::new();
+        let remote = Arc::new(RemoteSessions::default());
+        let remote_for_setup = Arc::clone(&remote);
+        let peer_holder: PeerSlot = Arc::new(StdMutex::new(None));
+        let peer_for_setup = Arc::clone(&peer_holder);
+        let run_end_holder: RunEndSlot = Arc::new(StdMutex::new(None));
+        let run_end_for_setup = Arc::clone(&run_end_holder);
+
+        let setup_handler = Handler::new(&SETUP_OP, move |_params: Value, context: CallContext| {
+            let remote = Arc::clone(&remote_for_setup);
+            let peer_holder = Arc::clone(&peer_for_setup);
+            let run_end_holder = Arc::clone(&run_end_for_setup);
+            let tags = tags.clone();
+            async move {
+                let run = start_unit_test_run_with_tags(&context, "bh-guard-run", tags).await?;
+                let link = BrowserHostLink::construct(
+                    1,
+                    HostKind::Hosted,
+                    &run,
+                    Map::new(),
+                    context.events().clone(),
+                    context.engine().clone(),
+                    Arc::downgrade(&remote),
+                    None,
+                );
+                let (peer_conn, link_conn) = in_memory_pair().await;
+                link.attach_connection(link_conn, Arc::clone(&remote));
+                remote.lock_state().pages.insert(
+                    PageId("bh-page-1".to_owned()),
+                    (Arc::clone(&link), PageId("remote-page-1".to_owned())),
+                );
+                *peer_holder.lock() = Some((link, peer_conn));
+                *run_end_holder.lock() = Some(run.end);
+                Ok(json!({}))
+            }
+        });
+        let dummy_goto = Handler::new::<Value, Value, _, _>(
+            &goodfetch_protocol::page::PAGE_GOTO,
+            |_params: Value, _context: CallContext| async {
+                panic!("guard must handle remote page.goto without falling through")
+            },
+        );
+        let guard = remote.guard();
+        let engine = unit_test_engine(
+            goodfetch_engine::Contribution::new("test")
+                .with_handler(setup_handler)
+                .with_handler(dummy_goto)
+                .guarded_settling_cancellation(&guard),
+        );
+
+        goodfetch_test_support::runtime().block_on(async {
+            let deps = unit_test_deps(&env);
+            let (network, dialer) = transport::in_memory();
+            let (served, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                drive_guard_file_goto_client(
+                    dialer,
+                    SETUP_OP.name,
+                    hello_params,
+                    &peer_holder,
+                    &run_end_holder,
+                    label,
+                )
+            );
+            served.unwrap();
+        });
+    }
+
+    #[test]
+    fn guard_refuses_file_goto_for_recipe_model_and_cloud_gateway_without_sending() {
+        let version = goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string();
+        // 1) Recipe run on local SDK surface.
+        assert_guard_refuses_file_goto_without_wire_send(
+            json!({
+                "protocol_version": version,
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+            Tags::parse(["goodfetch.recipe:unit-test"]).expect("recipe tag"),
+            "recipe",
+        );
+        // 2) Model client (MCP surface).
+        assert_guard_refuses_file_goto_without_wire_send(
+            json!({
+                "protocol_version": version,
+                "surface": "mcp",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+            Tags::default(),
+            "model",
+        );
+        // 3) Cloud gateway (shared host).
+        assert_guard_refuses_file_goto_without_wire_send(
+            json!({
+                "protocol_version": version,
+                "surface": "cloud",
+                "client_surface": "sdk_python",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+            Tags::default(),
+            "cloud_gateway",
+        );
+        // 4) Plain local SDK run targeting any remote Browser host (including LowerMinor hosts).
+        assert_guard_refuses_file_goto_without_wire_send(
+            json!({
+                "protocol_version": version,
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+            Tags::default(),
+            "plain_local_sdk",
+        );
     }
 }

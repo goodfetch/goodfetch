@@ -4,10 +4,14 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use goodfetch_engine::endpoint::Authorities;
-use serde_json::json;
+use rstest::rstest;
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-use super::{CommandDecision, classify_command, validate_handshake};
+use super::{
+    CommandDecision, classify_command, refused_history_entry, shared_host_url_allowed,
+    validate_handshake,
+};
 
 fn loopback() -> Authorities {
     Authorities::loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43210))
@@ -300,6 +304,298 @@ fn command_classification_enforces_adr_0089_table() {
             true
         ),
         CommandDecision::Pass
+    );
+}
+
+#[rstest]
+#[case::file("file:///etc/passwd")]
+#[case::tab_smuggled_file("fi\tle:///etc/passwd")]
+#[case::chrome("chrome://version")]
+#[case::view_source_file("view-source:file:///etc/passwd")]
+#[case::data("data:text/html,hi")]
+#[case::ftp("ftp://example.test/file")]
+fn shared_host_command_classification_blocks_non_http_and_smuggled_urls(#[case] bad_url: &str) {
+    let ctx = "ctx-1";
+    assert!(
+        !shared_host_url_allowed(bad_url),
+        "shared_host_url_allowed must reject {bad_url:?}"
+    );
+    assert!(
+        matches!(
+            classify_command(
+                "Page.navigate",
+                Some("s1"),
+                &json!({ "url": bad_url }),
+                ctx,
+                true
+            ),
+            CommandDecision::Refuse(_)
+        ),
+        "Page.navigate must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        matches!(
+            classify_command(
+                "Fetch.continueRequest",
+                Some("s1"),
+                &json!({ "requestId": "r1", "url": bad_url }),
+                ctx,
+                true
+            ),
+            CommandDecision::Refuse(_)
+        ),
+        "Fetch.continueRequest must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        matches!(
+            classify_command(
+                "Network.loadNetworkResource",
+                Some("s1"),
+                &json!({ "url": bad_url }),
+                ctx,
+                true
+            ),
+            CommandDecision::Refuse(_)
+        ),
+        "Network.loadNetworkResource must refuse {bad_url:?} under shared_host"
+    );
+}
+
+#[rstest]
+#[case::missing(json!({}))]
+#[case::null_url(json!({ "url": null }))]
+#[case::numeric_url(json!({ "url": 42 }))]
+fn shared_host_navigate_and_load_resource_fail_closed_on_missing_or_non_string_url(
+    #[case] params: Value,
+) {
+    let ctx = "ctx-1";
+    assert!(!shared_host_url_allowed(""));
+    assert!(matches!(
+        classify_command("Page.navigate", Some("s1"), &params, ctx, true),
+        CommandDecision::Refuse(_)
+    ));
+    assert!(matches!(
+        classify_command(
+            "Network.loadNetworkResource",
+            Some("s1"),
+            &params,
+            ctx,
+            true
+        ),
+        CommandDecision::Refuse(_)
+    ));
+}
+
+#[test]
+fn shared_host_fetch_continue_request_handles_optional_and_non_string_urls() {
+    let ctx = "ctx-1";
+    assert_eq!(
+        classify_command(
+            "Fetch.continueRequest",
+            Some("s1"),
+            &json!({ "requestId": "r1" }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass
+    );
+    assert_eq!(
+        classify_command(
+            "Fetch.continueRequest",
+            Some("s1"),
+            &json!({ "requestId": "r1", "url": "https://example.test/ok" }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass
+    );
+    assert!(matches!(
+        classify_command(
+            "Fetch.continueRequest",
+            Some("s1"),
+            &json!({ "requestId": "r1", "url": null }),
+            ctx,
+            true
+        ),
+        CommandDecision::Refuse(_)
+    ));
+}
+
+#[rstest]
+#[case::omitted(json!({}))]
+#[case::empty(json!({ "url": "" }))]
+#[case::about_blank(json!({ "url": "about:blank" }))]
+#[case::https(json!({ "url": "https://example.test/" }))]
+fn shared_host_create_target_allows_safe_urls(#[case] allowed: Value) {
+    assert_eq!(
+        classify_command("Target.createTarget", None, &allowed, "ctx-1", true),
+        CommandDecision::HandleTargets,
+        "Target.createTarget should allow {allowed}"
+    );
+}
+
+#[rstest]
+#[case::chrome(json!({ "url": "chrome://settings" }))]
+#[case::tab_smuggled_file(json!({ "url": "fi\tle:///etc/passwd" }))]
+#[case::view_source_file(json!({ "url": "view-source:file:///etc/passwd" }))]
+#[case::null_url(json!({ "url": null }))]
+#[case::numeric_url(json!({ "url": 123 }))]
+fn shared_host_create_target_refuses_disallowed_or_non_string_urls(#[case] refused: Value) {
+    assert!(
+        matches!(
+            classify_command("Target.createTarget", None, &refused, "ctx-1", true),
+            CommandDecision::Refuse(_)
+        ),
+        "Target.createTarget must refuse {refused} under shared_host"
+    );
+}
+
+#[rstest]
+#[case::http("http://example.test/")]
+#[case::https("https://example.test/page")]
+#[case::about_blank("about:blank")]
+#[case::javascript("javascript:void(0)")]
+fn shared_host_allows_expected_navigation_schemes(#[case] ok_url: &str) {
+    let ctx = "ctx-1";
+    assert!(
+        shared_host_url_allowed(ok_url),
+        "shared_host_url_allowed should allow {ok_url}"
+    );
+    assert_eq!(
+        classify_command(
+            "Page.navigate",
+            Some("s1"),
+            &json!({ "url": ok_url }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass,
+        "Page.navigate should allow {ok_url}"
+    );
+    assert_eq!(
+        classify_command(
+            "Network.loadNetworkResource",
+            Some("s1"),
+            &json!({ "url": ok_url }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass,
+        "Network.loadNetworkResource should allow {ok_url}"
+    );
+}
+
+#[rstest]
+#[case::reload("Page.reload")]
+#[case::navigate_to_history_entry("Page.navigateToHistoryEntry")]
+fn shared_host_classifies_history_commands_by_host_and_level(#[case] method: &str) {
+    let ctx = "ctx-1";
+    assert_eq!(
+        classify_command(method, Some("s1"), &json!({}), ctx, true),
+        CommandDecision::CheckHistory,
+        "{method} must require CheckHistory under shared_host"
+    );
+    assert_eq!(
+        classify_command(method, Some("s1"), &json!({}), ctx, false),
+        CommandDecision::Pass,
+        "{method} should Pass when not shared_host"
+    );
+    assert!(matches!(
+        classify_command(method, None, &json!({}), ctx, true),
+        CommandDecision::Refuse(_)
+    ));
+}
+
+#[test]
+fn refused_history_entry_enforces_shared_host_scheme_and_fails_closed() {
+    let history = json!({
+        "currentIndex": 1,
+        "entries": [
+            { "id": 10, "url": "https://example.test/start" },
+            { "id": 11, "url": "file:///etc/passwd" },
+            { "id": 12, "url": "chrome://version" }
+        ]
+    });
+
+    // Page.reload checks entries[currentIndex].url.
+    assert!(refused_history_entry("Page.reload", &json!({}), &history).is_some());
+    let https_current = json!({
+        "currentIndex": 0,
+        "entries": history["entries"]
+    });
+    assert_eq!(
+        refused_history_entry("Page.reload", &json!({}), &https_current),
+        None
+    );
+
+    // Page.navigateToHistoryEntry checks matching entryId.
+    assert_eq!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": 10 }),
+            &history
+        ),
+        None
+    );
+    assert!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": 11 }),
+            &history
+        )
+        .is_some()
+    );
+    assert!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": 12 }),
+            &history
+        )
+        .is_some()
+    );
+
+    // Fail-closed cases: missing entries, out-of-range index, missing/non-int/unmatched entryId.
+    assert!(refused_history_entry("Page.reload", &json!({}), &json!({})).is_some());
+    assert!(
+        refused_history_entry(
+            "Page.reload",
+            &json!({}),
+            &json!({ "currentIndex": 99, "entries": [] })
+        )
+        .is_some()
+    );
+    assert!(
+        refused_history_entry(
+            "Page.reload",
+            &json!({}),
+            &json!({ "currentIndex": -1, "entries": history["entries"] })
+        )
+        .is_some()
+    );
+    assert!(refused_history_entry("Page.navigateToHistoryEntry", &json!({}), &history).is_some());
+    assert!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": "10" }),
+            &history
+        )
+        .is_some()
+    );
+    assert!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": 999 }),
+            &history
+        )
+        .is_some()
+    );
+    assert!(
+        refused_history_entry(
+            "Page.navigateToHistoryEntry",
+            &json!({ "entryId": 10 }),
+            &json!({})
+        )
+        .is_some()
     );
 }
 

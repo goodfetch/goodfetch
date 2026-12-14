@@ -97,13 +97,13 @@ impl CommandTable {
                         );
                     }
                     if shared_host
-                        && params
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_file_url)
+                        && let Some(raw_url) = params.get("url")
+                        && !raw_url
+                            .as_str()
+                            .is_some_and(|url| url.is_empty() || shared_host_url_allowed(url))
                     {
                         return CommandDecision::Refuse(
-                            "file: navigation is refused under shared_host",
+                            "non-HTTP navigation is refused under shared_host",
                         );
                     }
                 }
@@ -118,6 +118,10 @@ impl CommandTable {
                     CommandDecision::Refuse(
                         "browser-level command is not allowed on a Lent page endpoint",
                     )
+                } else if shared_host
+                    && matches!(method, "Page.reload" | "Page.navigateToHistoryEntry")
+                {
+                    CommandDecision::CheckHistory
                 } else {
                     CommandDecision::Pass
                 }
@@ -135,8 +139,18 @@ impl CommandTable {
     }
 }
 
-fn is_file_url(url: &str) -> bool {
-    url.trim_start().to_ascii_lowercase().starts_with("file:")
+/// Whether `url` is an allowed navigation/resource scheme under `shared_host`
+/// (HTTP, HTTPS, `about:blank`, or `javascript:`, judged by the canonical
+/// WHATWG parser in [`goodfetch_engine::egress::navigation`]).
+pub(crate) fn shared_host_url_allowed(url: &str) -> bool {
+    goodfetch_engine::egress::navigation(
+        url,
+        goodfetch_engine::egress::Navigator {
+            accounts: true,
+            ..Default::default()
+        },
+    )
+    .is_ok()
 }
 
 fn shared_host_refusal(method: &str, params: &Value) -> Option<&'static str> {
@@ -150,13 +164,24 @@ fn shared_host_refusal(method: &str, params: &Value) -> Option<&'static str> {
         }
         "DOM.getFileInfo" => Some("reading local file metadata is refused under shared_host"),
         "PWA.launchFilesInApp" => Some("launching local files is refused under shared_host"),
-        "Page.navigate"
-            if params
+        "Page.navigate" => {
+            let allowed = params
                 .get("url")
                 .and_then(Value::as_str)
-                .is_some_and(is_file_url) =>
-        {
-            Some("file: navigation is refused under shared_host")
+                .is_some_and(shared_host_url_allowed);
+            (!allowed).then_some("non-HTTP navigation is refused under shared_host")
+        }
+        "Fetch.continueRequest" => match params.get("url") {
+            None => None,
+            Some(raw_url) if raw_url.as_str().is_some_and(shared_host_url_allowed) => None,
+            Some(_) => Some("continuing a request to a non-HTTP URL is refused under shared_host"),
+        },
+        "Network.loadNetworkResource" => {
+            let allowed = params
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(shared_host_url_allowed);
+            (!allowed).then_some("loading a non-HTTP network resource is refused under shared_host")
         }
         _ => None,
     }

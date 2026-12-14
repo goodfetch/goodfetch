@@ -45,7 +45,7 @@ fn read_provenance(home: &std::path::Path, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-fn connect_lend(url: &str, auth_header: &str) -> Result<WebSocket<TcpStream>, String> {
+pub(crate) fn connect_lend(url: &str, auth_header: &str) -> Result<WebSocket<TcpStream>, String> {
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert(
         "Authorization",
@@ -64,7 +64,7 @@ fn connect_lend(url: &str, auth_header: &str) -> Result<WebSocket<TcpStream>, St
     Ok(ws)
 }
 
-fn cdp_call(
+pub(crate) fn cdp_call(
     ws: &mut WebSocket<TcpStream>,
     id: u64,
     session_id: Option<&str>,
@@ -90,6 +90,31 @@ fn cdp_call(
             return parsed;
         }
     }
+}
+
+pub(crate) fn attach_lent_page_session(ws: &mut WebSocket<TcpStream>, id_base: u64) -> String {
+    let targets = cdp_call(ws, id_base, None, "Target.getTargets", &json!({}));
+    let target_infos = targets["result"]["targetInfos"].as_array().unwrap();
+    let tid = target_infos
+        .iter()
+        .find(|info| info["type"] == json!("page"))
+        .or_else(|| target_infos.first())
+        .expect("visible lent page target")["targetId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let attached = cdp_call(
+        ws,
+        id_base + 1,
+        None,
+        "Target.attachToTarget",
+        &json!({ "targetId": tid, "flatten": true }),
+    );
+    assert!(
+        attached["error"].is_null(),
+        "attachToTarget failed: {attached}"
+    );
+    attached["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
 /// Covers: story:5-105, operation:page.lend, operation:cdp_endpoint.close, error:session_reserved, error:secret_input_refused

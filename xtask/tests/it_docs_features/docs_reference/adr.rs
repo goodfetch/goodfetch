@@ -26,6 +26,7 @@ const SLOT_3_ALLOWLISTED_ADR_0062: &str =
 enum AdrFindingKind {
     MissingStatus,
     InvalidStatus,
+    UnclosedCodeFence,
     BrokenResearchLink,
     BrokenRelativeLink,
 }
@@ -122,10 +123,10 @@ fn is_numbered_adr(file_name: &str) -> bool {
 /// Validates that a canonical `Status:` line appears in the header block
 /// (before the first `## ` heading, outside fenced code blocks).
 fn check_status_header(rel_path: &str, text: &str) -> Option<AdrFinding> {
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<(u8, usize, usize)> = None;
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        if update_fence(line, &mut fence) || fence.is_some() {
+        if update_fence(line, line_no, &mut fence) || fence.is_some() {
             continue;
         }
         let trimmed = line.trim_start();
@@ -180,11 +181,11 @@ fn check_relative_links(
 ) -> Vec<AdrFinding> {
     let parent_dir = file_path.parent().expect("ADR file sits inside docs/adr/");
     let mut findings = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<(u8, usize, usize)> = None;
 
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        if update_fence(line, &mut fence) || fence.is_some() {
+        if update_fence(line, line_no, &mut fence) || fence.is_some() {
             continue;
         }
         let stripped = strip_inline_code(line);
@@ -197,12 +198,22 @@ fn check_relative_links(
         }
     }
 
+    if let Some((_, _, open_line)) = fence {
+        findings.push(AdrFinding {
+            file: rel_path.to_owned(),
+            line: Some(open_line),
+            kind: AdrFindingKind::UnclosedCodeFence,
+            detail: "unclosed fenced code block reaches EOF; trailing links would be skipped"
+                .to_owned(),
+        });
+    }
+
     findings
 }
 
 /// Updates fenced code block state (` ``` ` or ` ~~~ `). Returns `true` when
 /// `line` itself is a fence delimiter line.
-fn update_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+fn update_fence(line: &str, line_no: usize, fence: &mut Option<(u8, usize, usize)>) -> bool {
     let trimmed = line.trim_start();
     let Some(first) = trimmed.bytes().next() else {
         return false;
@@ -220,10 +231,10 @@ fn update_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
             if first == b'`' && trimmed[count..].contains('`') {
                 return false;
             }
-            *fence = Some((first, count));
+            *fence = Some((first, count, line_no));
             true
         }
-        Some((open_char, open_len)) => {
+        Some((open_char, open_len, _)) => {
             if first == open_char && count >= open_len && trimmed[count..].trim().is_empty() {
                 *fence = None;
                 true
@@ -605,4 +616,25 @@ fn valid_relative_links_external_urls_anchors_and_code_blocks_pass_adr_check() {
     let report = check_adr_directory(dir.path(), false);
 
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[rstest]
+#[case::backticks("```markdown")]
+#[case::tildes("~~~")]
+fn unclosed_code_fence_fails_adr_check(#[case] fence_opener: &str) {
+    let dir = TempDir::new().unwrap();
+    write_fixture_file(
+        dir.path(),
+        "docs/adr/0001-sample.md",
+        &format!(
+            "# Sample ADR\n\nStatus: Accepted\n\n{fence_opener}\ncode\n\n[broken](../missing.md)\n"
+        ),
+    );
+
+    let report = check_adr_directory(dir.path(), false);
+
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(report.findings[0].file, "docs/adr/0001-sample.md");
+    assert_eq!(report.findings[0].line, Some(5));
+    assert_eq!(report.findings[0].kind, AdrFindingKind::UnclosedCodeFence);
 }

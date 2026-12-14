@@ -688,3 +688,5 @@ Crawling the Proving ground's 1,000-page site at 16 requests at once, code-free,
 | system calls | 329 (Spider: 12) |
 | configuration files read, whole crawl | 650 |
 | `/proc/meminfo` opened, whole crawl | 177 |
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

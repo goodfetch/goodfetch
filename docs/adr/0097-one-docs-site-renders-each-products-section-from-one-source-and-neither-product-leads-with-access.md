@@ -230,3 +230,5 @@ Decided in [Docs site and positioning of two Products](https://github.com/goodfe
 - **Downstream.**
   - [Apply the product-line decisions to the affected specs and tickets](https://github.com/goodfetch/goodfetch/issues/460) carries this into area 1's and area 11's specs and tickets.
   - [The SDK API of Collie and Foxhound](https://github.com/goodfetch/goodfetch/issues/461) writes the guides' programs from its golden scenarios.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

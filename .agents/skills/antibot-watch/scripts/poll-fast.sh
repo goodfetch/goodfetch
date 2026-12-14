@@ -4,13 +4,16 @@
 set -euo pipefail
 
 ROOT="${GOODFETCH_REPO:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
-WIKI_DIR="${GOODFETCH_ANTIBOT_WIKI:-$ROOT/rnd/research/anti-bot-and-web-access/wiki}"
+WIKI_DIR="${GOODFETCH_ANTIBOT_WIKI:-$ROOT/../research-private/anti-bot-and-web-access/wiki}"
 
 UA="Goodfetch-Watch/1.0 contact@goodfetch.dev"
 
 echo "=== 1. GOODFETCH LOCAL PINS & BASELINES ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
 echo "Wiki dir: $WIKI_DIR"
 echo "Goodfetch repo: $ROOT"
+if [[ ! -d "$WIKI_DIR" ]]; then
+  echo "NOTE: wiki dir not found (clone private goodfetch/research or set GOODFETCH_ANTIBOT_WIKI)"
+fi
 if [[ -f "$WIKI_DIR/README.md" ]]; then
   grep -m1 'Snapshot date:' "$WIKI_DIR/README.md" || true
 fi

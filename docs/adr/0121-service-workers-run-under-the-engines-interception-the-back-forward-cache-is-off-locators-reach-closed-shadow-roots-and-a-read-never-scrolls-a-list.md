@@ -164,3 +164,5 @@ Principles are cited by their IDs in [ADR 0077](0077-the-sdk-api-follows-eight-g
   - The status counts follow.
 - **`TESTING.md`** gains the page state conformance cases. The virtualized-list recipe runs as a docs code sample.
 - **The `prototype/sdk-api` sketch** holds `browser.service_workers` and `fromServiceWorker()` in each language. Its pitfall rows B10, B13, B20 and B21 close as Handled, and its pain row P34 names this answer.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

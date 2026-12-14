@@ -132,3 +132,5 @@ A field of the wrong kind stays ADR 0085's `target_unsupported`.
 - **`GLOSSARY.md`** gains **Secret placeholder**, and **Human pause** covers a step a program asks for.
 - **TESTING.md** gains Sessions, Human pause and secrets cases in every SDK and against the engine, and its Secret canaries cover the new kinds of secret and what a call returns.
 - **The `prototype/sdk-api` sketch** holds these signatures in its `sessions` files for each language; the pain coverage matrix closes P14 and P40 as API and P50 as API, its proxy per page Declined.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

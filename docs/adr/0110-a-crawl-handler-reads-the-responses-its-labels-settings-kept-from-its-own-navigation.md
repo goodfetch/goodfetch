@@ -70,3 +70,5 @@ The scrolling Label keeps `/api/quotes?page=N` and forces the browser, and its h
 - **Area 5 (Site access)** builds the keeping at the engine's interception, its window and its cap. **Area 6 (Collection)** builds the tier rule, `discovered_api`'s answers and the refusal at the Run's start. **Area 11 (Client surfaces)** builds the settings' types, the two members per language and `responses_not_kept`. Each lists this ADR.
 - **ADR 0037's matrix:** network and console events (SA-18) cites this ADR.
 - **The `prototype/sdk-api` sketch** holds the settings and the two members in each language's crawl and settings files, golden scenario 06 reads page 1 with `keptResponse`, and the pain coverage matrix's rows P30 and P49 name them.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

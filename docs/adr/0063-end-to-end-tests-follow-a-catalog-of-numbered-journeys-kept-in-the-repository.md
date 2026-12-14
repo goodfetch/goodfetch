@@ -245,3 +245,5 @@ Pain slugs are written as `row:` because they are rows of ADR 0037's matrix. The
 > Note of 2026-10-22 (spec #326's review, ST-1; agent decision, as built): a `journey` document's facts hold `test_errors`, each error that failed the variant's test outside its steps, checks and tasks (a page error or an accessibility violation found once the body ended, ADR 0068), and the variant is `proved` only when that list is empty. Without it, a Console variant whose test failed at teardown kept a `proved` document. The shared outcome vectors state the rule (`the-test-failed-after-its-checks`), which `goodfetch-protocol`, the TypeScript and the Python helpers pass.
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console, so what this says of the Console ends; the rest stands.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

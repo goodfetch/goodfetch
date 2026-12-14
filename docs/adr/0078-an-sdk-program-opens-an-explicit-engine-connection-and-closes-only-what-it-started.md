@@ -94,3 +94,5 @@ A program reaches Goodfetch through one value it opens and holds: an engine conn
 - **Error codes.** `closed`, and the codes for a connection used after a fork and for a refused detach, join `goodfetch-protocol`'s list; area 11's spec names the last two.
 - **Area 11 (Client surfaces)** builds these rules and lists this ADR. The per-connection log level is a protocol addition its spec makes with area 3's, whose events already class logs as telemetry. Client conformance cases cover the guest rules in every SDK ([TESTING.md](../testing/sdk-and-cli-tests.md#sdks)).
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in `lifecycle` files for each language.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -195,3 +195,5 @@ Each is a Live check of ADR 0064, owned by area 9, with the placement below.
   - vLLM's CPU build;
   - that Claude Code and Codex, so configured, reach no host but the named model hosts.
 - **Spend waits for the owner:** the budget and Δ. Until the budget is approved, only the model-free layers run.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

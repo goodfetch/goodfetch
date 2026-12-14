@@ -63,3 +63,5 @@ The engine fetches each page through one of four tiers: HTTP; a discovered API, 
   > Amended by [ADR 0093](0093-a-crawl-declares-its-labels-and-one-handler-each-and-a-handler-reads-collies-page-on-every-fetch-tier.md): `tier_race` is the setting `fetch.tier_race`.
 - A block can also move a domain to another tier (ADR 0021).
 - The sample comparison also fetches its sample with Filter-list blocking off, and switches blocking off for a route whose results differ beyond what the rules remove (ADR 0047; on `wall_domains`, differences from a Wall's scripts are ignored, ADR 0052), and gets blocking off where a paywall or ad-blocker wall appears only with blocking off, except on a domain in `wall_domains` (ADR 0052). A route whose browser sample showed a consent wall never moves to a tier that skips it, and a forced tier still takes one browser sample for the wall test, which cannot be switched off (ADR 0048).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

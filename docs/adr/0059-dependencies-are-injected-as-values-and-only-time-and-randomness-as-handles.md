@@ -132,3 +132,5 @@ Any test can run beside any other:
   > Amended by [ADR 0062](0062-tests-sit-beside-their-code-and-share-one-test-support-written-once.md): the test `Clock` and seeded `Entropy` are the handles' named constructors, not test-support helpers.
 
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): Windows answering on `127.0.0.x` is not yet tested either, as `TESTING.md` says; it is checked with macOS's `lo0` line by the first ticket that depends on it.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

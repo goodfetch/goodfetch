@@ -87,7 +87,7 @@ export interface TestEngine<C> extends AsyncDisposable {
 
 /** What a Product's kit connects its test engine with, which `partsOf` answers. */
 export interface TestEngineParts {
-  /** The engine's environment map, cleared but for its home, browsers and engine. */
+  /** The engine's private home and runtime, plus the caller's browsers and engine. */
   readonly env: Readonly<Record<string, string>>;
   /** The connection's settings, the test's over the kit's. */
   readonly settings: Settings;
@@ -125,6 +125,11 @@ export function engineEnvironment(
   enginePathVariable: string,
 ): Record<string, string> {
   const environment: Record<string, string> = { [HOME_VARIABLE]: home };
+  // Without a runtime directory the Linux session bus falls back to the
+  // user's socket in /run/user, exposing their keychain even with a cleared env.
+  if (process.platform === "linux") {
+    environment["XDG_RUNTIME_DIR"] = home;
+  }
   const callerHome = homeOf(caller);
   const named = caller[BROWSERS_PATH_VARIABLE];
   if (callerHome !== null) {

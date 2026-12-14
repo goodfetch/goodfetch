@@ -79,10 +79,13 @@ describe("the test engine's environment", () => {
       [ENGINE_PATH]: "/opt/goodfetch-collie",
       GOODFETCH_URL: "ws://127.0.0.1:1",
       PATH: "/usr/bin",
+      XDG_RUNTIME_DIR: "/caller/runtime",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/caller/runtime/bus",
     };
 
     expect(engineEnvironment(caller, "/tmp/test-home", ENGINE_PATH)).toEqual({
       GOODFETCH_HOME: "/tmp/test-home",
+      ...(process.platform === "linux" ? { XDG_RUNTIME_DIR: "/tmp/test-home" } : {}),
       GOODFETCH_BROWSERS_PATH: join("/caller/home", "browsers"),
       [ENGINE_PATH]: "/opt/goodfetch-collie",
     });
@@ -96,6 +99,7 @@ describe("the test engine's environment", () => {
 
     expect(engineEnvironment(caller, "/tmp/test-home", ENGINE_PATH)).toEqual({
       GOODFETCH_HOME: "/tmp/test-home",
+      ...(process.platform === "linux" ? { XDG_RUNTIME_DIR: "/tmp/test-home" } : {}),
       GOODFETCH_BROWSERS_PATH: "/prepared/browsers",
     });
   });

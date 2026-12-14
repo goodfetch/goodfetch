@@ -7,6 +7,7 @@ Rust's unit tests of `goodfetch-collie-client`'s and `goodfetch-collie`'s
 from __future__ import annotations
 
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, TypeVar
 
@@ -113,12 +114,15 @@ def test_the_engine_reads_its_home_and_the_caller_s_browsers_and_engine_alone() 
         ENGINE_PATH: "/opt/goodfetch-collie",
         "GOODFETCH_URL": "ws://127.0.0.1:1",
         "PATH": "/usr/bin",
+        "XDG_RUNTIME_DIR": "/caller/runtime",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/caller/runtime/bus",
     }
 
     environment = testing.engine_environment(caller, "/tmp/test-home", ENGINE_PATH)
 
     assert environment == {
         "GOODFETCH_HOME": "/tmp/test-home",
+        **({"XDG_RUNTIME_DIR": "/tmp/test-home"} if sys.platform == "linux" else {}),
         "GOODFETCH_BROWSERS_PATH": os.path.join("/caller/home", "browsers"),
         ENGINE_PATH: "/opt/goodfetch-collie",
     }
@@ -135,6 +139,7 @@ def test_the_caller_s_browsers_path_takes_the_place_of_its_home_s_cache() -> Non
 
     assert environment == {
         "GOODFETCH_HOME": "/tmp/test-home",
+        **({"XDG_RUNTIME_DIR": "/tmp/test-home"} if sys.platform == "linux" else {}),
         "GOODFETCH_BROWSERS_PATH": "/prepared/browsers",
     }
 

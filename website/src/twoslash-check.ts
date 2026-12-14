@@ -271,6 +271,8 @@ function buildTwoslasher(repoRoot: string, product: ProductRendering): TwoslashI
     vfsRoot: join(repoRoot, "sdks/typescript", product),
     compilerOptions: {
       strict: true,
+      exactOptionalPropertyTypes: true,
+      noUncheckedIndexedAccess: true,
       target: ts6.ScriptTarget.ESNext,
       module: ts6.ModuleKind.ESNext,
       moduleResolution: ts6.ModuleResolutionKind.Bundler,

@@ -683,7 +683,7 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let mut budget_findings = Vec::new();
     // A broken or dropped measurement fails whatever the gating.
     let mut findings = ceilings::not_measured(&ceilings);
-    findings.extend(bundle_ceiling_findings);
+    budget_findings.extend(bundle_ceiling_findings);
     for row in &rows {
         match row_finding(row, gating) {
             Some(RowFinding::Budget(finding)) => budget_findings.push(finding),

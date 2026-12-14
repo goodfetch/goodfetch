@@ -1,5 +1,6 @@
 // Unit tests for website bundle-budget staging (route JS + per-section x
 // version search indexes) and size-limit ceiling + +5 kB delta evaluation.
+import { brotliCompressSync } from "node:zlib";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +8,11 @@ import { describe, expect, test } from "vitest";
 import {
   BUNDLE_DELTA_LIMIT_BYTES,
   evaluateSizeLimitReport,
-  MAX_ROUTE_JS_BROTLI_BYTES,
   prepareWebsiteBudgets,
+  SEARCH_INDEX_DELTA_RATIO,
 } from "./bundle-budgets.ts";
+
+const ROUTE_JS_LIMIT_BYTES = 82 * 1024;
 
 describe("prepareWebsiteBudgets", () => {
   test("selects the heaviest route JS chunk set and heaviest per-section x version search index", () => {
@@ -63,7 +66,7 @@ describe("prepareWebsiteBudgets", () => {
 
       expect(result.worstRoute.route).toBe("/docs/heavy");
       expect(result.worstRoute.files).toEqual(["assets/js/heavy.js"]);
-      expect(result.worstRoute.brotliBytes).toBeLessThan(MAX_ROUTE_JS_BROTLI_BYTES);
+      expect(result.worstRoute.brotliBytes).toBeLessThan(ROUTE_JS_LIMIT_BYTES);
       expect(readFileSync(join(budgetDir, "worst-route.js"), "utf8")).toBe(heavyChunk);
 
       expect(result.worstSearchIndexes.collie.relativePath).toBe("v1/search-index-collie.json");
@@ -105,6 +108,50 @@ describe("prepareWebsiteBudgets", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("measures multi-chunk routes by concatenated Brotli bytes matching worst-route.js", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-concat-"));
+    try {
+      const buildDir = join(dir, "build");
+      const docusaurusDir = join(dir, ".docusaurus");
+      const budgetDir = join(dir, "budget");
+      mkdirSync(join(buildDir, "assets", "js"), { recursive: true });
+      mkdirSync(docusaurusDir, { recursive: true });
+
+      const sharedBody =
+        "export const repeated = 'goodfetch-collie-foxhound-chunk-payload';\n".repeat(60);
+      writeFileSync(join(buildDir, "assets", "js", "a.js"), sharedBody);
+      writeFileSync(join(buildDir, "assets", "js", "b.js"), sharedBody);
+      writeFileSync(join(buildDir, "search-index.json"), JSON.stringify({ docs: ["root"] }));
+      writeFileSync(join(buildDir, "search-index-collie.json"), JSON.stringify({ docs: ["c"] }));
+      writeFileSync(join(buildDir, "search-index-foxhound.json"), JSON.stringify({ docs: ["f"] }));
+
+      writeFileSync(
+        join(docusaurusDir, "client-manifest.json"),
+        JSON.stringify({
+          origins: { rPair: [1, 2] },
+          assets: {
+            "1": { js: [{ file: "assets/js/a.js" }] },
+            "2": { js: [{ file: "assets/js/b.js" }] },
+          },
+        }),
+      );
+      writeFileSync(
+        join(docusaurusDir, "routesChunkNames.json"),
+        JSON.stringify({ "/docs/pair": { content: "rPair" } }),
+      );
+
+      const result = prepareWebsiteBudgets({ buildDir, docusaurusDir, budgetDir });
+      const staged = readFileSync(join(budgetDir, "worst-route.js"));
+      const individualSum = brotliCompressSync(Buffer.from(sharedBody)).length * 2;
+      const concatenatedSize = brotliCompressSync(staged).length;
+
+      expect(concatenatedSize).toBeLessThan(individualSum);
+      expect(result.worstRoute.brotliBytes).toBe(concatenatedSize);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("evaluateSizeLimitReport", () => {
@@ -121,8 +168,8 @@ describe("evaluateSizeLimitReport", () => {
     const head = [
       {
         name: "website-route-js",
-        size: MAX_ROUTE_JS_BROTLI_BYTES + 100,
-        sizeLimit: MAX_ROUTE_JS_BROTLI_BYTES,
+        size: ROUTE_JS_LIMIT_BYTES + 100,
+        sizeLimit: ROUTE_JS_LIMIT_BYTES,
         passed: false,
       },
     ];
@@ -134,8 +181,8 @@ describe("evaluateSizeLimitReport", () => {
       {
         name: "website-route-js",
         kind: "ceiling",
-        size: MAX_ROUTE_JS_BROTLI_BYTES + 100,
-        limit: MAX_ROUTE_JS_BROTLI_BYTES,
+        size: ROUTE_JS_LIMIT_BYTES + 100,
+        limit: ROUTE_JS_LIMIT_BYTES,
       },
     ]);
   });
@@ -161,6 +208,36 @@ describe("evaluateSizeLimitReport", () => {
         size: 45_001,
         limit: BUNDLE_DELTA_LIMIT_BYTES,
         baseSize: 40_000,
+      },
+    ]);
+  });
+
+  test("applies relative percentage delta to large search indexes while keeping +5 kB floor on small ones", () => {
+    const base = [
+      { name: "website-search-index-collie", size: 600_000, sizeLimit: 650_000, passed: true },
+      { name: "website-search-index-root", size: 15_000, sizeLimit: 25_000, passed: true },
+    ];
+    // +25 kB on a 600 kB index is 4.17% (< 5% = 30 kB); +4.5 kB on a 15 kB index is under the 5 kB floor.
+    const within = [
+      { name: "website-search-index-collie", size: 625_000, sizeLimit: 650_000, passed: true },
+      { name: "website-search-index-root", size: 19_500, sizeLimit: 25_000, passed: true },
+    ];
+    expect(evaluateSizeLimitReport(within, base)).toEqual({ passed: true, failures: [] });
+
+    // +30,001 B on a 600 kB index exceeds 5% (30,000 B).
+    const over = [
+      { name: "website-search-index-collie", size: 630_001, sizeLimit: 650_000, passed: true },
+      { name: "website-search-index-root", size: 19_500, sizeLimit: 25_000, passed: true },
+    ];
+    const result = evaluateSizeLimitReport(over, base);
+    expect(result.passed).toBe(false);
+    expect(result.failures).toEqual([
+      {
+        name: "website-search-index-collie",
+        kind: "delta",
+        size: 630_001,
+        limit: Math.ceil(600_000 * SEARCH_INDEX_DELTA_RATIO),
+        baseSize: 600_000,
       },
     ]);
   });

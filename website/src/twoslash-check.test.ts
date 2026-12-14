@@ -127,6 +127,32 @@ describe("twoslashCheck", () => {
     expect(py.value).toBe("def f(): pass\n");
   });
 
+  test("enforces exactOptionalPropertyTypes and noUncheckedIndexedAccess", () => {
+    const uncheckedIndex = tsNode(
+      "const items: string[] = ['a'];\nexport const first: string = items[0];\n",
+      "ts",
+      7,
+    );
+    expect(() =>
+      plugin(
+        { type: "root", children: [uncheckedIndex] },
+        { path: `${docsDir}/collie/strict-index.md` },
+      ),
+    ).toThrow(/strict-index\.md:7/);
+
+    const exactOptional = tsNode(
+      "interface Opts { flag?: boolean }\nexport const opts: Opts = { flag: undefined };\n",
+      "ts",
+      11,
+    );
+    expect(() =>
+      plugin(
+        { type: "root", children: [exactOptional] },
+        { path: `${docsDir}/collie/strict-optional.md` },
+      ),
+    ).toThrow(/strict-optional\.md:11/);
+  });
+
   test("checks `{/* names: foxhound */}` blocks on a Collie page against Foxhound packages and strips meta", () => {
     const node = tsNode(
       ['import { Foxhound } from "@goodfetch/foxhound";', "export type F = Foxhound;"].join("\n"),

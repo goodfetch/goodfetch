@@ -511,31 +511,111 @@ fn literal_name_field(expr: &syn::ExprStruct) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
+    use super::super::files::Area;
     use super::*;
 
-    #[test]
-    fn lookup_tables_are_sorted_for_binary_search() {
-        for (name, table) in [
-            ("PURE_NAMESPACE_AREAS", PURE_NAMESPACE_AREAS.as_slice()),
-            (
-                "MIXED_NAMESPACE_FALLBACKS",
-                MIXED_NAMESPACE_FALLBACKS.as_slice(),
-            ),
-            (
-                "PROTOCOL_SUBMODULE_AREAS",
-                PROTOCOL_SUBMODULE_AREAS.as_slice(),
-            ),
-            ("PROTOCOL_MODULE_AREAS", PROTOCOL_MODULE_AREAS.as_slice()),
-            ("COMMAND_GROUP_AREAS", COMMAND_GROUP_AREAS.as_slice()),
-        ] {
-            for pair in table.windows(2) {
-                assert!(
-                    pair[0].0 < pair[1].0,
-                    "{name} is not strictly sorted at `{}` >= `{}`",
-                    pair[0].0,
-                    pair[1].0
-                );
-            }
+    #[rstest]
+    #[case::pure_namespace("PURE_NAMESPACE_AREAS", PURE_NAMESPACE_AREAS.as_slice())]
+    #[case::mixed_fallback("MIXED_NAMESPACE_FALLBACKS", MIXED_NAMESPACE_FALLBACKS.as_slice())]
+    #[case::protocol_submodule("PROTOCOL_SUBMODULE_AREAS", PROTOCOL_SUBMODULE_AREAS.as_slice())]
+    #[case::protocol_module("PROTOCOL_MODULE_AREAS", PROTOCOL_MODULE_AREAS.as_slice())]
+    #[case::command_group("COMMAND_GROUP_AREAS", COMMAND_GROUP_AREAS.as_slice())]
+    fn lookup_tables_are_sorted_for_binary_search(
+        #[case] name: &str,
+        #[case] table: &[(&str, u32)],
+    ) {
+        for pair in table.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "{name} is not strictly sorted at `{}` >= `{}`",
+                pair[0].0,
+                pair[1].0
+            );
         }
+    }
+
+    #[test]
+    fn resolver_derives_kind_namespace_command_and_protocol_module_areas() {
+        let root = tempfile::tempdir().unwrap();
+        let protocol_src = root.path().join(PROTOCOL_SRC);
+        std::fs::create_dir_all(protocol_src.join("tests")).unwrap();
+        std::fs::write(
+            protocol_src.join("schedule.rs"),
+            r#"
+const PAUSED: ErrorCodeDefinition = ErrorCodeDefinition { name: "schedule_paused" };
+
+#[cfg(test)]
+mod tests {
+    const IGNORED: ErrorCodeDefinition = ErrorCodeDefinition { name: "schedule_test_only" };
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            protocol_src.join("tests/ignored.rs"),
+            r#"const IGNORED: ErrorCodeDefinition = ErrorCodeDefinition { name: "schedule_dir_test_only" };"#,
+        )
+        .unwrap();
+
+        let explicit = AreasFile::default();
+        let resolver = AreaResolver::load(root.path(), &explicit).unwrap();
+
+        assert_eq!(resolver.owners(Kind::Sink, "jsonl"), vec![6]);
+        assert_eq!(resolver.owners(Kind::PluginKind, "browser"), vec![7]);
+        assert_eq!(
+            resolver.owners(Kind::Operation, "schedule.create"),
+            vec![10]
+        );
+        assert_eq!(resolver.owners(Kind::Command, "schedule.list"), vec![10]);
+        assert_eq!(resolver.owners(Kind::Error, "schedule_paused"), vec![10]);
+        assert_eq!(
+            resolver.owners(Kind::Error, "schedule_test_only"),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            resolver.owners(Kind::Error, "schedule_dir_test_only"),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            resolver.owners(Kind::Operation, "mystery.ping"),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn explicit_override_replaces_derived_area_and_overlap_still_reports_both() {
+        let root = tempfile::tempdir().unwrap();
+        let single_override = AreasFile {
+            area: vec![Area {
+                number: 12,
+                kind: Kind::Sink,
+                prefix: "jsonl".to_owned(),
+            }],
+        };
+        let resolver = AreaResolver::load(root.path(), &single_override).unwrap();
+        assert_eq!(resolver.owners(Kind::Sink, "jsonl"), vec![12]);
+        assert_eq!(resolver.owners(Kind::Sink, "parquet"), vec![6]);
+
+        let overlapping = AreasFile {
+            area: vec![
+                Area {
+                    number: 12,
+                    kind: Kind::Sink,
+                    prefix: "jsonl".to_owned(),
+                },
+                Area {
+                    number: 11,
+                    kind: Kind::Sink,
+                    prefix: "json".to_owned(),
+                },
+            ],
+        };
+        let overlapping_resolver = AreaResolver::load(root.path(), &overlapping).unwrap();
+        assert_eq!(
+            overlapping_resolver.owners(Kind::Sink, "jsonl"),
+            vec![12, 11]
+        );
     }
 }

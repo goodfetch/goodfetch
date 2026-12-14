@@ -78,6 +78,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     super::open_values::typescript_input(&mut input);
     super::open_values::unknown_members(&mut input, None)?;
     intersections::fields_beside_members_as_intersections(&mut input);
+    mark_experimental_definitions(&mut input, &layer.experimental_types);
     // The header comes first, then the imports, then the generator's
     // output, which has no banner of its own.
     let prefix = if replaced.is_empty() {
@@ -412,6 +413,12 @@ fn operations(layer: &Layer) -> String {
         "\n/** The params and result of each of {product}'s operations. */\nexport interface {product}OperationTypes {{\n"
     );
     for operation in &layer.operations {
+        text.push_str(&doc(
+            "  ",
+            &operation.description,
+            operation.stability,
+            operation.deprecated.as_ref(),
+        ));
         let _ = writeln!(
             text,
             "  {:?}: {{ params: {}; result: {} }};",
@@ -636,7 +643,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
                     if index > 0 {
                         text.push('\n');
                     }
-                    text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+                    text.push_str(&doc("  ", &method.description, kind.stability, None));
                     let _ = writeln!(
                         text,
                         "  {}(request: {}, options: CallOptions): {} | Promise<{}>;",
@@ -1030,10 +1037,16 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
     let mut text = String::new();
     for sub_object in &handle.sub_objects {
         let sub_class = format!("{class}{}", pascal(sub_object.name));
+        let stability = sub_object_stability(sub_object);
+        let summary = format!(
+            "The `{}` of a `{class}` (ADR 0099).",
+            camel(sub_object.name)
+        );
+        text.push('\n');
+        text.push_str(&doc("", &summary, stability, None));
         let _ = write!(
             text,
-            "\n/** The `{}` of a `{class}` (ADR 0099). */\nexport class {sub_class} {{\n  readonly #host: {host};\n\n  /** @internal A `{class}` holds its own; a program never constructs one. */\n  constructor(host: {host}) {{\n    this.#host = host;\n  }}\n",
-            camel(sub_object.name)
+            "export class {sub_class} {{\n  readonly #host: {host};\n\n  /** @internal A `{class}` holds its own; a program never constructs one. */\n  constructor(host: {host}) {{\n    this.#host = host;\n  }}\n",
         );
         for held in &sub_object.members {
             text.push('\n');
@@ -1042,6 +1055,56 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
         text.push_str("}\n");
     }
     Ok(text)
+}
+
+/// A sub-object is Experimental when every operation it groups is Experimental.
+fn sub_object_stability(sub_object: &handles::SubObject<'_>) -> Stability {
+    if !sub_object.members.is_empty()
+        && sub_object
+            .members
+            .iter()
+            .all(|member| member.operation.stability == Stability::Experimental)
+    {
+        Stability::Experimental
+    } else {
+        Stability::Stable
+    }
+}
+
+/// Appends TSDoc's `@experimental` tag to every definition in `input["$defs"]`
+/// that belongs only to Experimental catalog entries (ADRs 0030 and 0099).
+fn mark_experimental_definitions(input: &mut serde_json::Value, experimental: &BTreeSet<String>) {
+    let Some(definitions) = input
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for name in experimental {
+        let Some(object) = definitions
+            .get_mut(name)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        let description = object
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim_end();
+        if description
+            .lines()
+            .any(|line| line.trim() == "@experimental")
+        {
+            continue;
+        }
+        let marked = if description.is_empty() {
+            "@experimental".to_owned()
+        } else {
+            format!("{description}\n\n@experimental")
+        };
+        object.insert("description".to_owned(), serde_json::Value::String(marked));
+    }
 }
 
 /// The methods of `handle` that build a value without a call (ADR 0099).
@@ -1122,11 +1185,17 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&holders::fields(handle, &operation_types));
         for sub_object in &handle.sub_objects {
+            let name = camel(sub_object.name);
+            text.push_str(&doc(
+                "  ",
+                &format!("Its `{name}`."),
+                sub_object_stability(sub_object),
+                None,
+            ));
             let _ = writeln!(
                 text,
-                "  /** Its `{name}`. */\n  readonly {name}: {class}{};",
-                pascal(sub_object.name),
-                name = camel(sub_object.name)
+                "  readonly {name}: {class}{};",
+                pascal(sub_object.name)
             );
         }
         let opened_param = format!(

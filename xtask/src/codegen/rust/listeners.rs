@@ -31,9 +31,10 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result};
 
 use super::super::handles::{Handle, Listened, Listener, Opens};
+use super::super::layer::Stability;
 use super::super::naming;
 use super::index::Index;
-use super::{Twin, comment, doc, field, ident, indent, type_name, warning};
+use super::{Twin, doc, field, ident, indent, type_name, warning};
 
 /// The `# Errors` section of an `events` member.
 const EVENTS_ERRORS: &str = "# Errors\n\nIts stream hands `closed` when its handle or the Connection is closed, the engine's error, such as `page_events_lost`, and `internal` for an event that does not fit its type.";
@@ -59,6 +60,7 @@ pub(super) struct ListenerModel {
     /// The type of that field.
     event_type: String,
     doc: String,
+    stability: Stability,
     warning: Option<String>,
     markers: Vec<Marker>,
     /// The handle's type, such as `Session`, when the engine publishes its
@@ -97,6 +99,8 @@ struct OpenedValue {
     namespace: String,
     /// The property its events name it by, such as `web_socket_id`.
     id: String,
+    /// The semver status of the opening event.
+    stability: Stability,
     /// What it holds of the opening payload.
     fields: Vec<ValueField>,
     /// Its own events, in the catalog's order.
@@ -175,6 +179,7 @@ impl ListenerModel {
                 operation.deprecated.as_ref(),
                 Some(errors),
             ),
+            stability: operation.stability,
             warning: warning(
                 &operation.name,
                 operation.stability,
@@ -310,7 +315,12 @@ fn markers(index: &Index, namespace: &str, listener: &Listener<'_>) -> Result<Ve
                     .as_ref()
                     .map(|opens| opened_value(index, listened, opens))
                     .transpose()?,
-                doc: comment(&listened.description),
+                doc: doc(
+                    &listened.description,
+                    listened.stability,
+                    listened.deprecated.as_ref(),
+                    None,
+                ),
                 warning: warning(
                     &format!("{namespace}.{}", listened.wire),
                     listened.stability,
@@ -334,7 +344,7 @@ fn opened_value(index: &Index, listened: &Listened, opens: &Opens) -> Result<Ope
             Ok(ValueField {
                 ident: found.ident.clone(),
                 ty: found.ty.clone(),
-                doc: comment(description),
+                doc: doc(description, listened.stability, None, None),
             })
         })
         .collect::<Result<_>>()?;
@@ -343,13 +353,25 @@ fn opened_value(index: &Index, listened: &Listened, opens: &Opens) -> Result<Ope
         .iter()
         .map(|own| {
             let event = format!("{}.{}", opens.namespace, own.wire);
+            let variant_stability = if listened.stability == Stability::Experimental
+                || own.stability == Stability::Experimental
+            {
+                Stability::Experimental
+            } else {
+                Stability::Stable
+            };
             Ok(OwnEvent {
                 variant: type_name(&own.wire)?,
                 payload: index
                     .type_path(&own.payload)
                     .with_context(|| format!("the payload of `{event}`"))?,
                 event,
-                doc: comment(&own.description),
+                doc: doc(
+                    &own.description,
+                    variant_stability,
+                    own.deprecated.as_ref(),
+                    None,
+                ),
             })
         })
         .collect::<Result<_>>()?;
@@ -357,6 +379,7 @@ fn opened_value(index: &Index, listened: &Listened, opens: &Opens) -> Result<Ope
         type_name: type_name(&opens.namespace)?,
         namespace: opens.namespace.clone(),
         id: opens.id.clone(),
+        stability: listened.stability,
         fields,
         events,
     })
@@ -383,9 +406,29 @@ fn value_text(value: &OpenedValue, twin: Twin) -> String {
     });
     match twin {
         Twin::Async => {
+            let struct_doc = doc(
+                &format!(
+                    "A `{}` an event opened (ADR 0081): what that event told of it,\nand its own events, which the same call carries.",
+                    value.namespace
+                ),
+                value.stability,
+                None,
+                None,
+            );
+            let events_method_doc = indent(&doc(
+                "Its own events, in order, each once, its close last, after which\nthe stream ends; the stream also ends with the call that opened it.\nDropping the stream passes over the events it has not read, and\nthe call's other streams go on. The call stays lossless: events\nheld unread keep their credits, so once the engine waits on them,\nthe call's other streams wait too.",
+                value.stability,
+                None,
+                None,
+            ));
+            let enum_doc = doc(
+                &format!("An event of a [`{name}`]'s own."),
+                value.stability,
+                None,
+                None,
+            );
             let mut text = format!(
-                "\n/// A `{namespace}` an event opened (ADR 0081): what that event told of it,\n/// and its own events, which the same call carries.\n#[derive(Debug)]\npub struct {name} {{\n{fields}    pub(crate) events: crate::EventStream<{name}Event>,\n}}\n\nimpl {name} {{\n    /// Its own events, in order, each once, its close last, after which\n    /// the stream ends; the stream also ends with the call that opened it.\n    /// Dropping the stream passes over the events it has not read, and\n    /// the call's other streams go on. The call stays lossless: events\n    /// held unread keep their credits, so once the engine waits on them,\n    /// the call's other streams wait too.\n    pub fn events(self) -> crate::EventStream<{name}Event> {{\n        self.events\n    }}\n}}\n\n/// An event of a [`{name}`]'s own.\n#[derive(Clone, Debug, ::serde::Deserialize)]\n#[serde(tag = \"event\", content = \"data\")]\n#[non_exhaustive]\npub enum {name}Event {{\n",
-                namespace = value.namespace,
+                "\n{struct_doc}#[derive(Debug)]\npub struct {name} {{\n{fields}    pub(crate) events: crate::EventStream<{name}Event>,\n}}\n\nimpl {name} {{\n{events_method_doc}    pub fn events(self) -> crate::EventStream<{name}Event> {{\n        self.events\n    }}\n}}\n\n{enum_doc}#[derive(Clone, Debug, ::serde::Deserialize)]\n#[serde(tag = \"event\", content = \"data\")]\n#[non_exhaustive]\npub enum {name}Event {{\n",
             );
             for event in &value.events {
                 let _ = writeln!(
@@ -400,9 +443,25 @@ fn value_text(value: &OpenedValue, twin: Twin) -> String {
             text.push_str("}\n");
             text
         }
-        Twin::Blocking => format!(
-            "\n/// The blocking twin of a [`crate::{name}`], whose own events a blocking\n/// iterator hands.\n#[derive(Debug)]\npub struct {name} {{\n{fields}    events: crate::blocking::EventIter<crate::{name}Event>,\n}}\n\nimpl {name} {{\n    /// The blocking twin of `value`, whose events are read on `runtime`.\n    pub(crate) fn new(value: crate::{name}, runtime: &crate::connection::BlockingRuntime) -> Self {{\n        let crate::{name} {{ {idents}events }} = value;\n        Self {{ {idents}events: crate::blocking::EventIter::new(events, runtime.clone()) }}\n    }}\n\n    /// Its own events, in order, each once, its close last, after which\n    /// the iterator ends; it also ends with the call that opened it.\n    /// Dropping the iterator passes over the events it has not read, and\n    /// the call's other streams go on. The call stays lossless: events\n    /// held unread keep their credits, so once the engine waits on them,\n    /// the call's other streams wait too.\n    pub fn events(self) -> crate::blocking::EventIter<crate::{name}Event> {{\n        self.events\n    }}\n}}\n"
-        ),
+        Twin::Blocking => {
+            let struct_doc = doc(
+                &format!(
+                    "The blocking twin of a [`crate::{name}`], whose own events a blocking\niterator hands."
+                ),
+                value.stability,
+                None,
+                None,
+            );
+            let events_method_doc = indent(&doc(
+                "Its own events, in order, each once, its close last, after which\nthe iterator ends; it also ends with the call that opened it.\nDropping the iterator passes over the events it has not read, and\nthe call's other streams go on. The call stays lossless: events\nheld unread keep their credits, so once the engine waits on them,\nthe call's other streams wait too.",
+                value.stability,
+                None,
+                None,
+            ));
+            format!(
+                "\n{struct_doc}#[derive(Debug)]\npub struct {name} {{\n{fields}    events: crate::blocking::EventIter<crate::{name}Event>,\n}}\n\nimpl {name} {{\n    /// The blocking twin of `value`, whose events are read on `runtime`.\n    pub(crate) fn new(value: crate::{name}, runtime: &crate::connection::BlockingRuntime) -> Self {{\n        let crate::{name} {{ {idents}events }} = value;\n        Self {{ {idents}events: crate::blocking::EventIter::new(events, runtime.clone()) }}\n    }}\n\n{events_method_doc}    pub fn events(self) -> crate::blocking::EventIter<crate::{name}Event> {{\n        self.events\n    }}\n}}\n"
+            )
+        }
     }
 }
 
@@ -517,12 +576,20 @@ impl ListenerModel {
                 "    /// What the event carries.\n    type Data: ::serde::de::DeserializeOwned + Send + 'static;\n",
             )
         };
+        let trait_doc = doc(
+            &format!(
+                "An event a handle's `events` reads by its marker, such as\n[`{}`]; only this module's markers implement it.",
+                self.markers
+                    .first()
+                    .map_or(trait_name.as_str(), |marker| marker.name.as_str())
+            ),
+            self.stability,
+            None,
+            None,
+        );
         let _ = write!(
             text,
-            "\n/// An event a handle's `events` reads by its marker, such as\n/// [`{}`]; only this module's markers implement it.\npub trait {trait_name}: {sealed_bound} + Copy + Send + Sync + 'static {{\n{carries}}}\n",
-            self.markers
-                .first()
-                .map_or(trait_name.as_str(), |marker| marker.name.as_str())
+            "\n{trait_doc}pub trait {trait_name}: {sealed_bound} + Copy + Send + Sync + 'static {{\n{carries}}}\n",
         );
         for marker in &self.markers {
             text.push_str(&self.marker_text(marker));
@@ -546,9 +613,17 @@ impl ListenerModel {
 
     fn write_blocking_impls(&self, text: &mut String) {
         let trait_name = &self.trait_name;
+        let blocking_trait_doc = indent(&doc(
+            &format!(
+                "Blocking face of [`crate::events::{trait_name}`]; only this crate's\nmarkers implement it."
+            ),
+            self.stability,
+            None,
+            None,
+        ));
         let _ = write!(
             text,
-            "\n    /// Blocking face of [`crate::events::{trait_name}`]; only this crate's\n    /// markers implement it.\n    pub trait {trait_name}:\n        crate::events::{trait_name} + sealed::{trait_name}<BlockingBuilt = Self::BlockingData>\n    {{\n        /// What a blocking iterator hands of the event.\n        type BlockingData: Send + 'static;\n    }}\n"
+            "\n{blocking_trait_doc}    pub trait {trait_name}:\n        crate::events::{trait_name} + sealed::{trait_name}<BlockingBuilt = Self::BlockingData>\n    {{\n        /// What a blocking iterator hands of the event.\n        type BlockingData: Send + 'static;\n    }}\n"
         );
         for marker in &self.markers {
             let name = &marker.name;

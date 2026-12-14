@@ -357,3 +357,135 @@ fn removing_a_tracing_target_constant_fails_semver_checks() {
         outcome.stderr
     );
 }
+
+#[test]
+fn a_planted_change_to_a_generated_experimental_rust_item_passes_while_a_stable_one_fails() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        r#"pub fn close() {}
+
+/// A call builder.
+pub struct Call<T, P>(std::marker::PhantomData<(T, P)>);
+
+/// Experimental params.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
+pub struct RunAbortParams;
+
+/// Stable params.
+pub struct DaemonParams;
+
+impl<T> Call<T, RunAbortParams> {
+    /// Whether the abort was forwarded.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn forwarded(self, _forwarded: bool) -> Self {
+        self
+    }
+}
+
+impl<T> Call<T, DaemonParams> {
+    /// Whether to include verbose diagnostics.
+    pub fn verbose(self, _verbose: bool) -> Self {
+        self
+    }
+}
+
+/// Generated event markers.
+pub mod events {
+    /// A console message.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub struct Console;
+
+    /// Browser download progress.
+    pub struct DownloadProgress;
+}
+
+/// Generated plugin handler calls.
+pub mod plugins {
+    /// One incoming `sample_store` SDK handler call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub struct SampleStoreCall;
+
+    impl SampleStoreCall {
+        /// The decoded request payload.
+        ///
+        /// Experimental: outside semver until it is promoted (ADR 0030).
+        pub fn request(&self) -> u32 {
+            0
+        }
+    }
+}
+"#,
+    );
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+
+    // 1. Plant breaking changes on Experimental generated Rust items:
+    //    must pass without announcement.
+    workspace.edit(
+        CLIENT,
+        "    pub fn forwarded(self, _forwarded: bool) -> Self {\n        self\n    }\n",
+        "    pub fn relayed(self, _relayed: u64) -> Self {\n        self\n    }\n",
+    );
+    workspace.edit(
+        CLIENT,
+        "    /// A console message.\n    ///\n    /// Experimental: outside semver until it is promoted (ADR 0030).\n    pub struct Console;\n\n",
+        "",
+    );
+    workspace.edit(
+        CLIENT,
+        "        pub fn request(&self) -> u32 {\n            0\n        }\n",
+        "        pub fn request(&self) -> String {\n            String::new()\n        }\n",
+    );
+
+    let exp_outcome = workspace.xtask(&["semver-checks"]);
+    assert_eq!(
+        exp_outcome.findings(),
+        vec![],
+        "Experimental generated Rust item changes must pass:\n{}\n{}",
+        exp_outcome.stdout,
+        exp_outcome.stderr
+    );
+    assert_eq!(exp_outcome.code, 0);
+
+    // 2. Plant breaking changes on Stable generated Rust items:
+    //    must fail as unannounced breaks.
+    workspace.edit(
+        CLIENT,
+        "    pub fn verbose(self, _verbose: bool) -> Self {\n        self\n    }\n",
+        "",
+    );
+    workspace.edit(
+        CLIENT,
+        "    /// Browser download progress.\n    pub struct DownloadProgress;\n",
+        "",
+    );
+
+    let stable_outcome = workspace.xtask(&["semver-checks"]);
+    assert_eq!(
+        stable_outcome.code, 1,
+        "Stable generated Rust item changes must fail:\n{}\n{}",
+        stable_outcome.stdout, stable_outcome.stderr
+    );
+    assert!(
+        stable_outcome.findings().contains(&finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client inherent_method_missing"
+        )),
+        "{:?}",
+        stable_outcome.findings()
+    );
+    assert!(
+        stable_outcome.findings().contains(&finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client struct_missing"
+        )),
+        "{:?}",
+        stable_outcome.findings()
+    );
+}

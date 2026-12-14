@@ -75,7 +75,7 @@ impl Class {
 pub(super) type Deprecation = goodfetch_protocol::catalog::Deprecation<String>;
 
 /// A reference to a type of the bundle, `{"$ref": "#/$defs/<name>"}`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "Reference")]
 pub(super) struct TypeName(pub(super) String);
 
@@ -97,7 +97,7 @@ impl TryFrom<Reference> for TypeName {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct Operation {
     pub(super) name: String,
     pub(super) product: Product,
@@ -130,7 +130,7 @@ impl Operation {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct Event {
     pub(super) name: String,
     pub(super) product: Product,
@@ -161,7 +161,7 @@ struct ProtocolFailure {
     group: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct ErrorCode {
     pub(super) name: String,
     pub(super) product: Product,
@@ -215,24 +215,32 @@ impl ErrorCode {
 
 /// A request the engine sends a program's handler, such as
 /// `crawl_request.handle`: only the types it takes, which the layer defines.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct HandlerRequest {
     product: Product,
     params: TypeName,
     result: TypeName,
+    #[serde(default = "default_stable")]
+    stability: Stability,
+}
+
+fn default_stable() -> Stability {
+    Stability::Stable
 }
 
 /// What a kind of Run adds to an entry every Run's answer shares, such as a
 /// crawl's parts of `run.progress` (ADR 0102): only the type it takes,
 /// which its Product's layer defines.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct KindPart {
+    #[serde(default)]
+    name: String,
     product: Product,
     #[serde(rename = "type")]
     part: TypeName,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct PluginMethod {
     pub(super) name: String,
     pub(super) description: String,
@@ -246,7 +254,7 @@ pub(super) enum PluginKindShape<'a> {
     Multi(&'a [PluginMethod]),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct PluginKind {
     pub(super) name: String,
     pub(super) product: Product,
@@ -489,6 +497,9 @@ pub(super) struct Layer {
     pub(super) shared_types: Vec<SharedType>,
     /// The types this layer defines.
     pub(super) definitions: Map<String, Value>,
+    /// The subset of `definitions` reached only by Experimental catalog
+    /// entries across both Products (ADRs 0030 and 0099).
+    pub(super) experimental_types: BTreeSet<String>,
     /// The types this layer's entries take from Collie's client package.
     pub(super) collie_types: BTreeSet<String>,
     /// The definitions of `collie_types`, which say where they hold points
@@ -528,7 +539,15 @@ impl Layer {
         without_meta(&mut collie.definitions);
         match product {
             Product::Collie => {
-                let mut definitions = collie.definitions;
+                let mut foxhound_projection = if foxhound.is_null() {
+                    None
+                } else {
+                    let mut parsed: Projection = Projection::deserialize(foxhound)
+                        .context("reading Foxhound's projection")?;
+                    without_meta(&mut parsed.definitions);
+                    Some(parsed)
+                };
+                let mut definitions = collie.definitions.clone();
                 let bundle_definitions = bundle
                     .get("$defs")
                     .and_then(Value::as_object)
@@ -542,6 +561,13 @@ impl Layer {
                 )?;
                 shared_values::with_own_values(&mut definitions, &collie.shared_type_values);
                 definitions.sort_keys();
+                let experimental_types = experimental_types(
+                    bundle,
+                    &collie,
+                    foxhound_projection.as_ref(),
+                    &definitions,
+                )?;
+                drop(foxhound_projection.take());
                 let shared_types = shared_types(&collie.shared_type_values, |_| true, |_| false);
                 for group in &mut collie.error_groups {
                     group.exit_code = collie
@@ -566,44 +592,56 @@ impl Layer {
                     plugin_kinds: collie.plugin_kinds,
                     shared_types,
                     definitions,
+                    experimental_types,
                     collie_types: BTreeSet::new(),
                     collie_definitions: Map::new(),
                     setting_defaults: setting_defaults(&collie.settings),
                     settings: collie.settings,
                 })
             }
-            Product::Foxhound => Self::foxhound(&collie, foxhound, product_version),
+            Product::Foxhound => {
+                let mut foxhound_projection: Projection =
+                    Projection::deserialize(foxhound).context("reading Foxhound's projection")?;
+                without_meta(&mut foxhound_projection.definitions);
+                Self::foxhound(bundle, &collie, foxhound_projection, product_version)
+            }
         }
     }
 
     /// Foxhound's layer: its own entries, and the types they reach that
     /// Collie's projection does not define, those it does taken from
     /// Collie's client package.
-    fn foxhound(collie: &Projection, foxhound: &Value, product_version: &str) -> Result<Self> {
-        let mut all: Projection =
-            Projection::deserialize(foxhound).context("reading Foxhound's projection")?;
-        without_meta(&mut all.definitions);
+    fn foxhound(
+        bundle: &Value,
+        collie: &Projection,
+        mut all: Projection,
+        product_version: &str,
+    ) -> Result<Self> {
         let own = |entry_product: Product| entry_product == Product::Foxhound;
         let operations: Vec<Operation> = all
             .operations
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product) && entry.offered())
+            .cloned()
             .collect();
         let events: Vec<Event> = all
             .events
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product))
+            .cloned()
             .collect();
         let error_codes: Vec<ErrorCode> = all
             .error_codes
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product))
+            .cloned()
             .collect();
         lifted_fields::without_lifted_fields(&mut all.definitions, details_types(&error_codes))?;
         let plugin_kinds: Vec<PluginKind> = all
             .plugin_kinds
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product))
+            .cloned()
             .collect();
         let shared_types = shared_types(&all.shared_type_values, own, |name| {
             collie
@@ -613,13 +651,15 @@ impl Layer {
         });
         let handler_requests: Vec<HandlerRequest> = all
             .handler_requests
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product))
+            .cloned()
             .collect();
         let kind_parts: Vec<KindPart> = all
             .kind_parts
-            .into_iter()
+            .iter()
             .filter(|entry| own(entry.product))
+            .cloned()
             .collect();
         let roots = roots(
             &operations,
@@ -646,6 +686,19 @@ impl Layer {
             reached.into_keys().partition(|name| {
                 collie.definitions.contains_key(name) && !extended_unions.contains(name)
             });
+        let collie_definitions: Map<String, Value> = all
+            .definitions
+            .iter()
+            .filter(|(name, _)| collie_types.contains(*name))
+            .map(|(name, schema)| (name.clone(), schema.clone()))
+            .collect();
+        let definitions: Map<String, Value> = all
+            .definitions
+            .iter()
+            .filter(|(name, _)| own_types.contains(*name))
+            .map(|(name, schema)| (name.clone(), schema.clone()))
+            .collect();
+        let experimental_types = experimental_types(bundle, collie, Some(&all), &definitions)?;
         Ok(Self {
             product: Product::Foxhound,
             protocol_version: all.protocol_version,
@@ -657,17 +710,9 @@ impl Layer {
             error_codes,
             plugin_kinds,
             shared_types,
-            collie_definitions: all
-                .definitions
-                .iter()
-                .filter(|(name, _)| collie_types.contains(*name))
-                .map(|(name, schema)| (name.clone(), schema.clone()))
-                .collect(),
-            definitions: all
-                .definitions
-                .into_iter()
-                .filter(|(name, _)| own_types.contains(name))
-                .collect(),
+            collie_definitions,
+            definitions,
+            experimental_types,
             collie_types,
             setting_defaults: setting_defaults(&all.settings),
             settings: all.settings,
@@ -713,6 +758,12 @@ impl Layer {
     /// layer's.
     pub(super) fn is_collie_type(&self, name: &str) -> bool {
         self.collie_types.contains(name)
+    }
+
+    /// Whether `name` is reached only by Experimental catalog entries across
+    /// both Products (ADRs 0030 and 0099).
+    pub(super) fn is_experimental_type(&self, name: &str) -> bool {
+        self.experimental_types.contains(name)
     }
 
     /// The `$defs` a generator turns into types: this layer's own, with each
@@ -764,6 +815,146 @@ fn details_types(codes: &[ErrorCode]) -> impl Iterator<Item = &str> {
         .iter()
         .filter_map(|code| code.details.as_ref())
         .map(|name| name.0.as_str())
+}
+
+/// The types of `own` that are reached only by Experimental catalog entries
+/// across both Products (ADRs 0030 and 0099): any type reachable from a
+/// stable operation, event, Plugin kind, handler request, Error code details,
+/// stable kind part, connection schema or client-read format in either
+/// Product stays stable.
+fn experimental_types(
+    bundle: &Value,
+    collie: &Projection,
+    foxhound: Option<&Projection>,
+    own: &Map<String, Value>,
+) -> Result<BTreeSet<String>> {
+    let mut all_definitions = Map::new();
+    if let Some(bundle_defs) = bundle.get("$defs").and_then(Value::as_object) {
+        all_definitions.extend(bundle_defs.clone());
+    }
+    all_definitions.extend(collie.definitions.clone());
+    if let Some(foxhound) = foxhound {
+        all_definitions.extend(foxhound.definitions.clone());
+    }
+
+    let projections = std::iter::once(collie).chain(foxhound);
+    let mut entry_stability: BTreeMap<&str, Stability> = BTreeMap::new();
+    for projection in projections.clone() {
+        for operation in &projection.operations {
+            entry_stability
+                .entry(operation.name.as_str())
+                .and_modify(|existing| {
+                    if operation.stability == Stability::Stable {
+                        *existing = Stability::Stable;
+                    }
+                })
+                .or_insert(operation.stability);
+        }
+        for event in &projection.events {
+            entry_stability
+                .entry(event.name.as_str())
+                .and_modify(|existing| {
+                    if event.stability == Stability::Stable {
+                        *existing = Stability::Stable;
+                    }
+                })
+                .or_insert(event.stability);
+        }
+    }
+
+    let reference = |name: &TypeName| serde_json::json!({ "$ref": format!("#/$defs/{}", name.0) });
+    let mut stable_roots = Vec::new();
+    let mut experimental_roots = Vec::new();
+    let push = |stability: Stability,
+                value: Value,
+                stable: &mut Vec<Value>,
+                experimental: &mut Vec<Value>| match stability {
+        Stability::Stable => stable.push(value),
+        Stability::Experimental => experimental.push(value),
+    };
+    for projection in projections {
+        for operation in &projection.operations {
+            push(
+                operation.stability,
+                reference(&operation.params),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+            push(
+                operation.stability,
+                reference(&operation.result),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+        }
+        for event in &projection.events {
+            push(
+                event.stability,
+                reference(&event.payload),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+        }
+        for kind in &projection.plugin_kinds {
+            for type_name in kind.type_names() {
+                push(
+                    kind.stability,
+                    reference(type_name),
+                    &mut stable_roots,
+                    &mut experimental_roots,
+                );
+            }
+        }
+        for request in &projection.handler_requests {
+            push(
+                request.stability,
+                reference(&request.params),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+            push(
+                request.stability,
+                reference(&request.result),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+        }
+        for code in &projection.error_codes {
+            if let Some(details) = &code.details {
+                stable_roots.push(reference(details));
+            }
+        }
+        for part in &projection.kind_parts {
+            let stability = entry_stability
+                .get(part.name.as_str())
+                .copied()
+                .unwrap_or(Stability::Stable);
+            push(
+                stability,
+                reference(&part.part),
+                &mut stable_roots,
+                &mut experimental_roots,
+            );
+        }
+    }
+    if let Some(connection) = bundle.get("connection") {
+        stable_roots.push(connection.clone());
+    }
+    for format_schema in super::projection::client_read_formats(bundle) {
+        stable_roots.push(format_schema.clone());
+    }
+
+    let stable_reached = compat::reached(&Value::Array(stable_roots), &all_definitions)?;
+    let experimental_reached =
+        compat::reached(&Value::Array(experimental_roots), &all_definitions)?;
+    Ok(own
+        .keys()
+        .filter(|name| {
+            experimental_reached.contains_key(name.as_str())
+                && !stable_reached.contains_key(name.as_str())
+        })
+        .cloned()
+        .collect())
 }
 
 /// A value whose `$ref`s are every type the entries name.

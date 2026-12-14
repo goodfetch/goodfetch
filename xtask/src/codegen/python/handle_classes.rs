@@ -946,12 +946,29 @@ fn classes(
     let mut text = String::new();
     text.push_str(&listeners::declarations(layer, handle, mode, imports)?);
     for sub_object in &handle.sub_objects {
+        let stability = if !sub_object.members.is_empty()
+            && sub_object
+                .members
+                .iter()
+                .all(|member| member.operation.stability == Stability::Experimental)
+        {
+            Stability::Experimental
+        } else {
+            Stability::Stable
+        };
         let _ = write!(
             text,
-            "\n\nclass {class}{}:\n    \"\"\"The `{}` of a `{}` (ADR 0099).\"\"\"\n{constructor}",
+            "\n\nclass {class}{}:\n{}{constructor}",
             pascal(sub_object.name),
-            sub_object.name,
-            handle.namespace
+            docstring(
+                "    ",
+                &format!(
+                    "The `{}` of a `{}` (ADR 0099).",
+                    sub_object.name, handle.namespace
+                ),
+                stability,
+                None,
+            ),
         );
         for held in &sub_object.members {
             text.push('\n');
@@ -978,11 +995,22 @@ fn classes(
         );
     }
     for sub_object in &handle.sub_objects {
+        let stability = if !sub_object.members.is_empty()
+            && sub_object
+                .members
+                .iter()
+                .all(|member| member.operation.stability == Stability::Experimental)
+        {
+            Stability::Experimental
+        } else {
+            Stability::Stable
+        };
+        let name = sub_object.name;
         let _ = write!(
             text,
-            "\n    @property\n    def {name}(self) -> {class}{}:\n        \"\"\"Its `{name}`.\"\"\"\n        return self._{name}\n",
-            pascal(sub_object.name),
-            name = sub_object.name
+            "\n    @property\n    def {name}(self) -> {class}{}:\n{}        return self._{name}\n",
+            pascal(name),
+            docstring("        ", &format!("Its `{name}`."), stability, None),
         );
     }
     text.push_str(&holders::members(handle, mode, imports));

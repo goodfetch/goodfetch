@@ -54,10 +54,10 @@ use serde_json::Value;
 
 use super::super::cdp::rustfmt;
 use super::super::handles::Member;
-use super::super::layer::{Layer, Setting};
+use super::super::layer::{Layer, Setting, Stability};
 use super::super::naming::{rust_snake, rust_type};
 use super::super::settings_tree::{Node, SETTINGS, opened_scope, tree};
-use super::{HEADER, Setter, comment};
+use super::{HEADER, Setter, comment, doc};
 
 /// The protocol's type of each shape a key of the crate takes (ADR 0028's
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
@@ -227,7 +227,8 @@ const TAKEN: [&str; 31] = [
 pub(super) fn setter(
     member: &Member<'_>,
     name: &str,
-    doc: &str,
+    description: &str,
+    stability: Stability,
     owner: &str,
 ) -> Result<Option<Setter>> {
     let Some(scope) = opened_scope(member).filter(|_| name == SETTINGS) else {
@@ -237,9 +238,14 @@ pub(super) fn setter(
     let variant = rust_type(scope)
         .with_context(|| format!("{owner}: it opens `{scope}`, which names no Rust variant"))?;
     Ok(Some(Setter {
-        doc: comment(&format!(
-            "{doc}\n\nA key of [`crate::settings`] this scope does not set fails the call before it is sent."
-        )),
+        doc: doc(
+            &format!(
+                "{description}\n\nA key of [`crate::settings`] this scope does not set fails the call before it is sent."
+            ),
+            stability,
+            None,
+            None,
+        ),
         declared: "crate::settings::Settings".to_owned(),
         set: SETTINGS.to_owned(),
         scope: Some(variant),

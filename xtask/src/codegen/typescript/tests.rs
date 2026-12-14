@@ -250,3 +250,104 @@ fn excluded_generated_type_files_contain_zero_runtime_declarations() {
         "expected compiled ESM dist entry in collie-client size-limit config"
     );
 }
+
+#[test]
+fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
+    let collie = json!({
+        "protocol_version": "0.1",
+        "operations": [
+            {
+                "name": "daemon.health",
+                "product": "collie",
+                "description": "Reports daemon health.",
+                "class": "read",
+                "kind": "round_trip",
+                "reach": "all_surfaces",
+                "params": { "$ref": "#/$defs/SharedId" },
+                "result": { "$ref": "#/$defs/DaemonHealth" },
+                "cancellable": false,
+                "stability": "stable",
+                "deprecated": null,
+            },
+            {
+                "name": "run.abort",
+                "product": "collie",
+                "description": "Aborts a Run.",
+                "class": "idempotent_write",
+                "kind": "round_trip",
+                "reach": "all_surfaces",
+                "params": { "$ref": "#/$defs/RunAbortParams" },
+                "result": { "$ref": "#/$defs/SharedId" },
+                "cancellable": false,
+                "stability": "experimental",
+                "deprecated": null,
+            }
+        ],
+        "events": [],
+        "error_groups": [],
+        "error_codes": [],
+        "plugin_kinds": [],
+        "$defs": {
+            "SharedId": { "type": "string", "description": "A shared identifier." },
+            "DaemonHealth": { "type": "object", "description": "Daemon health." },
+            "RunAbortParams": {
+                "type": "object",
+                "description": "What `run.abort` takes.",
+                "properties": {
+                    "run_id": { "$ref": "#/$defs/SharedId" },
+                    "reason": { "$ref": "#/$defs/AbortDetail" }
+                }
+            },
+            "AbortDetail": { "type": "string", "description": "Why the Run stopped." }
+        },
+    });
+    let foxhound = json!({
+        "protocol_version": "0.1",
+        "operations": [],
+        "events": [],
+        "error_groups": [],
+        "error_codes": [],
+        "plugin_kinds": [],
+        "$defs": {},
+    });
+    let bundle = json!({ "$defs": {} });
+    let layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, "0.0.0").unwrap();
+
+    let generated = super::generate(&layer).unwrap();
+    let defs = &generated.types.input["$defs"];
+    let desc = |name: &str| defs[name]["description"].as_str().unwrap_or("");
+    assert!(
+        desc("RunAbortParams").contains("@experimental"),
+        "RunAbortParams missing @experimental: {}",
+        desc("RunAbortParams")
+    );
+    assert!(
+        desc("AbortDetail").contains("@experimental"),
+        "nested experimental type AbortDetail missing @experimental: {}",
+        desc("AbortDetail")
+    );
+    assert!(
+        !desc("DaemonHealth").contains("@experimental"),
+        "stable DaemonHealth must not be @experimental: {}",
+        desc("DaemonHealth")
+    );
+    assert!(
+        !desc("SharedId").contains("@experimental"),
+        "shared SharedId must not be @experimental: {}",
+        desc("SharedId")
+    );
+
+    let ops = generated
+        .files
+        .iter()
+        .find_map(|(name, text)| (*name == "operations.ts").then_some(text.as_str()))
+        .unwrap();
+    assert!(
+        ops.contains("@experimental\n   */\n  \"run.abort\":"),
+        "CollieOperationTypes missing @experimental on run.abort:\n{ops}"
+    );
+    assert!(
+        !ops.contains("@experimental\n   */\n  \"daemon.health\":"),
+        "CollieOperationTypes must not mark stable daemon.health @experimental:\n{ops}"
+    );
+}

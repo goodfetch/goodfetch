@@ -9,12 +9,27 @@
 
 /// What [`rewrite`] does to a generator's output, part of each output's
 /// recipe so a change here makes the committed files stale.
-pub(crate) const REWRITE: &str =
-    "model-defaults: Field(default_factory=lambda: Model.model_validate({...}))";
+pub(crate) const REWRITE: &str = "model-defaults: Field(default_factory=lambda: Model.model_validate({...})); experimental-root-models: class docstring";
 
 /// `models` with each model-typed field's dict default constructed through
-/// a factory; `None` when it holds none.
+/// a factory, and every Experimental `RootModel` class carrying a class
+/// docstring with [`super::super::EXPERIMENTAL`] so Griffe reads the mark on
+/// the class itself; `None` when nothing changed.
 pub(crate) fn rewrite(models: &str) -> Option<String> {
+    let mut current = models.to_owned();
+    let mut changed = false;
+    if let Some(rewritten) = rewrite_dict_defaults(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    if let Some(rewritten) = mark_experimental_root_models(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
+fn rewrite_dict_defaults(models: &str) -> Option<String> {
     let lines: Vec<&str> = models.split_inclusive('\n').collect();
     let mut out = String::with_capacity(models.len());
     let mut changed = false;
@@ -30,6 +45,82 @@ pub(crate) fn rewrite(models: &str) -> Option<String> {
             None => out.push_str(&statement),
         }
         at = end;
+    }
+    changed.then_some(out)
+}
+
+/// Copies [`super::super::EXPERIMENTAL`] onto the class docstring of every
+/// `RootModel[...]` class whose `root` attribute carries it.
+/// `datamodel-code-generator` places a `RootModel`'s JSON Schema description
+/// on its `root` field rather than the class itself, so without a class
+/// docstring Griffe would see the class as stable when the class is removed
+/// or its `RootModel[...]` base changes (ADR 0030, issue 3607).
+fn mark_experimental_root_models(models: &str) -> Option<String> {
+    let lines: Vec<&str> = models.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(models.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with("class ") {
+            out.push_str(lines[i]);
+            i += 1;
+            continue;
+        }
+        let header_start = i;
+        let mut depth = 0_i32;
+        let mut header_end = i;
+        while header_end < lines.len() {
+            for ch in lines[header_end].chars() {
+                match ch {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth <= 0 && lines[header_end].trim_end().ends_with(':') {
+                break;
+            }
+            header_end += 1;
+        }
+        if header_end >= lines.len() {
+            for line in &lines[header_start..] {
+                out.push_str(line);
+            }
+            break;
+        }
+        let body_start = header_end + 1;
+        let mut body_end = body_start;
+        while body_end < lines.len() {
+            let line = lines[body_end];
+            if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            body_end += 1;
+        }
+        let header_text: String = lines[header_start..=header_end].concat();
+        let is_root_model = header_text.contains("RootModel[");
+        let first_body = lines[body_start..body_end]
+            .iter()
+            .find(|line| !line.trim().is_empty());
+        let has_class_docstring =
+            first_body.is_some_and(|line| line.trim_start().starts_with("\"\"\""));
+        let body_has_experimental = lines[body_start..body_end]
+            .iter()
+            .any(|line| line.trim() == super::super::EXPERIMENTAL);
+        for line in &lines[header_start..=header_end] {
+            out.push_str(line);
+        }
+        if is_root_model && !has_class_docstring && body_has_experimental {
+            out.push_str(&format!(
+                "    \"\"\"{}\"\"\"\n\n",
+                super::super::EXPERIMENTAL
+            ));
+            changed = true;
+        }
+        for line in &lines[body_start..body_end] {
+            out.push_str(line);
+        }
+        i = body_end;
     }
     changed.then_some(out)
 }

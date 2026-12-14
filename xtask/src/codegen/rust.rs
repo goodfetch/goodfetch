@@ -402,6 +402,7 @@ struct BuilderModel {
 struct SubObjectModel {
     ident: String,
     type_name: String,
+    stability: Stability,
     members: Vec<MemberModel>,
 }
 
@@ -472,12 +473,23 @@ impl HandleModel {
                     &mut setters,
                 )?);
             }
+            let stability = if !sub_object.members.is_empty()
+                && sub_object
+                    .members
+                    .iter()
+                    .all(|member| member.operation.stability == Stability::Experimental)
+            {
+                Stability::Experimental
+            } else {
+                Stability::Stable
+            };
             sub_objects.push(SubObjectModel {
                 ident: ident(
                     sub_object.name,
                     &format!("sub-object `{}`", sub_object.name),
                 )?,
                 type_name: format!("{type_name}{}", self::type_name(sub_object.name)?),
+                stability,
                 members: held,
             });
         }
@@ -776,6 +788,11 @@ fn member_model(
     let builds = Builds::of(&member.form);
     let fields = index.fields(params_name)?;
     let schema = layer.definitions.get(params_name);
+    let params_stability = if layer.is_experimental_type(params_name) {
+        Stability::Experimental
+    } else {
+        Stability::Stable
+    };
     let own = setters.entry((builds, params.clone())).or_default();
     for name in parameters
         .named
@@ -792,8 +809,8 @@ fn member_model(
         let description = schema
             .and_then(|schema| schema["properties"][name.as_str()]["description"].as_str())
             .map_or_else(|| format!("Sets `{name}`."), str::to_owned);
-        let made = settings::setter(member, name, &description, &owner)?
-            .unwrap_or_else(|| setter(field, comment(&description)));
+        let made = settings::setter(member, name, &description, params_stability, &owner)?
+            .unwrap_or_else(|| setter(field, doc(&description, params_stability, None, None)));
         own.entry(field.ident.clone()).or_insert(made);
     }
     let answers = match (&member.form, &member.unwrapped) {
@@ -1021,10 +1038,15 @@ impl Module {
         }
         for sub_object in &model.sub_objects {
             self.open(
-                &comment(&format!(
-                    "The `{}` of a `{}` (ADR 0099).",
-                    sub_object.ident, model.namespace
-                )),
+                &doc(
+                    &format!(
+                        "The `{}` of a `{}` (ADR 0099).",
+                        sub_object.ident, model.namespace
+                    ),
+                    sub_object.stability,
+                    None,
+                    None,
+                ),
                 model.namespace,
                 &sub_object.type_name,
                 &model.id,
@@ -1069,8 +1091,16 @@ impl Module {
             };
             let _ = write!(
                 self.body,
-                "\n    /// Its `{}`.\n    #[must_use]\n    pub fn {}(&self) -> {} {{\n        {} {{ {held} }}\n    }}\n",
-                sub_object.ident, sub_object.ident, sub_object.type_name, sub_object.type_name
+                "\n{}    #[must_use]\n    pub fn {}(&self) -> {} {{\n        {} {{ {held} }}\n    }}\n",
+                indent(&doc(
+                    &format!("Its `{}`.", sub_object.ident),
+                    sub_object.stability,
+                    None,
+                    None
+                )),
+                sub_object.ident,
+                sub_object.type_name,
+                sub_object.type_name
             );
         }
         if let Some(held) = &model.holds {

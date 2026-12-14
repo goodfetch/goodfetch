@@ -270,10 +270,20 @@ pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Re
         .collect()
 }
 
+fn read_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<HttpMethod> {
+    HttpMethod::parse(&row.get::<_, String>(column)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 struct PendingWorkItemFallback {
     id: String,
     url: String,
-    method: String,
+    method: HttpMethod,
     body: Option<Vec<u8>>,
     label: String,
 }
@@ -371,7 +381,7 @@ fn find_seen_pending_ids(
                 fallback_rows.push(PendingWorkItemFallback {
                     id,
                     url: row.get(1)?,
-                    method: row.get(2)?,
+                    method: read_http_method(row, 2)?,
                     body: row.get(3)?,
                     label: row.get(4)?,
                 });
@@ -384,7 +394,6 @@ fn find_seen_pending_ids(
         let Ok(parsed_url) = goodfetch_frontier::Url::parse(&row.url) else {
             continue;
         };
-        let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
         let keep_frag = resolve_keeps_fragment(
             connection,
             keeps_fragment,
@@ -394,7 +403,7 @@ fn find_seen_pending_ids(
         let computed = goodfetch_frontier::canonical_identity(
             &parsed_url,
             goodfetch_frontier::Declared {
-                method: &method,
+                method: &row.method,
                 body: row.body.as_deref(),
                 key: None,
                 keeps_fragment: keep_frag,
@@ -424,7 +433,8 @@ fn find_seen_pending_ids(
 ///
 /// # Errors
 ///
-/// SQLite errors while querying or deleting rows.
+/// SQLite errors while querying or deleting rows, including invalid methods
+/// when reconstructing a missing identity.
 pub fn purge_seen_pending_work_items(
     connection: &Connection,
     domain_key: &str,
@@ -511,10 +521,10 @@ pub struct DomainHandoffSnapshot {
 struct PendingHandoffRow {
     id: String,
     url: String,
-    method: String,
+    method: HttpMethod,
     body: Option<Vec<u8>>,
     label: String,
-    depth: i64,
+    depth: u32,
     priority: i64,
     forefront: Option<i64>,
     visited_identity: Option<String>,
@@ -535,7 +545,8 @@ pub enum HandoffSource {
 ///
 /// # Errors
 ///
-/// Returns a database error for unreadable rows or invalid attached JSON.
+/// Returns a database error for unreadable rows, invalid HTTP methods,
+/// out-of-range depths or invalid attached JSON.
 pub fn read_domain_handoff_snapshot(
     connection: &Connection,
     domain_key: &str,
@@ -560,7 +571,7 @@ pub fn read_domain_handoff_snapshot(
             Ok(PendingHandoffRow {
                 id: row.get(0)?,
                 url: row.get(1)?,
-                method: row.get(2)?,
+                method: read_http_method(row, 2)?,
                 body: row.get(3)?,
                 label: row.get(4)?,
                 depth: row.get(5)?,
@@ -578,7 +589,6 @@ pub fn read_domain_handoff_snapshot(
         } else {
             None
         };
-        let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
         let body = row.body.map(HttpBody::new);
         let key = row
             .visited_identity
@@ -589,12 +599,12 @@ pub fn read_domain_handoff_snapshot(
             url: row.url,
             label: row.label,
             payload,
-            method,
+            method: row.method,
             body,
             key,
             priority: row.priority,
             forefront: row.forefront.is_some(),
-            depth: u32::try_from(row.depth).unwrap_or(0),
+            depth: row.depth,
             domain_key: domain_key.to_owned(),
         });
     }

@@ -39,6 +39,7 @@ use goodfetch_protocol::foxhound::report::SitemapReport;
 use goodfetch_test_support::{CrashKind, CrashVfs, TestEnv, after_crash};
 use proptest::prelude::*;
 use proptest::sample::Index;
+use rstest::rstest;
 use rusqlite::Connection;
 
 use super::{Adding, Changed, Failure, TABLES, Unsuccessful};
@@ -1568,6 +1569,75 @@ fn purge_seen_pending_work_items_minimal_schema_checks_all_visited_rows() {
         min_purged.into_iter().collect::<BTreeSet<_>>(),
         BTreeSet::from(["w1".to_owned(), "w2".to_owned(), "w3".to_owned()])
     );
+}
+
+fn pending_handoff_request(method: &str, depth: i64) -> Connection {
+    let (conn, _invariants) = open_handoff_purge_fixture();
+    let mut positions = super::Positions::of(&conn).unwrap();
+    let id = add_pending_for_purge(
+        &conn,
+        &mut positions,
+        (
+            "moving.test",
+            "https://moving.test/item",
+            &HttpMethod::get(),
+        ),
+        None,
+        None,
+        None,
+    );
+    conn.execute(
+        "UPDATE work_items SET method = ?1, depth = ?2 WHERE id = ?3",
+        (method, depth, id),
+    )
+    .unwrap();
+    conn
+}
+
+#[rstest]
+#[case::invalid_token("BAD METHOD")]
+#[case::forbidden("TRACE")]
+fn exporting_a_domain_refuses_an_invalid_method(#[case] method: &str) {
+    let conn = pending_handoff_request(method, 1);
+
+    let error = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap_err();
+
+    assert!(matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(_, rusqlite::types::Type::Text, source)
+            if source.is::<goodfetch_protocol::foxhound::frontier::HttpMethodInvalid>()
+    ));
+}
+
+#[rstest]
+#[case::negative(-1)]
+#[case::overflow(4_294_967_296)]
+fn exporting_a_domain_refuses_an_invalid_depth(#[case] depth: i64) {
+    let conn = pending_handoff_request("POST", depth);
+
+    let error = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap_err();
+
+    assert!(matches!(
+        error,
+        rusqlite::Error::IntegralValueOutOfRange(_, value) if value == depth
+    ));
+}
+
+#[test]
+fn a_corrupt_method_cannot_match_a_seen_get_during_handoff() {
+    let conn = pending_handoff_request("BAD METHOD", 1);
+    let seen = ["GET https://moving.test/item".to_owned()];
+
+    let result = crate::partition::purge_seen_pending_work_items(&conn, "moving.test", &seen, None);
+
+    let retained: String = conn
+        .query_row("SELECT method FROM work_items", [], |row| row.get(0))
+        .expect("an unreadable pending request must survive");
+    assert_eq!(retained, "BAD METHOD");
+    assert!(matches!(
+        result,
+        Err(rusqlite::Error::FromSqlConversionFailure(..))
+    ));
 }
 
 #[test]

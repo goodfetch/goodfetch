@@ -62,6 +62,10 @@ struct Exported {
     /// Rust's `#[deprecated]` or Python's `@deprecated`.
     #[serde(default)]
     markers: Vec<String>,
+    /// Non-generated base classes and implemented interfaces on module-level
+    /// type rows (`(module)`).
+    #[serde(default)]
+    bases: Vec<String>,
 }
 
 /// The marker of a member serving a deprecated entry, in every language,

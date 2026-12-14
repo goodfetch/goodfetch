@@ -348,6 +348,7 @@ def row(
     declared: Declared | Library,
     identity: str,
     nodes: list[ast.stmt],
+    bases: list[str] | None = None,
 ) -> dict[str, object]:
     """One exported member, as `exports.rs` reads it, `nodes` its statements."""
     library = isinstance(declared, Library) or is_dunder(member)
@@ -361,6 +362,7 @@ def row(
         "library": library,
         "doc": doc,
         "markers": markers,
+        "bases": bases or [],
     }
 
 
@@ -428,11 +430,20 @@ def exports(sdk: Path) -> list[dict[str, object]]:
                 if isinstance(declared, Declared)
                 else []
             )
-            rows.append(row(module, MODULE, name, declared, identity, nodes))
             if isinstance(declared, Declared) and isinstance(
                 declared.node, ast.ClassDef
             ):
+                bases = list(
+                    dict.fromkeys(
+                        base.name
+                        for base in reader.bases(declared)[1:]
+                        if not base.module.generated and base.name != name
+                    )
+                )
+                rows.append(row(module, MODULE, name, declared, identity, nodes, bases))
                 rows += class_rows(reader, module, name, declared)
+            else:
+                rows.append(row(module, MODULE, name, declared, identity, nodes))
     return rows
 
 

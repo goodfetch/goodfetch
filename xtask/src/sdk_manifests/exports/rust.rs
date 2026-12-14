@@ -442,6 +442,7 @@ impl Crate {
                 library: false,
                 doc: doc.text.clone(),
                 markers: doc.markers.clone(),
+                bases: Vec::new(),
             };
         let mut exported = Vec::new();
         for Reached {

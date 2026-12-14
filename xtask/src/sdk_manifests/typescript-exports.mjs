@@ -64,7 +64,15 @@ try {
           exported.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
         const paths = symbol.declarations.map((declaration) => declaration.path);
         const id = idOf(symbol.declarations);
-        const add = (receiver, member, memberPaths, memberId, documented, library = false) =>
+        const add = (
+          receiver,
+          member,
+          memberPaths,
+          memberId,
+          documented,
+          library = false,
+          memberBases = [],
+        ) =>
           members.push({
             entry,
             receiver,
@@ -74,10 +82,25 @@ try {
             library,
             doc: documented?.getDocumentationComment(checker) ?? "",
             markers: (documented?.getJsDocTags(checker) ?? []).map((tag) => tag.name),
+            bases: memberBases,
           });
-        add(MODULE, exported.name, paths, id, symbol);
         const isClass = (symbol.flags & SymbolFlags.Class) !== 0;
-        if (!isClass && !(symbol.flags & SymbolFlags.Interface)) continue;
+        const isInterface = (symbol.flags & SymbolFlags.Interface) !== 0;
+        const bases = [];
+        if (isClass || isInterface) {
+          for (const declaration of symbol.declarations) {
+            const node = declaration.resolve();
+            for (const clause of node?.heritageClauses ?? []) {
+              for (const type of clause.types ?? []) {
+                const raw = type.expression?.text ?? emitter.printNode(type.expression);
+                const base = raw.split(".").pop();
+                if (base && base !== exported.name && !bases.includes(base)) bases.push(base);
+              }
+            }
+          }
+        }
+        add(MODULE, exported.name, paths, id, symbol, false, bases);
+        if (!isClass && !isInterface) continue;
         const own = [];
         const library = [];
         for (const property of checker.getPropertiesOfType(

@@ -54,7 +54,7 @@ dimension = "Rust module structure"
 rule = "0 module cycles, tangles of a module and its child, struct fields used outside their owner and shallow modules beyond those `ci/deslop-please.allow` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); deslop-please's caps on file length and folder width are not checked ([ADR 0126](docs/adr/0126-each-crate-declares-which-of-its-modules-may-import-which-each-module-names-one-concern-and-a-file-past-1000-lines-states-why.md)'s note of 2026-11-26)"
 checked_by = ["ci/deslop-please.sh", "just deslop-please"]
 checked_by_display = "`ci/deslop-please.sh` (`just deslop-please`)"
-runs_at = "implementer at a spec's end, before `code-review`; the full gate (`just merge <n> --full`), never the quick gate"
+runs_at = "on-demand only (`GOODFETCH_RUN_DESLOP=1`, owner decision of 2026-11-29; never the implementer loop or merge gate)"
 
 [[enforced_check]]
 dimension = "Secrets in commits"
@@ -136,7 +136,7 @@ path = "F1"
 reason = "234.45 bytes allocated per body byte against ADR 0134's 2"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
-removed_by = "#2289 names its ticket or the reason it stays; if it stays, as X1"
+removed_by = "#1932 (owner ceiling/contract decision after #2289 audit; post-T3 allocation follow-ups #5016, #5017)"
 
 [[exception]]
 id = "X20"
@@ -2452,7 +2452,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { text = "reported, then a ceiling from spec #2164's measured figure" }
-today = { value = 705536, note = "(689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024)" }
+today = { value = 689152, note = "(673 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024)" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2531,7 +2531,7 @@ id = "E1.handled_page_wire_share"
 path = "E1"
 family = "B1"
 unit = "handled_page_hundredths"
-metric = "instructions spent on messages, both sides, over a handled page's instructions; reference handler: one `page.read` of twenty fields, one push, one `enqueue_links`; above one tenth, the Rust door goes back to the owner (ADR 0024's note of 2026-11-10), read again once the Rust client crate lands (#1221, ADR 0024's note of 2026-11-17)"
+metric = "instructions spent on messages, both sides, over a handled page's instructions; reference handler: one `page.read` of twenty fields, one push, one `enqueue_links`; above one tenth, the Rust door goes back to the owner (ADR 0024's note of 2026-11-10); `#1221` landed and re-reading against the 10 % threshold is pending owner decision (ADR 0024's amendment of 2026-12-13)"
 tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
@@ -2690,7 +2690,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#1550" }
+today = { not_run_yet = "B1 Effect cell pending; #1550 journal landed" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

@@ -724,6 +724,7 @@ impl Engine {
             Some(RunOwner::Daemon(options.endpoint.clone())),
             options.install.take(),
         );
+        context.set_daemon_flags(options.accounts.is_some(), options.websocket.is_some());
         // A Daemon in a Daemon group serves its peer link again before
         // accepting calls, so its listener and lead-confirmation state are
         // ready at once.

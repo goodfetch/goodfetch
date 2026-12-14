@@ -44,6 +44,7 @@ use crate::call_error::CallError;
 use crate::client::Client;
 use crate::control_state::ControlStateRegistry;
 use crate::controls::{Controls, Recorded};
+use crate::egress;
 use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::live_view::{LiveView, WatchedSessions};
@@ -51,6 +52,7 @@ use crate::log::ConnectionLog;
 use crate::needs_you::NeedsYouSource;
 use crate::politeness::PolitenessTables;
 use crate::product::Identity;
+use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateTables;
 use crate::runs::{
     CleanUpVersions, Driving, ExplainPart, ProgressPart, ReportPart, RunEndObserver, RunParts,
@@ -144,6 +146,8 @@ pub(crate) struct ConnectionContext {
     pub(crate) daemon: Option<Arc<dyn DaemonSide>>,
     /// Whether it reached an Exposed Daemon's address (ADR 0049).
     pub(crate) exposed: bool,
+    /// Whether this Connection serves a Browser host link (ADR 0022).
+    pub(crate) browser_host: bool,
     /// The log events the Connection receives, at the level it asks for.
     pub(crate) log: ConnectionLog,
 }
@@ -227,6 +231,16 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn stop(&self, closing: CallError) -> Answering<'_, DaemonStopping>;
     /// The Daemon's Live view, which its Live view channels watch through.
     fn live_view(&self) -> LiveView;
+    /// Whether this Daemon serves accounts (`accounts.enabled`, ADR 0149).
+    fn serves_accounts(&self) -> bool;
+}
+
+/// The Daemon handle and `exposed` flag installed on [`EngineContext`] while
+/// `daemon::serve` runs so locally dispatched group-forwarded calls see the
+/// real Daemon state (ADRs 0055, 0089 and 0149).
+pub(crate) struct DaemonDispatch {
+    pub(crate) side: Arc<dyn DaemonSide>,
+    pub(crate) exposed: bool,
 }
 
 impl CallContext {
@@ -422,6 +436,38 @@ impl CallContext {
     /// Whether this call is served by a Daemon rather than an Attached engine.
     pub fn is_daemon(&self) -> bool {
         self.connection.daemon.is_some()
+    }
+
+    /// Whether this engine serves accounts: a Daemon started with
+    /// `accounts.enabled` on (ADR 0149). Always `false` on an Attached engine.
+    pub fn serves_accounts(&self) -> bool {
+        self.connection
+            .daemon
+            .as_deref()
+            .is_some_and(DaemonSide::serves_accounts)
+            || self.connection.engine.daemon_serves_accounts()
+    }
+
+    /// Whether this call's engine serves people other than the program's own:
+    /// a Daemon with accounts, an Exposed Daemon, an engine behind Goodfetch
+    /// Cloud's gateway, a Daemon group member, or a Browser host link (ADRs
+    /// 0022, 0056, 0089, 0149).
+    pub fn is_shared_host(&self) -> bool {
+        self.serves_accounts()
+            || self.exposed()
+            || self.behind_gateway()
+            || self.engine().in_group()
+            || self.connection.browser_host
+    }
+
+    /// Who is asking for a page navigation on `run` (ADRs 0022, 0056, 0089,
+    /// 0149).
+    pub fn navigator(&self, run: &RunIdentity) -> egress::Navigator {
+        egress::Navigator {
+            acting_for_model: self.surface().acts_for_model(),
+            recipe_run: run.is_recipe_run(),
+            accounts: self.is_shared_host(),
+        }
     }
 
     /// The person the call acts for, as the Audit log names them: the OS

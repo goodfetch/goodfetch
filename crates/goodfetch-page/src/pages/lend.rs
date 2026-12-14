@@ -418,7 +418,6 @@ impl Pages {
         params: PageLendParams,
         context: &CallContext,
     ) -> Result<CdpEndpointOpened, CallError> {
-        let exposed = context.exposed();
         let page = self.sessions.page(&params.page_id).await?;
         check_chromium_family(
             &page,
@@ -442,13 +441,7 @@ impl Pages {
         self.sessions.update_recorded_source(&page.session).await;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
-        let resolved_settings = page
-            .run
-            .identity
-            .settings()
-            .map(goodfetch_engine::settings::RunSettings::resolved);
-        let shared_host =
-            exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
+        let shared_host = !context.navigator(&page.run.identity).reads_files();
 
         let (on_detached, on_target_detached, on_lent_target_closed) =
             self.lend_callbacks(&cdp_endpoint_id, &page, &params.page_id);

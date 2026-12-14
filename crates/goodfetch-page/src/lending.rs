@@ -72,6 +72,10 @@ pub(crate) enum CommandDecision {
     /// Target discovery, creation, attachment and lifecycle commands handled
     /// against the endpoint's visible target tree.
     HandleTargets,
+    /// History-navigation commands (`Page.reload`, `Page.navigateToHistoryEntry`)
+    /// under `shared_host`: inspect `Page.getNavigationHistory` and refuse
+    /// non-HTTP(S) targets before forwarding.
+    CheckHistory,
     /// Refuse as a CDP error naming `cdp_command_refused`.
     Refuse(&'static str),
 }
@@ -135,6 +139,9 @@ pub(crate) fn validate_handshake(
 
 mod table;
 
+#[cfg(test)]
+pub(crate) use table::shared_host_url_allowed;
+
 /// Classifies a CDP command sent by a lent library according to ADR 0089's
 /// data-driven command table (`lending/command_table.json`, fail closed at
 /// browser level).
@@ -152,6 +159,80 @@ pub(crate) fn classify_command(
         browser_context_id,
         shared_host,
     )
+}
+
+/// Validates the history entry targeted by `Page.reload` or
+/// `Page.navigateToHistoryEntry` under `shared_host` against a raw
+/// `Page.getNavigationHistory` response, failing closed when the history or
+/// matching entry is missing or non-HTTP(S).
+pub(crate) fn refused_history_entry(
+    method: &str,
+    params: &Value,
+    history: &Value,
+) -> Option<&'static str> {
+    let Some(entries) = history.get("entries").and_then(Value::as_array) else {
+        return Some("navigation history is unavailable under shared_host");
+    };
+    match method {
+        "Page.reload" => {
+            let url = history
+                .get("currentIndex")
+                .and_then(Value::as_i64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| entries.get(idx))
+                .and_then(|entry| entry.get("url"))
+                .and_then(Value::as_str);
+            match url {
+                Some(url) if table::shared_host_url_allowed(url) => None,
+                Some(_) => Some("reloading a non-HTTP history entry is refused under shared_host"),
+                None => Some("current navigation history entry is unavailable under shared_host"),
+            }
+        }
+        "Page.navigateToHistoryEntry" => {
+            let Some(entry_id) = params.get("entryId").and_then(Value::as_i64) else {
+                return Some(
+                    "Page.navigateToHistoryEntry requires an integer entryId under shared_host",
+                );
+            };
+            let url = entries
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_i64) == Some(entry_id))
+                .and_then(|entry| entry.get("url"))
+                .and_then(Value::as_str);
+            match url {
+                Some(url) if table::shared_host_url_allowed(url) => None,
+                Some(_) => {
+                    Some("navigating to a non-HTTP history entry is refused under shared_host")
+                }
+                None => Some("navigation history entry was not found under shared_host"),
+            }
+        }
+        _ => Some("history-checked CDP command is refused under shared_host"),
+    }
+}
+
+/// Queries `Page.getNavigationHistory` on `target` and refuses non-HTTP(S)
+/// targets (or unreadable history) under `shared_host`.
+pub(crate) async fn check_shared_host_history(
+    driver: &PageDriver,
+    target: RawCdpTarget<'_>,
+    method: &str,
+    params: &Value,
+    call: &Call,
+) -> Result<(), &'static str> {
+    let history = driver
+        .send_raw_cdp(
+            target,
+            "Page.getNavigationHistory".to_owned(),
+            json!({}),
+            call,
+        )
+        .await
+        .map_err(|_| "failed to inspect navigation history under shared_host")?;
+    if let Some(reason) = refused_history_entry(method, params, &history) {
+        return Err(reason);
+    }
+    Ok(())
 }
 
 /// Fuzz target entry point for the Lent page's CDP JSON-RPC framing and
@@ -721,6 +802,47 @@ where
                                 )
                                 .await
                                 .is_err()
+                                {
+                                    break "client_disconnected";
+                                }
+                            }
+                            CommandDecision::CheckHistory => {
+                                let call = Call::Action {
+                                    operation: "page.lend",
+                                };
+                                let history_check = match session_id {
+                                    Some(sid) => {
+                                        check_shared_host_history(
+                                            driver,
+                                            RawCdpTarget::Session(sid),
+                                            method,
+                                            &params,
+                                            &call,
+                                        )
+                                        .await
+                                    }
+                                    None => Err(
+                                        "browser-level command is not allowed on a Lent page endpoint",
+                                    ),
+                                };
+                                if let Err(reason) = history_check {
+                                    record_refused(page, page_id, method, reason).await;
+                                    if send_ws_error(
+                                        &mut ws_tx,
+                                        &id,
+                                        session_id,
+                                        &format!("cdp_command_refused: {reason}"),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break "client_disconnected";
+                                    }
+                                    continue;
+                                }
+                                if forward_raw(driver, &mut ws_tx, &id, session_id, method, params)
+                                    .await
+                                    .is_err()
                                 {
                                     break "client_disconnected";
                                 }

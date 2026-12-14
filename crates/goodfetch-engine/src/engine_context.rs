@@ -798,6 +798,9 @@ struct Held {
     notifier: Option<Arc<dyn NotificationDispatcher>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
+    daemon_dispatch: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    daemon_serves_accounts: AtomicBool,
+    daemon_exposed: AtomicBool,
     runs_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     live_view_handle: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
     websub: Arc<WebSubRegistry>,
@@ -897,6 +900,9 @@ impl EngineContext {
                 notifier,
                 secrets,
                 local_dispatcher: Mutex::owned(None, engine_owner.clone()),
+                daemon_dispatch: Mutex::owned(None, engine_owner.clone()),
+                daemon_serves_accounts: AtomicBool::new(false),
+                daemon_exposed: AtomicBool::new(false),
                 runs_handle: Mutex::owned(None, engine_owner.clone()),
                 live_view_handle: Arc::new(Mutex::owned(None, engine_owner)),
                 websub,
@@ -1451,6 +1457,45 @@ impl EngineContext {
         self.held.local_dispatcher.lock().clone()
     }
 
+    /// Records the Daemon's `accounts` and `exposed` flags before group
+    /// peering resumes so forwarded calls see them even before `daemon::serve`
+    /// installs its [`DaemonSide`] handle (ADRs 0055, 0089 and 0149).
+    pub(crate) fn set_daemon_flags(&self, serves_accounts: bool, exposed: bool) {
+        self.held
+            .daemon_serves_accounts
+            .store(serves_accounts, Ordering::Release);
+        self.held.daemon_exposed.store(exposed, Ordering::Release);
+    }
+
+    /// Whether this engine is a Daemon started with `accounts.enabled` on.
+    pub(crate) fn daemon_serves_accounts(&self) -> bool {
+        self.held.daemon_serves_accounts.load(Ordering::Acquire)
+    }
+
+    /// Whether this engine is an Exposed Daemon (`daemon run`).
+    pub(crate) fn daemon_exposed(&self) -> bool {
+        self.held.daemon_exposed.load(Ordering::Acquire)
+    }
+
+    /// Stores the Daemon's dispatch handle (type-erased to avoid a module cycle
+    /// with `composition`) for locally dispatched group-forwarded calls
+    /// (`RpcLocalDispatcher`), cleared by [`Self::clear_runtime_handles`] at
+    /// shutdown.
+    pub(crate) fn set_daemon_dispatch<T: Send + Sync + 'static>(&self, dispatch: Option<Arc<T>>) {
+        *self.held.daemon_dispatch.lock() =
+            dispatch.map(|handle| handle as Arc<dyn std::any::Any + Send + Sync>);
+    }
+
+    /// Returns the Daemon's dispatch handle as `T`, if this engine is serving
+    /// as a Daemon.
+    pub(crate) fn daemon_dispatch<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.held
+            .daemon_dispatch
+            .lock()
+            .as_ref()
+            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
+    }
+
     /// Stores the engine's `Runs` registry handle for group peer handlers.
     pub(crate) fn set_runs_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
         *self.held.runs_handle.lock() = handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
@@ -1502,6 +1547,7 @@ impl EngineContext {
         *self.held.group_router.lock() = None;
         *self.held.group_peer.lock() = None;
         *self.held.local_dispatcher.lock() = None;
+        *self.held.daemon_dispatch.lock() = None;
         *self.held.runs_handle.lock() = None;
         *self.held.live_view_handle.lock() = None;
         *self.held.erasure.lock() = None;

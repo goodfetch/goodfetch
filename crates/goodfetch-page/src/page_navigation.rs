@@ -123,6 +123,35 @@ pub(crate) async fn navigate(
     owner.navigation(work).await
 }
 
+/// Navigates the page `page` drives, whose owner is `owner`, to the
+/// already-resolved history entry `going` without querying navigation
+/// history a second time (ADRs 0140 and 0146).
+///
+/// # Errors
+///
+/// Same as [`navigate`].
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the navigation to go on in the browser.
+pub(crate) async fn navigate_going(
+    owner: &PageOwner,
+    page: PageDriver,
+    going: Going,
+    wait_until: WaitUntil,
+    deadline: Option<Deadline>,
+) -> Result<NavigationArrived, CallError> {
+    let navigation = Navigating {
+        page,
+        wait_until,
+        deadline,
+    };
+    let work = Box::pin(
+        async move { navigation.go_resolved(going).await }.instrument(tracing::Span::current()),
+    );
+    owner.navigation(work).await
+}
+
 /// One navigation of a page, as its owner's task runs it.
 struct Navigating {
     page: PageDriver,
@@ -133,10 +162,9 @@ struct Navigating {
 impl Navigating {
     /// Goes `to` its destination, and answers where it arrived.
     async fn go(self, to: To) -> Result<NavigationArrived, CallError> {
-        let cdp = CdpPage::of(&self.page);
         let going = match to {
             To::Url(url) => Going::to(&url),
-            To::Offset(offset) => match cdp.history_entry(offset).await? {
+            To::Offset(offset) => match CdpPage::of(&self.page).history_entry(offset).await? {
                 Some(going) => going,
                 None => {
                     return Ok(NavigationArrived {
@@ -146,6 +174,12 @@ impl Navigating {
                 }
             },
         };
+        self.go_resolved(going).await
+    }
+
+    /// Executes a navigation to the resolved destination `going`.
+    async fn go_resolved(self, going: Going) -> Result<NavigationArrived, CallError> {
+        let cdp = CdpPage::of(&self.page);
         let url = going.url().to_owned();
         let call = Call::Navigation { url: url.clone() };
         // The relay's refusals from here on are this navigation's to raise.

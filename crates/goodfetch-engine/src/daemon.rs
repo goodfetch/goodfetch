@@ -65,7 +65,7 @@ use crate::accounts::AccountsStore;
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::composition::{
-    Answering, CallContext, Closing, DaemonSide, Handler, Holding, TokenAcceptance,
+    Answering, CallContext, Closing, DaemonDispatch, DaemonSide, Handler, Holding, TokenAcceptance,
 };
 use crate::endpoint::{Authorities, Exposure, same_token};
 use crate::engine_context::EngineContext;
@@ -94,6 +94,10 @@ const ENDED_CONNECTIONS: usize = 16;
 /// How many asks of its Connections (`daemon.stop`, a refusal's handover)
 /// wait for the Daemon's loop before the next asker waits for room.
 const ASKS: usize = 1;
+
+/// Synthetic [`ConnectionId`] for internal daemon-side dispatch handles that
+/// are not client connections (forwarded group calls and the HTTP listener).
+const INTERNAL_CONNECTION_ID: ConnectionId = u64::MAX;
 
 /// What a Daemon runs with beside its engine's [`Dependencies`](crate::Dependencies).
 pub struct DaemonOptions {
@@ -545,6 +549,13 @@ impl Shared {
         })
     }
 
+    fn daemon_dispatch(self: &Arc<Self>) -> Arc<DaemonDispatch> {
+        Arc::new(DaemonDispatch {
+            side: self.connection_side(INTERNAL_CONNECTION_ID, Closing::default()),
+            exposed: self.websocket.is_some(),
+        })
+    }
+
     fn open_client(&self, surface: Surface, holding: Holding) -> Box<dyn Send + Sync> {
         let counted = Presence::of_one(holding);
         self.presence.send_modify(|presence| presence.add(counted));
@@ -809,6 +820,10 @@ impl DaemonSide for ConnectionSide {
     fn live_view(&self) -> LiveView {
         self.live_view.clone()
     }
+
+    fn serves_accounts(&self) -> bool {
+        self.shared.accounts.is_some()
+    }
 }
 
 fn count(live: usize) -> u32 {
@@ -829,7 +844,7 @@ fn serve_http_listener(
     let Some(options) = options else {
         return;
     };
-    let daemon = shared.connection_side(u64::MAX, Closing::default());
+    let daemon = shared.connection_side(INTERNAL_CONNECTION_ID, Closing::default());
     let shared_for_connection = Arc::clone(shared);
     let open_connection: Arc<dyn Fn(ConnectionId, Closing) -> Arc<dyn DaemonSide> + Send + Sync> =
         Arc::new(move |connection, closing| {
@@ -952,6 +967,9 @@ pub(crate) async fn serve(
         (live_view, live_view_at),
         http_listener_at,
     ));
+    serving
+        .engine
+        .set_daemon_dispatch(Some(shared.daemon_dispatch()));
     let next = Arc::new(AtomicU64::new(0));
     let (ended, mut endings_of_connections) = mpsc::channel::<ConnectionId>(ENDED_CONNECTIONS);
     let mut http_opened_rx =

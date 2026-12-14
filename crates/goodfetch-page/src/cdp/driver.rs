@@ -350,6 +350,13 @@ enum BrowserOwnership {
     Shared,
 }
 
+/// Which Chromium build a connected browser runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserBuild {
+    Full,
+    HeadlessShell,
+}
+
 /// Immutable per-browser state shared by every [`Browser`] handle and
 /// referenced weakly by [`WeakBrowser`].
 pub(crate) struct BrowserShared {
@@ -381,9 +388,9 @@ pub(crate) struct BrowserShared {
     /// child targets or service workers and treats `Target.setAutoAttach`
     /// globally without target filtering.
     local_cdp: bool,
-    /// Whether this browser is `chrome-headless-shell`, which defaults
-    /// downloads to `deny` with events disabled (#3298).
-    headless_shell: bool,
+    /// Which Chromium build this browser runs: `chrome-headless-shell`
+    /// defaults downloads to `deny` with events disabled (#3298).
+    build: BrowserBuild,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -553,7 +560,7 @@ impl Browser {
             ownership: BrowserOwnership::Exclusive,
             default_context: false,
             local_cdp: false,
-            headless_shell: false,
+            build: BrowserBuild::Full,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             deadlines: Arc::new(Deadlines {
@@ -1999,7 +2006,7 @@ impl BorrowedBrowser {
             ownership,
             default_context: self.is_borrowed(),
             local_cdp: !self.is_borrowed(),
-            headless_shell: false,
+            build: BrowserBuild::Full,
             state: Arc::clone(&self.state),
             root_fell_behind: CancellationToken::new(),
             deadlines: Deadlines::of(&self.run.identity),
@@ -2587,7 +2594,11 @@ impl Connect for LocalBrowser {
                     ownership: BrowserOwnership::Exclusive,
                     default_context: self.profile.is_some(),
                     local_cdp: false,
-                    headless_shell: launched.headless_shell,
+                    build: if launched.headless_shell {
+                        BrowserBuild::HeadlessShell
+                    } else {
+                        BrowserBuild::Full
+                    },
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     deadlines: Deadlines::of(&self.run.identity),
@@ -2935,7 +2946,7 @@ impl<B: Connect> SessionDriver<B> {
                         browser
                             .grant_permissions(&default, &emulation, &opening)
                             .await?;
-                        if browser.headless_shell {
+                        if browser.build == BrowserBuild::HeadlessShell {
                             browser.enable_shell_download_events(None, &opening).await?;
                         }
                     }
@@ -2975,7 +2986,7 @@ impl<B: Connect> SessionDriver<B> {
                     guard.dispose_now().await;
                     return Err(error);
                 }
-                if browser.headless_shell
+                if browser.build == BrowserBuild::HeadlessShell
                     && !self.browser.borrowed()
                     && let Err(error) = browser
                         .enable_shell_download_events(

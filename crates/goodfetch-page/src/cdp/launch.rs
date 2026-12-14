@@ -560,11 +560,7 @@ pub(crate) async fn launch(
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
     let headless = window == Window::Headless;
-    let shell = get_or_default::<bool>(settings, &BROWSER_HEADLESS_SHELL).then(|| {
-        settings
-            .and_then(|settings| settings.effective(&BROWSER_HEADLESS_SHELL))
-            .map_or(SettingsLayer::Default, |effective| effective.layer)
-    });
+    let shell = headless_shell_layer(settings);
     if let Some(refusal) =
         gui_session::refusal(shell.is_some(), headless, gui_session::graphic_access)
     {
@@ -602,39 +598,14 @@ pub(crate) async fn launch(
         profile,
     )
     .await;
-    let mut command = browser_command(&executable, &arguments, environment);
-    let log = command_log(run, &executable).await?;
-    let display = display_for(run, &on.clock(), !headless && shell.is_none()).await?;
-    if let Some(display) = &display {
-        command.env("DISPLAY", display.variable());
-    }
-    let owner = on.owner().state_owner();
-    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
-    let started = start(
-        command,
-        run.identity.metrics().counted_work().clone(),
-        log,
-        hook,
-    )
-    .await;
-    let (connection, driver, mut child) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            stop_display(display, &on.clock()).await;
-            return Err(
-                executables::blocked_by_smart_app_control(&executable, &error)
-                    .unwrap_or_else(|| launch_failed(&executable, None, &error.to_string())),
-            );
-        }
-    };
+    let command = browser_command(&executable, &arguments, environment);
+    let (connection, driver, mut child, display) =
+        start_browser(run, on, command, &executable, !headless && shell.is_none()).await?;
     let process = child.child.id();
     // Under AppArmor's restriction, the label the browser started under
     // says whether its sandbox can start: one the restriction holds is
     // closed before it fails on its own.
-    if matches!(probed, Some(Probed::Restricted))
-        && let Some(label) = process.and_then(sandbox_probe::label_of)
-        && sandbox_probe::label_holds_user_namespaces(&label)
-    {
+    if let Some(label) = apparmor_held_label(probed.as_ref(), process) {
         let _ = child.child.start_kill();
         let _ = child.child.wait().await;
         drop((connection, driver, child, held));
@@ -665,6 +636,58 @@ pub(crate) async fn launch(
         process,
         released,
     })
+}
+
+/// Starts the browser process, stopping `display` on startup failure.
+async fn start_browser(
+    run: &BrowserRun,
+    on: &RunIdentity,
+    mut command: Command,
+    executable: &Path,
+    need_display: bool,
+) -> Result<(Connection, Driving, Process, Option<Display>), CallError> {
+    let log = command_log(run, executable).await?;
+    let display = display_for(run, &on.clock(), need_display).await?;
+    if let Some(display) = &display {
+        command.env("DISPLAY", display.variable());
+    }
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let started = start(
+        command,
+        run.identity.metrics().counted_work().clone(),
+        log,
+        hook,
+    )
+    .await;
+    match started {
+        Ok((connection, driver, child)) => Ok((connection, driver, child, display)),
+        Err(error) => {
+            stop_display(display, &on.clock()).await;
+            Err(
+                executables::blocked_by_smart_app_control(executable, &error)
+                    .unwrap_or_else(|| launch_failed(executable, None, &error.to_string())),
+            )
+        }
+    }
+}
+
+/// The settings layer that enabled `browser.headless_shell`, or `None` when off.
+fn headless_shell_layer(settings: Option<&Resolved>) -> Option<SettingsLayer> {
+    get_or_default::<bool>(settings, &BROWSER_HEADLESS_SHELL).then(|| {
+        settings
+            .and_then(|settings| settings.effective(&BROWSER_HEADLESS_SHELL))
+            .map_or(SettingsLayer::Default, |effective| effective.layer)
+    })
+}
+
+/// Returns the AppArmor label when the startup probe saw user-namespace
+/// restriction and the launched browser inherited a restricting label.
+fn apparmor_held_label(probed: Option<&Probed>, process: Option<u32>) -> Option<String> {
+    matches!(probed, Some(Probed::Restricted))
+        .then(|| process.and_then(sandbox_probe::label_of))
+        .flatten()
+        .filter(|label| sandbox_probe::label_holds_user_namespaces(label))
 }
 
 /// Chromium's sandbox stays on unless switched off; where the startup

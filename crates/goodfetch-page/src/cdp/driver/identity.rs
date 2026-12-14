@@ -947,7 +947,7 @@ mod tests {
         assert!(!hints.mobile);
         assert_eq!(hints.wow64, Some(false));
         assert_eq!(hints.form_factors, Some(vec!["Desktop".to_owned()]));
-        assert!(!hints.architecture.is_empty());
+        assert_ne!(hints.architecture, "");
         assert!(hints.bitness.as_deref().is_some_and(|b| !b.is_empty()));
         let expected_platform = if cfg!(target_os = "windows") {
             "Windows"

@@ -3,12 +3,12 @@
 /// The Chrome for Testing build Collie pins.
 ///
 /// From `crates/goodfetch-collie/src/pins.json`.
-pub(crate) const CHROME_FOR_TESTING_BUILD: &str = "156.0.8078.4";
+pub(crate) const CHROME_FOR_TESTING_BUILD: &str = "159.0.8154.6";
 
 /// Playwright's revision of the Chrome for Testing build Collie pins: its folder's name.
 ///
 /// From `crates/goodfetch-test-support/src/browsers.rs`.
-pub(crate) const PLAYWRIGHT_REVISION: &str = "1248";
+pub(crate) const PLAYWRIGHT_REVISION: &str = "1255";
 
 /// The `tracing` target of `rpc`'s dispatch records.
 ///

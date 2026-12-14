@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use goodfetch_protocol::jsonrpc::{RequestId, Version};
 use tokio::sync::mpsc;
 
+use super::again::Retry;
 use super::notification::{cancelled, credited, encoded};
 use super::{Again, BorrowedRequest, CallId, Command, Ended, Held, Outgoing, Waiting};
 use crate::call_bounds::CallBounds;
@@ -125,13 +126,13 @@ impl State {
         Some((phase, withdrawn))
     }
 
-    fn stale_credit(&self, id: Option<i64>, credits: Option<u32>) -> bool {
-        credits.is_some()
-            && id.is_some_and(|id| {
-                id <= self.before_link
-                    && !self.carried.contains(&id)
-                    && !self.calls.contains_key(&id)
-            })
+    fn stale_notification(&self, id: Option<i64>) -> bool {
+        id.is_some_and(|id| {
+            id > 0
+                && id <= self.before_link
+                && !self.carried.contains(&id)
+                && !self.calls.contains_key(&id)
+        })
     }
 }
 
@@ -194,11 +195,29 @@ impl Admission {
         self.0.lock().next_id()
     }
 
-    pub(super) fn writer(&self, writes: &WriteQueue) {
+    /// Install the new writer and charge all retries in the same critical
+    /// section. Admission sees either the old writer or its replacements.
+    pub(super) fn writer(&self, writes: &WriteQueue, retries: Vec<Retry>) {
         let mut state = self.0.lock();
         state.writer = writes.unwritten();
         state.before_link = state.last_id;
         state.carried.clear();
+        let State { calls, queued, .. } = &mut *state;
+        for retry in retries {
+            // Cancellation can win while the retry is being encoded.
+            // Its command will remove the held call and stop its timer.
+            if let Some(phase) = calls.get_mut(&retry.id) {
+                *phase = Phase::Queued(Frames {
+                    line: queued.charge(retry.line),
+                    notes: retry
+                        .notes
+                        .into_iter()
+                        .map(|note| queued.charge(note))
+                        .collect(),
+                    again: Some(retry.again),
+                });
+            }
+        }
     }
 
     /// Once the writer owns a frame, abandoning its call can no longer
@@ -219,28 +238,6 @@ impl Admission {
         Some(frames)
     }
 
-    /// A retry uses the same pending place. Its saved request was dormant
-    /// while awaiting the answer and becomes unwritten again now.
-    pub(super) fn requeue(
-        &self,
-        id: i64,
-        line: Vec<u8>,
-        notes: Vec<Vec<u8>>,
-        again: Again,
-    ) -> bool {
-        let mut state = self.0.lock();
-        let State { calls, queued, .. } = &mut *state;
-        let Some(phase) = calls.get_mut(&id) else {
-            return false;
-        };
-        *phase = Phase::Queued(Frames {
-            line: queued.charge(line),
-            notes: notes.into_iter().map(|note| queued.charge(note)).collect(),
-            again: Some(again),
-        });
-        true
-    }
-
     /// Hold a notification behind its call, or hand it to the writer.
     pub(super) fn note(
         &self,
@@ -258,8 +255,8 @@ impl Admission {
             frames.notes.push(frame);
             return None;
         }
-        // A reconnect can overtake a credit already in the mailbox.
-        if state.stale_credit(id, credits) {
+        // A reconnect can overtake a notification already in the mailbox.
+        if state.stale_notification(id) {
             return None;
         }
         frame.dispatch(&state.writer);
@@ -404,7 +401,7 @@ impl Commands {
     pub(super) fn notify(&self, line: Vec<u8>, id: Option<i64>, credits: Option<u32>) {
         let mut state = self.admission.0.lock();
         // A reader may first hear its sent id after its stream ended.
-        if state.closed || state.stale_credit(id, credits) {
+        if state.closed || state.stale_notification(id) {
             return;
         }
         let frame = state.queued.charge(line);

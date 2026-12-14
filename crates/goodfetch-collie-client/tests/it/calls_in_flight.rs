@@ -390,6 +390,75 @@ fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound(#[case
     );
 }
 
+/// The engine streams past its credits while the reader is idle. The
+/// Connection must cancel the failed stream and keep its place in flight
+/// until the engine answers, even if the reader never polls again.
+#[test]
+fn a_stream_past_its_credits_is_cancelled_before_the_next_call_is_sent() {
+    let (network, mut lines, mut writer) = scripted();
+    let (answered, read) = goodfetch_test_support::runtime().block_on(async {
+        let (granted, stop_reading) = tokio::sync::oneshot::channel();
+        let client = on_connection(&network, hello(), async |connection| {
+            let mut records = connection.stream::<Value>(
+                "run.records",
+                &json!({"run_id": "nightly", "dataset": "products"}),
+                "$/record",
+            );
+            // Poll only until the peer sees the initial grant. Keep the
+            // stream alive so its drop cannot send the expected cancel.
+            tokio::select! {
+                biased;
+                ready = stop_reading => ready.unwrap(),
+                item = records.next() => panic!("unexpected Record {item:?}"),
+            }
+            let answer = tokio::time::timeout(Duration::from_secs(1), numbered(connection, 1))
+                .await
+                .expect("the next call stayed queued after the stream answered");
+            drop(records);
+            answer
+        });
+        let peer = async {
+            let hello = lines.next_line().await.unwrap().unwrap();
+            writer.write_all(&reply(&hello, &capped(1))).await.unwrap();
+            let first = lines.next_line().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(&first).unwrap();
+            let grant = lines.next_line().await.unwrap().unwrap();
+            let credit: Value = serde_json::from_str(&grant).unwrap();
+            assert_eq!(credit["method"], "$/credit");
+            granted.send(()).unwrap();
+
+            // Exceed the window and the extra place for the sent id.
+            let credits = credit["params"]["credits"].as_u64().unwrap();
+            for number in 1..=credits + 2 {
+                let item = json!({
+                    "jsonrpc": "2.0", "method": "$/record",
+                    "params": {"id": request["id"], "record": {"number": number}}
+                });
+                writer
+                    .write_all(format!("{item}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let cancel = tokio::time::timeout(IDLE, lines.next_line())
+                .await
+                .expect("the Connection did not cancel the overflowing stream")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&cancel).unwrap(),
+                json!({"jsonrpc": "2.0", "method": CANCEL, "params": {"id": request["id"]}})
+            );
+            assert!(tokio::time::timeout(IDLE, lines.next_line()).await.is_err());
+            writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+            serve_answered(lines, writer).await
+        };
+        tokio::join!(client, peer)
+    });
+
+    assert!(answered.is_ok(), "{answered:?}");
+    assert_eq!(read, [Some(1)]);
+}
+
 /// Polls once without giving the Connection a turn.
 async fn poll_once(call: &mut Reply<Value>) -> Poll<Result<Value, Error>> {
     std::future::poll_fn(|context| Poll::Ready(call.as_mut().poll(context))).await

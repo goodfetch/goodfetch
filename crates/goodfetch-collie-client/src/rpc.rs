@@ -692,13 +692,18 @@ impl Calls {
         }
         if let Some(call) = self.pending.remove(&id) {
             tracing::debug!(target: logging::CLIENT, id, "a call timed out");
-            // The engine's work for it ends too, as for a dropped call; its
-            // late answer then changes nothing.
-            if ticket.cancellable {
-                self.send(&cancelled(id));
-            }
-            call.waiting.fail(Error::timed_out());
+            self.fail_sent(call.waiting, Error::timed_out());
         }
+    }
+
+    /// A locally failed call still holds its place in flight until the
+    /// engine answers. Stop its work even if the reader never polls again.
+    fn fail_sent(&self, waiting: Waiting, error: Error) {
+        let ticket = waiting.permit.ticket;
+        if ticket.cancellable {
+            self.send(&cancelled(ticket.id));
+        }
+        waiting.fail(error);
     }
 
     /// Cancels a call. One queued leaves the queue unsent, and
@@ -819,9 +824,12 @@ impl Calls {
             };
             self.stop_timer(call.waiting.deadline.map(|(key, _)| key));
             tracing::debug!(target: logging::CLIENT, id, "a streaming call's engine sent past its credits");
-            call.waiting.fail(Error::shape(serde::de::Error::custom(
-                "the engine streamed past the credits the call granted",
-            )));
+            self.fail_sent(
+                call.waiting,
+                Error::shape(serde::de::Error::custom(
+                    "the engine streamed past the credits the call granted",
+                )),
+            );
         }
     }
 

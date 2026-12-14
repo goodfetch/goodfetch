@@ -41,6 +41,14 @@ struct Resumed {
     last: Option<u64>,
 }
 
+/// The request and any remaining credits to transfer together when the link drops.
+pub(super) struct Retry {
+    pub(super) id: i64,
+    pub(super) line: Vec<u8>,
+    pub(super) notes: Vec<Vec<u8>>,
+    pub(super) again: Again,
+}
+
 impl Again {
     /// What a call of `method`, first sent as `line`, is sent again with;
     /// none when it never is (see [`relink::resend`]), nor when it
@@ -89,13 +97,14 @@ impl Again {
     /// it, and what it is sent again with on the link after; none when its
     /// line no longer reads as a request. A stream of events resumes after
     /// the last as `instance`, the dropped link's engine, published it.
-    fn resent(
-        mut self,
-        id: i64,
-        instance: Option<&EngineInstance>,
-    ) -> Option<(Vec<u8>, Vec<Vec<u8>>, Self)> {
+    fn resent(mut self, id: i64, instance: Option<&EngineInstance>) -> Option<Retry> {
         let Some(resumed) = &mut self.resumed else {
-            return Some((self.line.clone(), Vec::new(), self));
+            return Some(Retry {
+                id,
+                line: self.line.clone(),
+                notes: Vec::new(),
+                again: self,
+            });
         };
         let mut request: Request = serde_json::from_slice(&self.line).ok()?;
         if let (Some(params), Some(last)) = (&mut request.params, resumed.last) {
@@ -111,7 +120,12 @@ impl Again {
             .and_then(|credits| encoded(&credited(id, credits)))
             .into_iter()
             .collect();
-        Some((line, notes, self))
+        Some(Retry {
+            id,
+            line,
+            notes,
+            again: self,
+        })
     }
 }
 
@@ -126,8 +140,8 @@ impl Calls {
     fn hold(&mut self) {
         self.holding = true;
         let (closed, _unwritten) = write_queue::write_queue();
-        self.admission.writer(&closed);
-        self.writes = closed;
+        let mut retries = Vec::new();
+        let mut lost = Vec::new();
         // A call cancelled and not answered yet holds no place on the new
         // link.
         self.in_flight.clear();
@@ -143,20 +157,12 @@ impl Calls {
                 engine_keeps.map(|(at, kept)| (self.deadlines.insert_at(ticket, at), kept))
             });
             let resent = again.and_then(|again| again.resent(id, instance.as_ref()));
-            let Some((line, notes, again)) = resent else {
+            let Some(retry) = resent else {
                 self.stop_timer(waiting.deadline.map(|(key, _)| key));
-                let lost = if waiting.notified.is_some() {
-                    Error::lost_stream()
-                } else {
-                    Error::lost_call()
-                };
-                waiting.fail(lost);
+                lost.push(waiting);
                 continue;
             };
-            if !self.admission.requeue(id, line, notes, again) {
-                self.stop_timer(waiting.deadline.map(|(key, _)| key));
-                continue;
-            }
+            retries.push(retry);
             self.queued.insert(
                 ticket,
                 Held {
@@ -166,6 +172,18 @@ impl Calls {
                     streams_itself: false,
                 },
             );
+        }
+        // An awakened caller can submit a new request immediately.
+        // Transfer every retry before releasing any lost caller.
+        self.admission.writer(&closed, retries);
+        self.writes = closed;
+        for waiting in lost {
+            let error = if waiting.notified.is_some() {
+                Error::lost_stream()
+            } else {
+                Error::lost_call()
+            };
+            waiting.fail(error);
         }
     }
 
@@ -283,7 +301,7 @@ async fn greet(relinking: &Relinking, admission: Admission) -> Result<Greeted, A
     let link = relinking.reopen().await.map_err(|error| failed(&error))?;
     let (engine_output, engine_input, _exit) = link.split();
     let (writes, unwritten) = write_queue::write_queue();
-    admission.writer(&writes);
+    admission.writer(&writes, Vec::new());
     let writing = relinking.spawn(write(engine_input, unwritten));
     let mut input = Input::new(engine_output, writing);
     let hello = Request {
@@ -323,5 +341,91 @@ async fn greet(relinking: &Relinking, admission: Admission) -> Result<Greeted, A
                 tracing::debug!(target: logging::CLIENT, "a line before `hello`'s answer on a new link");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+    use std::task::{Context, Wake, Waker};
+
+    use goodfetch_protocol::connection::{ConnectionOverloadedDetails, OverloadedBound};
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+
+    use super::{Admission, Again, Calls, Error, write_queue};
+    use crate::call_bounds::CallBounds;
+    use crate::rpc::{Commands, Outgoing, OutgoingParams};
+
+    fn call(method: &'static str) -> (Outgoing, oneshot::Receiver<Result<Value, Error>>) {
+        let (reply, replied) = oneshot::channel();
+        let call = Outgoing {
+            method: method.into(),
+            params: OutgoingParams::Owned(Value::Null),
+            timeout: None,
+            reply,
+            notified: None,
+            on_sent: None,
+            streams_itself: false,
+        };
+        (call, replied)
+    }
+
+    /// Submit synchronously as soon as the lost effect wakes its caller.
+    struct Caller {
+        commands: Commands,
+        refused: OnceLock<OverloadedBound>,
+    }
+
+    impl Wake for Caller {
+        fn wake(self: Arc<Self>) {
+            let (request, mut reply) = call("run.list");
+            let _id = self.commands.submit(request, None, false);
+            if let Ok(Err(error)) = reply.try_recv()
+                && let Some(details) = error.details::<ConnectionOverloadedDetails>()
+            {
+                self.refused.set(details.bound).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_retried_read_counts_towards_the_byte_bound_when_a_lost_call_wakes() {
+        goodfetch_test_support::runtime().block_on(async {
+            let (writes, mut lines) = write_queue::write_queue();
+            let settings = json!({"connection": {"max_queued_write_bytes": 1}});
+            let bounds = CallBounds::of(settings.as_object().unwrap()).unwrap();
+            let admission = Admission::new(bounds, &writes);
+            let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
+            let mut calls = Calls::new(writes, admission);
+
+            let (effect, mut lost) = call("run.finish");
+            let _id = commands.submit(effect, None, true);
+            assert!(calls.command(inbox.recv().await));
+            drop(lines.next().await.unwrap());
+            let (read, _reply) = call("run.list");
+            let read_id = commands.submit(read, None, false).0.unwrap().id;
+            assert!(calls.command(inbox.recv().await));
+            let partial = lines.next().await.unwrap();
+            let retry = Again::of("run.list", partial.line(), false).unwrap();
+            calls.pending.get_mut(&read_id).unwrap().again = Some(retry);
+
+            let caller = Arc::new(Caller {
+                commands,
+                refused: OnceLock::new(),
+            });
+            let waker = Waker::from(Arc::clone(&caller));
+            assert!(
+                std::pin::Pin::new(&mut lost)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            calls.hold();
+            assert_eq!(
+                caller.refused.get(),
+                Some(&OverloadedBound::QueuedWriteBytes)
+            );
+            assert_eq!(calls.queued.len(), 1);
+        });
     }
 }

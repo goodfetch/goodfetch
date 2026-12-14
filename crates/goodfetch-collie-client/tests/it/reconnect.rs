@@ -582,6 +582,63 @@ fn a_read_keeps_its_reservation_across_a_reconnect(
     });
 }
 
+/// A feed can still hear a credit from a lost call after the Connection
+/// has opened its next link. That call's seeds belong only to the old one.
+///
+/// Covers: story:11-6
+#[test]
+fn a_new_link_never_gets_a_seed_batch_for_a_lost_feed() {
+    use std::future::poll_fn;
+
+    use goodfetch_collie_client::FeedEvent;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let mut feed = connection.feed("run.add_seeds", &json!({"run_id": "nightly"}));
+        let sent: Value = serde_json::from_str(&old.line().await).unwrap();
+        let FeedEvent::Sent(id) = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the feed's sent id");
+        };
+        assert_eq!(sent["id"], id);
+        let credit =
+            json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"id": id, "credits": 256}});
+        old.writer
+            .write_all(format!("{credit}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(old);
+
+        let mut next = peer.accept().await;
+        next.greeted().await;
+        // A round trip proves that the new writer has taken over.
+        let (listed, ()) = tokio::join!(
+            async { connection.raw_call("run.list").await.unwrap() },
+            async {
+                let line = next.line().await;
+                next.writer
+                    .write_all(&reply(&line, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(listed, json!({"runs": []}));
+        let FeedEvent::Notified { method, params } = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the buffered credit");
+        };
+        assert_eq!(method, "$/credit");
+        assert_eq!(params, credit["params"]);
+        feed.notify("$/seeds", &json!({"id": id, "seeds": [], "end": true}))
+            .unwrap();
+        let FeedEvent::Finished(Err(error)) = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the feed to lose its call");
+        };
+        assert_eq!(error.code(), ErrorCode::CONNECTION_LOST);
+        drop(feed);
+        connection.close().await.unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+    });
+}
+
 /// Both streams still have the first link's sent id to read. Only
 /// the first was sent again. Its credit must precede its cancellation,
 /// and no credit for the other stream belongs on the new link.

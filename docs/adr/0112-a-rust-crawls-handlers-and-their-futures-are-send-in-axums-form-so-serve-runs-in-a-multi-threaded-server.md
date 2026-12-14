@@ -1,5 +1,7 @@
 # A Rust crawl's handlers and their futures are `Send`, in axum's form, so `serve` runs in a multi-threaded server
 
+Status: Accepted
+
 A Rust crawl's handlers, its Hooks and login steps, what it hands to `ctx.for_each`, and every Effect body are `Send`, and so are the futures they return. Each async closure the SDK calls again and again is written in axum's form, `FnOnce(…) -> Fut + Clone + Send + Sync`, cloned for each call, and an Effect body, called once, is `FnOnce(Effect) -> Fut + Send`. So `crawl.serve(&run)` returns a `Send` future that runs inside an axum handler or a spawned task, and a program whose state cannot be `Send` answers `run.crawl_requests()` itself.
 
 `Send` is Rust's marker for a value that may move to another thread. A multi-threaded runtime, Tokio's default and the one axum uses, may resume a task on any thread, so everything a task holds across an `.await` must be `Send`.

@@ -1,5 +1,7 @@
 # A login is brought in through `session.source`, read by the browser that owns it
 
+Status: Amended
+
 A person often has a login already, meaning the signed-in state a site keeps in cookies and storage. It can come from:
 - a Playwright `storageState` file;
 - a cookie export;

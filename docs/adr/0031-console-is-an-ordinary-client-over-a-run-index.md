@@ -1,5 +1,7 @@
 # The Console is an ordinary Client: one Console per user sees every run through a Run index
 
+Status: Amended
+
 The Console reads and acts through the same JSON-RPC protocol and Operation catalog as every other Client (ADRs 0011 and 0024). It carries them over a WebSocket on its own origin, authenticated by the `HttpOnly` cookie of ADR 0024, and fetches large files (page bodies, screenshots, Exports) by handle with plain HTTP `GET`, as a remote Client streams `page.body`. Its `hello` names the surface `console`, which gives the Audit log the surface ADR 0029 records with each reconciliation. One Console per user and per product major (ADR 0030) sees every run of that user and major on the machine:
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): the Run index stays as decided, with its amendments. No Console is a served Client: no cookie, `HttpOnly` sign-in, Server-Sent Events fallback, content origin, offline cache, sign-ins or Console key. The Live view, "Needs you" and the Run trace stay engine features, reached through Clients.

@@ -1,5 +1,7 @@
 # Security is tested per trust boundary, with Secret canaries as the oracle and fuzzing kept private
 
+Status: Amended
+
 Goodfetch's security tests are organised by **trust boundary**, the places where untrusted input or code meets something worth protecting, and each boundary has its tests, their suite and an oracle. Refusals are generated from the policy they test, assert the exact error and pair with a positive control. Leaks are found with **Secret canaries**, planted fake secrets searched for in every output. Fuzzing runs only in a private repository, on every push to `main` and nightly, so no crash is public before its fix; the public suites replay the committed corpus and every past crasher. Five reviews stay manual and are listed as manual tests.
 
 The ADRs already require `cargo-fuzz` per decoder (`TESTING.md`) and Miri (`STYLE.md`), Plugin confinement CI on every OS (ADR 0033), the reset gate's planted cookies, tokens and secret values (ADRs 0001 and 0015), the CI's Egress canary (ADR 0043), Console header checks and origin-escape pages (ADR 0031), and supply-chain and signing gates (ADRs 0018, 0030, 0032, 0039). What they did not settle is how those suites are shaped, what else runs, where fuzzing runs and how its crashes are handled, and what stays manual. Comparable projects show the shapes:
@@ -12,7 +14,7 @@ The ADRs already require `cargo-fuzz` per decoder (`TESTING.md`) and Miri (`STYL
 - **No scanner covers the protocol.** ZAP's API scan and Schemathesis import OpenAPI or GraphQL only, and nothing actively scans a WebSocket. The MCP conformance suite does test MCP over HTTP.
 - **Redaction is best effort.** Playwright's maintainers call trace filtering "heuristics/best effort", and Playwright MCP keeps one redaction regression test per leak.
 
-Decided in [Security testing](https://github.com/goodfetch/goodfetch/issues/288) (grilling ticket), on the facts of [Security testing](https://github.com/goodfetch/goodfetch/issues/273) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-security-testing.md)). The agent answered the grilling on the owner's delegation. The rules every test follows are in `TESTING.md`.
+Decided in [Security testing](https://github.com/goodfetch/goodfetch/issues/288) (grilling ticket), on the facts of [Security testing](https://github.com/goodfetch/goodfetch/issues/273) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-security-testing.md`). The agent answered the grilling on the owner's delegation. The rules every test follows are in `TESTING.md`.
 
 **Suites and tiers.** [ADR 0061](0061-three-test-suites-each-run-by-one-just-command-under-a-time-budget.md) defines three suites, each containing the one before: the **Quick suite**, the **Pre-merge suite** (every pull request, on Linux) and the **Release suite** (the full matrix: the merge queue, nightly and every release; on manual dispatch before each milestone's owner test and before any release while the merge queue does not exist). Every OS before a merge therefore comes from the Release suite in the merge queue. Checks with an input that moves without a commit are **Live checks**, in no suite ([ADR 0064](0064-tests-are-never-retried-and-unpinned-checks-run-as-live-checks.md)).
 

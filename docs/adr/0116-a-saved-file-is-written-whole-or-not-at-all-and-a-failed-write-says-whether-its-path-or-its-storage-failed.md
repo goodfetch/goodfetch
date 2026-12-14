@@ -1,10 +1,12 @@
 # A saved file is written whole or not at all, and a failed write says whether its path or its storage failed
 
+Status: Amended
+
 When a program saves a file, the path ends up holding either the whole file or what it held before. A write that fails raises one of two Error codes, split by remedy. `path_not_writable` means the path the program chose cannot be written, so the program must change. `file_write_failed` means the storage failed: a full disk, a quota or an I/O error on the program's machine, or any failure where the engine keeps its files, so the setup must change. This covers every file a program saves (an Export, a Download, a Checkpoint, a Run trace, a screenshot or PDF given a `path`, a Plan file, a Response recording) and every file the engine writes for it to save.
 
 **What this answers.**
 - Golden scenario 05's failure point 7, "the export fails (disk full, path not writable)". It scored **generic** in all three Goodfetch programs: [ADR 0103](0103-a-handler-pushes-records-staged-with-its-attempt-into-datasets-its-crawl-declares-and-a-reader-never-slows-the-crawl.md) gives `run.export` and `saveAs` no Error code for a write that fails, and ADR 0079's groups left open which group each failure belongs to.
-- The pain coverage matrix's rows P48 (failure semantics, shown by scenario 05) and P53 (files, saving downloads among them), and pain 10 of the [research on competitors' APIs](../../rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md) (stringly errors).
+- The pain coverage matrix's rows P48 (failure semantics, shown by scenario 05) and P53 (files, saving downloads among them), and pain 10 of the research on competitors' APIs (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md`) (stringly errors).
 
 **Competitors, re-read at tagged releases on 2026-10-15.** None gives a failed write a code of its own: each passes the OS error through, and Scrapy only logs it.
 - **Playwright 1.64.0.** `Download.saveAs(path)` creates missing parent folders. It then has the server `copyFile` to the path (a local browser), or streams the bytes into `fs.createWriteStream(path)` in the client (a remote one). A failure rejects with Node's own file error, and the remote path leaves what was written ([client/artifact.ts](https://github.com/microsoft/playwright/blob/v1.64.0/packages/playwright-core/src/client/artifact.ts#L38-L52), [artifactDispatcher.ts](https://github.com/microsoft/playwright/blob/v1.64.0/packages/playwright-core/src/server/dispatchers/artifactDispatcher.ts#L53-L65)).

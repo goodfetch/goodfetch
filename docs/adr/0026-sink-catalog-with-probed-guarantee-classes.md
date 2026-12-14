@@ -1,5 +1,7 @@
 # A broad catalog of Sinks, each held to the delivery contract at the guarantee class a probe proves
 
+Status: Amended
+
 V1 ships first-party Sinks for about sixty destinations, in seven families:
 - **Relational**: PostgreSQL, pgvector, Supabase, MySQL/MariaDB, SQL Server, SQLite.
 - **Document and search**: MongoDB, Elasticsearch, OpenSearch, Redis.
@@ -21,7 +23,7 @@ A destination's name does not fix what it can guarantee. AWS S3 and R2 have cond
 
 A run can require a minimum class and is refused before it starts if a Sink cannot meet it. No surveyed product fences sink writes with a run epoch; the closest are Kafka transactions and Snowpipe Streaming channels, which fence a producer or channel but not a resumed run. Users' two most frequent complaints are silent failure and duplicates. Decided in [Export connectors and integrations catalog](https://github.com/goodfetch/goodfetch/issues/88).
 
-Evidence: [sinks, notifications and integrations research](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/README.md), including [delivery best practice](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/g-best-practice.md) and [65 coded user pains](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/f-user-pains.md).
+Evidence: sinks, notifications and integrations research (`goodfetch/research`: `rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/README.md`), including delivery best practice (`goodfetch/research`: `rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/g-best-practice.md`) and 65 coded user pains (`goodfetch/research`: `rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/f-user-pains.md`).
 
 ## Considered Options
 

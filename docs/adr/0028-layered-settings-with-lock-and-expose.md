@@ -1,5 +1,7 @@
 # Every parameter is a setting, resolved through layers in which a lower layer can cap, lock or expose a value
 
+Status: Amended
+
 At the owner's request, every parameter can be set. That covers retries, timeouts, batching, concurrency and quotas, guarantees, write modes, schema behaviour, failure handling, formats, payloads, Notifications and OAuth. Settings resolve through five layers, lowest first:
 1. Built-in defaults: the best-practice values of the catalog decision.
 2. An **Operator policy** on the machine or Daemon, which can set, cap or lock values.

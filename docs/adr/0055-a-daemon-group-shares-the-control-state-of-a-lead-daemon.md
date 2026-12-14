@@ -1,5 +1,7 @@
 # A Daemon group shares the control state of a Lead Daemon, and the Helm chart runs any number of them
 
+Status: Amended
+
 ADR 0049's Helm chart ran one Daemon pod, and several Exposed Daemons serving one team shared nothing. Much of a Daemon's state lives outside its runs: the Usage ledger, accounts and passkeys, named tokens, the Console key, the Operator policy and user configuration, Schedules, the Audit log, the Run index, certificate pins and saved identities. Kept per Daemon, a $50 Limit on a person became $50 per pod, a token worked on one pod and not the next, and a Schedule vanished with its pod. A **Daemon group** is a set of Daemons, its **Group members**, that serve one team as one: one of them, the **Lead Daemon**, holds the group's shared control state as its single writer, and the others reach it over an authenticated peer link. The chart now runs any number of pods as one Daemon group. Decided in [Scaling past one engine](https://github.com/goodfetch/goodfetch/issues/116).
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no executable serves Console assets and no `console` command exists; the Console's ports beside `daemon.address` and the Console key a Daemon group shares are gone. The Daemon's socket, its token and the Exposed Daemon's WebSocket stay.

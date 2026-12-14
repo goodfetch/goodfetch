@@ -1,5 +1,7 @@
 # A Partitioned crawl splits one crawl across engines, each Partition owning its domains
 
+Status: Amended
+
 One run belongs to one engine (ADRs 0001 and 0002), and inside that bound it already scales out: handler processes through `workers=N` on any machine (ADR 0024) and browsers through Browser hosts (ADR 0022). What one engine cannot exceed is its own fetching bandwidth and the writes to its Frontier; a crawl of 500 million pages a day (hn-105) is about 5,800 pages a second. A **Partitioned crawl** is one crawl carried out as several runs, its **Partitions**, on several Group members of a Daemon group (ADR 0055). Each Partition owns the domains whose key hashes to it, and a link found for a domain another Partition owns is forwarded to that Partition. Decided in [Scaling past one engine](https://github.com/goodfetch/goodfetch/issues/116).
 
 How comparable tools spread one crawl:

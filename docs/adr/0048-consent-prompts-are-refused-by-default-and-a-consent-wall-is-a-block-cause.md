@@ -1,5 +1,7 @@
 # Consent prompts are refused by default, and a consent wall is the Block cause `consent_required`
 
+Status: Amended
+
 Every live browser Session answers each Consent prompt by refusing. A prompt that offers no refusal but leaves the content readable is hidden instead. The engine never accepts unless a person approved the domain. A prompt that offers no refusal and covers the content, or asks for payment instead, is a **consent wall**: it gets the Block cause `consent_required` and is never evaded, except on a domain a person put in `wall_domains`, where it is read past without consenting (ADR 0052).
 
 DuckDuckGo's autoconsent recognises the prompts, driven through Goodfetch's own driver in an isolated world, with trusted input, in every frame. Its rules that read or call a consent vendor's own JavaScript run fixed snippets in the page's main world, the engine's only action there by default; every other snippet runs in the isolated world. A prompt no rule recognises goes to the Decision provider when the run has one.

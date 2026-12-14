@@ -1,8 +1,10 @@
 # Scripts run in V8 without JIT, inside a confined worker per run
 
+Status: Amended
+
 Code mode programs and Script Hooks run in the **Script sandbox**: V8, built from source with its own sandbox on and always without JIT, inside a worker process confined as ADR 0033 confines a Plugin at network level `none`, one set of workers per run. Both kinds of script are untrusted: a page can steer the model that writes a program through prompt injection, and a Recipe that carries a Script Hook may come from a stranger. A JavaScript engine is a large C or C++ program, so a bug in it hands the script whatever process it runs in; in the engine's own process that is every run, the resolved Secrets, Session cookies and the run key. The worker holds none of them, and the OS caps it where the engine's own limits fall short. Decided in [Code-mode JavaScript sandbox engine](https://github.com/goodfetch/goodfetch/issues/125).
 
-Evidence: [JavaScript engines for the code-mode sandbox and Script Hooks](../../rnd/research/ai-sdk-and-apis/ai-and-sandboxes/2026-10-12-js-sandbox-engines.md) (measured on macOS arm64 and in aarch64 and x86_64 musl containers) and [Code-mode sandboxes in practice: engines, confinement and author contracts](../../rnd/research/ai-sdk-and-apis/ai-and-sandboxes/2026-10-12-code-mode-sandboxes-in-practice.md).
+Evidence: JavaScript engines for the code-mode sandbox and Script Hooks (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/ai-and-sandboxes/2026-10-12-js-sandbox-engines.md`) (measured on macOS arm64 and in aarch64 and x86_64 musl containers) and Code-mode sandboxes in practice: engines, confinement and author contracts (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/ai-and-sandboxes/2026-10-12-code-mode-sandboxes-in-practice.md`).
 
 | | QuickJS-NG (`rquickjs` 0.14) | V8 without JIT (`v8` 152) | Boa 0.22 |
 |---|---|---|---|

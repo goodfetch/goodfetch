@@ -1,5 +1,7 @@
 # One repository for every surface, build once and publish per registry, CI in tiers
 
+Status: Amended
+
 Every surface released together under ADR 0030 lives in one repository, public from its first release, together with the Proving ground and the benchmark harness. Multi-language projects that release in lockstep keep one repository (Ruff, uv, Biome, Deno and Turborepo around a Rust core; Dagger, which releases every SDK at its engine's version; and Stagehand since v4, which keeps its TypeScript, Python and Go SDKs over one JSON-RPC protocol package). Those split per language lag: Playwright's language ports trail the core by one to three weeks, spider-rs's bindings sit behind its core, and Crawlee JS and Python keep separate version lines. Pydantic merged pydantic-core into its main repository in November 2025. The tree:
 
 ```

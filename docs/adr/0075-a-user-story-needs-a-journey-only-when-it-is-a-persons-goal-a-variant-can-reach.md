@@ -1,5 +1,7 @@
 # A user story needs a Journey only when it is a person's goal that a variant can reach
 
+Status: Amended
+
 A user story gets `journey = true` only when it passes three tests in order: its actor is a person using a shipped surface, it states a whole goal rather than one part of one, and a Journey variant can reach its outcome with a person's own means. Every other story records which test it failed, and it is proven by tests lower in the pyramid, at least one of them above the unit level. One Journey covers every story whose goal it checks. Applied to areas 1 to 3, the rule flags 32 of 338 stories, covered by 20 Journeys, 10 of them new. Before, area 3's reading of the old rule flagged 129 of its 134 stories.
 
 ADR 0072 sets `journey = true` on stories "whose actor is a person using Goodfetch". The spec of [Spec: Engine runtime (V1 area 3)](https://github.com/goodfetch/goodfetch/issues/213) applied that rule and flagged all but five of its 134 stories, since a developer is a person. That would make one Journey per lease rule, admission rule and governor rule, which is the inverted pyramid. Areas 1 and 2 read the same words more narrowly: area 1 flagged none of its 115 stories, and area 2 flagged 3 of 89. The owner asked for a test pyramid of unit, integration and end-to-end tests, with end-to-end tests "driven by a catalog of user journeys". Comparable projects choose what gets an end-to-end test in the same way:

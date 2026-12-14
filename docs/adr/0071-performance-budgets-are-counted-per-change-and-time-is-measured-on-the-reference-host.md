@@ -1,5 +1,7 @@
 # Performance budgets are counted on every change, and time is measured only on the reference host
 
+Status: Amended
+
 Every change is held to a **Performance budget** made only of figures that repeat exactly on a shared runner: instruction counts and heap metrics under Valgrind, compared with the change's base in the same job; counts of protocol messages, bytes and renders, as snapshots; and the Console's bundle bytes. Resident memory has ceilings. Wall time never fails a change: it is measured every night on `main`'s head on the reference host, as the **Performance series**, once the owner approves that use, and at release by ADR 0025's benchmark, whose Δ rule is unchanged.
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no suite, test layout, Journey surface, security boundary, Performance budget, Feature kind (`screen:`) or actor exists for the Console.

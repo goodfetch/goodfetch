@@ -193,7 +193,11 @@ export class Run extends Handle {
   }
 }
 
-/** The events a `Session` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each. */
+/**
+ * The events a `Session` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each.
+ *
+ * @experimental
+ */
 export interface SessionEvents {
   /**
    * A page opened in the Session: one `session.new_page` or `run.new_page` opened, or a popup one of its pages opened. Published while `session.on` listens to `page`.
@@ -569,7 +573,11 @@ export class WebSocket {
   }
 }
 
-/** The events a `Page` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each. */
+/**
+ * The events a `Page` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each.
+ *
+ * @experimental
+ */
 export interface PageEvents {
   /**
    * The page wrote a message to its console, `ConsoleMessage`: its type, text and location. Sent on each `page.on` call that listens to `console`, the only time the engine reads the page's console.

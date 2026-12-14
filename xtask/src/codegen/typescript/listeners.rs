@@ -194,7 +194,15 @@ fn opens_value(class: &str, listener: &Listener<'_>, events: &str) -> String {
 /// event, the handle a payload opened or the payload itself.
 fn events_interface(class: &str, listener: &Listener<'_>) -> String {
     let mut text = format!(
-        "\n/** The events a `{class}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each. */\nexport interface {class}Events {{\n"
+        "\n{}export interface {class}Events {{\n",
+        doc(
+            "",
+            &format!(
+                "The events a `{class}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each."
+            ),
+            listener.operation.stability,
+            listener.operation.deprecated.as_ref(),
+        )
     );
     for listened in &listener.events {
         text.push_str(&doc(

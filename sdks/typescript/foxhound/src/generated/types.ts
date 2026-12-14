@@ -332,6 +332,9 @@ export type CrawlRequestOutcome = {
    */
   request: OutcomeRequest;
 } & CrawlRequestOutcome1;
+/**
+ * @experimental
+ */
 export type CrawlRequestOutcome1 =
   | {
       kind: "succeeded";
@@ -499,6 +502,9 @@ export type StagedEnqueue = {
     [k: string]: unknown;
   };
 } & StagedEnqueue1;
+/**
+ * @experimental
+ */
 export type StagedEnqueue1 =
   | {
       /**
@@ -598,6 +604,9 @@ export type StagedSeed = {
     [k: string]: unknown;
   };
 } & StagedSeed1;
+/**
+ * @experimental
+ */
 export type StagedSeed1 =
   | {
       /**
@@ -934,6 +943,9 @@ export type FieldFilter = {
    */
   field: string;
 } & FieldFilter1;
+/**
+ * @experimental
+ */
 export type FieldFilter1 =
   | {
       op: "equals";

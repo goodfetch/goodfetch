@@ -296,7 +296,11 @@ fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
                 "properties": {
                     "run_id": { "$ref": "#/$defs/SharedId" },
                     "reason": { "$ref": "#/$defs/AbortDetail" }
-                }
+                },
+                "oneOf": [
+                    { "type": "object", "properties": { "kind": { "const": "now" } } },
+                    { "type": "object", "properties": { "kind": { "const": "later" } } }
+                ]
             },
             "AbortDetail": { "type": "string", "description": "Why the Run stopped." }
         },
@@ -320,6 +324,13 @@ fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
         desc("RunAbortParams").contains("@experimental"),
         "RunAbortParams missing @experimental: {}",
         desc("RunAbortParams")
+    );
+    let hoisted_branch = defs["RunAbortParams"]["allOf"][1]["description"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        hoisted_branch.contains("@experimental"),
+        "RunAbortParams hoisted allOf union branch missing @experimental: {hoisted_branch}"
     );
     assert!(
         desc("AbortDetail").contains("@experimental"),
@@ -349,5 +360,70 @@ fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
     assert!(
         !ops.contains("@experimental\n   */\n  \"daemon.health\":"),
         "CollieOperationTypes must not mark stable daemon.health @experimental:\n{ops}"
+    );
+}
+
+#[test]
+fn experimental_listener_marks_events_interface_experimental() {
+    let generated =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/goodfetch-protocol/generated");
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(generated.join(name)).unwrap()).unwrap()
+    };
+    let (bundle, collie, foxhound) = (
+        read("bundle.json"),
+        read("collie.json"),
+        read("foxhound.json"),
+    );
+    let layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, "0.0.0").unwrap();
+    let files = super::generate(&layer).unwrap().files;
+    let handles = files
+        .iter()
+        .find_map(|(name, text)| (*name == "handles.ts").then_some(text.as_str()))
+        .unwrap();
+    assert!(
+        handles.contains("@experimental\n */\nexport interface SessionEvents {"),
+        "SessionEvents missing @experimental:\n{handles}"
+    );
+    assert!(
+        handles.contains("@experimental\n */\nexport interface PageEvents {"),
+        "PageEvents missing @experimental:\n{handles}"
+    );
+}
+
+#[test]
+fn experimental_hoisted_numbered_helper_types_carry_tsdoc_marker_while_stable_do_not() {
+    let source = "\
+/**
+ * An Experimental intersection type.
+ *
+ * @experimental
+ */
+export type FieldFilter = {
+  field: string;
+} & FieldFilter1;
+export type FieldFilter1 =
+  | { op: \"equals\"; value: unknown }
+  | { op: \"contains\"; text: string };
+/**
+ * A Stable union type.
+ */
+export type BlockCause = BlockCause2;
+export type BlockCause2 = \"captcha\" | \"waf\";
+";
+    let rewritten =
+        super::mark_experimental_helpers(source).expect("FieldFilter1 should be marked");
+    assert!(
+        rewritten.contains("/**\n * @experimental\n */\nexport type FieldFilter1 ="),
+        "FieldFilter1 missing @experimental:\n{rewritten}"
+    );
+    assert!(
+        !rewritten.contains("/**\n * @experimental\n */\nexport type BlockCause2 ="),
+        "stable BlockCause2 must not be marked @experimental:\n{rewritten}"
+    );
+    assert_eq!(
+        super::mark_experimental_helpers(&rewritten),
+        None,
+        "mark_experimental_helpers must be idempotent"
     );
 }

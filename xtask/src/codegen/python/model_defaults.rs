@@ -1,11 +1,17 @@
-//! The defaults `datamodel-code-generator` writes as an object's bare
-//! dict (`transform: Annotated[FieldTransform | None, ...] = {"kind":
-//! "text"}`), which a type checker rejects for a model-typed field: each is
-//! rewritten as a factory that constructs the model from that object,
-//! `Field(default_factory=lambda: FieldTransform.model_validate({...}))`,
-//! so every instance gets its own and pyright and mypy accept it. A field
-//! whose type is no model of the file, such as a `dict[str, str]`, keeps
-//! its dict. The caller formats the rewritten file with ruff again.
+//! Post-processing passes on `datamodel-code-generator`'s `models.py` output:
+//!
+//! 1. Rewrites model-typed fields whose default is a bare dict (`transform:
+//!    Annotated[FieldTransform | None, ...] = {"kind": "text"}`) into a
+//!    `Field(default_factory=lambda: FieldTransform.model_validate({...}))`
+//!    factory so every instance gets its own and pyright/mypy accept it; fields
+//!    whose type is no model of the file, such as `dict[str, str]`, keep their
+//!    dict.
+//! 2. Ensures every Experimental `RootModel` class carries a class docstring
+//!    and every `TypeAliasType` referenced only by Experimental classes carries
+//!    an attribute docstring with [`super::super::EXPERIMENTAL`] so Griffe
+//!    reads the Experimental marker on each (ADR 0030).
+//!
+//! The caller formats the rewritten file with ruff again.
 
 use std::fmt::Write as _;
 

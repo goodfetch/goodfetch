@@ -1071,8 +1071,88 @@ fn sub_object_stability(sub_object: &handles::SubObject<'_>) -> Stability {
     }
 }
 
+/// What [`mark_experimental_helpers`] does to `json-schema-to-typescript`'s
+/// output, part of each output's recipe so a change here makes committed
+/// files stale.
+pub(super) const EXPERIMENTAL_HELPERS_REWRITE: &str =
+    "experimental-helpers: TSDoc @experimental on hoisted numbered helper types";
+
+/// Adds `/**\n * @experimental\n */` to every top-level numbered helper type
+/// (`Foo1`, `Foo2`, …) that `json-schema-to-typescript` hoists out of an
+/// Experimental top-level type (`Foo`) without copying its `TSDoc` tag
+/// (ADRs 0030 and 0099); `None` when nothing changed.
+pub(super) fn mark_experimental_helpers(source: &str) -> Option<String> {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut experimental_bases = BTreeSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(name) = exported_type_name(line) else {
+            continue;
+        };
+        if preceding_jsdoc_has_experimental(&lines, index) {
+            experimental_bases.insert(name);
+        }
+    }
+    if experimental_bases.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(source.len());
+    let mut changed = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = exported_type_name(line) {
+            let base = name.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            if base.len() < name.len()
+                && experimental_bases.contains(base)
+                && !preceding_jsdoc_has_experimental(&lines, index)
+            {
+                if index > 0 && lines[index - 1].trim() == "*/" {
+                    let close = lines[index - 1];
+                    let trim_len = out.len().saturating_sub(close.len());
+                    out.truncate(trim_len);
+                    out.push_str(" *\n * @experimental\n");
+                    out.push_str(close);
+                } else {
+                    out.push_str("/**\n * @experimental\n */\n");
+                }
+                changed = true;
+            }
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
+fn exported_type_name(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("export type ")
+        .or_else(|| line.strip_prefix("export interface "))?;
+    let name: &str = rest
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn preceding_jsdoc_has_experimental(lines: &[&str], index: usize) -> bool {
+    if index == 0 || !lines[index - 1].trim().ends_with("*/") {
+        return false;
+    }
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        let trimmed = lines[cursor].trim();
+        if trimmed.contains("@experimental") {
+            return true;
+        }
+        if trimmed.starts_with("/**") {
+            return false;
+        }
+    }
+    false
+}
+
 /// Appends `TSDoc`'s `@experimental` tag to every definition in `input["$defs"]`
-/// that belongs only to Experimental catalog entries (ADRs 0030 and 0099).
+/// that belongs only to Experimental catalog entries (ADRs 0030 and 0099),
+/// including `allOf` union branches hoisted by `intersections.rs`.
 fn mark_experimental_definitions(input: &mut serde_json::Value, experimental: &BTreeSet<String>) {
     let Some(definitions) = input
         .get_mut("$defs")
@@ -1087,24 +1167,40 @@ fn mark_experimental_definitions(input: &mut serde_json::Value, experimental: &B
         else {
             continue;
         };
-        let description = object
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .trim_end();
-        if description
-            .lines()
-            .any(|line| line.trim() == "@experimental")
+        append_experimental_description(object);
+        if let Some(branches) = object
+            .get_mut("allOf")
+            .and_then(serde_json::Value::as_array_mut)
         {
-            continue;
+            for branch in branches {
+                if let Some(branch_object) = branch.as_object_mut()
+                    && (branch_object.contains_key("oneOf") || branch_object.contains_key("anyOf"))
+                {
+                    append_experimental_description(branch_object);
+                }
+            }
         }
-        let marked = if description.is_empty() {
-            "@experimental".to_owned()
-        } else {
-            format!("{description}\n\n@experimental")
-        };
-        object.insert("description".to_owned(), serde_json::Value::String(marked));
     }
+}
+
+fn append_experimental_description(object: &mut serde_json::Map<String, serde_json::Value>) {
+    let description = object
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim_end();
+    if description
+        .lines()
+        .any(|line| line.trim() == "@experimental")
+    {
+        return;
+    }
+    let marked = if description.is_empty() {
+        "@experimental".to_owned()
+    } else {
+        format!("{description}\n\n@experimental")
+    };
+    object.insert("description".to_owned(), serde_json::Value::String(marked));
 }
 
 /// The methods of `handle` that build a value without a call (ADR 0099).

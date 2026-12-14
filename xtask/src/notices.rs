@@ -280,12 +280,13 @@ pub(crate) struct Arguments {
     side: Vec<PathBuf>,
     /// Declaratively discovers external competitor sides from a registry
     /// directory (e.g. `goodfetch-bench/competitors`) containing
-    /// `competitor.toml` manifests with npm/Python lockfiles.
+    /// `competitor.toml` manifests with npm/Python lockfiles, and checks them
+    /// in addition to the workspace.
     #[arg(long, conflicts_with_all = ["inputs", "out"])]
     competitors_dir: Option<PathBuf>,
 }
 
-pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
+fn collect_findings(arguments: &Arguments, environment: &Environment) -> Result<Vec<Finding>> {
     let mut sides: Vec<PathBuf> = arguments
         .side
         .iter()
@@ -294,11 +295,8 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     if let Some(dir) = &arguments.competitors_dir {
         sides.extend(discover_competitor_sides(&environment.path(dir))?);
     }
-    if !sides.is_empty() {
-        return Ok(crate::check::report(&check_sides(
-            &environment.root,
-            &sides,
-        )?));
+    if arguments.competitors_dir.is_none() && !sides.is_empty() {
+        return check_sides(&environment.root, &sides);
     }
     let inputs: Vec<PathBuf> = arguments
         .inputs
@@ -310,9 +308,198 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         inputs: &inputs,
     };
     let out = arguments.out.as_deref().map(|path| environment.path(path));
-    Ok(crate::check::report(&check(
-        &environment.root,
-        &sources,
-        out.as_deref(),
+    let mut findings = check(&environment.root, &sources, out.as_deref())?;
+    if !sides.is_empty() {
+        findings.extend(check_sides(&environment.root, &sides)?);
+    }
+    Ok(findings)
+}
+
+pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
+    Ok(crate::check::report(&collect_findings(
+        arguments,
+        environment,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
+
+    use anyhow::Result;
+
+    use super::{Arguments, collect_findings, run};
+    use crate::environment::Environment;
+
+    const INSTALLED: [(&str, &str); 8] = [
+        (
+            "notices-installed/permissive-package.json",
+            "node_modules/.pnpm/permissive-package@1.0.0_peer-package@4.0.0/node_modules/permissive-package/package.json",
+        ),
+        (
+            "notices-installed/scoped-transitive-package.json",
+            "node_modules/.pnpm/@scoped+transitive-package@2.0.0/node_modules/@scoped/transitive-package/package.json",
+        ),
+        (
+            "notices-installed/peer-package.json",
+            "node_modules/.pnpm/peer-package@4.0.0/node_modules/peer-package/package.json",
+        ),
+        (
+            "notices-installed/dev-only-tool.json",
+            "node_modules/.pnpm/dev-only-tool@1.0.0/node_modules/dev-only-tool/package.json",
+        ),
+        (
+            "notices-installed/permissive_dist-1.0.0.METADATA",
+            ".venv/lib/python3.14/site-packages/permissive_dist-1.0.0.dist-info/METADATA",
+        ),
+        (
+            "notices-installed/speed_dist-2.3.0.METADATA",
+            ".venv/lib/python3.14/site-packages/speed_dist-2.3.0.dist-info/METADATA",
+        ),
+        (
+            "notices-installed/dev_only_dist-5.0.0.METADATA",
+            ".venv/lib/python3.14/site-packages/dev_only_dist-5.0.0.dist-info/METADATA",
+        ),
+        (
+            "notices-installed/typing_extensions-4.16.0.METADATA",
+            ".venv/lib/python3.14/site-packages/typing_extensions-4.16.0.dist-info/METADATA",
+        ),
+    ];
+
+    fn fixtures_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    }
+
+    fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = destination.join(entry.file_name());
+            if from.is_dir() {
+                copy_tree(&from, &to)?;
+            } else {
+                std::fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_packages(target: &Path) -> Result<()> {
+        let fixtures = fixtures_dir();
+        for (fixture, relative) in INSTALLED {
+            let destination = target.join(relative);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(fixtures.join(fixture), destination)?;
+        }
+        Ok(())
+    }
+
+    fn add_competitor_side(root: &Path, name: &str) -> Result<PathBuf> {
+        let fixtures = fixtures_dir();
+        let side = root.join("competitors").join(name);
+        std::fs::create_dir_all(&side)?;
+        std::fs::write(side.join("competitor.toml"), b"name = \"side\"\n")?;
+        for lockfile in ["pnpm-lock.yaml", "uv.lock"] {
+            std::fs::copy(fixtures.join("notices").join(lockfile), side.join(lockfile))?;
+        }
+        install_packages(&side)?;
+        Ok(side)
+    }
+
+    fn environment_for(root: &Path) -> Environment {
+        let mut environment = Environment::of(&[]);
+        environment.root = root.to_path_buf();
+        environment
+    }
+
+    #[test]
+    fn competitors_dir_checks_both_workspace_and_competitor_sides() {
+        let workspace = tempfile::tempdir().unwrap();
+        copy_tree(&fixtures_dir().join("notices"), workspace.path()).unwrap();
+        install_packages(workspace.path()).unwrap();
+        let side = add_competitor_side(workspace.path(), "clean-side").unwrap();
+        let env = environment_for(workspace.path());
+        let args = Arguments {
+            inputs: Vec::new(),
+            out: None,
+            side: Vec::new(),
+            competitors_dir: Some(PathBuf::from("competitors")),
+        };
+
+        // Baseline: both workspace and competitor side clean -> PASS.
+        assert_eq!(run(&args, &env).unwrap(), ExitCode::SUCCESS);
+
+        // Workspace has a disallowed license while competitor side is clean -> MUST FAIL.
+        let ws_manifest = workspace.path().join("chromium/third-party.toml");
+        let original_ws = std::fs::read_to_string(&ws_manifest).unwrap();
+        std::fs::write(
+            &ws_manifest,
+            original_ws.replace(r#"license = "Unicode-3.0""#, r#"license = "SSPL-1.0""#),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&args, &env).unwrap(),
+            ExitCode::FAILURE,
+            "--competitors-dir must not skip workspace license checks"
+        );
+
+        // Restore workspace; competitor side has a disallowed license -> MUST FAIL.
+        std::fs::write(&ws_manifest, &original_ws).unwrap();
+        let side_meta = side
+            .join(".venv/lib/python3.14/site-packages/permissive_dist-1.0.0.dist-info/METADATA");
+        let original_side = std::fs::read_to_string(&side_meta).unwrap();
+        std::fs::write(
+            &side_meta,
+            original_side.replace(
+                "License-Expression: BSD-3-Clause",
+                "License-Expression: SSPL-1.0",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&args, &env).unwrap(),
+            ExitCode::FAILURE,
+            "--competitors-dir must still check competitor sides"
+        );
+
+        // Both workspace and competitor side fail simultaneously -> findings are merged.
+        std::fs::write(
+            &ws_manifest,
+            original_ws.replace(r#"license = "Unicode-3.0""#, r#"license = "SSPL-1.0""#),
+        )
+        .unwrap();
+        let merged = collect_findings(&args, &env).unwrap();
+        let subjects: Vec<&str> = merged
+            .iter()
+            .map(|finding| finding.subject.as_str())
+            .collect();
+        assert!(
+            subjects.contains(&"chromium ICU@77.1"),
+            "expected workspace finding in merged findings: {subjects:?}"
+        );
+        assert!(
+            subjects.contains(&"python permissive-dist@1.0.0"),
+            "expected competitor side finding in merged findings: {subjects:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_side_only_checks_the_side_without_workspace_install() {
+        let workspace = tempfile::tempdir().unwrap();
+        copy_tree(&fixtures_dir().join("notices"), workspace.path()).unwrap();
+        // Workspace packages are intentionally NOT installed.
+        let side = add_competitor_side(workspace.path(), "only-side").unwrap();
+        let env = environment_for(workspace.path());
+        let args = Arguments {
+            inputs: Vec::new(),
+            out: None,
+            side: vec![side],
+            competitors_dir: None,
+        };
+        assert_eq!(run(&args, &env).unwrap(), ExitCode::SUCCESS);
+    }
 }

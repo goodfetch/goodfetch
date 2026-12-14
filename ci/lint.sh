@@ -72,7 +72,9 @@ if [[ $profile == fmt || $profile == types ]]; then
     step pyright 'uv run pyright'
     step mypy 'uv run mypy .'
   fi
-  steps_end
+  _rc=0
+  steps_end || _rc=$?
+  exit "$_rc"
 fi
 
 build_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-xtask-build.XXXXXX")

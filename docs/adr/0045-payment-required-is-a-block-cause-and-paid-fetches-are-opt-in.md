@@ -1,5 +1,7 @@
 # Payment Required is a Block cause, and Paid fetches are opt-in, capped and journaled
 
+Status: Amended
+
 A site that asks a crawler to pay, with HTTP 402 or a paywall redirect, gets the Block cause `payment_required`. Goodfetch never escalates, rotates or retries past it, because changing identity to avoid a payment gate is the masking the legal research rates medium to high risk. A run can instead pay, from the user's own Cloudflare account or wallet, through Cloudflare's pay-per-crawl headers or x402. It pays only domains the user approved outside the run, under a price cap and a currency Limit reserved before sending, through the Effect journal, so that a resume never pays twice. Goodfetch itself never charges anyone or holds money. This answers pain #6 (`compliance-site-owner-politeness`): site owners who want to be paid rather than merely block. Decided in [Network defaults](https://github.com/goodfetch/goodfetch/issues/118).
 
 > Amended by [ADR 0088](0088-collie-carries-every-capability-except-those-only-many-pages-need.md): Paid fetches are Foxhound's. A Collie run meets a demand for payment as the Block cause `payment_required` and never pays, and `pay_domains` given to a Run on a Collie engine is refused like any other setting Collie does not carry, with `not_in_product` ([ADR 0087](0087-each-product-is-an-executable-crate-that-links-only-its-crates-and-has-its-own-size-budget.md)).

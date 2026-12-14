@@ -1,5 +1,7 @@
 # Collie's TLS relay links wreq's BoringSSL but not wreq, and forwards the browser's own HTTP/2
 
+Status: Amended
+
 Collie's executable links BoringSSL for one purpose: the TLS relay that ADR 0042 builds for certificate exceptions in browser Sessions. It links BoringSSL through `btls`, `btls-sys` and `tokio-btls`, the BoringSSL fork that `wreq` itself uses, at `wreq`'s version, and no crate in Collie but the relay's and these three may depend on them. `wreq` stays banned from Collie, since the impersonated HTTP fetch tiers stay Foxhound's (ADR 0088). Upstream, the relay sends a ClientHello rebuilt from the one the browser sent it, offering the browser's own ALPN list. It then forwards the browser's own HTTP/2 (or HTTP/1.1) bytes unchanged, so it links no HTTP stack.
 
 ADR 0042 built the relay "through wreq", ADR 0088 gave the relay to Collie, and ADR 0087 banned "`wreq` and its BoringSSL" from Collie's executable without weighing the relay. The three could not all hold. Primary sources show:

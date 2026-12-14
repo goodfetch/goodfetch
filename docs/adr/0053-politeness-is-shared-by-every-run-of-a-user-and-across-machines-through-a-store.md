@@ -1,5 +1,7 @@
 # Politeness is shared by every run of a user, and across machines through an optional Politeness store
 
+Status: Amended
+
 ADR 0021's per-domain limits (8 requests in flight, `Retry-After`, backoff from 2 s to 60 s, a 429 halving concurrency) lived in each run's own state (ADR 0004). Three runs crawling one site therefore sent it 24 requests at once, and a 429 seen by one run slowed none of the others. Pain #15 (`ops-scale-ratelimit-scheduling`) is this: crawlee#4039 kept hammering a domain despite its backoff, crawlee-python#1437 fell into a "death spiral" of 429s, and a potential user ruled out an engine "because it lacks built-in distributed rate limiting" (hn-102). **Politeness**, the per-domain and per-proxy limits, is now shared by every run of a user on a machine, whichever engine runs it, and across machines through an optional **Politeness store** that speaks the Redis protocol. Decided in [Scaling past one engine](https://github.com/goodfetch/goodfetch/issues/116).
 
 How comparable tools share their limits:

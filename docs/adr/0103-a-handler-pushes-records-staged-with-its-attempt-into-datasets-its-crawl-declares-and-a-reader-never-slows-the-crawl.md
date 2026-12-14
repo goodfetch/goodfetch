@@ -1,12 +1,14 @@
 # A handler pushes Records staged with its attempt into Datasets its crawl declares, and a reader never slows the crawl
 
+Status: Amended
+
 A crawl's handler pushes each Record through its context into a Dataset its crawl declares. The Record is staged with the attempt and commits once with it, numbered in its Dataset. A program reads committed Records back as a stream that starts at the Dataset's first Record and never slows the crawl. Sinks are settings, an Export is a file the program saves wherever the engine runs, and every Run keeps a Key-value store.
 
 > Amended by [ADR 0139](0139-a-continuous-crawl-is-a-run-that-revisits-each-url-by-its-revisit-policy-reads-syndication-feeds-as-standing-sources-and-ends-only-when-told.md): in a Continuous crawl, Records leave the run file once every Sink has acknowledged them and `crawl.continuous.retention` (7 days) has passed; a Record no Sink acknowledged is never removed, so a Continuous crawl with no Sink keeps every Record and warns about the file's growth, and exports read what the run file holds.
 
 **What this answers.**
-- Pain 11 of the [research on competitors' APIs](../../rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md) (duplicate or partial results on retry), and its open questions 13 (push or pull) and 14 (a schema per Dataset, or plain dicts).
-- The [crawl frameworks note](../../rnd/research/ai-sdk-and-apis/consumer-api/crawl-frameworks.md) §4.2 and §6.14.
+- Pain 11 of the research on competitors' APIs (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md`) (duplicate or partial results on retry), and its open questions 13 (push or pull) and 14 (a schema per Dataset, or plain dicts).
+- The crawl frameworks note (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/consumer-api/crawl-frameworks.md`) §4.2 and §6.14.
 - What ADRs 0079, 0081, 0082 and 0093 handed over: dropped and rejected Records, where the Records sequence starts, how a Dataset is declared and the code of a rejected Record, and pushing from the handler.
 
 **Competitors, re-read at tagged releases on 2026-10-15.**

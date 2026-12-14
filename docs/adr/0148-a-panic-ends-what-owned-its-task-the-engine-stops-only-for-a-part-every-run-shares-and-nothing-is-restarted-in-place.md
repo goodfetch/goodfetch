@@ -1,5 +1,7 @@
 # A panic ends what owned its task, the engine stops only for a part every Run shares, and nothing is restarted in place
 
+Status: Amended
+
 When a task of the engine panics outside a crawl's attempt, what owned that task ends, and only that: a call is answered with an error, a Connection ends, a Run fails, a Page, a Session or a browser closes. The engine stops only when the task was a part every Run shares. Nothing that panicked is restarted in place. Decided by the owner on 2026-11-10 in the grilling of decision G-14 of the consolidated review: Q1 to Q6 answered "Yes, all six", Q7 to Q13 "Yes, all seven", Q14 to Q16 "Yes to all, confirmed", and, after an independent check of the grilling's drafts, Qa to Qd "Yes, all four", each answer accepting the recommendation as put. The wording is the grilling session's; the owner did not read it.
 
 ADR 0057 kept unwinding so that a panic "fails only that task", and ADR 0038 gave every task an owner. Neither said what follows:

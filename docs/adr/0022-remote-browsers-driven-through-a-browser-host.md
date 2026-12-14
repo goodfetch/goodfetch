@@ -1,5 +1,7 @@
 # A remote browser is driven through a Browser host beside it
 
+Status: Amended
+
 Goodfetch Cloud sells hosted browsers to code and agents that run elsewhere ([Cloud readiness](https://github.com/goodfetch/goodfetch/issues/69)). Each of those browsers runs with a Browser host: a Goodfetch process beside it that carries out a Session's operations (click this target, fill this field) with the guard, over a pipe, and returns one answer. A run on the user's machine opens a Session there and pays one network round trip per action, while its run state (cookies, Datasets, journals) stays in the user's engine. The Browser host speaks the same JSON-RPC operations as the engine, so one conformance suite covers both (ADR 0001), and serves one Session before it is wiped. Decided in [Adopt site-access decisions](https://github.com/goodfetch/goodfetch/issues/76).
 
 > Amended by [ADR 0096](0096-the-browser-host-runs-from-either-products-executable-and-goodfetch-cloud-runs-each-run-on-the-product-it-needs.md): the Browser host is the `browser-host` command of either Product's executable, and Goodfetch ships it in Collie's image, for Goodfetch Cloud's hosted browsers and for self-hosters alike.

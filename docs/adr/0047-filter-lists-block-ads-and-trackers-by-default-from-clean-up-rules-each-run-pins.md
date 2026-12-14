@@ -1,5 +1,7 @@
 # Filter lists block ads and trackers by default, from Clean-up rules that each run pins
 
+Status: Amended
+
 Every browser Session blocks ads and trackers by default, in every Access mode. Brave's `adblock-rust` matches each request inside the interception ADR 0014 already runs, and a never-block list keeps challenge, anti-bot, anti-fraud and payment scripts loading whatever the Filter lists say. The same rules remove ads, Consent prompt leftovers and page annoyances from extracted content in every tier. On the live page they hide those elements through a style sheet the site cannot see on Chromium, and only on demand on Firefox and WebKit, where any hiding is visible. The rules come as **Clean-up rules**:
 - the part whose licences allow embedding (CC BY-SA, MPL-2.0 and MIT for the rules; Apache-2.0 and MPL-2.0 for the release's stand-ins beside them), precompiled in the binary;
 - the full set, a digest-pinned download refreshed in every release;

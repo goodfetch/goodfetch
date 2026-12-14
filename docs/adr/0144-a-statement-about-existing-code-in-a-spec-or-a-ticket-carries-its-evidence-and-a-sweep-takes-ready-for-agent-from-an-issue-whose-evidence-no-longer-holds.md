@@ -1,5 +1,7 @@
 # A statement about existing code in a spec or a ticket carries its evidence, and a sweep takes `ready-for-agent` from an issue whose evidence no longer holds
 
+Status: Amended
+
 A spec or a ticket that says what today's code does lists each such statement with the file and symbol that show it and the commit they were read at. A command of `xtask` checks those citations against `main`, and an issue whose citation no longer holds loses `ready-for-agent` until someone reads the code again. Proposed by an agent and accepted by the owner on 2026-11-10.
 
 On 2026-11-09 a read of the refactor's issues against `main` found statements about existing code that the code contradicts, and the repair of 2026-11-10 confirmed 40 of them: 14 in spec #2138 and its tickets, 18 in spec #2139 and its tickets, and 8 in six tickets beside them. The same reading of specs #2164, #2165 and #2194 that day corrected about 80 more. The statements set what the tickets build:

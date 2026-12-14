@@ -1,5 +1,7 @@
 # Distributed and crash behaviour is simulated on Tokio, model-checked in TLA+, and faulted at I/O seams
 
+Status: Amended
+
 Leases and run epochs (ADR 0003), Checkpoints (ADR 0002), the writer lock (ADR 0031), Daemon groups (ADR 0055), Partitioned crawls (ADR 0054), the Politeness store's degraded shares (ADR 0053), the Usage ledger (ADR 0041) and Sink delivery (ADR 0026) are correct only if they stay correct under crashes, power cuts, partitions, clock skew and unlucky timing. Ordinary tests meet none of these on purpose, and nothing tested ADR 0002's power-cut promise. Each behaviour is therefore tested at every layer that can break it: a **Simulation** of several hosts on turmoil, with no runtime swap; model-based tests in one process with a crash VFS under SQLite; TLA+ models checked by TLC and validated against traces of the code; and real processes under kills, LazyFS and Toxiproxy. Faults enter only at I/O seams, never through failpoints.
 
 No single tool covers Goodfetch: every Rust simulator runs one process, and none carries Chromium, sink processes, Script sandbox workers or SQLite's own C file I/O. Comparable projects layer their tools the same way:
@@ -7,7 +9,7 @@ No single tool covers Goodfetch: every Rust simulator runs one process, and none
 - etcd model-checks its Raft library in TLA+ with trace validation ([etcd-io/raft](https://github.com/etcd-io/raft/blob/main/tla/README.md)), and its robustness suite adds failpoints, `kill` and LazyFS.
 - SQLite tests crashes through a VFS that drops unsynced writes ([testing](https://sqlite.org/testing.html)).
 
-Decided in [Deterministic simulation and crash testing for leases, fencing, groups and run state](https://github.com/goodfetch/goodfetch/issues/275), answered by the agent on the owner's delegation, on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-deterministic-testing.md)) and [Rust test tooling in 2026](https://github.com/goodfetch/goodfetch/issues/263) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-rust-test-tooling.md)). It builds on ADR 0059's `Clock` and `Entropy` and on ADR 0062's test layout and `goodfetch-test-support`. The rules every test follows are in `TESTING.md`.
+Decided in [Deterministic simulation and crash testing for leases, fencing, groups and run state](https://github.com/goodfetch/goodfetch/issues/275), answered by the agent on the owner's delegation, on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-deterministic-testing.md`) and [Rust test tooling in 2026](https://github.com/goodfetch/goodfetch/issues/263) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-rust-test-tooling.md`). It builds on ADR 0059's `Clock` and `Entropy` and on ADR 0062's test layout and `goodfetch-test-support`. The rules every test follows are in `TESTING.md`.
 
 ## Decision
 

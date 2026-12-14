@@ -21,6 +21,7 @@ import {
   Crawl,
   Foxhound,
   seed,
+  type CrawlRunReport,
   type FoxhoundSettings,
   type PageField,
 } from "../../../sdks/typescript/foxhound/src/index.ts";
@@ -418,6 +419,8 @@ function parseWarmJobLine(line: string): HandledJobArgs | "quit" {
   };
 }
 
+type HandledOutcome = { readonly report: CrawlRunReport } | { readonly error: string };
+
 export async function runHandledCrawlOnConnection(
   foxhound: HandledConnectionLike,
   args: HandledJobArgs,
@@ -435,39 +438,68 @@ export async function runHandledCrawlOnConnection(
     handlerCalls += 1;
   });
 
-  let drained: DrainedHandledSnapshot | undefined;
-  let pagesSucceeded = 0;
-  let browserLaunched = false;
-  let failureMessage: string | null = null;
-
+  let outcome: HandledOutcome;
   try {
     const run = await foxhound.startCrawl(crawl, {
       seeds: [seed(args.url, page)],
       runId: args.runId,
       settings: args.settings,
     });
-    const report = await run.finish();
-    browserLaunched = report.usage.browserTime > 0;
-    pagesSucceeded = report.requests?.succeeded ?? 0;
-    if (report.lifecycle !== "finished" || report.completeness !== "complete") {
-      failureMessage = `Foxhound handled crawl did not finish complete: lifecycle=${report.lifecycle}, completeness=${report.completeness}`;
-    } else if (report.requests === undefined || report.requests === null) {
-      failureMessage = "Foxhound handled crawl finished without request counts";
-    } else {
-      drained = await drainHandledSnapshot(
-        ({ after, through, limit }) =>
-          foxhound.call("dataset.page", {
-            run_id: args.runId,
-            dataset: args.datasetName,
-            limit,
-            ...(after === undefined ? {} : { after }),
-            ...(through === undefined ? {} : { through }),
-          }),
-        startedMs,
-      );
-    }
+    outcome = { report: await run.finish() };
   } catch (err: unknown) {
-    failureMessage = err instanceof Error ? err.message : String(err);
+    outcome = { error: err instanceof Error ? err.message : String(err) };
+  }
+  return finishHandledTrial({
+    outcome,
+    startedMs,
+    handlerCalls,
+    mode: args.mode,
+    fetchPage: ({ after, through, limit }) =>
+      foxhound.call("dataset.page", {
+        run_id: args.runId,
+        dataset: args.datasetName,
+        limit,
+        ...(after === undefined ? {} : { after }),
+        ...(through === undefined ? {} : { through }),
+      }),
+  });
+}
+
+/** Preserve usage on failed trials and drain only complete crawls with request counts. */
+export async function finishHandledTrial({
+  outcome,
+  startedMs,
+  handlerCalls,
+  mode,
+  fetchPage,
+}: {
+  readonly outcome: HandledOutcome;
+  readonly startedMs: number;
+  readonly handlerCalls: number;
+  readonly mode: HandledJobArgs["mode"];
+  readonly fetchPage: Parameters<typeof drainHandledSnapshot>[0];
+}): Promise<HandledTrialOutput> {
+  let drained: DrainedHandledSnapshot | undefined;
+  let pagesSucceeded = 0;
+  let browserLaunched = false;
+  let failureMessage: string | null = null;
+  if ("error" in outcome) {
+    failureMessage = outcome.error;
+  } else {
+    const { report } = outcome;
+    try {
+      browserLaunched = report.usage.browserTime > 0;
+      pagesSucceeded = report.requests?.succeeded ?? 0;
+      if (report.lifecycle !== "finished" || report.completeness !== "complete") {
+        failureMessage = `Foxhound handled crawl did not finish complete: lifecycle=${report.lifecycle}, completeness=${report.completeness}`;
+      } else if (report.requests === undefined || report.requests === null) {
+        failureMessage = "Foxhound handled crawl finished without request counts";
+      } else {
+        drained = await drainHandledSnapshot(fetchPage, startedMs);
+      }
+    } catch (err: unknown) {
+      failureMessage = err instanceof Error ? err.message : String(err);
+    }
   }
 
   const closeCompletedMs = performance.now() - startedMs;
@@ -491,7 +523,7 @@ export async function runHandledCrawlOnConnection(
       steady_rate_per_sec: steadyRatePerSec,
     },
     handler_calls: handlerCalls,
-    handled_mode: args.mode,
+    handled_mode: mode,
   };
 }
 

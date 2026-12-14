@@ -1089,17 +1089,27 @@ mod tests {
         assert_ne!(Workload::HttpMesh, Workload::HeldOutCrawl100);
         assert_eq!(TRAINING.len(), 3);
         assert_eq!(HELD_OUT.len(), 2);
-        for host in [
-            "scale.test",
-            "access.test",
-            "access.localhost",
-            "challenges.test",
-        ] {
-            assert!(
-                LAYER3_RESERVED_HOSTS.contains(&host),
-                "missing reserved host {host}"
-            );
-        }
+    }
+
+    // Keep the training suffix valid so only the reserved host excludes the workload.
+    #[rstest::rstest]
+    #[case::scale("scale.test.pgo-train.invalid")]
+    #[case::access("access.test.pgo-train.invalid")]
+    #[case::access_localhost("access.localhost.pgo-train.invalid")]
+    #[case::challenges("challenges.test.pgo-train.invalid")]
+    fn training_rejects_hosts_overlapping_layer3_workloads(#[case] host: &'static str) {
+        let workload = WorkloadDescriptor {
+            host,
+            ..Workload::HttpMesh.descriptor()
+        };
+
+        let result = verify_training_descriptors_disjoint(
+            &[workload],
+            &LAYER3_RESERVED_HOSTS,
+            &LAYER3_RESERVED_PATHS,
+        );
+
+        assert!(result.is_err());
     }
 
     #[test]

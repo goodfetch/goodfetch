@@ -624,16 +624,31 @@ mod tests {
 
     #[test]
     fn reads_targets_from_the_serialized_competitive_report() {
-        let report: UnifiedBenchReport = serde_json::from_str(include_str!(
-            "../../../goodfetch-bench/tests/fixtures/competitive-report.json"
-        ))
-        .expect("the report written by goodfetch-bench must parse");
-        let spider = report.into_spider_report().unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("competitive-report.json");
+        std::fs::write(
+            &report,
+            include_bytes!("../../../goodfetch-bench/tests/fixtures/competitive-report.json"),
+        )
+        .unwrap();
+
+        let measured = read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])
+            .expect("the report written by goodfetch-bench must parse");
+
+        let spider = measured.spider.expect("expected Spider measurements");
         let Sizes::Measured { points } = spider.sizes else {
             panic!("expected measured Spider sizes");
         };
-        assert_eq!(points.len(), 1);
-        assert_eq!((points[0].site_pages, points[0].concurrency), (10, 4));
+        let [point] = points.as_slice() else {
+            panic!("expected one Spider measurement");
+        };
+        assert_eq!((point.site_pages, point.concurrency), (10, 4));
+        assert!(matches!(
+            point.tools.get("spider"),
+            Some(SizeFigures::Measured {
+                peak_bytes: 26_214_400
+            })
+        ));
     }
 
     #[test]

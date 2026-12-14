@@ -116,7 +116,7 @@ fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
 /// issue 758).
 /// Covers: story:5-103, setting:consent.gpc
 #[test]
-fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
+fn only_a_gpc_launch_enables_global_privacy_control_api_feature() {
     let stock = arguments(&launch(true, None));
     let with_gpc = arguments(&Launch {
         gpc: GlobalPrivacyControl::On,

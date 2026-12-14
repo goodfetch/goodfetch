@@ -206,7 +206,7 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     PlaywrightSwitch {
         switch: SwitchKind::EnabledFeature("SkipListAccountsWithoutGaiaCookies"),
         disposition: Disposition::Refused,
-        reason: "Goodfetch already redirects Gaia startup traffic to https://gaia.invalid via CHROMIUM_BACKGROUND_TRAFFIC_OFF (ADR 0043) and keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlTest.",
+        reason: "Goodfetch already redirects Gaia startup traffic to https://gaia.invalid via CHROMIUM_BACKGROUND_TRAFFIC_OFF (ADR 0043) and keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlApi.",
     },
     // --- `chromiumSwitches` (Playwright 1.65.2 `chromiumSwitches.ts`) ---
     PlaywrightSwitch {
@@ -282,7 +282,7 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     PlaywrightSwitch {
         switch: SwitchKind::EnabledFeature("CDPScreenshotNewSurface"),
         disposition: Disposition::Refused,
-        reason: "Not required by Goodfetch's screenshot path on pinned Chrome 156; keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlTest.",
+        reason: "Not required by Goodfetch's screenshot path on pinned Chrome 159; keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlApi.",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--allow-pre-commit-input"),
@@ -544,7 +544,7 @@ pub(crate) struct Launch<'a> {
     /// (ADR 0042).
     pub(crate) relay_authority: Option<&'a str>,
     /// Whether this dedicated browser enables Chromium's
-    /// `GlobalPrivacyControlTest` feature for `Browser.setGlobalPrivacyControl`
+    /// `GlobalPrivacyControlApi` feature for `Browser.setGlobalPrivacyControl`
     /// (ADR 0048, issue 758).
     pub(crate) gpc: GlobalPrivacyControl,
     /// Fresh engine folder or in-place user Profile directory.

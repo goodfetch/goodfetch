@@ -2401,7 +2401,7 @@ pub(crate) struct LocalBrowser {
     /// The egress relay's certificate authority, which it trusts.
     authority: Option<Arc<Authority>>,
     /// Whether this dedicated browser enables Global Privacy Control
-    /// (`GlobalPrivacyControlTest` + `Browser.setGlobalPrivacyControl`,
+    /// (`GlobalPrivacyControlApi` + `Browser.setGlobalPrivacyControl`,
     /// ADR 0048, issue 758).
     gpc: bool,
     /// When this dedicated browser launches on a user's Profile directory in

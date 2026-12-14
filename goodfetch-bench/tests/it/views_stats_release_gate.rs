@@ -4286,7 +4286,8 @@ mod peak_memory_cost_and_pacing {
 
 mod trial_provenance {
     use goodfetch_bench::baseline::{
-        Baseline0Request, build_baseline_0_layer3_compare_request, plan_baseline_0_campaign,
+        Baseline0Request, build_baseline_0_layer3_compare_requests, plan_baseline_0_campaign,
+        verify_baseline_0_shipped_binaries,
     };
     use goodfetch_bench::calibration::load_builtin_calibration;
     use goodfetch_bench::compare::{
@@ -4483,26 +4484,65 @@ mod trial_provenance {
     fn baseline_0_request_threads_shipped_binaries_and_lifecycle_into_compare_request() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (base_musl, peak_musl) = base_and_peak_build_infos(VERSION_COMMIT);
-        let base_bin = write_stub_binary(tmp.path(), "foxhound-base-musl", &base_musl);
-        let peak_bin = write_stub_binary(tmp.path(), "foxhound-peak-musl", &peak_musl);
+        let fh_base_bin = write_stub_binary(tmp.path(), "foxhound-base-musl", &base_musl);
+        let fh_peak_bin = write_stub_binary(tmp.path(), "foxhound-peak-musl", &peak_musl);
+        let co_base_bin = write_stub_binary(tmp.path(), "collie-base-musl", &base_musl);
+        let co_peak_bin = write_stub_binary(tmp.path(), "collie-peak-musl", &peak_musl);
 
         let cal = load_builtin_calibration();
         let req = Baseline0Request {
-            base_bin: Some(base_bin.clone()),
-            peak_bin: Some(peak_bin.clone()),
+            foxhound_base_bin: Some(fh_base_bin.clone()),
+            foxhound_peak_bin: Some(fh_peak_bin.clone()),
+            collie_base_bin: Some(co_base_bin.clone()),
+            collie_peak_bin: Some(co_peak_bin.clone()),
             lifecycle: LifecycleKind::Cold,
             ..Baseline0Request::default()
         };
         let plan = plan_baseline_0_campaign(&cal, &req);
-        let cmp_req = build_baseline_0_layer3_compare_request(
+        let split = build_baseline_0_layer3_compare_requests(
             &req,
             &plan,
             NetworkLatencyProfile::Rtt0,
-            tmp.path().join("layer3.ndjson"),
+            tmp.path(),
         );
-        assert_eq!(cmp_req.base_bin.as_deref(), Some(base_bin.as_path()));
-        assert_eq!(cmp_req.peak_bin.as_deref(), Some(peak_bin.as_path()));
-        assert_eq!(cmp_req.lifecycle, LifecycleKind::Cold);
+        assert_eq!(
+            split.foxhound.base_bin.as_deref(),
+            Some(fh_base_bin.as_path())
+        );
+        assert_eq!(
+            split.foxhound.peak_bin.as_deref(),
+            Some(fh_peak_bin.as_path())
+        );
+        assert_eq!(
+            split.foxhound.exclude_competitors,
+            vec!["collie".to_owned()]
+        );
+        assert_eq!(split.foxhound.lifecycle, LifecycleKind::Cold);
+
+        assert_eq!(
+            split.collie.base_bin.as_deref(),
+            Some(co_base_bin.as_path())
+        );
+        assert_eq!(
+            split.collie.peak_bin.as_deref(),
+            Some(co_peak_bin.as_path())
+        );
+        assert_eq!(
+            split.collie.exclude_competitors,
+            vec!["foxhound".to_owned()]
+        );
+        assert_eq!(split.collie.lifecycle, LifecycleKind::Cold);
+
+        // Identical stub script bytes across distinct product paths must fail closed in publishable mode.
+        let dup_err = verify_baseline_0_shipped_binaries(&req, VERSION_COMMIT, true)
+            .expect_err(
+                "identical binary digest reused across foxhound and collie must fail closed",
+            )
+            .to_string();
+        assert!(
+            dup_err.contains("cross-product binary reuse"),
+            "expected cross-product binary reuse diagnostic, got: {dup_err}"
+        );
     }
 
     #[test]

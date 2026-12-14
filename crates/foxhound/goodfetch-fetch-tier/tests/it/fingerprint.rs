@@ -5,7 +5,7 @@
 //! ClientHello and HTTP/2 settings, but for what BoringSSL in `btls` 0.5.6
 //! cannot send.
 //!
-//! **What it cannot send:** Chrome 156 offers the TLS Trust Anchor
+//! **What it cannot send:** Chrome 159 offers the TLS Trust Anchor
 //! Identifiers extension (`0xca34`), one more extension its field-trial
 //! configuration turns on (`0x12e0`), and the ML-DSA signature algorithms
 //! (`0x0904` to `0x0906`); `btls` 0.5.6, the newest, has no setting for
@@ -35,11 +35,11 @@ const SEED: u64 = 772;
 /// The page both clients fetch.
 const HOST: &str = "1.access.test";
 
-/// The extensions Chrome for Testing 156 sends that `btls` 0.5.6 cannot:
+/// The extensions Chrome for Testing 159 sends that `btls` 0.5.6 cannot:
 /// TLS Trust Anchor Identifiers, and the one its field trials add.
 const UNSENDABLE_EXTENSIONS: [u64; 2] = [0xca34, 0x12e0];
 
-/// The signature algorithms Chrome for Testing 156 offers that `btls`
+/// The signature algorithms Chrome for Testing 159 offers that `btls`
 /// 0.5.6 cannot: ML-DSA-44, -65 and -87.
 const UNSENDABLE_SIGNATURE_ALGORITHMS: [u64; 3] = [0x0904, 0x0905, 0x0906];
 

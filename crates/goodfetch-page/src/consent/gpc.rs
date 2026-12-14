@@ -6,7 +6,7 @@
 //! Under `auto`, Brave, DuckDuckGo and private Firefox send GPC by default;
 //! stock Chrome, Edge, Android Chrome, Safari and regular Firefox do not.
 //! Under `on`, a launched Chromium Session gets a browser process of its own
-//! started with `--enable-features=GlobalPrivacyControlTest` and configured
+//! started with `--enable-features=GlobalPrivacyControlApi` and configured
 //! via `Browser.setGlobalPrivacyControl`, warning (`gpc_forced`) when the
 //! presented browser does not send GPC by default; on a Borrowed browser,
 //! where Goodfetch did not launch the process, `Sec-GPC: 1` is sent through
@@ -178,7 +178,7 @@ pub(crate) enum GpcPlan {
     /// Send neither `Sec-GPC` nor `navigator.globalPrivacyControl`.
     Off,
     /// Launch a browser process of this Session's own with
-    /// `--enable-features=GlobalPrivacyControlTest` and enable GPC through
+    /// `--enable-features=GlobalPrivacyControlApi` and enable GPC through
     /// CDP's `Browser.setGlobalPrivacyControl`.
     OwnBrowser { warning: Option<GpcWarning> },
     /// On a Borrowed browser, inject `Sec-GPC: 1` in interception step 7 and
@@ -225,7 +225,7 @@ impl GpcPlan {
     }
 
     /// Whether this Session needs its own launched Chromium process with
-    /// `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`.
+    /// `GlobalPrivacyControlApi` and `Browser.setGlobalPrivacyControl`.
     pub(crate) const fn own_browser_gpc(self) -> bool {
         matches!(self, Self::OwnBrowser { .. })
     }

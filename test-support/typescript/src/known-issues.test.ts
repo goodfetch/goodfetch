@@ -11,8 +11,8 @@ describe("WEBKIT_SCREENSHOT_INLINE_STYLE", () => {
     expect(WEBKIT_SCREENSHOT_INLINE_STYLE.playwright).toBe(installedPlaywright);
   });
 
-  // The errors WebKit 2370 recorded for one screenshot of a page under the
-  // production CSP (Playwright 1.64.1, the pinned image).
+  // The errors WebKit 2388 recorded for one screenshot of a page under the
+  // production CSP (Playwright 1.65.2, the pinned image).
   test.for([
     {
       kind: "console",

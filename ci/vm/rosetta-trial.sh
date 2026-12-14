@@ -41,7 +41,7 @@ trial "Callgrind under Rosetta" nerdctl run --rm --platform linux/amd64 "$CI_IMA
   test -s /tmp/callgrind.out'
 
 trial "Playwright image under Rosetta" nerdctl run --rm --platform linux/amd64 --ipc=host "$playwright_image" bash -euo pipefail -c '
-  cd /tmp && npm init -y >/dev/null && npm install --silent playwright@1.64.1
+  cd /tmp && npm init -y >/dev/null && npm install --silent playwright@1.65.2
   node -e "
     const { chromium } = require(\"playwright\");
     (async () => {

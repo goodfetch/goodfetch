@@ -633,6 +633,9 @@ pub struct CompareRequest {
     pub tier: CampaignTier,
     /// Optional explicit competitor subset.
     pub competitors: Vec<String>,
+    /// Optional competitor slugs excluded after tier/explicit filtering (used by
+    /// split Foxhound/Collie `baseline-0` Layer 3 invocations, `#4179`).
+    pub exclude_competitors: Vec<String>,
     /// Scenarios to run (default: [`DEFAULT_COMPARE_SCENARIOS`]).
     pub scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (default: `5`).
@@ -860,7 +863,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
 
     let discovered = discover_competitors(&registry_dir, &workspace_root)
         .map_err(|err| MicroError::InvalidArgument(format!("discovering competitors: {err}")))?;
-    let selected = filter_competitors(discovered, req.tier, &req.competitors);
+    let selected = filter_competitors(
+        discovered,
+        req.tier,
+        &req.competitors,
+        &req.exclude_competitors,
+    )?;
     if selected.is_empty() {
         return Err(MicroError::InvalidArgument(
             "no competitors matched the requested tier/filter".to_owned(),
@@ -1879,25 +1887,60 @@ fn filter_competitors(
     all: Vec<LoadedCompetitor>,
     tier: CampaignTier,
     explicit: &[String],
-) -> Vec<LoadedCompetitor> {
+    excluded: &[String],
+) -> Result<Vec<LoadedCompetitor>, MicroError> {
+    let mut normalized_excluded = Vec::with_capacity(excluded.len());
+    for raw in excluded {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MicroError::InvalidArgument(
+                "exclude_competitors entry must not be empty or whitespace".to_owned(),
+            ));
+        }
+        if !all
+            .iter()
+            .any(|c| trimmed.eq_ignore_ascii_case(&c.manifest.name))
+        {
+            let known = all
+                .iter()
+                .map(|c| c.manifest.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(MicroError::InvalidArgument(format!(
+                "unknown competitor `{trimmed}` in exclude_competitors (discovered: {known})"
+            )));
+        }
+        normalized_excluded.push(trimmed);
+    }
+
+    let is_excluded = |c: &LoadedCompetitor| {
+        normalized_excluded
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&c.manifest.name))
+    };
     if !explicit.is_empty() {
-        return all
+        return Ok(all
             .into_iter()
             .filter(|c| {
-                explicit.iter().any(|name| {
-                    let base =
-                        crate::antibot_w8::w8_arm_base_competitor(name).unwrap_or(name.as_str());
-                    base == c.manifest.name
-                })
+                !is_excluded(c)
+                    && explicit.iter().any(|name| {
+                        let base = crate::antibot_w8::w8_arm_base_competitor(name)
+                            .unwrap_or(name.as_str());
+                        base == c.manifest.name
+                    })
             })
-            .collect();
+            .collect());
     }
-    all.into_iter()
-        .filter(|c| match tier {
-            CampaignTier::Core => c.manifest.tier == CompetitorTier::Core,
-            CampaignTier::Full => c.manifest.tier != CompetitorTier::Scaffold,
+    Ok(all
+        .into_iter()
+        .filter(|c| {
+            !is_excluded(c)
+                && match tier {
+                    CampaignTier::Core => c.manifest.tier == CompetitorTier::Core,
+                    CampaignTier::Full => c.manifest.tier != CompetitorTier::Scaffold,
+                }
         })
-        .collect()
+        .collect())
 }
 
 /// Resolves all build/allocator profiles scheduled for `manifest` on
@@ -3277,6 +3320,7 @@ mod tests {
             campaign: "test".to_owned(),
             tier: CampaignTier::Core,
             competitors: vec![competitor.to_owned()],
+            exclude_competitors: Vec::new(),
             scenarios: vec![scenario.to_owned()],
             blocks: 1,
             warmup_iterations: 0,
@@ -5603,6 +5647,128 @@ done\n",
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compare_allows_tier_core_extraction_when_sibling_product_is_excluded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_foxhound_collie_registry(&registry);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let stub_foxhound = write_stub_shipped_bin(dir.path(), "stub-foxhound-excl", "deadbeef");
+        let stub_collie = write_stub_shipped_bin(dir.path(), "stub-collie-excl", "deadbeef");
+
+        // Excluding `collie` lets Foxhound run `--tier core` across `raw`/`polite`/`extraction`
+        // with its shipped binary without deadlocking against Collie's `extraction` support.
+        let mut foxhound_req =
+            test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+        foxhound_req.tier = CampaignTier::Core;
+        foxhound_req.competitors = Vec::new();
+        foxhound_req.exclude_competitors = vec!["collie".to_owned()];
+        foxhound_req.scenarios = vec![
+            "raw".to_owned(),
+            "polite".to_owned(),
+            "extraction".to_owned(),
+        ];
+        foxhound_req.allow_dev_slot = true;
+        foxhound_req.allow_invalidated_artifact = false;
+        foxhound_req.quiet_cores = Vec::new();
+        foxhound_req.registry_dir = Some(registry.clone());
+        foxhound_req.lock_path = Some(dir.path().join("compare-foxhound-excl.lock"));
+        foxhound_req.base_bin = Some(stub_foxhound);
+
+        let err = run_competitive_campaign_with_backend(&foxhound_req, &backend).expect_err(
+            "dev-isolated without quiet_cores fails at host session after passing binary guard",
+        );
+        assert!(
+            matches!(err, MicroError::Host(_)),
+            "excluding collie must clear multi-product guard on extraction (expected Host error at open_host_session, got {err:?})"
+        );
+
+        // Excluding `foxhound` lets Collie run `--tier core` on `browser` with its shipped binary.
+        let mut collie_req =
+            test_compare_request(default_workspace_root(), "collie", "browser", 1, 4739);
+        collie_req.tier = CampaignTier::Core;
+        collie_req.competitors = Vec::new();
+        collie_req.exclude_competitors = vec!["foxhound".to_owned()];
+        collie_req.scenarios = vec!["browser".to_owned()];
+        collie_req.allow_dev_slot = true;
+        collie_req.allow_invalidated_artifact = false;
+        collie_req.quiet_cores = Vec::new();
+        collie_req.registry_dir = Some(registry);
+        collie_req.lock_path = Some(dir.path().join("compare-collie-excl.lock"));
+        collie_req.base_bin = Some(stub_collie);
+
+        let err = run_competitive_campaign_with_backend(&collie_req, &backend).expect_err(
+            "dev-isolated without quiet_cores fails at host session after passing binary guard",
+        );
+        assert!(
+            matches!(err, MicroError::Host(_)),
+            "excluding foxhound must clear multi-product guard on browser (expected Host error at open_host_session, got {err:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::empty("")]
+    #[case::whitespace_only("   ")]
+    #[case::misspelled("colie")]
+    #[case::w8_arm("collie-stealth")]
+    fn compare_rejects_invalid_exclude_competitors_entries(#[case] invalid_entry: &str) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_foxhound_collie_registry(&registry);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+        req.tier = CampaignTier::Core;
+        req.competitors = Vec::new();
+        req.exclude_competitors = vec![invalid_entry.to_owned()];
+        req.scenarios = vec!["raw".to_owned()];
+        req.allow_dev_slot = true;
+        req.allow_invalidated_artifact = false;
+        req.quiet_cores = Vec::new();
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-invalid-excl.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("invalid exclude_competitors entry must fail closed");
+        assert!(
+            matches!(err, MicroError::InvalidArgument(_)),
+            "invalid exclude_competitors `{invalid_entry}` must return MicroError::InvalidArgument, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_trims_whitespace_in_exclude_competitors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_foxhound_collie_registry(&registry);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let stub_foxhound = write_stub_shipped_bin(dir.path(), "stub-foxhound-trim", "deadbeef");
+        let mut req = test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+        req.tier = CampaignTier::Core;
+        req.competitors = Vec::new();
+        req.exclude_competitors = vec![" collie ".to_owned()];
+        req.scenarios = vec!["extraction".to_owned()];
+        req.allow_dev_slot = true;
+        req.allow_invalidated_artifact = false;
+        req.quiet_cores = Vec::new();
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-trim-excl.lock"));
+        req.base_bin = Some(stub_foxhound);
+
+        let err = run_competitive_campaign_with_backend(&req, &backend).expect_err(
+            "dev-isolated without quiet_cores fails at host session after passing binary guard",
+        );
+        assert!(
+            matches!(err, MicroError::Host(_)),
+            "padded `\" collie \"` must trim and exclude collie before multi-product guard (expected Host error, got {err:?})"
+        );
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -6918,7 +7084,9 @@ done\n",
                 "foxhound-identified".to_owned(),
                 "stock-headful-chrome".to_owned(),
             ],
-        );
+            &[],
+        )
+        .expect("empty exclude_competitors must succeed");
         let names: BTreeSet<&str> = matched.iter().map(|c| c.manifest.name.as_str()).collect();
         assert_eq!(
             names,

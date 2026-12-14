@@ -1,5 +1,7 @@
 # One egress policy for every request, one rule for every listening endpoint
 
+Status: Amended
+
 ## Which configuration names a service (2026-12-12)
 
 The endpoint rule below and the 26 November clarification require an explicit service destination in a trusted configuration field. A help URL in the same settings, a manifest claim or a Plugin default grants no authority over its origin. Recheck the actual destination at every hop. This narrows the interpretation of a matching value in the Plugin rule. Otherwise, a documentation link could silently authorize an unrelated recipient.

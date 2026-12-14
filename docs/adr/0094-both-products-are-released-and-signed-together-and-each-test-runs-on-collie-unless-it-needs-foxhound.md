@@ -1,5 +1,7 @@
 # Both Products are released and signed together, and each test runs on Collie unless it needs Foxhound
 
+Status: Amended
+
 ADR 0084 made Collie and Foxhound two Products from one repository, Foxhound's executable containing Collie's code. ADR 0087 builds each with its own `cargo build -p` under its own Size budget, and ADR 0090 gives both one Product version and publishes both at every release. This decides how they are released, signed and tested.
 - A release gates both Products and publishes both, or neither.
 - Each Product publishes the same kinds of files on every channel, five image tags and a Helm chart included.

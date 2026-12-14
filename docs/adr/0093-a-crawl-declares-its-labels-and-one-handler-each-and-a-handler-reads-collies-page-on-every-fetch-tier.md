@@ -1,7 +1,9 @@
 # A crawl declares its Labels and one handler each, and a handler reads Collie's page on every fetch tier
 
+Status: Amended
+
 A program defines a crawl by declaring its Labels, each with exactly one handler, on a value that needs no connection; a Run then carries the crawl out. Every handler receives the same context on every fetch tier: Collie's page over the crawl request's document, which every tier but the browser serves as far as it can exactly, moving the request to the browser only when a call needs one. A crawl request ends in one of ADR 0079's outcomes, and a handler skips or retries it with a call. Competitors fail here in three ways:
-- **Switching tiers is a rewrite.** Crawlee's context changes shape with its crawler class, Scrapy reaches a browser through a plugin, a reactor and per-request meta, and Spider-rs through a recompile ([crawl frameworks](../../rnd/research/ai-sdk-and-apis/consumer-api/crawl-frameworks.md) §3.2, §6.5; [synthesis](../../rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md) pain 8).
+- **Switching tiers is a rewrite.** Crawlee's context changes shape with its crawler class, Scrapy reaches a browser through a plugin, a reactor and per-request meta, and Spider-rs through a recompile (crawl frameworks (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/consumer-api/crawl-frameworks.md`) §3.2, §6.5; synthesis (`goodfetch/research`: `rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md`) pain 8).
 - **Skipping is faked as a failure.** Crawlee v3 skipped a request by setting `noRetry`, throwing, and lowering `requestsFailed` by hand (§6.15).
 - **Retry defaults disagree.** Crawlee 3.18.2 retries any handler error three times, and Scrapy 2.19.0 never retries a callback's exception, both read in their source for this decision.
 

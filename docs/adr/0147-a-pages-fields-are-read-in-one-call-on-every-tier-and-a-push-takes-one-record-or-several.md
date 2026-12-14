@@ -1,5 +1,7 @@
 # A page's fields are read in one call on every tier, and a push takes one Record or several
 
+Status: Amended
+
 A program reads many fields of a page with one call, `page.read(fields)`, an operation of Collie's Page that every fetch tier serves, and pushes one Record or a list of Records with one `push`. Decided by the owner on 2026-11-10 in the grilling of decision G-01 of the consolidated review: Q2, Q3, Q11, Q12 and Q13, answered "Yes, all four" and "Yes, all ten", each answer accepting the recommendation as put.
 
 Until now a field was one getter and so one round trip (ADR 0085), and a Record one push (ADR 0103). ADR 0085 refused a structured read beside the getters because reads awaited together wait about as long as one. That is true of the waiting and not of the work:

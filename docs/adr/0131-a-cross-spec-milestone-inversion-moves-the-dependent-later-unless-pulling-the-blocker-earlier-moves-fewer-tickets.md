@@ -1,5 +1,7 @@
 # A cross-spec milestone inversion moves the dependent later, unless pulling the blocker earlier moves fewer tickets
 
+Status: Superseded by ADR 0136
+
 When a ticket from one spec is blocked by a ticket from another spec that sits in a later milestone, `/to-tickets` moves the dependent later, or splits off the part that needs the later capability, so each capability keeps the milestone ADR 0058 gives it. It pulls the blocker earlier instead only when that changes the milestone of fewer tickets. Within one spec, a blocker later than what it blocks still moves earlier, as ADR 0058 says.
 
 ADR 0058 made `/to-tickets` move a blocker earlier whenever it was later than what it blocks. That rule was written for one spec's tickets. Applied across specs, it pulls whole capabilities into an earlier milestone because one ticket of another area mentions them. When the tickets of V1 areas 4 to 14 were linked across areas, one security ticket of area 4 (M1) that names Borrowed browsers would have pulled area 5's Borrowed browsers, Firefox, WebKit and Camoufox, all M3 under ADR 0058, into M1. The cross-area review found 16 inversions on 12 tickets; moving the dependent fixed most of them with no other move, and pulling a small blocker earlier fixed two with fewer moves than the rule's alternative.

@@ -1,5 +1,9 @@
 # V1 scope matrix
 
+Status: Amended
+
+> Companion file note: this file is the companion capability matrix of [ADR 0037](0037-v1-scope-parity-and-pain-coverage.md), not a second ADR 0037. Its `0037-` filename prefix is kept because `xtask/src/features/files.rs` (`MATRIX`) and `xtask codegen` read `docs/adr/0037-v1-scope-matrix.md` directly.
+
 This matrix is the companion of [ADR 0037](0037-v1-scope-parity-and-pain-coverage.md). It gives one status, its source and its `/to-spec` area to every row of the [parity list of 2026-10-10](https://github.com/goodfetch/goodfetch/blob/5fdf80f89c59461b90647813b0cca8a3a0227b5a/rnd/research/2026-10-10-parity-list.md) (Crawlee JS 3.18.2 / 4.0.0-rc.1, Crawlee Python 1.10.4, Spider 2.53.9, Stagehand 4.2.0), to five Stagehand v3 capabilities reached through Crawlee, and to the 24 pains of `rnd/research/market-and-cloud/demand-421-signals/pains-ranking.md`. A ticket that resolves an `open` row changes that row in its pull request, and the map is done when no row reads `open` and the map has no open ticket. When a pull request changes an `open` row, it also updates the "Waits on" column of ADR 0037.
 
 > Amended on 2026-11-11, from the grilling of decision G-19 of the consolidated review, whose answers ADR 0037's note of that day records: rows were added for the capabilities the compared tools offer, and notes naming a tool were added to rows that already covered its need. Each added row names the compared tools that ship the capability, from the [Compared tools](#compared-tools) table, and its "G-19 ids", the readers' findings it rests on, kept in the grilling's working files outside the repository. An `excluded` row names the question the owner answered and quotes the answer; the questions and answers are recorded in [G-19's record](https://github.com/goodfetch/goodfetch/issues/2474).

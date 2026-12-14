@@ -1,5 +1,7 @@
 # Each request may carry its caller's Trace context across Goodfetch's own links, and the engine's spans stay Experimental
 
+Status: Amended
+
 Each JSON-RPC request of Goodfetch's protocols may carry a W3C Trace context in `params._meta`: `traceparent` and `tracestate`, nothing else. It crosses every link of those protocols, and Goodfetch's own code never sends it to a target site or any other destination. An engine or a Browser host uses it only while its own OTLP export is on. The dispatcher opens each request's span from its catalog entry, so no handler holds request-level tracing code. Span names and fields are Experimental, outside semver, until an ADR promotes them.
 
 Without a Trace context, an OTLP export showed the engine's spans as roots that no caller's OpenTelemetry trace could join: a call from a program into the engine and on to a Browser host was three unrelated traces. The envelope field is free to add before the first publish, and a contract change after it (ADRs 0030 and 0066).

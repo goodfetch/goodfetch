@@ -1,5 +1,7 @@
 # What coding agents misread is reshaped: an AI result holds its answer in how it ended, resource types are blocked by a setting, and a start names its `runId`
 
+Status: Amended
+
 The [Agent-writability check](https://github.com/goodfetch/goodfetch/issues/484) gave fresh coding agents (Claude Sonnet and Haiku) each golden scenario's task statement and the sketch's stubs at `eb1e35b`, and nothing else. They wrote 72 programs that type-check, 42 of them correct, and beat the same models on the leaders' APIs (Sonnet 14 against 9, Haiku 13 against 6 on the 18 shared tasks). They also got six shapes wrong more than once ([findings](https://github.com/goodfetch/goodfetch/blob/8b7d2765/sdk-api-sketch/writability/README.md#findings-for-485)). ADR 0077's tie-breaker T makes such evidence decide between shapes that still tie, and G1, G3 and S2 decide where a misread shape hides a failure. [Close the pain coverage matrix](https://github.com/goodfetch/goodfetch/issues/485) decides each finding here: five change the SDK API (findings 2, 3, 5, 6 and 7), finding 4's proposal is declined because two languages cannot express it, and every misread, finding 1's included, gets a doc comment whose first line states the rule the agents missed. Decided on the map [The SDK API of Collie and Foxhound](https://github.com/goodfetch/goodfetch/issues/461), by the agent on the owner's delegation.
 
 ## Decision

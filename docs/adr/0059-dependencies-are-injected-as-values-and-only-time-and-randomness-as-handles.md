@@ -1,5 +1,7 @@
 # Dependencies are injected as values, and only time and randomness as handles
 
+Status: Amended
+
 Every external dependency of Goodfetch's code is injected, never reached through a global. Most are injected as **values**: the Goodfetch home, listen addresses, the environment, a host-to-address map. Tests give them a real local stand-in: real SQLite and files in a temporary folder, real sockets on port 0, real child processes, the real OS keychain and service manager. Only the dependencies with no local stand-in are injected as **handles** that a test can drive: one `Clock` (wall time, monotonic time and sleeps) and one `Entropy` (seeded, non-secret randomness).
 
 > Amended by [ADR 0060](0060-distributed-and-crash-behaviour-is-simulated-on-tokio-model-checked-and-faulted-at-io-seams.md): the Simulation also swaps `transport`'s network, a value with product adapters, for turmoil's adapter.
@@ -10,7 +12,7 @@ The owner required every external dependency (time, network, storage, system ser
 
 Tokio's paused clock covers monotonic time and timers in one current-thread runtime, but "the `Instant` in std continues to work as normal", and nothing reaches wall time in another process. libfaketime "cannot work with statically linked binaries", so it can't reach the static musl binary (ADR 0024), and the hardened runtime of ADR 0039 ignores `DYLD_` variables.
 
-Decided in [Injection and determinism: time, randomness, storage, network and OS services](https://github.com/goodfetch/goodfetch/issues/274), on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-deterministic-testing.md)). The rules every test follows are in `TESTING.md`.
+Decided in [Injection and determinism: time, randomness, storage, network and OS services](https://github.com/goodfetch/goodfetch/issues/274), on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-deterministic-testing.md`). The rules every test follows are in `TESTING.md`.
 
 ## Decision
 

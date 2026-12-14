@@ -1,5 +1,7 @@
 # Agent work follows the Matt Pocock skills as written, and the fresh review is retired
 
+Status: Amended
+
 Agents work Goodfetch's tickets with Matt Pocock's engineering skills (`/to-spec`, `/to-tickets`, `/implement-spec`, `/implement`, `tdd`, `code-review`, `pr` and the rest). The skills are self-sufficient, so the repository supplies only what they ask it for: the issue tracker, the triage labels, the domain docs, the glossary, the ADRs and the coding and testing standards. It adds no process step of its own.
 
 The repository was written while an autonomous delivery mode in `AGENTS.md` had agents review and merge their own pull requests after a "fresh review on the exact head". The owner retired that mode on 2026-10-18 ([#1560](https://github.com/goodfetch/goodfetch/pull/1560)). Every rule that asked "the fresh review" to accept or check something then named a step that no one runs, and agents kept inventing it. An audit on 2026-10-18 found about 36 such places, and others that contradict or restate a skill.

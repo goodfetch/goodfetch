@@ -1,5 +1,7 @@
 # A continuous crawl is a Run that revisits each URL by its Revisit policy, reads syndication feeds as standing sources, and ends only when told
 
+Status: Accepted
+
 Foxhound gains a **Continuous crawl**: a crawl Run, under the setting `crawl.continuous`, that does not end when its Frontier empties. Each URL it visited carries the date it is due again, set by its Label's **Revisit policy**, and the Run waits idle until the next one is due. RSS and Atom feeds become a seed kind, `syndication(url, rules)`, read like sitemap seeds in any crawl, and a Continuous crawl reads its feeds and sitemaps again as standing sources of new URLs. One mechanism serves news and archive crawling, the profile of Common Crawl's CC-NEWS, and the monitoring of known pages. Decided with the owner in the continuous-crawl grilling of 2026-10-31 (notes and sources in `.claude/reports/grilling-continuous-crawl/`). ADR 0138's out-of-scope section points here.
 
 Foxhound already monitors in batches: Schedules with Watches (ADR 0036), the Response cache's `revalidate` mode (ADR 0046), Baseline change tracking with "only new or changed" Sinks (ADR 0026), live Record delivery (ADR 0103) and the Partitioned crawl (ADR 0054). What it lacked is low latency (minutes between a publication and its collection) and a memory per URL from one visit to the next.

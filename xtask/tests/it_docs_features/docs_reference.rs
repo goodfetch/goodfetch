@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::common::workspace::Workspace;
 
+mod adr;
+
 /// `xtask docs-site render` generates per-Product reference pages for every
 /// Operation, Setting, and Metric, plus native TypeScript, Python, and CLI API
 /// reference pages: Foxhound's section carries both Collie's and Foxhound's

@@ -667,7 +667,10 @@ pub fn compute_moves(
 ) -> Vec<DomainMove> {
     domains
         .iter()
-        .filter_map(|domain| DomainMove::from_source(domain, old_map.owner_of(domain), new_map))
+        .filter_map(|domain| {
+            let from = old_map.owner_of(domain);
+            DomainMove::from_source(domain, &from.member, from.partition, &from.run_id, new_map)
+        })
         .collect()
 }
 

@@ -2497,28 +2497,65 @@ async fn abort_and_unprepare_orphan_slot(peer: &Arc<dyn GroupPeer>, slot: &Parti
 
 /// The engine notifies a join once. Remember a conflicting join before
 /// preparing any Partition so it can be reconsidered after a restart.
-async fn defer_join(state: &Arc<State>, crawl_id: &RunId, member: String) {
-    match state
-        .commit_known_record(crawl_id, move |record, pending| {
-            if record.map.slots.iter().any(|slot| slot.member == member)
-                || pending.deferred.contains(&member)
-            {
-                return true;
+async fn defer_join(state: &Arc<State>, crawl_id: &RunId, member: &str) {
+    // Limit the delay on the one-shot Group notification. Once the write
+    // succeeds, the regular reconciler owns all subsequent retries.
+    const WRITE_ATTEMPTS: u32 = 3;
+    let mut backoff = RECONCILE_INITIAL_BACKOFF;
+    for attempt in 0..WRITE_ATTEMPTS {
+        if attempt != 0 {
+            let Some((peer, clock, starter)) = state.reconciler_handles() else {
+                return;
+            };
+            tokio::select! {
+                () = starter.cancelled() => return,
+                () = clock.sleep(backoff) => {}
             }
-            if pending.deferred.len() >= super::MAX_PARTITION_RUN_ENTRIES {
-                return false;
+            backoff = backoff.saturating_mul(2);
+            match peer.member_route(member.to_owned()).await {
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%crawl_id, %member, %error, "could not recheck deferred member");
+                    continue;
+                }
+                Ok(Some(_)) => {}
             }
-            pending.deferred.insert(member);
-            true
-        })
-        .await
-    {
-        Ok((true, _)) => {}
-        Ok((false, _)) => tracing::error!(%crawl_id, "too many deferred Partition additions"),
-        Err(error) => {
-            tracing::error!(%crawl_id, %error, "could not record the deferred Partition addition");
+            match peer.is_lead().await {
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%crawl_id, %error, "could not recheck leadership for deferred member");
+                    continue;
+                }
+                Ok(true) => {}
+            }
+        }
+        let joining = member.to_owned();
+        match state
+            .commit_known_record(crawl_id, move |record, pending| {
+                if record.map.slots.iter().any(|slot| slot.member == joining)
+                    || pending.deferred.contains(&joining)
+                {
+                    return true;
+                }
+                if pending.deferred.len() >= super::MAX_PARTITION_RUN_ENTRIES {
+                    return false;
+                }
+                pending.deferred.insert(joining);
+                true
+            })
+            .await
+        {
+            Ok((true, _)) => return,
+            Ok((false, _)) => {
+                tracing::error!(%crawl_id, "too many deferred Partition additions");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%crawl_id, %member, %error, "could not record the deferred Partition addition");
+            }
         }
     }
+    tracing::error!(%crawl_id, %member, "exhausted deferred Partition addition retries");
 }
 
 /// The original member could have left or reconnected during a restart.
@@ -2564,7 +2601,7 @@ async fn add_partition(
     replay: bool,
 ) -> bool {
     let lock = state.addition_locks.one(crawl_id);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let Some(record) = state.get_known(crawl_id) else {
         return false;
     };
@@ -2583,7 +2620,8 @@ async fn add_partition(
     };
     if pending.conflicts(&old_map, &new_map) {
         if !replay {
-            defer_join(state, crawl_id, member.to_owned()).await;
+            drop(guard);
+            defer_join(state, crawl_id, member).await;
         }
         return false;
     }
@@ -2618,7 +2656,7 @@ async fn add_partition(
             for mv in moves {
                 sources.entry(mv.domain_key).or_insert(PublicationSource {
                     member: mv.from_member,
-                    drain: Some(mv.from_run_id),
+                    drain: Some((mv.from_partition, mv.from_run_id)),
                 });
             }
             current.map = new_map;

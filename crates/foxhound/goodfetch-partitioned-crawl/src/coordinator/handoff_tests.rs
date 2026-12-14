@@ -103,6 +103,14 @@ impl ScriptedPeer {
         self
     }
 
+    fn with_joining_worker(self) -> Self {
+        self.with_eligible(vec![MemberRoute {
+            member: "worker-e".to_owned(),
+            peer_address: "worker-e:9671".to_owned(),
+            advertise_url: None,
+        }])
+    }
+
     fn ok(member: &str) -> Self {
         Self::new(
             member,
@@ -1923,11 +1931,7 @@ async fn successive_additions_resume_in_source_order_after_restart(#[case] refus
         }
         Ok(json!({"ok":true}))
     })
-    .with_eligible(vec![MemberRoute {
-        member: "worker-e".to_owned(),
-        peer_address: "worker-e:9671".to_owned(),
-        advertise_url: None,
-    }]);
+    .with_joining_worker();
     let peer: Arc<dyn GroupPeer> = Arc::new(peer);
     let Addition {
         state,
@@ -1981,11 +1985,7 @@ async fn unrelated_additions_can_proceed_while_a_deferred_member_leaves() {
         }
         Ok(json!({"ok":true}))
     })
-    .with_eligible(vec![MemberRoute {
-        member: "worker-e".to_owned(),
-        peer_address: "worker-e:9671".to_owned(),
-        advertise_url: None,
-    }]);
+    .with_joining_worker();
     let Addition {
         state,
         owner,
@@ -2014,12 +2014,18 @@ async fn unrelated_additions_can_proceed_while_a_deferred_member_leaves() {
     assert_eq!(*events.lock(), ["worker-b", "worker-d", "drained"]);
 }
 
+#[rstest::rstest]
+#[case::unpublished(PEER_PUBLISH_MAP, 3)]
+#[case::unconfirmed_drain(PEER_DRAIN_DOMAINS, 2)]
 #[tokio::test(start_paused = true)]
-async fn removing_a_source_retries_activation_until_the_snapshot_arrives() {
+async fn removing_a_source_retries_activation_until_the_snapshot_arrives(
+    #[case] refused: &'static str,
+    #[case] activation_epoch: u64,
+) {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&attempts);
     let peer = moving_domain_peer(move |method, payload| {
-        if method == PEER_DRAIN_DOMAINS {
+        if method == refused && (payload["map"]["map_epoch"] == 2 || payload["map_epoch"] == 2) {
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 "no reply",
@@ -2027,12 +2033,23 @@ async fn removing_a_source_retries_activation_until_the_snapshot_arrives() {
         }
         if method == PEER_ACTIVATE_DOMAIN {
             assert_eq!(payload["reconcile_withdrawn_source"], true);
+            assert_eq!(payload["from_member"], "worker-a");
+            assert_eq!(payload["from_partition"], 0);
             let mut replies = seen.lock();
-            replies.push(payload["map_epoch"].as_u64().unwrap());
+            replies.push(("activate", payload["map_epoch"].as_u64().unwrap()));
             return Ok(json!({"ok":true, "activated":replies.len() > 1}));
         }
+        if method == PEER_DRAIN_DOMAINS {
+            let item = &payload["moves"][0];
+            assert_eq!(item["from_member"], "worker-b");
+            assert_eq!(item["to_member"], "worker-e");
+            seen.lock()
+                .push(("drain", item["map_epoch"].as_u64().unwrap()));
+            return Ok(json!({"handed_off":["moving.test"]}));
+        }
         Ok(json!({"ok":true}))
-    });
+    })
+    .with_joining_worker();
     let Addition {
         state,
         owner,
@@ -2040,12 +2057,84 @@ async fn removing_a_source_retries_activation_until_the_snapshot_arrives() {
         env: _env,
         ..
     } = start_member_addition("publish", "publish-p0", Arc::new(peer)).await;
-    PartitionMembershipHook(state)
-        .on_member_removed("worker-a".to_owned(), ctx)
-        .await;
+    let hook = PartitionMembershipHook(state);
+    hook.on_member_added(
+        "worker-e".to_owned(),
+        "worker-e:9671".to_owned(),
+        ctx.clone(),
+    )
+    .await;
+    hook.on_member_removed("worker-a".to_owned(), ctx).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;
-    assert_eq!(*attempts.lock(), [2, 2]);
+    assert_eq!(
+        *attempts.lock(),
+        [
+            ("activate", activation_epoch),
+            ("activate", activation_epoch),
+            ("drain", 4)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_deferred_join_is_retried_without_another_notification() {
+    let ready = Arc::new(Mutex::new(false));
+    let recovered = Arc::clone(&ready);
+    let drains = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&drains);
+    let peer = moving_domain_peer(move |method, payload| {
+        if method == PEER_DRAIN_DOMAINS {
+            if !*recovered.lock() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "offline",
+                ));
+            }
+            observed.lock().push(
+                payload["moves"][0]["to_member"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            return Ok(json!({"handed_off":["moving.test"]}));
+        }
+        Ok(json!({"ok":true}))
+    })
+    .with_joining_worker();
+    let Addition {
+        state,
+        owner,
+        ctx,
+        env: _env,
+        ..
+    } = start_member_addition("publish", "publish-p0", Arc::new(peer)).await;
+    let store = state.host.lock().store.clone().unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_join BEFORE INSERT ON partitioned_crawls
+         BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let join = PartitionMembershipHook(state).on_member_added(
+        "worker-e".to_owned(),
+        "worker-e:9671".to_owned(),
+        ctx,
+    );
+    tokio::join!(join, async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        store
+            .write(|db| db.execute_batch("DROP TRIGGER refuse_join"))
+            .await
+            .unwrap();
+    });
+    *ready.lock() = true;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    owner.stop().await;
+    assert_eq!(*drains.lock(), ["worker-b", "worker-e"]);
 }
 
 #[rstest::rstest]

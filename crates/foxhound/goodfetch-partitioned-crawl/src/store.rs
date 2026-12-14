@@ -349,7 +349,9 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PublicationSource {
     pub(crate) member: String,
-    pub(crate) drain: Option<RunId>,
+    /// Original Partition and Run, even when the source leaves before
+    /// publication. The receiver must still confirm activation in that case.
+    pub(crate) drain: Option<(u32, RunId)>,
 }
 
 /// The latest map still owed to peers, even if it moves no known domain.
@@ -402,8 +404,8 @@ impl PendingRebalance {
         if self.publication.as_ref() == Some(publication) {
             self.domains
                 .extend(publication.sources.iter().filter_map(|(domain, source)| {
-                    let slot = map.slot_for(source.drain.as_ref()?, &source.member)?;
-                    DomainMove::from_source(domain, slot, map)
+                    let (partition, run) = source.drain.as_ref()?;
+                    DomainMove::from_source(domain, &source.member, *partition, run, map)
                 }));
             self.publication = None;
         }

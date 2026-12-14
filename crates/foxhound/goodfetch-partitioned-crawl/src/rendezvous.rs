@@ -54,15 +54,17 @@ pub struct DomainMove {
 impl DomainMove {
     pub(crate) fn from_source(
         domain_key: &str,
-        old_owner: &PartitionSlot,
+        from_member: &str,
+        from_partition: u32,
+        from_run_id: &RunId,
         new_map: &PartitionMap,
     ) -> Option<Self> {
         let new_owner = new_map.owner_of(domain_key);
-        (old_owner.member != new_owner.member).then(|| Self {
+        (from_member != new_owner.member).then(|| Self {
             domain_key: domain_key.to_owned(),
-            from_partition: old_owner.partition,
-            from_member: old_owner.member.clone(),
-            from_run_id: old_owner.run_id.clone(),
+            from_partition,
+            from_member: from_member.to_owned(),
+            from_run_id: from_run_id.clone(),
             to_partition: new_owner.partition,
             to_member: new_owner.member.clone(),
             to_run_id: new_owner.run_id.clone(),

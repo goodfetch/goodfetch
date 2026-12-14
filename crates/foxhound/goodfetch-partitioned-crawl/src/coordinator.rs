@@ -1909,8 +1909,10 @@ impl State {
                     // domain again, neither the Lead nor a peer must fence it.
                     sources.retain(|domain, source| {
                         let owner = record.map.owner_of(domain);
-                        source.drain.as_ref() != Some(&owner.run_id)
-                            || source.member != owner.member
+                        source.member != owner.member
+                            || source.drain.as_ref().is_none_or(|(partition, run)| {
+                                *partition != owner.partition || run != &owner.run_id
+                            })
                     });
                     let drains = sources
                         .values()

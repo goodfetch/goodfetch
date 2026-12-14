@@ -42,7 +42,7 @@ fn a_rotation_whose_daemon_is_slow_to_stop_says_that_the_tokens_are_replaced() {
         (
             "daemon_unreachable",
             Some(
-                "The tokens are already replaced: do not run `daemon rotate-token` again. Run `daemon stop`: the next Daemon takes the new tokens."
+                "The tokens are already replaced: do not run `daemon rotate-token` again. Let its Runs finish saving their Checkpoints, then run `daemon stop`. The next Daemon takes the new tokens."
             ),
         )
     );

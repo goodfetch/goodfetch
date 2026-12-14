@@ -271,7 +271,7 @@ fn rotated(
         machine.stop(waiting).map_err(|failure| {
             after_rotation(
                 failure,
-                "Run `daemon stop`: the next Daemon takes the new tokens.",
+                "Let its Runs finish saving their Checkpoints, then run `daemon stop`. The next Daemon takes the new tokens.",
             )
         })?;
     }

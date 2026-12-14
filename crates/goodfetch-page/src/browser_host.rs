@@ -4132,12 +4132,20 @@ mod tests {
     }
 
     async fn start_unit_test_run(context: &CallContext) -> Result<RunParts, CallError> {
-        let run_id = RunId::parse("bh-unit-run").expect("invariant: run id");
+        start_unit_test_run_with_tags(context, "bh-unit-run", Tags::default()).await
+    }
+
+    async fn start_unit_test_run_with_tags(
+        context: &CallContext,
+        run_id: &str,
+        tags: Tags,
+    ) -> Result<RunParts, CallError> {
+        let run_id = RunId::parse(run_id).expect("invariant: run id");
         let started = context
             .runs()
             .start(Start {
                 run_id: Some(run_id),
-                tags: Tags::default(),
+                tags,
                 kind: RunKind::Collie,
                 needs: Product::Collie,
                 inputs: BTreeMap::new(),
@@ -4160,13 +4168,41 @@ mod tests {
         Ok(run)
     }
 
-    /// Runs `body` inside a cancellable, settling-guard in-process Engine call
-    /// so unit tests can trigger `$/cancel` on `context` (and optionally stall
-    /// the Client reader until `resume_reads` fires) under `CancelMode::Settle`.
+    fn unit_test_engine(extra: goodfetch_engine::Contribution) -> Engine {
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(extra);
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
+            channel: Channel::CratesIo,
+        };
+        Engine::new(identity, &composition)
+            .expect("invariant: composition")
+            .with_metrics(Metrics::none())
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "unit tests run on the paused test Clock and seeded Entropy (ADR 0059)"
     )]
+    fn unit_test_deps(env: &TestEnv) -> Dependencies {
+        Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        }
+    }
+
+    /// Runs `body` inside a cancellable, settling-guard in-process Engine call
+    /// so unit tests can trigger `$/cancel` on `context` (and optionally stall
+    /// the Client reader until `resume_reads` fires) under `CancelMode::Settle`.
     fn run_with_cancellable_context<F, Fut>(streaming: bool, body: F)
     where
         F: FnOnce(RunParts, CallContext, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) -> Fut
@@ -4225,34 +4261,14 @@ mod tests {
                 Ok(json!({}))
             })
         };
-        let composition = Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(
-                goodfetch_engine::Contribution::new("test")
-                    .with_handler(handler)
-                    .guarded_settling_cancellation(&guard),
-            );
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
-            channel: Channel::CratesIo,
-        };
-        let engine = Engine::new(identity, &composition)
-            .expect("invariant: composition")
-            .with_metrics(Metrics::none());
+        let engine = unit_test_engine(
+            goodfetch_engine::Contribution::new("test")
+                .with_handler(handler)
+                .guarded_settling_cancellation(&guard),
+        );
 
         goodfetch_test_support::runtime().block_on(async {
-            let deps = Dependencies {
-                environment: BTreeMap::new(),
-                keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
-                clock: Clock::paused(env.start_time()),
-                entropy: Entropy::seeded(env.seed()),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-            };
+            let deps = unit_test_deps(&env);
             let (network, dialer) = transport::in_memory();
             let (served, ()) = tokio::join!(
                 engine.run_attached(Network::InMemory(network), deps),
@@ -5158,39 +5174,6 @@ mod tests {
         assert_eq!(obj.get("page_id").and_then(Value::as_str), Some("page-1"));
     }
 
-    async fn start_unit_test_run_with_tags(
-        context: &CallContext,
-        run_id: &str,
-        tags: Tags,
-    ) -> Result<RunParts, CallError> {
-        let run_id = RunId::parse(run_id).expect("invariant: run id");
-        let started = context
-            .runs()
-            .start(Start {
-                run_id: Some(run_id),
-                tags,
-                kind: RunKind::Collie,
-                needs: Product::Collie,
-                inputs: BTreeMap::new(),
-                ended_by: EndedBy::Driver,
-                initialize: None,
-                policy_version: None,
-                weakened: Vec::new(),
-                binding: None,
-                clean_up_digest: None,
-                checkpoint_interval: None,
-                timeout: None,
-                settings: None,
-                detached: false,
-            })
-            .await
-            .map_err(goodfetch_engine::run::start_error)?;
-        let Started::New(run) = started else {
-            panic!("expected new run");
-        };
-        Ok(run)
-    }
-
     #[test]
     fn start_remote_run_forwards_recipe_tag_only_for_recipe_runs() {
         run_with_context(|_run, context| async move {
@@ -5332,35 +5315,15 @@ mod tests {
             },
         );
         let guard = remote.guard();
-        let composition = Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(
-                goodfetch_engine::Contribution::new("test")
-                    .with_handler(setup_handler)
-                    .with_handler(dummy_goto)
-                    .guarded_settling_cancellation(&guard),
-            );
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
-            channel: Channel::CratesIo,
-        };
-        let engine = Engine::new(identity, &composition)
-            .expect("invariant: composition")
-            .with_metrics(Metrics::none());
+        let engine = unit_test_engine(
+            goodfetch_engine::Contribution::new("test")
+                .with_handler(setup_handler)
+                .with_handler(dummy_goto)
+                .guarded_settling_cancellation(&guard),
+        );
 
         goodfetch_test_support::runtime().block_on(async {
-            let deps = Dependencies {
-                environment: BTreeMap::new(),
-                keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
-                clock: Clock::paused(env.start_time()),
-                entropy: Entropy::seeded(env.seed()),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-            };
+            let deps = unit_test_deps(&env);
             let (network, dialer) = transport::in_memory();
             let client = async {
                 let (reader, mut writer) = dialer.connect().await.unwrap().split();

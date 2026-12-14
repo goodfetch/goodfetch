@@ -2795,3 +2795,712 @@ fn forced_mutates_in_check_tracks_dispatch_across_world_gone_error_hang_and_clea
             tokio::join!(engine, connection);
         });
 }
+
+/// Starts a [`PageOwner`] backed by `driver` and `live` for scripted guard tests.
+fn start_guard_owner(
+    driver: &crate::cdp::driver::PageDriver,
+    live: &LiveRun,
+) -> (TaskOwner, PageOwner, PageId, SessionId) {
+    let page_id = PageId("page-1".to_owned());
+    let session_id = SessionId("s-1".to_owned());
+    let cell = Arc::new(watch::Sender::new(page_id.clone()));
+    let parts = page_owner_tests::parts(
+        (&cell, driver, live),
+        &Dialogs::default(),
+        (
+            started(cell.subscribe(), driver, live),
+            hold_serving(&cell.subscribe(), &session_side()),
+        ),
+    );
+    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+    let owner = PageOwner::start(
+        (&session_tasks, session_tasks.child()),
+        &tracing::Span::none(),
+        (parts, GestureOrder::new().0),
+        CallError::new(
+            &CLOSED,
+            "the page is closed",
+            &json!({ "page_id": page_id }),
+        ),
+        &Metrics::default(),
+    );
+    (session_tasks, owner, page_id, session_id)
+}
+
+#[derive(Debug)]
+struct RetryableDeadlineLease(watch::Receiver<bool>);
+
+impl LeaseCheck for RetryableDeadlineLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        if *self.0.borrow() {
+            Ok(())
+        } else {
+            Err(LeaseEnded::Lost)
+        }
+    }
+
+    fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
+        CallError::new(
+            &goodfetch_protocol::connection::DEADLINE_EXCEEDED,
+            format!("{method} timed out"),
+            &goodfetch_protocol::connection::DeadlineExceededDetails {
+                limit: SettingLimit {
+                    key: "timeout.action".to_owned(),
+                    value: json!(200),
+                    layer: SettingsLayer::Run,
+                    origin: None,
+                },
+                elapsed: 200,
+                waited_for: goodfetch_protocol::connection::WaitedFor::BROWSER_ANSWER,
+                ended_by: None,
+                observed: None,
+            },
+        )
+    }
+}
+
+/// C1: When a forced `mutates_in_check` action (`SelectOption`) probes a child
+/// iframe/OOPIF via `CHECK_SCRIPT` and `call_in_typed` returns
+/// `Err(Unanswered::Failed(_))` (e.g., `TargetGone`/crash/`TimedOut` instead of
+/// `ContextGone`), `attempt` must keep `dispatched` and `FORCED_DISPATCHED`
+/// latched so the resulting timeout is non-retryable with `observed` and forced
+/// provenance is never dropped (#4783).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "scripted CDP harness drives main-frame miss, child-frame CHECK_SCRIPT failure, and deadline check"
+)]
+fn forced_mutates_in_check_child_frame_failed_keeps_dispatched_and_provenance() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let (session_tasks, owner, page_id, session_id) = start_guard_owner(&driver, &live);
+        let mut request = click_request(
+            Duration::from_millis(200),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.operation = "locator.select_option";
+        request.force = true;
+        request.action = Action::SelectOption(vec![SelectOption {
+            value: Some("fr".to_owned()),
+            label: None,
+            index: None,
+        }]);
+
+        let mut main_checks = 0usize;
+        let mut child_checks = 0usize;
+        let (outcome, forced_guard) = {
+            let tracked = super::track_forced_dispatch(true, act(&driver, request, &clock), || {});
+            tokio::pin!(tracked);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut tracked => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = if command["params"]["frameId"] == "child-1" { 2 } else { 1 };
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": ctx }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Page.getFrameTree" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameTree": {
+                                                "frame": {
+                                                    "id": replay::FRAME,
+                                                    "loaderId": "loader-main",
+                                                    "url": "https://site.test/",
+                                                    "domainAndRegistry": "site.test",
+                                                    "securityOrigin": "https://site.test",
+                                                    "mimeType": "text/html",
+                                                    "secureContextType": "Secure",
+                                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                                    "gatedAPIFeatures": [],
+                                                },
+                                                "childFrames": [{
+                                                    "frame": {
+                                                        "id": "child-1",
+                                                        "parentId": replay::FRAME,
+                                                        "loaderId": "loader-child",
+                                                        "url": "https://site.test/child",
+                                                        "domainAndRegistry": "site.test",
+                                                        "securityOrigin": "https://site.test",
+                                                        "mimeType": "text/html",
+                                                        "secureContextType": "Secure",
+                                                        "crossOriginIsolatedContextType": "NotIsolated",
+                                                        "gatedAPIFeatures": [],
+                                                    }
+                                                }]
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "DOM.getDocument" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "root": {
+                                                "nodeId": 1,
+                                                "backendNodeId": 1,
+                                                "nodeType": 9,
+                                                "nodeName": "#document",
+                                                "localName": "",
+                                                "nodeValue": "",
+                                                "children": []
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                if command["params"]["executionContextId"] == 2 {
+                                    child_checks += 1;
+                                    // Child iframe crashes/detaches while CHECK_SCRIPT runs ->
+                                    // `targets.rs` maps this to `Unanswered::Failed(_)`.
+                                    played
+                                        .send(&[json!({
+                                            "id": command["id"],
+                                            "sessionId": replay::SESSION,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "Target crashed",
+                                            },
+                                        })])
+                                        .await;
+                                } else {
+                                    main_checks += 1;
+                                    let value = if main_checks >= 2 {
+                                        clock.sleep(Duration::from_millis(250)).await;
+                                        json!({
+                                            "state": "waiting",
+                                            "step": "enabled",
+                                            "observed": "<select> is disabled",
+                                        })
+                                    } else {
+                                        json!({
+                                            "state": "waiting",
+                                            "step": "attached",
+                                            "observed": "no element matches",
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let forced_dispatched = forced_guard.dispatched();
+        forced_guard.disarm();
+        assert!(child_checks >= 1, "expected child-frame CHECK_SCRIPT probe");
+        let error = outcome.expect_err("expected child-frame post-mutation timeout to fail");
+        assert_eq!(error.code(), "deadline_exceeded");
+        assert!(
+            !error.retryable(),
+            "post-child-probe timeout must be non-retryable: {error:?}"
+        );
+        assert!(
+            error.details().and_then(|d| d.get("observed")).is_some(),
+            "expected observed detail after child-frame Failed: {:?}",
+            error.details()
+        );
+        assert!(
+            forced_dispatched,
+            "forced_action provenance must remain armed after child-frame Failed"
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum PostDispatchHelperFailure {
+    HumanScroll,
+    LiftHiding,
+}
+
+/// C2: After `mutating_world_gone` leaves `dispatched == true`, errors returned
+/// by `human::scroll` (under `Seen::Scroll`) or `lift_hiding` (under
+/// `Seen::Waiting { step: Visible }`) must go through `post_dispatch_error`,
+/// producing non-retryable errors with `observed` on `deadline_exceeded` (#4783).
+#[rstest::rstest]
+#[case::human_scroll(PostDispatchHelperFailure::HumanScroll)]
+#[case::lift_hiding(PostDispatchHelperFailure::LiftHiding)]
+fn post_dispatch_errors_in_human_scroll_and_lift_hiding_are_non_retryable(
+    #[case] mode: PostDispatchHelperFailure,
+) {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (lease_tx, lease_rx) = watch::channel(true);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(
+            PageValue::new(AdmitsAll, RetryableDeadlineLease(lease_rx)),
+            clock,
+        );
+        let (session_tasks, owner, page_id, session_id) = start_guard_owner(&driver, &live);
+
+        let sheets = Arc::new(crate::hiding::Sheets::new(&driver, &live.run.identity));
+        if matches!(mode, PostDispatchHelperFailure::LiftHiding) {
+            let target_session = crate::cdp::TargetSession(replay::SESSION.to_owned());
+            let main_frame = replay::FRAME.to_owned();
+            let install = sheets.set_consent(
+                (&target_session, &main_frame),
+                "#target { display: none !important; }".to_owned(),
+                Some(1),
+            );
+            tokio::pin!(install);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut install => {
+                        res.expect("consent sheet installed");
+                        break;
+                    }
+                    () = &mut connection => panic!("connection ended early during sheet install"),
+                    command = played.command() => {
+                        let reply = if command["method"] == "CSS.createStyleSheet" {
+                            replay::answer(&command, json!({ "styleSheetId": "sheet-1" }))
+                        } else {
+                            replay::answer(&command, json!({}))
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        }
+        let hiding = crate::hiding::Hiding::new(None, Arc::clone(&sheets));
+
+        let mut request = click_request(
+            Duration::from_millis(500),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.hiding = hiding.hidden(&live.run.trace, (&page_id, &session_id));
+        match mode {
+            PostDispatchHelperFailure::HumanScroll => {
+                request.operation = "locator.scroll_into_view_if_needed";
+                request.action = Action::ScrollIntoViewIfNeeded;
+                request.human_input = Some(test_human_input(7));
+            }
+            PostDispatchHelperFailure::LiftHiding => {
+                request.operation = "locator.select_option";
+                request.action = Action::SelectOption(vec![SelectOption {
+                    value: Some("fr".to_owned()),
+                    label: None,
+                    index: None,
+                }]);
+            }
+        }
+
+        let mut check_calls = 0usize;
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                check_calls += 1;
+                                if check_calls == 1 {
+                                    // Iteration 1: mutating check hits WorldGone -> latches dispatched=true.
+                                    played
+                                        .send(&[json!({
+                                            "id": command["id"],
+                                            "sessionId": replay::SESSION,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "Cannot find context with specified id",
+                                            },
+                                        })])
+                                        .await;
+                                } else {
+                                    // Iteration 2: return Scroll or Waiting{Visible} and immediately
+                                    // trip the lease so `human::scroll` / `lift_hiding` fails with a
+                                    // retryable `deadline_exceeded` (observed: None).
+                                    let value = match mode {
+                                        PostDispatchHelperFailure::HumanScroll => json!({
+                                            "state": "scroll",
+                                            "dx": 0.0,
+                                            "dy": 400.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                        }),
+                                        PostDispatchHelperFailure::LiftHiding => json!({
+                                            "state": "waiting",
+                                            "step": "visible",
+                                            "observed": "<select> is not visible",
+                                        }),
+                                    };
+                                    let _ = lease_tx.send(false);
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let error = outcome.expect_err("expected post-dispatch helper failure");
+        assert_eq!(error.code(), "deadline_exceeded");
+        assert!(
+            !error.retryable(),
+            "post-dispatch helper error must be non-retryable: {error:?}"
+        );
+        assert!(
+            error.details().and_then(|d| d.get("observed")).is_some(),
+            "post-dispatch deadline_exceeded must carry observed: {:?}",
+            error.details()
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum SetPickedMode {
+    WorldGone,
+    PreMutationGone,
+}
+
+/// C3: For picked inputs (`set_value: true`), `Unanswered::WorldGone` during
+/// `setValue` fails closed immediately without retrying (non-retryable
+/// `deadline_exceeded` with `observed` and `FORCED_DISPATCHED == true`),
+/// whereas pre-mutation `ValueSet { gone: true }` clears BOTH `dispatched` and
+/// `FORCED_DISPATCHED` so a subsequent timeout stays retryable without spurious
+/// forced provenance (#4783).
+#[rstest::rstest]
+#[case::world_gone(SetPickedMode::WorldGone)]
+#[case::pre_mutation_gone(SetPickedMode::PreMutationGone)]
+fn set_picked_world_gone_fails_closed_without_retry_and_pre_mutation_gone_clears_forced_dispatch(
+    #[case] mode: SetPickedMode,
+) {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let (session_tasks, owner, page_id, session_id) = start_guard_owner(&driver, &live);
+        let mut request = click_request(
+            Duration::from_millis(200),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.operation = "locator.fill";
+        request.force = true;
+        request.action = Action::Fill("2026-12-13".to_owned());
+
+        let mut check_calls = 0usize;
+        let mut set_value_calls = 0usize;
+        let (outcome, forced_guard) = {
+            let tracked = super::track_forced_dispatch(true, act(&driver, request, &clock), || {});
+            tokio::pin!(tracked);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut tracked => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    check_calls += 1;
+                                    let value = if check_calls == 1 {
+                                        json!({
+                                            "state": "focused",
+                                            "set_value": true,
+                                            "frame_url": "https://site.test/",
+                                        })
+                                    } else {
+                                        clock.sleep(Duration::from_millis(250)).await;
+                                        json!({
+                                            "state": "waiting",
+                                            "step": "attached",
+                                            "observed": "no element matches",
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.setValue(") {
+                                    set_value_calls += 1;
+                                    match mode {
+                                        SetPickedMode::WorldGone => {
+                                            played
+                                                .send(&[json!({
+                                                    "id": command["id"],
+                                                    "sessionId": replay::SESSION,
+                                                    "error": {
+                                                        "code": -32000,
+                                                        "message": "Cannot find context with specified id",
+                                                    },
+                                                })])
+                                                .await;
+                                        }
+                                        SetPickedMode::PreMutationGone => {
+                                            played
+                                                .send(&[replay::answer(
+                                                    &command,
+                                                    json!({
+                                                        "result": {
+                                                            "type": "object",
+                                                            "value": { "set": false, "gone": true }
+                                                        }
+                                                    }),
+                                                )])
+                                                .await;
+                                        }
+                                    }
+                                } else {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let forced_dispatched = forced_guard.dispatched();
+        forced_guard.disarm();
+        let error = outcome.expect_err("expected set_picked scenario to fail");
+        assert_eq!(error.code(), "deadline_exceeded");
+        match mode {
+            SetPickedMode::WorldGone => {
+                assert_eq!(
+                    (check_calls, set_value_calls),
+                    (1, 1),
+                    "WorldGone during setValue must fail closed without retrying"
+                );
+                assert!(!error.retryable(), "WorldGone setValue must be non-retryable");
+                assert!(
+                    error.details().and_then(|d| d.get("observed")).is_some(),
+                    "expected observed detail on setValue WorldGone: {:?}",
+                    error.details()
+                );
+                assert!(
+                    forced_dispatched,
+                    "forced_action provenance must remain armed after setValue WorldGone"
+                );
+            }
+            SetPickedMode::PreMutationGone => {
+                assert_eq!(
+                    (check_calls, set_value_calls),
+                    (2, 1),
+                    "pre-mutation ValueSet{{gone:true}} must retry"
+                );
+                assert!(
+                    error.retryable(),
+                    "timeout after pre-mutation ValueSet{{gone:true}} must stay retryable: {error:?}"
+                );
+                assert!(
+                    error.details().and_then(|d| d.get("observed")).is_none(),
+                    "pre-mutation timeout must not carry post-dispatch observed: {:?}",
+                    error.details()
+                );
+                assert!(
+                    !forced_dispatched,
+                    "pre-mutation ValueSet{{gone:true}} must clear FORCED_DISPATCHED"
+                );
+            }
+        }
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// When a forced `mutates_in_check` action (`SelectOption`) finishes its main
+/// check at or past `timeout.action` with `Waiting { step: Attached }` (proving
+/// no mutation ran) and zero budget remains before isolated probing, it must
+/// clear tentative dispatch and report retryable `target_attached` with no
+/// spurious `forced_action` provenance (#4783).
+#[test]
+fn forced_mutates_in_check_waiting_attached_timeout_stays_retryable_without_spurious_provenance() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let (session_tasks, owner, page_id, session_id) = start_guard_owner(&driver, &live);
+        let mut request = click_request(
+            Duration::from_millis(200),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.operation = "locator.select_option";
+        request.force = true;
+        request.action = Action::SelectOption(vec![SelectOption {
+            value: Some("fr".to_owned()),
+            label: None,
+            index: None,
+        }]);
+
+        let (outcome, forced_guard) = {
+            let tracked = super::track_forced_dispatch(true, act(&driver, request, &clock), || {});
+            tokio::pin!(tracked);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut tracked => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                clock.sleep(Duration::from_millis(205)).await;
+                                let value = json!({
+                                    "state": "waiting",
+                                    "step": "attached",
+                                    "observed": "no element matches",
+                                });
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "value": value } }),
+                                    )])
+                                    .await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let forced_dispatched = forced_guard.dispatched();
+        forced_guard.disarm();
+        let error = outcome.expect_err("expected missing target to time out");
+        assert_eq!(error.code(), "deadline_exceeded");
+        assert!(
+            error.retryable(),
+            "proved pre-mutation Waiting{{Attached}} timeout must be retryable: {error:?}"
+        );
+        let details = error.details().expect("deadline details");
+        assert_eq!(details.get("waited_for"), Some(&json!("target_attached")));
+        assert!(
+            details.get("observed").is_none(),
+            "proved pre-mutation timeout must not carry observed: {details:?}"
+        );
+        assert!(
+            !forced_dispatched,
+            "proved pre-mutation timeout must clear FORCED_DISPATCHED"
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}

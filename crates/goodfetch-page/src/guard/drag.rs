@@ -6,14 +6,13 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::sync::{AtomicBool, Ordering};
 use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
-    Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, HeldPointer, PendingDisarm,
-    PendingSettle, Request, ResolvedOutcome, SLICE, asked_of, at_deadline, check_once,
-    deadline_error, landed, lift_hiding, lift_hiding_for, mark_forced_dispatch, mismatched,
+    Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, DispatchTracker, HeldPointer,
+    PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of, at_deadline,
+    check_once, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched,
     post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
 };
 use crate::cdp::CdpPage;
@@ -41,7 +40,7 @@ pub(super) async fn run(
     mut turn: Turn,
     budget: &mut ActionBudget,
     clock: &Clock,
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<(Acted, Option<PendingSettle>), CallError> {
     let progress = request.window.progress.clone();
     let call = Call::Action {
@@ -99,8 +98,11 @@ pub(super) async fn run(
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
-                dispatched.store(true, Ordering::Release);
-                mark_forced_dispatch(forced);
+                if forced {
+                    tracker.mark_irrevocable();
+                } else {
+                    tracker.mark_tentative();
+                }
                 let mut watch = page.watch_gesture();
                 if let Err(error) = budget
                     .track(Box::pin(watch.during(cdp.pointer_move_to(x, y, &call))))
@@ -145,6 +147,7 @@ pub(super) async fn run(
                     Ok((landed_state, mut pending_disarm)) => {
                         match resolve_landed(landed_state, &watch) {
                             Ok(ResolvedOutcome::Landed) => {
+                                tracker.mark_irrevocable();
                                 // Drop `pending_disarm` (if `during_epilogue` yielded early on a
                                 // cross-doc navigation) so `hook.active` is disarmed best-effort.
                                 drop(pending_disarm);
@@ -154,7 +157,7 @@ pub(super) async fn run(
                                 if cdp.pointer_up(x, y, &call).await.is_ok() {
                                     held.disarm();
                                 }
-                                dispatched.store(false, Ordering::Release);
+                                tracker.clear_tentative();
                                 last_source = Seen::waiting(Step::ReceivesEvents, observed);
                             }
                             Ok(ResolvedOutcome::Uncertain(observed)) => {

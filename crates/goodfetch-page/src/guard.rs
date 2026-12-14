@@ -95,6 +95,109 @@ pub(super) fn set_forced_dispatch(forced: bool, dispatched: bool) {
     }
 }
 
+/// Tracks whether the current action attempt has dispatched input or a
+/// page-mutating script, keeping `act`'s atomic `dispatched` flag and the
+/// task-local `FORCED_DISPATCHED` flag in lockstep (#4783).
+///
+/// Once [`Self::mark_irrevocable`] is called (for an irreversible input
+/// dispatch or an unconfirmed mutating check such as `WorldGone` or a
+/// child-frame probe failure), [`Self::clear_tentative`] becomes a no-op so
+/// later pre-mutation checks can never clear either flag.
+pub(super) struct DispatchTracker<'a> {
+    dispatched: &'a AtomicBool,
+    forced: bool,
+    irrevocable: bool,
+}
+
+impl<'a> DispatchTracker<'a> {
+    pub(super) const fn new(dispatched: &'a AtomicBool, forced: bool) -> Self {
+        Self {
+            dispatched,
+            forced,
+            irrevocable: false,
+        }
+    }
+
+    /// Marks input or a potentially-mutating check in flight; reversible via
+    /// [`Self::clear_tentative`] only if the operation later proves no
+    /// mutation occurred and nothing earlier was marked irrevocable.
+    pub(super) fn mark_tentative(&self) {
+        self.dispatched.store(true, Ordering::Release);
+        mark_forced_dispatch(self.forced);
+    }
+
+    /// Permanently marks that input or a possibly-mutating command was sent,
+    /// latching both flags so no later check can clear them.
+    pub(super) fn mark_irrevocable(&mut self) {
+        self.irrevocable = true;
+        self.dispatched.store(true, Ordering::Release);
+        mark_forced_dispatch(self.forced);
+    }
+
+    /// Clears both dispatch flags after an operation proved no mutation
+    /// occurred, unless an earlier irrevocable dispatch already latched them.
+    pub(super) fn clear_tentative(&self) {
+        if !self.irrevocable {
+            self.dispatched.store(false, Ordering::Release);
+            set_forced_dispatch(self.forced, false);
+        }
+    }
+
+    /// Returns whether input or a page mutation is currently considered
+    /// dispatched.
+    pub(super) fn is_dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::Acquire)
+    }
+
+    /// Routes `error` through [`post_dispatch_error`] whenever input or a page
+    /// mutation is currently considered dispatched.
+    pub(super) fn map_error(
+        &self,
+        error: CallError,
+        request: &Request<'_>,
+        spent: Duration,
+    ) -> CallError {
+        if self.is_dispatched() {
+            post_dispatch_error(error, asked_of(request), spent + request.window.spent)
+        } else {
+            error
+        }
+    }
+
+    /// Builds the deadline error for `request`, upgrading to non-retryable
+    /// uncertain delivery with `observed` whenever a mutating check or input
+    /// dispatch may already have run.
+    pub(super) fn deadline_error(
+        &self,
+        request: &Request<'_>,
+        last: Seen,
+        spent: Duration,
+    ) -> CallError {
+        if self.is_dispatched() {
+            uncertain_at(
+                asked_of(request),
+                WaitedFor::BROWSER_ANSWER,
+                "the page mutation may already have run before the action's deadline passed without confirming whether it completed".to_owned(),
+                spent + request.window.spent,
+            )
+        } else {
+            deadline_error(request, last, spent)
+        }
+    }
+}
+
+/// Whether `seen` proves a `mutates_in_check` invocation returned before
+/// mutating the page.
+const fn is_pre_mutation_seen(seen: &Seen) -> bool {
+    matches!(
+        seen,
+        Seen::Waiting { .. }
+            | Seen::Unsupported { .. }
+            | Seen::Invalid { .. }
+            | Seen::Scroll { .. }
+    )
+}
+
 /// Cancel-safe guard returned by [`track_forced_dispatch`] that runs its
 /// `on_cancel` callback if dropped after forced input/mutation was dispatched
 /// (including while awaiting `trace::provenance`), and stops doing so once
@@ -967,8 +1070,18 @@ async fn attempt(
         request.operation,
         turn_guard,
     );
+    let mut tracker = DispatchTracker::new(dispatched, request.force);
     if let Action::DragTo(ref target) = request.action {
-        return drag::run(page, &request, target, turn, &mut budget, clock, dispatched).await;
+        return drag::run(
+            page,
+            &request,
+            target,
+            turn,
+            &mut budget,
+            clock,
+            &mut tracker,
+        )
+        .await;
     }
     let mut human_scrolled = false;
     let mut answered_any = false;
@@ -990,7 +1103,6 @@ async fn attempt(
         request.sent.mark(request.operation).await?;
     }
     let mut isolated_probed = false;
-    let mut mutating_world_gone = false;
     let mut verified_identity: Option<TargetIdentity> = None;
     loop {
         // The pointer is the turn's from the check that arms the listener
@@ -1001,21 +1113,11 @@ async fn attempt(
             .await
             .is_none()
         {
-            return Err(check_deadline_error(
-                &request,
-                last,
-                budget.spent(),
-                dispatched,
-            ));
+            return Err(tracker.deadline_error(&request, last, budget.spent()));
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
-            return Err(check_deadline_error(
-                &request,
-                last,
-                budget.spent(),
-                dispatched,
-            ));
+            return Err(tracker.deadline_error(&request, last, budget.spent()));
         }
         let target = request.handle.map_or_else(
             || {
@@ -1058,8 +1160,7 @@ async fn attempt(
             extras,
         );
         if mutates_in_check {
-            dispatched.store(true, Ordering::Release);
-            set_forced_dispatch(request.force, true);
+            tracker.mark_tentative();
         }
         let check_outcome = match check_once(
             &mut turn,
@@ -1072,32 +1173,24 @@ async fn attempt(
         {
             Ok(outcome) => outcome,
             Err(error) => {
-                return Err(if dispatched.load(Ordering::Acquire) {
-                    post_dispatch_error(
-                        error,
-                        asked_of(&request),
-                        budget.spent() + request.window.spent,
-                    )
-                } else {
-                    error
-                });
+                return Err(tracker.map_error(error, &request, budget.spent()));
             }
         };
         let mut seen = match check_outcome {
-            CheckOutcome::Seen(seen) => seen,
+            CheckOutcome::Seen(seen) => {
+                if mutates_in_check && is_pre_mutation_seen(&seen) {
+                    tracker.clear_tentative();
+                }
+                seen
+            }
             CheckOutcome::WorldGone => {
                 if mutates_in_check {
-                    mutating_world_gone = true;
+                    tracker.mark_irrevocable();
                 }
                 continue;
             }
             CheckOutcome::TimedOut => {
-                return Err(check_deadline_error(
-                    &request,
-                    last,
-                    budget.spent(),
-                    dispatched,
-                ));
+                return Err(tracker.deadline_error(&request, last, budget.spent()));
             }
         };
         if request.handle.is_none()
@@ -1109,9 +1202,12 @@ async fn attempt(
                 }
             )
         {
+            let probe_slice = budget.remaining().min(SLICE);
+            if probe_slice.is_zero() {
+                return Err(tracker.deadline_error(&request, seen, budget.spent()));
+            }
             let sync_mode = SyncMode::from_probed(isolated_probed);
             isolated_probed = true;
-            let probe_slice = budget.remaining().min(SLICE);
             let Some(isolated) = budget
                 .run_before_deadline(Box::pin(probe_isolated_action(
                     page,
@@ -1119,55 +1215,30 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
-                    probe_slice,
-                    sync_mode,
+                    (probe_slice, sync_mode),
+                    &mut tracker,
                 )))
                 .await
             else {
-                return Err(check_deadline_error(
-                    &request,
-                    seen,
-                    budget.spent(),
-                    dispatched,
-                ));
+                return Err(tracker.deadline_error(&request, seen, budget.spent()));
             };
             let isolated = match isolated {
                 Ok(isolated) => isolated,
                 Err(error) => {
-                    return Err(if dispatched.load(Ordering::Acquire) {
-                        post_dispatch_error(
-                            error,
-                            asked_of(&request),
-                            budget.spent() + request.window.spent,
-                        )
-                    } else {
-                        error
-                    });
+                    return Err(tracker.map_error(error, &request, budget.spent()));
                 }
             };
-            if isolated.world_gone && mutates_in_check {
-                mutating_world_gone = true;
-            }
-            if let Some(found) = isolated.seen {
+            if let Some(found) = isolated {
                 seen = found;
             }
         }
-        if mutates_in_check
-            && !mutating_world_gone
-            && matches!(
-                seen,
-                Seen::Waiting { .. }
-                    | Seen::Unsupported { .. }
-                    | Seen::Invalid { .. }
-                    | Seen::Scroll { .. }
-            )
-        {
-            dispatched.store(false, Ordering::Release);
-            set_forced_dispatch(request.force, false);
-        }
         match seen {
             Seen::Unsupported { accepts, found } => {
-                return Err(target_unsupported(request.operation, accepts, found));
+                return Err(tracker.map_error(
+                    target_unsupported(request.operation, accepts, found),
+                    &request,
+                    budget.spent(),
+                ));
             }
             Seen::Done => return Ok((Acted::default(), None)),
             Seen::Selected { values } => {
@@ -1187,18 +1258,18 @@ async fn attempt(
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(check_deadline_error(
-                        &request,
-                        last,
-                        budget.spent(),
-                        dispatched,
-                    ));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
-                    request.sent.mark(request.operation).await?;
-                    budget
+                    if let Err(error) = request.sent.mark(request.operation).await {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
+                    if mutates_in_check {
+                        tracker.mark_irrevocable();
+                    }
+                    if let Err(error) = budget
                         .track(human::scroll(
                             &turn,
                             input,
@@ -1206,7 +1277,10 @@ async fn attempt(
                             Viewport { width, height },
                             (clock, step_end),
                         ))
-                        .await?;
+                        .await
+                    {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
                 }
             }
             Seen::Armed {
@@ -1222,7 +1296,7 @@ async fn attempt(
                 }
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
@@ -1233,21 +1307,13 @@ async fn attempt(
                         &request,
                         (target, viewport, forced),
                         (clock, step_end),
-                        dispatched,
+                        &mut tracker,
                     ))
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        return Err(if dispatched.load(Ordering::Acquire) {
-                            post_dispatch_error(
-                                error,
-                                asked_of(&request),
-                                budget.spent() + request.window.spent,
-                            )
-                        } else {
-                            error
-                        });
+                        return Err(tracker.map_error(error, &request, budget.spent()));
                     }
                 };
                 match outcome {
@@ -1261,7 +1327,7 @@ async fn attempt(
                         return Ok((Acted::default(), settle));
                     }
                     PointerOutcome::Suppressed(observed) => {
-                        dispatched.store(false, Ordering::Release);
+                        tracker.clear_tentative();
                         last = Seen::waiting(Step::ReceivesEvents, observed);
                     }
                     PointerOutcome::Uncertain(observed) => {
@@ -1276,7 +1342,7 @@ async fn attempt(
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
                 let outcome = match budget
@@ -1287,27 +1353,27 @@ async fn attempt(
                         (set_value, password),
                         frame_url,
                         (clock, step_end),
-                        dispatched,
+                        &mut tracker,
                     )))
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        return Err(if dispatched.load(Ordering::Acquire) {
-                            post_dispatch_error(
-                                error,
-                                asked_of(&request),
-                                budget.spent() + request.window.spent,
-                            )
-                        } else {
-                            error
-                        });
+                        return Err(tracker.map_error(error, &request, budget.spent()));
                     }
                 };
                 match outcome {
                     FocusedOutcome::Done(acted) => return Ok((acted, None)),
                     FocusedOutcome::Retry => {
-                        dispatched.store(false, Ordering::Release);
+                        tracker.clear_tentative();
+                    }
+                    FocusedOutcome::Uncertain(observed) => {
+                        return Err(uncertain_at(
+                            asked_of(&request),
+                            WaitedFor::BROWSER_ANSWER,
+                            observed,
+                            budget.spent() + request.window.spent,
+                        ));
                     }
                     FocusedOutcome::Settle(watch) => {
                         drop(turn);
@@ -1325,10 +1391,14 @@ async fn attempt(
                 return Ok((Acted::default(), None));
             }
             Seen::Ready { .. } | Seen::Answer { .. } | Seen::Count { .. } | Seen::Scrolled => {
-                return Err(mismatched(&seen));
+                return Err(tracker.map_error(mismatched(&seen), &request, budget.spent()));
             }
             Seen::Invalid { selector, message } => {
-                return Err(locator::unparsed(selector.as_deref(), &message));
+                return Err(tracker.map_error(
+                    locator::unparsed(selector.as_deref(), &message),
+                    &request,
+                    budget.spent(),
+                ));
             }
             Seen::Waiting {
                 step: Step::Visible,
@@ -1336,24 +1406,16 @@ async fn attempt(
             } => {
                 last = seen;
                 if budget.remaining().is_zero() {
-                    return Err(check_deadline_error(
-                        &request,
-                        last,
-                        budget.spent(),
-                        dispatched,
-                    ));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
-                budget.track(lift_hiding(&request, &mut turn)).await?;
+                if let Err(error) = budget.track(lift_hiding(&request, &mut turn)).await {
+                    return Err(tracker.map_error(error, &request, budget.spent()));
+                }
             }
             waiting @ Seen::Waiting { .. } => {
                 last = waiting;
                 if budget.remaining().is_zero() {
-                    return Err(check_deadline_error(
-                        &request,
-                        last,
-                        budget.spent(),
-                        dispatched,
-                    ));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
             }
         }
@@ -1422,27 +1484,6 @@ pub(super) async fn check_once<A: Serialize + Sync>(
     }
 }
 
-/// Builds the deadline-exceeded error for `request` once its window expires,
-/// upgrading to non-retryable uncertain delivery with `observed` if a mutating
-/// check or input dispatch has already run (#4783).
-fn check_deadline_error(
-    request: &Request<'_>,
-    last: Seen,
-    spent: Duration,
-    dispatched: &AtomicBool,
-) -> CallError {
-    if dispatched.load(Ordering::Acquire) {
-        uncertain_at(
-            asked_of(request),
-            WaitedFor::BROWSER_ANSWER,
-            "the page mutation may already have run before the action's deadline passed without confirming whether it completed".to_owned(),
-            spent + request.window.spent,
-        )
-    } else {
-        deadline_error(request, last, spent)
-    }
-}
-
 /// Builds the deadline-exceeded error for `request` once its window expires.
 fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallError {
     let asked = Asked {
@@ -1484,6 +1525,7 @@ async fn lift_hiding_for(
 enum FocusedOutcome {
     Done(Acted),
     Retry,
+    Uncertain(String),
     Settle(Box<crate::cdp::driver::GestureWatch>),
 }
 
@@ -1496,22 +1538,14 @@ async fn perform_focused(
     (set_value, password): (bool, bool),
     frame_url: &str,
     timing: (&Clock, tokio::time::Instant),
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     match &request.action {
         Action::Fill(value) => {
-            perform_fill(
-                turn,
-                request,
-                value,
-                (set_value, password),
-                timing,
-                dispatched,
-            )
-            .await
+            perform_fill(turn, request, value, (set_value, password), timing, tracker).await
         }
         Action::Clear => {
-            perform_fill(turn, request, "", (set_value, password), timing, dispatched).await
+            perform_fill(turn, request, "", (set_value, password), timing, tracker).await
         }
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
@@ -1523,7 +1557,7 @@ async fn perform_focused(
                         value.expose_secret(),
                         (set_value, password),
                         timing,
-                        dispatched,
+                        tracker,
                     )
                     .await
                 }
@@ -1545,15 +1579,12 @@ async fn perform_focused(
                 request,
                 (keys, events, *delay),
                 timing.0,
-                dispatched,
+                tracker,
             )
             .await
         }
         Action::PressSequentially { text, delay } => {
-            type_sequentially(
-                page, turn, request, text, *delay, password, timing, dispatched,
-            )
-            .await
+            type_sequentially(page, turn, request, text, *delay, password, timing, tracker).await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
@@ -1567,7 +1598,7 @@ async fn perform_focused(
                         *delay,
                         password,
                         timing,
-                        dispatched,
+                        tracker,
                     )
                     .await
                 }
@@ -1591,11 +1622,10 @@ async fn dispatch_press(
     request: &Request<'_>,
     (keys, events, delay): (&[keys::Key], &KeyPress, Duration),
     clock: &Clock,
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
-    dispatched.store(true, Ordering::Release);
-    mark_forced_dispatch(request.force);
+    tracker.mark_irrevocable();
     let mut watch = page.watch_gesture();
     let call = Call::Action {
         operation: request.operation,
@@ -1636,11 +1666,10 @@ async fn type_sequentially(
     delay: Duration,
     password: bool,
     timing: (&Clock, tokio::time::Instant),
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
-    dispatched.store(true, Ordering::Release);
-    mark_forced_dispatch(request.force);
+    tracker.mark_irrevocable();
     if delay.is_zero()
         && !request.force
         && let Some(input) = &request.human_input
@@ -1699,25 +1728,33 @@ async fn type_sequentially(
     }))
 }
 
-/// Completes a focused fill; returns `Retry` when setting a picked control's
-/// value needs another check.
+/// Completes a focused fill; returns `Retry` only when setting a picked
+/// control's value proved the element disconnected before mutation, and
+/// `Uncertain` when its execution context vanished mid-`setValue` (#4783).
 async fn perform_fill(
     turn: &mut Turn,
     request: &Request<'_>,
     value: &str,
     (set_value, password): (bool, bool),
     timing: (&Clock, tokio::time::Instant),
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
-    dispatched.store(true, Ordering::Release);
-    mark_forced_dispatch(request.force);
     if set_value {
-        if set_picked(turn, value).await? {
-            return Ok(FocusedOutcome::Done(Acted::default()));
-        }
-        return Ok(FocusedOutcome::Retry);
+        tracker.mark_tentative();
+        return match set_picked(turn, value).await? {
+            PickedOutcome::Set => Ok(FocusedOutcome::Done(Acted::default())),
+            PickedOutcome::GoneBeforeMutation => Ok(FocusedOutcome::Retry),
+            PickedOutcome::WorldGone => {
+                tracker.mark_irrevocable();
+                Ok(FocusedOutcome::Uncertain(
+                    "the execution context disappeared before confirming whether the picked value was set"
+                        .to_owned(),
+                ))
+            }
+        };
     }
+    tracker.mark_irrevocable();
     match &request.human_input {
         Some(input) if !value.is_empty() && !request.force => {
             human::fill(turn, input, value, timing).await?;
@@ -1776,16 +1813,22 @@ async fn perform_pointer(
     request: &Request<'_>,
     (target, viewport, forced): (Point, Viewport, bool),
     timing: (&Clock, tokio::time::Instant),
-    dispatched: &AtomicBool,
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<PointerOutcome, CallError> {
     let call = Call::Action {
         operation: request.operation,
     };
+    let mark_pointer_dispatch = |tracker: &mut DispatchTracker<'_>| {
+        if forced {
+            tracker.mark_irrevocable();
+        } else {
+            tracker.mark_tentative();
+        }
+    };
     match &request.action {
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(forced);
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
             if single_left
@@ -1814,8 +1857,7 @@ async fn perform_pointer(
         }
         Action::Check(_) => {
             request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(forced);
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let clicked = dispatch_click(
                 page,
@@ -1830,9 +1872,6 @@ async fn perform_pointer(
             pointer_outcome(outcome, watch, true)
         }
         Action::Tap => {
-            request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(forced);
             let contact = if !forced && let Some(input) = &request.human_input {
                 input
                     .touch_contact()
@@ -1845,6 +1884,8 @@ async fn perform_pointer(
             } else {
                 None
             };
+            request.sent.mark(request.operation).await?;
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let cdp = CdpPage::of(page);
             let tapped =
@@ -1855,8 +1896,7 @@ async fn perform_pointer(
         }
         Action::Hover => {
             request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(forced);
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let cdp = CdpPage::of(page);
             let hovered = cdp.mouse_move(((target.x, target.y), 1), turn.devices(), &call);
@@ -1866,8 +1906,7 @@ async fn perform_pointer(
         }
         Action::PressAndHold(hold) => {
             request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(forced);
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
                 turn,
@@ -2113,28 +2152,35 @@ struct ValueSet {
     gone: bool,
 }
 
+/// Outcome of `set_value.js` on a picked input (`<input type="date">`,
+/// `color`, `range`, etc.), distinguishing pre-mutation disconnection from a
+/// vanished execution context that may follow `input`/`change` (#4783).
+enum PickedOutcome {
+    Set,
+    GoneBeforeMutation,
+    WorldGone,
+}
+
 /// Sets `value` on the input the check made ready, as a person picks it,
-/// firing `input` and `change`; answers whether it was set, or `false`
-/// when the input went with its document or a re-render, so the guard
-/// checks again.
+/// firing `input` and `change`.
 ///
 /// # Errors
 ///
 /// `invalid_params` for a value the input does not take, which keeps its
 /// own.
-async fn set_picked(turn: &mut Turn, value: &str) -> Result<bool, CallError> {
+async fn set_picked(turn: &mut Turn, value: &str) -> Result<PickedOutcome, CallError> {
     let answer = match turn
         .call_guard::<_, ValueSet>(&GUARD_BUNDLE, CALL_SET_VALUE, &value, false)
         .await
     {
         Ok(Some(answer)) => answer,
         Ok(None) => return Err(no_value()),
-        Err(Unanswered::WorldGone) => return Ok(false),
+        Err(Unanswered::WorldGone) => return Ok(PickedOutcome::WorldGone),
         Err(Unanswered::Failed(error)) => return Err(error),
     };
     match answer {
-        ValueSet { set: true, .. } => Ok(true),
-        ValueSet { gone: true, .. } => Ok(false),
+        ValueSet { set: true, .. } => Ok(PickedOutcome::Set),
+        ValueSet { gone: true, .. } => Ok(PickedOutcome::GoneBeforeMutation),
         ValueSet { .. } => Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!("`{value}` is not a value the input takes, so it keeps its own"),
@@ -2484,49 +2530,71 @@ fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
     at_deadline(asked, last, window.duration)
 }
 
-/// Result of probing closed shadow roots and child/OOPIF frames for an action.
-struct IsolatedProbe {
-    seen: Option<Seen>,
-    world_gone: bool,
+/// Invokes `CHECK_SCRIPT` once on child frame `(session, frame_id, ctx)`,
+/// updating `tracker` when `mutates_in_check` is true so `WorldGone`,
+/// `Unanswered::Failed`, and missing replies latch irrevocable dispatch while
+/// proved pre-mutation `Seen` answers clear tentative dispatch (#4783).
+async fn call_child_frame_action<A: Serialize + Sync>(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    (session, frame_id, ctx): (&TargetSession, &str, ExecutionContextId),
+    probe_arg: &A,
+    mutates_in_check: bool,
+    tracker: &mut DispatchTracker<'_>,
+) -> Option<Seen> {
+    if mutates_in_check {
+        tracker.mark_tentative();
+    }
+    match page
+        .call_in_typed::<_, Seen>(session, ctx, &CHECK_SCRIPT, probe_arg)
+        .await
+    {
+        Ok(Some(seen)) => {
+            if mutates_in_check && is_pre_mutation_seen(&seen) {
+                tracker.clear_tentative();
+            }
+            Some(seen)
+        }
+        Err(Unanswered::WorldGone) => {
+            cdp.forget_guard_world_on((session, frame_id), ctx);
+            if mutates_in_check {
+                tracker.mark_irrevocable();
+            }
+            None
+        }
+        Ok(None) | Err(Unanswered::Failed(_)) => {
+            if mutates_in_check {
+                tracker.mark_irrevocable();
+            }
+            None
+        }
+    }
 }
 
 /// Probes one child frame (and its closed author shadow roots) for an action,
 /// returning any matched [`Seen`] (with viewport offset applied for `Armed`)
-/// and whether `Unanswered::WorldGone` occurred.
+/// and updating `tracker` at every `CHECK_SCRIPT` call site.
 async fn probe_child_frame_action<A: Serialize + Sync>(
     page: &PageDriver,
     cdp: &CdpPage,
     (session, frame_id, owner_chain): (TargetSession, String, &[(TargetSession, String)]),
     turn: &mut Turn,
     probe_arg: &A,
-    sync_mode: SyncMode,
-) -> IsolatedProbe {
+    (sync_mode, mutates_in_check): (SyncMode, bool),
+    tracker: &mut DispatchTracker<'_>,
+) -> Option<Seen> {
     let Ok(ctx) = cdp.guard_world_on((&session, &frame_id)).await else {
-        return IsolatedProbe {
-            seen: None,
-            world_gone: false,
-        };
+        return None;
     };
-    let mut world_gone = false;
-    let mut child_seen = match page
-        .call_in_typed::<_, Seen>(&session, ctx, &CHECK_SCRIPT, probe_arg)
-        .await
-    {
-        Ok(seen) => seen,
-        Err(Unanswered::WorldGone) => {
-            cdp.forget_guard_world_on((&session, &frame_id), ctx);
-            return IsolatedProbe {
-                seen: None,
-                world_gone: true,
-            };
-        }
-        Err(Unanswered::Failed(_)) => {
-            return IsolatedProbe {
-                seen: None,
-                world_gone: false,
-            };
-        }
-    };
+    let mut child_seen = call_child_frame_action(
+        page,
+        cdp,
+        (&session, &frame_id, ctx),
+        probe_arg,
+        mutates_in_check,
+        tracker,
+    )
+    .await;
     if matches!(
         child_seen,
         Some(Seen::Waiting {
@@ -2535,25 +2603,17 @@ async fn probe_child_frame_action<A: Serialize + Sync>(
         })
     ) && cdp.sync_closed_shadow_roots(&session, ctx, sync_mode).await
     {
-        child_seen = match page
-            .call_in_typed::<_, Seen>(&session, ctx, &CHECK_SCRIPT, probe_arg)
-            .await
-        {
-            Ok(seen) => seen,
-            Err(Unanswered::WorldGone) => {
-                cdp.forget_guard_world_on((&session, &frame_id), ctx);
-                world_gone = true;
-                None
-            }
-            Err(Unanswered::Failed(_)) => None,
-        };
+        child_seen = call_child_frame_action(
+            page,
+            cdp,
+            (&session, &frame_id, ctx),
+            probe_arg,
+            mutates_in_check,
+            tracker,
+        )
+        .await;
     }
-    let Some(mut seen) = child_seen else {
-        return IsolatedProbe {
-            seen: None,
-            world_gone,
-        };
-    };
+    let mut seen = child_seen?;
     if matches!(
         seen,
         Seen::Waiting {
@@ -2561,10 +2621,7 @@ async fn probe_child_frame_action<A: Serialize + Sync>(
             ..
         }
     ) {
-        return IsolatedProbe {
-            seen: None,
-            world_gone,
-        };
+        return None;
     }
     if let Seen::Armed {
         ref mut x,
@@ -2576,19 +2633,13 @@ async fn probe_child_frame_action<A: Serialize + Sync>(
             let _ = page
                 .call_in_typed::<_, DisarmOutcome>(&session, ctx, DISARM, &())
                 .await;
-            return IsolatedProbe {
-                seen: None,
-                world_gone,
-            };
+            return None;
         };
         *x += ox;
         *y += oy;
     }
     turn.focus_child_frame(session, frame_id, ctx);
-    IsolatedProbe {
-        seen: Some(seen),
-        world_gone,
-    }
+    Some(seen)
 }
 
 /// Fallback probe when the main frame's light DOM and open shadow roots found
@@ -2602,10 +2653,11 @@ async fn probe_isolated_action(
     request: &Request<'_>,
     human_scroll: bool,
     mut extras: CheckExtras<'_>,
-    slice: Duration,
-    sync_mode: SyncMode,
-) -> Result<IsolatedProbe, CallError> {
+    (slice, sync_mode): (Duration, SyncMode),
+    tracker: &mut DispatchTracker<'_>,
+) -> Result<Option<Seen>, CallError> {
     let cdp = CdpPage::of(page);
+    let mutates_in_check = request.action.mutates_in_check();
     let target = Target::Locator(
         request.locator.selector,
         request.locator.by,
@@ -2625,57 +2677,63 @@ async fn probe_isolated_action(
     if let Ok(main_ctx) = turn.main_guard_world().await
         && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
     {
+        if mutates_in_check {
+            tracker.mark_tentative();
+        }
         match turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await {
-            Ok(Some(seen))
+            Ok(Some(seen)) => {
+                if mutates_in_check && is_pre_mutation_seen(&seen) {
+                    tracker.clear_tentative();
+                }
                 if !matches!(
                     seen,
                     Seen::Waiting {
                         step: Step::Attached,
                         ..
                     }
-                ) =>
-            {
-                return Ok(IsolatedProbe {
-                    seen: Some(seen),
-                    world_gone: false,
-                });
+                ) {
+                    return Ok(Some(seen));
+                }
+            }
+            Ok(None) => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Err(no_value());
             }
             Err(Unanswered::WorldGone) => {
-                return Ok(IsolatedProbe {
-                    seen: None,
-                    world_gone: true,
-                });
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Ok(None);
             }
-            Err(Unanswered::Failed(error)) => return Err(error),
-            Ok(_) => {}
+            Err(Unanswered::Failed(error)) => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Err(error);
+            }
         }
     }
 
     // 2. Child frames (same-origin iframes and cross-origin OOPIFs) and any
     //    closed author shadow roots inside them.
-    let mut world_gone = false;
     for child in cdp.child_frames().await {
-        let probed = probe_child_frame_action(
+        if let Some(seen) = probe_child_frame_action(
             page,
             &cdp,
             (child.session, child.frame_id, &child.owner_chain),
             turn,
             &probe_arg,
-            sync_mode,
+            (sync_mode, mutates_in_check),
+            tracker,
         )
-        .await;
-        world_gone |= probed.world_gone;
-        if let Some(seen) = probed.seen {
-            return Ok(IsolatedProbe {
-                seen: Some(seen),
-                world_gone,
-            });
+        .await
+        {
+            return Ok(Some(seen));
         }
     }
-    Ok(IsolatedProbe {
-        seen: None,
-        world_gone,
-    })
+    Ok(None)
 }
 
 /// Calls `CHECK_SCRIPT` on the page's main frame for an isolated wait probe,
@@ -2982,7 +3040,7 @@ fn post_dispatch_error(error: CallError, asked: Asked<'_>, elapsed: Duration) ->
         && error
             .details()
             .and_then(|details| details.get("observed"))
-            .is_none()
+            .is_none_or(serde_json::Value::is_null)
     {
         return uncertain_at(
             asked,

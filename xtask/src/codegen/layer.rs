@@ -440,10 +440,9 @@ pub(super) struct Layer {
     pub(super) product_version: String,
     operations: Vec<Operation>,
     pub(super) events: Vec<Event>,
-    /// The seven groups, generated once, in Collie's client package.
+    /// Both Products share the groups on Collie's layer, including the Integration packages.
     pub(super) error_groups: Vec<ErrorGroup>,
-    /// The group of each JSON-RPC code a protocol failure takes, generated
-    /// once, in Collie's client package, beside the groups.
+    /// The protocol failure groups belong to the same shared layer.
     pub(super) protocol_failure_groups: BTreeMap<i64, String>,
     pub(super) error_codes: Vec<ErrorCode>,
     pub(super) plugin_kinds: Vec<PluginKind>,

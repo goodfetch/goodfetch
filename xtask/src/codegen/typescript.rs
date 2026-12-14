@@ -31,6 +31,7 @@ use super::{Generated, TypesFile};
 
 mod answered;
 mod errors;
+pub(super) use errors::integration_error_groups;
 mod holders;
 mod intersections;
 mod listeners;

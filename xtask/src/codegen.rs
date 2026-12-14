@@ -173,6 +173,15 @@ const PACKAGES: [Package; 4] = [
     },
 ];
 
+/// The same RPC error projection ships in both Integration packages and their
+/// standalone n8n nodes, which cannot depend on the SDK (ADR 0027).
+const INTEGRATION_FOLDERS: [&str; 4] = [
+    "integrations/collie/core/src/generated",
+    "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+    "integrations/foxhound/core/src/generated",
+    "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
+];
+
 /// The outside generators, as paths to their executables.
 pub(crate) struct Generators {
     pub(crate) json2ts: PathBuf,
@@ -392,6 +401,7 @@ impl Plan {
             helpers::PYTHON_FOLDER,
         ]
         .into_iter()
+        .chain(INTEGRATION_FOLDERS)
         .chain(PACKAGES.iter().map(|package| package.folder))
     }
 
@@ -449,7 +459,14 @@ fn plan(
     files.extend(wire_vectors::generate(root)?);
     files.extend(special_purpose::generate(root)?);
     files.extend(counted_work::generate(root)?);
-    files.extend(rust_files(root, &bundle, &collie, &foxhound, &version)?);
+    let collie_layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, &version)?;
+    let foxhound_layer = Layer::new(&bundle, &collie, &foxhound, Product::Foxhound, &version)?;
+    files.extend(rust::generate(root, &collie_layer)?);
+    files.extend(rust::generate_foxhound(
+        root,
+        &collie_layer,
+        &foxhound_layer,
+    )?);
 
     let executables = resolve_executables(&files)?;
     let command_lines = executables.command_lines()?;
@@ -494,15 +511,47 @@ fn plan(
     files.extend(cdp::generate(root)?);
     files.extend(lent_commands::generate(root)?);
 
+    let mut externals = sdk_packages(&collie_layer, &foxhound_layer, &catalog, &mut files)?;
+    helpers::add(&bundle, &mut files, &mut externals)?;
+    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
+    files.extend(compat_and_register_files(root, &version)?);
+    Ok(Plan { files, externals })
+}
+
+fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
+    Ok([
+        (
+            compat::jobs::JOBS.to_owned(),
+            compat::jobs::jobs(root, version)?.text()?,
+        ),
+        quality_register::generate(root)?,
+    ])
+}
+
+/// The SDKs and standalone Integrations consume the same two Product layers
+/// as the Rust clients. Return the type files that need outside generators.
+fn sdk_packages(
+    collie: &Layer,
+    foxhound: &Layer,
+    catalog: &Value,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<External>> {
+    let groups = typescript::integration_error_groups(collie).into_bytes();
+    for folder in INTEGRATION_FOLDERS {
+        files.insert(format!("{folder}/error-groups.ts"), groups.clone());
+    }
     let mut externals = Vec::new();
     let mut python_fields = Vec::new();
     for package in &PACKAGES {
-        let layer = Layer::new(&bundle, &collie, &foxhound, package.product, &version)?;
+        let layer = match package.product {
+            Product::Collie => collie,
+            Product::Foxhound => foxhound,
+        };
         let generated = match package.language {
-            Language::TypeScript => typescript::generate(&layer)?,
+            Language::TypeScript => typescript::generate(layer)?,
             Language::Python => {
-                python_fields.push(python::deprecated_fields(&layer));
-                python::generate(&layer)?
+                python_fields.push(python::deprecated_fields(layer));
+                python::generate(layer)?
             }
         };
         for (name, text) in generated.files {
@@ -522,42 +571,9 @@ fn plan(
     // plain-data fields that declare it (ADR 0099).
     files.insert(
         deprecated_settings::path(),
-        deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
+        deprecated_settings::generate(catalog, &python_fields)?.into_bytes(),
     );
-    helpers::add(&bundle, &mut files, &mut externals)?;
-    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
-    files.extend(compat_and_register_files(root, &version)?);
-    Ok(Plan { files, externals })
-}
-
-fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
-    Ok([
-        (
-            compat::jobs::JOBS.to_owned(),
-            compat::jobs::jobs(root, version)?.text()?,
-        ),
-        quality_register::generate(root)?,
-    ])
-}
-
-/// Collie's Rust client crate's files, then Foxhound's crate's own settings
-/// keys beside Collie's.
-fn rust_files(
-    root: &Path,
-    bundle: &Value,
-    collie: &Value,
-    foxhound: &Value,
-    version: &str,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let collie_layer = Layer::new(bundle, collie, foxhound, Product::Collie, version)?;
-    let foxhound_layer = Layer::new(bundle, collie, foxhound, Product::Foxhound, version)?;
-    let mut files = rust::generate(root, &collie_layer)?;
-    files.extend(rust::generate_foxhound(
-        root,
-        &collie_layer,
-        &foxhound_layer,
-    )?);
-    Ok(files)
+    Ok(externals)
 }
 
 /// The bundle's value at `path`, such as the schema its `files` gives a

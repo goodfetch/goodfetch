@@ -182,33 +182,60 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
     Ok(text)
 }
 
-/// The head of Collie's errors file: what it imports and re-exports, its
-/// groups' classes, the tables that map a wire code to its group, and the
-/// exit codes; `wire_import` imports the wire table its typed details read
-/// through, when one does.
-fn collie_header(layer: &Layer, detail_types: &BTreeSet<String>, wire_import: &str) -> String {
-    let mut text = String::new();
-    let _ = write!(
+fn group_union(layer: &Layer) -> String {
+    layer
+        .error_groups
+        .iter()
+        .map(|group| format!("{:?}", group.name))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Verified n8n nodes cannot depend on the SDK or load a catalog file (ADR 0027).
+pub(in crate::codegen) fn integration_error_groups(layer: &Layer) -> String {
+    let groups = group_union(layer);
+    let mut text = format!("{HEADER}\nexport type ErrorGroup = {groups};\n");
+    write_wire_tables(&mut text, layer);
+    let _ = writeln!(
         text,
-        "import {{\n  detailsOf,\n  GoodfetchError,\n  isGoodfetchError,\n  retryAfterDurationOf,\n  retryAfterOf,\n  type ErrorClass,\n  type ErrorFields,\n  type ErrorIdentity,\n  type ErrorLimit,\n}} from \"{GOODFETCH_ERROR_MODULE}\";\n{}{wire_import}\nexport {{\n  detailsOf,\n  GoodfetchError,\n  isGoodfetchError,\n  retryAfterDurationOf,\n  retryAfterOf,\n  type ErrorClass,\n  type ErrorFields,\n  type ErrorIdentity,\n  type ErrorLimit,\n}};\n\n/** The seven groups of Error codes, named for their remedy (ADR 0079). */\nexport type ErrorGroup = {};\n",
-        type_imports(layer, detail_types),
-        layer
-            .error_groups
-            .iter()
-            .map(|group| format!("{:?}", group.name))
-            .collect::<Vec<_>>()
-            .join(" | ")
+        "\nconst INVALID_REQUEST = {};",
+        goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidRequest.code()
     );
-    for group in &layer.error_groups {
-        let class = group_class(&group.name);
-        text.push('\n');
-        text.push_str(&doc("", &group.description, Stability::Stable, None));
-        let _ = write!(
-            text,
-            "export class {class}<Code extends string = string> extends GoodfetchError<Code> {{\n  declare readonly group: {:?};\n\n  constructor(message: string, init: ErrorFields & ErrorIdentity<Code>) {{\n    super(message, {{ name: {class:?}, ...init }});\n  }}\n}}\n",
-            group.name
-        );
-    }
+    text.push_str(
+        r#"const groups = Object.values(errorGroupOfWireClass);
+
+export function normalizeGroup(raw: unknown): ErrorGroup {
+  return groups.find((group) => group === raw) ?? "internal";
+}
+
+/** The Daemon sends invalid_request for token and Host or Origin refusals.
+ * A failure while masking that reply keeps its own class at the same HTTP status. */
+export function rpcErrorIdentity(
+  wire: unknown,
+  data: Record<string, unknown> | undefined,
+  status: number,
+): { code: string; group: ErrorGroup } {
+  const name = typeof data?.["code"] === "string" ? data["code"] : undefined;
+  if ((status === 401 || status === 403) && (typeof wire !== "number" || wire === INVALID_REQUEST)) {
+    return { code: name ?? "unauthorized", group: "refused" };
+  }
+  if (typeof wire === "number") {
+    return {
+      code: name ?? `jsonrpc_${wire}`,
+      group: errorGroupOfWireClass[wire] ?? errorGroupOfProtocolFailure[wire] ?? "internal",
+    };
+  }
+  return {
+    code: name ?? "internal_error",
+    group: data?.["group"] === undefined ? "program" : normalizeGroup(data["group"]),
+  };
+}
+"#,
+    );
+    text
+}
+
+fn write_wire_tables(text: &mut String, layer: &Layer) {
     text.push_str(
         "\n/** The group of each JSON-RPC error code the engine answers with, its wire class (ADR 0038). */\nexport const errorGroupOfWireClass: Readonly<Record<number, ErrorGroup>> = {\n",
     );
@@ -221,8 +248,34 @@ fn collie_header(layer: &Layer, detail_types: &BTreeSet<String>, wire_import: &s
     for (code, group) in &layer.protocol_failure_groups {
         let _ = writeln!(text, "  [{code}]: {group:?},");
     }
+    text.push_str("};\n");
+}
+
+/// The head of Collie's errors file: what it imports and re-exports, its
+/// groups' classes, the tables that map a wire code to its group, and the
+/// exit codes; `wire_import` imports the wire table its typed details read
+/// through, when one does.
+fn collie_header(layer: &Layer, detail_types: &BTreeSet<String>, wire_import: &str) -> String {
+    let mut text = String::new();
+    let _ = write!(
+        text,
+        "import {{\n  detailsOf,\n  GoodfetchError,\n  isGoodfetchError,\n  retryAfterDurationOf,\n  retryAfterOf,\n  type ErrorClass,\n  type ErrorFields,\n  type ErrorIdentity,\n  type ErrorLimit,\n}} from \"{GOODFETCH_ERROR_MODULE}\";\n{}{wire_import}\nexport {{\n  detailsOf,\n  GoodfetchError,\n  isGoodfetchError,\n  retryAfterDurationOf,\n  retryAfterOf,\n  type ErrorClass,\n  type ErrorFields,\n  type ErrorIdentity,\n  type ErrorLimit,\n}};\n\n/** The seven groups of Error codes, named for their remedy (ADR 0079). */\nexport type ErrorGroup = {};\n",
+        type_imports(layer, detail_types),
+        group_union(layer)
+    );
+    for group in &layer.error_groups {
+        let class = group_class(&group.name);
+        text.push('\n');
+        text.push_str(&doc("", &group.description, Stability::Stable, None));
+        let _ = write!(
+            text,
+            "export class {class}<Code extends string = string> extends GoodfetchError<Code> {{\n  declare readonly group: {:?};\n\n  constructor(message: string, init: ErrorFields & ErrorIdentity<Code>) {{\n    super(message, {{ name: {class:?}, ...init }});\n  }}\n}}\n",
+            group.name
+        );
+    }
+    write_wire_tables(&mut text, layer);
     text.push_str(
-        "};\n\n/** The class of each group, which raises a code the SDK does not know, keeping the code (ADR 0079). */\nexport const errorGroupClasses: Readonly<Record<ErrorGroup, typeof GoodfetchError>> = {\n",
+        "\n/** The class of each group, which raises a code the SDK does not know, keeping the code (ADR 0079). */\nexport const errorGroupClasses: Readonly<Record<ErrorGroup, typeof GoodfetchError>> = {\n",
     );
     for group in &layer.error_groups {
         let _ = writeln!(text, "  {}: {},", group.name, group_class(&group.name));

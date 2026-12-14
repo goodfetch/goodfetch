@@ -90,9 +90,13 @@ fn generated_files(workspace: &Workspace) -> Vec<(String, String)> {
     files
 }
 
-const GENERATED_FOLDERS: [&str; 10] = [
+const GENERATED_FOLDERS: [&str; 14] = [
     "crates/goodfetch-protocol/generated",
     "crates/goodfetch-test-support/generated",
+    "integrations/collie/core/src/generated",
+    "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+    "integrations/foxhound/core/src/generated",
+    "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
     "xtask/generated",
     "test-support/fixtures/schemas",
     "test-support/typescript/src/generated",
@@ -277,6 +281,23 @@ fn the_fixtures_catalog_module_is_the_protocol_crates_own(#[case] file: &str) {
         finding("drift", "crates/goodfetch-protocol/generated/bundle.json"),
         finding("stale", "test-support/python/src/goodfetch_test_support/generated/result_document.py"),
         finding("stale", "test-support/typescript/src/generated/result-document.ts"),
+    ],
+)]
+#[case::wire_class_changed_for_clients_and_standalone_nodes(
+    "crates/goodfetch-protocol/src/catalog.rs",
+    "Self::Program => -32001,",
+    "Self::Program => -32008,",
+    vec![
+        finding("drift", "crates/goodfetch-protocol/generated/catalog.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/collie.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/foxhound.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/goodfetch-catalog.json"),
+        finding("drift", "integrations/collie/core/src/generated/error-groups.ts"),
+        finding("drift", "integrations/collie/n8n/nodes/GoodfetchCollie/generated/error-groups.ts"),
+        finding("drift", "integrations/foxhound/core/src/generated/error-groups.ts"),
+        finding("drift", "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated/error-groups.ts"),
+        finding("drift", "sdks/python/collie-client/src/goodfetch_collie_client/generated/errors.py"),
+        finding("drift", "sdks/typescript/collie-client/src/generated/errors.ts"),
     ],
 )]
 fn check_fails_after_a_type_change_that_was_not_regenerated(

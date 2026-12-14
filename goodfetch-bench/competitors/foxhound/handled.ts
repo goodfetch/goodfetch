@@ -43,24 +43,7 @@ interface HandledArgs extends HandledJobArgs {
 
 type CliMode = { readonly kind: "cold"; readonly args: HandledArgs } | { readonly kind: "warm" };
 
-interface HandledConnectionLike {
-  startCrawl(
-    crawl: Crawl,
-    options: {
-      readonly seeds: readonly ReturnType<typeof seed>[];
-      readonly runId: string;
-      readonly settings: FoxhoundSettings;
-    },
-  ): Promise<{
-    finish(): Promise<{
-      readonly lifecycle: string;
-      readonly completeness: string;
-      readonly requests: { readonly succeeded: number };
-      readonly usage: { readonly browserTime: number };
-    }>;
-  }>;
-  call(method: string, params: Readonly<Record<string, unknown>>): Promise<unknown>;
-}
+type HandledConnectionLike = Pick<Foxhound, "startCrawl" | "call">;
 
 interface SnapshotPageRecord {
   readonly number: number;
@@ -464,10 +447,12 @@ export async function runHandledCrawlOnConnection(
       settings: args.settings,
     });
     const report = await run.finish();
-    pagesSucceeded = report.requests.succeeded;
     browserLaunched = report.usage.browserTime > 0;
+    pagesSucceeded = report.requests?.succeeded ?? 0;
     if (report.lifecycle !== "finished" || report.completeness !== "complete") {
       failureMessage = `Foxhound handled crawl did not finish complete: lifecycle=${report.lifecycle}, completeness=${report.completeness}`;
+    } else if (report.requests === undefined || report.requests === null) {
+      failureMessage = "Foxhound handled crawl finished without request counts";
     } else {
       drained = await drainHandledSnapshot(
         ({ after, through, limit }) =>

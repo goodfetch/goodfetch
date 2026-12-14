@@ -191,3 +191,35 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
   assert.equal(outputs[0]?.pages_fetched, 1);
   assert.equal(outputs[1]?.items?.[0]?.title, "Run warm-2");
 });
+
+void test("a handled trial without request counts fails but still accounts for browser use", async () => {
+  const outputs = [];
+  let reads = 0;
+  const connection = {
+    async call() {
+      reads += 1;
+      return { through: 0, next: null, records: [] };
+    },
+    async startCrawl() {
+      return {
+        async finish() {
+          return {
+            lifecycle: "finished",
+            completeness: "complete",
+            requests: null,
+            usage: { browserTime: 50 },
+          };
+        },
+      };
+    },
+  };
+  await runWarmHandledLoop(connection, warmHandledInputLines(), (line) => {
+    outputs.push(JSON.parse(line));
+  });
+  assert.equal(outputs.length, 2);
+  assert.equal(outputs[0].ok, false);
+  assert.equal(outputs[0].browser_launched, true);
+  assert.equal(outputs[0].pages_fetched, 0);
+  assert.deepEqual(outputs[0].items, []);
+  assert.equal(reads, 0);
+});

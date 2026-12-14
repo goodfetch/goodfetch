@@ -1026,9 +1026,10 @@ impl SpillFailure {
     }
 }
 
-/// A live owner accepted links whose rows [`ForwardOutbox`] could not delete.
-/// Unlike a [`SpillFailure`] it drops nothing: the links are delivered, and
-/// the rows stay durable for a successor to offer again (at-least-once).
+/// A live owner accepted links whose rows [`ForwardOutbox`] could not delete
+/// while other links still wait for delivery. Unlike a [`SpillFailure`] it
+/// drops nothing: the accepted links are delivered, and every row stays
+/// durable for a successor to offer again (at-least-once).
 #[derive(Debug)]
 pub(super) struct DeleteFailure {
     detail: String,
@@ -1049,7 +1050,9 @@ pub(super) struct ForwardOutbox {
     /// Domain keys currently represented in in-memory windows per target.
     in_memory_domains: BTreeMap<u64, String>,
     /// Seqs of accepted links whose rows a failed delete kept in SQLite.
-    /// A successor can load them, but they are not undelivered links.
+    /// This worker neither offers nor counts them again. The set lives in
+    /// memory, so a successor counts those rows as pending until it has
+    /// offered them once more.
     accepted_rows_kept: BTreeSet<u64>,
 }
 
@@ -1114,8 +1117,9 @@ impl ForwardOutbox {
     }
 
     /// Deletes the rows of links a live owner accepted. On failure the rows
-    /// all stay, and the caller must stop delivering: reloading them would
-    /// offer accepted links again for as long as the delete keeps failing.
+    /// all stay and leave delivery to a successor. That is an error only
+    /// while other links wait: with nothing undelivered the worker goes on,
+    /// so links found later still reach their owner.
     async fn forget_accepted(&mut self, seqs: Vec<u64>) -> Result<(), DeleteFailure> {
         if seqs.is_empty() {
             return Ok(());
@@ -1126,11 +1130,14 @@ impl ForwardOutbox {
         let Err(error) = store.delete_seqs(seqs.clone()).await else {
             return Ok(());
         };
-        let detail = format!(
-            "failed deleting {} accepted forwarded link(s) from outbox: {error}",
-            seqs.len()
-        );
+        let links = seqs.len();
+        tracing::warn!(%error, links, "accepted forwarded links stay in the outbox");
         self.accepted_rows_kept.extend(seqs);
+        if !self.has_unacked() {
+            return Ok(());
+        }
+        let detail =
+            format!("failed deleting {links} accepted forwarded link(s) from outbox: {error}");
         Err(DeleteFailure { detail })
     }
 
@@ -1300,8 +1307,9 @@ impl ForwardOutbox {
         } else {
             MAX_BATCH_LINKS * 4
         };
+        let skipped = self.loaded_seqs.union(&self.accepted_rows_kept);
         let rows = store
-            .read_unloaded(self.loaded_seqs.clone(), limit)
+            .read_unloaded(skipped.copied().collect(), limit)
             .await
             .map_err(|error| SpillFailure {
                 reason: ForwardingIncompleteReason::OutboxSpillFailed,
@@ -1623,9 +1631,6 @@ pub(super) enum DrainOutcome {
     Cancelled,
     Replaced,
     TerminalIncomplete,
-    /// Every link reached a live owner, but rows of accepted links stay in
-    /// the outbox. Forwarding stops without an incomplete record.
-    DeleteFailed,
 }
 
 enum LocalAdmitOutcome {
@@ -1682,8 +1687,8 @@ async fn admit_local_reclassified(
         .admit_forwarded(&ctx.target.local_run_id, seeds)
         .await
     {
-        // The links stay pending for `run.report` until their rows are gone
-        // or the failure to delete them has settled the forwarder.
+        // The links stay pending for `run.report` until their rows are gone,
+        // or kept after a failed delete.
         Ok(_) => match outbox.mark_local_admitted(&seqs).await {
             Ok(()) => {
                 ctx.handle.note_resolved(seqs.len());
@@ -2042,11 +2047,13 @@ async fn settle_forwarder(
         return publish_incomplete(ctx, ctx.handle.overflow_error(count, domains)).await;
     }
 
-    // Engine shutdown and a handoff can wake the same worker. Recheck
-    // ownership after all admitted sends settle, before deciding to discard
-    // or transfer their links. An explicit cancellation cannot be replaced.
+    // Engine shutdown and a handoff can wake the same worker, and a handoff
+    // can meet a failed delete, which leaves every pending link intact.
+    // Recheck ownership after all admitted sends settle, before deciding to
+    // discard or transfer their links. An explicit cancellation cannot be
+    // replaced.
     let stop = match stop {
-        DrainStop::Cancelled(_)
+        DrainStop::Cancelled(_) | DrainStop::Delete(_)
             if stop_reason(ctx.starter, ctx.stop_rx) == ForwarderStop::Replaced =>
         {
             DrainStop::Replaced
@@ -2079,8 +2086,16 @@ async fn settle_forwarder(
             (error.reason, error.detail)
         }
         DrainStop::Delete(error) => {
-            let (count, domains) = remaining_links(outbox, buffered, 0, BTreeSet::new()).await;
-            return settle_failed_delete(ctx, error, count, domains).await;
+            let (count, domains) = remaining_links(outbox, buffered, dropped, domains).await;
+            let message = format!(
+                "forwarding stopped with {count} undelivered link(s): {}",
+                error.detail
+            );
+            let reason = ForwardingIncompleteReason::OutboxSpillFailed;
+            let record = ctx
+                .handle
+                .build_incomplete_record(reason, message, count, domains);
+            return publish_incomplete(ctx, record).await;
         }
     };
     let (count, domains) = remaining_links(outbox, buffered, dropped, domains).await;
@@ -2094,36 +2109,6 @@ async fn settle_forwarder(
         ),
         _ => detail,
     };
-    let record = ctx
-        .handle
-        .build_incomplete_record(reason, message, count, domains);
-    publish_incomplete(ctx, record).await
-}
-
-/// A failed delete loses no link: the accepted ones are delivered, so only
-/// the `count` links still pending are undelivered. With none of them the
-/// crawl misses nothing, and the one-link floor of an incomplete record
-/// would report a link that does not exist.
-async fn settle_failed_delete(
-    ctx: &ForwarderDrainContext<'_>,
-    error: DeleteFailure,
-    count: usize,
-    domains: BTreeSet<String>,
-) -> DrainOutcome {
-    if count == 0 {
-        tracing::warn!(
-            crawl_id = %ctx.target.crawl_id,
-            source_partition = ctx.target.local_partition,
-            detail = %error.detail,
-            "Partition link forwarding stopped with accepted links left in its outbox"
-        );
-        return DrainOutcome::DeleteFailed;
-    }
-    let message = format!(
-        "forwarding stopped with {count} undelivered link(s): {}",
-        error.detail
-    );
-    let reason = ForwardingIncompleteReason::OutboxSpillFailed;
     let record = ctx
         .handle
         .build_incomplete_record(reason, message, count, domains);
@@ -2378,8 +2363,7 @@ async fn try_drain_outbound_windows(
                     Ok(resp) => {
                         not_live_streak.remove(&target);
                         // The batch stays pending for `run.report` until its
-                        // rows are gone or the failure to delete them has
-                        // settled the forwarder.
+                        // rows are gone, or kept after a failed delete.
                         let acked = outbox
                             .acknowledge_batch(target, resp.credits_granted)
                             .await?;
@@ -3698,6 +3682,15 @@ mod tests {
         assert_incomplete(&report, reason, count, domains);
     }
 
+    fn assert_warned(log: &[u8], text: &str) {
+        let log = String::from_utf8_lossy(log);
+        assert!(
+            log.lines()
+                .any(|line| line.contains(" WARN ") && line.contains(text)),
+            "no warning holds `{text}`:\n{log}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::committed_locally(false, 1)]
     #[case::refused_locally(true, 0)]
@@ -4156,6 +4149,48 @@ mod tests {
         fixture.store_owner.stop().await;
     }
 
+    #[tokio::test]
+    async fn links_found_after_a_failed_outbox_delete_are_still_delivered() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let links = forwarded_items(64, "beta.test", 1);
+        let folder = env.folder();
+        let exited =
+            durable_links_with_refused_delete(folder, &owner, fixture.prepared, links).await;
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let reports = Arc::clone(&fixture.reports);
+        let peer = deduplicating_owner("part-0", Arc::clone(&exchanges), reports);
+        let successor = prepare_successor(&env, &owner, &fixture.state, &peer);
+        let router = Arc::clone(successor.router());
+        let handle = Arc::clone(successor.handle());
+        successor.spawn(Some(exited));
+        while exchanges.lock().is_empty() || handle.pending_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*exchanges.lock(), [(64, 64)]);
+        edit_outbox(&env, &owner, "DROP TRIGGER refuse_delete").await;
+
+        for (count, domain) in [(2, "delta.test"), (3, "epsilon.test"), (4, "zeta.test")] {
+            router.forward(forwarded_items(count, domain, 1));
+        }
+        drop(router);
+        owner.wait().await;
+
+        // Nothing was undelivered when the delete failed, so it costs the
+        // later links nothing, and the 64 kept rows are not offered again.
+        let later = exchanges.lock().split_off(1);
+        let offered: usize = later.iter().map(|&(offered, _)| offered).sum();
+        let accepted: usize = later.iter().map(|&(_, accepted)| accepted).sum();
+        let undelivered = handle
+            .terminal_error()
+            .map_or(0, |failure| failure.undelivered_count);
+        assert_eq!((offered, accepted, undelivered), (9, 9, 0));
+        assert_eq!(fixture.reports.lock().len(), 0);
+        assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 64);
+        fixture.store_owner.stop().await;
+    }
+
     /// What happens while a caller waits for the peer's first answer, set
     /// once the forwarder it acts on exists.
     type Interruption = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -4230,6 +4265,83 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.incomplete_forwards, [second]);
         fixture.store_owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn replacement_during_a_failed_outbox_delete_hands_over_every_pending_link() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let mut links = forwarded_items(64, "beta.test", 1);
+        links.extend(forwarded_items(1, "gamma.test", 1));
+        let folder = env.folder();
+        let exited =
+            durable_links_with_refused_delete(folder, &owner, fixture.prepared, links).await;
+        let interruption = Interruption::default();
+        let peer = interrupted_peer(&interruption, &fixture.reports);
+        let replaced = prepare_successor(&env, &owner, &fixture.state, &peer);
+        let handle = Arc::clone(replaced.handle());
+        let (router, stopping) = (Arc::clone(replaced.router()), Arc::clone(&handle));
+        *interruption.lock() = Some(Box::new(move || {
+            router.forward(forwarded_items(2, "delta.test", 1));
+            let _exit = stopping.cancel_for_replacement();
+        }));
+        replaced.spawn(Some(exited));
+        owner.wait().await;
+
+        // One link was still spilled and two were buffered. None is lost:
+        // the successor finds them beside the 64 rows the delete kept.
+        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(fixture.reports.lock().len(), 0);
+        assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 67);
+
+        edit_outbox(&env, &owner, "DROP TRIGGER refuse_delete").await;
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let reports = Arc::clone(&fixture.reports);
+        let peer = deduplicating_owner("part-0", Arc::clone(&exchanges), reports);
+        let exited = handle.cancel_for_replacement();
+        let handle = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
+        assert_eq!(*exchanges.lock(), [(64, 64), (3, 3)]);
+        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
+        fixture.store_owner.stop().await;
+    }
+
+    #[test]
+    fn overflow_during_a_failed_outbox_delete_logs_the_delete_error() {
+        let env = TestEnv::new();
+        let runtime = goodfetch_test_support::runtime();
+        let overflow_during_a_failed_delete = async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let fixture = stopping_forwarder(&env, &owner).await;
+            let mut links = forwarded_items(64, "beta.test", 1);
+            links.extend(forwarded_items(1, "gamma.test", 1));
+            let folder = env.folder();
+            let exited =
+                durable_links_with_refused_delete(folder, &owner, fixture.prepared, links).await;
+            let interruption = Interruption::default();
+            let peer = interrupted_peer(&interruption, &fixture.reports);
+            let overflowing = prepare_successor(&env, &owner, &fixture.state, &peer);
+            let router = Arc::clone(overflowing.router());
+            *interruption.lock() = Some(Box::new(move || {
+                for _ in 0..128 {
+                    router.forward(forwarded_items(1, "delta.test", 1));
+                }
+                router.forward(forwarded_items(4097, "delta.test", 1));
+            }));
+            overflowing.spawn(Some(exited));
+            owner.wait().await;
+            fixture.store_owner.stop().await;
+            fixture.reports
+        };
+        let (reports, log) =
+            goodfetch_test_support::logged(|| runtime.block_on(overflow_during_a_failed_delete));
+
+        // The record names the overflow, which decides what was lost. The
+        // log is the only trace of the rows the delete left behind.
+        let reason = ForwardingIncompleteReason::OverflowInboxFull;
+        assert_single_report(&reports, reason, 4226, &["delta.test", "gamma.test"]);
+        assert_warned(&log, "delete refused");
     }
 
     #[rstest::rstest]

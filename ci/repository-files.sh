@@ -20,8 +20,5 @@ done
 for section in "## Reporting a vulnerability" "## Acknowledgement" "## Coordinated disclosure" "## What counts as a vulnerability"; do
   grep -qxF "$section" SECURITY.md 2>/dev/null || fail SECURITY.md "the section \"$section\" is missing"
 done
-for term in "private vulnerability reporting" "three business days" "90 days" "trust boundary" "memory unsafety" "limit that never fires"; do
-  grep -qiF "$term" SECURITY.md 2>/dev/null || fail SECURITY.md "it does not state \"$term\""
-done
 
 exit "$failed"

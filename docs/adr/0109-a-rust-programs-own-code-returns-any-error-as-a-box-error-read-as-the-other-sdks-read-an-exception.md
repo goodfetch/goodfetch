@@ -1,5 +1,7 @@
 # A Rust program's own code returns any error as a `BoxError`, read as the other SDKs read an exception
 
+Status: Accepted
+
 Every function of a Rust program that the SDK calls and that can fail (a crawl handler, a crawl Hook, a login step, the function `for_each` calls, an Agent tool, the Agent's Success check, an SDK handler's `fail`) returns its error as one type, `BoxError`: std's `Box<dyn std::error::Error + Send + Sync + 'static>`, the name tower and AWS Lambda's Rust runtime give it. `?` turns any error the program meets into it, so a `ParseIntError` or a `serde_json::Error` in a handler ends the attempt `failed` with `handler_failed` naming it, as a `throw` does in TypeScript and Python, while the SDK's own `Error` returned as the box keeps its code. Before this, a Rust handler returned the SDK's opaque `Error`, which nothing of the program converts into, so `handler_failed` was reachable only by a panic, and golden scenario 06 turned a wrong JSON shape into a skip, which changes the outcome. Decided in [A Rust crawl handler's own error](https://github.com/goodfetch/goodfetch/issues/528), on the map [The SDK API of Collie and Foxhound](https://github.com/goodfetch/goodfetch/issues/461).
 
 ## Decision

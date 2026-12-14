@@ -90,6 +90,8 @@ only = { ecosystem = "python", package = "typing-extensions" }
 id = "MPL-2.0"
 only = "unmodified-files"
 
+# Compiled Filter lists embedded in the executable only (ADRs 0018 and 0047);
+# never code or download-only inputs.
 [[license]]
 id = "CC-BY-SA-4.0"
 only = "compiled-filter-lists"

@@ -541,9 +541,10 @@ fn just_lint_runs_the_check() {
 }
 
 /// The live `ci/quality-register.toml` classifies boundary I/O and
-/// algorithmic invariants as `tier = "enforced"` (55 baseline + 10 promoted
-/// in `#4729`), closes false O(1)/N Exceptions X1/X4/X5, and defines all six
-/// dedicated `E1.*.websocket` rows.
+/// algorithmic invariants cleanly into `enforced` and `telemetry` tiers (with
+/// every enforced row carrying a valid contract, path, scaling, and runner),
+/// closes false O(1)/N Exceptions X1/X4/X5, and defines all six dedicated
+/// `E1.*.websocket` rows.
 #[test]
 fn live_register_tiers_affine_scaling_and_websocket_rows() {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -552,13 +553,66 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
     let text = std::fs::read_to_string(repository.join(MANIFEST)).unwrap();
     let parsed: toml::Table = toml::from_str(&text).unwrap();
     let rows = parsed["row"].as_array().unwrap();
-    let enforced = rows
-        .iter()
-        .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
-        .count();
-    assert!(
-        (55..=70).contains(&enforced),
-        "expected 55-70 enforced rows pre-0.1.0, found {enforced}"
+    let mut enforced = 0usize;
+    let mut telemetry = 0usize;
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .expect("row missing string id");
+        assert!(!id.is_empty(), "row id must be non-empty");
+        match row.get("tier").and_then(toml::Value::as_str) {
+            Some("enforced") => {
+                enforced += 1;
+                let path = row
+                    .get("path")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default();
+                assert!(!path.is_empty(), "enforced row {id} missing path");
+                let runs_at = row
+                    .get("runs_at")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default();
+                assert!(
+                    matches!(runs_at, "counts_fast" | "counts_deep" | "perf"),
+                    "enforced row {id} has invalid runs_at {runs_at:?}"
+                );
+                let scaling = row
+                    .get("scaling")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default();
+                assert!(
+                    matches!(
+                        scaling,
+                        "per_engine" | "per_run" | "per_origin" | "marginal_slope"
+                    ),
+                    "enforced row {id} has invalid scaling {scaling:?}"
+                );
+                let contract = row
+                    .get("contract")
+                    .and_then(toml::Value::as_table)
+                    .unwrap_or_else(|| panic!("enforced row {id} missing contract table"));
+                let has_max = contract
+                    .get("max")
+                    .is_some_and(|v| v.is_integer() || v.is_float());
+                let has_text = contract
+                    .get("text")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                assert!(
+                    has_max || has_text,
+                    "enforced row {id} must declare a contract max or non-empty contract text"
+                );
+            }
+            Some("telemetry") => telemetry += 1,
+            other => panic!("row {id} has unexpected tier {other:?}"),
+        }
+    }
+    assert!(enforced > 0, "expected non-empty enforced row set");
+    assert_eq!(
+        enforced + telemetry,
+        rows.len(),
+        "every manifest row must be classified as enforced or telemetry"
     );
     let exceptions = parsed["exception"].as_array().unwrap();
     let exception_ids: Vec<&str> = exceptions

@@ -5,6 +5,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
+use rstest::rstest;
+
 use crate::common::workspace::{Workspace, write_executable};
 
 fn copy_ci_scripts(workspace: &Workspace) {
@@ -214,4 +216,128 @@ fn fallback_lane_runs_formatting_and_non_cargo_checks_when_xtask_fails_to_build(
     );
     assert!(ran_text.contains("tool typos typos"), "{ran_text}");
     assert!(ran_text.contains("repository-files"), "{ran_text}");
+}
+
+#[rstest]
+#[case::fmt("fmt", "pnpm exec oxfmt --check .")]
+#[case::types("types", "pnpm exec tsc -p tsconfig.json")]
+fn cold_fmt_and_types_exit_after_steps_end_without_building_xtask(
+    #[case] profile: &str,
+    #[case] expected_call: &str,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    copy_ci_scripts(&workspace);
+    fs::create_dir_all(workspace.path().join("kennel")).unwrap();
+
+    let bin = workspace.path().join("stand-in-bin");
+    let calls = workspace.path().join("calls.log");
+    let cold_target = workspace.path().join("cold-target");
+
+    write_executable(
+        &bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             echo \"cargo $*\" >> '{}'\n\
+             if [[ $1 == build ]]; then echo 'unexpected cargo build' >&2; exit 99; fi\n\
+             exit 0\n",
+            calls.display()
+        ),
+    );
+    write_executable(
+        &bin.join("pnpm"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"pnpm $*\" >> '{}'\nexit 0\n",
+            calls.display()
+        ),
+    );
+    write_executable(
+        &bin.join("uv"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"uv $*\" >> '{}'\nexit 0\n",
+            calls.display()
+        ),
+    );
+
+    let output = Command::new("bash")
+        .args(["ci/lint.sh", profile])
+        .env("PATH", path_with_prefix(&bin))
+        .env("CARGO_TARGET_DIR", &cold_target)
+        .env_remove("GOODFETCH_XTASK_BIN")
+        .env_remove("GOODFETCH_STEPS_DIR")
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "cold `ci/lint.sh {profile}` must exit 0 after steps_end; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = fs::read_to_string(&calls).unwrap();
+    assert!(
+        !recorded.contains("cargo build"),
+        "cold `ci/lint.sh {profile}` must not fall through to `cargo build`: {recorded}"
+    );
+    assert_eq!(
+        recorded
+            .lines()
+            .filter(|line| *line == expected_call)
+            .count(),
+        1,
+        "cold `ci/lint.sh {profile}` must run each check once: {recorded}"
+    );
+}
+
+#[test]
+fn cold_fmt_propagates_failure_without_building_xtask() {
+    let workspace = Workspace::from_fixture("empty");
+    copy_ci_scripts(&workspace);
+    fs::create_dir_all(workspace.path().join("kennel")).unwrap();
+
+    let bin = workspace.path().join("stand-in-bin");
+    let calls = workspace.path().join("calls.log");
+    let cold_target = workspace.path().join("cold-target");
+
+    write_executable(
+        &bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             echo \"cargo $*\" >> '{}'\n\
+             if [[ $1 == build ]]; then echo 'unexpected cargo build' >&2; exit 99; fi\n\
+             exit 0\n",
+            calls.display()
+        ),
+    );
+    write_executable(
+        &bin.join("pnpm"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"pnpm $*\" >> '{}'\nexit 1\n",
+            calls.display()
+        ),
+    );
+    write_executable(
+        &bin.join("uv"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"uv $*\" >> '{}'\nexit 0\n",
+            calls.display()
+        ),
+    );
+
+    let output = Command::new("bash")
+        .args(["ci/lint.sh", "fmt"])
+        .env("PATH", path_with_prefix(&bin))
+        .env("CARGO_TARGET_DIR", &cold_target)
+        .env_remove("GOODFETCH_XTASK_BIN")
+        .env_remove("GOODFETCH_STEPS_DIR")
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let recorded = fs::read_to_string(&calls).unwrap();
+    assert!(
+        !recorded.contains("cargo build"),
+        "cold failing `ci/lint.sh fmt` must not invoke `cargo build`: {recorded}"
+    );
 }

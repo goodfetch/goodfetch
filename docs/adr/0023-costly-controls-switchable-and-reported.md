@@ -1,5 +1,7 @@
 # Every costly safety or reliability control can be switched off, and the results say so
 
+Status: Amended
+
 ADR 0016 made the costly security controls switchable. At the owner's request the same rule now covers reliability: a control that costs speed or resources is on by default and can be switched off per run, or per call where that makes sense. Each switch-off is recorded in the Audit log, and the results it touches say what was skipped, so the engine never claims a guarantee it did not apply. Controls with no run-time cost stay locked, as in ADR 0016: secrets never reach the model, endpoints require a token, releases are signed. Decided in [Adopt site-access decisions](https://github.com/goodfetch/goodfetch/issues/76).
 
 ## Considered Options

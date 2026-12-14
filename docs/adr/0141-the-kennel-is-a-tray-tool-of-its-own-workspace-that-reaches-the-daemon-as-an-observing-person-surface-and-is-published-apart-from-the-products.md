@@ -1,5 +1,7 @@
 # The Kennel is a tray tool in a workspace of its own that reaches the Daemon as an observing person surface and is published apart from the Products
 
+Status: Amended
+
 The Kennel is the tool that ADR 0137 left to a decision of its own. It is a menu-bar tool, written in Rust, for watching and controlling the Runs of a machine's Daemon. Its code lives in a workspace of its own, built on `goodfetch-protocol` and no engine crate. It reaches the Daemon over the socket as a new `kennel` surface: a person surface whose Runs outlive it and which holds the Daemon neither awake nor back from a handover. It is published with the Products' first publish under its own version, and is part of no Product. The owner decided this in the `/wayfinder` grilling of 2026-10-29 to 2026-11-02 ([map](https://github.com/goodfetch/goodfetch/issues/1823)). A throwaway build checked it on the owner's Mac ([#1915](https://github.com/goodfetch/goodfetch/issues/1915#issuecomment-6580328695)).
 
 ## Context

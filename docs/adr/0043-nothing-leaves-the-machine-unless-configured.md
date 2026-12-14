@@ -1,5 +1,7 @@
 # Nothing leaves the machine unless configured
 
+Status: Amended
+
 ## Configuration and disclosure (2026-12-12)
 
 Naming a destination determines where the engine may connect. Sending model input also requires authority for the actual source, recipient, task, fields and caller at dispatch (ADRs 0016 and 0101). A program's provider or a model server in another process receives a **Model disclosure** even on the same machine. Recheck this on retries and rerouting. A configured service can serve several tasks with different permissions, so neither its address nor the price of a call settles disclosure.

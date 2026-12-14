@@ -1,5 +1,7 @@
 # A run is reported on three separate axes, and a person reconciles an uncertain Effect
 
+Status: Amended
+
 Every Client reports a run on three separate axes instead of one status:
 
 - **Lifecycle** says where the run is:

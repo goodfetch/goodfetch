@@ -74,7 +74,7 @@ reason = "A Recipe and a Client acting for a model no longer switch a security c
 
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated CollieOperationTypes"
-reason = "The Schedule operations join Collie's catalog, `schedule.create`, `schedule.list`, `schedule.get`, `schedule.info` and `schedule.delete` (issue 854): a type that implements every operation's params and result needs their members."
+reason = "The Schedule operations (`schedule.create`, `schedule.list`, `schedule.get`, `schedule.info`, `schedule.delete`, issue 854) and the Response cache's upkeep (`cache.stats`, `cache.clear`, `cache.verify`, issue 798) join Collie's catalog: a type that implements every operation's params and result needs their members."
 
 [[announced]]
 entry = "typescript @goodfetch/collie-client Connection"
@@ -129,10 +129,6 @@ entry = "typescript @goodfetch/collie-client/generated CollieErrorCode"
 reason = "Three Error codes join the catalog, `page_navigated_during_call` (issue 3168), `schema_validator_failed` (issue 1338) and `model_unavailable` (issue 3167): a switch over every code needs their cases."
 
 [[announced]]
-entry = "typescript @goodfetch/collie-client/generated CollieOperationTypes"
-reason = "The Response cache's upkeep joins the catalog, `cache.stats`, `cache.clear` and `cache.verify` (issue 798): a type that implements every operation's types needs theirs."
-
-[[announced]]
 entry = "typescript @goodfetch/foxhound CollieError"
 reason = "Three Error codes join the catalog, `page_navigated_during_call` (issue 3168), `schema_validator_failed` (issue 1338) and `model_unavailable` (issue 3167): a switch over every Collie error needs their cases."
 
@@ -178,7 +174,7 @@ reason = "An Audit kind joins the catalog, `fingerprint_method_chosen` (issue 91
 
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated RunWarningCode"
-reason = "A Run warning code joins the catalog, `stealth_runtime_allowed`, which a `stealth` Session's report carries once `stealth.allow_runtime` lets its pages turn on the browser's `Runtime` domain (spec 599, issue 913): the type stays open, and a switch over every code needs its case."
+reason = "Two Run warning codes join the catalog: `stealth_runtime_allowed`, which a `stealth` Session's report carries once `stealth.allow_runtime` lets its pages turn on the browser's `Runtime` domain (spec 599, issue 913), and `gpc_forced` (ADR 0048, issue 758): the type stays open, its closed members gain them, and a switch over every code needs their cases."
 
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated RunSettings"
@@ -527,10 +523,6 @@ reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seedi
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
 reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."
-
-[[announced]]
-entry = "typescript @goodfetch/collie-client/generated RunWarningCode"
-reason = "The `gpc_forced` warning code joins the open list of Run warning codes (ADR 0048, issue 758): the type's closed members gain it; a program that reads any warning code still reads it."
 
 [[announced]]
 entry = "typescript @goodfetch/collie ConnectOverOptions"

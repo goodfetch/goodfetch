@@ -176,6 +176,85 @@ const BOLD_LEVEL: usize = 7;
 static TASK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[-*+]\s+\[[ xX]\]").expect("invariant: a valid pattern"));
 
+/// Determiners and adjectives that may sit directly between a negation cue
+/// and the load-proof phrase it modifies.
+const NEGATED_MODIFIERS: &str = concat!(
+    r"(?:\s+(?:any|a|an|the|more|extra|additional|further|artificial|manual|",
+    r"explicit|new|remaining|unbounded|synchronous|blocking)){0,2}",
+);
+
+/// Matches a negation directly governing the load-proof phrase immediately
+/// after it within the same clause (e.g. `"zero busy-wait loops"`,
+/// `"without `stress-ng`"`, `"does not use busy loops"`,
+/// `"avoid busy-wait"`). Does not cross punctuation boundaries (`,`, `;`,
+/// `.`, `:`, `/`), conjunctions (`and`, `or`), arbitrary nouns, or bare
+/// exit-status `0` (`"Exits 0 on 50 runs in a row"`, `"Zero failures, 50
+/// runs in a row"`, `"No busy-wait and 50 runs in a row"` all fail).
+static NEGATION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        concat!(
+            r"(?i)(?:^|[\s(\[\u{{2013}}\u{{2014}}])",
+            r"(?:",
+            r"(?:no|zero|without|never|not|avoids?|avoiding|bans?|banning|",
+            r"forbids?|forbidding|prohibits?|prohibiting|",
+            r"eliminates?|eliminating|removes?|removing|removed|free\s+of)",
+            r"|",
+            r"(?:never|not|don't|doesn't|didn't|won't|cannot|can't)",
+            r"\s+(?:use|using|uses|run|running|runs|add|adding|adds|have|having|has|",
+            r"need|needs|needing|require|requires|requiring|",
+            r"contain|contains|containing|introduce|introduces|introducing)",
+            r"|",
+            r"without\s+(?:using|running|adding|having|needing|requiring|",
+            r"containing|introducing)",
+            r")",
+            r"{mods}",
+            r"\s+[`'\x22]*$",
+        ),
+        mods = NEGATED_MODIFIERS,
+    ))
+    .expect("invariant: a valid pattern")
+});
+
+/// Narrow allowance for a negated wait-mechanism pair immediately before a
+/// `busy-wait` / `busy-loop` match (e.g. `"no sleep or busy-wait loops"`,
+/// `"without polling or busy-waiting"`). Never applies to run counts,
+/// `stress-ng`, or `just repeat`, and never crosses commas, slashes, or `and`.
+static BUSY_WAIT_PAIR_NEGATION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        concat!(
+            r"(?i)(?:^|[\s(\[\u{{2013}}\u{{2014}}])",
+            r"(?:no|zero|without|never|not|avoids?|avoiding|bans?|banning|",
+            r"forbids?|forbidding|prohibits?|prohibiting|",
+            r"eliminates?|eliminating|removes?|removing|removed|free\s+of)",
+            r"{mods}",
+            r"\s+[`'\x22]?(?:sleep(?:s|ing)?|poll(?:s|ing)?)[`'\x22]?",
+            r"\s+(?:or|nor)",
+            r"{mods}",
+            r"\s+[`'\x22]*$",
+        ),
+        mods = NEGATED_MODIFIERS,
+    ))
+    .expect("invariant: a valid pattern")
+});
+
+fn is_busy_wait_match(matched: &str) -> bool {
+    matched
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"busy"))
+}
+
+/// Whether `matched` starting at byte offset `start` in `line` is directly
+/// negated within its own clause.
+fn is_negated(line: &str, start: usize, matched: &str) -> bool {
+    let prefix = &line[..start];
+    let clause = prefix
+        .rsplit_once(['.', ';', '!', '?', ',', ':', '/'])
+        .map_or(prefix, |(_, tail)| tail);
+    NEGATION_PREFIX.is_match(clause)
+        || (is_busy_wait_match(matched) && BUSY_WAIT_PAIR_NEGATION_PREFIX.is_match(clause))
+}
+
 /// Each line of `body` that asks for a proof under artificial load.
 fn asks(body: &str) -> Vec<Ask> {
     // The level of the heading that opened the acceptance criteria, while
@@ -199,7 +278,10 @@ fn asks(body: &str) -> Vec<Ask> {
         if !(acceptance.is_some() || TASK.is_match(line)) {
             continue;
         }
-        if let Some(found) = PROOF.find(line) {
+        if let Some(found) = PROOF
+            .find_iter(line)
+            .find(|m| !is_negated(line, m.start(), m.as_str()))
+        {
             asks.push(Ask {
                 line: index + 1,
                 words: found.as_str().to_owned(),
@@ -226,5 +308,67 @@ mod tests {
         let found: Vec<usize> = asks(body).iter().map(|ask| ask.line).collect();
 
         assert_eq!(found, lines);
+    }
+
+    #[rstest::rstest]
+    #[case::zero_busy_wait_loops("- [ ] Uses zero busy-wait loops in the poll loop.\n")]
+    #[case::no_busy_waiting("- [ ] No busy-waiting or sleep calls remain.\n")]
+    #[case::no_sleep_or_busy_wait("- [ ] No sleep or busy-wait loops in shutdown.\n")]
+    #[case::without_polling("- [ ] Resolves without polling or busy-waiting.\n")]
+    #[case::without_stress_ng("- [ ] Verified without `stress-ng`.\n")]
+    #[case::do_not_use_busy_loop("- [ ] Does not use busy loops when waiting for readiness.\n")]
+    #[case::avoid_busy_wait("- [ ] Avoid busy-wait loops on the connection path.\n")]
+    #[case::eliminates_busy_wait("- [ ] Eliminates busy-wait loops on the connection path.\n")]
+    #[case::no_sleep_plain("- [ ] No sleep in tests; waits on an explicit channel signal.\n")]
+    #[case::no_sleeps_or_polling("- [ ] No sleeps or polling in the readiness wait.\n")]
+    fn negated_load_terms_are_allowed(#[case] body: &str) {
+        assert_eq!(asks(body), vec![]);
+    }
+
+    #[rstest::rstest]
+    #[case::zero_failures_in_runs(
+        "- [ ] Zero failures across 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    #[case::never_flakes_consecutive(
+        "- [ ] Never flakes over 20 consecutive runs.\n",
+        "20 consecutive runs"
+    )]
+    #[case::no_errors_under_stress_ng("- [ ] No errors under `stress-ng --cpu 8`.\n", "stress-ng")]
+    #[case::negated_then_positive(
+        "- [ ] Zero busy-wait loops, and passes 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    #[case::zero_failures_comma_runs(
+        "- [ ] Zero failures, 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    #[case::no_busy_wait_and_runs("- [ ] No busy-wait and 50 runs in a row.\n", "50 runs in a row")]
+    #[case::zero_busy_wait_comma_runs(
+        "- [ ] Zero busy-wait, 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    #[case::no_busy_wait_comma_stress_ng("- [ ] No busy-wait, stress-ng --cpu 4.\n", "stress-ng")]
+    #[case::never_flakes_comma_consecutive(
+        "- [ ] Never flakes, 20 consecutive runs.\n",
+        "20 consecutive runs"
+    )]
+    #[case::exits_zero_on_runs("- [ ] Exits 0 on 50 runs in a row.\n", "50 runs in a row")]
+    #[case::exits_zero_for_runs("- [ ] Exits 0 for 50 runs in a row.\n", "50 runs in a row")]
+    #[case::no_failures_comma_repeat("- [ ] No failures, just repeat 50.\n", "just repeat 50")]
+    #[case::no_sleep_or_runs("- [ ] No sleep or 50 runs in a row.\n", "50 runs in a row")]
+    #[case::no_failures_colon_runs("- [ ] No failures: 50 runs in a row.\n", "50 runs in a row")]
+    #[case::no_failures_slash_runs("- [ ] No failures / 50 runs in a row.\n", "50 runs in a row")]
+    #[case::no_failures_or_busy_wait("- [ ] No failures or busy-wait.\n", "busy-wait")]
+    #[case::no_sleep_comma_busy_wait("- [ ] No sleep, busy-wait.\n", "busy-wait")]
+    #[case::no_sleep_and_busy_wait("- [ ] No sleep and busy-wait.\n", "busy-wait")]
+    #[case::no_busy_wait_or_runs("- [ ] No busy-wait or 50 runs in a row.\n", "50 runs in a row")]
+    fn positive_load_proofs_beside_negation_still_fail(
+        #[case] body: &str,
+        #[case] expected_words: &str,
+    ) {
+        let found = asks(body);
+        assert_eq!(found.len(), 1, "unexpected findings: {found:?}");
+        assert_eq!(found[0].words, expected_words);
     }
 }

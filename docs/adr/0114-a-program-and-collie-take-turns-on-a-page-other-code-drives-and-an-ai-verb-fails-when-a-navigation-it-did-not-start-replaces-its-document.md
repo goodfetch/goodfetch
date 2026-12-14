@@ -1,5 +1,7 @@
 # A program and Collie take turns on a page other code drives, and an AI verb fails when a navigation it did not start replaces its document
 
+Status: Accepted
+
 `run.borrow(page)` (ADRs 0056, 0078, 0089) hands Collie a page that the program's own Playwright, Puppeteer or crawler code keeps driving. Each holds its own CDP session on the tab. [ADR 0085](0085-collies-page-api-keeps-playwrights-names-strictness-waits-values-cross-as-json-and-unanswered-requests-fall-through.md) runs a page's Gestures one at a time, but that order covers only the calls that reach the engine: the program's driver sends its commands straight to the browser. [ADR 0056](0056-a-login-is-brought-in-through-one-session-source-read-by-the-browser-that-owns-it.md) only marks results on such a browser unguarded. So an `extract` replayed from a Plan, or an `act`, would read or act on whatever document the program's driver had moved the page to while the call ran. Golden scenario 09 scores this failure point ("the two libraries act on the page at the same time") silent in TypeScript and Python, which G1 never accepts.
 
 The browser decides what is possible here:

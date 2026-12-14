@@ -1,5 +1,7 @@
 # The Goodfetch Chromium is gated where it is built, against a Control build of the same revision
 
+Status: Amended
+
 Each Goodfetch Chromium is built on the pull request that changes its inputs, and tested there by the **Chromium build gate**, on every platform, before its bytes can reach a suite or a user. The gate runs a selected subset of Chromium's own test suites, the web-platform-tests of every surface the patches change, and Khronos' WebGL conformance suite. It runs each one on the Goodfetch Chromium and on a **Control build**: the same tree at the same revision, built with the same arguments but without Goodfetch's patches. A failure on the Goodfetch Chromium alone is the patches'; a failure on both is upstream's. The gate is a required check on every head, and passes at once where the committed digests' attestations already name that head's inputs. Expected results are committed per runner, and each entry has a category and evidence. Goodfetch's own tests then check every patched surface through the Proving ground, against the build fetched by digest, in the Pre-merge and Release suites. The release pipeline signs the tested bytes and launches them once more on every OS.
 
 ADR 0035 builds the Goodfetch Chromium in a release job, and a patch that no longer applies blocks the release. The browser was tested only by the stealth fixtures, the guard matrix and the conformance suites, so the C++ the patches change was reached only from outside, and the merge queue could not test a new major's build before merge. The facts, checked on 2026-10-13:

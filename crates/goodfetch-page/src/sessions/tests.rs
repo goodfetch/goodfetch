@@ -1546,6 +1546,7 @@ async fn play_delayed_browsers(
                 Err(_) => return,
             }
         };
+        let _ = stream.set_nodelay(true);
         let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
             continue;
         };

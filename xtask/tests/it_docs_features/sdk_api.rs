@@ -13,6 +13,55 @@
 use crate::common::workspace::{Workspace, finding};
 
 const API: &str = "compat/api.toml";
+const RELEASES: &str = "compat/releases.toml";
+
+const ONE_RELEASE: &str = r#"
+[[release]]
+version = "0.1.0"
+formats = {}
+
+[release.collie.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/sha256-1.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000002" }
+
+[release.collie.image]
+name = "ghcr.io/goodfetch/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/sha256-3.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000004" }
+
+[release.foxhound.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000005"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/sha256-5.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000006" }
+
+[release.foxhound.image]
+name = "ghcr.io/goodfetch/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000007"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/sha256-7.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000008" }
+
+[release.collie_client.npm]
+name = "@goodfetch/collie-client"
+url = "https://registry.npmjs.org/@goodfetch/collie-client/-/collie-client-0.1.0.tgz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000009"
+attestation = { url = "https://registry.npmjs.org/-/npm/v1/attestations/@goodfetch/collie-client@0.1.0", sha256 = "000000000000000000000000000000000000000000000000000000000000000a" }
+
+[release.collie_client.pypi]
+name = "goodfetch_collie_client-0.1.0-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/goodfetch_collie_client-0.1.0-py3-none-any.whl"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000b"
+attestation = { url = "https://pypi.org/integrity/goodfetch-collie-client/0.1.0/goodfetch_collie_client-0.1.0-py3-none-any.whl/provenance", sha256 = "000000000000000000000000000000000000000000000000000000000000000c" }
+
+[release.collie_client.crates_io]
+name = "goodfetch-collie-client"
+url = "https://static.crates.io/crates/goodfetch-collie-client/goodfetch-collie-client-0.1.0.crate"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000d"
+attestation = { url = "https://github.com/goodfetch/goodfetch/releases/download/v0.1.0/goodfetch-collie-client-0.1.0.crate.sigstore.json", sha256 = "000000000000000000000000000000000000000000000000000000000000000e" }
+"#;
 
 const INDEX: &str = "sdks/typescript/collie/src/index.ts";
 const TESTING: &str = "sdks/typescript/collie/src/testing.ts";
@@ -669,5 +718,55 @@ fn a_planted_change_to_a_generated_experimental_type_passes_while_a_stable_type_
         )),
         "{:?}",
         stable_outcome.findings()
+    );
+}
+
+#[test]
+fn empty_releases_manifest_makes_sdk_api_report_only() {
+    let workspace = released("");
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    workspace.edit(
+        TESTING,
+        "/** Connects over a transport the test holds. */\nexport function connectOver(transport: string): string {\n  return transport;\n}\n",
+        "",
+    );
+
+    let outcome = workspace.xtask(&["sdk-api"]);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert!(
+        outcome.notes().contains(&finding(
+            "pre-release-break",
+            "typescript @goodfetch/collie/testing connectOver"
+        )),
+        "{:?}\n{}",
+        outcome.notes(),
+        outcome.stdout
+    );
+}
+
+#[test]
+fn populated_releases_manifest_enforces_sdk_api() {
+    let workspace = released("");
+    workspace.write(RELEASES, ONE_RELEASE.as_bytes());
+    workspace.edit(
+        TESTING,
+        "/** Connects over a transport the test holds. */\nexport function connectOver(transport: string): string {\n  return transport;\n}\n",
+        "",
+    );
+
+    let outcome = workspace.xtask(&["sdk-api"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unannounced-break",
+            "typescript @goodfetch/collie/testing connectOver"
+        )],
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
     );
 }

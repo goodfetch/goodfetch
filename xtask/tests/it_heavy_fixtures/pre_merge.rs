@@ -3096,9 +3096,8 @@ reason = "Captured in D9 baseline."
 fn t2_ratchet_allows_known_failures_and_emits_cleanup_reminder() {
     let known_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
-  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
     <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
-    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
   </testsuite>
 </testsuites>"#;
     let pass_known = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, known_only_xml, 100, false);
@@ -3110,20 +3109,40 @@ fn t2_ratchet_allows_known_failures_and_emits_cleanup_reminder() {
         pass_known.stderr
     );
     assert!(
-        pass_known.stdout.contains("note[ratchet-cleanup]")
-            && pass_known.stdout.contains("lease::fixed_now")
-            && pass_known.stdout.contains("(#4258)"),
-        "expected ratchet cleanup reminder with Display IssueRef:\nstdout:{}\nstderr:{}",
-        pass_known.stdout,
-        pass_known.stderr
-    );
-    assert!(
         pass_known.stdout.contains("note[known-failure]")
             && pass_known.stdout.contains("lease::known_bug")
             && pass_known.stdout.contains("(#4257)"),
         "expected known-failure note with Display IssueRef:\nstdout:{}\nstderr:{}",
         pass_known.stdout,
         pass_known.stderr
+    );
+
+    // When a recorded known failure (`lease::fixed_now`) passes in every observed run,
+    // `evaluate-ratchet` must fail closed with `error[known-failure-unexpected-pass]` (CH-19).
+    let unexpected_pass_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
+    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
+  </testsuite>
+</testsuites>"#;
+    let unexpected = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, unexpected_pass_xml, 100, false);
+    assert_ne!(
+        unexpected.code,
+        Some(0),
+        "unexpected pass of recorded known failure must fail closed in T2:\nstdout:{}\nstderr:{}",
+        unexpected.stdout,
+        unexpected.stderr
+    );
+    assert!(
+        unexpected
+            .stderr
+            .contains("error[known-failure-unexpected-pass]")
+            && unexpected.stderr.contains("lease::fixed_now")
+            && unexpected.stderr.contains("(#4258)"),
+        "expected known-failure-unexpected-pass error with Display IssueRef:\nstdout:{}\nstderr:{}",
+        unexpected.stdout,
+        unexpected.stderr
     );
 }
 

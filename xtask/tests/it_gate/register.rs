@@ -1,7 +1,7 @@
 //! The register check (ADR 0140; `ci/quality-register.toml`): `xtask
-//! register check` reads the typed TOML manifest and ADR 0140's Shared-path
-//! inventory, and fails a register that is unreadable, contains competitive
-//! ratios, drifts from the ADR or from `xtask perf`'s ceilings, or holds an
+//! register check` reads the typed TOML manifest directly (without scraping
+//! ADR 0140 Markdown), and fails a register that is unreadable, contains
+//! competitive ratios, drifts from `xtask perf`'s ceilings, or holds an
 //! expired Exception.
 
 use std::process::Command;
@@ -48,12 +48,11 @@ perf *args:
     ci/perf.sh {{args}}
 ";
 
-/// A workspace holding the clean register, ADR 0140's inventory, the justfile
-/// and the script the register's commands name.
+/// A workspace holding the clean register, the justfile, and the script the
+/// register's commands name (without requiring ADR 0140 Markdown).
 fn clean() -> Workspace {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(MANIFEST, CLEAN_MANIFEST.as_bytes());
-    workspace.write(ADR, CLEAN_ADR.as_bytes());
     workspace.write("justfile", JUSTFILE.as_bytes());
     workspace.write("ci/check.sh", b"#!/bin/sh\n");
     workspace
@@ -261,18 +260,44 @@ fn an_exception_fails_once_its_date_has_passed_with_no_other_change() {
 }
 
 #[test]
-fn a_path_of_the_adr_with_no_row_fails() {
+fn adr_prose_edits_and_missing_adr_do_not_break_register_check_and_render_is_deterministic() {
     let workspace = clean();
-    workspace.edit(
-        ADR,
-        "\n### What every path keeps",
-        "| **E9** Example path | one unit | the owner | 1 transaction | B3 |\n\n### What every path keeps",
+    workspace.write(
+        "TESTING.md",
+        b"# Testing\n\n<!-- xtask codegen: begin, Quality register tables from ci/quality-register.toml (ADR 0140). Never edit by hand; run `xtask codegen`. -->\nold\n<!-- xtask codegen: end -->\n",
     );
 
-    let outcome = check(&workspace, TODAY);
+    // 1. Missing ADR 0140 passes `register check` and renders deterministically.
+    let without_adr = check(&workspace, TODAY);
+    assert_eq!(without_adr.findings(), vec![], "{}", without_adr.stderr);
+    assert_eq!(without_adr.code, 0, "{}", without_adr.stderr);
 
-    assert_eq!(outcome.findings(), vec![finding("path-without-row", "E9")]);
-    assert_eq!(outcome.code, 1);
+    let first_render = workspace.xtask(&["register", "render"]);
+    assert_eq!(first_render.code, 0, "{}", first_render.stderr);
+    let rendered_without_adr = workspace.read_text("TESTING.md");
+    assert!(rendered_without_adr.contains("| `F1.parses` |"));
+
+    // 2. Arbitrary ADR 0140 prose edits (renamed headings, extra paths, rewritten prose)
+    //    neither break `register check` nor alter `register render`.
+    workspace.write(
+        ADR,
+        format!(
+            "{CLEAN_ADR}\n### Renamed heading\n| **E9** Prose-only path | one unit | owner | 1 op | B9 |\n"
+        )
+        .as_bytes(),
+    );
+    let with_edited_adr = check(&workspace, TODAY);
+    assert_eq!(
+        with_edited_adr.findings(),
+        vec![],
+        "{}",
+        with_edited_adr.stderr
+    );
+    assert_eq!(with_edited_adr.code, 0, "{}", with_edited_adr.stderr);
+
+    let second_render = workspace.xtask(&["register", "render"]);
+    assert_eq!(second_render.code, 0, "{}", second_render.stderr);
+    assert_eq!(workspace.read_text("TESTING.md"), rendered_without_adr);
 }
 
 /// Competitive ratios belong in the Layer 3 harness (ADR 0025), never in the
@@ -443,12 +468,17 @@ fn a_row_promoted_to_enforced_is_checked_as_an_enforced_and_a_counted_row(
     assert_eq!(outcome.findings(), expected, "{}", outcome.stdout);
 }
 
-/// A manifest or inventory the check cannot read never passes as an empty one.
+/// A manifest the check cannot read never passes as an empty one.
 #[rstest]
 #[case::malformed_toml(MANIFEST, "version = 1", "version = \"one\"", MANIFEST)]
 #[case::wrong_schema_version(MANIFEST, "version = 1", "version = 99", MANIFEST)]
 #[case::unknown_field(MANIFEST, "version = 1", "version = 1\nextra = true", MANIFEST)]
-#[case::no_inventory(ADR, "### The Shared paths", "### Other", "ADR 0140")]
+#[case::empty_row_path(
+    MANIFEST,
+    "id = \"F1.parses\"\npath = \"F1\"",
+    "id = \"F1.parses\"\npath = \"   \"",
+    MANIFEST
+)]
 #[case::an_expiry_that_is_no_date(MANIFEST, "expires = \"2027-01-30\"", "expires = \"soon\"", "X1")]
 fn a_register_it_cannot_read_fails(
     #[case] file: &str,

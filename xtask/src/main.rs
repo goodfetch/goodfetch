@@ -345,6 +345,12 @@ enum Command {
     /// `[workspace.lints]`, the version of a dependency both declare, or its
     /// `rust-version` (ADR 0141).
     KennelManifest,
+    /// The Known-failure ratchet (`ci/known-failures.toml`, ADR 0135): validates
+    /// the manifest and fails if any recorded known failure unexpectedly passes.
+    KnownFailures {
+        #[command(subcommand)]
+        command: known_failures::Command,
+    },
     /// LazyFS, built from pinned source archives, which power-cuts a real
     /// executable on Linux (ADR 0060).
     Lazyfs {
@@ -925,6 +931,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
+        Command::KnownFailures { command } => known_failures::run(&command, root),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
         Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),

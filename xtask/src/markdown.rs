@@ -1,11 +1,9 @@
-//! Sections and tables of the Markdown documents xtask reads its rules
-//! from (`TESTING.md`'s Quality register and time budgets, ADR 0037's
-//! matrix, ADR 0140's inventory). A section is what lies under a heading
-//! line up to the next heading of its level or above, outside fenced code;
-//! a table is a run of lines that start with `|`, its header first and its
-//! separator second; a cell is what lies between two `|`, trimmed. The time
-//! budgets' and the matrix's readers walk their own lines and take only the
-//! cells from here.
+//! Sections and table cells of the Markdown documents xtask reads its rules
+//! from (`TESTING.md`'s Floor and time budgets, ADR 0037's matrix). A section
+//! is what lies under a heading line up to the next heading of its level or
+//! above, outside fenced code; a cell is what lies between two `|`, trimmed.
+//! The time budgets' and the matrix's readers walk their own lines and take
+//! only the cells from here.
 
 /// The trimmed cells of a table line: what lies between its first `|` and
 /// its last; `None` for a line that does not start with `|`.
@@ -45,44 +43,6 @@ pub(crate) fn section<'a>(
         }
     }
     found_lines
-}
-
-/// One table: its header's cells, then each row below its separator.
-pub(crate) struct Table<'a> {
-    pub(crate) header: Vec<&'a str>,
-    pub(crate) rows: Vec<Row<'a>>,
-}
-
-/// One row of a table: its cells.
-pub(crate) struct Row<'a> {
-    pub(crate) cells: Vec<&'a str>,
-}
-
-impl Table<'_> {
-    /// The position of the column `name` in the header.
-    pub(crate) fn column(&self, name: &str) -> Option<usize> {
-        self.header.iter().position(|cell| *cell == name)
-    }
-}
-
-/// The first table of `lines`; `None` when they hold none.
-pub(crate) fn first_table<'a>(lines: &[&'a str]) -> Option<Table<'a>> {
-    let mut table = lines
-        .iter()
-        .copied()
-        .skip_while(|line| !line.trim_start().starts_with('|'))
-        .take_while(|line| line.trim_start().starts_with('|'));
-    let header = cells(table.next()?)?;
-    let rows = table
-        // The header's separator.
-        .skip(1)
-        .filter_map(|line| {
-            Some(Row {
-                cells: cells(line)?,
-            })
-        })
-        .collect();
-    Some(Table { header, rows })
 }
 
 #[cfg(test)]
@@ -146,25 +106,6 @@ Prose.
         assert_eq!(
             section("A reader names `## Register`.\n".lines(), "## Register"),
             None
-        );
-    }
-
-    #[test]
-    fn a_table_reads_its_header_and_each_row_below_its_separator() {
-        let lines = section(DOCUMENT.lines(), "### Table").unwrap();
-
-        let table = first_table(&lines).unwrap();
-
-        assert_eq!(
-            (
-                table.header,
-                table
-                    .rows
-                    .iter()
-                    .map(|row| row.cells.clone())
-                    .collect::<Vec<_>>()
-            ),
-            (vec!["Name", "Value"], vec![vec!["`a`", "1"], vec!["b", ""]])
         );
     }
 }

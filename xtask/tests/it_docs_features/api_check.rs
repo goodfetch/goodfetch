@@ -18,6 +18,55 @@ const COLLIE: &str = "crates/goodfetch-protocol/generated/collie.json";
 const FOXHOUND: &str = "crates/goodfetch-protocol/generated/foxhound.json";
 const BUNDLE: &str = "crates/goodfetch-protocol/generated/bundle.json";
 const API: &str = "compat/api.toml";
+const RELEASES: &str = "compat/releases.toml";
+
+const ONE_RELEASE: &str = r#"
+[[release]]
+version = "0.1.0"
+formats = {}
+
+[release.collie.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/sha256-1.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000002" }
+
+[release.collie.image]
+name = "ghcr.io/goodfetch/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/sha256-3.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000004" }
+
+[release.foxhound.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000005"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/sha256-5.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000006" }
+
+[release.foxhound.image]
+name = "ghcr.io/goodfetch/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000007"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/sha256-7.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000008" }
+
+[release.collie_client.npm]
+name = "@goodfetch/collie-client"
+url = "https://registry.npmjs.org/@goodfetch/collie-client/-/collie-client-0.1.0.tgz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000009"
+attestation = { url = "https://registry.npmjs.org/-/npm/v1/attestations/@goodfetch/collie-client@0.1.0", sha256 = "000000000000000000000000000000000000000000000000000000000000000a" }
+
+[release.collie_client.pypi]
+name = "goodfetch_collie_client-0.1.0-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/goodfetch_collie_client-0.1.0-py3-none-any.whl"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000b"
+attestation = { url = "https://pypi.org/integrity/goodfetch-collie-client/0.1.0/goodfetch_collie_client-0.1.0-py3-none-any.whl/provenance", sha256 = "000000000000000000000000000000000000000000000000000000000000000c" }
+
+[release.collie_client.crates_io]
+name = "goodfetch-collie-client"
+url = "https://static.crates.io/crates/goodfetch-collie-client/goodfetch-collie-client-0.1.0.crate"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000d"
+attestation = { url = "https://github.com/goodfetch/goodfetch/releases/download/v0.1.0/goodfetch-collie-client-0.1.0.crate.sigstore.json", sha256 = "000000000000000000000000000000000000000000000000000000000000000e" }
+"#;
 
 fn edit_json(workspace: &Workspace, path: &str, change: impl FnOnce(&mut Value)) {
     let mut value: Value = serde_json::from_str(&workspace.read_text(path)).unwrap();
@@ -915,5 +964,161 @@ fn published_catalog_zero_y_preview_bump_is_classified_as_breaking() {
                 && f.subject == "published-catalog format_version"),
         "expected 0.1 -> 0.2 format_version break under ADR 0030 in {findings:?}\n{}",
         outcome.stdout
+    );
+}
+
+#[test]
+fn empty_releases_manifest_makes_api_check_report_only() {
+    let workspace = released();
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    for path in [COLLIE, FOXHOUND] {
+        edit_json(&workspace, path, |projection| {
+            remove(projection, "error_codes", "sample_refused");
+        });
+    }
+
+    let outcome = workspace.xtask(&["api-check"]);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert!(
+        outcome.notes().contains(&finding(
+            "pre-release-break",
+            "collie error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        outcome.notes(),
+        outcome.stdout
+    );
+    assert!(
+        outcome.notes().contains(&finding(
+            "pre-release-break",
+            "foxhound error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        outcome.notes(),
+        outcome.stdout
+    );
+}
+
+#[test]
+fn populated_releases_manifest_enforces_api_check() {
+    let workspace = released();
+    workspace.write(RELEASES, ONE_RELEASE.as_bytes());
+    for path in [COLLIE, FOXHOUND] {
+        edit_json(&workspace, path, |projection| {
+            remove(projection, "error_codes", "sample_refused");
+        });
+    }
+
+    let outcome = workspace.xtask(&["api-check"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding("unannounced-break", "collie error_codes sample_refused"),
+            finding("unannounced-break", "foxhound error_codes sample_refused"),
+        ],
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+}
+
+#[test]
+fn report_only_mode_still_fails_on_published_catalog_structural_errors() {
+    let workspace = released_with(write_published_catalog, "");
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+
+    // Break both `$defs` completeness and a catalog entry's `product` mark in ReportOnly mode.
+    edit_json(&workspace, PUBLISHED_CATALOG, |doc| {
+        doc["$defs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SampleCrawlParams");
+        let ops = doc["catalog"]["operations"].as_array_mut().unwrap();
+        ops[0].as_object_mut().unwrap().remove("product");
+    });
+
+    let outcome = workspace.xtask(&["api-check"]);
+
+    assert_eq!(
+        outcome.code, 1,
+        "structural errors in goodfetch-catalog.json must NEVER be downgraded in ReportOnly mode:\n{}\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    let findings = outcome.findings();
+    assert!(
+        findings.iter().any(
+            |f| f.kind == "published-catalog-invalid" && f.subject == "published-catalog $defs"
+        ),
+        "expected published-catalog $defs structural finding in {findings:?}\n{}",
+        outcome.stdout
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.kind == "published-catalog-invalid"
+                && f.subject.starts_with("published-catalog operations ")),
+        "expected missing product mark structural finding in {findings:?}\n{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn git_release_tag_or_non_zero_version_enforces_api_check_even_with_empty_releases_manifest() {
+    let workspace = released();
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    for path in [COLLIE, FOXHOUND] {
+        edit_json(&workspace, path, |projection| {
+            remove(projection, "error_codes", "sample_refused");
+        });
+    }
+
+    // 1. Non-0.0.0 workspace version enforces even when compat/releases.toml is empty.
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\n\n[workspace.package]\nversion = \"0.1.0-rc.1\"\n",
+    );
+    let by_version = workspace.xtask(&["api-check"]);
+    assert_eq!(
+        by_version.code, 1,
+        "{}\n{}",
+        by_version.stdout, by_version.stderr
+    );
+    assert!(
+        by_version.findings().contains(&finding(
+            "unannounced-break",
+            "collie error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        by_version.findings(),
+        by_version.stdout
+    );
+
+    // 2. Reset version to 0.0.0 -> ReportOnly again, then add a v* git tag -> Enforce.
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\n\n[workspace.package]\nversion = \"0.0.0\"\n",
+    );
+    let report_only = workspace.xtask(&["api-check"]);
+    assert_eq!(
+        report_only.code, 0,
+        "{}\n{}",
+        report_only.stdout, report_only.stderr
+    );
+
+    workspace.git(&["tag", "v0.1.0-rc.1"]);
+    let by_tag = workspace.xtask(&["api-check"]);
+    assert_eq!(by_tag.code, 1, "{}\n{}", by_tag.stdout, by_tag.stderr);
+    assert!(
+        by_tag.findings().contains(&finding(
+            "unannounced-break",
+            "collie error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        by_tag.findings(),
+        by_tag.stdout
     );
 }

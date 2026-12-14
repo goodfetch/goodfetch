@@ -2613,7 +2613,12 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(superseded.code(), ProtocolFailure::InternalError.name());
+            assert_eq!(superseded.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert!(superseded.retryable());
+            assert_eq!(
+                superseded.details().unwrap()["run_id"],
+                target_run_id.as_str()
+            );
             let delayed = receiver_activation(activate.as_ref(), &activation_for(&handoff))
                 .await
                 .unwrap();

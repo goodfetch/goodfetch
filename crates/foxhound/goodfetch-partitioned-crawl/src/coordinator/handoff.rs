@@ -31,8 +31,8 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_ABORT, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunAbortParams, RunId,
-    RunProgress, RunReport, RunUsage,
+    Lifecycle, RUN_ABORT, RUN_BUSY, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunAbortParams,
+    RunDetails, RunId, RunProgress, RunReport, RunUsage,
 };
 use serde_json::{Value, json};
 
@@ -383,6 +383,36 @@ impl PeerExtensionHandler for HandoffDomainHandler {
     }
 }
 
+fn reply_to_activated_handoff(req: &HandoffDomainRequest, epoch: u64) -> Result<Value, CallError> {
+    let domain_key = &req.snapshot.domain_key;
+    if epoch > req.map_epoch {
+        // A negative acknowledgement reroutes pending work away from
+        // this live owner. Stop the stale adoption before it can do so.
+        if req.adopted && !req.snapshot.pending.is_empty() {
+            return Err(CallError::new(
+                &RUN_BUSY,
+                format!(
+                    "Partition `{}` already activated `{domain_key}` at epoch {epoch}. Retry `runs adopt` with the current assignment.",
+                    req.to_run_id
+                ),
+                &RunDetails {
+                    run_id: req.to_run_id.clone(),
+                    path: None,
+                },
+            ));
+        }
+        return Ok(decline_handoff(req, "newer transfer already activated"));
+    }
+    Ok(serde_json::to_value(HandoffDomainResponse {
+        acked: true,
+        map_epoch: req.map_epoch,
+        installed: 0,
+        already_activated: true,
+        already_acked: true,
+    })
+    .expect("invariant: HandoffDomainResponse encodes"))
+}
+
 async fn handle_handoff_domain(
     state: &State,
     req: HandoffDomainRequest,
@@ -401,28 +431,7 @@ async fn handle_handoff_domain(
         .activation_epoch(&req.crawl_id, &activated_key)
         .await?
     {
-        if epoch > req.map_epoch {
-            // A negative acknowledgement reroutes pending work away from
-            // this live owner. Stop the stale adoption before it can do so.
-            if req.adopted && !req.snapshot.pending.is_empty() {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "Partition `{}` already activated `{domain_key}` at epoch {epoch}",
-                        req.to_run_id
-                    ),
-                ));
-            }
-            return Ok(decline_handoff(&req, "newer transfer already activated"));
-        }
-        return Ok(serde_json::to_value(HandoffDomainResponse {
-            acked: true,
-            map_epoch: req.map_epoch,
-            installed: 0,
-            already_activated: true,
-            already_acked: true,
-        })
-        .expect("invariant: HandoffDomainResponse encodes"));
+        return reply_to_activated_handoff(&req, epoch);
     }
     let offline_adopt_eligible = req.adopted && req.snapshot.pending.is_empty();
     let initially_live = state.runtime.is_live(&req.to_run_id).await;

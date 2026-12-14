@@ -660,41 +660,9 @@ fn tls_proxy_network(port: u16, trust: &Trust) -> super::Tcp {
     }
 }
 
-/// An `https://` forward proxy on `listener` for one connection: its TLS
-/// handshake under `config`, then a tunnel it opens to any CONNECT, whose
-/// site answers `ok`. The CONNECT head it read, none when the handshake
-/// failed.
-async fn tls_proxy(
-    listener: &tokio::net::TcpListener,
-    config: std::sync::Arc<rustls::ServerConfig>,
-) -> Option<String> {
-    let (tcp, _) = listener.accept().await.unwrap();
-    let mut tls = tokio_rustls::TlsAcceptor::from(config)
-        .accept(tcp)
-        .await
-        .ok()?;
-    let head = read_head(&mut tls).await;
-    tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        .await
-        .unwrap();
-    let _ = read_head(&mut tls).await;
-    tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-        .await
-        .unwrap();
-    let _ = tls.shutdown().await;
-    Some(head)
-}
-
-/// Through an `https://` upstream proxy (issue 1609), the relay judges the
-/// target's answer before it opens anything to the proxy, then tunnels
-/// inside TLS to the proxy, which it verifies under the Run's trust: the
-/// proxy's own CA trusted for its name, as an Operator-configured
-/// endpoint's (ADR 0042). A proxy whose certificate the Run does not trust
-/// is unreachable and hears no CONNECT.
-///
-/// Covers: story:4-10, story:4-12, error:egress_refused
-#[test]
-fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_sees_it() {
+/// The stand-in `https://` proxy's TLS server config and the Run's trust
+/// store that trusts its CA for [`TLS_PROXY`].
+fn tls_proxy_server_and_trust() -> (std::sync::Arc<rustls::ServerConfig>, Trust) {
     let authority = super::terminate_tests::authority("Proxy CA");
     let (leaf, key) = super::terminate_tests::site_certificate(
         TLS_PROXY,
@@ -721,6 +689,44 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
     let trusted = Trust::default_roots()
         .with_trusted_cas(TLS_PROXY, vec![authority.der.clone().into()])
         .unwrap();
+    (server, trusted)
+}
+
+/// An `https://` forward proxy on `listener` for one connection: its TLS
+/// handshake under `config`, then a tunnel it opens to any CONNECT, whose
+/// site answers `ok`. Returns the peer address the proxy accepted and the
+/// CONNECT head it read, none when the handshake failed.
+async fn tls_proxy(
+    listener: &tokio::net::TcpListener,
+    config: std::sync::Arc<rustls::ServerConfig>,
+) -> (SocketAddr, Option<String>) {
+    let (tcp, peer) = listener.accept().await.unwrap();
+    let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await else {
+        return (peer, None);
+    };
+    let head = read_head(&mut tls).await;
+    tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = read_head(&mut tls).await;
+    tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    let _ = tls.shutdown().await;
+    (peer, Some(head))
+}
+
+/// Through an `https://` upstream proxy (issue 1609), the relay judges the
+/// target's answer before it opens anything to the proxy, then tunnels
+/// inside TLS to the proxy, which it verifies under the Run's trust: the
+/// proxy's own CA trusted for its name, as an Operator-configured
+/// endpoint's (ADR 0042). A proxy whose certificate the Run does not trust
+/// is unreachable and hears no CONNECT.
+///
+/// Covers: story:4-10, story:4-12, error:egress_refused
+#[test]
+fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_sees_it() {
+    let (server, trusted) = tls_proxy_server_and_trust();
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -766,14 +772,14 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
         (refused.0.lines().next(), refused.1, accepted),
         (Some("HTTP/1.1 403 Forbidden"), Served::Refused, 0)
     );
-    let (head, (answer, _)) = chained;
+    let ((_, head), (answer, _)) = chained;
     assert!(
         head.as_deref()
             .is_some_and(|head| head.starts_with("CONNECT public.ssrf.test:443 HTTP/1.1\r\n")),
         "{head:?}"
     );
     assert!(answer.ends_with("ok"), "{answer}");
-    let (head, (answer, outcome)) = untrusted;
+    let ((_, head), (answer, outcome)) = untrusted;
     assert_eq!(
         (head, answer.lines().next(), outcome),
         (None, Some("HTTP/1.1 502 Bad Gateway"), Served::Failed)
@@ -781,6 +787,87 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
     assert_eq!(
         *told.met.lock().unwrap(),
         vec![Met::Reached, Met::Unreachable]
+    );
+}
+
+/// Through an `https://` upstream proxy, a Session with local addresses
+/// (ADR 0044, #3753) binds the TCP connection to the proxy to the Session's
+/// address of that family and tunnels inside TLS; a Session holding only the
+/// other family opens no connection to the proxy and reports it unreachable.
+///
+/// Covers: story:4-48, story:4-10, story:4-12
+#[test]
+fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_sessions_local_address() {
+    #[cfg(target_os = "linux")]
+    const BOUND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+    #[cfg(not(target_os = "linux"))]
+    const BOUND: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    let (server, trusted) = tls_proxy_server_and_trust();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dns = goodfetch_engine::dns::Dns::new(
+        goodfetch_engine::dns::HostMapping::default(),
+        goodfetch_engine::dns::ResolverConfiguration::name_servers([]),
+        goodfetch_engine::clock::Clock::system(),
+    );
+    let mut ipv6_only = tls_proxy_network(port, &trusted);
+    ipv6_only.local = Some(goodfetch_engine::http_client::LocalBinding::new(
+        goodfetch_engine::local_addresses::SessionAddresses {
+            ipv4: None,
+            ipv6: Some(std::net::Ipv6Addr::LOCALHOST),
+        },
+        goodfetch_engine::local_addresses::Device::default(),
+        &dns,
+    ));
+    let mut bound = tls_proxy_network(port, &trusted);
+    bound.local = Some(goodfetch_engine::http_client::LocalBinding::new(
+        goodfetch_engine::local_addresses::SessionAddresses {
+            ipv4: Some(BOUND),
+            ipv6: None,
+        },
+        goodfetch_engine::local_addresses::Device::default(),
+        &dns,
+    ));
+    let relaying = relaying(
+        every_host(),
+        Upstream::Http {
+            authorization: None,
+        },
+    );
+    let public = connect("public.ssrf.test:443");
+    let told = Told::default();
+    let runtime = goodfetch_test_support::runtime();
+
+    let (other_answer, other_outcome) =
+        runtime.block_on(through(&public, GET, &relaying, &ipv6_only, &told));
+    let mut accepted = 0;
+    while listener.accept().is_ok() {
+        accepted += 1;
+    }
+    let ((peer, head), (answer, _)) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::join!(
+            tls_proxy(&listener, std::sync::Arc::clone(&server)),
+            through(&public, GET, &relaying, &bound, &told)
+        )
+    });
+
+    assert_eq!(
+        (other_answer.lines().next(), other_outcome, accepted),
+        (Some("HTTP/1.1 502 Bad Gateway"), Served::Failed, 0)
+    );
+    assert_eq!(peer.ip(), IpAddr::V4(BOUND));
+    assert!(
+        head.as_deref()
+            .is_some_and(|head| head.starts_with("CONNECT public.ssrf.test:443 HTTP/1.1\r\n")),
+        "{head:?}"
+    );
+    assert!(answer.ends_with("ok"), "{answer}");
+    assert_eq!(
+        *told.met.lock().unwrap(),
+        vec![Met::Unreachable, Met::Reached]
     );
 }
 

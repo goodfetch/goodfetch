@@ -78,7 +78,7 @@ use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
 use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
-use crate::cdp::driver::{GUARD_WORLD, PageDriver};
+use crate::cdp::driver::{GUARD_MARKER, GUARD_WORLD, PageDriver};
 use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, FrameId, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
@@ -121,6 +121,7 @@ const POINTER: &str = include_str!("consent/pointer.js");
 #[derive(Clone, Default)]
 pub(crate) struct Consent {
     runner: Arc<OnceCell<Arc<Runner>>>,
+    guard_world_script: Arc<OnceCell<Arc<str>>>,
 }
 
 /// The identity and the powers of a Run its pages' Consent prompt runner
@@ -160,6 +161,19 @@ impl Consent {
             .await
     }
 
+    /// Returns the combined guard-world script (`GUARD_MARKER` followed by the
+    /// Consent prompt runner bundle), concatenated once per engine so page
+    /// opening registers both in one `Page.addScriptToEvaluateOnNewDocument`
+    /// command (#4054).
+    async fn guard_world_script(&self, identity: &RunIdentity) -> &Arc<str> {
+        self.guard_world_script
+            .get_or_init(|| async {
+                let runner = self.runner(identity).await;
+                Arc::<str>::from(format!("{GUARD_MARKER}\n{}", runner.source()))
+            })
+            .await
+    }
+
     /// Starts the Consent prompt runner on the page `page_id`, which
     /// `driver` drives for the Run of `run`: the bundle in the guard's
     /// world of every frame from the next document on, out-of-process
@@ -194,7 +208,7 @@ impl Consent {
         let approval = resolved
             .and_then(|resolved| resolved.effective(&CONSENT_DOMAINS))
             .and_then(|effective| Approval::of(&effective.value, effective.layer));
-        let runner = self.runner(&run.identity).await;
+        let guard_world_script = self.guard_world_script(&run.identity).await;
         let cdp = CdpPage::of(driver);
         let (session, events) = cdp.main_consent_events();
         let state_owner = run.identity.owner().state_owner();
@@ -212,7 +226,7 @@ impl Consent {
             in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
             lift_active: Arc::new(watch::Sender::new(false)),
             pending_accept_snapshot: Mutex::new(None),
-            runner: Arc::clone(runner),
+            guard_world_script: Arc::clone(guard_world_script),
             frames: Mutex::owned(
                 Frames::new(session.clone(), driver.main_frame().clone()),
                 state_owner,
@@ -293,7 +307,7 @@ struct Shared {
     /// arrives (#2380).
     pending_accept_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
     clock: Clock,
-    runner: Arc<Runner>,
+    guard_world_script: Arc<str>,
     frames: Mutex<Frames>,
     sheets: Arc<Sheets>,
     page_id: watch::Receiver<PageId>,
@@ -309,7 +323,7 @@ struct Shared {
 /// translated as opening a page's (`errors`); the page's owner attaches the
 /// iframes, each paused until it is prepared too (`page_children::follow`).
 async fn prepare(shared: &Shared, cdp: &CdpPage) -> Result<(), CallError> {
-    cdp.add_world_script_opening(shared.runner.source().to_owned(), GUARD_WORLD)
+    cdp.add_world_script_opening(shared.guard_world_script.as_ref().to_owned(), GUARD_WORLD)
         .await
 }
 

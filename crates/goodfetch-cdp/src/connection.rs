@@ -606,6 +606,58 @@ impl Connection {
         Answer::new(answer.instrument(tracing::trace_span!("cdp_command", cdp.method = method)))
     }
 
+    /// Queues `C` on `session` (the browser's own when `None`) in submission
+    /// order without waiting for its reply, returning an [`Answer`] whose
+    /// `timeout` runs from this call.
+    ///
+    /// Unlike [`Connection::start`], this awaits room in the driver's queue
+    /// (and the CDP command log when enabled) before returning, so commands
+    /// started one after another reach the wire in that exact order even when
+    /// the [`REQUESTS`]-slot queue is full or logging is active.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Disconnected`] if the driver stopped, or
+    /// [`Failure::TimedOut`] if queueing did not finish within `timeout`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves either leaves the command
+    /// unqueued or queued once; once it returns `Ok(answer)`, the command is
+    /// already in the driver's queue and will be written in order.
+    pub async fn start_ordered<C>(
+        &self,
+        session: Option<&SessionId>,
+        params: &C,
+        timeout: Duration,
+    ) -> Result<Answer<C::Returns>, Failure>
+    where
+        C: crate::Command,
+        C::Returns: Send + 'static,
+    {
+        let method = C::METHOD;
+        let deadline = tokio::time::sleep(timeout).deadline();
+        let (request, mut waiting) = self.request(Cow::Borrowed(method), session, params);
+        tokio::time::timeout_at(deadline, self.queue(request))
+            .await
+            .unwrap_or(Err(Failure::TimedOut {
+                method: Cow::Borrowed(method),
+            }))?;
+        let work = self.work.clone();
+        let answer = async move {
+            tokio::time::timeout_at(deadline, waiting.answer())
+                .await
+                .unwrap_or(Err(Failure::TimedOut {
+                    method: Cow::Borrowed(method),
+                }))
+                .and_then(|bytes| decode_answer(&work, Cow::Borrowed(method), &bytes))
+        };
+        Ok(Answer::new(answer.instrument(tracing::trace_span!(
+            "cdp_command",
+            cdp.method = method
+        ))))
+    }
+
     /// The framed request of `method` on `session` with `params` encoded once
     /// straight into its wire bytes, and its caller's wait for its answer.
     fn request<P: Serialize + ?Sized>(

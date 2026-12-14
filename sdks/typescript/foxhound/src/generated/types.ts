@@ -6,6 +6,8 @@ import type { AllowanceSource, AxisReason, Checkpoint, CleanUpRulesReport, Compl
  * An unsafe network request aborted unsent during a discovery click (issue
  * 1087): any method other than `GET`, `HEAD` or `OPTIONS`.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AbortedDiscoveryRequest".
  */
@@ -22,6 +24,8 @@ export type AbortedDiscoveryRequest = {
 };
 /**
  * How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AttemptEnd".
@@ -93,6 +97,8 @@ export type AttemptEnd =
  * - `model_allowance`: The Run's Model allowance was reached.
  * - `content_type`: Its response's content type is not one its Label takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SkipReason".
  */
@@ -136,6 +142,8 @@ export type BlockCause =
 /**
  * The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
  * Group member.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AutoPartitions".
@@ -200,6 +208,8 @@ export type HttpMethod = string;
 /**
  * Which pages a code-free crawl fetches beyond its seeds.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExtractionFollow".
  */
@@ -232,6 +242,8 @@ export type CrawlHookStage =
 /**
  * How a Hook ended the work with a non-returning call in place of returning
  * a change (ADRs 0103, 0104 and 0109).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlHookEnding".
@@ -281,6 +293,8 @@ export type CrawlHookEnding =
  * binds one proxy of its tier, and a block that escalates moves its
  * domain one tier up, its replacement opening there.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ProxyTier".
  */
@@ -289,6 +303,8 @@ export type ProxyTier = "none" | "datacenter" | "isp" | "residential" | "mobile"
  * How one crawl request ended (ADRs 0079 and 0102). A request that
  * `run.retry_failed` re-admits ends again, and its later outcome
  * supersedes this one: a reader keys outcomes by `request.id`.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestOutcome".
@@ -316,6 +332,9 @@ export type CrawlRequestOutcome = {
    */
   request: OutcomeRequest;
 } & CrawlRequestOutcome1;
+/**
+ * @experimental
+ */
 export type CrawlRequestOutcome1 =
   | {
       kind: "succeeded";
@@ -422,6 +441,8 @@ export type NotAddedReason =
 /**
  * Why a succeeded request committed no Record (ADR 0103).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "NothingCommitted".
  */
@@ -429,6 +450,8 @@ export type NothingCommitted = "none_pushed" | "none_kept" | "records_off";
 /**
  * A prior Effect journal answer seeded before a `crawl.run_handler` attempt
  * runs (ADRs 0105 and 0106).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "PriorEffectAnswer".
@@ -458,6 +481,8 @@ export type PriorEffectAnswer =
  * One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`
  * attempt (ADR 0105).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "StagedEnqueue".
  */
@@ -477,6 +502,9 @@ export type StagedEnqueue = {
     [k: string]: unknown;
   };
 } & StagedEnqueue1;
+/**
+ * @experimental
+ */
 export type StagedEnqueue1 =
   | {
       /**
@@ -513,6 +541,8 @@ export type StagedEnqueue1 =
 /**
  * One Key-value store write staged during a `crawl.run_handler` attempt
  * (ADR 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "StagedKeyValueWrite".
@@ -557,6 +587,8 @@ export type StagedKeyValueWrite =
  * One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`
  * attempt (ADR 0105).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "StagedSeed".
  */
@@ -572,6 +604,9 @@ export type StagedSeed = {
     [k: string]: unknown;
   };
 } & StagedSeed1;
+/**
+ * @experimental
+ */
 export type StagedSeed1 =
   | {
       /**
@@ -598,6 +633,8 @@ export type StagedSeed1 =
     };
 /**
  * How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "HookEnd".
@@ -696,6 +733,8 @@ export type HookEnd =
 /**
  * Where a request in flight is.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "InFlightPhase".
  */
@@ -706,12 +745,16 @@ export type InFlightPhase = "fetching" | "handling" | "waiting_for_permit" | "wa
  * other, pairs of pages of matching signatures, or pages whose
  * `rel=canonical` differs from their URL only by it.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "EquivalentForm".
  */
 export type EquivalentForm = "www" | "scheme" | "trailing_slash" | "index_html" | "index_php";
 /**
  * What a learned URL rule learned (ADRs 0005 and 0120).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "LearnedRuleKind".
@@ -728,6 +771,8 @@ export type GuaranteeClass = "fenced" | "record_fenced" | "keyed" | "at_least_on
 /**
  * A Sink's delivery status (ADRs 0026 and 0103).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkStatus".
  */
@@ -736,12 +781,16 @@ export type SinkStatus = "complete" | "complete_with_rejections" | "behind" | "f
  * How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
  * integer count or `"auto"` for one per eligible Group member.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "Partitions".
  */
 export type Partitions = number | AutoPartitions;
 /**
  * A crawl's seeds, at least one.
+ *
+ * @experimental
  *
  * @minItems 1
  *
@@ -883,6 +932,8 @@ export type WallKind = "paywall" | "consent_wall" | "ad_blocker_wall";
 /**
  * A condition on one top-level field of a Record.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FieldFilter".
  */
@@ -892,6 +943,9 @@ export type FieldFilter = {
    */
   field: string;
 } & FieldFilter1;
+/**
+ * @experimental
+ */
 export type FieldFilter1 =
   | {
       op: "equals";
@@ -912,6 +966,8 @@ export type FieldFilter1 =
 /**
  * Which Records a page takes by a Wall read past (ADR 0052).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "WallFilter".
  */
@@ -919,12 +975,16 @@ export type WallFilter = "with" | "without";
 /**
  * A sort's direction.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SortDirection".
  */
 export type SortDirection = "ascending" | "descending";
 /**
  * What became of one element an `enqueueLinks` locator matched.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "EnqueuedLink".
@@ -966,6 +1026,8 @@ export type EnqueuedLink =
  * How an Export's bytes are compressed: the whole file, once written in
  * its format.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportCompression".
  */
@@ -977,12 +1039,16 @@ export type ExportCompression = "none" | "gzip" | "zstd";
  * lowercase hexadecimal, so two Exports of the same bytes under one run
  * epoch are one file.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportId".
  */
 export type ExportId = string;
 /**
  * An Export's format, named, never inferred from a file name (ADR 0103).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportFormat".
@@ -1003,12 +1069,16 @@ export type ExportFormat =
 /**
  * The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "NetFetchBody".
  */
 export type NetFetchBody = string;
 /**
  * The word `now`: from the next commit on.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "Now".
@@ -1026,12 +1096,16 @@ export type Now = "now";
  * - `unchanged`: A Continuous crawl revisit found the page unchanged (304 or matching Page signature) and skipped its handler (ADR 0139).
  * - `gone`: A Continuous crawl URL answered 404 or 410 on `revisit.gone_after` revisits in a row and will not be revisited (ADR 0139).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "OutcomeKind".
  */
 export type OutcomeKind = "succeeded" | "failed" | "skipped" | "blocked" | "unchanged" | "gone" | (string & {});
 /**
  * Where `run.outcomes` starts: after a position, or from the next commit.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "OutcomesAfter".
@@ -1055,6 +1129,8 @@ export type SheetCapacity = "rows" | "columns" | "cell_length";
 /**
  * What `sink.deliver` does against a Run's committed Records or dead letters
  * (ADR 0026).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkDeliverAction".
@@ -1084,12 +1160,16 @@ export type SinkDeliverAction =
  * How a Sink writes the Records it receives (ADR 0026), keyed on its own
  * `key` or else each Dataset's (ADR 0103).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "WriteMode".
  */
 export type WriteMode = "append" | "upsert" | "insert_only" | "replace" | "history";
 /**
  * What a Sink's probe found.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkProbeOutcome".
@@ -1119,6 +1199,8 @@ export interface FoxhoundTypes {
 /**
  * One declared Effect observed during a `crawl.run_handler` attempt
  * (ADRs 0105 and 0106).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AttemptEffect".
@@ -1150,6 +1232,8 @@ export interface AttemptEffect {
 }
 /**
  * The error carried by [`AttemptEnd::Failed`] (ADR 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AttemptEndError".
@@ -1203,6 +1287,8 @@ export interface AttemptEndedDetails {
 }
 /**
  * The error an attempt failed with.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "AttemptError".
@@ -1279,6 +1365,8 @@ export interface CertificateExceptionMark {
 /**
  * How many requests ended for one reason, code or cause.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CountOf".
  */
@@ -1294,6 +1382,8 @@ export interface CountOf {
 }
 /**
  * A crawl's concurrency (ADRs 0040 and 0102).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlConcurrency".
@@ -1335,6 +1425,8 @@ export interface CrawlConcurrency {
  * `invalid_params`, and never with `extraction` too, else it fails with
  * `setting_invalid`; `extraction` is its one-Label shorthand.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlDeclaration".
  */
@@ -1368,6 +1460,8 @@ export interface CrawlDeclaration {
  * Records are checked against, and the top-level fields that identify one
  * Record.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetDeclaration".
  */
@@ -1392,6 +1486,8 @@ export interface DatasetDeclaration {
 /**
  * One Label of a [`CrawlDeclaration`]: as `crawl.start`'s `labels` declare
  * one, with what each of its pages follows and extracts.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DeclaredLabel".
@@ -1432,6 +1528,8 @@ export interface DeclaredLabel {
  * a field name repeats across one Label's extracts only as one field,
  * read once for them all.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DeclaredExtract".
  */
@@ -1451,6 +1549,8 @@ export interface DeclaredExtract {
  * The links a page of a declared Label enqueues, as `enqueueLinks` takes
  * them: each `links` matches, under `label`, narrowed by `include` and
  * `exclude`, at most `limit` of them.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FollowRule".
@@ -1628,6 +1728,8 @@ export interface SyndicationSeed {
  * `fields`, each read by a locator and given by a Value transform (ADR
  * 0123).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlExtraction".
  */
@@ -1682,6 +1784,8 @@ export interface CrawlHookDeclaration {
 /**
  * What `crawl_hook.handle` gives the program: one call of one Hook, for
  * one attempt of a work item, under its lease.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlHookHandleParams".
@@ -1747,6 +1851,8 @@ export interface CrawlHookHandleParams {
 /**
  * One work item of a crawl as its handler receives it (ADR 0093).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequest".
  */
@@ -1792,6 +1898,8 @@ export interface CrawlRequest {
 /**
  * One Record a handler pushed into a Dataset (ADR 0103).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "PushedRecord".
  */
@@ -1814,6 +1922,8 @@ export interface PushedRecord {
  * at `after_response`, optional replacement `body`, or `block`/`retry`; at
  * `before_record_commit`, optional replacement `record`, or `drop`/`reject`;
  * at page stages, empty.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlHookHandled".
@@ -1887,6 +1997,8 @@ export interface CrawlNotImportableDetails {
  * the attempt's browser page whose matched elements are clicked in document
  * order through the guard to discover script-only links (ADR 0093; issue 1087).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestEnqueueLinksByClickingElementsParams".
  */
@@ -1943,6 +2055,8 @@ export interface CrawlRequestEnqueueLinksByClickingElementsParams {
 /**
  * What `crawl_request.enqueue_links` takes: every link a locator matches,
  * to add from one attempt under one Label (ADR 0093).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestEnqueueLinksParams".
@@ -2007,6 +2121,8 @@ export interface CrawlRequestEnqueueLinksParams {
 /**
  * What `crawl_request.enqueue` takes: one request to add, from one attempt
  * of a crawl request.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestEnqueueParams".
@@ -2098,6 +2214,8 @@ export interface CrawlRequestEnqueueParams {
  * What `crawl_request.handle` gives the handler: one attempt of one work
  * item, under its lease.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestHandleParams".
  */
@@ -2144,6 +2262,8 @@ export interface CrawlRequestHandleParams {
 /**
  * The Session of the crawl's Session pool that serves one attempt.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ServingSession".
  */
@@ -2168,6 +2288,8 @@ export interface ServingSession {
  * through `crawl_request.push` (ADR 0103) and commit once with the
  * attempt under its lease (ADR 0003).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestHandled".
  */
@@ -2188,6 +2310,8 @@ export interface CrawlRequestHandled {
 /**
  * A handler's skip of its request: `ctx.skip(message)` (ADR 0093).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "HandlerSkip".
  */
@@ -2201,6 +2325,8 @@ export interface HandlerSkip {
  * What `crawl_request.kept_response` takes: the attempt and the URL matcher
  * to wait for among the responses kept for the request's navigation
  * (ADR 0110).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestKeptResponseParams".
@@ -2233,6 +2359,8 @@ export interface CrawlRequestKeptResponseParams {
  * What `crawl_request.kept_responses` answers: the matching responses kept
  * so far for the attempt, in arrival order (ADR 0110).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestKeptResponses".
  */
@@ -2245,6 +2373,8 @@ export interface CrawlRequestKeptResponses {
 /**
  * What `crawl_request.kept_responses` takes: the attempt and an optional URL
  * matcher filtering the responses kept so far (ADR 0110).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestKeptResponsesParams".
@@ -2272,6 +2402,8 @@ export interface CrawlRequestKeptResponsesParams {
  * What `crawl_request.links` answers: each element its locator matched,
  * in document order.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestLinks".
  */
@@ -2284,6 +2416,8 @@ export interface CrawlRequestLinks {
 /**
  * One element an `enqueueLinks` locator matched, as its Payload function
  * reads it (ADR 0093).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "MatchedLink".
@@ -2314,6 +2448,8 @@ export interface MatchedLink {
  * What `crawl_request.links` takes: the locator whose elements an
  * attempt's `enqueueLinks` reads before its Payload function runs.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestLinksParams".
  */
@@ -2337,6 +2473,8 @@ export interface CrawlRequestLinksParams {
 }
 /**
  * The crawl request an outcome ends.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "OutcomeRequest".
@@ -2367,6 +2505,8 @@ export interface OutcomeRequest {
  * meanwhile, or a rule learned since refuses it. Its ID names no crawl
  * request.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "NotAddedAtCommit".
  */
@@ -2392,6 +2532,8 @@ export interface NotAddedAtCommit {
 /**
  * What a succeeded request's commit did with its Records in one Dataset
  * (ADR 0103).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetRecords".
@@ -2424,6 +2566,8 @@ export interface DatasetRecords {
 /**
  * One page of `run.outcomes`.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestOutcomes".
  */
@@ -2445,6 +2589,8 @@ export interface CrawlRequestOutcomes {
 /**
  * What `crawl_request.push` takes: the Records of one push of an
  * attempt into one of its crawl's Datasets, one or several (ADR 0147).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestPushParams".
@@ -2477,12 +2623,16 @@ export interface CrawlRequestPushParams {
 /**
  * What `crawl_request.push` answers once every Record is staged.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestPushed".
  */
 export interface CrawlRequestPushed {}
 /**
  * What `crawl.run_handler` takes (ADR 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunHandlerParams".
@@ -2566,6 +2716,8 @@ export interface CrawlRunHandlerParams {
  * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
  * and the settings its requests take over the Run's.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "LabelDeclaration".
  */
@@ -2591,6 +2743,8 @@ export interface LabelDeclaration {
 /**
  * A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),
  * shaped like `route.fulfill`: no request leaves the engine.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SavedResponse".
@@ -2621,6 +2775,8 @@ export interface SavedResponse {
 }
 /**
  * What `crawl.run_handler` answers (ADR 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunHandlerResult".
@@ -2665,6 +2821,8 @@ export interface CrawlRunHandlerResult {
 }
 /**
  * What `crawl.run_hook` takes (ADRs 0104 and 0105).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunHookParams".
@@ -2785,6 +2943,8 @@ export interface CrawlRunHookParams {
 /**
  * What `crawl.run_hook` answers (ADRs 0104 and 0105).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunHookResult".
  */
@@ -2809,6 +2969,8 @@ export interface CrawlRunHookResult {
 /**
  * A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part
  * no area supplied being absent.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunProgress".
@@ -2910,6 +3072,8 @@ export interface CrawlRunProgress {
 /**
  * A request being fetched or handled (ADR 0102).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "InFlightRequest".
  */
@@ -2949,6 +3113,8 @@ export interface InFlightRequest {
  * Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):
  * the reason and the setting behind it, as a [`WaitGroup`] carries them.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "InFlightWait".
  */
@@ -2968,6 +3134,8 @@ export interface InFlightWait {
 }
 /**
  * A crawl's requests by state (ADR 0102).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RequestProgress".
@@ -3031,6 +3199,8 @@ export interface RequestProgress {
  * not, and its entries added and not added, counted, never listed, since
  * a sitemap holds up to 50,000.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SitemapReport".
  */
@@ -3069,6 +3239,8 @@ export interface SitemapReport {
 /**
  * A sitemap a sitemap seed could not read (ADR 0102; pitfall U19).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SitemapFailure".
  */
@@ -3098,6 +3270,8 @@ export interface SitemapFailure {
  * A syndication source's reads, failures and entry counts (ADRs 0102 and
  * 0139): entries are counted rather than listed, since a feed can hold up to
  * 50,000.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SourceReport".
@@ -3136,6 +3310,8 @@ export interface SourceReport {
 /**
  * Why a syndication source could not be read (ADRs 0102 and 0139).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SourceFailure".
  */
@@ -3162,6 +3338,8 @@ export interface SourceFailure {
 }
 /**
  * The due requests one reason holds (ADR 0102).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "WaitGroup".
@@ -3194,6 +3372,8 @@ export interface WaitGroup {
 /**
  * A domain a reason holds.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "HeldDomain".
  */
@@ -3213,6 +3393,8 @@ export interface HeldDomain {
  * report, a part no area supplied being absent. On the wire, a crawl's
  * parts sit beside every Run's, which a reader of [`RunReport`] keeps among
  * its `kind_parts`.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRunReport".
@@ -3368,6 +3550,8 @@ export interface CrawlRunReport {
  * `gone` and changed revisits, and trusted `<lastmod>` hosts, overall
  * and per domain.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FreshnessReport".
  */
@@ -3420,6 +3604,8 @@ export interface FreshnessReport {
 /**
  * Freshness metrics for one domain in a Continuous crawl (ADR 0139).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DomainFreshness".
  */
@@ -3461,6 +3647,8 @@ export interface DomainFreshness {
  * Per-host `<lastmod>` trust counts in a Continuous crawl's Freshness report
  * (ADR 0139, spec #1836).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "LastmodTrustHost".
  */
@@ -3495,6 +3683,8 @@ export interface LastmodTrustHost {
  * A URL rule the Frontier learned from the pages it fetched (ADRs 0005
  * and 0120), on one host and so never across a registrable domain, with
  * its evidence and every URL it merged, so each merge can be audited.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "LearnedRule".
@@ -3550,6 +3740,8 @@ export interface LearnedRule {
 /**
  * How a crawl's requests ended (ADR 0079).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RequestCounts".
  */
@@ -3598,6 +3790,8 @@ export interface RequestCounts {
 /**
  * A Sink that applies to a crawl's Run (ADRs 0026 and 0103).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkReport".
  */
@@ -3631,6 +3825,8 @@ export interface SinkReport {
 }
 /**
  * What `crawl.start` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlStartParams".
@@ -3757,6 +3953,8 @@ export interface CrawlStartParams {
  * seed's original answer in order, so `run.seeds()` answers with no round
  * trip, including after a resume (ADR 0102).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlStarted".
  */
@@ -3792,6 +3990,8 @@ export interface CrawlStarted {
  * One Partition of a started Partitioned crawl (ADR 0054): its index, its
  * own Run ID, and the Group member it was placed on.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "StartedPartition".
  */
@@ -3824,6 +4024,8 @@ export interface DatasetDuplicateDetails {
 /**
  * What `dataset.list` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetList".
  */
@@ -3835,6 +4037,8 @@ export interface DatasetList {
 }
 /**
  * One Dataset a crawl declares, with what its crawl kept of it.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetSummary".
@@ -3871,6 +4075,8 @@ export interface DatasetSummary {
 /**
  * What `dataset.list` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetListParams".
  */
@@ -3882,6 +4088,8 @@ export interface DatasetListParams {
 }
 /**
  * One page of `dataset.page`.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetPage".
@@ -4133,6 +4341,8 @@ export interface WallMarker {
 /**
  * What `dataset.page` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetPageParams".
  */
@@ -4177,6 +4387,8 @@ export interface DatasetPageParams {
 /**
  * Which Records a page takes: those that meet every condition.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RecordFilter".
  */
@@ -4194,6 +4406,8 @@ export interface RecordFilter {
  * The order of a page's Records: by one top-level field, Records that
  * lack it last, then by number.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RecordSort".
  */
@@ -4209,6 +4423,8 @@ export interface RecordSort {
 }
 /**
  * What `dataset.query` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetQueryParams".
@@ -4234,6 +4450,8 @@ export interface DatasetQueryParams {
 /**
  * What `dataset.query` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetQueryResult".
  */
@@ -4255,6 +4473,8 @@ export interface DatasetQueryResult {
 /**
  * One column of a query's result.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "QueryColumn".
  */
@@ -4271,6 +4491,8 @@ export interface QueryColumn {
 /**
  * One page of `dataset.search`.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetSearchPage".
  */
@@ -4286,6 +4508,8 @@ export interface DatasetSearchPage {
 }
 /**
  * What `dataset.search` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DatasetSearchParams".
@@ -4333,6 +4557,8 @@ export interface DatasetUnknownDetails {
 /**
  * A matched element whose discovery click the guard refused (issue 1087).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "DiscoveryClickRefusal".
  */
@@ -4354,6 +4580,8 @@ export interface DiscoveryClickRefusal {
  * What `crawl_request.enqueue_links` answers: what became of each element
  * its locator matched, in document order.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "EnqueuedLinks".
  */
@@ -4367,6 +4595,8 @@ export interface EnqueuedLinks {
  * What `crawl_request.enqueue_links_by_clicking_elements` answers: what
  * became of each discovered link, each unsafe request aborted unsent, and
  * any matched element whose click the guard refused (issue 1087).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "EnqueuedLinksByClickingElements".
@@ -4389,6 +4619,8 @@ export interface EnqueuedLinksByClickingElements {
 }
 /**
  * What `run.export` answers once the Export's file is whole (ADR 0103).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "Export".
@@ -4438,6 +4670,8 @@ export interface Export {
 /**
  * What `export.save_as` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportSaveAsParams".
  */
@@ -4455,6 +4689,8 @@ export interface ExportSaveAsParams {
 }
 /**
  * What `export.save_as` answers once the file is whole.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportSaved".
@@ -4482,6 +4718,8 @@ export interface ExportSaved {
 /**
  * What `export.stream` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportStreamParams".
  */
@@ -4493,6 +4731,8 @@ export interface ExportStreamParams {
 }
 /**
  * What `export.stream` answers once it sent every byte.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "ExportStreamed".
@@ -4513,6 +4753,8 @@ export interface ExportStreamed {
 }
 /**
  * What `run.failed_requests` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FailedRequests".
@@ -4572,6 +4814,8 @@ export interface FetchHandlerFailedDetails {
  * 0033, 0104 and 0129). Fields a newer engine adds are ignored by the
  * receiver (ADRs 0077 and 0082).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FetchRequestParams".
  */
@@ -4609,6 +4853,8 @@ export interface FetchRequestParams {
 /**
  * One header of a `net.fetch` request or response.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "NetFetchHeader".
  */
@@ -4629,6 +4875,8 @@ export interface NetFetchHeader {
  * for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
  * field is refused and becomes `fetch_handler_failed`.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FetchRequestResult".
  */
@@ -4648,6 +4896,8 @@ export interface FetchRequestResult {
 }
 /**
  * One Record `record.search` found.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FoundRecord".
@@ -4906,6 +5156,8 @@ export interface RecordInvalidDetails {
 /**
  * What `record.search` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RecordSearchParams".
  */
@@ -4934,6 +5186,8 @@ export interface RecordSearchParams {
 /**
  * What `record.search` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RecordSearchResult".
  */
@@ -4947,6 +5201,8 @@ export interface RecordSearchResult {
 /**
  * What `run.records` answers once it sent the last Record: how many it
  * sent, and the number of the last, which a later call's `after` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RecordsRead".
@@ -4964,6 +5220,8 @@ export interface RecordsRead {
 }
 /**
  * One entry of a Dataset's rejection table.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RejectedRecord".
@@ -5005,6 +5263,8 @@ export interface RejectedRecord {
 }
 /**
  * One page of `run.rejected_records`.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RejectedRecords".
@@ -5072,6 +5332,8 @@ export interface ResponsesNotKeptDetails {
 /**
  * What `run.retry_failed` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RetriedFailed".
  */
@@ -5083,6 +5345,8 @@ export interface RetriedFailed {
 }
 /**
  * What `run.add_seed` takes: one seed for a running crawl.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunAddSeedParams".
@@ -5107,6 +5371,8 @@ export interface RunAddSeedParams {
  * The attempt a seed is added from: a handler's `ctx.run`, which is bound
  * to its attempt (ADR 0093).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SeedAttempt".
  */
@@ -5123,6 +5389,8 @@ export interface SeedAttempt {
 /**
  * What `run.add_seeds` takes: the running crawl its Client streams seeds
  * to.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunAddSeedsParams".
@@ -5141,6 +5409,8 @@ export interface RunAddSeedsParams {
 }
 /**
  * What `run.export` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunExportParams".
@@ -5182,6 +5452,8 @@ export interface RunExportParams {
 /**
  * What `run.failed_requests` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunFailedRequestsParams".
  */
@@ -5197,6 +5469,8 @@ export interface RunFailedRequestsParams {
 }
 /**
  * What `run.outcomes` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunOutcomesParams".
@@ -5228,6 +5502,8 @@ export interface RunOutcomesParams {
 /**
  * What `run.records` takes: a crawl's Run, one of its Datasets, and where
  * to start.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunRecordsParams".
@@ -5263,6 +5539,8 @@ export interface RunRecordsParams {
 /**
  * What `run.rejected_records` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunRejectedRecordsParams".
  */
@@ -5294,6 +5572,8 @@ export interface RunRejectedRecordsParams {
  * What `run.report_so_far` answers for a Continuous crawl while it runs
  * (ADR 0139): built from the same parts as the Run report, with no Verdict
  * and no Completeness.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunReportSoFar".
@@ -5407,6 +5687,8 @@ export interface RunReportSoFar {
 /**
  * What `run.retry_failed` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunRetryFailedParams".
  */
@@ -5436,6 +5718,8 @@ export interface RunRetryFailedParams {
 /**
  * What `run.seeds` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunSeeds".
  */
@@ -5449,6 +5733,8 @@ export interface RunSeeds {
 /**
  * What `run.add_seeds` answers once its stream ended: how many of the
  * seeds it took were added, and how many were not.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunSeedsAdded".
@@ -5465,6 +5751,8 @@ export interface RunSeedsAdded {
 }
 /**
  * What `run.seeds` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "RunSeedsParams".
@@ -5520,6 +5808,8 @@ export interface SampleCrawled {
 /**
  * What a sample page filter is asked about a page.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SamplePageFilterAdmitParams".
  */
@@ -5531,6 +5821,8 @@ export interface SamplePageFilterAdmitParams {
 }
 /**
  * What a sample page filter answers about a page.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SamplePageFilterAdmitResult".
@@ -5569,6 +5861,8 @@ export interface SheetCapacityExceededDetails {
 /**
  * What `sink.deliver` answers (ADR 0026).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkDeliver".
  */
@@ -5596,6 +5890,8 @@ export interface SinkDeliver {
 }
 /**
  * What `sink.deliver` takes (ADRs 0026 and 0099).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkDeliverParams".
@@ -5653,6 +5949,8 @@ export interface SinkGuaranteeUnmetDetails {
 /**
  * What `sink.list` answers (ADR 0026).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkList".
  */
@@ -5664,6 +5962,8 @@ export interface SinkList {
 }
 /**
  * One Sink in `sink.list`'s answer (ADR 0026).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkListEntry".
@@ -5702,6 +6002,8 @@ export interface SinkListEntry {
  * from, or settings over the connection's to probe and summarize every
  * configured Sink (ADRs 0026 and 0099).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkListParams".
  */
@@ -5731,6 +6033,8 @@ export interface SinkListParams {
  * batch of Records from one Dataset, carrying ADR 0008's delivery ID and run
  * epoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are
  * ignored by the receiver (ADRs 0077 and 0082).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginDeliverParams".
@@ -5782,6 +6086,8 @@ export interface SinkPluginDeliverParams {
  * One committed Record handed to a Sink Plugin or SDK handler inside
  * [`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginRecord".
  */
@@ -5815,6 +6121,8 @@ export interface SinkPluginRecord {
  * What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033
  * and 0104). Unknown fields are refused and become `sink_handler_failed`.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginDeliverResult".
  */
@@ -5835,6 +6143,8 @@ export interface SinkPluginDeliverResult {
 }
 /**
  * One Record the destination rejected inside a `sink.deliver` answer.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginRejectedRecord".
@@ -5857,6 +6167,8 @@ export interface SinkPluginRejectedRecord {
  * What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run
  * (ADRs 0026 and 0033).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginFinishParams".
  */
@@ -5878,6 +6190,8 @@ export interface SinkPluginFinishParams {
 /**
  * What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginFinishResult".
  */
@@ -5894,6 +6208,8 @@ export interface SinkPluginFinishResult {
 /**
  * What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
  * Fields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginProbeParams".
@@ -5925,6 +6241,8 @@ export interface SinkPluginProbeParams {
 /**
  * What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkPluginProbeResult".
  */
@@ -5944,6 +6262,8 @@ export interface SinkPluginProbeResult {
 /**
  * What `sink.probe` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkProbe".
  */
@@ -5960,6 +6280,8 @@ export interface SinkProbe {
 /**
  * What `sink.probe` takes: the Sink, by its name among the `sinks` the
  * settings resolve to as a crawl's Run would.
+ *
+ * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SinkProbeParams".

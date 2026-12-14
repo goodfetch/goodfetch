@@ -50,7 +50,7 @@ Every CDP command of the pinned Chromium revision (59 domains, 674 methods) is c
 | `Target.getBrowserContexts` | Handled against visible target tree | Returns only the lent Session's browserContextId. |
 | `Target.getTargetInfo` | Handled against visible target tree | Returns info only for visible targets. |
 | `Target.getTargets` | Handled against visible target tree | Filtered to the lent page, library-created pages, and their descendants. |
-| `Target.sendMessageToTarget` | Refused (`cdp_command_refused`) | Legacy message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089). |
+| `Target.sendMessageToTarget` | Refused (`cdp_command_refused`) | Nested message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089). |
 | `Target.setAutoAttach` | Handled against visible target tree | Auto-attaches only to visible targets. |
 | `Target.setDiscoverTargets` | Handled against visible target tree | Emits Target.* discovery events only for visible targets. |
 

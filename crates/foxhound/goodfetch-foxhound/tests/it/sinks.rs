@@ -244,6 +244,19 @@ fn a_replace_sink_holds_the_last_finished_runs_records_alone() {
     assert_eq!(held, expected);
 }
 
+/// A SQLite destination that accepts staging and refuses publication.
+fn refusing_swap(database: &Path) -> Connection {
+    precreate_sqlite_sink(database);
+    let destination = Connection::open(database).unwrap();
+    destination
+        .execute_batch(
+            "CREATE TRIGGER refuse_swap BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT, 'destination refused replacement'); END;",
+        )
+        .unwrap();
+    destination
+}
+
 /// A SQLite Sink can accept every staged Record and still fail when it
 /// replaces the destination at the end of the Run.
 ///
@@ -253,14 +266,7 @@ fn a_failed_replace_is_reported_even_when_every_record_was_staged() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let database = env.folder().join("sink.sqlite");
-    precreate_sqlite_sink(&database);
-    let destination = Connection::open(&database).unwrap();
-    destination
-        .execute_batch(
-            "CREATE TRIGGER refuse_swap BEFORE INSERT ON records
-             BEGIN SELECT RAISE(ABORT, 'destination refused replacement'); END;",
-        )
-        .unwrap();
+    let destination = refusing_swap(&database);
     let mut engine = crate::attached_with(&env, None, |command| {
         command.env(DESTINATION, &database);
     });
@@ -298,6 +304,60 @@ fn a_failed_replace_is_reported_even_when_every_record_was_staged() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].0, "mine");
     assert_eq!(notes[0].1, "sink_failed");
+}
+
+/// Covers: story:6-286, story:6-292
+#[rstest::rstest]
+#[case::replay("replay")]
+#[case::backfill("backfill")]
+fn manual_delivery_excludes_records_whose_swap_failed(#[case] action: &str) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let database = env.folder().join("sink.sqlite");
+    let destination = refusing_swap(&database);
+    let mut engine = crate::attached_with(&env, None, |command| {
+        command.env(DESTINATION, &database);
+    });
+    let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();
+    let (started, records) = crawl_read(
+        &mut engine,
+        &proving_ground,
+        ("past", &[json!({ "url": index, "label": "page" })]),
+        &json!({ "formats": { "markdown": true }, "follow": "none" }),
+        &json!({ "fetch": { "tier": "http" } }),
+    );
+    assert_eq!(records.len(), 1, "{started}");
+
+    let answer = engine.ask(
+        "deliver",
+        "sink.deliver",
+        &json!({
+            "run_id": "past",
+            "sink": "mine",
+            "action": { "kind": action },
+            "settings": { "sinks": { "mine": {
+                "type": "sqlite",
+                "mode": "replace",
+                "datasets": ["pages"],
+                "destination": format!("env:{DESTINATION}"),
+            } } },
+        }),
+    );
+
+    let report = engine.ask("report", "run.report", &json!({ "run_id": "past" }));
+    assert!(engine.finished());
+    let staged: i64 = destination
+        .query_row(
+            "SELECT count(*) FROM records__goodfetch_staging",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(staged, 1, "{answer}");
+    assert_eq!(rows(&database), []);
+    assert_eq!(report["result"]["sinks"][0]["status"], "failed", "{report}");
+    assert_eq!(answer["result"]["status"], "failed", "{answer}");
+    assert_eq!(answer["result"]["delivered"], 0, "{answer}");
 }
 
 /// A Sink of a `type` this engine does not deliver to yet refuses the

@@ -15,7 +15,7 @@ use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CallContext, CallError, named};
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
-    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams,
+    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams, WriteMode,
 };
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::Lifecycle;
@@ -200,8 +200,7 @@ async fn deliver_backlog(sink: Arc<Sink>, engine_owner: Arc<TaskOwner>, mut wait
 /// What one `sink.deliver` execution against a read connection produced,
 /// before persisting dead-letter and state updates to the ended run file.
 struct ActionOutput {
-    delivered: u64,
-    removed_dead_letters: Vec<DeliveryId>,
+    redelivered: Vec<DeliveryId>,
     recorded_dead_letters: Vec<DeadLetter>,
 }
 
@@ -361,10 +360,11 @@ pub(super) async fn deliver_op(
         }
     };
 
-    let should_finish = matches!(
+    let delivers_records = matches!(
         params.action,
         SinkDeliverAction::Replay | SinkDeliverAction::Backfill
-    ) && run_lifecycle == Lifecycle::Finished;
+    );
+    let should_finish = delivers_records && run_lifecycle == Lifecycle::Finished;
     let action = params.action;
     let driver_for_read = Arc::clone(&driver);
     let sink_for_read = sink_name.clone();
@@ -399,7 +399,17 @@ pub(super) async fn deliver_op(
         });
     };
 
-    let delivered = output.delivered;
+    // Replacement writes stay staged until a successful swap. Other
+    // destinations may have published part of the selection before failure.
+    let delivered = if !delivers_records {
+        u64::try_from(output.redelivered.len()).unwrap_or(u64::MAX)
+    } else if entry.mode.unwrap_or_default() == WriteMode::Replace
+        && (!should_finish || !matches!(pass.next, Next::Wait))
+    {
+        0
+    } else {
+        driver.lock().delivered_count()
+    };
     let (remaining_dead_letters, final_status) =
         persist_action_output(&context, &params.run_id, output, pass, masks).await?;
 
@@ -426,7 +436,7 @@ async fn persist_action_output(
     context
         .runs()
         .update_ended(run_id.clone(), move |connection| {
-            for id in &output.removed_dead_letters {
+            for id in &output.redelivered {
                 dead_letters::remove(connection, &sink_for_write, id)?;
             }
             for entry in output.recorded_dead_letters.iter().chain(&pass.rejected) {
@@ -467,7 +477,7 @@ fn run_action(
     action: SinkDeliverAction,
 ) -> rusqlite::Result<(Status, ActionOutput)> {
     let mut guard = driver.lock();
-    let (delivered, removed_dead_letters, recorded_dead_letters, status) = match action {
+    let (redelivered, recorded_dead_letters, status) = match action {
         SinkDeliverAction::Redeliver { delivery_id } => {
             let outcome = guard.redeliver(run_file, &delivery_id)?;
             let removed = outcome
@@ -476,38 +486,20 @@ fn run_action(
                 .into_iter()
                 .collect();
             let recorded = outcome.still_rejected.into_iter().collect();
-            (
-                u64::from(outcome.delivered),
-                removed,
-                recorded,
-                outcome.status,
-            )
+            (removed, recorded, outcome.status)
         }
         SinkDeliverAction::Recover { since } => {
             let matching = dead_letters_since(run_file, sink_name, since)?;
             let outcome = guard.retry_dead_letters(run_file, &matching)?;
-            let count = u64::try_from(outcome.delivered.len()).unwrap_or(u64::MAX);
-            (
-                count,
-                outcome.delivered,
-                outcome.still_rejected,
-                outcome.status,
-            )
+            (outcome.delivered, outcome.still_rejected, outcome.status)
         }
-        SinkDeliverAction::Replay => {
-            let status = guard.deliver(run_file)?;
-            (guard.delivered_count(), Vec::new(), Vec::new(), status)
-        }
-        SinkDeliverAction::Backfill => {
-            let status = guard.backfill(run_file)?;
-            (guard.delivered_count(), Vec::new(), Vec::new(), status)
-        }
+        SinkDeliverAction::Replay => (Vec::new(), Vec::new(), guard.deliver(run_file)?),
+        SinkDeliverAction::Backfill => (Vec::new(), Vec::new(), guard.backfill(run_file)?),
     };
     Ok((
         status,
         ActionOutput {
-            delivered,
-            removed_dead_letters,
+            redelivered,
             recorded_dead_letters,
         },
     ))

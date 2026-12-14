@@ -406,6 +406,7 @@ pub struct FilesSink<D: FileDestination> {
     clock: Clock,
     destination: D,
     buffers: BTreeMap<String, PartBuffer>,
+    published_records: u64,
     written_keys: Vec<String>,
 }
 
@@ -426,6 +427,7 @@ impl<D: FileDestination> FilesSink<D> {
             clock,
             destination,
             buffers: BTreeMap::new(),
+            published_records: 0,
             written_keys: Vec::new(),
         }
     }
@@ -492,6 +494,9 @@ impl<D: FileDestination> FilesSink<D> {
             .map_err(FilesError::Destination)?
         {
             PutOutcome::Written => {
+                self.published_records = self
+                    .published_records
+                    .saturating_add(u64::try_from(buffer.record_count).unwrap_or(u64::MAX));
                 buffer.clear_open_part();
                 buffer.next_part += 1;
                 if self.written_keys.len() >= MAX_RETAINED_WRITTEN_KEYS {
@@ -553,6 +558,10 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         self.buffers
             .get(dataset)
             .and_then(|buffer| buffer.first_number)
+    }
+
+    fn published_records(&self) -> Option<u64> {
+        Some(self.published_records)
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {

@@ -153,7 +153,8 @@ pub struct Driver<S> {
     was_behind: bool,
     /// Whether any Record was dead-lettered during this Run.
     had_rejections: bool,
-    /// How many Records were written successfully by this driver.
+    /// Records in accepted batches, including any still buffered. A
+    /// partially accepted split changes whether the next pass must probe.
     delivered_count: u64,
     /// How many deliveries landed after the destination's deduplication
     /// window elapsed (ADR 0026).
@@ -396,10 +397,13 @@ impl<S: Primitives> Driver<S> {
         self.report_status
     }
 
-    /// How many Records were written successfully by this driver.
+    /// Records written successfully, counting Files-mode Records only
+    /// once the destination has accepted their part.
     #[must_use]
     pub fn delivered_count(&self) -> u64 {
-        self.delivered_count
+        self.sink
+            .published_records()
+            .unwrap_or(self.delivered_count)
     }
 
     /// How many deliveries landed after the destination's deduplication

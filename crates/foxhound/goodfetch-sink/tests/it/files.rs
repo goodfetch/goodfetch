@@ -911,7 +911,37 @@ async fn files_mode_finish_retry_after_transient_upload_failure_preserves_stream
     assert_eq!(decoded, expected);
 }
 
-/// Covers: story:6-287, story:6-290, sink:s3
+/// A failed final part leaves the first part published, even when both
+/// came from the same batch.
+///
+/// Covers: story:6-287, story:6-292
+#[tokio::test(start_paused = true)]
+async fn delivered_count_includes_only_records_in_published_parts() {
+    let dest = MemoryFiles::new();
+    let clock = Clock::paused(std::time::UNIX_EPOCH);
+    let config = FilesConfig {
+        max_records: 2,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "exports", config, clock, dest.clone());
+    let records = run_file(&[("products", items("p", 3))]);
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["products".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(3);
+    dest.fail_put(2);
+    assert_eq!(driver.backfill(&records).unwrap(), Status::Complete);
+
+    assert!(matches!(driver.finish(), Status::Behind { .. }));
+
+    assert_eq!(dest.snapshot().len(), 1);
+    assert_eq!(driver.delivered_count(), 2);
+    clock.sleep(Duration::from_secs(5)).await;
+    assert_eq!(driver.finish(), Status::Complete);
+    assert_eq!(dest.snapshot().len(), 2);
+    assert_eq!(driver.delivered_count(), 3);
+}
+
+/// Covers: story:6-287, story:6-290
 #[tokio::test(start_paused = true)]
 async fn a_sink_recovers_only_when_the_last_part_has_been_uploaded() {
     let dest = MemoryFiles::new();

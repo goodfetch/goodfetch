@@ -719,6 +719,9 @@ impl Sink {
                 .await;
             let (next, failure_cause, pending_notes) = match delivered {
                 Ok(status) => {
+                    // Release the reader but keep the delivery turn through
+                    // finish and persistence. Otherwise a later pass could
+                    // publish its status before this one saves its outcome.
                     let Some(output) = deliver::conclude(
                         &driver,
                         &self.name,

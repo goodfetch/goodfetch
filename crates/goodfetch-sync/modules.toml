@@ -1,0 +1,4 @@
+# Which of goodfetch-sync's top-level modules may import which (ADR 0126):
+# the root re-exports from `sync` alone.
+[modules]
+sync = []

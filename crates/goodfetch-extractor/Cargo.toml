@@ -31,6 +31,7 @@ serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
 writeable.workspace = true
+goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]

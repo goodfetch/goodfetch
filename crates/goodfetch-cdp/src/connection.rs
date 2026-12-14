@@ -319,13 +319,16 @@ impl Connection {
         let (requests, receiver) = mpsc::channel(REQUESTS);
         let (left, told) = mpsc::channel(1);
         let (joining, auth_priming) = match on_interrupted {
-            Some(owner) => (
-                Arc::new(crate::sync::Mutex::owned(
-                    readers::Joining::default(),
-                    Arc::clone(&owner),
-                )),
-                Arc::new(crate::sync::Mutex::owned(BTreeSet::new(), owner)),
-            ),
+            Some(owner) => {
+                let owner = crate::sync::StateOwner::from_arc(owner);
+                (
+                    Arc::new(crate::sync::Mutex::owned(
+                        readers::Joining::default(),
+                        owner.clone(),
+                    )),
+                    Arc::new(crate::sync::Mutex::owned(BTreeSet::new(), owner)),
+                )
+            }
             None => (Shared::default(), AuthPrimingSessions::default()),
         };
         let (ended, closed) = watch::channel(false);

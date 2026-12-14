@@ -95,6 +95,27 @@ fn runtime_depending_on_a_goodfetch_crate_fails() {
     assert_eq!(outcome.code, 1);
 }
 
+/// Every crate that needs interrupted-state locks or atomics takes
+/// `goodfetch-sync`, the confinement helpers and the Proving ground included,
+/// so it depends on no Goodfetch crate itself (ADRs 0060 and 0148).
+#[test]
+fn sync_depending_on_a_goodfetch_crate_fails() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    workspace.write(
+        "crates/goodfetch-sync/Cargo.toml",
+        b"[package]\nname = \"goodfetch-sync\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\ngoodfetch-engine = { path = \"../goodfetch-engine\" }\ngoodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n\n[dev-dependencies]\ngoodfetch-dev-workspace-hack = { path = \"../goodfetch-dev-workspace-hack\" }\n",
+    );
+    workspace.write("crates/goodfetch-sync/src/lib.rs", b"");
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("sync-depends-on-goodfetch", "goodfetch-sync")]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
 /// Covers: story:2-42
 #[rstest]
 #[case::engine("proving-ground-depends-on-engine.toml")]

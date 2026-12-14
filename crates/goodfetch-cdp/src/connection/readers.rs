@@ -491,7 +491,7 @@ impl Handing {
     /// The handing of the events the connection whose joining list is
     /// `numbered` numbers, and its handout.
     pub(super) fn new(numbered: &Shared) -> (Handout, Self) {
-        let joining = match numbered.owner_hook() {
+        let joining = match numbered.owner() {
             Some(owner) => Arc::new(Mutex::owned(Joining::default(), owner)),
             None => Shared::default(),
         };

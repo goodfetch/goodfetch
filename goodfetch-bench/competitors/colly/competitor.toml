@@ -1,0 +1,71 @@
+name = "colly"
+display_name = "Colly"
+ecosystem = "go"
+tier = "full"
+version = "2.3.0"
+lockfile = "go.sum"
+license = "Apache-2.0"
+homepage = "https://go-colly.org"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["go", "build", "-C", "{dir}", "-o", "{target_dir}/competitors/colly/colly-adapter{exe_suffix}", "."]
+
+[run_cmd]
+default = ["{target_dir}/competitors/colly/colly-adapter{exe_suffix}"]
+
+[profiles.base_default]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Colly v2.3.0 async Collector with native defaults and Go stdlib HTTP transport."
+
+[profiles.base_matched]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Colly v2.3.0 async Collector with matched parallelism and robots.txt policy."
+
+[profiles.peak_default]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Colly v2.3.0 async Collector with native defaults."
+
+[profiles.peak_matched]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Colly v2.3.0 async Collector tuned for matched guarantees."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Colly is a Go HTTP crawler without an embedded JavaScript browser engine."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Colly does not drive a browser for single-page CDP automation."

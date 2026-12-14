@@ -58,6 +58,10 @@ guarantees = ["executes-java-script"]
 supported = true
 guarantees = ["executes-java-script"]
 
+[scenarios.w8-antibot]
+supported = true
+guarantees = ["executes-java-script"]
+
 [scenarios.raw]
 supported = false
 not_supported_reason = "Collie drives one browser page at a time; multi-page HTTP crawling belongs to Foxhound."

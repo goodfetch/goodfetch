@@ -1102,6 +1102,7 @@ pub fn certify_headroom_with_backend_and_telemetry(
             workers: Some(pg_workers),
             benchmark_observations: true,
             pinned_cores: pg_cores.clone(),
+            online_config: None,
         },
         None,
         &net_caps,

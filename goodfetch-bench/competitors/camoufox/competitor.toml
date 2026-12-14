@@ -1,0 +1,63 @@
+name = "camoufox"
+display_name = "Camoufox"
+ecosystem = "python"
+tier = "full"
+version = "0.5.9"
+lockfile = "uv.lock"
+license = "MIT"
+homepage = "https://camoufox.com/python"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Camoufox 0.5.9 Firefox-based anti-detect browser runtime with native defaults (Firefox engine; Chromium CHROME_BIN parity does not apply)."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Camoufox 0.5.9 Firefox-based anti-detect browser runtime with matched viewport and Proving ground proxy resolution."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Camoufox 0.5.9 Firefox-based anti-detect browser runtime with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Camoufox 0.5.9 Firefox-based anti-detect browser runtime tuned for matched guarantees."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.w8-antibot]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Camoufox is a Firefox-based anti-detect browser runtime, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Camoufox has no built-in multi-domain crawler frontier or robots.txt engine."

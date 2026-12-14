@@ -1,0 +1,11 @@
+[project]
+name = "goodfetch-bench-camoufox-runtime"
+version = "0.0.0"
+description = "Isolated Camoufox runtime for Layer 3 goodfetch-bench/competitors/camoufox (spec #4667, ticket #4671)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "camoufox==0.5.9",
+]
+
+[tool.uv]
+package = false

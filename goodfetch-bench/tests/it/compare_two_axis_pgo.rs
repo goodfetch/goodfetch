@@ -670,6 +670,7 @@ fn synthetic_collie_trial_with_axes(
         rendered_lifetime: None,
         action_witness: Some(action_witness),
         provenance: None,
+        antibot_w8: None,
     }
 }
 
@@ -1629,6 +1630,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         std::fs::write(
             out_path,
@@ -1745,6 +1747,7 @@ fn make_stub_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         base_bin: None,
         peak_bin: None,
         registry_dir: Some(registry.to_path_buf()),

@@ -1,0 +1,4 @@
+# Isolated pnpm workspace for the playwright-mcp and playwright-cli competitor
+# adapters (spec #4667, ticket #4671) so their dependencies never enter the
+# workspace `pnpm-lock.yaml`.
+packages: []

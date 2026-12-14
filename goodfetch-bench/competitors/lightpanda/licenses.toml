@@ -1,0 +1,11 @@
+# License manifest for the container-only Lightpanda comparator scaffold
+# (`docker.io/lightpanda/browser`, version 1.0.9-rc1.13186+ef4003498,
+# digest sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b,
+# license: AGPL-3.0-only; spec #4667, ticket #4672, ADR 0018).
+#
+# Strict container-only isolation (ADR 0018, owner decision D4):
+# - Runs strictly as an unmodified upstream OCI container over loopback HTTP/CDP.
+# - The host adapter uses Python stdlib only (`lockfile = "stdlib"`).
+# - Zero Lightpanda code, crates, or packages enter Cargo.lock, pnpm-lock.yaml, or uv.lock.
+
+package = []

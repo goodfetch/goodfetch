@@ -1,0 +1,12 @@
+# License manifest for the container-only Webclaw comparator scaffold
+# (`ghcr.io/0xmassi/webclaw:v0.7.7`, license: AGPL-3.0; spec #4667, ticket #4744, ADR 0018).
+#
+# Strict container-only isolation (ADR 0018, owner decision D4):
+# - Executed strictly inside an isolated OCI container from the unmodified pinned upstream image:
+#   `ghcr.io/0xmassi/webclaw@sha256:2bd590231c86ad8b2e804e4c3f1259e2aa670799ece6c8f059d390f616ebfb0c`.
+# - Driven strictly over loopback HTTP (`POST /v1/scrape`) using Python stdlib only (`lockfile = "stdlib"`).
+# - Hosted-only features (`api.webclaw.io`: JS render, anti-bot, async jobs, multi-tenant) are
+#   marked unavailable to local comparison in `competitor.toml`.
+# - Zero Webclaw crates or packages enter Cargo.lock, pnpm-lock.yaml, or uv.lock.
+
+package = []

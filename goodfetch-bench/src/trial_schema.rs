@@ -334,6 +334,11 @@ pub struct Layer3TrialRecord {
     /// default-pacing provenance (`#4790`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<TrialProvenance>,
+    /// Structured Level 3 anti-bot `W8` trial evidence (Fingerprint method,
+    /// engine, Access mode, build age, and factual Rung 1/2 outcomes; `#4675`,
+    /// ADR 0035, ADR 0150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antibot_w8: Option<crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic

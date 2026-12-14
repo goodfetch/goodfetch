@@ -1,0 +1,14 @@
+# License manifest for the container-only Firecrawl Local comparator scaffold
+# (`firecrawl-local` v0.1.1 from crates.io, `apps/local` standalone zero-DB Rust binary,
+# explicitly distinct from the full self-hosted multi-service `firecrawl` stack in #4744;
+# license: AGPL-3.0; spec #4667, ticket #4672, ADR 0018).
+#
+# Strict container-only isolation (ADR 0018, owner decision D4):
+# - Built and executed strictly inside an isolated OCI container via Containerfile
+#   (pinned `docker.io/library/rust@sha256:458b145eb2406e832adc9c9536d487c5d264401a4ce63adbeced3fe91292616c`
+#   and `docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`).
+# - Driven strictly over loopback HTTP (`POST /v2/scrape`) using Python stdlib only (`lockfile = "stdlib"`).
+# - `FIRECRAWL_CLOUD=off` disables all cloud hand-off, search, and Alexandria endpoints.
+# - Zero Firecrawl crates or packages enter Cargo.lock, pnpm-lock.yaml, or uv.lock.
+
+package = []

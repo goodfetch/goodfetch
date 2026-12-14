@@ -19,7 +19,9 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::{INSTALL_FILE, InstallDatabase};
 use crate::run_state::tests::{ITEMS, insert, items};
-use crate::run_state::{Durability, RunState, RunStateOptions, Syncing, open_reader};
+use crate::run_state::{
+    Durability, RunState, RunStateError, RunStateOptions, Syncing, open_reader,
+};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
 /// An install database in the test's folder, whose run folders are under
@@ -206,7 +208,11 @@ fn a_second_install_database_on_the_same_run_folders_is_refused() {
         &RunStateOptions::default(),
     );
 
-    assert!(second.is_err());
+    assert!(matches!(
+        second,
+        Err(RunStateError::AlreadyServedInProcess { path, runs })
+            if path == env.folder().join(INSTALL_FILE) && runs == env.folder().join("runs")
+    ));
 }
 
 /// A path outside the install database's run folders does not open

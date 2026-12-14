@@ -20,7 +20,7 @@ use goodfetch_crawl::partition::{
 use goodfetch_dataset::Query;
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
-use goodfetch_engine::run_state::{RunStateOptions, run_row};
+use goodfetch_engine::run_state::{RunStateError, RunStateOptions, run_row};
 use goodfetch_engine::runs::{Writer, test_writer};
 use goodfetch_engine::sync::StaticMutex;
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
@@ -146,17 +146,11 @@ enum ScopedInstall {
 fn open_install_scoped(install_path: &Path, runs_dir: &Path) -> ScopedInstall {
     match InstallDatabase::open(install_path, runs_dir, &RunStateOptions::default()) {
         Ok(install) => ScopedInstall::Opened(install),
-        Err(error) => {
-            let msg = error.to_string();
-            if msg.contains("another install database of this process serves") {
-                ScopedInstall::AlreadyRegistered
-            } else {
-                ScopedInstall::Failed(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                    Some(msg),
-                ))
-            }
-        }
+        Err(RunStateError::AlreadyServedInProcess { .. }) => ScopedInstall::AlreadyRegistered,
+        Err(error) => ScopedInstall::Failed(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(error.to_string()),
+        )),
     }
 }
 

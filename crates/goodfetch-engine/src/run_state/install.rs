@@ -91,9 +91,9 @@ impl InstallDatabase {
     ///
     /// # Errors
     ///
-    /// `Sqlite` when it cannot be opened, or another install database of
-    /// this process already serves `runs`; `Format` when it is of a format
-    /// this engine cannot read.
+    /// `Sqlite` when it cannot be opened, `AlreadyServedInProcess` when
+    /// another install database in this process serves `runs`, or `Format`
+    /// when this engine cannot read its format.
     pub fn open(
         path: &Path,
         runs: &Path,
@@ -116,12 +116,9 @@ impl InstallDatabase {
         });
         let mut installs = installs().lock();
         if installs.contains_key(runs) {
-            return Err(RunStateError::Sqlite {
+            return Err(RunStateError::AlreadyServedInProcess {
                 path: path.to_owned(),
-                message: format!(
-                    "another install database of this process serves `{}`",
-                    runs.display()
-                ),
+                runs: runs.to_owned(),
             });
         }
         installs.insert(runs.to_owned(), Arc::clone(&install));

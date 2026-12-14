@@ -39,7 +39,7 @@ fn real_bench_cli_bin() -> &'static Path {
         if let Some(existing) = candidates().into_iter().find(|path| path.is_file()) {
             return existing;
         }
-        let status = std::process::Command::new(env!("CARGO"))
+        let status = goodfetch_test_support::child_cargo::command(env!("CARGO"))
             .args(["build", "--quiet", "--manifest-path"])
             .arg(repo_root().join("Cargo.toml"))
             .args(["-p", "goodfetch-bench", "--bin", "goodfetch-bench"])

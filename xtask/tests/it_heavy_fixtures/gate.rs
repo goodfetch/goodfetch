@@ -4572,7 +4572,7 @@ exec "$real_git" "$@"
 
 #[cfg(unix)]
 fn write_real_workspace_dep_info(repo_root: &Path, target_dir: &Path) {
-    let meta = std::process::Command::new("cargo")
+    let meta = goodfetch_test_support::child_cargo::command("cargo")
         .current_dir(repo_root)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()

@@ -924,6 +924,14 @@ pub(crate) fn checks_for_profile_scoped(
             Scrubbed,
             &["container-rm"],
         ),
+        xtask(
+            "xtask-child-cargo",
+            &[All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["child-cargo"],
+        ),
     ];
 
     Ok(all_checks

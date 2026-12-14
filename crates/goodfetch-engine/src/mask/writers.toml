@@ -443,6 +443,11 @@ count = 1
 how = "holds no value: Sessions' settings, Secret settings by reference"
 
 [[writer]]
+path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
+count = 1
+how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
+
+[[writer]]
 path = "crates/goodfetch-schedule/src/store.rs"
 count = 2
 how = "holds no value: the store's identity and each Schedule's target, trigger, time zone, state, creator and creation time"

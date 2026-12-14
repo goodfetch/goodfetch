@@ -399,6 +399,7 @@ fn remove_ended_domain_state_rejects_epoch_mismatch() {
 
 enum FakeHandoffOutcome {
     Acked,
+    ActivationRefused,
     Unacked,
     Error(&'static str),
 }
@@ -412,12 +413,14 @@ struct FakeAdoptPeer {
     live_members: Vec<String>,
     archived: Mutex<Vec<ArchivedPartition>>,
     current_map: Mutex<PartitionMap>,
+    reroutes: Mutex<Vec<Value>>,
 }
 
 impl FakeAdoptPeer {
     fn new(new_map: PartitionMap, outcomes: BTreeMap<String, FakeHandoffOutcome>) -> Self {
         Self {
             current_map: Mutex::new(new_map.clone()),
+            reroutes: Mutex::new(Vec::new()),
             new_map,
             outcomes,
             member_outcomes: BTreeMap::new(),
@@ -433,6 +436,7 @@ impl FakeAdoptPeer {
     ) -> Self {
         Self {
             current_map: Mutex::new(new_map.clone()),
+            reroutes: Mutex::new(Vec::new()),
             new_map,
             outcomes: BTreeMap::new(),
             member_outcomes,
@@ -462,6 +466,7 @@ impl AdoptPeerClient for FakeAdoptPeer {
             return Box::pin(async { Ok(json!({ "ok": true })) });
         }
         if extension_method == PEER_REROUTE_ADOPTED_DOMAIN {
+            self.reroutes.lock().unwrap().push(payload.clone());
             let req: RerouteAdoptedDomainRequest = serde_json::from_value(payload).unwrap();
             let mut guard = self.current_map.lock().unwrap();
             let chosen = guard
@@ -508,7 +513,12 @@ impl AdoptPeerClient for FakeAdoptPeer {
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
         if extension_method == PEER_ACTIVATE_DOMAIN {
-            return Box::pin(async { Ok(json!({ "ok": true })) });
+            let domain = payload["domain_key"].as_str().unwrap();
+            let activated = !matches!(
+                self.outcomes.get(domain),
+                Some(FakeHandoffOutcome::ActivationRefused)
+            );
+            return Box::pin(async move { Ok(json!({ "ok": true, "activated": activated })) });
         }
         assert_eq!(extension_method, PEER_HANDOFF_DOMAIN);
         let req: HandoffDomainRequest = serde_json::from_value(payload).unwrap();
@@ -517,14 +527,16 @@ impl AdoptPeerClient for FakeAdoptPeer {
             .get(&(member, req.snapshot.domain_key.clone()))
             .or_else(|| self.outcomes.get(&req.snapshot.domain_key));
         let response = match outcome {
-            Some(FakeHandoffOutcome::Acked) => Ok(serde_json::to_value(HandoffDomainResponse {
-                acked: true,
-                map_epoch: req.map_epoch,
-                installed: req.snapshot.pending.len(),
-                already_activated: false,
-                already_acked: false,
-            })
-            .unwrap()),
+            Some(FakeHandoffOutcome::Acked | FakeHandoffOutcome::ActivationRefused) => {
+                Ok(serde_json::to_value(HandoffDomainResponse {
+                    acked: true,
+                    map_epoch: req.map_epoch,
+                    installed: req.snapshot.pending.len(),
+                    already_activated: false,
+                    already_acked: false,
+                })
+                .unwrap())
+            }
             Some(FakeHandoffOutcome::Unacked) => Ok(serde_json::to_value(HandoffDomainResponse {
                 acked: false,
                 map_epoch: req.map_epoch,
@@ -663,25 +675,32 @@ async fn partition_adopt_hook_partial_unacked_preserves_unacked_domain_and_popul
     );
 }
 
+#[rstest::rstest]
+#[case::rpc_failure(FakeHandoffOutcome::Error("injected peer failure"))]
+#[case::activation_refused(FakeHandoffOutcome::ActivationRefused)]
 #[tokio::test]
-async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_error() {
+async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_error(
+    #[case] failure: FakeHandoffOutcome,
+) {
     let (_env, folder, new_map) =
         create_kept_partition_folder("kept-mid-err", "alpha.test", "beta.test");
-    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer::new(
+    let peer = Arc::new(FakeAdoptPeer::new(
         new_map,
         BTreeMap::from([
             ("alpha.test".to_owned(), FakeHandoffOutcome::Acked),
-            (
-                "beta.test".to_owned(),
-                FakeHandoffOutcome::Error("injected peer failure"),
-            ),
+            ("beta.test".to_owned(), failure),
         ]),
     ));
 
     let err = PartitionAdoptHook
-        .try_adopt_folder(folder.clone(), Some("member-a".to_owned()), peer)
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
         .await
         .unwrap_err();
+    assert!(peer.reroutes.lock().unwrap().is_empty());
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
 
     let conn = Connection::open_with_flags(
@@ -845,6 +864,40 @@ async fn adopt_recovers_wal_includes_visited_only_and_is_idempotent() {
     assert!(
         matches!(second, AdoptHookOutcome::Handled { ref adopted, ref skipped } if adopted.is_empty() && skipped == &vec!["adopt-visited-crawl-p1".to_owned()]),
         "repeat adopt must be idempotent for visited-only domains: {second:?}"
+    );
+}
+
+#[test]
+fn adoption_preserves_declared_keys_for_redirected_pending_and_leased_requests() {
+    let (_env, folder, _) =
+        create_kept_partition_folder("kept-redirects", "alpha.test", "beta.test");
+    Connection::open(folder.join(RUN_FILE))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO visited (identity, crawl_request) VALUES
+             ('key:first', 'w1'), ('GET https://alpha.test/a', 'w1'),
+             ('GET https://alpha.test/b', 'w2'), ('key:second', 'w2'),
+             ('GET https://beta.test/c', 'w4');",
+        )
+        .unwrap();
+
+    let export = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .unwrap()
+        .unwrap();
+
+    let keys: BTreeMap<_, _> = export
+        .snapshots
+        .iter()
+        .flat_map(|snapshot| &snapshot.pending)
+        .map(|item| (item.url.as_str(), item.key.as_deref()))
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeMap::from([
+            ("https://alpha.test/1", Some("first")),
+            ("https://alpha.test/2", Some("second")),
+            ("https://beta.test/1", None),
+        ])
     );
 }
 
@@ -1347,6 +1400,9 @@ async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partiti
         )
         .await
         .expect("rerouted adopt succeeds");
+    let reroutes = peer.reroutes.lock().unwrap();
+    assert_eq!(reroutes.len(), 1);
+    assert_eq!(reroutes[0]["from_member"], "member-a");
     let AdoptHookOutcome::Handled { adopted, skipped } = outcome else {
         panic!("expected Handled outcome, got {outcome:?}");
     };

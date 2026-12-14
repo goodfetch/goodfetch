@@ -153,7 +153,8 @@ pub struct Driver<S> {
     was_behind: bool,
     /// Whether any Record was dead-lettered during this Run.
     had_rejections: bool,
-    /// How many Records were written successfully by this driver.
+    /// Records in accepted batches, including any still buffered. A
+    /// partially accepted split changes whether the next pass must probe.
     delivered_count: u64,
     /// How many deliveries landed after the destination's deduplication
     /// window elapsed (ADR 0026).
@@ -396,10 +397,13 @@ impl<S: Primitives> Driver<S> {
         self.report_status
     }
 
-    /// How many Records were written successfully by this driver.
+    /// Records written successfully, counting Files-mode Records only
+    /// once the destination has accepted their part.
     #[must_use]
     pub fn delivered_count(&self) -> u64 {
-        self.delivered_count
+        self.sink
+            .published_records()
+            .unwrap_or(self.delivered_count)
     }
 
     /// How many deliveries landed after the destination's deduplication
@@ -549,7 +553,27 @@ impl<S: Primitives> Driver<S> {
         delivered: BTreeMap<String, u64>,
         rejected_before: usize,
     ) -> Status {
+        let status = self.accept_records(delivered, rejected_before);
+        self.record_success();
+        status
+    }
+
+    fn accept_records(
+        &mut self,
+        delivered: BTreeMap<String, u64>,
+        rejected_before: usize,
+    ) -> Status {
         self.delivered = Some(delivered);
+        let had_rejections_now = self.dead_letters.len() > rejected_before;
+        self.had_rejections |= had_rejections_now;
+        if had_rejections_now {
+            Status::CompleteWithRejections
+        } else {
+            Status::Complete
+        }
+    }
+
+    fn record_success(&mut self) {
         self.retry_state.clear();
         self.next_retry_at = None;
         if self.was_paused || self.was_behind {
@@ -563,18 +587,11 @@ impl<S: Primitives> Driver<S> {
                 occurred_at: self.clock.wall(),
             });
         }
-        let had_rejections_now = self.dead_letters.len() > rejected_before;
-        self.had_rejections |= had_rejections_now;
         self.report_status = if self.had_rejections {
             SinkStatus::CompleteWithRejections
         } else {
             SinkStatus::Complete
         };
-        if had_rejections_now {
-            Status::CompleteWithRejections
-        } else {
-            Status::Complete
-        }
     }
 
     /// Delivers the Records `run_file` has committed past those the
@@ -588,6 +605,16 @@ impl<S: Primitives> Driver<S> {
     ///
     /// The run file's, when its Records cannot be read.
     pub fn deliver(&mut self, run_file: &Connection) -> rusqlite::Result<Status> {
+        self.deliver_pass(run_file, false)
+    }
+
+    /// A finished Run flushes every open part in `finish` after closing the
+    /// read transaction. Keep its cursor and failure streak until then.
+    pub(super) fn deliver_pass(
+        &mut self,
+        run_file: &Connection,
+        finished: bool,
+    ) -> rusqlite::Result<Status> {
         let mut delivered = match self.begin_delivery_pass() {
             Ok(delivered) => delivered,
             Err(early) => return Ok(early),
@@ -622,6 +649,9 @@ impl<S: Primitives> Driver<S> {
                 }
                 return Ok(early);
             }
+        }
+        if finished {
+            return Ok(self.accept_records(delivered, rejected_before));
         }
         match self.sink.flush_expired(&self.run) {
             Ok(Written::Delivered) => {}
@@ -969,7 +999,10 @@ impl<S: Primitives> Driver<S> {
     /// in (ADR 0026).
     pub fn finish(&mut self) -> Status {
         match self.sink.finish(&self.run) {
-            Ok(Written::Delivered) => Status::Complete,
+            Ok(Written::Delivered) => {
+                self.record_success();
+                Status::Complete
+            }
             Ok(Written::Superseded { run_epoch }) => Status::Superseded { run_epoch },
             Err(error) => self.failed(error),
         }

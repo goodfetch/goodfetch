@@ -139,13 +139,30 @@ pub(crate) fn mark_draining_out_domain(
     if !has_partition_domain_state_table(connection)? {
         return Ok(());
     }
-    connection
-        .prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, 'true')
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-        )?
-        .execute((domain_key, DRAINING_OUT_DOMAIN_STATE_AREA))?;
+    mark_domain_fences(connection, [domain_key], DRAINING_OUT_DOMAIN_STATE_AREA)
+}
+
+/// Persist the receiver fence both at map publication and at snapshot install.
+pub(crate) fn mark_held_incoming_domains<'a>(
+    connection: &Connection,
+    domains: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<()> {
+    mark_domain_fences(connection, domains, HELD_INCOMING_DOMAIN_STATE_AREA)
+}
+
+fn mark_domain_fences<'a>(
+    connection: &Connection,
+    domains: impl IntoIterator<Item = &'a str>,
+    area: &str,
+) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO partition_domain_state (domain_key, area, state_json)
+         VALUES (?1, ?2, 'true')
+         ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+    )?;
+    for domain in domains {
+        statement.execute((domain, area))?;
+    }
     Ok(())
 }
 
@@ -270,10 +287,20 @@ pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Re
         .collect()
 }
 
+fn read_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<HttpMethod> {
+    HttpMethod::parse(&row.get::<_, String>(column)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 struct PendingWorkItemFallback {
     id: String,
     url: String,
-    method: String,
+    method: HttpMethod,
     body: Option<Vec<u8>>,
     label: String,
 }
@@ -371,7 +398,7 @@ fn find_seen_pending_ids(
                 fallback_rows.push(PendingWorkItemFallback {
                     id,
                     url: row.get(1)?,
-                    method: row.get(2)?,
+                    method: read_http_method(row, 2)?,
                     body: row.get(3)?,
                     label: row.get(4)?,
                 });
@@ -384,7 +411,6 @@ fn find_seen_pending_ids(
         let Ok(parsed_url) = goodfetch_frontier::Url::parse(&row.url) else {
             continue;
         };
-        let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
         let keep_frag = resolve_keeps_fragment(
             connection,
             keeps_fragment,
@@ -394,7 +420,7 @@ fn find_seen_pending_ids(
         let computed = goodfetch_frontier::canonical_identity(
             &parsed_url,
             goodfetch_frontier::Declared {
-                method: &method,
+                method: &row.method,
                 body: row.body.as_deref(),
                 key: None,
                 keeps_fragment: keep_frag,
@@ -424,7 +450,8 @@ fn find_seen_pending_ids(
 ///
 /// # Errors
 ///
-/// SQLite errors while querying or deleting rows.
+/// SQLite errors while querying or deleting rows, including invalid methods
+/// when reconstructing a missing identity.
 pub fn purge_seen_pending_work_items(
     connection: &Connection,
     domain_key: &str,
@@ -506,6 +533,137 @@ pub struct DomainHandoffSnapshot {
     /// persisted in `partition_domain_state`.
     #[serde(default)]
     pub domain_state: BTreeMap<String, Value>,
+}
+
+struct PendingHandoffRow {
+    id: String,
+    url: String,
+    method: HttpMethod,
+    body: Option<Vec<u8>>,
+    label: String,
+    depth: u32,
+    priority: i64,
+    forefront: Option<i64>,
+    visited_identity: Option<String>,
+}
+
+/// Which work and tables are available when exporting a domain.
+#[derive(Clone, Copy, Debug)]
+pub enum HandoffSource {
+    /// A live Partition drains leases before export. Attached state is optional.
+    Live { has_state_table: bool },
+    /// A departed Partition cannot return leases. Adopt them as pending work.
+    Kept { has_payloads: bool },
+}
+
+/// Reads pending requests, seen fingerprints and attached state in one domain.
+/// The caller holds the snapshot transaction. A redirected request may have
+/// several visited identities. Only the declared key belongs on its retry.
+///
+/// # Errors
+///
+/// Returns a database error for unreadable rows, invalid HTTP methods,
+/// out-of-range depths or invalid attached JSON.
+pub fn read_domain_handoff_snapshot(
+    connection: &Connection,
+    domain_key: &str,
+    source: HandoffSource,
+) -> rusqlite::Result<DomainHandoffSnapshot> {
+    let (include_leased, has_payloads, has_state_table) = match source {
+        HandoffSource::Live { has_state_table } => (false, true, has_state_table),
+        HandoffSource::Kept { has_payloads } => (true, has_payloads, true),
+    };
+    let pending_rows: Vec<PendingHandoffRow> = connection
+        .prepare_cached(
+            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+                    (SELECT v.identity FROM visited AS v
+                     WHERE v.crawl_request = w.id
+                       AND v.identity >= 'key:' AND v.identity < 'key;'
+                     LIMIT 1)
+             FROM work_items AS w
+             WHERE w.domain_key = ?1 AND (w.status = 'pending' OR (?2 AND w.status = 'leased'))
+             ORDER BY w.position",
+        )?
+        .query_map((domain_key, include_leased), |row| {
+            Ok(PendingHandoffRow {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                method: read_http_method(row, 2)?,
+                body: row.get(3)?,
+                label: row.get(4)?,
+                depth: row.get(5)?,
+                priority: row.get(6)?,
+                forefront: row.get(7)?,
+                visited_identity: row.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut pending = Vec::with_capacity(pending_rows.len());
+    for row in pending_rows {
+        let payload = if has_payloads {
+            goodfetch_frontier::payload::of_request(connection, &row.id)?
+        } else {
+            None
+        };
+        let body = row.body.map(HttpBody::new);
+        let key = row
+            .visited_identity
+            .as_deref()
+            .and_then(goodfetch_frontier::declared_key_of)
+            .map(str::to_owned);
+        pending.push(DomainHandoffItem {
+            url: row.url,
+            label: row.label,
+            payload,
+            method: row.method,
+            body,
+            key,
+            priority: row.priority,
+            forefront: row.forefront.is_some(),
+            depth: row.depth,
+            domain_key: domain_key.to_owned(),
+        });
+    }
+
+    let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
+    let domain_state = read_domain_attached_state(connection, domain_key, has_state_table)?;
+
+    Ok(DomainHandoffSnapshot {
+        domain_key: domain_key.to_owned(),
+        pending,
+        seen_fingerprints: seen.into_iter().collect(),
+        domain_state,
+    })
+}
+
+fn read_domain_attached_state(
+    connection: &Connection,
+    domain_key: &str,
+    has_state_table: bool,
+) -> rusqlite::Result<BTreeMap<String, Value>> {
+    let mut domain_state = BTreeMap::new();
+    if !has_state_table {
+        return Ok(domain_state);
+    }
+    let rows: Vec<(String, String)> = connection
+        .prepare_cached(
+            "SELECT area, state_json FROM partition_domain_state
+             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (area, json_str) in rows {
+        let value = serde_json::from_str(&json_str).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("invalid partition_domain_state.state_json for domain `{domain_key}` area `{area}`: {error}").into(),
+            )
+        })?;
+        domain_state.insert(area, value);
+    }
+    Ok(domain_state)
 }
 
 /// One discovered URL routed to a remote Partition during Run-state admission.

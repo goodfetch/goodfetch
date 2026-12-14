@@ -219,7 +219,6 @@ impl Index {
 }
 
 /// The pages a Session holds, by ID, until it ends.
-#[derive(Default)]
 pub(super) struct HeldPages {
     held: crate::sync::Mutex<Held>,
     /// Whether this Session holds a login for ADR 0006's built-in detector

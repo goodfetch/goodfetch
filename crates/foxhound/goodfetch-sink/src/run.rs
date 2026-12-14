@@ -48,7 +48,7 @@ use tokio::sync::{OnceCell, watch};
 
 use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::dead_letters;
-use crate::driver::{Driver, RetryOutcome, Status};
+use crate::driver::{Driver, RetryOutcome};
 use crate::guarantee;
 use crate::plugin_sink::SinkAccounts;
 use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
@@ -442,21 +442,11 @@ impl Delivery {
             tracing::warn!(%error, "the run file's last batch did not commit before the Sinks' last delivery");
         }
         for sink in &self.sinks {
-            if sink.stopped.send_replace(true) {
-                continue;
-            }
-            let next = match sink.pending_retry().await {
-                Some(wait) => Next::Retry(wait),
-                None => sink.deliver().await,
-            };
-            match next {
-                Next::Wait if finished => sink.finish().await,
-                Next::Retry(wait) if finished => {
-                    if let Some(engine_owner) = &self.daemon {
-                        deliver::spawn_backlog(Arc::clone(sink), engine_owner, wait, finished);
-                    }
-                }
-                Next::Wait | Next::Retry(_) | Next::Stop => {}
+            if let Next::Retry(wait) = sink.deliver(Pass::Last { finished }).await
+                && finished
+                && let Some(engine_owner) = &self.daemon
+            {
+                deliver::spawn_backlog(Arc::clone(sink), engine_owner, wait);
             }
         }
         for sink in &self.sinks {
@@ -543,6 +533,13 @@ enum ProbeError {
     Failed { cause: String, is_auth: bool },
 }
 
+/// Only the last pass stops the commit listener. An interrupted Run must
+/// leave staged replacements unpublished.
+enum Pass {
+    Live,
+    Last { finished: bool },
+}
+
 /// What a Sink's delivery does after an attempt.
 enum Next {
     /// Waits for the run file's next commit.
@@ -560,14 +557,6 @@ impl Sink {
             self.stop_requested
                 .send_replace(Some(format!("Sink `{}` failed: {cause}", self.name)));
         }
-    }
-
-    /// Waits for any in-flight delivery pass, then returns the remaining retry
-    /// wait if the driver is already scheduled for a future retry.
-    async fn pending_retry(&self) -> Option<Duration> {
-        let _turn = self.delivering.lock().await;
-        let driver = self.driver.get()?.as_ref().ok()?;
-        driver.lock().pending_retry()
     }
 
     /// Probes its destination, opening it first: the class it proves, or
@@ -608,6 +597,9 @@ impl Sink {
     async fn reprobe(&self) -> bool {
         let failure_cause = {
             let _turn = self.delivering.lock().await;
+            if *self.stopped.borrow() {
+                return false;
+            }
             let probed = self.reprobe_destination().await;
             let required = guarantee::require(self.minimum, &self.name, probed.clone());
             if required.is_ok() && probed.is_ok() {
@@ -655,13 +647,32 @@ impl Sink {
         false
     }
 
+    /// Stop the commit listener while holding the delivery turn. Preserve
+    /// any retry scheduled by the preceding pass for the Daemon.
+    fn stop_listener(&self) -> Option<Duration> {
+        self.stopped.send_replace(true);
+        let driver = self.driver.get()?.as_ref().ok()?;
+        driver.lock().pending_retry()
+    }
+
     /// Delivers what the run file has committed and says what follows.
     /// On the first delivery pass, retries any dead letters stored for this
     /// Sink in this Run or in earlier ended Runs (ADR 0026). Notification
     /// channel delivery is spawned asynchronously outside `self.delivering`.
-    async fn deliver(&self) -> Next {
+    async fn deliver(&self, pass: Pass) -> Next {
         let (next, failure_cause, pending_notes) = {
             let turn = self.delivering.lock().await;
+            // Serialize the stop with any in-flight delivery or reprobe. No
+            // queued commit may publish over the last pass or its retries.
+            if *self.stopped.borrow() {
+                return Next::Stop;
+            }
+            if matches!(pass, Pass::Last { .. })
+                && let Some(wait) = self.stop_listener()
+            {
+                return Next::Retry(wait);
+            }
+            let finished = matches!(pass, Pass::Last { finished: true });
             let driver = match self.driver().await {
                 Ok(driver) => driver,
                 Err(error) => {
@@ -702,44 +713,37 @@ impl Sink {
                 .get_or_init(|| self.retry_dead_letters(&driver))
                 .await;
             let driver_for_read = Arc::clone(&driver);
-            let sink_name = self.name.clone();
             let delivered = self
                 .state
-                .read(move |run_file| deliver::deliver_pass(&driver_for_read, &sink_name, run_file))
+                .read(move |run_file| driver_for_read.lock().deliver_pass(run_file, finished))
                 .await;
             let (next, failure_cause, pending_notes) = match delivered {
-                Ok(deliver::PassOutput {
-                    status,
-                    rejected,
-                    notifications,
-                    state_row,
-                    acknowledged,
-                }) => {
-                    let persisted = self
-                        .persist_state(state_row, rejected, notifications, acknowledged, false)
-                        .await;
-                    let (next, failure_cause) = match status {
-                        Status::Complete | Status::CompleteWithRejections => (Next::Wait, None),
-                        Status::Behind {
-                            failure, retry_in, ..
-                        } => {
-                            tracing::info!(sink = %self.name, %failure, ?retry_in, "a Sink's delivery failed and is retried");
-                            (Next::Retry(retry_in), None)
-                        }
-                        Status::Paused { reason, failure } => {
-                            tracing::warn!(sink = %self.name, ?reason, %failure, "a Sink was paused");
-                            (Next::Stop, Some(failure.to_string()))
-                        }
-                        Status::Failed(failure) => {
-                            tracing::warn!(sink = %self.name, %failure, "a Sink failed: it delivers nothing more");
-                            (Next::Stop, Some(failure.to_string()))
-                        }
-                        Status::Superseded { run_epoch } => {
-                            tracing::info!(sink = %self.name, run_epoch, "a later copy of the Run delivers to this Sink: this copy stops");
-                            (Next::Stop, None)
-                        }
+                Ok(status) => {
+                    // Release the reader but keep the delivery turn through
+                    // finish and persistence. Otherwise a later pass could
+                    // publish its status before this one saves its outcome.
+                    let Some(output) = deliver::conclude(
+                        &driver,
+                        &self.name,
+                        status,
+                        finished,
+                        self.identity.owner(),
+                    )
+                    .await
+                    else {
+                        self.stopped.send_replace(true);
+                        return Next::Stop;
                     };
-                    (next, failure_cause, persisted)
+                    let persisted = self
+                        .persist_state(
+                            output.state_row,
+                            output.rejected,
+                            output.notifications,
+                            output.acknowledged,
+                            false,
+                        )
+                        .await;
+                    (output.next, output.failure_cause, persisted)
                 }
                 Err(error) => {
                     tracing::warn!(sink = %self.name, %error, "a Sink's delivery could not read the run file: it stops");
@@ -934,30 +938,6 @@ impl Sink {
         }
     }
 
-    /// Ends its delivery of a Run that finished, once it delivered every
-    /// Record: a failure leaves the destination as it was, and is logged.
-    async fn finish(&self) {
-        let Ok(driver) = self.driver().await else {
-            return;
-        };
-        let finished = self
-            .identity
-            .owner()
-            .blocking(move || driver.lock().finish())
-            .await;
-        match finished {
-            Status::Complete | Status::CompleteWithRejections => {}
-            Status::Superseded { run_epoch } => {
-                tracing::info!(sink = %self.name, run_epoch, "a later copy of the Run finishes this Sink's delivery");
-            }
-            Status::Behind { failure, .. }
-            | Status::Paused { failure, .. }
-            | Status::Failed(failure) => {
-                tracing::warn!(sink = %self.name, %failure, "a Sink did not finish its delivery: its destination keeps what it held");
-            }
-        }
-    }
-
     /// Its delivery driver, opened by the first probe or delivery to reach
     /// it.
     async fn driver(&self) -> Result<Arc<Mutex<Driver<BuiltInSink>>>, OpenError> {
@@ -1048,7 +1028,7 @@ async fn keep_delivering(sink: Arc<Sink>) {
     let owner = sink.identity.owner().clone();
     let mut next_reprobe_at = sink.reprobe_interval.map(|interval| clock.now() + interval);
     while !*stopped.borrow_and_update() {
-        let next = sink.deliver().await;
+        let next = sink.deliver(Pass::Live).await;
         if !matches!(next, Next::Stop) && next_reprobe_at.is_some_and(|due| clock.now() >= due) {
             if !sink.reprobe().await {
                 return;

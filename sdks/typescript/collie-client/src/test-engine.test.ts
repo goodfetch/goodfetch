@@ -10,6 +10,13 @@ import { engineEnvironment, isolated } from "./test-engine.ts";
 /** Collie's engine-path variable. */
 const ENGINE_PATH = "GOODFETCH_COLLIE_ENGINE_PATH";
 
+/** Runtime variables in the private home on each supported OS (ADR 0024). */
+const RUNTIME: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  linux: { XDG_RUNTIME_DIR: "/tmp/test-home" },
+  darwin: {},
+  win32: {},
+};
+
 /** The kit's five durations, in milliseconds. */
 const SHORT_TIMEOUTS = {
   action: 5_000,
@@ -79,10 +86,13 @@ describe("the test engine's environment", () => {
       [ENGINE_PATH]: "/opt/goodfetch-collie",
       GOODFETCH_URL: "ws://127.0.0.1:1",
       PATH: "/usr/bin",
+      XDG_RUNTIME_DIR: "/caller/runtime",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/caller/runtime/bus",
     };
 
     expect(engineEnvironment(caller, "/tmp/test-home", ENGINE_PATH)).toEqual({
       GOODFETCH_HOME: "/tmp/test-home",
+      ...RUNTIME[process.platform],
       GOODFETCH_BROWSERS_PATH: join("/caller/home", "browsers"),
       [ENGINE_PATH]: "/opt/goodfetch-collie",
     });
@@ -96,6 +106,7 @@ describe("the test engine's environment", () => {
 
     expect(engineEnvironment(caller, "/tmp/test-home", ENGINE_PATH)).toEqual({
       GOODFETCH_HOME: "/tmp/test-home",
+      ...RUNTIME[process.platform],
       GOODFETCH_BROWSERS_PATH: "/prepared/browsers",
     });
   });

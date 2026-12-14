@@ -161,6 +161,15 @@ impl Primitives for BuiltInSink {
         }
     }
 
+    fn published_records(&self) -> Option<u64> {
+        match self {
+            Self::ObjectStore(sink) => sink.published_records(),
+            Self::Sftp(sink) => sink.published_records(),
+            Self::Ftp(sink) => sink.published_records(),
+            _ => None,
+        }
+    }
+
     fn write(&mut self, batch: &Batch) -> Result<Written, BuiltInError> {
         match self {
             Self::Sqlite(sink) => sink.write(batch).map_err(BuiltInError::Sqlite),

@@ -2333,25 +2333,74 @@ fn update_facf_log_weights(
     }
 }
 
+/// Adaptive sampling can visit the same two commits on opposite turns of
+/// an alternating failure. Confirm at least one side of a proposed boundary
+/// with consecutive observations on the same checkout.
+struct FacfProbes {
+    skipped: Vec<bool>,
+    counts: Vec<usize>,
+    total: usize,
+    last: Option<(usize, FacfObservation)>,
+    repeated: Option<(usize, FacfObservation)>,
+    confirming: Option<usize>,
+}
+
+impl FacfProbes {
+    fn new(commit_count: usize) -> Self {
+        Self {
+            skipped: vec![false; commit_count],
+            counts: vec![0; commit_count],
+            total: 0,
+            last: None,
+            repeated: None,
+            confirming: None,
+        }
+    }
+
+    fn supports(&self, left: usize, right: usize) -> bool {
+        self.repeated == Some((left, FacfObservation::Good))
+            || self.repeated == Some((right, FacfObservation::Bad))
+    }
+
+    fn record(&mut self, index: usize, observation: FacfObservation) {
+        self.total += 1;
+        let current = Some((index, observation));
+        if observation == FacfObservation::Skip {
+            self.skipped[index] = true;
+            self.confirming = None;
+        } else {
+            self.counts[index] += 1;
+        }
+        if self.last == current {
+            self.repeated = current;
+            self.confirming = None;
+        } else if self
+            .repeated
+            .is_some_and(|(idx, outcome)| idx == index && outcome != observation)
+        {
+            self.repeated = None;
+        }
+        self.last = current;
+    }
+}
+
 enum FacfStepAction {
     Done(FacfDecision),
     Probe(usize),
+    Confirm(usize),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "FACF step evaluator inspects posterior, skip/probe state, and stopping config"
-)]
 fn next_facf_step(
     commits: &[String],
     config: FacfConfig,
     step_probs: &[f64],
     null_probs: &[f64; FACF_NULL_RATES.len()],
     null_total: f64,
-    skipped: &[bool],
-    probes_at: &[usize],
-    total_probes: usize,
+    probes: &FacfProbes,
 ) -> FacfStepAction {
+    let skipped = &probes.skipped;
+    let probes_at = &probes.counts;
+    let total_probes = probes.total;
     let commit_count = commits.len();
     let (best_step_idx, best_step_prob) =
         step_probs
@@ -2370,7 +2419,9 @@ fn next_facf_step(
     if best_step_prob >= config.confidence_threshold
         && !skipped[best_commit_idx]
         && probes_at[best_commit_idx] >= config.min_boundary_probes
-        && left_boundary_idx.is_some_and(|left| probes_at[left] >= config.min_boundary_probes)
+        && left_boundary_idx.is_some_and(|left| {
+            probes_at[left] >= config.min_boundary_probes && probes.supports(left, best_commit_idx)
+        })
     {
         return FacfStepAction::Done(FacfDecision::Culprit {
             commit_index: best_commit_idx,
@@ -2404,14 +2455,21 @@ fn next_facf_step(
         });
     }
 
+    // Hold the checkout until two outcomes agree or it becomes unbuildable.
+    // Every probe still updates the posterior and counts toward both stops above.
+    if let Some(idx) = probes.confirming {
+        return FacfStepAction::Probe(idx);
+    }
+
     if best_step_prob >= config.confidence_threshold && !skipped[best_commit_idx] {
         if probes_at[best_commit_idx] < config.min_boundary_probes {
             return FacfStepAction::Probe(best_commit_idx);
         }
-        if let Some(left) =
-            left_boundary_idx.filter(|&left| probes_at[left] < config.min_boundary_probes)
-        {
-            return FacfStepAction::Probe(left);
+        if let Some(left) = left_boundary_idx {
+            if probes_at[left] < config.min_boundary_probes {
+                return FacfStepAction::Probe(left);
+            }
+            return FacfStepAction::Confirm(best_commit_idx);
         }
     }
 
@@ -2469,9 +2527,7 @@ where
 
     let mut step_log_w = vec![((1.0 - FACF_NULL_PRIOR) / step_count_f64).ln(); step_count];
     let mut null_log_w = [(FACF_NULL_PRIOR / null_count_f64).ln(); FACF_NULL_RATES.len()];
-    let mut skipped = vec![false; commit_count];
-    let mut probes_at = vec![0_usize; commit_count];
-    let mut total_probes = 0_usize;
+    let mut probes = FacfProbes::new(commit_count);
 
     loop {
         let (step_probs, null_probs, null_total) = facf_posteriors(&step_log_w, &null_log_w);
@@ -2481,41 +2537,32 @@ where
             &step_probs,
             &null_probs,
             null_total,
-            &skipped,
-            &probes_at,
-            total_probes,
+            &probes,
         ) {
             FacfStepAction::Done(decision) => return Ok(decision),
             FacfStepAction::Probe(idx) => idx,
+            FacfStepAction::Confirm(idx) => {
+                probes.confirming = Some(idx);
+                idx
+            }
         };
 
-        total_probes += 1;
-        let probe_num = u32::try_from(total_probes).unwrap_or(u32::MAX);
-        match probe(next_commit, &commits[next_commit], probe_num)? {
-            FacfObservation::Skip => skipped[next_commit] = true,
-            FacfObservation::Good => {
-                probes_at[next_commit] += 1;
-                update_facf_log_weights(
-                    &mut step_log_w,
-                    &mut null_log_w,
-                    next_commit,
-                    false,
-                    p0,
-                    p1,
-                );
-            }
-            FacfObservation::Bad => {
-                probes_at[next_commit] += 1;
-                update_facf_log_weights(
-                    &mut step_log_w,
-                    &mut null_log_w,
-                    next_commit,
-                    true,
-                    p0,
-                    p1,
-                );
-            }
-        }
+        let probe_num = u32::try_from(probes.total + 1).unwrap_or(u32::MAX);
+        let observation = probe(next_commit, &commits[next_commit], probe_num)?;
+        probes.record(next_commit, observation);
+        let observed_bad = match observation {
+            FacfObservation::Skip => continue,
+            FacfObservation::Good => false,
+            FacfObservation::Bad => true,
+        };
+        update_facf_log_weights(
+            &mut step_log_w,
+            &mut null_log_w,
+            next_commit,
+            observed_bad,
+            p0,
+            p1,
+        );
     }
 }
 
@@ -3026,9 +3073,9 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        PhaseFailure, TriageFromJunitArguments, TriageOutcome, collect_fuzz_receipt_failures,
-        fuzz_failure_report, is_swarm_t3_simulation, parse_simulation_seed_from_junit,
-        select_balanced_failures,
+        DEFAULT_FACF_MAX_PROBES, FacfInconclusiveReason, PhaseFailure, TriageFromJunitArguments,
+        TriageOutcome, collect_fuzz_receipt_failures, fuzz_failure_report, is_swarm_t3_simulation,
+        parse_simulation_seed_from_junit, select_balanced_failures,
     };
     use crate::Environment;
     use crate::runners::Runner;
@@ -3516,6 +3563,92 @@ mod tests {
             ),
             "expected inconclusive when noise dominates (rate={stationary_fail_rate}), got {decision:?}"
         );
+    }
+
+    #[rstest]
+    #[case::stationary_noise(DEFAULT_FACF_MAX_PROBES, FacfInconclusiveReason::NoiseDominated)]
+    #[case::budget_during_confirmation(8, FacfInconclusiveReason::ProbeBudgetExhausted)]
+    fn facf_does_not_blame_a_commit_for_alternating_failures(
+        #[case] max_probes: usize,
+        #[case] expected: FacfInconclusiveReason,
+    ) {
+        let commits = synthetic_commits(8);
+        let config = super::FacfConfig {
+            max_probes,
+            ..super::FacfConfig::default()
+        };
+        let mut calls = 0;
+        let decision = super::run_facf_bisect(&commits, config, |_, _, probe| {
+            calls += 1;
+            Ok(alternating_outcome(probe))
+        })
+        .expect("run_facf_bisect");
+
+        let super::FacfDecision::Inconclusive { reason, probes, .. } = decision else {
+            panic!("alternation unrelated to the checkout implicated a commit: {decision:?}");
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(probes, calls);
+        assert!(calls <= max_probes);
+        if reason == FacfInconclusiveReason::ProbeBudgetExhausted {
+            assert_eq!(calls, max_probes);
+        }
+    }
+
+    fn alternating_outcome(probe: u32) -> super::FacfObservation {
+        if probe.is_multiple_of(2) {
+            super::FacfObservation::Good
+        } else {
+            super::FacfObservation::Bad
+        }
+    }
+
+    #[test]
+    fn facf_can_confirm_a_real_regression_on_the_last_allowed_probe() {
+        let commits = synthetic_commits(8);
+        let config = super::FacfConfig {
+            max_probes: 8,
+            ..super::FacfConfig::default()
+        };
+        // The same first seven answers as alternating noise, then a second failure at 3.
+        let decision = super::run_facf_bisect(&commits, config, |idx, _, _| {
+            Ok(if idx >= 3 {
+                super::FacfObservation::Bad
+            } else {
+                super::FacfObservation::Good
+            })
+        })
+        .expect("run_facf_bisect");
+
+        assert!(matches!(
+            decision,
+            super::FacfDecision::Culprit {
+                commit_index: 3,
+                probes,
+                ..
+            } if probes <= config.max_probes
+        ));
+    }
+
+    #[test]
+    fn facf_does_not_revisit_a_boundary_that_fails_to_build_during_confirmation() {
+        let commits = synthetic_commits(8);
+        let mut skipped = None;
+        let decision =
+            super::run_facf_bisect(&commits, super::FacfConfig::default(), |idx, _, probe| {
+                assert_ne!(skipped, Some(idx));
+                // Seven alternating probes first put the apparent culprit above the threshold.
+                Ok(if probe == 8 {
+                    skipped = Some(idx);
+                    super::FacfObservation::Skip
+                } else {
+                    alternating_outcome(probe)
+                })
+            })
+            .expect("run_facf_bisect");
+
+        assert!(skipped.is_some());
+        assert!(matches!(decision, super::FacfDecision::Inconclusive { .. }));
     }
 
     #[test]

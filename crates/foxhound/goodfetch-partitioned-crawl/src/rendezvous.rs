@@ -28,6 +28,52 @@ pub struct PartitionSlot {
     pub peer_address: String,
 }
 
+/// One domain moving from `from` to `to` under `map_epoch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainMove {
+    /// Moving domain key.
+    pub domain_key: String,
+    /// Old owning Partition index.
+    pub from_partition: u32,
+    /// Old owning Group member name.
+    pub from_member: String,
+    /// Old owning Partition Run ID.
+    pub from_run_id: RunId,
+    /// New owning Partition index.
+    pub to_partition: u32,
+    /// New owning Group member name.
+    pub to_member: String,
+    /// New owning Partition Run ID.
+    pub to_run_id: RunId,
+    /// New owning Group member peer address.
+    pub to_peer_address: String,
+    /// Partition-map epoch that caused this move.
+    pub map_epoch: u64,
+}
+
+impl DomainMove {
+    pub(crate) fn from_source(
+        domain_key: &str,
+        from_member: &str,
+        from_partition: u32,
+        from_run_id: &RunId,
+        new_map: &PartitionMap,
+    ) -> Option<Self> {
+        let new_owner = new_map.owner_of(domain_key);
+        (from_member != new_owner.member).then(|| Self {
+            domain_key: domain_key.to_owned(),
+            from_partition,
+            from_member: from_member.to_owned(),
+            from_run_id: from_run_id.clone(),
+            to_partition: new_owner.partition,
+            to_member: new_owner.member.clone(),
+            to_run_id: new_owner.run_id.clone(),
+            to_peer_address: new_owner.peer_address.clone(),
+            map_epoch: new_map.map_epoch,
+        })
+    }
+}
+
 /// Immutable Partition ownership map for one `partition_map_epoch` (ADR 0054).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionMap {
@@ -122,6 +168,12 @@ impl PartitionMap {
     #[must_use]
     pub fn slot(&self, partition: u32) -> Option<&PartitionSlot> {
         self.slots.iter().find(|slot| slot.partition == partition)
+    }
+
+    /// A departed slot's index and derived Run ID may be reused by a different member.
+    pub(crate) fn slot_for(&self, run_id: &RunId, member: &str) -> Option<&PartitionSlot> {
+        self.slot_by_run(run_id)
+            .filter(|slot| slot.member == member)
     }
 
     /// Looks up a Partition slot by its Run ID.

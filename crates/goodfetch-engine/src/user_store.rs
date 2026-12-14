@@ -193,14 +193,42 @@ impl UserStore {
     /// # Errors
     ///
     /// As [`Self::read`], and once the engine's writer stopped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after enqueueing loses the reply. The writer
+    /// still runs the transaction.
     pub async fn write<T, W>(&self, work: W) -> Result<T, UserStoreError>
     where
         T: Send + 'static,
         W: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
+        self.write_then(work, std::convert::identity).await
+    }
+
+    /// Like [`Self::write`], then updates in-memory state on the writer
+    /// after commit and before the next job, even if the caller stopped
+    /// waiting. The callback must not wait on another writer job.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`]. A failed transaction skips the callback.
+    ///
+    /// # Cancel safety
+    ///
+    /// Once enqueued, the transaction and its commit callback run even
+    /// if the caller drops the future. Only the reply is lost.
+    pub async fn write_then<T, U, W, C>(&self, work: W, committed: C) -> Result<U, UserStoreError>
+    where
+        U: Send + 'static,
+        W: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        C: FnOnce(T) -> U + Send + 'static,
+    {
         self.store
             .write(None, move |file, connection| {
-                sqlite_store::immediate(connection, work).map_err(|error| file.failed(&error))
+                sqlite_store::immediate(connection, work)
+                    .map(committed)
+                    .map_err(|error| file.failed(&error))
             })
             .await
     }
@@ -227,7 +255,7 @@ impl StoreFile for UserStoreFile {
     /// counts it there, so that opening it reports that error.
     fn exists(&self) -> bool {
         match self.vfs.as_deref() {
-            None => self.path.exists(),
+            None => self.path.try_exists().unwrap_or(true),
             Some(vfs) => !matches!(
                 File::new(&self.path, Some(vfs)).connect_existing(Access::ReadOnly),
                 Ok(None)

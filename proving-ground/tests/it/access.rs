@@ -1993,7 +1993,13 @@ fn detector_runner_executes_real_vendored_bundles_and_reports_valid_payloads(
     let env = goodfetch_test_support::TestEnv::new();
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let runner_js = manifest_dir.join("pages/access/detector-runner.js");
-    let vendor_dir = manifest_dir.join("pages/access/detectors/vendor");
+    let asset = proving_ground.get(&format!("{base}/detectors/assets/{asset_file}"));
+    assert_eq!(asset.status, 200);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this synchronous test gives Node the exact bundle the Proving ground served"
+    )]
+    std::fs::write(env.folder().join(asset_file), asset.body).expect("write the served bundle");
 
     let output = env
         .process_command("node")
@@ -2001,7 +2007,7 @@ fn detector_runner_executes_real_vendored_bundles_and_reports_valid_payloads(
         .arg("-e")
         .arg(DETECTOR_RUNNER_HARNESS)
         .arg(&runner_js)
-        .arg(&vendor_dir)
+        .arg(env.folder())
         .arg(slug)
         .arg(asset_file)
         .arg(mount_id)

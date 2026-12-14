@@ -136,7 +136,10 @@ fn sample_gate_input(collie_false_success: u64, collie_p50_ms: u64) -> String {
             "chromium_control_rope_delta": 0.02,
             "counted_work_rope_delta": 0.01,
             "alpha": 0.05,
-            "adblock_callgrind_tolerance_pct": 1.0
+            "adblock_callgrind_tolerance_pct": 1.0,
+            "aa_replicates_tested": 299,
+            "aa_false_positives": 0,
+            "aa_zero_false_positives_met": true
         }
     })
     .to_string()

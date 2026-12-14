@@ -13,14 +13,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_crawl::partition::{
-    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot,
-    PARTITION_SENTINEL_DOMAIN_KEY, collect_domain_seen_fingerprints, ensure_handoff_visit_index,
-    handoff_visit_tag, purge_seen_pending_work_items,
+    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DRAINING_OUT_DOMAIN_STATE_AREA,
+    DomainHandoffSnapshot, HELD_INCOMING_DOMAIN_STATE_AREA, PARTITION_SENTINEL_DOMAIN_KEY,
+    collect_domain_seen_fingerprints, ensure_handoff_visit_index, handoff_visit_tag,
+    purge_seen_pending_work_items,
 };
 use goodfetch_dataset::Query;
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
-use goodfetch_engine::run_state::{RunStateOptions, run_row};
+use goodfetch_engine::run_state::{RunStateError, RunStateOptions, run_row};
 use goodfetch_engine::runs::{Writer, test_writer};
 use goodfetch_engine::sync::StaticMutex;
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
@@ -68,6 +69,9 @@ pub(crate) enum EndedSourceError {
         /// Lifecycle value read from the `run` table.
         lifecycle: Lifecycle,
     },
+    /// Only a live activation can clear this domain's durable fences.
+    #[error("Partition has an unfinished transfer for domain `{0}`")]
+    FencedDomain(String),
     /// At least one moving domain still holds unfinished work items; leave it
     /// for offline `runs adopt` instead of synthesizing an empty `pending` set.
     #[error("ended Partition still has {count} unfinished work item(s) for domain `{domain_key}`")]
@@ -146,17 +150,11 @@ enum ScopedInstall {
 fn open_install_scoped(install_path: &Path, runs_dir: &Path) -> ScopedInstall {
     match InstallDatabase::open(install_path, runs_dir, &RunStateOptions::default()) {
         Ok(install) => ScopedInstall::Opened(install),
-        Err(error) => {
-            let msg = error.to_string();
-            if msg.contains("another install database of this process serves") {
-                ScopedInstall::AlreadyRegistered
-            } else {
-                ScopedInstall::Failed(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                    Some(msg),
-                ))
-            }
-        }
+        Err(RunStateError::AlreadyServedInProcess { .. }) => ScopedInstall::AlreadyRegistered,
+        Err(error) => ScopedInstall::Failed(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(error.to_string()),
+        )),
     }
 }
 
@@ -1112,7 +1110,8 @@ pub(super) fn read_kept_partition_archive(
 ///
 /// Returns [`EndedSourceError::NotEnded`] if the target Partition still reports
 /// `Lifecycle::Running`, [`EndedSourceError::UnfinishedWorkItems`] if
-/// `snapshot.pending` is non-empty, or [`EndedSourceError::Sqlite`] on any
+/// `snapshot.pending` is non-empty, [`EndedSourceError::FencedDomain`] for a
+/// paused transfer, or [`EndedSourceError::Sqlite`] on any
 /// SQLite open or write error.
 pub(crate) fn install_ended_domain_snapshot(
     run_file: &Path,
@@ -1126,6 +1125,13 @@ pub(crate) fn install_ended_domain_snapshot(
         });
     }
     with_ended_run_write_txn(run_file, per_major, |conn| {
+        if has_sqlite_table(conn, "partition_domain_state")?
+            && conn.prepare_cached(
+                "SELECT 1 FROM partition_domain_state WHERE domain_key = ?1 AND area IN (?2, ?3)",
+            )?.exists((snapshot.domain_key.as_str(), HELD_INCOMING_DOMAIN_STATE_AREA, DRAINING_OUT_DOMAIN_STATE_AREA))?
+        {
+            return Err(EndedSourceError::FencedDomain(snapshot.domain_key.clone()));
+        }
         if !snapshot.seen_fingerprints.is_empty() {
             purge_seen_pending_work_items(
                 conn,

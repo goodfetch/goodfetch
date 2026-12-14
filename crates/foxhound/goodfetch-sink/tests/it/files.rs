@@ -35,9 +35,10 @@ use flate2::read::GzDecoder;
 use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
+use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_sink::{
     Driver, Failure, FailureKind, FileDestination, FileProbe, FilesConfig, FilesSink,
-    GuaranteeClass, PutOutcome, RunCopy, Status,
+    GuaranteeClass, PutOutcome, RunCopy, SinkNotificationEvent, Status,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_sink::{ObjectStoreBackend, ObjectStoreDestination};
@@ -894,9 +895,7 @@ async fn files_mode_finish_retry_after_transient_upload_failure_preserves_stream
     );
     assert!(dest.snapshot().is_empty());
 
-    // Advance past backoff and retry `deliver` + `finish` (mirroring
-    // `deliver_backlog`, which skips `probe()` because `self.delivered` stayed
-    // intact after `finish()` failure).
+    // A caller can repeat the delivery pass without probing away the open part.
     clock.sleep(Duration::from_secs(5)).await;
     assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
     assert_eq!(driver.finish(), Status::Complete);
@@ -910,4 +909,70 @@ async fn files_mode_finish_retry_after_transient_upload_failure_preserves_stream
     );
     let decoded = decode_jsonl(bytes, ExportCompression::Zstd);
     assert_eq!(decoded, expected);
+}
+
+/// A failed final part leaves the first part published, even when both
+/// came from the same batch.
+///
+/// Covers: story:6-287, story:6-292
+#[tokio::test(start_paused = true)]
+async fn delivered_count_includes_only_records_in_published_parts() {
+    let dest = MemoryFiles::new();
+    let clock = Clock::paused(std::time::UNIX_EPOCH);
+    let config = FilesConfig {
+        max_records: 2,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "exports", config, clock, dest.clone());
+    let records = run_file(&[("products", items("p", 3))]);
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["products".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(3);
+    dest.fail_put(2);
+    assert_eq!(driver.backfill(&records).unwrap(), Status::Complete);
+
+    assert!(matches!(driver.finish(), Status::Behind { .. }));
+
+    assert_eq!(dest.snapshot().len(), 1);
+    assert_eq!(driver.delivered_count(), 2);
+    clock.sleep(Duration::from_secs(5)).await;
+    assert_eq!(driver.finish(), Status::Complete);
+    assert_eq!(dest.snapshot().len(), 2);
+    assert_eq!(driver.delivered_count(), 3);
+}
+
+/// Covers: story:6-287, story:6-290
+#[tokio::test(start_paused = true)]
+async fn a_sink_recovers_only_when_the_last_part_has_been_uploaded() {
+    let dest = MemoryFiles::new();
+    let clock = Clock::paused(std::time::UNIX_EPOCH);
+    let sink = FilesSink::new(SINK, "exports", FilesConfig::default(), clock, dest.clone());
+    let records = run_file(&[("products", items("p", 3))]);
+    let mut driver =
+        Driver::new(SINK, sink, copy(1), vec!["products".to_owned()]).with_clock(clock);
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    dest.fail_put(1);
+    assert!(
+        matches!(driver.finish(), Status::Behind { retry_in, .. } if retry_in == Duration::from_secs(5))
+    );
+    let notes = driver.drain_side_effects().notifications;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event, SinkNotificationEvent::Behind);
+    clock.sleep(Duration::from_secs(5)).await;
+    dest.fail_put(2);
+    assert!(
+        matches!(driver.finish(), Status::Behind { retry_in, .. } if retry_in == Duration::from_mins(5))
+    );
+    assert_eq!(driver.drain_side_effects().notifications, []);
+    assert!(driver.acknowledged().is_empty());
+    clock.sleep(Duration::from_mins(5)).await;
+
+    assert_eq!(driver.finish(), Status::Complete);
+
+    assert_eq!(driver.report_status(), SinkStatus::Complete);
+    assert_eq!(driver.acknowledged()["products"], 3);
+    assert_eq!(dest.snapshot().len(), 1);
+    let notes = driver.drain_side_effects().notifications;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event, SinkNotificationEvent::Recovered);
 }

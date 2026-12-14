@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 
-import { drainHandledSnapshot, HANDLED_FIELDS, runWarmHandledLoop } from "./handled.ts";
+import {
+  drainHandledSnapshot,
+  finishHandledTrial,
+  HANDLED_FIELDS,
+  runWarmHandledLoop,
+} from "./handled.ts";
 
 void test("HANDLED_FIELDS declares all twenty independently checked article fields", () => {
   const expectedNames = [
@@ -190,4 +195,49 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
   assert.equal(outputs.length, 2);
   assert.equal(outputs[0]?.pages_fetched, 1);
   assert.equal(outputs[1]?.items?.[0]?.title, "Run warm-2");
+});
+
+void test("a handled trial without request counts fails but still accounts for browser use", async () => {
+  const report = {
+    runId: "missing-counts",
+    startedAt: new Date("2026-12-10T12:00:00Z"),
+    endedAt: new Date("2026-12-10T12:00:01Z"),
+    lifecycle: "finished",
+    completeness: "complete",
+    verdict: "verified",
+    requests: null,
+    usage: {
+      browserTime: 50,
+      requests: 1,
+      proxyBytes: 0,
+      model: {
+        calls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        tokens: 0,
+      },
+    },
+  };
+  let reads = 0;
+
+  const trial = await finishHandledTrial({
+    outcome: { report },
+    startedMs: performance.now(),
+    handlerCalls: 1,
+    mode: "read",
+    async fetchPage() {
+      reads += 1;
+      assert.fail("a trial without request counts cannot drain its Dataset");
+    },
+  });
+
+  assert.equal(trial.ok, false);
+  assert.notEqual(trial.error, null);
+  assert.equal(trial.browser_launched, true);
+  assert.equal(trial.pages_fetched, 0);
+  assert.deepEqual(trial.items, []);
+  assert.equal(reads, 0);
 });

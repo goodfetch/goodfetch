@@ -32,27 +32,13 @@ pub const DEV_PATH_PREFIX: &str = "/l1-micro/";
 /// Dedicated HTML attribute marker stamped on every Layer 1 synthetic specimen.
 pub const DEV_PAGE_MARKER: &str = "data-gf-workload=\"l1-micro-dev\"";
 
-/// Layer 3 published host patterns that Layer 1 dev workloads must never touch.
-pub const LAYER3_RESERVED_HOSTS: [&str; 15] = [
-    "polite-",
-    "rendered.localhost",
-    "realistic.localhost",
-    "article.localhost",
-    "page-load.test",
-    "scale.test",
-    "access.test",
-    "access.localhost",
-    "challenges.test",
-    "ib.adnxs.com",
-    "ads.pubmatic.com",
-    "fastlane.rubiconproject.com",
-    "u.openx.net",
-    "js-sec.casalemedia.com",
-    "z.moatads.com",
-];
+mod reserved;
 
-/// Layer 3 published URL path prefixes that Layer 1 dev workloads must never touch.
-pub const LAYER3_RESERVED_PATHS: [&str; 4] = ["/sites/", "/plain", "/ads", "/assets/"];
+/// Published host patterns excluded from development and PGO training.
+pub const LAYER3_RESERVED_HOSTS: [&str; reserved::HOSTS.len()] = reserved::HOSTS;
+
+/// Published URL path prefixes excluded from development and PGO training.
+pub const LAYER3_RESERVED_PATHS: [&str; reserved::PATHS.len()] = reserved::PATHS;
 
 /// Layer 3 published page structural markers that Layer 1 dev workloads must never emit.
 pub const LAYER3_RESERVED_PAGE_MARKERS: [&str; 4] = [

@@ -256,6 +256,15 @@ struct UnifiedBenchReport {
         reason = "validated as present by deny_unknown_fields against CompetitiveReport"
     )]
     standings: serde_json::Value,
+    // Targets reads the measured summary independently of campaign evidence.
+    #[serde(rename = "claims_manifest")]
+    _claims_manifest: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "unsupported_rivals")]
+    _unsupported_rivals: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "defaults_settlement")]
+    _defaults_settlement: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "site_ledger")]
+    _site_ledger: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     #[expect(
         dead_code,
@@ -611,6 +620,35 @@ mod tests {
             },
             "total_trial_records": 10,
         })
+    }
+
+    #[test]
+    fn reads_targets_from_the_serialized_competitive_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("competitive-report.json");
+        std::fs::write(
+            &report,
+            include_bytes!("../../../goodfetch-bench/tests/fixtures/competitive-report.json"),
+        )
+        .unwrap();
+
+        let measured = read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])
+            .expect("the report written by goodfetch-bench must parse");
+
+        let spider = measured.spider.expect("expected Spider measurements");
+        let Sizes::Measured { points } = spider.sizes else {
+            panic!("expected measured Spider sizes");
+        };
+        let [point] = points.as_slice() else {
+            panic!("expected one Spider measurement");
+        };
+        assert_eq!((point.site_pages, point.concurrency), (10, 4));
+        assert!(matches!(
+            point.tools.get("spider"),
+            Some(SizeFigures::Measured {
+                peak_bytes: 26_214_400
+            })
+        ));
     }
 
     #[test]

@@ -1791,11 +1791,23 @@ async fn handle_partition_command(
             true
         }
         PartitionCommand::HoldIncoming { domains, answer } => {
-            for d in domains {
-                admission.fence_key(&d);
-                handoffs.held_incoming.insert(d);
+            // Keep admission fenced on write failure. The publisher must retry
+            // until the receiver can also recover these holds after a restart.
+            for domain in &domains {
+                admission.fence_key(domain);
+                handoffs.held_incoming.insert(domain.clone());
             }
-            let _ = answer.send(Ok(()));
+            let result = run
+                .state()
+                .write(move |connection| {
+                    crate::partition::mark_held_incoming_domains(
+                        connection,
+                        domains.iter().map(String::as_str),
+                    )
+                })
+                .await
+                .map_err(StateError::from);
+            let _ = answer.send(result);
             false
         }
         PartitionCommand::InstallHandoff { snapshot, answer } => {

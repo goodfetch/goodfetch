@@ -11,11 +11,11 @@ use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::tasks::TaskOwner;
+use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CallContext, CallError, named};
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
-    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams,
+    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams, WriteMode,
 };
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::Lifecycle;
@@ -31,26 +31,59 @@ use crate::sync::Mutex;
 
 use super::built_in::{BuiltInSink, Destination};
 use super::ops::open_settings;
-use super::{Sink, deliverable, entries, layer, sink_write_timeout};
+use super::{Next, Sink, deliverable, entries, layer, sink_write_timeout};
 
-/// Output of one synchronous delivery pass against a run file.
+#[cfg(test)]
+mod tests;
+
+/// One delivery result, sampled only after all destination writes.
 pub(super) struct PassOutput {
-    pub(super) status: Status,
+    pub(super) next: Next,
+    pub(super) failure_cause: Option<String>,
     pub(super) rejected: Vec<DeadLetter>,
     pub(super) notifications: Vec<SinkNotification>,
     pub(super) state_row: SinkStateRow,
     pub(super) acknowledged: BTreeMap<String, u64>,
 }
 
-/// Runs one delivery pass on `driver` against `run_file` and drains the
-/// resulting dead letters, Notifications and state snapshot.
-pub(super) fn deliver_pass(
-    driver: &Mutex<Driver<BuiltInSink>>,
+/// Called after releasing the Run reader, while still owning the delivery
+/// turn. A superseded copy must stop without publishing any state.
+pub(super) async fn conclude(
+    driver: &Arc<Mutex<Driver<BuiltInSink>>>,
     sink_name: &str,
-    run_file: &Connection,
-) -> rusqlite::Result<PassOutput> {
+    status: Status,
+    finished: bool,
+    owner: &TaskStarter,
+) -> Option<PassOutput> {
+    let status = if finished && matches!(status, Status::Complete | Status::CompleteWithRejections)
+    {
+        let driver = Arc::clone(driver);
+        owner.blocking(move || driver.lock().finish()).await
+    } else {
+        status
+    };
+    let (next, failure_cause) = match status {
+        Status::Complete | Status::CompleteWithRejections => (Next::Wait, None),
+        Status::Behind {
+            failure, retry_in, ..
+        } => {
+            tracing::info!(sink = %sink_name, %failure, ?retry_in, "a Sink's delivery is behind");
+            (Next::Retry(retry_in), None)
+        }
+        Status::Paused { reason, failure } => {
+            tracing::warn!(sink = %sink_name, ?reason, %failure, "a Sink was paused");
+            (Next::Stop, Some(failure.to_string()))
+        }
+        Status::Failed(failure) => {
+            tracing::warn!(sink = %sink_name, %failure, "a Sink failed: it delivers nothing more");
+            (Next::Stop, Some(failure.to_string()))
+        }
+        Status::Superseded { run_epoch } => {
+            tracing::info!(sink = %sink_name, run_epoch, "a later copy of the Run delivers to this Sink: this copy stops");
+            return None;
+        }
+    };
     let mut guard = driver.lock();
-    let status = guard.deliver(run_file)?;
     let side_effects = guard.drain_side_effects();
     let rejected = side_effects.dead_letters;
     let notifications = side_effects.notifications;
@@ -63,8 +96,9 @@ pub(super) fn deliver_pass(
         outside_dedup_window: guard.outside_dedup_window(),
         undeclared_datasets: Vec::new(),
     };
-    Ok(PassOutput {
-        status,
+    Some(PassOutput {
+        next,
+        failure_cause,
         rejected,
         notifications,
         state_row,
@@ -79,59 +113,16 @@ pub(super) fn spawn_backlog(
     sink: Arc<Sink>,
     engine_owner: &Arc<TaskOwner>,
     initial_wait: Duration,
-    finished: bool,
 ) {
     let owner = Arc::clone(engine_owner);
     engine_owner.spawn(async move {
-        deliver_backlog(sink, owner, initial_wait, finished).await;
+        deliver_backlog(sink, owner, initial_wait).await;
     });
 }
 
 /// Retries `sink`'s backlog against the ended Run's file until every Record
 /// lands, the Sink pauses/fails/is superseded, or the Daemon shuts down.
-fn apply_finish_status(
-    sink_name: &str,
-    finish_status: Status,
-    state_row: &mut SinkStateRow,
-) -> Option<Status> {
-    match finish_status {
-        Status::Complete | Status::CompleteWithRejections => None,
-        Status::Behind {
-            retry_in,
-            next_at,
-            failure,
-        } => {
-            tracing::warn!(sink = %sink_name, ?retry_in, ?failure, "Sink finish behind; retrying");
-            state_row.status = goodfetch_protocol::foxhound::report::SinkStatus::Behind;
-            Some(Status::Behind {
-                retry_in,
-                next_at,
-                failure,
-            })
-        }
-        Status::Paused { reason, failure } => {
-            tracing::warn!(sink = %sink_name, ?reason, ?failure, "Sink finish paused");
-            state_row.status = goodfetch_protocol::foxhound::report::SinkStatus::Behind;
-            Some(Status::Paused { reason, failure })
-        }
-        Status::Failed(failure) => {
-            tracing::warn!(sink = %sink_name, ?failure, "Sink finish failed");
-            state_row.status = goodfetch_protocol::foxhound::report::SinkStatus::Failed;
-            Some(Status::Failed(failure))
-        }
-        Status::Superseded { run_epoch } => {
-            tracing::warn!(sink = %sink_name, run_epoch, "Sink finish superseded");
-            Some(Status::Superseded { run_epoch })
-        }
-    }
-}
-
-async fn deliver_backlog(
-    sink: Arc<Sink>,
-    engine_owner: Arc<TaskOwner>,
-    mut wait: Duration,
-    finished: bool,
-) {
+async fn deliver_backlog(sink: Arc<Sink>, engine_owner: Arc<TaskOwner>, mut wait: Duration) {
     let Some(Ok(driver)) = sink.driver.get().cloned() else {
         return;
     };
@@ -148,30 +139,24 @@ async fn deliver_backlog(
             return;
         };
         let driver_for_read = Arc::clone(&driver);
-        let sink_name = sink.name.clone();
         let delivered = reader
-            .read(move |run_file| deliver_pass(&driver_for_read, &sink_name, run_file))
+            .read(move |run_file| driver_for_read.lock().deliver_pass(run_file, true))
             .await;
         drop(reader);
-        let Ok(PassOutput {
-            mut status,
+        let Ok(status) = delivered else {
+            return;
+        };
+        let Some(PassOutput {
+            next,
             rejected,
             notifications,
-            mut state_row,
+            state_row,
             acknowledged,
-        }) = delivered
+            ..
+        }) = conclude(&driver, &sink.name, status, true, &engine_owner).await
         else {
             return;
         };
-        if finished && matches!(status, Status::Complete | Status::CompleteWithRejections) {
-            let driver_for_finish = Arc::clone(&driver);
-            let finish_status = engine_owner
-                .blocking(move || driver_for_finish.lock().finish())
-                .await;
-            if let Some(updated) = apply_finish_status(&sink.name, finish_status, &mut state_row) {
-                status = updated;
-            }
-        }
         let sink_name = sink.name.clone();
         let sink_name_for_write = sink_name.clone();
         let masks_for_write = masks.clone();
@@ -205,15 +190,9 @@ async fn deliver_backlog(
                 "Daemon backlog delivery could not persist updated Sink state"
             );
         }
-        match status {
-            Status::Behind { retry_in, .. } => {
-                wait = retry_in;
-            }
-            Status::Complete
-            | Status::CompleteWithRejections
-            | Status::Paused { .. }
-            | Status::Failed(_)
-            | Status::Superseded { .. } => return,
+        match next {
+            Next::Retry(after) => wait = after,
+            Next::Wait | Next::Stop => return,
         }
     }
 }
@@ -221,12 +200,8 @@ async fn deliver_backlog(
 /// What one `sink.deliver` execution against a read connection produced,
 /// before persisting dead-letter and state updates to the ended run file.
 struct ActionOutput {
-    delivered: u64,
-    removed_dead_letters: Vec<DeliveryId>,
+    redelivered: Vec<DeliveryId>,
     recorded_dead_letters: Vec<DeadLetter>,
-    notifications: Vec<SinkNotification>,
-    status: Status,
-    state_row: SinkStateRow,
 }
 
 /// Resolves `params`'s Sink entry and verifies it is deliverable by this
@@ -360,6 +335,13 @@ pub(super) async fn deliver_op(
         .await
         .map_err(failed)?;
 
+    let failed_delivery = |run_id, sink| SinkDeliver {
+        run_id,
+        sink,
+        delivered: 0,
+        dead_letters: initial_dead_letters,
+        status: SinkStatus::Failed,
+    };
     let (driver, masks, scope_owner) = match open_deliver_driver(
         &sink_name,
         &entry,
@@ -375,24 +357,19 @@ pub(super) async fn deliver_op(
         Err(super::OpenError::Refused(error)) => return Err(error),
         Err(super::OpenError::Failed(cause)) => {
             tracing::warn!(sink = %sink_name, run_id = %params.run_id, %cause, "`sink.deliver` could not open destination");
-            return Ok(SinkDeliver {
-                run_id: params.run_id,
-                sink: sink_name,
-                delivered: 0,
-                dead_letters: initial_dead_letters,
-                status: SinkStatus::Failed,
-            });
+            return Ok(failed_delivery(params.run_id, sink_name));
         }
     };
 
-    let should_finish = matches!(
+    let delivers_records = matches!(
         params.action,
         SinkDeliverAction::Replay | SinkDeliverAction::Backfill
-    ) && run_lifecycle == Lifecycle::Finished;
+    );
+    let should_finish = delivers_records && run_lifecycle == Lifecycle::Finished;
     let action = params.action;
     let driver_for_read = Arc::clone(&driver);
     let sink_for_read = sink_name.clone();
-    let output = match reader
+    let (status, output) = match reader
         .read(move |run_file| run_action(run_file, &sink_for_read, &driver_for_read, action))
         .await
     {
@@ -404,26 +381,32 @@ pub(super) async fn deliver_op(
     };
     drop(reader);
 
-    let mut output = output;
-    if should_finish
-        && matches!(
-            output.status,
-            Status::Complete | Status::CompleteWithRejections
-        )
-    {
-        let driver_for_finish = Arc::clone(&driver);
-        let finish_status = context
-            .engine()
-            .owner()
-            .blocking(move || driver_for_finish.lock().finish())
-            .await;
-        let _ = apply_finish_status(&sink_name, finish_status, &mut output.state_row);
-    }
+    let pass = conclude(
+        &driver,
+        &sink_name,
+        status,
+        should_finish,
+        context.engine().owner(),
+    )
+    .await;
     scope_owner.stop().await;
+    let Some(pass) = pass else {
+        return Ok(failed_delivery(params.run_id, sink_name));
+    };
 
-    let delivered = output.delivered;
+    // Replacement writes stay staged until a successful swap. Other
+    // destinations may have published part of the selection before failure.
+    let delivered = if !delivers_records {
+        u64::try_from(output.redelivered.len()).unwrap_or(u64::MAX)
+    } else if entry.mode.unwrap_or_default() == WriteMode::Replace
+        && (!should_finish || !matches!(pass.next, Next::Wait))
+    {
+        0
+    } else {
+        driver.lock().delivered_count()
+    };
     let (remaining_dead_letters, final_status) =
-        persist_action_output(&context, &params.run_id, &sink_name, output, masks).await?;
+        persist_action_output(&context, &params.run_id, output, pass, masks).await?;
 
     Ok(SinkDeliver {
         run_id: params.run_id,
@@ -440,28 +423,28 @@ pub(super) async fn deliver_op(
 async fn persist_action_output(
     context: &CallContext,
     run_id: &goodfetch_protocol::run::RunId,
-    sink_name: &str,
     output: ActionOutput,
+    pass: PassOutput,
     masks: goodfetch_engine::mask::Masks,
 ) -> Result<(u64, SinkStatus), CallError> {
-    let sink_for_write = sink_name.to_owned();
+    let sink_for_write = pass.state_row.sink.clone();
     context
         .runs()
         .update_ended(run_id.clone(), move |connection| {
-            for id in &output.removed_dead_letters {
+            for id in &output.redelivered {
                 dead_letters::remove(connection, &sink_for_write, id)?;
             }
-            for entry in &output.recorded_dead_letters {
+            for entry in output.recorded_dead_letters.iter().chain(&pass.rejected) {
                 dead_letters::record(connection, entry, &masks)?;
             }
-            for notification in &output.notifications {
+            for notification in &pass.notifications {
                 let _ = report::record_notification(connection, notification, &masks)?;
             }
             let remaining = u64::try_from(dead_letters::list(connection, &sink_for_write)?.len())
                 .unwrap_or(u64::MAX);
-            let final_status = match output.state_row.status {
+            let final_status = match pass.state_row.status {
                 SinkStatus::Failed | SinkStatus::Behind | SinkStatus::Inactive => {
-                    output.state_row.status
+                    pass.state_row.status
                 }
                 SinkStatus::Complete | SinkStatus::CompleteWithRejections => {
                     if remaining > 0 {
@@ -471,8 +454,7 @@ async fn persist_action_output(
                     }
                 }
             };
-            let mut row = output.state_row;
-            row.sink = sink_for_write;
+            let mut row = pass.state_row;
             row.status = final_status;
             report::record_state(connection, &row)?;
             report::refresh_stored_report(connection)?;
@@ -488,9 +470,9 @@ fn run_action(
     sink_name: &str,
     driver: &Mutex<Driver<BuiltInSink>>,
     action: SinkDeliverAction,
-) -> rusqlite::Result<ActionOutput> {
+) -> rusqlite::Result<(Status, ActionOutput)> {
     let mut guard = driver.lock();
-    let (delivered, removed_dead_letters, mut recorded_dead_letters, status) = match action {
+    let (redelivered, recorded_dead_letters, status) = match action {
         SinkDeliverAction::Redeliver { delivery_id } => {
             let outcome = guard.redeliver(run_file, &delivery_id)?;
             let removed = outcome
@@ -499,52 +481,23 @@ fn run_action(
                 .into_iter()
                 .collect();
             let recorded = outcome.still_rejected.into_iter().collect();
-            (
-                u64::from(outcome.delivered),
-                removed,
-                recorded,
-                outcome.status,
-            )
+            (removed, recorded, outcome.status)
         }
         SinkDeliverAction::Recover { since } => {
             let matching = dead_letters_since(run_file, sink_name, since)?;
             let outcome = guard.retry_dead_letters(run_file, &matching)?;
-            let count = u64::try_from(outcome.delivered.len()).unwrap_or(u64::MAX);
-            (
-                count,
-                outcome.delivered,
-                outcome.still_rejected,
-                outcome.status,
-            )
+            (outcome.delivered, outcome.still_rejected, outcome.status)
         }
-        SinkDeliverAction::Replay => {
-            let status = guard.deliver(run_file)?;
-            (guard.delivered_count(), Vec::new(), Vec::new(), status)
-        }
-        SinkDeliverAction::Backfill => {
-            let status = guard.backfill(run_file)?;
-            (guard.delivered_count(), Vec::new(), Vec::new(), status)
-        }
+        SinkDeliverAction::Replay => (Vec::new(), Vec::new(), guard.deliver(run_file)?),
+        SinkDeliverAction::Backfill => (Vec::new(), Vec::new(), guard.backfill(run_file)?),
     };
-    let side_effects = guard.drain_side_effects();
-    recorded_dead_letters.extend(side_effects.dead_letters);
-    let notifications = side_effects.notifications;
-    let state_row = SinkStateRow {
-        sink: sink_name.to_owned(),
-        guarantee_class: guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
-        status: guard.report_status(),
-        paused_reason: guard.paused_reason(),
-        outside_dedup_window: guard.outside_dedup_window(),
-        undeclared_datasets: Vec::new(),
-    };
-    Ok(ActionOutput {
-        delivered,
-        removed_dead_letters,
-        recorded_dead_letters,
-        notifications,
+    Ok((
         status,
-        state_row,
-    })
+        ActionOutput {
+            redelivered,
+            recorded_dead_letters,
+        },
+    ))
 }
 
 /// Lists dead letters for `sink_name` in `run_file` committed at or after

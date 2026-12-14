@@ -374,6 +374,13 @@ pub trait Primitives {
         None
     }
 
+    /// Records in parts this Sink has published. A part can span batches,
+    /// or land before the rest of a batch fails. Sinks that acknowledge
+    /// whole batches leave the count to the driver.
+    fn published_records(&self) -> Option<u64> {
+        None
+    }
+
     /// Writes `batch`, unless the destination holds a later copy of the
     /// Run. A Record it already holds from this copy is not written twice.
     ///

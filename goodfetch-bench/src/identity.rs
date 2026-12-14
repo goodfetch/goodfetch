@@ -894,7 +894,7 @@ fn is_unnamed_field(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use crate::identity::{
@@ -927,7 +927,7 @@ mod tests {
         }
     }
 
-    fn sample_identity() -> HostIdentity {
+    pub(crate) fn sample_identity() -> HostIdentity {
         HostIdentity::from_parts(
             sample_metadata(),
             HostCapabilities {

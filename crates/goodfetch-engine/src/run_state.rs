@@ -601,6 +601,14 @@ pub enum Syncing {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunStateError {
+    /// Another install database already serves these run folders in this process.
+    #[error("run state at `{path}`: another install database of this process serves `{runs}`")]
+    AlreadyServedInProcess {
+        /// The install database being opened.
+        path: PathBuf,
+        /// The run folders already served.
+        runs: PathBuf,
+    },
     /// SQLite failed; the write committed nothing.
     #[error("run state at `{path}`: {message}")]
     Sqlite {

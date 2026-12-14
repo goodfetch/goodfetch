@@ -86,6 +86,7 @@ use goodfetch_protocol::site_preferences::{
     PERSONAL_DATA_KEYWORD, PERSONAL_DATA_NOTICE as PERSONAL_DATA_AUDIT, SITE_PREFERENCES_PURPOSE,
 };
 use goodfetch_sink::Sinks;
+use tokio::sync::mpsc::OwnedPermit;
 
 use crate::code_free::{self, CodeFree, CodeFreeCrawl};
 use crate::crawl_run::CrawlRun;
@@ -111,6 +112,42 @@ use crate::work_items::{self, CheckedSeed};
 /// sibling contributions (such as `goodfetch-partitioned-crawl`) can capture
 /// host engine handles during auto-resume on Daemon restart (#4504).
 pub type CallContextObserver = Arc<dyn Fn(&RunId, &CallContext) + Send + Sync>;
+
+/// A place in a live Partition's mailbox for a hold on incoming domains.
+/// Dropping it unused releases the place without fencing any domain.
+pub struct IncomingHold {
+    run_id: RunId,
+    invariants: Invariants,
+    permit: OwnedPermit<run_state::Message>,
+}
+
+impl IncomingHold {
+    /// Marks `domains` as held and queues their fence on the Partition actor
+    /// before returning. Call this after writing the map and before routing
+    /// any work through it (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// The future reports `run_not_found` if the Partition closes before
+    /// acknowledging the hold, or the actor's Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future, even before its first poll, only abandons the
+    /// acknowledgement. The hold remains in force.
+    pub fn commit(
+        self,
+        domains: Vec<String>,
+    ) -> impl Future<Output = Result<(), CallError>> + Send + 'static {
+        self.invariants.mark_held_incoming(&domains);
+        let held = run_state::Asking::hold_incoming_domains(self.permit, domains);
+        async move {
+            held.await.map_err(|error| {
+                map_handoff_state_error(&self.run_id, "hold incoming domains", &error)
+            })
+        }
+    }
+}
 
 /// Shared runtime handle for Foxhound's crawl contribution, allowing
 /// `goodfetch-partitioned-crawl` to start Partition Runs, route forwarded links
@@ -356,6 +393,35 @@ impl CrawlRuntime {
             .map_err(|error| map_handoff_state_error(run_id, "list domains", &error))
     }
 
+    /// Reserves a place for an incoming hold before writing a Partition map.
+    /// Returns `None` if this engine has no live Partition for `run_id`.
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` if the Partition closes while waiting for a place.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future or the unused reservation leaves all domains
+    /// unchanged.
+    pub async fn reserve_incoming_hold(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<IncomingHold>, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Ok(None);
+        };
+        let permit =
+            live.asking.reserve_incoming_hold().await.map_err(|error| {
+                map_handoff_state_error(run_id, "hold incoming domains", &error)
+            })?;
+        Ok(Some(IncomingHold {
+            run_id: run_id.clone(),
+            invariants: live.invariants,
+            permit,
+        }))
+    }
+
     /// Fences incoming `domains` on live Partition `run_id` until their
     /// handoff is acknowledged (ADR 0054).
     ///
@@ -365,21 +431,17 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; the hold command
-    /// already queued on the Partition actor may still take effect.
+    /// Dropping the future while waiting for a place leaves the domains
+    /// unchanged. Once queued, the hold survives cancellation.
     pub async fn hold_incoming_domains(
         &self,
         run_id: &RunId,
         domains: Vec<String>,
     ) -> Result<(), CallError> {
-        let Some(live) = self.crawls.live(run_id).await else {
+        let Some(hold) = self.reserve_incoming_hold(run_id).await? else {
             return Err(partition_not_live(run_id));
         };
-        live.invariants.mark_held_incoming(&domains);
-        live.asking
-            .hold_incoming_domains(domains)
-            .await
-            .map_err(|error| map_handoff_state_error(run_id, "hold incoming domains", &error))
+        hold.commit(domains).await
     }
 
     /// Installs one moving domain's pending URLs, seen fingerprints and

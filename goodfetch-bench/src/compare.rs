@@ -4936,23 +4936,42 @@ done\n",
             campaign: "targets-roundtrip".to_owned(),
             execution_class: ExecutionClass::StrictExclusive,
             publishable: true,
-            host: test_host_identity(),
+            host: crate::identity::tests::sample_identity(),
             axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
             rate_card: ComputeRateCard::default_public(),
             views,
             standings: Vec::new(),
-            claims_manifest: None,
-            unsupported_rivals: Vec::new(),
-            defaults_settlement: None,
+            claims_manifest: Some(ClaimsManifest::default()),
+            unsupported_rivals: vec![UnsupportedRivalRecord {
+                rival: "fixture".to_owned(),
+                display_name: "Fixture".to_owned(),
+                family: cell.family.clone(),
+                compile_axis: cell.compile_axis,
+                guarantee_axis: cell.guarantee_axis,
+                reason: "Unsupported workload".to_owned(),
+            }],
+            defaults_settlement: Some(
+                crate::witness::rendered::DefaultsSettlementVerdict::EligibleToSettle,
+            ),
             marginal_callgrind: Vec::new(),
             targets_summary: summary,
             collie_scenario: None,
-            site_ledger: None,
+            site_ledger: Some(crate::witness::site_ledger::SiteLedgerReport::new(
+                Vec::new(),
+            )),
             total_trial_records: 2,
             warmup_iterations_configured: 0,
             warmup_iterations_discarded: 0,
         };
         let encoded = serde_json::to_value(&report).expect("serialize CompetitiveReport");
+        // xtask consumes this same report without linking the benchmark harness.
+        assert_eq!(
+            encoded,
+            serde_json::from_str::<serde_json::Value>(include_str!(
+                "../tests/fixtures/competitive-report.json"
+            ))
+            .unwrap()
+        );
         assert_eq!(encoded["schema_version"], COMPETITIVE_REPORT_SCHEMA_VERSION);
         assert_eq!(encoded["targets_summary"]["cell"]["site_pages"], 10);
         assert_eq!(encoded["targets_summary"]["cell"]["concurrency"], 4);

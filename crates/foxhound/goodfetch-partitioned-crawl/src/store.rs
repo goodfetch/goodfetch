@@ -22,7 +22,7 @@ use goodfetch_protocol::run::{LimitScope, RunId, RunReport, RunUsage};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
-use crate::rendezvous::PartitionMap;
+use crate::rendezvous::{DomainMove, PartitionMap};
 
 /// The Partitioned crawl store's format (ADR 0054 and ADR 0098).
 const PARTITIONED_CRAWL_STORE: Format = Format {
@@ -34,14 +34,25 @@ const PARTITIONED_CRAWL_STORE: Format = Format {
     schema: schema_of::<serde_json::Value>,
 };
 
-const STORE_TABLES: &[&str] = &["partitioned_crawls"];
+const STORE_TABLES: &[&str] = &["partitioned_crawls", "partition_activations"];
 
 /// SQLite DDL statements creating the Partitioned crawl user store tables.
-pub const STORE_STATEMENTS: &[&str] = &["CREATE TABLE IF NOT EXISTS partitioned_crawls (
+pub const STORE_STATEMENTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS partitioned_crawls (
         crawl_id TEXT NOT NULL PRIMARY KEY,
         record_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
-    ) STRICT"];
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS partition_activations (
+        crawl_id TEXT NOT NULL,
+        target_run_id TEXT NOT NULL,
+        domain_key TEXT NOT NULL,
+        from_member TEXT NOT NULL,
+        from_partition INTEGER NOT NULL,
+        map_epoch BLOB NOT NULL CHECK(length(map_epoch) = 8),
+        PRIMARY KEY (crawl_id, target_run_id, domain_key, from_member, from_partition)
+    ) STRICT, WITHOUT ROWID",
+];
 
 /// The per-major user store holding Partitioned crawl coordination state on the
 /// Lead Daemon.
@@ -344,7 +355,201 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
         .collect())
 }
 
-/// Persists `record` into the Lead Daemon's `partitioned-crawls` user store.
+/// Identity of one source-to-target domain handoff activation on a receiver,
+/// scoped by `(target_run_id, from_member, from_partition, domain_key, map_epoch)`
+/// so same-epoch multi-departure `runs adopt` from two different departing
+/// Partitions never short-circuits the second source's pending work (#4505).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ActivatedHandoffKey {
+    pub(crate) target_run_id: RunId,
+    pub(crate) from_member: String,
+    pub(crate) domain_key: String,
+    pub(crate) map_epoch: u64,
+    // Last so map publication can query the range of source Partitions.
+    pub(crate) from_partition: u32,
+}
+
+impl ActivatedHandoffKey {
+    // Big-endian bytes preserve the ordering of the full unsigned map epoch.
+    fn parameters<'a>(&'a self, crawl_id: &'a RunId) -> impl rusqlite::Params + 'a {
+        (
+            crawl_id.as_str(),
+            self.target_run_id.as_str(),
+            self.domain_key.as_str(),
+            self.from_member.as_str(),
+            self.from_partition,
+            self.map_epoch.to_be_bytes(),
+        )
+    }
+
+    /// The caller records completion on the kept volume after the reply.
+    /// Keep a receipt before replying so a restarted receiver can confirm it.
+    pub(crate) async fn save<T: Send + 'static>(
+        self,
+        store: &UserStore,
+        crawl_id: RunId,
+        committed: impl FnOnce(Self) -> T + Send + 'static,
+    ) -> Result<T, UserStoreError> {
+        store
+            .write_then(
+                move |connection| {
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO partition_activations
+                             (crawl_id, target_run_id, domain_key, from_member, from_partition, map_epoch)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT DO UPDATE SET map_epoch = max(map_epoch, excluded.map_epoch)",
+                        )?
+                        .execute(self.parameters(&crawl_id))?;
+                    Ok(self)
+                },
+                committed,
+            )
+            .await
+    }
+
+    pub(crate) async fn confirmed_epoch(
+        self,
+        store: &UserStore,
+        crawl_id: RunId,
+    ) -> Result<Option<u64>, UserStoreError> {
+        store
+            .read(None, move |connection| {
+                connection
+                    .prepare_cached(
+                        "SELECT map_epoch FROM partition_activations
+                         WHERE crawl_id = ?1 AND target_run_id = ?2 AND domain_key = ?3
+                         AND from_member = ?4 AND from_partition = ?5 AND map_epoch >= ?6",
+                    )?
+                    .query_row(self.parameters(&crawl_id), |row| {
+                        row.get(0).map(u64::from_be_bytes)
+                    })
+                    .optional()
+            })
+            .await
+    }
+}
+
+/// Only a member addition starts a new drain after publication. Other
+/// changes have their own adoption or departure workflow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublicationSource {
+    pub(crate) member: String,
+    /// Original Partition and Run, even when the source leaves before
+    /// publication. The receiver must still confirm activation in that case.
+    pub(crate) drain: Option<(u32, RunId)>,
+}
+
+/// The latest map still owed to peers, even if it moves no known domain.
+/// Keep the original sources until every acknowledgement. Recipients are
+/// derived from the current map, since a provisional target can leave too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingPublication {
+    pub(crate) epoch: u64,
+    pub(crate) sources: BTreeMap<String, PublicationSource>,
+}
+
+/// A map update and its subsequent drains have independent lifetimes.
+/// A new map may supersede a publication while older drains are still owed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingRebalance {
+    pub(crate) publication: Option<PendingPublication>,
+    /// Keep both original Runs until confirmed. A lost reply can follow activation.
+    pub(crate) domains: Vec<DomainMove>,
+    /// Joining members whose slots would move an unconfirmed domain.
+    /// Resolve their current route on the Lead before retrying.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) deferred: BTreeSet<String>,
+}
+
+impl PendingRebalance {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.publication.is_none() && self.domains.is_empty() && self.deferred.is_empty()
+    }
+
+    /// A prepared receiver cannot hand a domain to a third member until
+    /// the first source confirms. Other domains can move independently.
+    pub(crate) fn conflicts(&self, current: &PartitionMap, next: &PartitionMap) -> bool {
+        self.publication
+            .iter()
+            .flat_map(|item| item.sources.keys())
+            .chain(self.domains.iter().map(|item| &item.domain_key))
+            .any(|domain| current.owner_of(domain).member != next.owner_of(domain).member)
+    }
+
+    /// The map acknowledgement and the obligation to drain must commit
+    /// together. A duplicate or superseded acknowledgement starts no work.
+    pub(crate) fn acknowledge(
+        &mut self,
+        publication: &PendingPublication,
+        map: &PartitionMap,
+    ) -> bool {
+        if map.map_epoch != publication.epoch {
+            return false;
+        }
+        if self.publication.as_ref() == Some(publication) {
+            self.domains
+                .extend(publication.sources.iter().filter_map(|(domain, source)| {
+                    let (partition, run) = source.drain.as_ref()?;
+                    DomainMove::from_source(domain, &source.member, *partition, run, map)
+                }));
+            self.publication = None;
+        }
+        self.publication.is_none()
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredRecord {
+    #[serde(flatten)]
+    pub(crate) record: PartitionedCrawlRecord,
+    #[serde(default, skip_serializing_if = "PendingRebalance::is_empty")]
+    pub(crate) pending: PendingRebalance,
+}
+
+fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
+    let json: String = row.get(0)?;
+    serde_json::from_str(&json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn read_record(connection: &Connection, key: &str) -> rusqlite::Result<Option<StoredRecord>> {
+    connection
+        .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
+        .query_row([key], decode_record)
+        .optional()
+}
+
+/// Stage the newest entries for the ownership guards, bounded like the
+/// registry. Decode every row, including older ones, before changing memory.
+pub(crate) async fn load_for_guard(
+    store: &UserStore,
+    limit: usize,
+) -> Result<Vec<StoredRecord>, UserStoreError> {
+    store
+        .read(Vec::new(), move |connection| {
+            let mut newest = BTreeMap::new();
+            let mut rows =
+                connection.prepare_cached("SELECT record_json FROM partitioned_crawls")?;
+            for record in rows.query_map([], decode_record)? {
+                let stored = record?;
+                newest.insert(
+                    (stored.record.created_at, stored.record.crawl_id.clone()),
+                    stored,
+                );
+                if newest.len() > limit {
+                    newest.pop_first();
+                }
+            }
+            Ok(newest.into_values().collect())
+        })
+        .await
+}
+
+/// Persists `record` unless the store already has a newer Partition map.
+/// The writer checks the epoch in the same immediate transaction as the save.
+/// Updates within one epoch may add domains and archived outputs.
 ///
 /// # Errors
 ///
@@ -358,21 +563,130 @@ pub async fn save_record(
     store: &UserStore,
     record: PartitionedCrawlRecord,
 ) -> Result<(), UserStoreError> {
-    let crawl_id = record.crawl_id.as_str().to_owned();
-    let record_json =
-        serde_json::to_string(&record).expect("invariant: PartitionedCrawlRecord encodes as JSON");
-    let created_at = record.created_at;
+    save_current(store, move || Some(record)).await
+}
+
+/// Select the latest same-epoch fields on the writer, after any earlier
+/// delete has also removed the record from memory.
+pub(crate) async fn save_current(
+    store: &UserStore,
+    current: impl FnOnce() -> Option<PartitionedCrawlRecord> + Send + 'static,
+) -> Result<(), UserStoreError> {
     store
         .write(move |connection| {
-            connection
-                .prepare_cached(
-                    "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
-                )?
-                .execute((crawl_id, record_json, created_at))?;
-            Ok(())
+            let record = current().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let existing = read_record(connection, record.crawl_id.as_str())?;
+            if existing
+                .as_ref()
+                .is_some_and(|old| old.record.map.map_epoch > record.map.map_epoch)
+            {
+                return Ok(());
+            }
+            let pending = existing
+                .as_ref()
+                .map(|row| row.pending.clone())
+                .unwrap_or_default();
+            write_record(connection, existing.as_ref(), record, pending).map(drop)
         })
+        .await
+}
+
+fn write_record(
+    connection: &Connection,
+    existing: Option<&StoredRecord>,
+    record: PartitionedCrawlRecord,
+    mut pending: PendingRebalance,
+) -> rusqlite::Result<StoredRecord> {
+    if let Some(item) = &mut pending.publication {
+        item.epoch = record.map.map_epoch;
+    }
+    let stored = StoredRecord { record, pending };
+    if existing == Some(&stored) {
+        return Ok(stored);
+    }
+    let record_json =
+        serde_json::to_string(&stored).expect("invariant: PartitionedCrawlRecord encodes as JSON");
+    connection
+        .prepare_cached(
+            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
+        )?
+        .execute((
+            stored.record.crawl_id.as_str(),
+            record_json,
+            stored.record.created_at,
+        ))?;
+    Ok(stored)
+}
+
+/// Consult the receiver's committed receipts in the same transaction as
+/// the map update, even after restart or cache eviction.
+pub(crate) struct ActivationReceipts<'a>(&'a Connection);
+
+impl ActivationReceipts<'_> {
+    /// A publication names a source member, but no source Partition.
+    pub(crate) fn retain_unconfirmed(
+        &self,
+        crawl: &RunId,
+        target: &RunId,
+        epoch: u64,
+        domains: &mut BTreeMap<String, Option<String>>,
+    ) -> rusqlite::Result<()> {
+        if domains.is_empty() {
+            return Ok(());
+        }
+        let mut query = self.0.prepare_cached(
+            "SELECT domain_key, from_member FROM partition_activations
+             WHERE crawl_id = ?1 AND target_run_id = ?2 AND map_epoch = ?3",
+        )?;
+        let mut rows = query.query((crawl.as_str(), target.as_str(), epoch.to_be_bytes()))?;
+        while let Some(row) = rows.next()? {
+            let domain = row.get::<_, String>(0)?;
+            let source = row.get::<_, String>(1)?;
+            if domains.get(&domain).and_then(Option::as_deref) == Some(source.as_str()) {
+                domains.remove(&domain);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate the change on the writer and publish it only after commit, even
+/// when the caller stops waiting. A domain refusal leaves the row alone.
+pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send + 'static>(
+    store: &UserStore,
+    crawl_id: RunId,
+    change: impl FnOnce(
+        Option<&PartitionedCrawlRecord>,
+        &mut PendingRebalance,
+        ActivationReceipts<'_>,
+    ) -> Result<(R, PartitionedCrawlRecord), E>
+    + Send
+    + 'static,
+    publish: impl FnOnce(R, PartitionedCrawlRecord, PendingRebalance) -> T + Send + 'static,
+) -> Result<Result<T, E>, UserStoreError> {
+    store
+        .write_then(
+            move |connection| {
+                let previous = read_record(connection, crawl_id.as_str())?;
+                let mut pending = previous
+                    .as_ref()
+                    .map(|row| row.pending.clone())
+                    .unwrap_or_default();
+                let current = previous.as_ref().map(|row| &row.record);
+                match change(current, &mut pending, ActivationReceipts(connection)) {
+                    Ok((outcome, record)) => {
+                        let stored = write_record(connection, previous.as_ref(), record, pending)?;
+                        Ok(Ok((outcome, stored.record, stored.pending)))
+                    }
+                    Err(error) => Ok(Err(error)),
+                }
+            },
+            move |changed| {
+                changed.map(|(outcome, record, pending)| publish(outcome, record, pending))
+            },
+        )
         .await
 }
 
@@ -392,22 +706,7 @@ pub async fn load_record(
     let key = crawl_id.as_str().to_owned();
     store
         .read(None, move |connection| {
-            let row: Option<String> = connection
-                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .query_row([key], |row| row.get(0))
-                .optional()?;
-            let Some(record_json) = row else {
-                return Ok(None);
-            };
-            let record: PartitionedCrawlRecord =
-                serde_json::from_str(&record_json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-            Ok(Some(record))
+            Ok(read_record(connection, &key)?.map(|row| row.record))
         })
         .await
 }
@@ -425,15 +724,7 @@ pub async fn load_record(
 /// Dropping the future stops waiting for confirmation; a delete already queued
 /// on the store actor may still commit.
 pub async fn delete_record(store: &UserStore, crawl_id: &RunId) -> Result<(), UserStoreError> {
-    let key = crawl_id.as_str().to_owned();
-    store
-        .write(move |connection| {
-            connection
-                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .execute([key])?;
-            Ok(())
-        })
-        .await
+    remove_record(store, crawl_id, None, |_| ()).await
 }
 
 /// Deletes a Partitioned crawl record by `crawl_id` from the Lead Daemon's
@@ -457,33 +748,53 @@ pub async fn delete_record_if_unmodified(
     crawl_id: &RunId,
     guard: &FailedStartGuard,
 ) -> Result<bool, UserStoreError> {
+    remove_record(store, crawl_id, Some(guard), |result| {
+        matches!(result, Removal::Deleted)
+    })
+    .await
+}
+
+pub(crate) enum Removal {
+    Missing,
+    Changed,
+    Deleted,
+}
+
+/// After the transaction, reconcile the in-memory registration on this
+/// writer before another job can save it again.
+pub(crate) async fn remove_record<T: Send + 'static>(
+    store: &UserStore,
+    crawl_id: &RunId,
+    guard: Option<&FailedStartGuard>,
+    committed: impl FnOnce(Removal) -> T + Send + 'static,
+) -> Result<T, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
-    let guard = guard.clone();
+    let guard = guard.cloned();
     store
-        .write(move |connection| {
-            let row: Option<String> = connection
-                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .query_row([key.as_str()], |row| row.get(0))
-                .optional()?;
-            let Some(record_json) = row else {
-                return Ok(false);
-            };
-            let existing: PartitionedCrawlRecord =
-                serde_json::from_str(&record_json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-            if !existing.matches_failed_start(&guard) {
-                return Ok(false);
-            }
-            let deleted = connection
-                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .execute([key.as_str()])?;
-            Ok(deleted > 0)
-        })
+        .write_then(
+            move |connection| {
+                if let Some(guard) = guard {
+                    let Some(existing) = read_record(connection, &key)? else {
+                        return Ok(Removal::Missing);
+                    };
+                    if !existing.record.matches_failed_start(&guard) {
+                        return Ok(Removal::Changed);
+                    }
+                }
+                connection
+                    .prepare_cached("DELETE FROM partition_activations WHERE crawl_id = ?1")?
+                    .execute([&key])?;
+                let deleted = connection
+                    .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
+                    .execute([key])?;
+                Ok(if deleted > 0 {
+                    Removal::Deleted
+                } else {
+                    Removal::Missing
+                })
+            },
+            committed,
+        )
         .await
 }
 
@@ -613,9 +924,13 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // A delayed save from before the rebalance cannot make this crawl
+        // eligible for failed-start cleanup again.
+        save_record(&store, record.clone()).await.unwrap();
         assert_eq!(load_record(&store, &crawl_id).await.unwrap(), Some(epoch2));
 
         // Exact unmodified epoch-1 match deletes the row and returns true; repeat returns false.
+        delete_record(&store, &crawl_id).await.unwrap();
         save_record(&store, record.clone()).await.unwrap();
         assert!(
             delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&record))

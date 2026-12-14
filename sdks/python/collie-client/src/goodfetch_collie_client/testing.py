@@ -17,6 +17,7 @@ import ipaddress
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -170,7 +171,7 @@ class TestEngineParts:
     """What a Product's kit connects its test engine with, which `parts_of` answers."""
 
     env: dict[str, str]
-    """The engine's environment map, cleared but for its home, browsers and engine."""
+    """The engine's private home and runtime, plus the caller's browsers and engine."""
     settings: Settings
     """The connection's settings, the test's over the kit's."""
     project: str | os.PathLike[str] | None
@@ -213,6 +214,10 @@ def engine_environment(
     `engine_path_variable` is as `caller` sets it.
     """
     environment = {HOME_VARIABLE: home}
+    # Without a runtime directory the Linux session bus falls back to the
+    # user's socket in /run/user, exposing their keychain even with a cleared env.
+    if sys.platform == "linux":
+        environment["XDG_RUNTIME_DIR"] = home
     caller_home = home_of(caller)
     cache = caller.get(BROWSERS_PATH_VARIABLE) or (
         None if caller_home is None else os.path.join(caller_home, "browsers")

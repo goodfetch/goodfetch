@@ -464,8 +464,8 @@ how = "holds no value: group membership metadata, mTLS certificates, revocation 
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"
-count = 3
-how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, and transferred Partition domain state metadata"
+count = 4
+how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, transferred Partition domain state metadata, pending moves and activation receipts (crawl and target Run IDs, domain key, source member and Partition, map epoch)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder.rs"

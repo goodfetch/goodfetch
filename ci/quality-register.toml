@@ -1286,7 +1286,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap yet (ADR 0140, open question 2)" }
-today = { by_kind = { click = 5, fill = 2, press = 4, scroll_collect = 1 }, note = "human-like input and typing not run yet (#1018, #1022)" }
+today = { by_kind = { click = 5, fill = 2, human_input = 8.667, press = 4, scroll_collect = 1 }, note = "a separate human-like typing kind not run yet (#1022)" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -1497,6 +1497,20 @@ runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 13 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.stealth_setup_commands"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "CDP commands awaited per page target created to apply a `stealth` Session's Fingerprint method (`emulate_opening` or stealth init-script setup; 0 when `stealth` is off or `fingerprint_method: none`, measured per built method when on; ADR 0140, #4621)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { by_family = { B2 = 0 }, by_cell = { "B2/stealth_pool" = 4, "B2/stealth_pool_js_injection" = 1 } }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

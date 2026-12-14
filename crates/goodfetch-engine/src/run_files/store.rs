@@ -181,7 +181,7 @@ impl Staged {
     /// When the rename fails; the hidden file then goes.
     pub(crate) fn place(self) -> io::Result<()> {
         let kept = self.files.join(&self.sha256);
-        self.partial.persist(&kept).map_err(|error| error.error)?;
+        crate::durable::persist(self.partial, &kept)?;
         crate::durable::sync_folder(&self.files)?;
         Ok(())
     }

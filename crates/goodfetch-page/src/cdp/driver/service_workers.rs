@@ -255,6 +255,17 @@ fn hint(name: &str, hints: &emulation::UserAgentMetadata) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let strings = |list: &[String]| {
+        (!list.is_empty()).then(|| {
+            list.iter()
+                .map(|item| {
+                    let escaped = item.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("\"{escaped}\"")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    };
     match name {
         "sec-ch-ua" => hints.brands.as_deref().map(brands),
         "sec-ch-ua-full-version-list" => hints.full_version_list.as_deref().map(brands),
@@ -266,12 +277,14 @@ fn hint(name: &str, hints: &emulation::UserAgentMetadata) -> Option<String> {
         "sec-ch-ua-full-version" => hints.full_version.as_deref().map(quoted),
         "sec-ch-ua-bitness" => hints.bitness.as_deref().map(quoted),
         "sec-ch-ua-wow64" => hints.wow64.map(flag),
+        "sec-ch-ua-form-factors" => hints.form_factors.as_deref().and_then(strings),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use serde_json::json;
 
     use super::{ServiceWorkerChoices, Shown, browser, emulation, fetch, network, with_identity};
@@ -412,5 +425,51 @@ mod tests {
                 ("User-Agent", "Mozilla/5.0 (Windows NT 10.0) Firefox/140"),
             ]
         );
+    }
+
+    /// `Sec-CH-UA-Form-Factors` on a service-worker script fetch is formatted
+    /// from `hints.form_factors` as an RFC 8941 structured-field string list,
+    /// and omitted when absent or empty; `Sec-CH-UA-WoW64` maps `hints.wow64`.
+    #[rstest]
+    #[case::single(Some(vec!["Desktop".to_owned()]), Some(false), Some("\"Desktop\""), Some("?0"))]
+    #[case::multiple(
+        Some(vec!["Mobile".to_owned(), "Tablet".to_owned()]),
+        Some(true),
+        Some("\"Mobile\", \"Tablet\""),
+        Some("?1")
+    )]
+    #[case::empty_omitted(Some(Vec::new()), Some(false), None, Some("?0"))]
+    #[case::none_omitted(None, None, None, None)]
+    fn a_script_fetch_formats_form_factors_as_structured_field_string_list(
+        #[case] form_factors: Option<Vec<String>>,
+        #[case] wow64: Option<bool>,
+        #[case] expected_form_factors: Option<&str>,
+        #[case] expected_wow64: Option<&str>,
+    ) {
+        let mut metadata = hints();
+        metadata.form_factors = form_factors;
+        metadata.wow64 = wow64;
+        let shown = Shown {
+            user_agent: "Mozilla/5.0 (Windows NT 10.0) Edg/156".to_owned(),
+            accept_language: None,
+            hints: Some(metadata),
+        };
+        let paused: network::Headers = serde_json::from_value(json!({
+            "Service-Worker": "script",
+            "sec-ch-ua-form-factors": "\"Headless\"",
+            "sec-ch-ua-wow64": "?0",
+        }))
+        .expect("headers as the browser reports them");
+
+        let headers = with_identity(&paused, &shown);
+        let lookup = |name: &str| {
+            headers
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.value.as_str())
+        };
+
+        assert_eq!(lookup("sec-ch-ua-form-factors"), expected_form_factors);
+        assert_eq!(lookup("sec-ch-ua-wow64"), expected_wow64);
     }
 }

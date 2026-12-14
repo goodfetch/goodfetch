@@ -17,15 +17,16 @@ mod generate;
 mod population;
 mod profile;
 mod version_fields;
+mod webgpu;
 
 #[cfg(test)]
 mod tests;
 
-pub use constraints::{Constraints, NarrowingError, NarrowingKey};
+pub use constraints::{Constraints, NarrowingError, NarrowingKey, NarrowingWarning};
 pub use generate::generate;
-pub use population::{Brand, Device, EngineFamily, Os};
+pub use population::{Architecture, Brand, Device, EngineFamily, Os};
 pub use profile::{
     BrandVersion, BrowserVersion, ClientHints, ExitFacts, Geolocation, HttpProfile,
-    IdentityProfile, IdentitySeed, Navigator, Screen, VideoCard,
+    IdentityProfile, IdentitySeed, Navigator, Screen, VideoCard, WebGpuAdapter, WebGpuBackend,
 };
 pub use version_fields::{refresh_chromium_user_agent, refresh_version_fields};

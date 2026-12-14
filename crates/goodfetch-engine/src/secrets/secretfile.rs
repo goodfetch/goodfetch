@@ -191,9 +191,7 @@ fn publish(folder: &Path, path: &Path, bytes: &[u8], replace: bool) -> Result<()
     temporary.write_all(bytes).map_err(failed)?;
     temporary.as_file().sync_all().map_err(failed)?;
     if replace {
-        temporary
-            .persist(path)
-            .map_err(|error| failed(error.error))?;
+        durable::persist(temporary, path).map_err(failed)?;
     } else {
         match temporary.persist_noclobber(path) {
             Ok(_) => {}

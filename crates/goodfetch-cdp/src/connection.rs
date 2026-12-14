@@ -521,6 +521,39 @@ impl Connection {
             }))
     }
 
+    /// Queues `C` on `session` (the browser's own when `None`) without
+    /// waiting for a reply, for cancel-safe drop cleanup (such as releasing a
+    /// held pointer button or key when an action future is dropped mid-dwell).
+    /// Because the reply channel is already closed before queueing, the driver
+    /// writes the command onto the wire and never inserts a pending entry,
+    /// keeping `C1.pending_orphans` at zero.
+    pub fn send_best_effort<C: crate::Command>(
+        &self,
+        session: Option<&SessionId>,
+        params: &C,
+    ) -> bool {
+        let id = self.next_id.fetch_add(1, crate::sync::Ordering::Relaxed);
+        self.work.count(Row::CdpEncodes);
+        let method = Cow::Borrowed(C::METHOD);
+        let bytes = frame(&Outgoing {
+            id,
+            method: method.as_ref(),
+            params,
+            session: session.map(|session| session.0.as_str()),
+        });
+        let (answer, answered) = oneshot::channel();
+        drop(answered);
+        let request = Request {
+            id,
+            method,
+            session: session.cloned(),
+            bytes,
+            answer,
+            count_fetch: true,
+        };
+        self.requests.try_send(request).is_ok()
+    }
+
     /// Starts `C` on `session` (the browser's own when `None`) without
     /// waiting for anything: the command is queued for the driver at once,
     /// so commands started one after another are written in that order, and

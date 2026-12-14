@@ -158,9 +158,7 @@ pub(super) fn write(folder: &Path, digest: &str, entries: Vec<FileStat>) -> io::
         .tempfile_in(folder)?;
     staged.write_all(&bytes)?;
     staged.as_file().sync_all()?;
-    staged
-        .persist(folder.join(DIGEST_RECORD))
-        .map_err(|error| error.error)?;
+    crate::durable::persist(staged, &folder.join(DIGEST_RECORD))?;
     Ok(())
 }
 

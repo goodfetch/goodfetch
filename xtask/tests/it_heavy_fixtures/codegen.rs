@@ -1985,6 +1985,26 @@ fn cargo_deny_never_allows_a_license_allowed_for_one_package() {
     );
 }
 
+/// A license allowed only for runtime-downloaded mouse trajectory data, as
+/// CC-BY-4.0 is for the Boğaziçi dataset (#4624), is never copied into
+/// cargo-deny's crate allowlist.
+/// Covers: story:1-57
+#[test]
+fn cargo_deny_never_allows_a_license_allowed_for_downloaded_mouse_trajectories() {
+    let workspace = Workspace::from_fixture("codegen");
+    workspace.append(
+        ALLOWLIST,
+        "[[license]]\nid = \"CC-BY-4.0\"\nonly = \"downloaded-mouse-trajectories\"\n",
+    );
+
+    codegen(&workspace);
+
+    assert_eq!(
+        allowed_licenses(&workspace.read_text("deny.toml")),
+        ["MIT", "Apache-2.0", "MPL-2.0"]
+    );
+}
+
 /// Covers: story:1-57
 #[test]
 fn check_fails_on_a_stale_license_list() {

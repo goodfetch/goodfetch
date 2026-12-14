@@ -491,6 +491,10 @@ fn serve_folder(folder: &Path) -> GitHub {
 /// [`ASSETS`], and each Product crate's digest table of them.
 fn prepared(version: &str) -> Workspace {
     let workspace = Workspace::from_fixture("release");
+    workspace.commit_all();
+    let mut parts = version.split('.');
+    let minor = format!("{}.{}", parts.next().unwrap(), parts.next().unwrap());
+    workspace.git(&["tag", &format!("{minor}-branch")]);
     let outcome = workspace.xtask(&["release", "prepare", "--version", version]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     workspace.commit_all();

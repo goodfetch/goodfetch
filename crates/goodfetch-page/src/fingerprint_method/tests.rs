@@ -9,7 +9,7 @@
 )]
 
 use goodfetch_identity_profile::{
-    Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
+    Architecture, Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::run::warning::{
@@ -597,6 +597,22 @@ fn wpt_launch_args_carry_engine_flags_without_per_process_arguments(#[case] meth
         "{method} missing engine launch flag: {args:?}"
     );
     assert!(
+        args.contains(&"--disable-extensions"),
+        "{method} missing engine launch flag: {args:?}"
+    );
+    for omitted in [
+        "--disable-popup-blocking",
+        "--disable-ipc-flooding-protection",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ] {
+        assert!(
+            !args.contains(&omitted),
+            "{method} WPT stealth launch args must omit {omitted}: {args:?}"
+        );
+    }
+    assert!(
         args.contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp"),
         "{method} missing engine launch flag: {args:?}"
     );
@@ -665,6 +681,57 @@ fn changing_the_wpt_identity_seed_changes_the_generated_launch_args() {
     assert_ne!(
         first_doc["methods"]["js_injection"]["init_script"],
         second_doc["methods"]["js_injection"]["init_script"]
+    );
+}
+
+/// `wpt_launch_args` pins `Architecture::X86` rather than inheriting the
+/// build host's compile-time ISA (`Architecture::host()`), so
+/// `chromium/launch-args.json` stays byte-for-byte identical on x86_64 and
+/// aarch64 hosts even at seeds where the `X86` and `Arm` candidate pools draw
+/// different profiles (ADR 0074).
+#[test]
+fn wpt_launch_args_pins_x86_architecture_regardless_of_host_isa() {
+    // Seed 4 diverges between x86 and ARM pools (x86 draws desktop macOS
+    // Chrome; ARM excludes x86-only candidates and draws Android Chrome).
+    let seed = IdentitySeed(4);
+    let x86 = generate(
+        seed,
+        &Constraints::narrowed_with_architecture(
+            EngineFamily::Chromium,
+            &[],
+            &[],
+            &[],
+            Architecture::X86,
+        )
+        .unwrap(),
+        ExitFacts::default(),
+    );
+    let arm = generate(
+        seed,
+        &Constraints::narrowed_with_architecture(
+            EngineFamily::Chromium,
+            &[],
+            &[],
+            &[],
+            Architecture::Arm,
+        )
+        .unwrap(),
+        ExitFacts::default(),
+    );
+    assert_ne!(
+        x86.user_agent, arm.user_agent,
+        "test seed must distinguish x86 and ARM pools"
+    );
+
+    let doc = serde_json::to_value(wpt_launch_args(seed)).unwrap();
+    assert_eq!(
+        doc["identity_profile"]["user_agent"].as_str(),
+        Some(x86.user_agent.as_str()),
+        "wpt_launch_args must pin Architecture::X86"
+    );
+    assert_eq!(
+        doc["identity_profile"]["platform"].as_str(),
+        Some(x86.navigator.platform.as_str())
     );
 }
 

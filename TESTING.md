@@ -262,7 +262,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C2.document_worlds` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | must not grow | 0 | — |
 | `C2.serialization_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 2 | 2 | must not grow | 0 | — |
 | `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
-| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, press 4, scroll_collect 1; human-like input and typing not run yet (#1018, #1022) | must not grow | 0 | — |
+| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, human_input 8.667, press 4, scroll_collect 1; a separate human-like typing kind not run yet (#1022) | must not grow | 0 | — |
 | `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 ordinary per navigation (+1 only when the Consent prompt runner actually acted; Filter-list retries separate; ADR 0140 Q4) | 1 | must not grow | 0 | — |
 | `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
@@ -271,6 +271,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C5.entries` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C7.pool_walks` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C7.opening_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 13 | must not grow | 0 | — |
+| `C7.stealth_setup_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | B2 0, B2 stealth_pool 4, B2 stealth_pool_js_injection 1 | must not grow | 0 | — |
 | `C7.page_tasks` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 11 | must not grow | 0 | — |
 | `C7.relay_auth_pages` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
 | `C7.cache_digests` | C7 | B2 | `per_run` | `counts_fast` | 0 | 0 | must not grow | 0 | — |

@@ -57,13 +57,50 @@ fn curve(entropy: &mut Entropy, from: Point, to: Point, spread: Option<f64>) -> 
     let base = unit(entropy) * 25.0;
     let steps = whole((((fitts + 1.0).log2() + base) * 3.0).ceil()).max(1);
     let duration = (120.0 + 140.0 * (distance / 100.0 + 1.0).log2()) * between(entropy, (0.8, 1.2));
-    let each = millis(duration / f64::from(steps));
-    (1..=steps)
-        .map(|step| Move {
-            to: bezier(&controls, f64::from(step) / f64::from(steps)),
-            after: each,
-        })
-        .collect()
+    // Non-uniform step durations modulated by instantaneous minimum-jerk speed
+    // s'(u) = 30 u^2 (1 - u)^2: shorter steps during the fast mid-flight peak,
+    // slightly longer intervals during acceleration and terminal deceleration,
+    // while warping the Bézier parameter by s(u) = 10u^3 - 15u^4 + 6u^5.
+    let mut weights = Vec::with_capacity(usize::try_from(steps).unwrap_or(1));
+    let mut total_weight = 0.0;
+    for step in 1..=steps {
+        let mid = (f64::from(step) - 0.5) / f64::from(steps);
+        let speed = min_jerk_speed(mid);
+        let jitter = between(entropy, (0.90, 1.10));
+        let weight = (1.0 / (1.2 + 0.5 * speed)) * jitter;
+        weights.push(weight);
+        total_weight += weight;
+    }
+    let mut elapsed_weight = 0.0;
+    let mut moves = Vec::with_capacity(weights.len());
+    for (index, weight) in weights.iter().enumerate() {
+        elapsed_weight += *weight;
+        let u = if index + 1 == weights.len() {
+            1.0
+        } else {
+            (elapsed_weight / total_weight).clamp(0.0, 1.0)
+        };
+        let eased = min_jerk(u);
+        let step_ms = duration * (*weight / total_weight);
+        moves.push(Move {
+            to: bezier(&controls, eased),
+            after: millis(step_ms),
+        });
+    }
+    moves
+}
+
+/// Minimum-jerk position easing `s(u) = 10u^3 - 15u^4 + 6u^5` (Flash & Hogan).
+fn min_jerk(u: f64) -> f64 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    u3 * (10.0 + u * (-15.0 + 6.0 * u))
+}
+
+/// Instantaneous normalized minimum-jerk speed `s'(u) = 30u^2(1 - u)^2`.
+fn min_jerk_speed(u: f64) -> f64 {
+    let inv = 1.0 - u;
+    30.0 * u * u * inv * inv
 }
 
 /// An anchor: a random point of the line from `a` to `b`, moved off it

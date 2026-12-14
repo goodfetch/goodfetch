@@ -130,6 +130,14 @@ _AT = datetime(2026, 11, 28, 12, tzinfo=UTC)
             id="perform",
         ),
         pytest.param(
+            {"answer": "perform", "entry": "eff-1"},
+            ["effect.open"],
+            EffectSourceUnknown(
+                source="perform", raw={"answer": "perform", "entry": "eff-1"}
+            ),
+            id="perform-without-idempotency-key",
+        ),
+        pytest.param(
             {
                 "answer": "journal",
                 "output": "prior",

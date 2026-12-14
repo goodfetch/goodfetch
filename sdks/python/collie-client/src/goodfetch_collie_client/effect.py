@@ -150,17 +150,14 @@ def _decode_opened(
     raw: object,
 ) -> tuple[str, str] | EffectResult[object]:
     """Decodes `effect.open` into `(entry, idempotency_key)` or a finished result."""
-    members = object_members(raw)
-    answer = members.get("answer") if members is not None else None
-    if answer not in ("perform", "journal", "reconciled"):
-        return EffectSourceUnknown(
-            source=str(answer or ""),
-            raw=dict(members) if members is not None else {},
-        )
     from goodfetch_collie_client.generated.models import EffectOpened
 
     opened = result_of(EffectOpened, raw).root
-    assert _decoded(opened)
+    if not _decoded(opened):
+        members = object_members(raw) or {}
+        return EffectSourceUnknown(
+            source=str(members.get("answer") or ""), raw=dict(members)
+        )
     if opened.answer == "perform":
         return (opened.entry, opened.idempotency_key)
     if opened.answer == "journal":

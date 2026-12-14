@@ -91,12 +91,12 @@ struct Read {
 /// all it can, until the Client closes. Signals `first_read`
 /// once it holds the first request after `hello`.
 async fn serve(
-    mut lines: PeerLines,
-    mut writer: PeerWriter,
+    incoming: crate::connection::Incoming,
     said: Value,
     cap: usize,
     mut first_read: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Read {
+    let (mut lines, mut writer) = incoming.accept().await;
     let hello = lines.next_line().await.unwrap().unwrap();
     writer.write_all(&reply(&hello, &said)).await.unwrap();
     let mut held: VecDeque<String> = VecDeque::new();
@@ -187,12 +187,12 @@ fn numbered(connection: &ClientConnection, index: u64) -> Reply<Value> {
 /// 300 calls started at once against an engine that keeps [`CAP`] in
 /// flight: what they ended with, and what the engine read.
 fn three_hundred_at_once() -> (Vec<Result<Value, Error>>, Read) {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello(), async |connection| {
             all((0..300).map(|index| numbered(connection, index)).collect()).await
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, None))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, None))
     })
 }
 
@@ -227,7 +227,7 @@ fn queued_calls_leave_the_queue_in_the_order_they_were_made() {
 /// Covers: `error:deadline_exceeded`
 #[test]
 fn a_queued_call_past_its_timeout_fails_with_it_and_is_never_sent() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let (outcomes, read) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello(), async |connection| {
             let first = numbered(connection, 0);
@@ -238,7 +238,7 @@ fn a_queued_call_past_its_timeout_fails_with_it_and_is_never_sent() {
             all(vec![first, waiting]).await
         });
         let peer = async {
-            let (mut lines, mut writer) = (lines, writer);
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &capped(1))).await.unwrap();
             // Holds the one place past the queued call's timeout.
@@ -286,7 +286,7 @@ fn a_queued_call_past_its_timeout_fails_with_it_and_is_never_sent() {
 /// engine (AC 2).
 #[test]
 fn a_cancelled_queued_call_is_never_sent() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let (answered, read) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello(), async |connection| {
             let first = numbered(connection, 0);
@@ -304,7 +304,7 @@ fn a_cancelled_queued_call_is_never_sent() {
             drop(dropped);
             first.await
         });
-        tokio::join!(client, serve(lines, writer, capped(1), 1, None))
+        tokio::join!(client, serve(incoming, capped(1), 1, None))
     });
 
     assert_eq!(
@@ -321,7 +321,7 @@ fn a_cancelled_queued_call_is_never_sent() {
 /// Covers: `setting:connection.max_pending_calls`
 #[test]
 fn a_dropped_queued_call_the_engine_cannot_cancel_is_never_sent_nor_held() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_pending_calls": 2 } });
     let (answered, read) = goodfetch_test_support::runtime().block_on(async {
         let (sent, heard) = tokio::sync::oneshot::channel();
@@ -338,7 +338,7 @@ fn a_dropped_queued_call_the_engine_cannot_cancel_is_never_sent_nor_held() {
             drop(dropped);
             all(vec![first, numbered(connection, 2)]).await
         });
-        tokio::join!(client, serve(lines, writer, capped(1), 1, Some(sent)))
+        tokio::join!(client, serve(incoming, capped(1), 1, Some(sent)))
     });
 
     let indexes: Vec<Option<u64>> = read.requests.iter().map(|(_, index)| *index).collect();
@@ -358,7 +358,7 @@ fn a_dropped_queued_call_the_engine_cannot_cancel_is_never_sent_nor_held() {
 #[case::one_place(1)]
 #[case::spare_places(CAP)]
 fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound(#[case] cap: usize) {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_pending_calls": 1 } });
     let (answered, read) = goodfetch_test_support::runtime().block_on(async {
         let (sent, heard) = tokio::sync::oneshot::channel();
@@ -375,7 +375,7 @@ fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound(#[case
             drop(cancelled);
             numbered(connection, 1).await
         });
-        tokio::join!(client, serve(lines, writer, capped(cap), cap, Some(sent)))
+        tokio::join!(client, serve(incoming, capped(cap), cap, Some(sent)))
     });
 
     let methods: Vec<&str> = read
@@ -395,7 +395,7 @@ fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound(#[case
 /// until the engine answers, even if the reader never polls again.
 #[test]
 fn a_stream_past_its_credits_is_cancelled_before_the_next_call_is_sent() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (answered, read) = goodfetch_test_support::runtime().block_on(async {
         let (granted, stop_reading) = tokio::sync::oneshot::channel();
         let client = on_connection(&network, hello(), async |connection| {
@@ -418,6 +418,7 @@ fn a_stream_past_its_credits_is_cancelled_before_the_next_call_is_sent() {
             answer
         });
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &capped(1))).await.unwrap();
             let first = lines.next_line().await.unwrap().unwrap();
@@ -488,7 +489,7 @@ fn a_call_past_its_bound_is_refused_before_the_connection_runs(
     #[case] setting: &str,
     #[case] bound: OverloadedBound,
 ) {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { (setting): 1 } });
     let ((refusal, answered), read) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello_with(settings), async |connection| {
@@ -497,7 +498,7 @@ fn a_call_past_its_bound_is_refused_before_the_connection_runs(
             let refusal = poll_once(&mut numbered(connection, 1)).await;
             (refusal, first.await)
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, None))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, None))
     });
 
     assert_overloaded(refusal, bound, 1);
@@ -511,7 +512,7 @@ fn a_call_past_its_bound_is_refused_before_the_connection_runs(
 /// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`
 #[test]
 fn a_call_abandoned_before_the_connection_runs_releases_its_place_and_bytes() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({
         "connection": { "max_pending_calls": 1, "max_queued_write_bytes": 1 }
     });
@@ -524,7 +525,7 @@ fn a_call_abandoned_before_the_connection_runs_releases_its_place_and_bytes() {
             drop(abandoned);
             numbered(connection, 1).await
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, None))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, None))
     });
 
     assert!(answered.is_ok(), "{answered:?}");
@@ -537,7 +538,7 @@ fn a_call_abandoned_before_the_connection_runs_releases_its_place_and_bytes() {
 /// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
 #[test]
 fn a_cancel_waiting_to_be_written_counts_towards_the_byte_bound() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({
         "connection": { "max_pending_calls": 1, "max_queued_write_bytes": 1 }
     });
@@ -552,7 +553,7 @@ fn a_cancel_waiting_to_be_written_counts_towards_the_byte_bound() {
             drop(first);
             poll_once(&mut numbered(connection, 1)).await
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, Some(sent)))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, Some(sent)))
     });
 
     assert_overloaded(refusal, OverloadedBound::QueuedWriteBytes, 1);
@@ -577,7 +578,7 @@ fn the_byte_bound_counts_a_subscriptions_initial_credit_before_dispatch(
     #[case] bound: u64,
     #[case] expected: Option<OverloadedBound>,
 ) {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_queued_write_bytes": bound } });
     let (refusal, heard) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello_with(settings), async |connection| {
@@ -597,7 +598,7 @@ fn the_byte_bound_counts_a_subscriptions_initial_credit_before_dispatch(
             run.close().await.unwrap();
             refusal
         });
-        tokio::join!(client, crate::events::engine(lines, writer, |_| Vec::new()))
+        tokio::join!(client, crate::events::engine(incoming, |_| Vec::new()))
     });
 
     assert_eq!(refusal, expected);
@@ -616,7 +617,7 @@ fn the_byte_bound_counts_each_request_id_and_newline() {
     }))
     .unwrap();
     let bound = 2 * (line.len() + 1);
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_queued_write_bytes": bound } });
     let (answered, read) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello_with(settings), async |connection| {
@@ -630,7 +631,7 @@ fn the_byte_bound_counts_each_request_id_and_newline() {
             );
             all(vec![first, numbered(connection, 1)]).await
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, None))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, None))
     });
 
     assert!(answered.iter().all(Result::is_ok), "{answered:?}");
@@ -647,12 +648,12 @@ fn the_byte_bound_counts_each_request_id_and_newline() {
 fn abandoning_a_partly_written_call_frees_its_place_but_keeps_its_bytes() {
     use tokio::io::AsyncBufReadExt as _;
 
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({
         "connection": { "max_pending_calls": 1, "max_queued_write_bytes": 64 * 1024 }
     });
     goodfetch_test_support::runtime().block_on(async {
-        let (opened, ()) = tokio::join!(
+        let (opened, (mut lines, writer)) = tokio::join!(
             ClientConnection::open(
                 ConnectionRuntime::driven(tokio::runtime::Handle::current()),
                 &network,
@@ -660,8 +661,10 @@ fn abandoning_a_partly_written_call_frees_its_place_but_keeps_its_bytes() {
                 hello_with(settings),
             ),
             async {
+                let (mut lines, mut writer) = incoming.accept().await;
                 let hello = lines.next_line().await.unwrap().unwrap();
                 writer.write_all(&reply(&hello, &capped(2))).await.unwrap();
+                (lines, writer)
             },
         );
         let (connection, _) = opened.unwrap();
@@ -703,13 +706,13 @@ fn abandoning_a_partly_written_call_frees_its_place_but_keeps_its_bytes() {
 /// Covers: `setting:connection.max_pending_calls`, `error:connection_overloaded`
 #[test]
 fn a_call_past_the_pending_calls_bound_fails_at_once_overloaded() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_pending_calls": 2 } });
     let (outcomes, read) = goodfetch_test_support::runtime().block_on(async {
         let client = on_connection(&network, hello_with(settings), async |connection| {
             all((0..3).map(|index| numbered(connection, index)).collect()).await
         });
-        tokio::join!(client, serve(lines, writer, capped(CAP), CAP, None))
+        tokio::join!(client, serve(incoming, capped(CAP), CAP, None))
     });
 
     let Err(refused) = &outcomes[2] else {
@@ -744,7 +747,7 @@ fn a_call_past_the_pending_calls_bound_fails_at_once_overloaded() {
 fn a_call_past_the_queued_write_bytes_bound_fails_at_once_overloaded() {
     // The in-memory link holds 64 KiB the engine has not read, so the
     // larger call waits to be written while the engine reads nothing.
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let settings = json!({ "connection": { "max_queued_write_bytes": 64 * 1024 } });
     let large = "x".repeat(100 * 1024);
     let (outcomes, read) = goodfetch_test_support::runtime().block_on(async {
@@ -755,7 +758,7 @@ fn a_call_past_the_queued_write_bytes_bound_fails_at_once_overloaded() {
             all(vec![large, numbered(connection, 1)]).await
         });
         let peer = async {
-            let (mut lines, mut writer) = (lines, writer);
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             // Reads nothing until the Client has done all it can.
@@ -813,7 +816,7 @@ fn a_bound_that_is_no_whole_number_from_one_refuses_the_opening(
     #[case] bound: &str,
     #[case] value: Value,
 ) {
-    let (network, _lines, _writer) = scripted();
+    let (network, _incoming) = scripted();
     let opened = goodfetch_test_support::runtime().block_on(async {
         ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),

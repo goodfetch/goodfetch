@@ -330,7 +330,7 @@ fn blocking_effect_unwind_sends_cut_short() {
     use tokio::io::AsyncWriteExt as _;
     use tokio_util::task::TaskTracker;
 
-    let (network, mut lines, mut writer) = crate::connection::scripted();
+    let (network, incoming) = crate::connection::scripted();
     let one = NonZeroUsize::MIN;
     let server_rt = goodfetch_runtime::named(goodfetch_runtime::Threads {
         workers: Some(one),
@@ -345,6 +345,7 @@ fn blocking_effect_unwind_sends_cut_short() {
     let tasks = TaskTracker::new();
     let server = tasks.spawn_on(
         async move {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello_line = lines.next_line().await.unwrap().unwrap();
             writer
                 .write_all(&crate::connection::reply(

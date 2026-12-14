@@ -30,6 +30,7 @@ use goodfetch_protocol::engine::{ENGINE_INFO, EngineInfo, EngineInfoParams};
 use goodfetch_protocol::page::PAGE_GOTO;
 use goodfetch_protocol::settings::SettingInvalidDetails;
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 
 /// The Product version both ends speak.
 fn version() -> ProductVersion {
@@ -171,44 +172,75 @@ fn closing_and_dropping_on_an_async_worker_shuts_the_owned_runtime_down_in_the_b
     });
 }
 
-/// A peer the test scripts, at the end of an in-memory pipe.
-#[expect(
-    clippy::disallowed_types,
-    reason = "integration test double holding a one-shot in-memory Link"
-)]
-struct Scripted(tokio::sync::Mutex<Option<Link>>);
+/// A single in-memory dial. The script owns the other end of the link.
+struct Scripted<F>(F);
 
-impl Dial for Scripted {
+impl<F> Dial for Scripted<F>
+where
+    F: Fn() -> std::io::Result<Link> + Send + Sync + 'static,
+{
     fn dial(&self) -> Pin<Box<dyn Future<Output = std::io::Result<Link>> + Send + '_>> {
-        let link = self.0.try_lock().unwrap().take();
-        Box::pin(async { link.ok_or_else(|| std::io::Error::other("dialed twice")) })
+        Box::pin(std::future::ready((self.0)()))
     }
 }
 
-/// A network whose one Connection reaches the lines the test reads and
-/// writes.
-pub(crate) fn scripted() -> (
-    Network,
+/// Creates the link at dial time and hands the engine end to the script.
+/// Receiving the peer frees the channel slot, but never allows a second dial.
+fn scripted_with<P: Send + Sync + 'static>(
+    connect: impl Fn() -> (Link, P) + Send + Sync + 'static,
+) -> (Network, Incoming<P>) {
+    let opened = std::sync::OnceLock::new();
+    let (sender, incoming) = mpsc::channel(1);
+    let dial = Scripted(move || {
+        opened
+            .set(())
+            .map_err(|()| std::io::Error::other("dialed twice"))?;
+        let (link, peer) = connect();
+        sender.try_send(peer).map_err(std::io::Error::other)?;
+        Ok(link)
+    });
+    (Network::in_memory(dial), Incoming(incoming))
+}
+
+/// The lines the script reads and the writer it replies on.
+type Peer = (
     tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
-) {
+);
+
+/// The engine end of one dial. A script accepts it just once.
+pub(crate) struct Incoming<P = Peer>(mpsc::Receiver<P>);
+
+impl<P> Incoming<P> {
+    pub(crate) async fn accept(mut self) -> P {
+        self.0.recv().await.expect("the Client dials the script")
+    }
+}
+
+/// A network and the peer its one Connection reaches on opening.
+pub(crate) fn scripted() -> (Network, Incoming) {
     use tokio::io::AsyncBufReadExt as _;
-    let (client, peer) = tokio::io::duplex(64 * 1024);
-    let (client_reader, client_writer) = tokio::io::split(client);
-    let (peer_reader, peer_writer) = tokio::io::split(peer);
-    #[expect(
-        clippy::disallowed_types,
-        reason = "integration test double holding a one-shot in-memory Link"
-    )]
-    let network = Network::in_memory(Scripted(tokio::sync::Mutex::new(Some(Link::new(
-        client_reader,
-        client_writer,
-    )))));
-    (
-        network,
-        tokio::io::BufReader::new(peer_reader).lines(),
-        peer_writer,
-    )
+
+    scripted_with(|| {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (input, output) = tokio::io::split(peer);
+        let lines = tokio::io::BufReader::new(input).lines();
+        (Link::new(reader, writer), (lines, output))
+    })
+}
+
+#[test]
+fn a_scripted_peer_refuses_a_second_dial_after_accepting_the_first() {
+    let (Network::InMemory(dialer), mut incoming) = scripted() else {
+        unreachable!()
+    };
+    goodfetch_test_support::runtime().block_on(async {
+        let _first = dialer.dial().await.unwrap();
+        let _peer = incoming.0.try_recv().unwrap();
+        let refused = dialer.dial().await.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::Other);
+    });
 }
 
 /// A failed write or flush ends a link even when the peer keeps its
@@ -220,16 +252,14 @@ pub(crate) fn scripted() -> (
 fn a_failed_writer_ends_calls_even_while_the_engine_output_stays_open(#[case] capacity: usize) {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, BufWriter, duplex};
 
-    let (reader, mut peer_output) = duplex(64 * 1024);
-    let (writer, peer_input) = duplex(64 * 1024);
-    let link = Link::new(reader, BufWriter::with_capacity(capacity, writer));
-    #[expect(
-        clippy::disallowed_types,
-        reason = "integration test double holding a one-shot in-memory Link"
-    )]
-    let network = Network::in_memory(Scripted(tokio::sync::Mutex::new(Some(link))));
+    let (network, incoming) = scripted_with(move || {
+        let (reader, peer_output) = duplex(64 * 1024);
+        let (writer, peer_input) = duplex(64 * 1024);
+        let link = Link::new(reader, BufWriter::with_capacity(capacity, writer));
+        (link, (peer_input, peer_output))
+    });
     goodfetch_test_support::runtime().block_on(async {
-        let (opened, ()) = tokio::join!(
+        let (opened, peer_output) = tokio::join!(
             ClientConnection::open(
                 ConnectionRuntime::driven(tokio::runtime::Handle::current()),
                 &network,
@@ -237,6 +267,7 @@ fn a_failed_writer_ends_calls_even_while_the_engine_output_stays_open(#[case] ca
                 hello(),
             ),
             async {
+                let (peer_input, mut peer_output) = incoming.accept().await;
                 let mut lines = BufReader::new(peer_input).lines();
                 let greeting = lines.next_line().await.unwrap().unwrap();
                 drop(lines);
@@ -244,6 +275,7 @@ fn a_failed_writer_ends_calls_even_while_the_engine_output_stays_open(#[case] ca
                     .write_all(&reply(&greeting, &said()))
                     .await
                     .unwrap();
+                peer_output
             },
         );
         let (connection, _) = opened.unwrap();
@@ -294,7 +326,7 @@ fn info() -> serde_json::Value {
 #[test]
 fn a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up() {
     use tokio::io::AsyncWriteExt as _;
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let said = said();
     let started = serde_json::json!({"run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc", "lifecycle": "running", "needs": "collie", "started_as": "new"});
     let report = serde_json::json!({
@@ -314,6 +346,7 @@ fn a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up() {
     let runtime = goodfetch_test_support::runtime();
     let sent = runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said)).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
@@ -368,12 +401,13 @@ fn a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up() {
 #[test]
 fn a_call_past_its_timeout_fails_and_a_late_reply_to_it_changes_nothing() {
     use tokio::io::AsyncWriteExt as _;
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let said = said();
     let info = info();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said)).await.unwrap();
             let unanswered = lines.next_line().await.unwrap().unwrap();
@@ -481,13 +515,14 @@ enum Cut {
 /// after reading that next call.
 fn after_an_ended_call(method: &'static str, cut: Cut) -> Vec<serde_json::Value> {
     use tokio::io::AsyncWriteExt as _;
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let said = said();
     let info = info();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let (sent, heard) = tokio::sync::oneshot::channel::<()>();
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said)).await.unwrap();
             let dropped = lines.next_line().await.unwrap().unwrap();
@@ -553,11 +588,12 @@ fn open_within_against(
     answer_after: Option<Duration>,
 ) -> (Result<(), Error>, Vec<serde_json::Value>) {
     use tokio::io::AsyncWriteExt as _;
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let said = said();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             if let Some(after) = answer_after {
                 tokio::time::sleep(after).await;

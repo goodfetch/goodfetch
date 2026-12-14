@@ -120,11 +120,12 @@ async fn open(network: &Network, endpoint: &Endpoint) -> ClientConnection {
 /// Covers: `story:11-60`
 #[test]
 fn the_program_answers_the_engines_requests_with_a_result_and_with_an_error_object() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (serving, served) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             served.await.unwrap();
@@ -176,11 +177,12 @@ fn the_program_answers_the_engines_requests_with_a_result_and_with_an_error_obje
 /// Covers: `story:11-60`, `error:call_cancelled`
 #[test]
 fn a_dropped_request_is_answered_as_cancelled_by_the_program_and_the_connection_keeps_serving() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (serving, served) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             served.await.unwrap();
@@ -197,6 +199,7 @@ fn a_dropped_request_is_answered_as_cancelled_by_the_program_and_the_connection_
             let answered: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(answered, json!({"jsonrpc": "2.0", "id": 8, "result": {}}));
+            (lines, writer)
         };
         let program = async {
             let connection = open(&network, &Endpoint::InMemory).await;
@@ -206,8 +209,9 @@ fn a_dropped_request_is_answered_as_cancelled_by_the_program_and_the_connection_
             requests.next().await.unwrap().answer(json!({})).unwrap();
             connection
         };
-        let ((), connection) = tokio::join!(peer, program);
+        let (peer, connection) = tokio::join!(peer, program);
         connection.close().await.unwrap();
+        drop(peer);
     });
 }
 
@@ -218,10 +222,11 @@ where
     F: FnOnce(ClientConnection) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             assert_eq!(lines.next_line().await.unwrap(), None, "the Client closed");
@@ -233,10 +238,11 @@ where
 
 #[test]
 fn a_request_of_a_method_no_stream_serves_is_answered_with_the_method_error() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             writer
@@ -245,10 +251,12 @@ fn a_request_of_a_method_no_stream_serves_is_answered_with_the_method_error() {
                 .unwrap();
             let refused = lines.next_line().await.unwrap().unwrap();
             assert_eq!(error_of(&refused, &json!(1)), unserved());
+            (lines, writer)
         };
         let program = async { open(&network, &Endpoint::InMemory).await };
-        let ((), connection) = tokio::join!(peer, program);
+        let (peer, connection) = tokio::join!(peer, program);
         connection.close().await.unwrap();
+        drop(peer);
     });
 }
 
@@ -285,11 +293,12 @@ fn a_closed_connection_opens_no_stream() {
 
 #[test]
 fn a_request_after_its_stream_is_dropped_is_answered_with_the_method_error() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (dropped_stream, stream_dropped) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             stream_dropped.await.unwrap();
@@ -299,6 +308,7 @@ fn a_request_after_its_stream_is_dropped_is_answered_with_the_method_error() {
                 .unwrap();
             let refused = lines.next_line().await.unwrap().unwrap();
             assert_eq!(error_of(&refused, &json!(1)), unserved());
+            (lines, writer)
         };
         let program = async {
             let connection = open(&network, &Endpoint::InMemory).await;
@@ -306,20 +316,22 @@ fn a_request_after_its_stream_is_dropped_is_answered_with_the_method_error() {
             dropped_stream.send(()).unwrap();
             connection
         };
-        let ((), connection) = tokio::join!(peer, program);
+        let (peer, connection) = tokio::join!(peer, program);
         connection.close().await.unwrap();
+        drop(peer);
     });
 }
 
 /// Covers: `error:call_cancelled`
 #[test]
 fn a_dropped_stream_answers_the_requests_it_held_as_dropped() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (serving, served) = oneshot::channel();
     let (held, holding) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             served.await.unwrap();
@@ -347,6 +359,7 @@ fn a_dropped_stream_answers_the_requests_it_held_as_dropped() {
             }
             given_back.sort_unstable();
             assert_eq!(given_back, [1, 2]);
+            (lines, writer)
         };
         let program = async {
             let connection = open(&network, &Endpoint::InMemory).await;
@@ -356,18 +369,20 @@ fn a_dropped_stream_answers_the_requests_it_held_as_dropped() {
             drop(requests);
             connection
         };
-        let ((), connection) = tokio::join!(peer, program);
+        let (peer, connection) = tokio::join!(peer, program);
         connection.close().await.unwrap();
+        drop(peer);
     });
 }
 
 #[test]
 fn a_request_held_past_close_cannot_be_answered() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (serving, served) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             served.await.unwrap();
@@ -568,12 +583,16 @@ async fn drive_named_sdk_handler_peer(
 fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_drop() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
-        let peer = drive_named_sdk_handler_peer(&mut lines, &mut writer, ready_rx, dropped_rx);
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            drive_named_sdk_handler_peer(&mut lines, &mut writer, ready_rx, dropped_rx).await;
+            (lines, writer)
+        };
         let program = async {
             let mut hello_params = hello();
             hello_params.handlers = BTreeMap::from([
@@ -632,8 +651,9 @@ fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_dro
             dropped_tx.send(()).unwrap();
             connection
         };
-        let ((), connection) = tokio::join!(peer, program);
+        let (peer, connection) = tokio::join!(peer, program);
         connection.close().await.unwrap();
+        drop(peer);
     });
 }
 
@@ -727,10 +747,13 @@ async fn drive_page_of_peer(
 fn page_of_attaches_attempt_pair_and_program_pages_omit_it() {
     use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
 
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let seen = runtime.block_on(async {
-        let peer = drive_page_of_peer(&mut lines, &mut writer);
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            drive_page_of_peer(&mut lines, &mut writer).await
+        };
         let program = async {
             let connection = open(&network, &Endpoint::InMemory).await;
             let run = connection.start().await.unwrap();

@@ -1,7 +1,7 @@
 # Which of xtask's top-level modules may import which (ADR 0126).
 [modules]
 acceptance = ["github"]
-advisories = ["check", "environment", "git", "github", "pinned"]
+advisories = ["check", "environment", "git", "github", "output", "pinned"]
 affected = ["child_cargo", "codegen", "environment", "features", "foxhound_side", "gate_narrowed", "git", "kennel", "metadata", "output", "package_dependencies", "perf", "register", "screenshots", "test_tiers", "tlc", "tree"]
 agents_drift = ["check", "justfile", "tree", "wording"]
 all_green = ["affected", "check", "environment", "github", "workflow"]

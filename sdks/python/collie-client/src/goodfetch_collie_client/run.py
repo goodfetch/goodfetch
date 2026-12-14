@@ -62,7 +62,6 @@ from goodfetch_collie_client.listeners import (
 )
 from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import LoopStopped
-from goodfetch_collie_client.secrets import reject_secret_placeholder
 from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads, Sequence
 
 if TYPE_CHECKING:
@@ -663,13 +662,9 @@ class _AsyncHost(Generic[_Id]):
 
 def _wire(params: BaseModel) -> dict[str, object]:
     """`params` as the call sends them."""
-    return params.model_dump(
-        mode="json",
-        by_alias=True,
-        exclude_unset=True,
-        warnings=False,
-        fallback=reject_secret_placeholder,
-    )
+    from goodfetch_collie_client._internal import wire_params
+
+    return wire_params(params)
 
 
 class _SyncHost(Generic[_Id]):

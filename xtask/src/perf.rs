@@ -626,7 +626,7 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
         if let Some(base) = &base {
             base_measured.extend(bundle::entry_subjects(base)?);
         }
-        bundle_ceiling_findings.extend(bundle_ceiling_findings_for(&head_path)?);
+        bundle_ceiling_findings.extend(bundle_ceiling_findings_for(&head_path, reports.gating)?);
         measured.extend(bundle::read(base.as_deref(), &head_path)?);
     }
     if let Some(head) = &reports.protocol_head {
@@ -683,7 +683,7 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let mut budget_findings = Vec::new();
     // A broken or dropped measurement fails whatever the gating.
     let mut findings = ceilings::not_measured(&ceilings);
-    findings.extend(bundle_ceiling_findings);
+    budget_findings.extend(bundle_ceiling_findings);
     for row in &rows {
         match row_finding(row, gating) {
             Some(RowFinding::Budget(finding)) => budget_findings.push(finding),
@@ -767,18 +767,20 @@ fn row_finding(row: &Row, gating: Gating) -> Option<RowFinding> {
     }
 }
 
-fn bundle_ceiling_findings_for(head_path: &Path) -> Result<Vec<Finding>> {
+fn bundle_ceiling_findings_for(head_path: &Path, gating: Gating) -> Result<Vec<Finding>> {
     Ok(bundle::failed_entries(head_path)?
         .into_iter()
         .map(|failed| {
+            let remedy =
+                gating.remedy("no \"Performance change\" section passes an absolute ceiling");
             let message = match failed.size_limit {
                 Some(limit) => format!(
-                    "is {} against its size-limit ceiling of {}; no \"Performance change\" section passes an absolute ceiling",
+                    "is {} against its size-limit ceiling of {}; {remedy}",
                     table::value(Figure::Brotli, failed.size),
                     table::value(Figure::Brotli, limit),
                 ),
                 None => format!(
-                    "is {} and failed its size-limit absolute ceiling (passed=false)",
+                    "is {} and failed its size-limit absolute ceiling (passed=false); {remedy}",
                     table::value(Figure::Brotli, failed.size),
                 ),
             };

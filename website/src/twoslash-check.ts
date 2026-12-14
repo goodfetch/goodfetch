@@ -8,12 +8,13 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createTwoslasher, type TS, type TwoslashInstance, type TwoslashReturn } from "twoslash";
-import ts6 from "typescript-6";
+import ts6, { type CompilerOptions as Ts6CompilerOptions } from "typescript-6";
 import { visit, where, type MarkdownNode, type RemarkPlugin } from "./language-check.ts";
 import { parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
 
 export { parseTwoslashHovers, type TwoslashHover };
 export type ProductRendering = "collie" | "foxhound";
+export type TwoslashCompilerOptions = Ts6CompilerOptions;
 
 export interface TwoslashCodeNode extends MarkdownNode {
   type: "code";
@@ -37,6 +38,8 @@ export interface TwoslashCheckOptions {
   timingsPath?: string | undefined;
   /** Optional explicit context fingerprint override (defaults to hashing SDK TypeScript sources and toolchain versions). */
   contextFingerprint?: string | undefined;
+  /** Optional TypeScript compiler option overrides merged into the effective Twoslash options. */
+  compilerOptions?: Partial<TwoslashCompilerOptions> | undefined;
 }
 
 export interface TwoslashProductTiming {
@@ -75,7 +78,7 @@ interface CachedTwoslashEntry {
   readonly hovers: readonly TwoslashHover[];
 }
 
-const CACHE_SCHEMA_VERSION = 1;
+const CACHE_SCHEMA_VERSION = 2;
 const MAX_PERSISTED_CACHE_ENTRIES = 8192;
 const MAX_SLOWEST_BLOCKS = 10;
 
@@ -120,9 +123,27 @@ function collectTypeScriptSources(dir: string, out: string[]): void {
   }
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 function computeProductContextHash(
   repoRoot: string,
   product: ProductRendering,
+  compilerOptions: TwoslashCompilerOptions,
   explicitFingerprint?: string,
 ): string {
   const hash = createHash("sha256");
@@ -130,6 +151,7 @@ function computeProductContextHash(
   hash.update(`product:${product}\0`);
   hash.update(`twoslash:${readPackageVersion("twoslash/package.json")}\0`);
   hash.update(`ts6:${readPackageVersion("typescript-6/package.json")}\0`);
+  hash.update(`compilerOptions:${JSON.stringify(canonicalizeJsonValue(compilerOptions))}\0`);
   if (explicitFingerprint !== undefined) {
     hash.update(`override:${explicitFingerprint}\0`);
     return hash.digest("hex");
@@ -257,7 +279,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function buildTwoslasher(repoRoot: string, product: ProductRendering): TwoslashInstance {
+function buildCompilerOptions(
+  repoRoot: string,
+  product: ProductRendering,
+  overrides?: Partial<TwoslashCompilerOptions>,
+): TwoslashCompilerOptions {
+  const base: TwoslashCompilerOptions = {
+    strict: true,
+    exactOptionalPropertyTypes: true,
+    noUncheckedIndexedAccess: true,
+    target: ts6.ScriptTarget.ESNext,
+    module: ts6.ModuleKind.ESNext,
+    moduleResolution: ts6.ModuleResolutionKind.Bundler,
+    jsx: ts6.JsxEmit.ReactJSX,
+    noEmit: true,
+    skipLibCheck: true,
+    types: ["node"],
+    typeRoots: [
+      join(repoRoot, "website/node_modules/@types"),
+      join(repoRoot, "node_modules/@types"),
+    ],
+    paths: productPaths(repoRoot, product),
+  };
+  if (overrides === undefined) {
+    return base;
+  }
+  return { ...base, ...overrides };
+}
+
+function buildTwoslasher(
+  repoRoot: string,
+  product: ProductRendering,
+  compilerOptions: TwoslashCompilerOptions,
+): TwoslashInstance {
   // `twoslash` types `tsModule` against the workspace's `typescript` package,
   // while STYLE.md keeps `typescript-6` (`npm:typescript@6.0.3`) as the
   // compiler-API alias for Twoslash.
@@ -269,21 +323,7 @@ function buildTwoslasher(repoRoot: string, product: ProductRendering): TwoslashI
     tsModule: candidate,
     tsLibDirectory: ts6LibDirectory(),
     vfsRoot: join(repoRoot, "sdks/typescript", product),
-    compilerOptions: {
-      strict: true,
-      target: ts6.ScriptTarget.ESNext,
-      module: ts6.ModuleKind.ESNext,
-      moduleResolution: ts6.ModuleResolutionKind.Bundler,
-      jsx: ts6.JsxEmit.ReactJSX,
-      noEmit: true,
-      skipLibCheck: true,
-      types: ["node"],
-      typeRoots: [
-        join(repoRoot, "website/node_modules/@types"),
-        join(repoRoot, "node_modules/@types"),
-      ],
-      paths: productPaths(repoRoot, product),
-    },
+    compilerOptions,
   });
 }
 
@@ -308,6 +348,7 @@ export function createTwoslashCheckController(
   options: TwoslashCheckOptions,
 ): TwoslashCheckController {
   const instances = new Map<ProductRendering, TwoslashInstance>();
+  const compilerOptionsByProduct = new Map<ProductRendering, TwoslashCompilerOptions>();
   const contextHashes = new Map<ProductRendering, string>();
   const cache = loadDiskCache(options.cachePath);
   const seenKeys = new Set<string>();
@@ -323,6 +364,16 @@ export function createTwoslashCheckController(
   let totalElapsedMs = 0;
   const missTimings: TwoslashSlowBlock[] = [];
 
+  const getCompilerOptions = (product: ProductRendering): TwoslashCompilerOptions => {
+    const existing = compilerOptionsByProduct.get(product);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const computed = buildCompilerOptions(options.repoRoot, product, options.compilerOptions);
+    compilerOptionsByProduct.set(product, computed);
+    return computed;
+  };
+
   const getContextHash = (product: ProductRendering): string => {
     const existing = contextHashes.get(product);
     if (existing !== undefined) {
@@ -331,6 +382,7 @@ export function createTwoslashCheckController(
     const computed = computeProductContextHash(
       options.repoRoot,
       product,
+      getCompilerOptions(product),
       options.contextFingerprint,
     );
     contextHashes.set(product, computed);
@@ -342,7 +394,7 @@ export function createTwoslashCheckController(
     if (existing !== undefined) {
       return existing;
     }
-    const created = buildTwoslasher(options.repoRoot, product);
+    const created = buildTwoslasher(options.repoRoot, product, getCompilerOptions(product));
     instances.set(product, created);
     return created;
   };

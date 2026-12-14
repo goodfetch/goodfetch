@@ -78,6 +78,11 @@ from goodfetch_collie_client.sequence import Sequence
 from goodfetch_collie_client.settings import settings_on_wire
 from pydantic import BaseModel, ConfigDict
 
+from goodfetch_foxhound._internal import (
+    CrawlRunInternals,
+    crawl_run_internals,
+    register_crawl_run,
+)
 from goodfetch_foxhound.crawl import (
     AfterResponseContext,
     AsyncAfterResponseContext,
@@ -305,8 +310,24 @@ class AsyncCrawlRun(AsyncRun):
         self._attempts: set[_Attempt] = set()
         self._workers: WorkerPool | None = None
         self._stopping = False
+        register_crawl_run(
+            self,
+            CrawlRunInternals(
+                crawl=self._crawl,
+                add_seed=AsyncCrawlRun._add_seed,
+                add_seeds=AsyncCrawlRun._add_seeds,
+                committed_records=AsyncCrawlRun._committed_records,
+                rejected=AsyncCrawlRun._rejected,
+                set_workers=AsyncCrawlRun._set_workers,
+                handle=AsyncCrawlRun._handle,
+                handle_hook=AsyncCrawlRun._handle_hook,
+            ),
+        )
         if hold:
             crawls.hold(self, self._handle, self._handle_hook)
+
+    def _set_workers(self, pool: WorkerPool) -> None:
+        self._workers = pool
 
     def seeds(self) -> list[Enqueued]:
         """Each seed's original answer in order, with no round trip (ADR 0102).
@@ -1552,8 +1573,9 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         run = self._crawl_run
+        internals = crawl_run_internals(run)
         candidate = build_seed_for_crawl(
-            run._crawl,  # pyright: ignore[reportPrivateUsage]
+            internals.crawl,
             seed_or_url,
             label,
             payload,
@@ -1565,7 +1587,9 @@ class CrawlRun(Run):
             key,
         )
         try:
-            return self._loop.call(lambda: run._add_seed(candidate, attempt=None))  # pyright: ignore[reportPrivateUsage]
+            return self._loop.call(
+                lambda: internals.add_seed(run, candidate, attempt=None)
+            )
         except LoopStopped:
             raise closed_error("run.add_seed") from None
 
@@ -1593,7 +1617,7 @@ class CrawlRun(Run):
         run = self._crawl_run
 
         async def opening() -> AsyncSequence[Enqueued]:
-            return run._add_seeds(seeds, attempt=None)  # pyright: ignore[reportPrivateUsage]
+            return crawl_run_internals(run).add_seeds(run, seeds, attempt=None)
 
         return _on_thread(self._loop, "run.add_seeds", opening)
 
@@ -1992,19 +2016,25 @@ class _AttemptReads:
         self, dataset: Dataset[R], after: int | None
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
-        return self._run._committed_records(dataset, after)  # pyright: ignore[reportPrivateUsage]
+        return crawl_run_internals(self._run).committed_records(
+            self._run, dataset, after
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], after: int | None
     ) -> AsyncSequence[RejectedRecord]:
         """The rejected Records of `dataset` committed when it is sent, past `after`."""
-        return self._run._rejected(dataset, after, committed=True)  # pyright: ignore[reportPrivateUsage]
+        return crawl_run_internals(self._run).rejected(
+            self._run, dataset, after, committed=True
+        )
 
     async def add_seed(
         self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
     ) -> Enqueued:
         """Adds one seed staged with this attempt."""
-        return await self._run._add_seed(candidate, attempt=self._attempt)  # pyright: ignore[reportPrivateUsage]
+        return await crawl_run_internals(self._run).add_seed(
+            self._run, candidate, attempt=self._attempt
+        )
 
     def add_seeds(
         self,
@@ -2012,7 +2042,9 @@ class _AttemptReads:
         | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
     ) -> AsyncSequence[Enqueued]:
         """Streams seeds staged with this attempt."""
-        return self._run._add_seeds(seeds, attempt=self._attempt)  # pyright: ignore[reportPrivateUsage]
+        return crawl_run_internals(self._run).add_seeds(
+            self._run, seeds, attempt=self._attempt
+        )
 
     def build_seed(
         self,
@@ -2028,7 +2060,7 @@ class _AttemptReads:
     ) -> RequestSeed | SitemapSeed | SyndicationSeed:
         """Builds and validates one seed against the Run's crawl."""
         return build_seed_for_crawl(
-            self._run._crawl,  # pyright: ignore[reportPrivateUsage]
+            crawl_run_internals(self._run).crawl,
             seed_or_url,
             label,
             payload,
@@ -2578,7 +2610,7 @@ class CrawlRuns:
             else:
                 try:
                     await pool.join(run.id)
-                    run._workers = pool  # pyright: ignore[reportPrivateUsage]
+                    crawl_run_internals(run).set_workers(run, pool)
                 except BaseException:
                     await pool.stop()
                     await run.close()
@@ -2698,7 +2730,9 @@ class CrawlRuns:
             # handler runs so `_threaded[ephemeral]` stays alive.
             sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
             try:
-                return await ephemeral._handle(request, attempt)  # pyright: ignore[reportPrivateUsage]
+                return await crawl_run_internals(ephemeral).handle(
+                    ephemeral, request, attempt
+                )
             finally:
                 del sync_wrapper
         run_id = request.run_id.root
@@ -2741,7 +2775,9 @@ class CrawlRuns:
             )
             sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
             try:
-                return await ephemeral._handle_hook(request, attempt)  # pyright: ignore[reportPrivateUsage]
+                return await crawl_run_internals(ephemeral).handle_hook(
+                    ephemeral, request, attempt
+                )
             finally:
                 del sync_wrapper
         run_id = request.run_id.root

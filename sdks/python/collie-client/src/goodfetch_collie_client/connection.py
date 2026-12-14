@@ -77,7 +77,6 @@ from goodfetch_collie_client.run import AsyncRun, explain_params
 from goodfetch_collie_client.run_view import AsyncRunView
 from goodfetch_collie_client.secrets import (
     SECRETS_RESOLVE,
-    reject_secret_placeholder,
     serve_secret_resolver,
 )
 from goodfetch_collie_client.settings import settings_on_wire
@@ -1696,13 +1695,9 @@ def _run_moved_advertise_url(error: GoodfetchError) -> str | None:
 
 def _wire(params: BaseModel) -> dict[str, object]:
     """`params` as the wire spells them, a field left unset left out."""
-    return params.model_dump(
-        mode="json",
-        by_alias=True,
-        exclude_unset=True,
-        warnings=False,
-        fallback=reject_secret_placeholder,
-    )
+    from goodfetch_collie_client._internal import wire_params
+
+    return wire_params(params)
 
 
 def _usage_set_params(limit: RunLimit) -> UsageSetParams:

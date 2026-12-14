@@ -127,6 +127,32 @@ describe("twoslashCheck", () => {
     expect(py.value).toBe("def f(): pass\n");
   });
 
+  test("enforces exactOptionalPropertyTypes and noUncheckedIndexedAccess", () => {
+    const uncheckedIndex = tsNode(
+      "const items: string[] = ['a'];\nexport const first: string = items[0];\n",
+      "ts",
+      7,
+    );
+    expect(() =>
+      plugin(
+        { type: "root", children: [uncheckedIndex] },
+        { path: `${docsDir}/collie/strict-index.md` },
+      ),
+    ).toThrow(/strict-index\.md:7/);
+
+    const exactOptional = tsNode(
+      "interface Opts { flag?: boolean }\nexport const opts: Opts = { flag: undefined };\n",
+      "ts",
+      11,
+    );
+    expect(() =>
+      plugin(
+        { type: "root", children: [exactOptional] },
+        { path: `${docsDir}/collie/strict-optional.md` },
+      ),
+    ).toThrow(/strict-optional\.md:11/);
+  });
+
   test("checks `{/* names: foxhound */}` blocks on a Collie page against Foxhound packages and strips meta", () => {
     const node = tsNode(
       ['import { Foxhound } from "@goodfetch/foxhound";', "export type F = Foxhound;"].join("\n"),
@@ -302,6 +328,52 @@ describe("twoslashCheck", () => {
           { path: `${docsDir}/collie/bad.md` },
         ),
       ).toThrow(/bad\.md:3/);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("invalidates cached Twoslash output when compilerOptions change or schema version is stale", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "goodfetch-twoslash-opts-"));
+    try {
+      const cachePath = join(workDir, "twoslash-cache.json");
+      const strictOnlyFailure = [
+        "const items: string[] = ['a'];",
+        "export const first: string = items[0];",
+      ].join("\n");
+
+      const relaxed = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+        compilerOptions: { noUncheckedIndexedAccess: false },
+      });
+      relaxed.remarkPlugin()(
+        { type: "root", children: [tsNode(strictOnlyFailure, "ts", 9)] },
+        { path: `${docsDir}/collie/opts.md` },
+      );
+      relaxed.write();
+      expect(relaxed.report().cacheMisses).toBe(1);
+
+      const persisted: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+      expect(persisted).toMatchObject({ version: 2 });
+
+      // Same cachePath and contextFingerprint, but default strict compilerOptions
+      // (noUncheckedIndexedAccess: true) MUST miss the cache and fail type-checking.
+      const strict = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+      });
+      expect(() =>
+        strict.remarkPlugin()(
+          { type: "root", children: [tsNode(strictOnlyFailure, "ts", 9)] },
+          { path: `${docsDir}/collie/opts.md` },
+        ),
+      ).toThrow(/opts\.md:9/);
+      expect(strict.report().cacheHits).toBe(0);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

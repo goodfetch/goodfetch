@@ -652,7 +652,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AckTraceCounter {
 
 /// Regression for HIGH #2 (Disprove #1/#4/#7): a delayed live-handoff retry
 /// (`adopted: false`) arriving after `ActivateDomainHandler` MUST short-circuit
-/// on `state.is_activated(&activated_key)` without re-fencing the receiver, and
+/// on the matching activation receipt without re-fencing the receiver, and
 /// pre-activation live retries MUST NOT emit duplicate `ack_handoff` traces.
 #[tokio::test]
 #[expect(
@@ -2237,31 +2237,203 @@ async fn a_refused_deferred_join_is_retried_without_another_notification() {
     assert_eq!(*drains.lock(), ["worker-b", "worker-e"]);
 }
 
-#[tokio::test]
-async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
-    let env = TestEnv::new();
-    let (owner, store) = inline_store(&env);
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.bind_store(store.clone());
-    let record = registered_crawl(&state, "adopted");
-    let mut request = ActivateDomainRequest {
-        crawl_id: record.crawl_id.clone(),
-        from_member: "departed".to_owned(),
-        from_partition: 1,
-        target_run_id: record.map.slots[0].run_id.clone(),
-        member: "lead".to_owned(),
-        domain_key: "moving.test".to_owned(),
-        map_epoch: 1,
+fn activation_for(handoff: &HandoffDomainRequest) -> ActivateDomainRequest {
+    ActivateDomainRequest {
+        crawl_id: handoff.crawl_id.clone(),
+        from_member: handoff.from_member.clone(),
+        from_partition: handoff.from_partition,
+        target_run_id: handoff.to_run_id.clone(),
+        member: handoff.to_member.clone(),
+        domain_key: handoff.snapshot.domain_key.clone(),
+        map_epoch: handoff.map_epoch,
         reconcile_withdrawn_source: false,
-    };
-    crate::store::save_record(&store, record).await.unwrap();
-    let activate = |state, request: &ActivateDomainRequest| {
-        super::handoff::ActivateDomainHandler(state).handle(
-            "lead".to_owned(),
+    }
+}
+
+async fn install_on_receiver(handler: &dyn PeerExtensionHandler, handoff: &HandoffDomainRequest) {
+    let reply = handler
+        .handle(
+            handoff.from_member.clone(),
+            LeadEpoch::new(1),
+            serde_json::to_value(handoff).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["acked"], true, "{reply}");
+    assert_eq!(reply["already_activated"], false, "{reply}");
+}
+
+async fn receiver_activation(
+    handler: &dyn PeerExtensionHandler,
+    request: &ActivateDomainRequest,
+) -> Result<Value, CallError> {
+    handler
+        .handle(
+            request.from_member.clone(),
             LeadEpoch::new(1),
             serde_json::to_value(request).unwrap(),
         )
+        .await
+}
+
+fn receiver_fixture(seed: u64) -> (LivePartitionSpec, HandoffDomainRequest) {
+    let spec = LivePartitionSpec {
+        seed,
+        crawl_id: RunId::parse("adopted").unwrap(),
+        partition: 0,
+        member: "lead",
+        run_id: RunId::parse("adopted-p0").unwrap(),
+        map_epoch: 1,
+        initial_seed_url: "https://stay.test/page-1",
+        initial_held_domains: vec!["stay.test".to_owned()],
     };
+    let mut handoff = empty_handoff_request(
+        spec.crawl_id.clone(),
+        spec.run_id.clone(),
+        "moving.test",
+        spec.map_epoch,
+    );
+    handoff.to_member = spec.member.to_owned();
+    handoff.to_partition = spec.partition;
+    handoff.from_partition = 1;
+    (spec, handoff)
+}
+
+async fn change_receiver_lifecycle(session: &mut PartitionSession, run: &RunId, method: &str) {
+    let reply = send_rpc(
+        &mut session.writer,
+        &mut session.lines,
+        method,
+        method,
+        json!({ "run_id": run.as_str() }),
+    )
+    .await;
+    assert!(reply.get("result").is_some(), "{method} failed: {reply}");
+}
+
+#[tokio::test]
+async fn a_paused_receiver_declines_activation_until_its_hold_can_be_cleared() {
+    let (spec, handoff) = receiver_fixture(4527);
+    with_live_partition(
+        spec,
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            install_on_receiver(session.extension(PEER_HANDOFF_DOMAIN).as_ref(), &handoff).await;
+            let activate = session.extension(PEER_ACTIVATE_DOMAIN);
+            let request = activation_for(&handoff);
+            change_receiver_lifecycle(&mut session, &handoff.to_run_id, "run.pause").await;
+            assert!(!session.runtime.is_live(&handoff.to_run_id).await);
+            let paused = receiver_activation(activate.as_ref(), &request)
+                .await
+                .unwrap();
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                1
+            );
+            // An empty offline adoption must not bypass a pending live hold.
+            let mut offline = handoff.clone();
+            offline.adopted = true;
+            let retry = session
+                .extension(PEER_HANDOFF_DOMAIN)
+                .handle(
+                    offline.from_member.clone(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(offline).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(retry["acked"], false, "{retry}");
+            assert_eq!(paused["activated"], false, "{paused}");
+            change_receiver_lifecycle(&mut session, &handoff.to_run_id, "run.resume").await;
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                1
+            );
+            let live = receiver_activation(activate.as_ref(), &request)
+                .await
+                .unwrap();
+            assert_eq!(live["activated"], true, "{live}");
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                0
+            );
+            session.abort_run(&handoff.to_run_id).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_offline_receiver_confirms_only_the_installed_partition() {
+    let (spec, mut handoff) = receiver_fixture(4528);
+    handoff.adopted = true;
+    handoff
+        .snapshot
+        .domain_state
+        .insert("scope".to_owned(), json!({"limit": 1}));
+    with_live_partition(
+        spec,
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            change_receiver_lifecycle(&mut session, &handoff.to_run_id, "run.stop").await;
+            assert!(!session.runtime.is_live(&handoff.to_run_id).await);
+            install_on_receiver(session.extension(PEER_HANDOFF_DOMAIN).as_ref(), &handoff).await;
+            assert_eq!(count_sentinel(&session.run_file, "moving.test", "scope"), 1);
+            let activate = session.extension(PEER_ACTIVATE_DOMAIN);
+            let mut request = activation_for(&handoff);
+            request.from_partition = 2;
+            let unrelated = receiver_activation(activate.as_ref(), &request)
+                .await
+                .unwrap();
+            request.from_partition = 1;
+            let installed = receiver_activation(activate.as_ref(), &request)
+                .await
+                .unwrap();
+            assert_eq!(installed["activated"], true, "{installed}");
+            assert_eq!(unrelated["activated"], false, "{unrelated}");
+        },
+    )
+    .await;
+}
+
+async fn receive_adoption(
+    session: &PartitionSession,
+    env: &TestEnv,
+    handoff: &HandoffDomainRequest,
+) -> PartitionMap {
+    let (owner, store) = inline_store(env);
+    let state = Arc::new(State::new(session.runtime.clone()));
+    state.bind_store(store.clone());
+    let record = registered_crawl(&state, handoff.crawl_id.as_str());
+    let map = record.map.clone();
+    crate::store::save_record(&store, record).await.unwrap();
+    install_on_receiver(
+        &super::handoff::HandoffDomainHandler(Arc::clone(&state)),
+        handoff,
+    )
+    .await;
+    assert_eq!(
+        count_sentinel(
+            &session.run_file,
+            "moving.test",
+            "__goodfetch_held_incoming"
+        ),
+        1
+    );
+    let mut request = activation_for(handoff);
+    let activate = super::handoff::ActivateDomainHandler(state);
     store
         .write(|db| {
             db.execute_batch(
@@ -2271,11 +2443,11 @@ async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
         })
         .await
         .unwrap();
-    let failure = activate(Arc::clone(&state), &request).await.unwrap_err();
+    let failure = receiver_activation(&activate, &request).await.unwrap_err();
     assert_eq!(failure.code(), ProtocolFailure::InternalError.name());
     request.reconcile_withdrawn_source = true;
     assert_eq!(
-        activate(Arc::clone(&state), &request).await.unwrap()["activated"],
+        receiver_activation(&activate, &request).await.unwrap()["activated"],
         false
     );
     request.reconcile_withdrawn_source = false;
@@ -2283,25 +2455,96 @@ async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
         .write(|db| db.execute_batch("DROP TRIGGER refuse_activation"))
         .await
         .unwrap();
-    assert_eq!(activate(state, &request).await.unwrap()["activated"], true);
+    assert_eq!(
+        receiver_activation(&activate, &request).await.unwrap()["activated"],
+        true
+    );
+    assert_eq!(
+        count_sentinel(
+            &session.run_file,
+            "moving.test",
+            "__goodfetch_held_incoming"
+        ),
+        0
+    );
+    drop(activate);
     owner.stop().await;
+    map
+}
 
-    let (owner, store) = inline_store(&env);
-    let restarted = Arc::new(State::new(CrawlRuntime::default()));
-    restarted.bind_store(store.clone());
-    request.reconcile_withdrawn_source = true;
-    let confirmed = activate(Arc::clone(&restarted), &request).await.unwrap();
-    request.from_partition = 2;
-    let unrelated = activate(Arc::clone(&restarted), &request).await.unwrap();
-    request.from_partition = 1;
-    crate::store::delete_record(&store, &request.crawl_id)
-        .await
-        .unwrap();
-    let deleted = activate(restarted, &request).await.unwrap();
-    owner.stop().await;
-    assert_eq!(deleted["activated"], false);
-    assert_eq!(unrelated["activated"], false);
-    assert_eq!(confirmed["activated"], true);
+#[tokio::test]
+async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
+    let (spec, mut handoff) = receiver_fixture(4526);
+    handoff.adopted = true;
+    with_live_partition(
+        spec,
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            let env = TestEnv::new();
+            let map = receive_adoption(&session, &env, &handoff).await;
+            change_receiver_lifecycle(&mut session, &handoff.to_run_id, "run.pause").await;
+            change_receiver_lifecycle(&mut session, &handoff.to_run_id, "run.resume").await;
+            let (owner, store) = inline_store(&env);
+            let restarted = Arc::new(State::new(session.runtime.clone()));
+            restarted.bind_store(store.clone());
+
+            let mut request = activation_for(&handoff);
+            let publication = PublishMapRequest {
+                crawl_id: request.crawl_id.clone(),
+                map,
+                target_run_id: Some(request.target_run_id.clone()),
+                hold_incoming_domains: vec![request.domain_key.clone()],
+                hold_incoming_from: BTreeMap::from([(
+                    request.domain_key.clone(),
+                    request.from_member.clone(),
+                )]),
+            };
+            super::handoff::PublishMapHandler(Arc::clone(&restarted))
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(publication).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                0,
+                "a delayed publication must not fence an already activated domain"
+            );
+
+            let receive = super::handoff::HandoffDomainHandler(Arc::clone(&restarted));
+            let replay = receive
+                .handle(
+                    request.from_member.clone(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&handoff).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(replay["already_activated"], true, "{replay}");
+            let activate = super::handoff::ActivateDomainHandler(restarted);
+            request.reconcile_withdrawn_source = true;
+            let confirmed = receiver_activation(&activate, &request).await.unwrap();
+            request.from_partition = 2;
+            let unrelated = receiver_activation(&activate, &request).await.unwrap();
+            request.from_partition = 1;
+            crate::store::delete_record(&store, &request.crawl_id)
+                .await
+                .unwrap();
+            let deleted = receiver_activation(&activate, &request).await.unwrap();
+            owner.stop().await;
+            assert_eq!(deleted["activated"], false);
+            assert_eq!(unrelated["activated"], false);
+            assert_eq!(confirmed["activated"], true);
+            session.abort_run(&handoff.to_run_id).await;
+        },
+    )
+    .await;
 }
 
 #[rstest::rstest]
@@ -2330,16 +2573,12 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
         Arc::new(ScriptedPeer::ok("worker-b")),
         move |mut session| async move {
             let activate = session.extension(PEER_ACTIVATE_DOMAIN);
-            let request = ActivateDomainRequest {
-                crawl_id,
-                from_member: "worker-a".to_owned(),
-                from_partition: 0,
-                target_run_id: target_run_id.clone(),
-                member: "worker-b".to_owned(),
-                domain_key: "moving.test".to_owned(),
-                map_epoch: 3,
-                reconcile_withdrawn_source: false,
-            };
+            let mut handoff =
+                empty_handoff_request(crawl_id, target_run_id.clone(), "moving.test", 3);
+            handoff.adopted = true;
+            let receive = session.extension(PEER_HANDOFF_DOMAIN);
+            install_on_receiver(receive.as_ref(), &handoff).await;
+            let request = activation_for(&handoff);
             let adopted = activate
                 .handle(
                     "lead".to_owned(),
@@ -2349,6 +2588,20 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
                 .await
                 .unwrap();
             assert_eq!(adopted["activated"], true);
+            handoff.map_epoch = 2;
+            let stale = receive
+                .handle(
+                    request.from_member.clone(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&handoff).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(stale["acked"], false, "{stale}");
+            let delayed = receiver_activation(activate.as_ref(), &activation_for(&handoff))
+                .await
+                .unwrap();
+            assert_eq!(delayed["activated"], false, "{delayed}");
             let probe = ActivateDomainRequest {
                 from_member: source.to_owned(),
                 from_partition: partition,

@@ -292,7 +292,9 @@ async fn install_offline_adopted_domain(
                 };
                 clock.sleep(Duration::from_millis(20)).await;
             }
-            Err(EndedSourceError::NotEnded { .. }) => return Ok(false),
+            Err(EndedSourceError::NotEnded { .. } | EndedSourceError::FencedDomain(_)) => {
+                return Ok(false);
+            }
             Err(error) => {
                 return Err(CallError::protocol(
                     ProtocolFailure::InternalError,
@@ -309,54 +311,47 @@ async fn install_offline_adopted_domain(
 
 async fn commit_handoff_snapshot_or_offline(
     state: &State,
-    target_run_id: &RunId,
-    from_member: &str,
-    map_epoch: u64,
+    key: &ActivatedHandoffKey,
     snapshot: DomainHandoffSnapshot,
     initially_live: bool,
     offline_adopt_eligible: bool,
 ) -> Result<Option<usize>, CallError> {
-    let domain_key = snapshot.domain_key.clone();
-    if initially_live {
-        match state
-            .install_domain_handoff_if_live(target_run_id, snapshot.clone())
+    let target = &key.target_run_id;
+    let live = if initially_live {
+        state
+            .install_domain_handoff_if_live(target, snapshot.clone())
             .await?
-        {
-            HandoffInstall::Installed(installed) => {
-                state.record_held_incoming_fences(
-                    target_run_id,
-                    map_epoch,
-                    [(domain_key, Some(from_member.to_owned()))],
-                    true,
-                );
-                return Ok(Some(installed));
-            }
-            HandoffInstall::TargetNotLive if offline_adopt_eligible => {}
-            HandoffInstall::TargetNotLive => return Ok(None),
-        }
-    }
-    if offline_adopt_eligible
-        && install_offline_adopted_domain(state, target_run_id, snapshot).await?
-    {
-        state.record_held_incoming_fences(
-            target_run_id,
-            map_epoch,
-            [(domain_key, Some(from_member.to_owned()))],
-            true,
-        );
-        Ok(Some(0))
     } else {
-        Ok(None)
-    }
+        HandoffInstall::TargetNotLive
+    };
+    let installed = match live {
+        HandoffInstall::Installed(count) => count,
+        HandoffInstall::TargetNotLive
+            if offline_adopt_eligible
+                && install_offline_adopted_domain(state, target, snapshot).await? =>
+        {
+            0
+        }
+        HandoffInstall::TargetNotLive => return Ok(None),
+    };
+    state.record_install(key, matches!(live, HandoffInstall::TargetNotLive));
+    state.record_held_incoming_fences(
+        target,
+        key.map_epoch,
+        [(key.domain_key.clone(), Some(key.from_member.clone()))],
+        true,
+    );
+    Ok(Some(installed))
 }
 
-fn decline_not_live_handoff(req: &HandoffDomainRequest, domain_key: &str) -> Value {
+fn decline_handoff(req: &HandoffDomainRequest, reason: &str) -> Value {
     tracing::warn!(
         crawl_id = %req.crawl_id,
         target_run_id = %req.to_run_id,
-        domain = %domain_key,
+        domain = %req.snapshot.domain_key,
         map_epoch = req.map_epoch,
-        "declining domain handoff because target Partition is not live"
+        reason,
+        "declining domain handoff"
     );
     serde_json::to_value(HandoffDomainResponse {
         acked: false,
@@ -402,7 +397,13 @@ async fn handle_handoff_domain(
         domain_key: domain_key.clone(),
         map_epoch: req.map_epoch,
     };
-    if state.is_activated(&activated_key) {
+    if let Some(epoch) = state
+        .activation_epoch(&req.crawl_id, &activated_key)
+        .await?
+    {
+        if epoch > req.map_epoch {
+            return Ok(decline_handoff(&req, "newer transfer already activated"));
+        }
         return Ok(serde_json::to_value(HandoffDomainResponse {
             acked: true,
             map_epoch: req.map_epoch,
@@ -415,7 +416,7 @@ async fn handle_handoff_domain(
     let offline_adopt_eligible = req.adopted && req.snapshot.pending.is_empty();
     let initially_live = state.runtime.is_live(&req.to_run_id).await;
     if !initially_live && !offline_adopt_eligible {
-        return Ok(decline_not_live_handoff(&req, &domain_key));
+        return Ok(decline_handoff(&req, "target Partition is not live"));
     }
     let run_index = state.run_index();
     if !req.refetch_stops.is_empty() && run_index.is_none() {
@@ -447,38 +448,23 @@ async fn handle_handoff_domain(
     // `__goodfetch_held_incoming`), or fall back to offline install for
     // `runs adopt` when `pending.is_empty()` and the target Partition
     // is already ended (#4501).
-    let installed = match commit_handoff_snapshot_or_offline(
+    let result = commit_handoff_snapshot_or_offline(
         state,
-        &req.to_run_id,
-        &req.from_member,
-        req.map_epoch,
+        &activated_key,
         req.snapshot.clone(),
         initially_live,
         offline_adopt_eligible,
     )
-    .await
-    {
-        Ok(Some(installed)) => installed,
-        Ok(None) => {
-            rollback_inserted_refetch_stops(
-                state,
-                run_index.as_ref(),
-                &req.to_run_id,
-                &inserted_stop_domains,
-            )
-            .await;
-            return Ok(decline_not_live_handoff(&req, &domain_key));
-        }
-        Err(error) => {
-            rollback_inserted_refetch_stops(
-                state,
-                run_index.as_ref(),
-                &req.to_run_id,
-                &inserted_stop_domains,
-            )
-            .await;
-            return Err(error);
-        }
+    .await;
+    let Ok(Some(installed)) = result else {
+        rollback_inserted_refetch_stops(
+            state,
+            run_index.as_ref(),
+            &req.to_run_id,
+            &inserted_stop_domains,
+        )
+        .await;
+        return result.map(|_| decline_handoff(&req, "target Partition cannot accept the handoff"));
     };
     state.record_domains(&req.crawl_id, [domain_key.clone()]);
     let already_acked = if req.adopted {
@@ -525,41 +511,31 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                 domain_key: req.domain_key.clone(),
                 map_epoch: req.map_epoch,
             };
-            if !state.is_activated(&activated_key) {
-                if req.reconcile_withdrawn_source && !state.is_acked(&activated_key) {
-                    let confirmed = state.activated_since(req.crawl_id, activated_key).await?;
-                    return Ok(json!({ "ok": true, "activated": confirmed }));
-                }
-                if !state.has_newer_held_incoming(
-                    &req.target_run_id,
-                    &req.domain_key,
-                    req.map_epoch,
-                ) && !state.has_newer_draining_out(
-                    &req.target_run_id,
-                    &req.domain_key,
-                    req.map_epoch,
-                ) && !state.domain_moved_away_at_newer_epoch(
+            let confirmed = state
+                .activation_epoch(&req.crawl_id, &activated_key)
+                .await?;
+            if let Some(epoch) = confirmed {
+                let activated = epoch == req.map_epoch || req.reconcile_withdrawn_source;
+                return Ok(json!({ "ok": true, "activated": activated }));
+            }
+            if (req.reconcile_withdrawn_source && !state.is_acked(&activated_key))
+                || state.has_newer_held_incoming(&req.target_run_id, &req.domain_key, req.map_epoch)
+                || state.has_newer_draining_out(&req.target_run_id, &req.domain_key, req.map_epoch)
+                || state.domain_moved_away_at_newer_epoch(
                     &req.crawl_id,
                     &req.target_run_id,
                     &req.domain_key,
                     req.map_epoch,
-                ) {
-                    state
-                        .activate_domain_if_live(
-                            &req.target_run_id,
-                            req.domain_key.clone(),
-                            req.map_epoch,
-                        )
-                        .await?;
-                    if state
-                        .confirm_activation(req.crawl_id, activated_key)
-                        .await?
-                    {
-                        trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
-                    }
-                } else {
-                    return Ok(json!({ "ok": true, "activated": false }));
-                }
+                )
+                || !state.activate_installed_domain(&activated_key).await?
+            {
+                return Ok(json!({ "ok": true, "activated": false }));
+            }
+            if state
+                .confirm_activation(req.crawl_id, activated_key)
+                .await?
+            {
+                trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
             }
             Ok(json!({ "ok": true, "activated": true }))
         })

@@ -408,20 +408,23 @@ impl ActivatedHandoffKey {
             .await
     }
 
-    pub(crate) async fn confirmed_since(
+    pub(crate) async fn confirmed_epoch(
         self,
         store: &UserStore,
         crawl_id: RunId,
-    ) -> Result<bool, UserStoreError> {
+    ) -> Result<Option<u64>, UserStoreError> {
         store
-            .read(false, move |connection| {
+            .read(None, move |connection| {
                 connection
                     .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM partition_activations
+                        "SELECT map_epoch FROM partition_activations
                          WHERE crawl_id = ?1 AND target_run_id = ?2 AND domain_key = ?3
-                         AND from_member = ?4 AND from_partition = ?5 AND map_epoch >= ?6)",
+                         AND from_member = ?4 AND from_partition = ?5 AND map_epoch >= ?6",
                     )?
-                    .query_row(self.parameters(&crawl_id), |row| row.get(0))
+                    .query_row(self.parameters(&crawl_id), |row| {
+                        row.get(0).map(u64::from_be_bytes)
+                    })
+                    .optional()
             })
             .await
     }
@@ -617,6 +620,38 @@ fn write_record(
     Ok(stored)
 }
 
+/// Consult the receiver's committed receipts in the same transaction as
+/// the map update, even after restart or cache eviction.
+pub(crate) struct ActivationReceipts<'a>(&'a Connection);
+
+impl ActivationReceipts<'_> {
+    /// A publication names a source member, but no source Partition.
+    pub(crate) fn retain_unconfirmed(
+        &self,
+        crawl: &RunId,
+        target: &RunId,
+        epoch: u64,
+        domains: &mut BTreeMap<String, Option<String>>,
+    ) -> rusqlite::Result<()> {
+        if domains.is_empty() {
+            return Ok(());
+        }
+        let mut query = self.0.prepare_cached(
+            "SELECT domain_key, from_member FROM partition_activations
+             WHERE crawl_id = ?1 AND target_run_id = ?2 AND map_epoch = ?3",
+        )?;
+        let mut rows = query.query((crawl.as_str(), target.as_str(), epoch.to_be_bytes()))?;
+        while let Some(row) = rows.next()? {
+            let domain = row.get::<_, String>(0)?;
+            let source = row.get::<_, String>(1)?;
+            if domains.get(&domain).and_then(Option::as_deref) == Some(source.as_str()) {
+                domains.remove(&domain);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Evaluate the change on the writer and publish it only after commit, even
 /// when the caller stops waiting. A domain refusal leaves the row alone.
 pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send + 'static>(
@@ -625,6 +660,7 @@ pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send 
     change: impl FnOnce(
         Option<&PartitionedCrawlRecord>,
         &mut PendingRebalance,
+        ActivationReceipts<'_>,
     ) -> Result<(R, PartitionedCrawlRecord), E>
     + Send
     + 'static,
@@ -639,7 +675,7 @@ pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send 
                     .map(|row| row.pending.clone())
                     .unwrap_or_default();
                 let current = previous.as_ref().map(|row| &row.record);
-                match change(current, &mut pending) {
+                match change(current, &mut pending, ActivationReceipts(connection)) {
                     Ok((outcome, record)) => {
                         let stored = write_record(connection, previous.as_ref(), record, pending)?;
                         Ok(Ok((outcome, stored.record, stored.pending)))

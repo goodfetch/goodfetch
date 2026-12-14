@@ -27,7 +27,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
 use goodfetch_engine::settings::Opening;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
-use goodfetch_engine::user_store::{UserStore, UserStoreError};
+use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
     Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
@@ -453,6 +453,9 @@ struct CrawlRegistry {
     /// `adopt_handoff` and recovers straight via `activate_domain` (`admit_domain`)
     /// (ADRs 0054 and 0060, #4505).
     acked_domains: BTreeSet<ActivatedHandoffKey>,
+    /// Empty adoptions committed directly to an ended Run. Retain the
+    /// exact source until activation records a durable receipt.
+    offline_installs: BTreeSet<ActivatedHandoffKey>,
     /// Source-scoped handoff keys already activated by `ActivateDomainHandler`
     /// so retried/fallback activations for the exact same source Partition stay
     /// idempotent without short-circuiting a different departing source carrying
@@ -543,6 +546,8 @@ impl CrawlRegistry {
             .retain(|(cid, _), _| cid != crawl_id);
         if !part_ids.is_empty() {
             self.acked_domains
+                .retain(|key| !part_ids.contains(&key.target_run_id));
+            self.offline_installs
                 .retain(|key| !part_ids.contains(&key.target_run_id));
             self.activated_domains
                 .retain(|key| !part_ids.contains(&key.target_run_id));
@@ -1120,36 +1125,47 @@ impl State {
         registry.acked_domains.insert(key)
     }
 
-    fn is_activated(&self, key: &ActivatedHandoffKey) -> bool {
-        self.registry.read().activated_domains.contains(key)
+    fn record_install(&self, key: &ActivatedHandoffKey, offline: bool) {
+        let mut registry = self.registry.write();
+        if !offline {
+            registry.offline_installs.remove(key);
+        } else if !registry.offline_installs.contains(key) {
+            let CrawlRegistry {
+                offline_installs,
+                by_partition_run,
+                ..
+            } = &mut *registry;
+            CrawlRegistry::bound_activated_set(offline_installs, by_partition_run);
+            offline_installs.insert(key.clone());
+        }
     }
 
-    // Adoption under a later map can finish the interrupted transfer.
-    // A different source Partition can never confirm it (#4505).
-    async fn activated_since(
+    // Only a withdrawn-source probe may accept a later adoption from
+    // the same Partition. Ordinary retries require the exact epoch.
+    async fn activation_epoch(
         &self,
-        crawl_id: RunId,
-        key: ActivatedHandoffKey,
-    ) -> Result<bool, CallError> {
+        crawl_id: &RunId,
+        key: &ActivatedHandoffKey,
+    ) -> Result<Option<u64>, CallError> {
         let end = ActivatedHandoffKey {
             map_epoch: u64::MAX,
             from_partition: u32::MAX,
             ..key.clone()
         };
-        if self
+        if let Some(done) = self
             .registry
             .read()
             .activated_domains
             .range(key.clone()..=end)
-            .any(|done| done.from_partition == key.from_partition)
+            .rfind(|done| done.from_partition == key.from_partition)
         {
-            return Ok(true);
+            return Ok(Some(done.map_epoch));
         }
-        let store = self.host.lock().store.clone();
-        let Some(store) = store else {
-            return Ok(false);
+        let Some(store) = self.host.lock().store.clone() else {
+            return Ok(None);
         };
-        key.confirmed_since(&store, crawl_id)
+        key.clone()
+            .confirmed_epoch(&store, crawl_id.clone())
             .await
             .map_err(|error| store_error(&error))
     }
@@ -1444,6 +1460,7 @@ impl State {
 
     fn record_activated(&self, key: ActivatedHandoffKey) -> bool {
         let mut registry = self.registry.write();
+        registry.offline_installs.remove(&key);
         if !registry.activated_domains.contains(&key) {
             let CrawlRegistry {
                 activated_domains,
@@ -1817,9 +1834,11 @@ impl State {
         + 'static,
     ) -> Result<(R, PartitionedCrawlRecord), CallError> {
         let publisher = Arc::clone(self);
-        let publish = move |result, record: PartitionedCrawlRecord, pending: PendingRebalance| {
-            let ack = fence(&record, pending.publication.as_ref())
-                .and_then(|incoming| incoming.install(&publisher, record.map.map_epoch));
+        let publish = move |(result, incoming): (R, Option<Incoming>),
+                            record: PartitionedCrawlRecord,
+                            pending: PendingRebalance| {
+            let ack =
+                incoming.and_then(|incoming| incoming.install(&publisher, record.map.map_epoch));
             publisher.cache_rebalance(&record.crawl_id, pending);
             (result, publisher.cache_record(record), ack)
         };
@@ -1830,7 +1849,7 @@ impl State {
             store::change_record(
                 &store,
                 id.clone(),
-                move |stored, pending| {
+                move |stored, pending, receipts| {
                     let latest = match (state.get_known(&id), stored) {
                         (Some(live), Some(disk)) if disk.map.map_epoch > live.map.map_epoch => {
                             Some(disk.clone())
@@ -1838,7 +1857,14 @@ impl State {
                         (Some(live), _) => Some(live),
                         (None, disk) => disk.cloned(),
                     };
-                    change(latest, pending)
+                    let (result, record) = change(latest, pending)?;
+                    let mut incoming = fence(&record, pending.publication.as_ref());
+                    if let Some(hold) = &mut incoming {
+                        receipts
+                            .retain_unconfirmed(&id, &hold.target, hold.epoch, &mut hold.domains)
+                            .map_err(|error| store_error(&error))?;
+                    }
+                    Ok::<_, CallError>(((result, incoming), record))
                 },
                 publish,
             )
@@ -1847,7 +1873,8 @@ impl State {
         } else {
             let mut pending = self.pending_added_handoffs(crawl_id);
             let (outcome, record) = change(self.get_known(crawl_id), &mut pending)?;
-            publish(outcome, record, pending)
+            let incoming = fence(&record, pending.publication.as_ref());
+            publish((outcome, incoming), record, pending)
         };
         if let Some(ack) = ack {
             ack.await?;
@@ -2258,29 +2285,29 @@ impl State {
         }
     }
 
-    async fn activate_domain_if_live(
+    async fn activate_installed_domain(
         &self,
-        run_id: &RunId,
-        domain_key: String,
-        map_epoch: u64,
-    ) -> Result<(), CallError> {
+        key: &ActivatedHandoffKey,
+    ) -> Result<bool, CallError> {
+        let run_id = &key.target_run_id;
         match self
             .runtime
-            .activate_domain(run_id, domain_key.clone())
+            .activate_domain(run_id, key.domain_key.clone())
             .await
         {
-            Ok(()) => {
-                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
-                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
-                Ok(())
-            }
+            Ok(()) => {}
             Err(error) if error.code() == RUN_NOT_FOUND.name => {
-                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
-                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
-                Ok(())
+                // A pause between install and activation leaves a durable
+                // hold. Only an ended Run's verified offline install is safe.
+                if !self.registry.read().offline_installs.contains(key) {
+                    return Ok(false);
+                }
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
         }
+        self.clear_held_incoming_epoch(run_id, &key.domain_key, Some(key.map_epoch));
+        self.clear_draining_out_epoch(run_id, &key.domain_key, Some(key.map_epoch));
+        Ok(true)
     }
 
     async fn clear_draining_out_if_live(
@@ -2780,7 +2807,7 @@ impl State {
     }
 }
 
-fn store_error(error: &UserStoreError) -> CallError {
+fn store_error(error: &impl std::fmt::Display) -> CallError {
     CallError::protocol(ProtocolFailure::InternalError, error.to_string())
 }
 

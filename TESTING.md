@@ -123,7 +123,7 @@ Limits that fail the merge gate. Generated from [`ci/quality-register.toml`](ci/
 | Python types | 0 errors | `uv run pyright` and `uv run mypy .`, both strict (`just lint`) | merge gate |
 | TypeScript and Python lints | 0 errors | `pnpm exec oxlint` and `uv run ruff check .` (`just lint`) | merge gate |
 | Copied Rust code under `crates/` | 0 copies of 15 lines and 100 tokens or more beyond those `ci/copies.json` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); a deliberate copy is marked in the code ([`STYLE.md`](STYLE.md#lints-formatting-and-toolchain)) | `ci/copies.sh` (`just lint`) | merge gate |
-| Rust module structure | 0 module cycles, tangles of a module and its child, struct fields used outside their owner and shallow modules beyond those `ci/deslop-please.allow` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); deslop-please's caps on file length and folder width are not checked ([ADR 0126](docs/adr/0126-each-crate-declares-which-of-its-modules-may-import-which-each-module-names-one-concern-and-a-file-past-1000-lines-states-why.md)'s note of 2026-11-26) | `ci/deslop-please.sh` (`just deslop-please`) | implementer at a spec's end, before `code-review`; the full gate (`just merge <n> --full`), never the quick gate |
+| Rust module structure | 0 module cycles, tangles of a module and its child, struct fields used outside their owner and shallow modules beyond those `ci/deslop-please.allow` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); deslop-please's caps on file length and folder width are not checked ([ADR 0126](docs/adr/0126-each-crate-declares-which-of-its-modules-may-import-which-each-module-names-one-concern-and-a-file-past-1000-lines-states-why.md)'s note of 2026-11-26) | `ci/deslop-please.sh` (`just deslop-please`) | on-demand only (`GOODFETCH_RUN_DESLOP=1`, owner decision of 2026-11-29; never the implementer loop or merge gate) |
 | Secrets in commits | 0 findings | `just commit-leaks` | merge gate |
 | Secret canaries' rule | catches every leaked artifact, passes the clean one | `ci/tool.sh gitleaks ci/canary-rule.sh` (`just lint`) | merge gate |
 | Dependency advisories | 0 | `just audit` | merge gate |
@@ -324,7 +324,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `F1.bytes_allocated` | F1 | perf | `marginal_slope` | `perf` | ≤ 2 (ADR 0134) | 234.45 | must not grow | 0 | X3 |
 | `F1.analysis_handoffs.handler` | F1 | B1 | `marginal_slope` | `counts_fast` | one per read of the kept tree | 2 | must not grow | 0 | — |
 | `F1.host_cache_entries` | F1 | B4 | `per_run` | `counts_fast` | ≤ 1,024 (`filter_lists.host_cache`) | 1024 | must not grow | 0 | — |
-| `F1.host_cache_bytes` | F1 | B4 | `per_run` | `counts_fast` | reported, then a ceiling from spec #2164's measured figure | 705536 (689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024) | must not grow | 0 | — |
+| `F1.host_cache_bytes` | F1 | B4 | `per_run` | `counts_fast` | reported, then a ceiling from spec #2164's measured figure | 689152 (673 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024) | must not grow | 0 | — |
 | `F1.clean_up_instructions` | F1 | B4 | `marginal_slope` | `counts_deep` | at most 40 % of spec #2164's base, which is this row's first figure (#2191) | 887064.563 | must not grow | 0.5 % | — |
 | `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 90883 | must not grow | 0.5 % | — |
 | `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 3108954 | must not grow | 0.5 % | — |
@@ -335,7 +335,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 4 | must not grow | 0 | — |
 | `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 2 | must not grow | 0 | — |
 | `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | must not grow | 0 | — |
-| `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | must not grow | 0 | — |
+| `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (B1 Effect cell pending; #1550 journal landed) | must not grow | 0 | — |
 | `C6.file_opens` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C6.compilations` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C6.spawns` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
@@ -355,7 +355,7 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 
 | ID | Rule | Path | Reason | Owner | Expires | Removed by |
 |---|---|---|---|---|---|---|
-| X3 | `F1.bytes_allocated` | F1 | 234.45 bytes allocated per body byte against ADR 0134's 2 | Jean-Baptiste Manillier | 2027-01-30 | #2289 names its ticket or the reason it stays; if it stays, as X1 |
+| X3 | `F1.bytes_allocated` | F1 | 234.45 bytes allocated per body byte against ADR 0134's 2 | Jean-Baptiste Manillier | 2027-01-30 | #1932 (owner ceiling/contract decision after #2289 audit; post-T3 allocation follow-ups #5016, #5017) |
 | X20 | ADR 0071's +5 % comparison, ADR 0134's ceilings, and ADR 0140's `drift.reference` | all | `GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc; extended to `drift.reference` on 2026-12-09, ADR 0140, while `drift-reference-not-measured` always fails). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164) | Jean-Baptiste Manillier | 2027-01-30 | #1933 |
 | X41 | `E1.instructions`, `E1.bytes_allocated` | E1 | stdio cells `default` and `log_off` of B3 read over their limits under Callgrind/DHAT (`E1.instructions` 15264.2 / 15261.74 vs 14950.05; `E1.bytes_allocated` 2189.88 vs 2092.41); dedicated `E1.*.websocket` rows now hold WebSocket ceilings separately (#3629) | Jean-Baptiste Manillier | 2027-01-30 | #3628 |
 
@@ -363,7 +363,7 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 
 ### Rules
 
-- **"Runs at" names one of three execution tiers:** `counts_fast` (in-memory deterministic `CountedWork` and `CountingVfs` invariants), `counts_deep` (Callgrind/DHAT/`strace` checks), or `perf` (`xtask perf` ceilings, drift reference, and weekly coverage). `counts_fast` (`just counts --fast`) runs in `T0` on Shared paths and in `T1`/`T2` (`counts-fast`), while `counts_deep` and `perf` run in `T3` when the owner asks for `just merge <number> --full` ([Checks by role](docs/testing/checks-by-role.md)).
+- **"Runs at" names one of three execution tiers:** `counts_fast` (in-memory deterministic `CountedWork` and `CountingVfs` invariants), `counts_deep` (Callgrind/DHAT/`strace` checks), or `perf` (`xtask perf` ceilings, drift reference, and weekly coverage). `counts_fast` (`just counts --fast`) runs in `T0` on Shared paths and in `T1`/`T2` (`counts-fast`), while `counts_deep` and `perf` run in `T3` (`just t3-run` or when the owner asks for `just merge <number> --full`, [Checks by role](docs/testing/checks-by-role.md) and [Merging](docs/testing/merging.md)).
 - **Every enforced row has a number and a command.** A dimension with a number and no command stays `tier = "telemetry"` until its command exists.
 - **Counters only.** An enforced row counts counted work (ADR 0140), or instructions, allocations, bytes or system calls. Wall time and resident memory stay [Performance targets](docs/testing/performance-budgets.md#performance-targets), each figure with the setup it was measured on, and compared only with a figure from the same setup. Work is counted per unit of the outcome that does it, and each benchmark's input produces every outcome its path has.
 - **A ceiling is the measured value, or the value an ADR sets,** never a round number above it. For work ADR 0140 plans and no code does yet, the row starts at the ADR's value. Raising a row up to its Cost contract, in the pull request whose spec names the added count, is not a loosening: the commit records it with a `Quality-change:` trailer. Above the contract, it is a loosening.

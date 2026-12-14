@@ -139,13 +139,30 @@ pub(crate) fn mark_draining_out_domain(
     if !has_partition_domain_state_table(connection)? {
         return Ok(());
     }
-    connection
-        .prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, 'true')
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-        )?
-        .execute((domain_key, DRAINING_OUT_DOMAIN_STATE_AREA))?;
+    mark_domain_fences(connection, [domain_key], DRAINING_OUT_DOMAIN_STATE_AREA)
+}
+
+/// Persist the receiver fence both at map publication and at snapshot install.
+pub(crate) fn mark_held_incoming_domains<'a>(
+    connection: &Connection,
+    domains: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<()> {
+    mark_domain_fences(connection, domains, HELD_INCOMING_DOMAIN_STATE_AREA)
+}
+
+fn mark_domain_fences<'a>(
+    connection: &Connection,
+    domains: impl IntoIterator<Item = &'a str>,
+    area: &str,
+) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO partition_domain_state (domain_key, area, state_json)
+         VALUES (?1, ?2, 'true')
+         ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+    )?;
+    for domain in domains {
+        statement.execute((domain, area))?;
+    }
     Ok(())
 }
 

@@ -346,6 +346,55 @@ struct PendingAddedHandoff {
     mv: crate::handoff::DomainMove,
 }
 
+/// Prepared outside the writer. Enqueuing the hold and exposing the map
+/// happen in the same post-commit callback, independent of the caller.
+struct Incoming {
+    target: RunId,
+    reserved: Option<goodfetch_crawl::IncomingHold>,
+    domains: BTreeMap<String, Option<String>>,
+    epoch: u64,
+}
+
+type HoldReceipt = Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
+
+impl Incoming {
+    fn install(self, state: &State, epoch: u64) -> Option<HoldReceipt> {
+        if self.epoch != epoch {
+            return None;
+        }
+        let domains: Vec<_> = self
+            .domains
+            .into_iter()
+            .filter(|(domain, source)| {
+                !source
+                    .as_ref()
+                    .is_some_and(|from| state.activated_from(&self.target, domain, from, epoch))
+            })
+            .collect();
+        if domains.is_empty() {
+            return None;
+        }
+        let keys = domains.iter().map(|(domain, _)| domain.clone()).collect();
+        state.record_held_incoming_fences(&self.target, epoch, domains, false);
+        self.reserved
+            .map(|hold| Box::pin(hold.commit(keys)) as HoldReceipt)
+    }
+}
+
+/// Publication and transfer are separate obligations. An added Partition
+/// may not own any known domains yet must receive the new routing map.
+#[derive(Clone, Default)]
+struct PendingRebalance {
+    publication: Option<store::PendingPublication>,
+    domains: Vec<PendingAddedHandoff>,
+}
+
+impl PendingRebalance {
+    fn is_empty(&self) -> bool {
+        self.publication.is_none() && self.domains.is_empty()
+    }
+}
+
 /// Control signal for a crawl's tracked member-addition handoff reconciler
 /// (#4512).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,7 +503,7 @@ struct CrawlRegistry {
     outbound_handoffs: BTreeMap<OutboundHandoffKey, OutboundHandoffPhase>,
     /// Unconfirmed member-addition domain handoffs awaiting Lead reconciliation
     /// (#4512).
-    pending_added_handoffs: BTreeMap<RunId, Vec<PendingAddedHandoff>>,
+    pending_added_handoffs: BTreeMap<RunId, PendingRebalance>,
     /// Unconfirmed ended-owner forwarding reroute handoffs keyed by
     /// `(crawl_id, domain_key)` -> `(ended_slot, target_slot, map_epoch)` so
     /// retries finish draining seen fingerprints + ADR 0052 refetch stops
@@ -692,7 +741,30 @@ impl CrawlRegistry {
     }
 }
 
-type DomainHandoffLocks = Mutex<BTreeMap<(RunId, String), Arc<AsyncMutex<()>>>>;
+type DomainLock = Arc<AsyncMutex<()>>;
+
+#[derive(Default)]
+struct DomainHandoffLocks(Mutex<BTreeMap<(RunId, String), DomainLock>>);
+
+impl DomainHandoffLocks {
+    fn one(&self, run_id: &RunId, domain: &str) -> DomainLock {
+        self.for_run(run_id)(domain)
+    }
+
+    // Drop unused entries once per request, including multi-domain publications.
+    fn for_run<'a>(&'a self, run_id: &'a RunId) -> impl FnMut(&str) -> DomainLock + 'a {
+        let mut locks = self.0.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        move |domain| {
+            Arc::clone(
+                locks
+                    .entry((run_id.clone(), domain.to_owned()))
+                    .or_default(),
+            )
+        }
+    }
+}
+
 type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
 
 /// Shared state of the Partitioned crawl contribution on one engine instance.
@@ -701,7 +773,7 @@ type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
 /// `Arc` cycle.
 struct State {
     runtime: CrawlRuntime,
-    /// Lazily populated engine handles (`blocking`, `store`, `peer_weak`,
+    /// Engine handles bound during startup or at the first call (`blocking`, `store`, `peer_weak`,
     /// `run_index`).
     host: Mutex<HostHandles>,
     /// Guards run synchronously. Load ownership before serving the first call.
@@ -742,8 +814,8 @@ impl State {
             hydrated: tokio::sync::OnceCell::new(),
             startup_failure: Mutex::new(None),
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
-            handoff_locks: Mutex::new(BTreeMap::new()),
-            resolve_owner_locks: Mutex::new(BTreeMap::new()),
+            handoff_locks: DomainHandoffLocks::default(),
+            resolve_owner_locks: DomainHandoffLocks::default(),
             outbound_handoff_locks: Mutex::new(BTreeMap::new()),
             active_forwarders: Mutex::new(BTreeMap::new()),
             reconcilers: Mutex::new(ReconcilerTable::default()),
@@ -758,16 +830,6 @@ impl State {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
         format!("{random_bits:016x}-{nonce:016x}")
-    }
-
-    fn resolve_owner_lock(&self, crawl_id: &RunId, domain_key: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.resolve_owner_locks.lock();
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        Arc::clone(
-            locks
-                .entry((crawl_id.clone(), domain_key.to_owned()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
     }
 
     fn pending_ended_owner_handoff(
@@ -913,16 +975,6 @@ impl State {
         }
     }
 
-    fn domain_handoff_lock(&self, target_run_id: &RunId, domain_key: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.handoff_locks.lock();
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        Arc::clone(
-            locks
-                .entry((target_run_id.clone(), domain_key.to_owned()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
-    }
-
     fn outbound_handoff_lock(&self, source_run_id: &RunId) -> Arc<AsyncMutex<()>> {
         let mut locks = self.outbound_handoff_locks.lock();
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -945,6 +997,40 @@ impl State {
         registry.outbound_handoffs.insert(key, phase);
     }
 
+    fn pending_publication(&self, crawl_id: &RunId) -> Option<store::PendingPublication> {
+        self.registry
+            .read()
+            .pending_added_handoffs
+            .get(crawl_id)?
+            .publication
+            .clone()
+    }
+
+    fn set_pending_publication(
+        &self,
+        crawl_id: &RunId,
+        publication: Option<store::PendingPublication>,
+    ) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            known,
+            pending_added_handoffs,
+            ..
+        } = &mut *registry;
+        if let Some(item) = publication {
+            CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
+            pending_added_handoffs
+                .entry(crawl_id.clone())
+                .or_default()
+                .publication = Some(item);
+        } else if let Some(entry) = pending_added_handoffs.get_mut(crawl_id) {
+            entry.publication = None;
+            if entry.domains.is_empty() {
+                pending_added_handoffs.remove(crawl_id);
+            }
+        }
+    }
+
     fn record_pending_added_handoffs(&self, crawl_id: &RunId, items: Vec<PendingAddedHandoff>) {
         if items.is_empty() {
             return;
@@ -956,7 +1042,8 @@ impl State {
             ..
         } = &mut *registry;
         CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
-        let entry = pending_added_handoffs.entry(crawl_id.clone()).or_default();
+        let pending = pending_added_handoffs.entry(crawl_id.clone()).or_default();
+        let entry = &mut pending.domains;
         for item in items {
             if entry.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
                 break;
@@ -973,7 +1060,7 @@ impl State {
         }
     }
 
-    fn pending_added_handoffs(&self, crawl_id: &RunId) -> Vec<PendingAddedHandoff> {
+    fn pending_added_handoffs(&self, crawl_id: &RunId) -> PendingRebalance {
         self.registry
             .read()
             .pending_added_handoffs
@@ -991,7 +1078,7 @@ impl State {
         let Some(entries) = registry.pending_added_handoffs.get_mut(crawl_id) else {
             return false;
         };
-        entries.retain(|item| keep(item));
+        entries.domains.retain(|item| keep(item));
         let has_remaining = !entries.is_empty();
         if !has_remaining {
             registry.pending_added_handoffs.remove(crawl_id);
@@ -1755,65 +1842,151 @@ impl State {
         merged
     }
 
-    /// Evaluate changes against the latest committed epoch. The store writer
-    /// installs a successful change before dequeuing the next one. No registry
-    /// lock spans SQLite or a peer call.
+    /// Evaluate changes against the latest committed epoch. Install all
+    /// incoming holds before exposing that epoch, even on cancellation.
     async fn commit_record<R: Send + 'static>(
         self: &Arc<Self>,
         crawl_id: &RunId,
         change: impl FnOnce(
             Option<PartitionedCrawlRecord>,
-            &mut Option<store::PendingRemoval>,
+            &mut Option<store::PendingPublication>,
         ) -> Result<(R, PartitionedCrawlRecord), CallError>
         + Send
         + 'static,
+        fence: impl FnOnce(
+            &PartitionedCrawlRecord,
+            Option<&store::PendingPublication>,
+        ) -> Option<Incoming>
+        + Send
+        + 'static,
     ) -> Result<(R, PartitionedCrawlRecord), CallError> {
-        let Some(store) = self.host.lock().store.clone() else {
-            let (outcome, record) = change(self.get_known(crawl_id), &mut None)?;
-            return Ok((outcome, self.cache_record(record)));
-        };
-        let state = Arc::clone(self);
-        let id = crawl_id.clone();
         let publisher = Arc::clone(self);
-        store::change_record(
-            &store,
-            id.clone(),
-            move |stored, pending| {
-                let current = state.get_known(&id);
-                // The bounded registry may have evicted the durable record.
-                let latest = match (current, stored) {
-                    (Some(live), Some(disk)) if disk.map.map_epoch > live.map.map_epoch => {
-                        Some(disk.clone())
-                    }
-                    (Some(live), _) => Some(live),
-                    (None, disk) => disk.cloned(),
-                };
-                change(latest, pending)
-            },
-            move |record| publisher.cache_record(record),
-        )
-        .await
-        .map_err(|error| store_error(&error))?
+        let publish = move |result,
+                            record: PartitionedCrawlRecord,
+                            pending: Option<store::PendingPublication>| {
+            let ack = fence(&record, pending.as_ref())
+                .and_then(|incoming| incoming.install(&publisher, record.map.map_epoch));
+            publisher.set_pending_publication(&record.crawl_id, pending);
+            (result, publisher.cache_record(record), ack)
+        };
+        let store = self.host.lock().store.clone();
+        let (result, record, ack) = if let Some(store) = store {
+            let state = Arc::clone(self);
+            let id = crawl_id.clone();
+            store::change_record(
+                &store,
+                id.clone(),
+                move |stored, pending| {
+                    let latest = match (state.get_known(&id), stored) {
+                        (Some(live), Some(disk)) if disk.map.map_epoch > live.map.map_epoch => {
+                            Some(disk.clone())
+                        }
+                        (Some(live), _) => Some(live),
+                        (None, disk) => disk.cloned(),
+                    };
+                    change(latest, pending)
+                },
+                publish,
+            )
+            .await
+            .map_err(|error| store_error(&error))??
+        } else {
+            let mut pending = self.pending_publication(crawl_id);
+            let (outcome, record) = change(self.get_known(crawl_id), &mut pending)?;
+            publish(outcome, record, pending)
+        };
+        if let Some(ack) = ack {
+            ack.await?;
+        }
+        Ok((result, record))
     }
 
     async fn commit_known_record<R: Send + 'static>(
         self: &Arc<Self>,
         crawl_id: &RunId,
-        change: impl FnOnce(&mut PartitionedCrawlRecord, &mut Option<store::PendingRemoval>) -> R
+        change: impl FnOnce(&mut PartitionedCrawlRecord, &mut Option<store::PendingPublication>) -> R
         + Send
         + 'static,
     ) -> Result<(R, PartitionedCrawlRecord), CallError> {
         let id = crawl_id.clone();
-        self.commit_record(crawl_id, move |current, pending| {
-            let mut record = current.ok_or_else(|| {
-                CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("unknown Partitioned crawl `{id}`"),
-                )
-            })?;
-            let result = change(&mut record, pending);
-            Ok((result, record))
-        })
+        self.commit_record(
+            crawl_id,
+            move |current, pending| {
+                let mut record = current.ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("unknown Partitioned crawl `{id}`"),
+                    )
+                })?;
+                let result = change(&mut record, pending);
+                Ok((result, record))
+            },
+            |_, _| None,
+        )
+        .await
+    }
+
+    /// The Lead may itself own a surviving Partition. In that case the
+    /// local callback must fence it before the first peer sees the map.
+    async fn change_assignment<R: Send + 'static>(
+        self: &Arc<Self>,
+        crawl_id: &RunId,
+        change: impl FnOnce(
+            &mut PartitionedCrawlRecord,
+            &mut BTreeMap<String, store::PublicationSource>,
+        ) -> R
+        + Send
+        + 'static,
+    ) -> Result<(R, PartitionedCrawlRecord), CallError> {
+        let local = self.peer().and_then(|peer| {
+            self.get_known(crawl_id)?
+                .map
+                .slots
+                .into_iter()
+                .find(|slot| slot.member == peer.member_name())
+        });
+        let reserved = match &local {
+            Some(slot) => self.runtime.reserve_incoming_hold(&slot.run_id).await?,
+            None => None,
+        };
+        let id = crawl_id.clone();
+        self.commit_record(
+            crawl_id,
+            move |current, pending| {
+                let mut record = current.ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("unknown Partitioned crawl `{id}`"),
+                    )
+                })?;
+                let epoch = record.map.map_epoch;
+                let outstanding = pending.is_some();
+                let mut sources = pending.take().map(|item| item.sources).unwrap_or_default();
+                let result = change(&mut record, &mut sources);
+                if outstanding || record.map.map_epoch != epoch {
+                    *pending = Some(store::PendingPublication {
+                        epoch: record.map.map_epoch,
+                        sources,
+                    });
+                }
+                Ok((result, record))
+            },
+            move |record, pending| {
+                let target = local?.run_id;
+                let domains = pending?
+                    .sources
+                    .iter()
+                    .filter(|(domain, _)| record.map.owner_of(domain).run_id == target)
+                    .map(|(domain, source)| (domain.clone(), Some(source.member.clone())))
+                    .collect();
+                Some(Incoming {
+                    target,
+                    reserved,
+                    domains,
+                    epoch: record.map.map_epoch,
+                })
+            },
+        )
         .await
     }
 
@@ -1823,6 +1996,7 @@ impl State {
         self: &Arc<Self>,
         crawl_id: &RunId,
         map: PartitionMap,
+        incoming: Option<Incoming>,
     ) -> Result<u64, CallError> {
         let created_at = epoch_millis(self.clock().unwrap_or_else(Clock::system).wall());
         let id = crawl_id.clone();
@@ -1855,7 +2029,7 @@ impl State {
                 }
             };
             Ok(((), record))
-        }).await?;
+        }, move |_, _| incoming).await?;
         Ok(updated.map.map_epoch)
     }
 
@@ -1875,7 +2049,9 @@ impl State {
         if host.blocking.is_none() {
             host.blocking = Some(blocking());
         }
-        if let Some(peer) = peer {
+        if let Some(peer) = peer
+            && host.peer_weak.as_ref().and_then(Weak::upgrade).is_none()
+        {
             host.peer_weak = Some(Arc::downgrade(peer));
         }
         if host.run_index.is_none() {
@@ -1889,15 +2065,15 @@ impl State {
         }
     }
 
-    fn remember_context(&self, context: &CallContext) {
-        let peer = context.engine().group_peer();
+    fn remember_engine(&self, engine: &goodfetch_engine::EngineContext) {
+        let peer = engine.group_peer();
         self.remember_host_handles(
-            context.engine().user_store(&STORE).cloned(),
-            || context.engine().task_starter().blocking_threads(),
+            engine.user_store(&STORE).cloned(),
+            || engine.task_starter().blocking_threads(),
             peer.as_ref(),
-            || context.engine().run_index().clone(),
-            || context.engine().clock(),
-            || context.engine().task_starter().clone(),
+            || engine.run_index().clone(),
+            || engine.clock(),
+            || engine.task_starter().clone(),
         );
     }
 
@@ -1916,6 +2092,7 @@ impl State {
         self.hydrate().await
     }
 
+    #[cfg(test)]
     fn bind_store(&self, store: UserStore) {
         self.host.lock().store = Some(store);
     }
@@ -1932,8 +2109,32 @@ impl State {
                 let records = store::load_for_guard(&store, MAX_KNOWN_CRAWLS)
                     .await
                     .map_err(|error| store_error(&error))?;
-                for record in records {
-                    self.cache_record(record);
+                for stored in records {
+                    if let Some(publication) = stored.publication {
+                        let map = &stored.record.map;
+                        // Never send an outstanding drain to a replacement Run
+                        // that happens to have the original member's name.
+                        let domains = publication
+                            .sources
+                            .iter()
+                            .filter_map(|(domain, source)| {
+                                let slot = map.slot_by_run(source.drain.as_ref()?)?;
+                                Some(PendingAddedHandoff {
+                                    map_epoch: map.map_epoch,
+                                    source_peer_address: slot.peer_address.clone(),
+                                    mv: crate::handoff::DomainMove::from_source(domain, slot, map)?,
+                                })
+                            })
+                            .collect();
+                        self.registry.write().pending_added_handoffs.insert(
+                            stored.record.crawl_id.clone(),
+                            PendingRebalance {
+                                publication: Some(publication),
+                                domains,
+                            },
+                        );
+                    }
+                    self.cache_record(stored.record);
                 }
                 Ok::<_, CallError>(())
             })
@@ -1948,7 +2149,7 @@ impl State {
         self: &Arc<Self>,
         context: &CallContext,
     ) -> Option<goodfetch_engine::GuardAnswer> {
-        self.remember_context(context);
+        self.remember_engine(context.engine());
         if self.hydrated.initialized() {
             return None;
         }
@@ -1956,6 +2157,7 @@ impl State {
         let state = Arc::clone(self);
         Some(Box::pin(async move {
             state.hydrate().await?;
+            handoff::resume_publications(&state);
             Err(failure)
         }))
     }
@@ -2638,7 +2840,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
     state
         .runtime
         .on_call_context(Arc::new(move |run_id, context| {
-            resume_state.remember_context(context);
+            resume_state.remember_engine(context.engine());
             if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
                 && let Some(peer) = context.engine().group_peer()
             {
@@ -3254,7 +3456,7 @@ async fn start_prepared_partition(
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
-    state.remember_context(&context);
+    state.remember_engine(context.engine());
     let resolved_settings = open_settings_for_check(&params, &context).await?;
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
     let durability = ForwardDurabilityPolicy::from_resolved(resolved_settings.resolved());
@@ -3351,7 +3553,7 @@ async fn start_partitioned_crawl(
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<CrawlStarted, CallError> {
-    state.remember_context(&context);
+    state.remember_engine(context.engine());
     let requested_run_id = run_id(params.run_id.as_deref())?;
     if let Some(Some(millis)) = params.timeout {
         let _ = Deadline::argument(&TIMEOUT_RUN, millis)?;
@@ -6393,6 +6595,7 @@ mod tests {
             .apply_published_map(
                 &published_while_full,
                 PartitionMap::new(2, vec![make_slot("published-while-full", 0, "lead")]),
+                None,
             )
             .await
             .unwrap();

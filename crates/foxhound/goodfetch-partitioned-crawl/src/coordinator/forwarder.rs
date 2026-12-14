@@ -1789,7 +1789,7 @@ async fn refresh_ownership_for_target(
     if latest_map.map_epoch > current_map.map_epoch {
         if let Some(state) = ctx.state {
             if let Err(error) = state
-                .apply_published_map(&ctx.target.crawl_id, latest_map.clone())
+                .apply_published_map(&ctx.target.crawl_id, latest_map.clone(), None)
                 .await
             {
                 return RefreshOutcome::Retryable(format!(

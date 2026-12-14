@@ -502,21 +502,28 @@ impl Asking {
         answered.await.map_err(|_| StateError::Closed)?
     }
 
-    /// Fences incoming `domains` on a receiving Partition until their handoff
-    /// is acknowledged (ADR 0054).
-    pub(crate) async fn hold_incoming_domains(
+    /// Reserves room for the incoming hold before a Partition map is written.
+    pub(crate) async fn reserve_incoming_hold(
         &self,
-        domains: Vec<String>,
-    ) -> Result<(), StateError> {
-        let (answer, answered) = oneshot::channel();
+    ) -> Result<mpsc::OwnedPermit<Message>, StateError> {
         self.mailbox
-            .send(Message::Partition(PartitionCommand::HoldIncoming {
-                domains,
-                answer,
-            }))
+            .clone()
+            .reserve_owned()
             .await
-            .map_err(|_| StateError::Closed)?;
-        answered.await.map_err(|_| StateError::Closed)?
+            .map_err(|_| StateError::Closed)
+    }
+
+    /// Queues the hold immediately, leaving only the acknowledgement to await.
+    pub(crate) fn hold_incoming_domains(
+        permit: mpsc::OwnedPermit<Message>,
+        domains: Vec<String>,
+    ) -> impl Future<Output = Result<(), StateError>> + Send + 'static {
+        let (answer, answered) = oneshot::channel();
+        permit.send(Message::Partition(PartitionCommand::HoldIncoming {
+            domains,
+            answer,
+        }));
+        async move { answered.await.map_err(|_| StateError::Closed)? }
     }
 
     /// Installs one moving domain's pending URLs, seen fingerprints and

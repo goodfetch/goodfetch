@@ -222,16 +222,7 @@ fn install_handoff_domain_state(
     // Persist durable `held_incoming` sentinel in the same SQLite
     // transaction as the snapshot install so receiver crash + `run.resume`
     // before `activate_domain` keeps the domain fenced (#4502).
-    connection
-        .prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, 'true')
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-        )?
-        .execute((
-            snapshot.domain_key.as_str(),
-            HELD_INCOMING_DOMAIN_STATE_AREA,
-        ))?;
+    crate::partition::mark_held_incoming_domains(connection, [snapshot.domain_key.as_str()])?;
     if !snapshot.domain_state.is_empty() {
         let mut stmt = connection.prepare_cached(
             "INSERT INTO partition_domain_state (domain_key, area, state_json)

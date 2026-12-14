@@ -344,22 +344,29 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
         .collect())
 }
 
-/// The removed slot and its overrides disappear from the new map. Keep
-/// exactly the holds that still need to reach its survivors, scoped to this
-/// epoch. This is local delivery state, never part of peer registration.
+/// Only a member addition starts a new drain after publication. Other
+/// changes have their own adoption or departure workflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PendingRemoval {
+pub(crate) struct PublicationSource {
     pub(crate) member: String,
+    pub(crate) drain: Option<RunId>,
+}
+
+/// The latest map still owed to peers, even if it moves no known domain.
+/// Keep the original sources until every acknowledgement. Recipients are
+/// derived from the current map, since a provisional target can leave too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingPublication {
     pub(crate) epoch: u64,
-    pub(crate) holds: BTreeMap<String, Vec<String>>,
+    pub(crate) sources: BTreeMap<String, PublicationSource>,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
-struct StoredRecord {
+pub(crate) struct StoredRecord {
     #[serde(flatten)]
-    record: PartitionedCrawlRecord,
+    pub(crate) record: PartitionedCrawlRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_removal: Option<PendingRemoval>,
+    pub(crate) publication: Option<PendingPublication>,
 }
 
 fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
@@ -381,15 +388,18 @@ fn read_record(connection: &Connection, key: &str) -> rusqlite::Result<Option<St
 pub(crate) async fn load_for_guard(
     store: &UserStore,
     limit: usize,
-) -> Result<Vec<PartitionedCrawlRecord>, UserStoreError> {
+) -> Result<Vec<StoredRecord>, UserStoreError> {
     store
         .read(Vec::new(), move |connection| {
             let mut newest = BTreeMap::new();
             let mut rows =
                 connection.prepare_cached("SELECT record_json FROM partitioned_crawls")?;
             for record in rows.query_map([], decode_record)? {
-                let record = record?.record;
-                newest.insert((record.created_at, record.crawl_id.clone()), record);
+                let stored = record?;
+                newest.insert(
+                    (stored.record.created_at, stored.record.crawl_id.clone()),
+                    stored,
+                );
                 if newest.len() > limit {
                     newest.pop_first();
                 }
@@ -434,9 +444,7 @@ pub(crate) async fn save_current(
             {
                 return Ok(());
             }
-            let pending = existing
-                .as_ref()
-                .and_then(|row| row.pending_removal.clone());
+            let pending = existing.as_ref().and_then(|row| row.publication.clone());
             write_record(connection, existing.as_ref(), record, pending).map(drop)
         })
         .await
@@ -446,14 +454,17 @@ fn write_record(
     connection: &Connection,
     existing: Option<&StoredRecord>,
     record: PartitionedCrawlRecord,
-    pending: Option<PendingRemoval>,
-) -> rusqlite::Result<PartitionedCrawlRecord> {
+    pending: Option<PendingPublication>,
+) -> rusqlite::Result<StoredRecord> {
     let stored = StoredRecord {
-        pending_removal: pending.filter(|removal| removal.epoch == record.map.map_epoch),
+        publication: pending.map(|mut item| {
+            item.epoch = record.map.map_epoch;
+            item
+        }),
         record,
     };
     if existing == Some(&stored) {
-        return Ok(stored.record);
+        return Ok(stored);
     }
     let record_json =
         serde_json::to_string(&stored).expect("invariant: PartitionedCrawlRecord encodes as JSON");
@@ -468,39 +479,39 @@ fn write_record(
             record_json,
             stored.record.created_at,
         ))?;
-    Ok(stored.record)
+    Ok(stored)
 }
 
 /// Evaluate the change on the writer and publish it only after commit, even
 /// when the caller stops waiting. A domain refusal leaves the row alone.
-pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static>(
+pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send + 'static>(
     store: &UserStore,
     crawl_id: RunId,
     change: impl FnOnce(
         Option<&PartitionedCrawlRecord>,
-        &mut Option<PendingRemoval>,
+        &mut Option<PendingPublication>,
     ) -> Result<(R, PartitionedCrawlRecord), E>
     + Send
     + 'static,
-    publish: impl FnOnce(PartitionedCrawlRecord) -> PartitionedCrawlRecord + Send + 'static,
-) -> Result<Result<(R, PartitionedCrawlRecord), E>, UserStoreError> {
+    publish: impl FnOnce(R, PartitionedCrawlRecord, Option<PendingPublication>) -> T + Send + 'static,
+) -> Result<Result<T, E>, UserStoreError> {
     store
         .write_then(
             move |connection| {
                 let previous = read_record(connection, crawl_id.as_str())?;
-                let mut pending = previous
-                    .as_ref()
-                    .and_then(|row| row.pending_removal.clone());
+                let mut pending = previous.as_ref().and_then(|row| row.publication.clone());
                 let current = previous.as_ref().map(|row| &row.record);
                 match change(current, &mut pending) {
                     Ok((outcome, record)) => {
-                        let record = write_record(connection, previous.as_ref(), record, pending)?;
-                        Ok(Ok((outcome, record)))
+                        let stored = write_record(connection, previous.as_ref(), record, pending)?;
+                        Ok(Ok((outcome, stored.record, stored.publication)))
                     }
                     Err(error) => Ok(Err(error)),
                 }
             },
-            move |changed| changed.map(|(outcome, record)| (outcome, publish(record))),
+            move |changed| {
+                changed.map(|(outcome, record, pending)| publish(outcome, record, pending))
+            },
         )
         .await
 }

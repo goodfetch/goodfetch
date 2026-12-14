@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use std::time::SystemTime;
 
@@ -155,8 +155,13 @@ pub struct GroupMembershipContext {
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
     /// Bind contributed stores before any peer message or operation can
-    /// arrive. Retain only the store handles, never the engine context.
+    /// arrive. Retain individual store and task handles for recovery, never
+    /// the engine context.
     fn bind_stores(&self, engine: &EngineContext) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Follow the Daemon's peer across startup and shutdown. A membership
+    /// callback's temporary peer is only guaranteed to live for that call.
+    fn bind_peer(&self, peer: Option<Weak<dyn GroupPeer>>);
 
     /// Called on the Lead Daemon after a new Group member joins the group.
     fn on_member_added(
@@ -1400,7 +1405,11 @@ impl EngineContext {
     /// Registers or clears the public Daemon group peer handle (ADR 0054/0087).
     pub(crate) fn set_group_peer(&self, peer: Option<Arc<dyn GroupPeer>>) {
         let has_peer = peer.is_some();
+        let weak = peer.as_ref().map(Arc::downgrade);
         *self.held.group_peer.lock() = peer;
+        for hook in self.held.group_membership_hooks.iter() {
+            hook.bind_peer(weak.clone());
+        }
         self.held.in_group.store(
             has_peer || self.held.settings.group_member().is_some(),
             Ordering::Release,

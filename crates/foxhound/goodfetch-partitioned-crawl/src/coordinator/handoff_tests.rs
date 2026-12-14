@@ -929,7 +929,8 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
         .write(|db| db.execute_batch("DROP TRIGGER refuse_update"))
         .await
         .unwrap();
-    remove().await.unwrap();
+    let unavailable = remove().await.unwrap_err();
+    assert!(unavailable.to_string().contains(HOST_HANDLES_UNINITIALIZED));
     let saved = crate::store::load_record(&store, &id)
         .await
         .unwrap()
@@ -939,10 +940,48 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
     owner.stop().await;
 }
 
+async fn remove_on_cold_lead(
+    env: &TestEnv,
+    id: &RunId,
+    peer: Arc<dyn GroupPeer>,
+) -> Result<Value, CallError> {
+    let (engine, dependencies, extensions) =
+        build_test_engine(env, &CrawlRuntime::default(), peer, 4518);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let _client = connect_and_hello(dialer).await;
+        extensions[crate::handoff::PEER_REMOVE_MEMBER_MAP]
+            .handle(
+                "leaving".to_owned(),
+                LeadEpoch::new(1),
+                json!({
+                    "crawl_id": id,
+                    "member": "leaving",
+                    "from_removal_drain": true,
+                    "moving_domains": ["moving.test", "stay.test"]
+                }),
+            )
+            .await
+    };
+    let (served, result) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        request
+    );
+    served.unwrap();
+    result
+}
+
+#[rstest::rstest]
+#[case::caller_retry(false)]
+#[case::startup_without_any_request(true)]
 #[tokio::test]
-async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restart() {
+async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restart(
+    #[case] unattended: bool,
+) {
     let env = TestEnv::new();
-    let (owner, store) = inline_store(&env);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let store = UserStore::open(path.clone(), &crate::store::STORE, None, Arc::clone(&owner));
     let mut record = registered_crawl(&State::new(CrawlRuntime::default()), "refused");
     record.map.slots.push(PartitionSlot {
         partition: 1,
@@ -954,8 +993,11 @@ async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restar
         BTreeMap::from([("moving.test".to_owned(), 1), ("stay.test".to_owned(), 0)]);
     let id = record.crawl_id.clone();
     crate::store::save_record(&store, record).await.unwrap();
+    owner.stop().await;
     let publications = Arc::new(Mutex::new(Vec::<PublishMapRequest>::new()));
     let sent = Arc::clone(&publications);
+    let replayed = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&replayed);
     let peer = ScriptedPeer::new(
         "coordinator",
         move |method, payload| {
@@ -968,8 +1010,88 @@ async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restar
                         "survivor refused the map",
                     ));
                 }
+                signal.notify_one();
             }
             Ok(json!({ "ok": true, "map_epoch": 2 }))
+        },
+        |_, _| Ok(json!({})),
+    );
+    let peer: Arc<dyn GroupPeer> = Arc::new(peer);
+    let refusal = remove_on_cold_lead(&env, &id, Arc::clone(&peer)).await;
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = UserStore::open(path, &crate::store::STORE, None, Arc::clone(&owner));
+    let committed = crate::store::load_record(&store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    owner.stop().await;
+    assert_eq!(
+        refusal.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert_eq!(committed.map.map_epoch, 2);
+    if unattended {
+        let (engine, dependencies, _) =
+            build_test_engine(&env, &CrawlRuntime::default(), peer, 4519);
+        let (network, dialer) = transport::in_memory();
+        let wait = async {
+            let _client = connect_and_hello(dialer).await;
+            tokio::time::timeout(Duration::from_secs(3), replayed.notified()).await
+        };
+        let (served, replay) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            wait
+        );
+        served.unwrap();
+        replay.expect("startup must retry the refused publication without another removal RPC");
+    } else {
+        let retry = remove_on_cold_lead(&env, &id, peer).await.unwrap();
+        assert_eq!(retry["map"], serde_json::to_value(&committed.map).unwrap());
+    }
+    let requests = publications.lock();
+    let [_, replay] = requests.as_slice() else {
+        panic!("expected the refused publication and its retry");
+    };
+    assert_eq!(replay.map, committed.map);
+    assert_eq!(replay.hold_incoming_domains, ["moving.test"]);
+    assert_eq!(replay.hold_incoming_from["moving.test"], "leaving");
+}
+
+#[tokio::test]
+async fn removing_another_member_retains_the_unpublished_domains() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let mut record = registered_crawl(&State::new(CrawlRuntime::default()), "overlap");
+    for (partition, member, domain) in [(1, "b", "first.test"), (2, "c", "second.test")] {
+        record.map.slots.push(PartitionSlot {
+            partition,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("overlap-p{partition}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        });
+        record
+            .map
+            .domain_overrides
+            .insert(domain.to_owned(), partition);
+        record.known_domains.insert(domain.to_owned());
+    }
+    crate::store::save_record(&store, record).await.unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&requests);
+    let peer = ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_PUBLISH_MAP {
+                let req: PublishMapRequest = serde_json::from_value(payload.clone()).unwrap();
+                if req.map.map_epoch == 2 {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "publication refused",
+                    ));
+                }
+                sent.lock().push(req);
+            }
+            Ok(json!({ "ok": true }))
         },
         |_, _| Ok(json!({})),
     );
@@ -987,45 +1109,72 @@ async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restar
         clock: Clock::system(),
         task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
     };
-    let remove = || async {
-        let state = Arc::new(State::new(CrawlRuntime::default()));
-        state.bind_store(store.clone());
-        state.remember_membership_context(&ctx).await.unwrap();
-        RemoveMemberMapHandler(state)
-            .handle(
-                "leaving".to_owned(),
-                LeadEpoch::new(1),
-                json!({
-                    "crawl_id": id,
-                    "member": "leaving",
-                    "from_removal_drain": true,
-                    "moving_domains": ["moving.test", "stay.test"]
-                }),
-            )
-            .await
-    };
-
-    let refusal = remove().await;
-    let committed = crate::store::load_record(&store, &id)
-        .await
-        .unwrap()
-        .unwrap();
-    let retry = remove().await.unwrap();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store);
+    let hook = PartitionMembershipHook(state);
+    hook.on_member_removed("b".to_owned(), ctx.clone()).await;
+    hook.on_member_removed("c".to_owned(), ctx).await;
     owner.stop().await;
-
+    let requests = requests.lock();
+    let published = requests
+        .last()
+        .expect("surviving Lead needs the combined assignment");
+    assert_eq!(published.map.map_epoch, 3);
     assert_eq!(
-        refusal.unwrap_err().code(),
-        ProtocolFailure::InternalError.name()
+        published.hold_incoming_domains,
+        ["first.test", "second.test"]
     );
-    assert_eq!(committed.map.map_epoch, 2);
-    assert_eq!(retry["map"], serde_json::to_value(&committed.map).unwrap());
-    let requests = publications.lock();
-    let [_, replay] = requests.as_slice() else {
-        panic!("expected the refused publication and its retry");
-    };
-    assert_eq!(replay.map, committed.map);
-    assert_eq!(replay.hold_incoming_domains, ["moving.test"]);
-    assert_eq!(replay.hold_incoming_from["moving.test"], "leaving");
+    assert_eq!(published.hold_incoming_from["first.test"], "b");
+    assert_eq!(published.hold_incoming_from["second.test"], "c");
+}
+
+#[tokio::test]
+async fn cancelling_publication_cannot_open_an_unfenced_domain() {
+    let crawl_id = RunId::parse("cancel-publish").unwrap();
+    let run_id = RunId::parse("cancel-publish-p0").unwrap();
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4517,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            let handler = session.extension(PEER_PUBLISH_MAP);
+            let publish = |epoch, holds: Vec<String>| {
+                let map = PartitionMap::new(epoch, vec![PartitionSlot {
+                    partition: 0, member: "lead".to_owned(), run_id: run_id.clone(), peer_address: "lead:9671".to_owned(),
+                }]);
+                handler.handle("lead".to_owned(), LeadEpoch::new(1), serde_json::to_value(PublishMapRequest {
+                    crawl_id: crawl_id.clone(), map, hold_incoming_domains: holds,
+                    hold_incoming_from: BTreeMap::from([("moving.test".to_owned(), "leaving".to_owned())]),
+                    target_run_id: Some(run_id.clone()),
+                }).unwrap())
+            };
+            publish(1, Vec::new()).await.unwrap();
+            tokio::select! {
+                biased;
+                result = publish(2, vec!["moving.test".to_owned()]) => panic!("expected an outstanding publication, got {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            // A stale request observes the committed epoch without adding a hold.
+            let observed = publish(1, Vec::new()).await.unwrap();
+            let admitted = session.runtime
+                .admit_forwarded(&run_id, vec![seed("https://moving.test/late")])
+                .await;
+            match observed["map_epoch"].as_u64().unwrap() {
+                1 => assert_eq!(admitted.unwrap(), 1),
+                2 => assert_eq!(admitted.unwrap_err().code(), "run_busy"),
+                epoch => panic!("unexpected epoch {epoch}"),
+            }
+            session.abort_run(&run_id).await;
+        },
+    ).await;
 }
 
 #[tokio::test]
@@ -1441,6 +1590,12 @@ async fn start_member_addition(
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
     let crawl_id = RunId::parse(crawl_id_str).unwrap();
+    state.bind_store(UserStore::open(
+        env.home().join("0.1").join(crate::store::STORE.file()),
+        &crate::store::STORE,
+        None,
+        Arc::clone(&owner),
+    ));
     let start_params: CrawlStartParams = serde_json::from_value(json!({
         "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
     }))
@@ -1479,10 +1634,17 @@ async fn start_member_addition(
 }
 
 #[rstest::rstest]
-#[case::source("publish-p0")]
-#[case::destination("publish-p1")]
+#[case::source("publish-p0", true, None)]
+#[case::destination("publish-p1", true, None)]
+#[case::no_moves("publish-p0", false, None)]
+#[case::negative_ack("publish-p0", true, Some(json!({"ok":false})))]
+#[case::malformed_epoch("publish-p0", true, Some(json!({"ok":true,"map_epoch":"two"})))]
 #[tokio::test(start_paused = true)]
-async fn added_partition_waits_for_publication_before_drain(#[case] refusing_run: &'static str) {
+async fn added_partition_waits_for_publication_before_drain(
+    #[case] refusing_run: &'static str,
+    #[case] moves: bool,
+    #[case] refusal: Option<Value>,
+) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&events);
     let peer = Arc::new(ScriptedPeer::new(
@@ -1490,15 +1652,30 @@ async fn added_partition_waits_for_publication_before_drain(#[case] refusing_run
         move |method, payload| {
             assert_ne!(method, super::PEER_UNPREPARE_MEMBER);
             if method == PEER_LIST_DOMAINS {
-                return Ok(json!({ "domains": ["moving.test"] }));
+                return Ok(
+                    json!({ "domains": if moves { vec!["moving.test"] } else { Vec::new() } }),
+                );
             }
             if method == super::PEER_PREPARE_MEMBER {
-                assert_eq!(payload["initial_held_domains"], json!(["moving.test"]));
+                assert_eq!(
+                    payload["initial_held_domains"],
+                    if moves {
+                        json!(["moving.test"])
+                    } else {
+                        json!([])
+                    }
+                );
             }
             if method == PEER_PUBLISH_MAP && payload["target_run_id"] == refusing_run {
+                let map: PartitionMap = serde_json::from_value(payload["map"].clone()).unwrap();
+                assert_eq!(map.map_epoch, 2);
+                assert_eq!(map.slot(1).unwrap().run_id.as_str(), "publish-p1");
                 let mut log = recorded.lock();
                 log.push("publish");
                 if log.len() <= 2 {
+                    if let Some(reply) = &refusal {
+                        return Ok(reply.clone());
+                    }
                     return Err(CallError::protocol(
                         ProtocolFailure::InternalError,
                         "peer refused publication",
@@ -1520,19 +1697,84 @@ async fn added_partition_waits_for_publication_before_drain(#[case] refusing_run
         },
     ));
 
-    let (state, crawl_id, owner, _env) = start_member_addition("publish", "publish-p0", peer).await;
+    let (_state, _crawl_id, owner, _env) =
+        start_member_addition("publish", "publish-p0", peer).await;
     assert_eq!(events.lock().as_slice(), ["publish"]);
-    let committed = state.get_known(&crawl_id).unwrap();
-    assert_eq!(committed.map.slot(1).unwrap().run_id.as_str(), "publish-p1");
-    assert_eq!(state.pending_added_handoffs(&crawl_id).len(), 1);
-
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;
     assert_eq!(
         events.lock().as_slice(),
-        ["publish", "publish", "publish", "drain"]
+        if moves {
+            vec!["publish", "publish", "publish", "drain"]
+        } else {
+            vec!["publish", "publish", "publish"]
+        }
     );
-    assert!(state.pending_added_handoffs(&crawl_id).is_empty());
+}
+
+#[tokio::test]
+async fn restart_after_refused_addition_publishes_then_drains_the_original_source() {
+    let drained = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&drained);
+    let accepting = Arc::new(Mutex::new(false));
+    let ready = Arc::clone(&accepting);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_LIST_DOMAINS {
+                return Ok(json!({ "domains": ["moving.test"] }));
+            }
+            if method == PEER_PUBLISH_MAP {
+                if !*ready.lock() {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "offline",
+                    ));
+                }
+                seen.lock().push(payload["target_run_id"].clone());
+            }
+            if method == PEER_DRAIN_DOMAINS {
+                seen.lock().push(payload["source_run_id"].clone());
+                assert_eq!(payload["moves"][0]["domain_key"], "moving.test");
+                signal.notify_one();
+                return Ok(json!({ "handed_off": ["moving.test"] }));
+            }
+            Ok(json!({ "ok": true, "map_epoch": 2 }))
+        },
+        |method, params| {
+            if method == RUN_PROGRESS_READ.name {
+                return Ok(running_progress_json(params["run_id"].as_str().unwrap()));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
+    let (_, _, owner, env) =
+        start_member_addition("publish", "publish-p0", Arc::clone(&peer)).await;
+    owner.stop().await;
+    assert!(events.lock().is_empty());
+    *accepting.lock() = true;
+    let (engine, dependencies, _) = build_test_engine(&env, &CrawlRuntime::default(), peer, 4520);
+    let (network, dialer) = transport::in_memory();
+    let wait = async {
+        let _client = connect_and_hello(dialer).await;
+        tokio::time::timeout(Duration::from_secs(3), drained.notified()).await
+    };
+    let (served, replay) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        wait
+    );
+    served.unwrap();
+    assert_eq!(
+        *events.lock(),
+        [
+            json!("publish-p0"),
+            json!("publish-p1"),
+            json!("publish-p0")
+        ]
+    );
+    replay.expect("the Lead must retry the interrupted transfer after publication");
 }
 
 #[tokio::test]
@@ -2633,7 +2875,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         "reconciler should have exited after exhausting RECONCILE_MAX_ATTEMPTS"
     );
     assert_eq!(
-        state.pending_added_handoffs(&crawl_id).len(),
+        state.pending_added_handoffs(&crawl_id).domains.len(),
         1,
         "exhausted pending handoff remains fenced until membership changes"
     );
@@ -3108,15 +3350,11 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
             // as `held_incoming` on `p0`, plus durable `__goodfetch_held_incoming`.
             publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 3, "worker-b")
                 .await;
-            {
-                let db = Connection::open(&session.run_file).unwrap();
-                db.execute(
-                    "INSERT OR REPLACE INTO partition_domain_state (domain_key, area, state_json)
-                     VALUES ('moving.test', '__goodfetch_held_incoming', 'true')",
-                    [],
-                )
-                .unwrap();
-            }
+            assert_eq!(
+                count_sentinel(&session.run_file, "moving.test", "__goodfetch_held_incoming"),
+                1,
+                "a published hold must survive restart before the snapshot arrives"
+            );
 
             // Step 3: Lead reconciles the withdrawn target for epoch 2.
             let reconciled =

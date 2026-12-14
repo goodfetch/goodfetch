@@ -687,25 +687,31 @@ pub fn compute_moves(
     new_map: &PartitionMap,
     domains: &[String],
 ) -> Vec<DomainMove> {
-    let mut moves = Vec::new();
-    for domain_key in domains {
-        let old_owner = old_map.owner_of(domain_key);
+    domains
+        .iter()
+        .filter_map(|domain| DomainMove::from_source(domain, old_map.owner_of(domain), new_map))
+        .collect()
+}
+
+impl DomainMove {
+    pub(crate) fn from_source(
+        domain_key: &str,
+        old_owner: &PartitionSlot,
+        new_map: &PartitionMap,
+    ) -> Option<Self> {
         let new_owner = new_map.owner_of(domain_key);
-        if old_owner.member != new_owner.member {
-            moves.push(DomainMove {
-                domain_key: domain_key.clone(),
-                from_partition: old_owner.partition,
-                from_member: old_owner.member.clone(),
-                from_run_id: old_owner.run_id.clone(),
-                to_partition: new_owner.partition,
-                to_member: new_owner.member.clone(),
-                to_run_id: new_owner.run_id.clone(),
-                to_peer_address: new_owner.peer_address.clone(),
-                map_epoch: new_map.map_epoch,
-            });
-        }
+        (old_owner.member != new_owner.member).then(|| Self {
+            domain_key: domain_key.to_owned(),
+            from_partition: old_owner.partition,
+            from_member: old_owner.member.clone(),
+            from_run_id: old_owner.run_id.clone(),
+            to_partition: new_owner.partition,
+            to_member: new_owner.member.clone(),
+            to_run_id: new_owner.run_id.clone(),
+            to_peer_address: new_owner.peer_address.clone(),
+            map_epoch: new_map.map_epoch,
+        })
     }
-    moves
 }
 
 /// Attaches per-domain state for `area` under `domain_key` in a Partition's

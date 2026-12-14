@@ -256,6 +256,29 @@ fn start_stateful_fake_ws(state: Arc<Mutex<FakeContextState>>) -> CertifiedFakeC
                         close_transport: exchange.close_transport,
                     }
                 }
+                "Runtime.callFunctionOn" => {
+                    let decl = cmd
+                        .params
+                        .get("functionDeclaration")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if decl.contains("localStorage") {
+                        return CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": {
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "origin": "about:blank", "items": [] }
+                                    }
+                                }
+                            })],
+                            close_transport: false,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                }
                 _ => CdpPipeAction::Forward,
             }
         }),
@@ -788,4 +811,650 @@ fn durability_off_clean_pause_and_fast_abrupt_exit_both_recover_cookies() {
             rpc.close().await;
         },
     );
+}
+
+/// Departed-origin `localStorage` additions, updates, key removals, and
+/// last-key deletion persist across cross-origin navigation and full engine
+/// restart (#4784).
+#[test]
+fn departed_origin_local_storage_capture_and_removal_survive_cross_origin_navigation_and_restart() {
+    use std::time::Duration;
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{
+        NoBlocks, dependencies as pg_dependencies, pins, proving_ground_settings,
+    };
+
+    type RealPhaseWork = Box<
+        dyn FnOnce(RpcClient) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    >;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 4784).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let settings = proving_ground_settings(&proving_ground, serde_json::Map::new());
+    let origin_a = proving_ground.url("1.navigation.test", "/");
+    let origin_b = proving_ground.url("2.navigation.test", "/");
+    let run_id = "run-departed-local-storage";
+
+    let run_real_phase = |work: RealPhaseWork| {
+        let gate = RecordingGate::new();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (pins(), Launcher::Executable),
+                gate,
+                Arc::new(NoBlocks),
+            ));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let eng = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = pg_dependencies(env.home(), &cache, Clock::system());
+            let driver = async {
+                let (read, write) = dialer
+                    .connect()
+                    .await
+                    .expect("invariant: the engine listens")
+                    .split();
+                let mut rpc = RpcClient {
+                    reader: BufReader::new(read),
+                    writer: write,
+                    next_id: 1,
+                };
+                let hello = rpc
+                    .call(
+                        HELLO,
+                        serde_json::to_value(
+                            Hello::needing(Product::Collie)
+                                .surface(Surface::Cli)
+                                .params(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                assert!(hello.get("result").is_some(), "hello: {hello}");
+                tokio::time::timeout(Duration::from_secs(90), work(rpc))
+                    .await
+                    .expect("real browser phase timed out");
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+    };
+
+    let sid_holder = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: Set k1/k2 on origin A, depart to origin B, return to A, remove k2 & update k1, depart to B, pause.
+    {
+        let settings_p1 = settings.clone();
+        let first_origin_p1 = origin_a.clone();
+        let second_origin_p1 = origin_b.clone();
+        let sid_out = Arc::clone(&sid_holder);
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": run_id, "settings": settings_p1 }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "run.start: {started}");
+                let sid = rpc
+                    .call("run.new_session", json!({ "run_id": run_id }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *sid_out.lock().unwrap() = sid.clone();
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": first_origin_p1 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => { localStorage.setItem('k1', 'v1'); localStorage.setItem('k2', 'v2'); return true; }"
+                        }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                // Navigate cross-origin to B so departed origin A's storage is captured.
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": second_origin_p1 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                // Return to A, mutate k1 and remove k2, then depart to B again.
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": first_origin_p1 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => { localStorage.setItem('k1', 'v1-updated'); localStorage.removeItem('k2'); return true; }"
+                        }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": second_origin_p1 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call("run.pause", json!({ "run_id": run_id }))
+                        .await
+                        .get("result")
+                        .is_some()
+                );
+                rpc.close().await;
+            })
+        }));
+    }
+
+    let sid = sid_holder.lock().unwrap().clone();
+
+    // Phase 2: Fresh engine resumes, confirms k1 updated and k2 gone, deletes final key k1, departs to B, pauses.
+    {
+        let settings_p2 = settings.clone();
+        let first_origin_p2 = origin_a.clone();
+        let second_origin_p2 = origin_b.clone();
+        let sid_p2 = sid.clone();
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                assert!(
+                    rpc.call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p2 }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid_p2 }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": first_origin_p2 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                let read = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => ({ k1: localStorage.getItem('k1'), k2: localStorage.getItem('k2') })"
+                        }),
+                    )
+                    .await;
+                assert_eq!(read["result"]["value"]["k1"], json!("v1-updated"));
+                assert!(read["result"]["value"]["k2"].is_null());
+
+                // Delete the final localStorage key on A and depart to B.
+                assert!(
+                    rpc.call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => { localStorage.removeItem('k1'); return localStorage.length; }"
+                        }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call(
+                        "page.goto",
+                        json!({ "page_id": pid, "url": second_origin_p2 })
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                assert!(
+                    rpc.call("run.pause", json!({ "run_id": run_id }))
+                        .await
+                        .get("result")
+                        .is_some()
+                );
+                rpc.close().await;
+            })
+        }));
+    }
+
+    // Phase 3: Fresh engine resumes again; deleted final localStorage key must not resurrect.
+    {
+        let settings_p3 = settings;
+        let origin_a_p3 = origin_a;
+        let sid_p3 = sid;
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                assert!(
+                    rpc.call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p3 }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid_p3 }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(
+                    rpc.call("page.goto", json!({ "page_id": pid, "url": origin_a_p3 }))
+                        .await
+                        .get("result")
+                        .is_some()
+                );
+                let len = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => localStorage.length"
+                        }),
+                    )
+                    .await;
+                assert_eq!(
+                    len["result"]["value"],
+                    json!(0),
+                    "deleted final departed-origin localStorage key must not return after restart: {len}"
+                );
+                assert!(
+                    rpc.call("run.finish", json!({ "run_id": run_id }))
+                        .await
+                        .get("result")
+                        .is_some()
+                );
+                rpc.close().await;
+            })
+        }));
+    }
+}
+
+/// Block classification runs before Page check (#4784):
+/// - HTTP 429 containing a login form raises `blocked` (`rate_limit`), NOT `logged_out`;
+/// - HTTP 403 challenge containing a login form runs the Challenge ladder and raises
+///   `challenge_unsolved`, NOT `logged_out`;
+/// - HTTP 200 containing the same login form runs Page check and raises `logged_out`.
+#[test]
+fn block_precedes_page_check_for_429_rate_limit_challenge_unsolved_and_logged_out() {
+    use std::time::Duration;
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_page::Party;
+    use goodfetch_page::blocks::{Block, BlockClassifier};
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_protocol::page::PageResponse;
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{dependencies as pg_dependencies, pins, proving_ground_settings};
+
+    struct RateLimitAndChallengeBlocks;
+
+    impl BlockClassifier for RateLimitAndChallengeBlocks {
+        fn classify(&self, response: &PageResponse, _party: Party, _markup: &str) -> Option<Block> {
+            match response.status {
+                429 => Some(Block {
+                    cause: BlockCause::RateLimit,
+                    rule: "test_rate_limit",
+                }),
+                403 => Some(Block {
+                    cause: BlockCause::Challenge,
+                    rule: "test_challenge",
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    struct RouteRpc {
+        reader: BufReader<ConnectionReader>,
+        writer: ConnectionWriter,
+        next_id: u64,
+        ahead: BTreeMap<u64, Value>,
+    }
+
+    impl RouteRpc {
+        async fn connect(dialer: &transport::InMemoryDialer) -> Self {
+            let (read, write) = dialer
+                .connect()
+                .await
+                .expect("invariant: the engine listens")
+                .split();
+            let mut rpc = Self {
+                reader: BufReader::new(read),
+                writer: write,
+                next_id: 1,
+                ahead: BTreeMap::new(),
+            };
+            let hello = rpc
+                .call(
+                    HELLO,
+                    serde_json::to_value(
+                        Hello::needing(Product::Collie)
+                            .surface(Surface::Cli)
+                            .params(),
+                    )
+                    .unwrap(),
+                )
+                .await;
+            assert!(hello.get("result").is_some(), "hello: {hello}");
+            rpc
+        }
+
+        async fn write_msg(&mut self, msg: &Value) {
+            let line = serde_json::to_string(msg).unwrap();
+            self.writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn start(&mut self, method: &str, params: Value) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.write_msg(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await;
+            id
+        }
+
+        async fn call(&mut self, method: &str, params: Value) -> Value {
+            let id = self.start(method, params).await;
+            self.recv_id(id).await
+        }
+
+        async fn recv_id(&mut self, target_id: u64) -> Value {
+            if let Some(msg) = self.ahead.remove(&target_id) {
+                return msg;
+            }
+            tokio::time::timeout(Duration::from_secs(45), async {
+                let mut buf = String::new();
+                loop {
+                    buf.clear();
+                    let n = self.reader.read_line(&mut buf).await.unwrap();
+                    assert!(n > 0, "connection closed waiting for reply {target_id}");
+                    let msg: Value = serde_json::from_str(&buf).unwrap();
+                    if msg.get("method").is_some() {
+                        continue;
+                    }
+                    if let Some(got) = msg.get("id").and_then(Value::as_u64) {
+                        if got == target_id {
+                            return msg;
+                        }
+                        self.ahead.insert(got, msg);
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for reply {target_id}"))
+        }
+
+        async fn goto_fulfilled(
+            &mut self,
+            page_id: &str,
+            url: &str,
+            status: u16,
+            body_b64: &str,
+        ) -> Value {
+            let goto_id = self
+                .start("page.goto", json!({ "page_id": page_id, "url": url }))
+                .await;
+            let mut pending_fulfill: Option<(u64, Value)> = None;
+            tokio::time::timeout(Duration::from_secs(45), async {
+                let mut buf = String::new();
+                loop {
+                    buf.clear();
+                    let n = self.reader.read_line(&mut buf).await.unwrap();
+                    assert!(n > 0, "connection closed during goto_fulfilled");
+                    let msg: Value = serde_json::from_str(&buf).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("route.handle") {
+                        let req_id = msg["id"].clone();
+                        let route_id = msg["params"]["route_id"].clone();
+                        let fulfill_id = self
+                            .start(
+                                "route.fulfill",
+                                json!({
+                                    "route_id": route_id,
+                                    "status": status,
+                                    "content_type": "text/html; charset=utf-8",
+                                    "body": body_b64,
+                                }),
+                            )
+                            .await;
+                        pending_fulfill = Some((fulfill_id, req_id));
+                        continue;
+                    }
+                    if msg.get("method").is_some() {
+                        continue;
+                    }
+                    let Some(got) = msg.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    if let Some((fid, req_id)) = pending_fulfill.as_ref()
+                        && *fid == got
+                    {
+                        assert!(msg.get("result").is_some(), "route.fulfill failed: {msg}");
+                        let req_id = req_id.clone();
+                        pending_fulfill = None;
+                        self.write_msg(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {},
+                        }))
+                        .await;
+                        continue;
+                    }
+                    if got == goto_id {
+                        return msg;
+                    }
+                    self.ahead.insert(got, msg);
+                }
+            })
+            .await
+            .expect("goto_fulfilled timed out")
+        }
+
+        async fn close(mut self) {
+            let _ = self.writer.shutdown().await;
+        }
+    }
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 4786).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let gate = RecordingGate::new();
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_page::contribution_with(
+            (pins(), Launcher::Executable),
+            gate,
+            Arc::new(RateLimitAndChallengeBlocks),
+        ));
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let eng = Engine::new(identity, &composition)
+        .unwrap()
+        .with_metrics(Metrics::none());
+
+    let base_settings = serde_json::Map::from_iter([
+        (
+            "timeout".to_owned(),
+            json!({ "challenge_wait": 250, "challenge": 2_000 }),
+        ),
+        (
+            "session".to_owned(),
+            json!({
+                "page_check": {
+                    "login_page": { "kind": "css", "selector": "form#login-form" },
+                },
+                "recovery": { "human_pause": false },
+            }),
+        ),
+    ]);
+    let settings = proving_ground_settings(&proving_ground, base_settings);
+    let login_html_b64 = data_encoding::BASE64.encode(
+        b"<!doctype html><html><body><form id=\"login-form\"><input type=\"password\" name=\"pw\"></form></body></html>",
+    );
+    let run_id = "run-block-before-page-check";
+    let url_429 = proving_ground.url("1.navigation.test", "/block-vs-login-429");
+    let url_403 = proving_ground.url("1.navigation.test", "/block-vs-login-403");
+    let url_200 = proving_ground.url("1.navigation.test", "/block-vs-login-200");
+
+    let rt = live_runtime();
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let deps = pg_dependencies(env.home(), &cache, Clock::system());
+
+        let driver = async {
+            let mut rpc = RouteRpc::connect(&dialer).await;
+            assert!(
+                rpc.call(
+                    "run.start",
+                    json!({ "run_id": run_id, "settings": settings }),
+                )
+                .await
+                .get("result")
+                .is_some()
+            );
+            let sid = rpc
+                .call("run.new_session", json!({ "run_id": run_id }))
+                .await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let pid = rpc
+                .call("session.new_page", json!({ "session_id": sid }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let _route_id = rpc
+                .start(
+                    "page.route",
+                    json!({
+                        "page_id": pid,
+                        "url": { "kind": "glob", "pattern": "**/block-vs-login-*" },
+                    }),
+                )
+                .await;
+
+            // 1. 429 with login form -> blocked (`rate_limit`), never `logged_out`.
+            let r_429 = rpc
+                .goto_fulfilled(&pid, &url_429, 429, &login_html_b64)
+                .await;
+            assert_eq!(
+                r_429["error"]["data"]["code"],
+                json!("blocked"),
+                "429 with login form must classify as blocked before Page check: {r_429}"
+            );
+            assert_eq!(r_429["error"]["data"]["cause"], json!("rate_limit"));
+
+            // 2. 403 challenge with login form -> `challenge_unsolved`, never `logged_out`.
+            let r_403 = rpc
+                .goto_fulfilled(&pid, &url_403, 403, &login_html_b64)
+                .await;
+            assert_eq!(
+                r_403["error"]["data"]["code"],
+                json!("challenge_unsolved"),
+                "403 challenge with login form must classify as challenge_unsolved before Page check: {r_403}"
+            );
+
+            // 3. 200 with login form -> Page check raises `logged_out`.
+            let r_200 = rpc
+                .goto_fulfilled(&pid, &url_200, 200, &login_html_b64)
+                .await;
+            assert_eq!(
+                r_200["error"]["data"]["code"],
+                json!("logged_out"),
+                "200 with login form must raise logged_out: {r_200}"
+            );
+
+            assert!(
+                rpc.call("run.finish", json!({ "run_id": run_id }))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            rpc.close().await;
+        };
+
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+    });
 }

@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use goodfetch_counted_work::Row;
@@ -102,7 +101,7 @@ struct Harness {
     walls: Walls,
     sheets: Arc<Sheets>,
     accepted_consent: Arc<Mutex<ConsentAcceptedState>>,
-    source_persisted: Arc<AtomicUsize>,
+    source_persisted: Arc<crate::sync::Mutex<usize>>,
     played: Played,
     engine: Served,
     connection: Served,
@@ -146,7 +145,7 @@ impl Harness {
         let walls = owner.consent_walls().clone();
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
-        let source_persisted = Arc::new(AtomicUsize::new(0));
+        let source_persisted = Arc::new(crate::sync::Mutex::new(0));
         let persist_counter = Arc::clone(&source_persisted);
         let consent = Consent::default();
         let on_child = {
@@ -161,7 +160,7 @@ impl Harness {
                     session_id: session_id.clone(),
                     accepted_consent: Arc::clone(&accepted_consent),
                     on_source_changed: Some(Arc::new(move || {
-                        persist_counter.fetch_add(1, Ordering::AcqRel);
+                        *persist_counter.lock() += 1;
                         Box::pin(async {})
                     })),
                     navigation_provenance: live.run.navigation_provenance.clone(),
@@ -957,7 +956,7 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
             "expected session-scoped consent_wall_accepted Audit entry immediately after verdict: {entries:?}"
         );
         assert_eq!(
-            h.source_persisted.load(Ordering::Acquire),
+            *h.source_persisted.lock(),
             1,
             "consent.domains acceptance must persist updated source metadata"
         );
@@ -1068,7 +1067,7 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             "expected session-scoped consent_wall_accepted Audit entry despite snapshot timeout: {entries:?}"
         );
         assert_eq!(
-            h.source_persisted.load(Ordering::Acquire),
+            *h.source_persisted.lock(),
             1,
             "consent acceptance timeout must still persist updated source metadata"
         );

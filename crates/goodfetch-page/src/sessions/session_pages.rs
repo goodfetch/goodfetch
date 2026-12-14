@@ -512,6 +512,87 @@ impl Sessions {
     /// the interception and its hiding, the documents' hiding sheets live
     /// hiding shares with the runner. Answers how many of its requests wait
     /// on a route handler now.
+    fn source_persist_hook(
+        &self,
+        open: &Arc<Session>,
+        operation: &'static str,
+    ) -> Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    > {
+        let weak_open = Arc::downgrade(open);
+        let recovery_ledger = self.recovery_ledger.clone();
+        Arc::new(move || {
+            let weak_open = std::sync::Weak::clone(&weak_open);
+            let recovery_ledger = recovery_ledger.clone();
+            Box::pin(async move {
+                if let Some(open) = weak_open.upgrade() {
+                    super::persist_recorded_source_background(&open, &recovery_ledger, operation)
+                        .await;
+                }
+            })
+        })
+    }
+
+    fn oopif_child_tracker(driver: &PageDriver) -> page_children::OnChild {
+        let oopif_worlds = driver.worlds().clone();
+        Arc::new(move |child| {
+            if child.kind == page_children::ChildKind::Frame {
+                oopif_worlds.register_oopif(
+                    child.session.0.clone(),
+                    child.parent.0.clone(),
+                    child.target.clone(),
+                );
+            }
+            Box::pin(async { true })
+        })
+    }
+
+    fn page_hooks(
+        &self,
+        taken_in: &TakenIn,
+        session: &SessionId,
+        starting: &RunIdentity,
+        (driver, open): (&PageDriver, &Arc<Session>),
+        refusals: Refusals,
+    ) -> PageHooks {
+        let run = &open.run;
+        // A page a program opened reads robots.txt for each document its
+        // main frame receives, beside its navigation, never before it (ADR
+        // 0086).
+        let on_document = robots_txt::Reader::of(
+            Arc::downgrade(open),
+            taken_in.served.subscribe(),
+            session,
+            &driver.value(),
+            (run, starting),
+        )
+        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        // A page with a document reader verifies chunked or coded documents on
+        // the charset path with a single second GET (ADR 0118, D13, #1783).
+        let charset_refetch = driver.reader().is_some().then(|| {
+            Arc::new(charset_refetch::Refetcher::of(
+                Arc::downgrade(open),
+                session,
+                driver,
+                run,
+            )) as Arc<dyn CharsetRefetch>
+        });
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
+        PageHooks {
+            refusals,
+            bodies,
+            on_document,
+            charset_refetch,
+            on_source_changed: Some(
+                self.source_persist_hook(open, goodfetch_protocol::settings::SESSION_SOURCE.name),
+            ),
+        }
+    }
+
     async fn hold(
         &self,
         (taken_in, session, (tasks, starting)): (
@@ -540,32 +621,7 @@ impl Sessions {
                 .add_init_script_opening(script.to_owned())
                 .await?;
         }
-        // A page a program opened reads robots.txt for each document its
-        // main frame receives, beside its navigation, never before it (ADR
-        // 0086).
-        let reader = robots_txt::Reader::of(
-            Arc::downgrade(open),
-            taken_in.served.subscribe(),
-            session,
-            &driver.value(),
-            (run, starting),
-        )
-        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
-        // A page with a document reader verifies chunked or coded documents on
-        // the charset path with a single second GET (ADR 0118, D13, #1783).
-        let refetch = driver.reader().is_some().then(|| {
-            Arc::new(charset_refetch::Refetcher::of(
-                Arc::downgrade(open),
-                session,
-                driver,
-                run,
-            )) as Arc<dyn CharsetRefetch>
-        });
-        let bodies = taken_in
-            .events
-            .as_ref()
-            .map(PageEvents::bodies)
-            .unwrap_or_default();
+        let hooks = self.page_hooks(taken_in, session, starting, (driver, open), refusals);
         let held = self
             .interception
             .start(
@@ -574,30 +630,7 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                PageHooks {
-                    refusals,
-                    bodies,
-                    on_document: reader,
-                    charset_refetch: refetch,
-                    on_source_changed: Some({
-                        let weak_open = Arc::downgrade(open);
-                        let recovery_ledger = self.recovery_ledger.clone();
-                        Arc::new(move || {
-                            let weak_open = std::sync::Weak::clone(&weak_open);
-                            let recovery_ledger = recovery_ledger.clone();
-                            Box::pin(async move {
-                                if let Some(open) = weak_open.upgrade() {
-                                    super::persist_recorded_source_background(
-                                        &open,
-                                        &recovery_ledger,
-                                        goodfetch_protocol::settings::SESSION_SOURCE.name,
-                                    )
-                                    .await;
-                                }
-                            })
-                        })
-                    }),
-                },
+                hooks,
             )
             .await?;
         taken_in.interception = Some(held.page);
@@ -626,24 +659,10 @@ impl Sessions {
                     audit: run.engine.audit().clone(),
                     session_id: session.clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
-                    on_source_changed: Some({
-                        let weak_open = Arc::downgrade(open);
-                        let recovery_ledger = self.recovery_ledger.clone();
-                        Arc::new(move || {
-                            let weak_open = std::sync::Weak::clone(&weak_open);
-                            let recovery_ledger = recovery_ledger.clone();
-                            Box::pin(async move {
-                                if let Some(open) = weak_open.upgrade() {
-                                    super::persist_recorded_source_background(
-                                        &open,
-                                        &recovery_ledger,
-                                        goodfetch_protocol::settings::CONSENT_DOMAINS.name,
-                                    )
-                                    .await;
-                                }
-                            })
-                        })
-                    }),
+                    on_source_changed: Some(self.source_persist_hook(
+                        open,
+                        goodfetch_protocol::settings::CONSENT_DOMAINS.name,
+                    )),
                     navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,
@@ -656,18 +675,12 @@ impl Sessions {
         // comes after the interception, which must hold its first request.
         let identity =
             fingerprint_method::children(open.fingerprint.as_ref(), &CdpPage::of(driver));
-        let oopif_worlds = driver.worlds().clone();
-        let track_oopifs: page_children::OnChild = Arc::new(move |child| {
-            if child.kind == page_children::ChildKind::Frame {
-                oopif_worlds.register_oopif(
-                    child.session.0.clone(),
-                    child.parent.0.clone(),
-                    child.target.clone(),
-                );
-            }
-            Box::pin(async { true })
-        });
-        let mut handlers = vec![held.children, identity, consent, track_oopifs];
+        let mut handlers = vec![
+            held.children,
+            identity,
+            consent,
+            Self::oopif_child_tracker(driver),
+        ];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
         Ok((held.routed, fingerprint_script))

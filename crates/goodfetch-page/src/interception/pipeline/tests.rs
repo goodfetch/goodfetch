@@ -2234,6 +2234,10 @@ fn suppress_favicon_lets_user_route_fetch_win() {
 /// Runtime person approval of an unlisted navigation domain updates
 /// `SourceDomains` and triggers `on_source_changed` so `page_sessions.source`
 /// is re-sealed and survives `run.pause` + `run.resume` (#4784).
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end interception approval scenario with played CDP driver"
+)]
 #[test]
 fn runtime_approved_source_domain_triggers_source_persistence() {
     runtime().block_on(async {

@@ -2207,7 +2207,10 @@ impl Pages {
         // Capture cookies and localStorage for the departed origin before
         // navigating away so updates or removals made on the current origin
         // survive cross-origin navigation and recovery (#4784).
-        if let Err(error) = self.persist_departed_before_goto(page_id, &page).await {
+        if let Err(error) = self
+            .persist_departed_before_goto(page_id, &page, destination.operation())
+            .await
+        {
             settle_request(&page, request_reservation, true).await;
             return Err(error);
         }
@@ -2415,8 +2418,7 @@ impl Pages {
         self.complete_settled_navigation(
             page_id,
             page,
-            navigated,
-            consent_observed,
+            (destination.operation(), navigated, consent_observed),
             provenance,
             context,
         )
@@ -2487,8 +2489,7 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        navigated: Navigated,
-        consent_observed: ConsentObserved,
+        (operation, navigated, consent_observed): (&'static str, Navigated, ConsentObserved),
         (blocked_before, applied_scriptlets): (u64, Option<crate::interception::AppliedScriptlets>),
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
@@ -2514,19 +2515,20 @@ impl Pages {
         self.sessions
             .persist_page_state(
                 page,
-                crate::sessions::PersistContext::after_input(PAGE_GOTO.name),
+                crate::sessions::PersistContext::after_input(operation),
             )
             .await?;
         Ok(navigated)
     }
 
     /// Persists the departed origin's cookies and `localStorage` before
-    /// `page.goto` navigates away, when `page_id` already holds a committed
-    /// document (#4784, #4785).
+    /// navigating away, when `page_id` already holds a committed document
+    /// (#4784, #4785).
     async fn persist_departed_before_goto(
         &self,
         page_id: &PageId,
         page: &OpenPage,
+        operation: &'static str,
     ) -> Result<(), CallError> {
         if self
             .events(page_id)
@@ -2537,7 +2539,7 @@ impl Pages {
             self.sessions
                 .persist_page_state(
                     page,
-                    crate::sessions::PersistContext::without_input(PAGE_GOTO.name),
+                    crate::sessions::PersistContext::without_input(operation),
                 )
                 .await?;
         }
@@ -2582,8 +2584,7 @@ impl Pages {
         self.complete_settled_navigation(
             page_id,
             page,
-            navigated,
-            consent_observed,
+            (destination.operation(), navigated, consent_observed),
             provenance,
             context,
         )
@@ -3312,7 +3313,14 @@ impl Pages {
                 context,
             )
             .await;
-            self.sessions.update_recorded_source(&page.session).await;
+            self.sessions
+                .persist_recorded_source(
+                    &page.session,
+                    crate::sessions::PersistContext::after_input(
+                        context.map_or("consent.on_wall", |c| c.operation().name),
+                    ),
+                )
+                .await?;
             return Ok(());
         }
         self.consent_wall(page_id)

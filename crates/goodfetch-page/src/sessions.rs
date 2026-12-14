@@ -131,7 +131,9 @@ use self::lifecycle::{
     Attributes, Owner, PageEffect, SessionEffect, SessionEvent, SessionState, Source,
 };
 pub(crate) use self::recovery_report::{PersistContext, SessionRecoveryReportPart};
-use self::recovery_report::{SessionRecoveryLedger, persistence_failed_error, provenance_entry};
+use self::recovery_report::{
+    SessionRecoveryLedger, persistence_failed_error, provenance_entry, upsert_recovery_report,
+};
 use crate::access_mode::{
     self, BrowserFamily, Refusal, SessionIdentityPlan, SessionSettings, SigningPlan,
 };
@@ -3364,12 +3366,13 @@ impl Sessions {
         self.recovery_ledger
             .record(open.run.identity.id(), report.clone());
         trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
-        if matches!(
-            stage,
-            SessionPersistenceStage::Capture | SessionPersistenceStage::ConsentScope
-        ) {
-            let _ = update_recorded_source_open(open).await;
-        }
+        let persisted_report = report;
+        let _ = open
+            .run
+            .state
+            .write(move |connection| upsert_recovery_report(connection, &persisted_report))
+            .await;
+        let _ = update_recorded_source_open(open).await;
         persistence_failed_error(
             &sid,
             persist.operation,
@@ -3391,6 +3394,35 @@ impl Sessions {
                 return;
             };
             let _ = update_recorded_source_open(&open).await;
+        })
+    }
+
+    /// Re-seals and updates `page_sessions.source` for `session_id`, failing
+    /// closed with non-retryable `session_persistence_failed` if sealing or
+    /// SQLite persistence fails (#4784, #4785).
+    pub(crate) fn persist_recorded_source<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        persist: PersistContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(open) = self.index.session(session_id) else {
+                return Ok(());
+            };
+            let Err(stage) = update_recorded_source_open(&open).await else {
+                return Ok(());
+            };
+            let (last_durable, latest_observation) = state_summaries(&open).await;
+            Err(self
+                .record_persistence_failure(
+                    &open,
+                    persist,
+                    stage,
+                    last_durable,
+                    latest_observation,
+                    None,
+                )
+                .await)
         })
     }
 }
@@ -3429,6 +3461,12 @@ async fn persist_recorded_source_background(
     *open.unconfirmed_recovery.lock() = Some(report.clone());
     recovery_ledger.record(open.run.identity.id(), report.clone());
     trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
+    let persisted_report = report;
+    let _ = open
+        .run
+        .state
+        .write(move |connection| upsert_recovery_report(connection, &persisted_report))
+        .await;
 }
 
 /// Whether `open` is an owned, serving Session whose cookies and storage are
@@ -6108,6 +6146,11 @@ async fn reopened_session(
             saved_identity_retained: reopened_source.saved_identity_name.clone(),
         };
         trace::provenance_with(&run.trace, || provenance_entry(&report)).await;
+        let persisted_report = report.clone();
+        let _ = run
+            .state
+            .write(move |connection| upsert_recovery_report(connection, &persisted_report))
+            .await;
         Some(report)
     } else {
         None

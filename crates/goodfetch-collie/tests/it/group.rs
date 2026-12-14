@@ -967,11 +967,7 @@ executable_path = "/opt/browsers/worker-b"
 "#,
     )
     .unwrap();
-    std::fs::write(
-        lead_layout.user_configuration(),
-        "version = \"0.1\"\n\n[settings.timeout]\naction = 12000\n",
-    )
-    .unwrap();
+    lead.append_user_configuration("timeout.action = 12000\n");
 
     let formed = formed(&lead);
     let minted = answered(&lead, &["group", "token"], "JoinTokenMinted");

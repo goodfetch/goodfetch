@@ -1946,7 +1946,9 @@ impl Seat {
     /// (ADR 0006; ticket #747 Step 2 re-import).
     pub(crate) async fn restore_carried(&self, carried: &Carried) -> Result<(), CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.restore(carried).await
+        driver.restore(carried).await?;
+        self.shared.origins.seed(carried.origins());
+        Ok(())
     }
 
     /// Clears cookies from the Session's browser context (ADR 0092; #746).

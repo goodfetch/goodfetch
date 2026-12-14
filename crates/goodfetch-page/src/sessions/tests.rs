@@ -205,6 +205,12 @@ const BORROWED_BROWSER_REOPEN_CONFLICT: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const REIMPORT_SOURCE_OFF_ORIGIN_SURVIVES_RESUME: Operation = Operation {
+    name: "test.reimport_source_off_origin_survives_resume",
+    description: "Verifies reimport_source preserves off-origin localStorage and extra storage across open-page and zero-page Sessions and run.resume.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -729,6 +735,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &BORROWED_BROWSER_REOPEN_CONFLICT,
                     borrowed_browser_reopen_conflict,
+                ))
+                .with_handler(Handler::new(
+                    &REIMPORT_SOURCE_OFF_ORIGIN_SURVIVES_RESUME,
+                    reimport_source_off_origin_survives_resume,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -4207,4 +4217,492 @@ fn borrowed_browser_reopen_enforces_conflict_and_external_driver() {
     assert_eq!(r["shared_owner"], r["expected_r1"], "{reply}");
     assert_eq!(r["shared_count"], json!(1), "{reply}");
     assert_eq!(r["failed_claimed"], json!(false), "{reply}");
+}
+
+async fn reimport_source_off_origin_survives_resume(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    #[derive(Default)]
+    struct FakeStorage {
+        session_origin: BTreeMap<String, String>,
+        origin_storage: BTreeMap<String, Vec<(String, String)>>,
+        cookies: Vec<Value>,
+    }
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let state_file1 = params["state_file1"].as_str().unwrap().to_owned();
+    let state_file2 = params["state_file2"].as_str().unwrap().to_owned();
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake_state = Arc::new(std::sync::Mutex::new(FakeStorage::default()));
+    let hook_state = Arc::clone(&fake_state);
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(
+            move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                let Some(id) = cmd.id else {
+                    return CdpPipeAction::Forward;
+                };
+                match cmd.method.as_str() {
+                    "Page.navigate" => {
+                        let raw_url = cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("about:blank");
+                        let origin = url::Url::parse(raw_url)
+                            .ok()
+                            .map(|parsed| parsed.origin().ascii_serialization())
+                            .unwrap_or_else(|| "null".to_owned());
+                        let host = url::Url::parse(raw_url)
+                            .ok()
+                            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        if let Some(sid) = cmd.session_id.as_deref() {
+                            hook_state
+                                .lock()
+                                .unwrap()
+                                .session_origin
+                                .insert(sid.to_owned(), origin.clone());
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![
+                                json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": cmd.session_id,
+                                    "params": {
+                                        "frame": {
+                                            "id": "frame-nav",
+                                            "loaderId": "loader-nav",
+                                            "url": raw_url,
+                                            "domainAndRegistry": host,
+                                            "securityOrigin": origin,
+                                            "mimeType": "text/html",
+                                            "secureContextType": "Secure",
+                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": []
+                                        },
+                                        "type": "Navigation"
+                                    }
+                                }),
+                                json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "frameId": "frame-nav",
+                                        "loaderId": "loader-nav"
+                                    }
+                                }),
+                            ],
+                            close_transport: false,
+                        }
+                    }
+                    "Storage.setCookies" => {
+                        if let Some(list) = cmd.params.get("cookies").and_then(Value::as_array) {
+                            let mut guard = hook_state.lock().unwrap();
+                            for item in list {
+                                let name = item["name"].as_str().unwrap_or_default().to_owned();
+                                let domain =
+                                    item["domain"].as_str().unwrap_or("example.test").to_owned();
+                                let path = item["path"].as_str().unwrap_or("/").to_owned();
+                                guard.cookies.retain(|c| {
+                                    !(c["name"] == name
+                                        && c["domain"] == domain
+                                        && c["path"] == path)
+                                });
+                                guard.cookies.push(json!({
+                                    "name": name,
+                                    "value": item["value"].as_str().unwrap_or_default(),
+                                    "domain": domain,
+                                    "path": path,
+                                    "expires": -1.0,
+                                    "size": 1,
+                                    "httpOnly": false,
+                                    "secure": true,
+                                    "session": true,
+                                    "priority": "Medium",
+                                    "sourceScheme": "Secure",
+                                    "sourcePort": 443,
+                                }));
+                            }
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": {} })],
+                            close_transport: false,
+                        }
+                    }
+                    "Storage.getCookies" => {
+                        let cookies = hook_state.lock().unwrap().cookies.clone();
+                        CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": { "cookies": cookies } })],
+                            close_transport: false,
+                        }
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd
+                            .params
+                            .get("functionDeclaration")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if decl.contains("localStorage.setItem") {
+                            let mut guard = hook_state.lock().unwrap();
+                            if let Some(origin) = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .cloned()
+                            {
+                                let entry = guard.origin_storage.entry(origin).or_default();
+                                if let Some(items) = cmd
+                                    .params
+                                    .get("arguments")
+                                    .and_then(Value::as_array)
+                                    .and_then(|args| args.first())
+                                    .and_then(|arg| arg.get("value"))
+                                    .and_then(Value::as_array)
+                                {
+                                    for pair in items {
+                                        if let Some(arr) = pair.as_array()
+                                            && arr.len() == 2
+                                            && let (Some(k), Some(v)) =
+                                                (arr[0].as_str(), arr[1].as_str())
+                                        {
+                                            entry.retain(|(existing, _)| existing != k);
+                                            entry.push((k.to_owned(), v.to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "result": { "type": "boolean", "value": true } }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("const encoded = Boolean(payload") {
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "result": { "type": "boolean", "value": true } }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("localStorageItems") {
+                            let guard = hook_state.lock().unwrap();
+                            let items = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .and_then(|origin| guard.origin_storage.get(origin))
+                                .cloned()
+                                .unwrap_or_default();
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "localStorage": items, "indexedDB": [] }
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("localStorage") {
+                            let guard = hook_state.lock().unwrap();
+                            let origin = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .cloned()
+                                .unwrap_or_else(|| "https://other1.example".to_owned());
+                            let items = guard
+                                .origin_storage
+                                .get(&origin)
+                                .cloned()
+                                .unwrap_or_else(|| vec![("other_k".to_owned(), "stay".to_owned())]);
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "origin": origin, "items": items }
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        CdpPipeAction::Forward
+                    }
+                    _ => CdpPipeAction::Forward,
+                }
+            },
+        ),
+    )
+    .expect("CertifiedFakeCdpWs starts");
+
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions1 = Sessions::new(
+        (Vec::new(), launcher.clone()),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser, &context).await?;
+
+    // Session 1: opened from state_file1 with an open page on `https://other1.example`.
+    let opened1 = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::StateFile {
+                    path: state_file1.clone(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let _p1 = sessions1
+        .new_page(
+            &opened1.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+
+    // Session 2: opened from state_file2 with ZERO open pages (exercises Seat::restore_carried origins.seed).
+    let opened2 = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::StateFile {
+                    path: state_file2.clone(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+
+    // Update both state files on disk with updated + newly added off-origin storage.
+    std::fs::write(
+        &state_file1,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v2",
+                "domain": "app1.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [
+                {
+                    "origin": "https://app1.example",
+                    "localStorage": [{ "name": "tok", "value": "v2" }],
+                    "indexedDB": [{ "name": "db_reimported", "version": 1, "stores": [] }]
+                },
+                {
+                    "origin": "https://billing1.example",
+                    "localStorage": [{ "name": "plan", "value": "pro" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &state_file2,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid2",
+                "value": "v3",
+                "domain": "app2.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [
+                {
+                    "origin": "https://app2.example",
+                    "localStorage": [{ "name": "tok2", "value": "v3" }]
+                },
+                {
+                    "origin": "https://billing2.example",
+                    "localStorage": [{ "name": "tier", "value": "enterprise" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r1 = sessions1
+        .reimport_source(&opened1.session_id, &context)
+        .await?;
+    let r2 = sessions1
+        .reimport_source(&opened2.session_id, &context)
+        .await?;
+    drop(sessions1);
+
+    // Simulate `run.resume`: reopen both Sessions into a fresh `Sessions` table.
+    let sessions2 = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions2.reach(&browser, &context).await?;
+    let reopened1 = sessions2
+        .index
+        .session(&opened1.session_id)
+        .expect("s1 reopened");
+    let reopened2 = sessions2
+        .index
+        .session(&opened2.session_id)
+        .expect("s2 reopened");
+    let s1_durable = reopened1.saved_state.lock().await.last_durable.clone();
+    let s2_durable = reopened2.saved_state.lock().await.last_durable.clone();
+
+    let s1_storage = s1_durable.storage_map();
+    let s1_json: Value = serde_json::from_slice(&s1_durable.to_bytes().unwrap()).unwrap();
+    let s1_idb_origins: Vec<String> = s1_json["indexed_db"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_array()?.first()?.as_str().map(str::to_owned))
+        .collect();
+    let s2_storage = s2_durable.storage_map();
+
+    drop(reopened1);
+    drop(reopened2);
+    drop(sessions2);
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "reimported1": r1,
+        "reimported2": r2,
+        "s1_app": s1_storage.get("https://app1.example"),
+        "s1_billing": s1_storage.get("https://billing1.example"),
+        "s1_other": s1_storage.get("https://other1.example"),
+        "s1_idb_origins": s1_idb_origins,
+        "s2_app": s2_storage.get("https://app2.example"),
+        "s2_billing": s2_storage.get("https://billing2.example"),
+    }))
+}
+
+#[test]
+fn reimport_source_preserves_off_origin_storage_across_resume() {
+    let env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_file1 = dir.path().join("state1.json");
+    let state_file2 = dir.path().join("state2.json");
+    std::fs::write(
+        &state_file1,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v1",
+                "domain": "app1.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app1.example",
+                "localStorage": [{ "name": "tok", "value": "v1" }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &state_file2,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid2",
+                "value": "v1",
+                "domain": "app2.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app2.example",
+                "localStorage": [{ "name": "tok2", "value": "v1" }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reply = call_live(
+        &env,
+        "test.reimport_source_off_origin_survives_resume",
+        json!({
+            "run_id": "reimport-off-origin",
+            "state_file1": state_file1.display().to_string(),
+            "state_file2": state_file2.display().to_string(),
+        }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["reimported1"], json!(true), "{reply}");
+    assert_eq!(r["reimported2"], json!(true), "{reply}");
+    assert_eq!(r["s1_app"], json!([["tok", "v2"]]), "{reply}");
+    assert_eq!(r["s1_billing"], json!([["plan", "pro"]]), "{reply}");
+    assert_eq!(r["s1_other"], json!([["other_k", "stay"]]), "{reply}");
+    assert_eq!(
+        r["s1_idb_origins"],
+        json!(["https://app1.example"]),
+        "{reply}"
+    );
+    assert_eq!(r["s2_app"], json!([["tok2", "v3"]]), "{reply}");
+    assert_eq!(r["s2_billing"], json!([["tier", "enterprise"]]), "{reply}");
 }

@@ -3306,6 +3306,19 @@ impl Sessions {
             return Ok(false);
         };
         open.seat.restore_carried(carried).await?;
+        {
+            let mut saved = open.saved_state.lock().await;
+            for (origin, items) in carried.storage_map() {
+                if items.is_empty() {
+                    saved.storage.remove(&origin);
+                } else {
+                    saved.storage.insert(origin, items);
+                }
+            }
+            let mut merged = carried.clone();
+            merged.inherit_extra_storage_from(&saved.latest_observation);
+            saved.latest_observation = merged;
+        }
         let persist = PersistContext::without_input("session.reimport_source");
         self.capture_and_persist_session(&open, persist).await?;
         Ok(true)

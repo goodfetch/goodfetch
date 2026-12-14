@@ -1595,7 +1595,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for `{expected_kind}` in needs_you.list; last={listed}"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1758,6 +1758,327 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                 assert!(finished.get("result").is_some(), "run.finish: {finished}");
                 recipe.close().await;
                 person.close().await;
+            })
+        }));
+    }
+}
+
+/// Real Chromium `profile_directory` Session persists its descriptor in
+/// `page_sessions.source`, reopens in place on `run.resume` (preserving
+/// on-disk profile `localStorage` and `Preferences` locale), and fails closed
+/// without launching an empty browser when the Profile directory is locked or
+/// deleted before restart (#4748, #4784).
+#[test]
+fn resumed_profile_directory_session_reopens_in_place_and_fails_closed_when_unavailable() {
+    use std::time::Duration;
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{
+        NoBlocks, dependencies as pg_dependencies, pins, proving_ground_settings,
+    };
+
+    type PhaseWork = Box<
+        dyn FnOnce(RpcClient) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    >;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 4788).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let profile_dir = tempfile::tempdir().expect("temp profile dir");
+    let profile_path = profile_dir.path().to_path_buf();
+    std::fs::create_dir_all(profile_path.join("Default")).expect("Default profile subdir");
+    std::fs::write(
+        profile_path.join("Default").join("Preferences"),
+        r#"{"intl":{"accept_languages":"fr-FR,en-US"}}"#,
+    )
+    .expect("Preferences file");
+    let profile_path_str = profile_path.display().to_string();
+
+    let base_settings = serde_json::Map::from_iter([(
+        "session".to_owned(),
+        json!({ "recovery": { "human_pause": false } }),
+    )]);
+    let settings = proving_ground_settings(&proving_ground, base_settings);
+    let target_url = proving_ground.url("1.navigation.test", "/");
+    let run_id = "run-profile-directory-reopen";
+
+    let run_real_phase = |work: PhaseWork| {
+        let gate = RecordingGate::new();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (pins(), Launcher::Executable),
+                gate,
+                Arc::new(NoBlocks),
+            ));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let eng = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = pg_dependencies(env.home(), &cache, Clock::system());
+            let driver = async {
+                let (read, write) = dialer
+                    .connect()
+                    .await
+                    .expect("invariant: the engine listens")
+                    .split();
+                let mut rpc = RpcClient {
+                    reader: BufReader::new(read),
+                    writer: write,
+                    next_id: 1,
+                };
+                let hello = rpc
+                    .call(
+                        HELLO,
+                        serde_json::to_value(
+                            Hello::needing(Product::Collie)
+                                .surface(Surface::Cli)
+                                .params(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                assert!(hello.get("result").is_some(), "hello: {hello}");
+                tokio::time::timeout(Duration::from_secs(90), work(rpc))
+                    .await
+                    .expect("real browser profile_directory phase timed out");
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+    };
+
+    let sid_holder = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: open `profile_directory` Session, persist a marker in the
+    // on-disk profile's `localStorage`, and pause cleanly.
+    {
+        let settings_p1 = settings.clone();
+        let profile_path_p1 = profile_path_str.clone();
+        let target_p1 = target_url.clone();
+        let sid_out = Arc::clone(&sid_holder);
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": run_id, "settings": settings_p1 }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "run.start: {started}");
+
+                let opened = rpc
+                    .call(
+                        "run.new_session",
+                        json!({
+                            "run_id": run_id,
+                            "source": {
+                                "kind": "profile_directory",
+                                "path": profile_path_p1,
+                                "browser": "chromium",
+                                "chromium_profile": "Default",
+                                "domains": ["navigation.test"],
+                            }
+                        }),
+                    )
+                    .await;
+                assert!(opened.get("result").is_some(), "run.new_session: {opened}");
+                let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
+                *sid_out.lock().unwrap() = sid.clone();
+
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let went = rpc
+                    .call("page.goto", json!({ "page_id": pid, "url": target_p1 }))
+                    .await;
+                assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+                let wrote = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => { localStorage.setItem('profile_marker', 'disk-v1'); return navigator.language; }"
+                        }),
+                    )
+                    .await;
+                assert_eq!(wrote["result"]["value"], json!("fr-FR"), "{wrote}");
+
+                let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause: {paused}");
+                rpc.close().await;
+            })
+        }));
+    }
+
+    let sid = sid_holder.lock().unwrap().clone();
+
+    // Phase 2: fresh engine resumes -> must reopen in place on `profile_dir`,
+    // retaining `disk-v1` (which is NOT in `page_sessions.state`) and `fr-FR`.
+    {
+        let settings_p2 = settings.clone();
+        let target_p2 = target_url.clone();
+        let sid_p2 = sid.clone();
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let resumed = rpc
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p2 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume p2: {resumed}");
+
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid_p2 }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let went = rpc
+                    .call("page.goto", json!({ "page_id": pid, "url": target_p2 }))
+                    .await;
+                assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+                let read = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({
+                            "page_id": pid,
+                            "function": "() => ({ lang: navigator.language, marker: localStorage.getItem('profile_marker') })"
+                        }),
+                    )
+                    .await;
+                assert_eq!(
+                    read["result"]["value"]["lang"],
+                    json!("fr-FR"),
+                    "resumed profile_directory Session must preserve profile locale: {read}"
+                );
+                assert_eq!(
+                    read["result"]["value"]["marker"],
+                    json!("disk-v1"),
+                    "resumed profile_directory Session must reopen on-disk profile rather than an empty browser: {read}"
+                );
+
+                let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause p2: {paused}");
+                rpc.close().await;
+            })
+        }));
+    }
+
+    // Phase 3: simulate active lock file -> resume must record `reopen_failed`
+    // and refuse `new_page`, `get_cookies`, and `add_cookies` without launching.
+    let lock_path = profile_path.join("SingletonLock");
+    std::fs::write(&lock_path, b"locked").expect("write SingletonLock");
+    {
+        let settings_p3 = settings.clone();
+        let sid_p3 = sid.clone();
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let resumed = rpc
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p3 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume p3: {resumed}");
+
+                let page = rpc
+                    .call("session.new_page", json!({ "session_id": sid_p3 }))
+                    .await;
+                assert_eq!(
+                    page["error"]["data"]["code"],
+                    json!("profile_directory_in_use"),
+                    "locked profile_directory must fail closed on new_page: {page}"
+                );
+                let get_c = rpc
+                    .call("session.get_cookies", json!({ "session_id": sid_p3 }))
+                    .await;
+                assert_eq!(
+                    get_c["error"]["data"]["code"],
+                    json!("profile_directory_in_use"),
+                    "locked profile_directory must fail closed on get_cookies: {get_c}"
+                );
+                let add_c = rpc
+                    .call(
+                        "session.add_cookies",
+                        json!({
+                            "session_id": sid_p3,
+                            "cookies": [{
+                                "name": "blocked",
+                                "value": "1",
+                                "domain": "navigation.test",
+                                "path": "/"
+                            }]
+                        }),
+                    )
+                    .await;
+                assert_eq!(
+                    add_c["error"]["data"]["code"],
+                    json!("profile_directory_in_use"),
+                    "locked profile_directory must fail closed on add_cookies: {add_c}"
+                );
+
+                let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause p3: {paused}");
+                rpc.close().await;
+            })
+        }));
+    }
+
+    // Phase 4: remove profile directory -> resume must fail closed with
+    // `invalid_params` and refuse all operations without launching an empty browser.
+    std::fs::remove_dir_all(&profile_path).expect("remove profile_dir");
+    {
+        let settings_p4 = settings;
+        let sid_p4 = sid;
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let resumed = rpc
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p4 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume p4: {resumed}");
+
+                let page = rpc
+                    .call("session.new_page", json!({ "session_id": sid_p4 }))
+                    .await;
+                assert_eq!(
+                    page["error"]["code"],
+                    json!(-32602),
+                    "missing profile_directory must fail closed with InvalidParams on new_page: {page}"
+                );
+                let get_c = rpc
+                    .call("session.get_cookies", json!({ "session_id": sid_p4 }))
+                    .await;
+                assert_eq!(
+                    get_c["error"]["code"],
+                    json!(-32602),
+                    "missing profile_directory must fail closed on get_cookies: {get_c}"
+                );
+
+                let finished = rpc.call("run.finish", json!({ "run_id": run_id })).await;
+                assert!(finished.get("result").is_some(), "run.finish: {finished}");
+                rpc.close().await;
             })
         }));
     }

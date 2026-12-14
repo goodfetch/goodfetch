@@ -187,6 +187,12 @@ const REOPEN_FAILED_ENFORCED: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const PROFILE_DIRECTORY_REOPEN: Operation = Operation {
+    name: "test.profile_directory_reopen",
+    description: "Verifies profile_directory Sessions round-trip their descriptor and locale on reopen and fail closed when missing, locked, legacy, or setting-locked.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -256,6 +262,7 @@ fn fresh_source() -> ResolvedSource {
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
         reimport_source: None,
+        source_layer: None,
     }
 }
 
@@ -698,6 +705,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &REOPEN_FAILED_ENFORCED,
                     reopen_failed_enforced,
+                ))
+                .with_handler(Handler::new(
+                    &PROFILE_DIRECTORY_REOPEN,
+                    profile_directory_reopen,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1189,6 +1200,7 @@ fn exclusive_borrowed_source() -> ResolvedSource {
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
         reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
     }
 }
 
@@ -3273,12 +3285,22 @@ fn audit_consent_domains_scopes_entries_per_session_with_legacy_fallback() {
 
 async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-    let run = started(&run_id, &context).await?;
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
     let browser = browser_run(&run, &context);
     let bad_settings = json!({
         "session.page_check": {
             "login_page": {
-                "kind": "url_pattern",
+                "kind": "regex",
                 "pattern": "(?<=lookbehind)"
             }
         }
@@ -3423,4 +3445,289 @@ fn reopen_failed_blocks_non_page_session_ops_without_launching_seat() {
     assert_eq!(r["get_s2"], json!("pattern_unsupported"), "{reply}");
     assert_eq!(r["save_s2"], json!("session_not_savable"), "{reply}");
     assert_eq!(r["s1_seated"], json!(false), "{reply}");
+}
+
+async fn profile_directory_reopen(params: Value, context: CallContext) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let dir1 = std::path::PathBuf::from(params["dir1"].as_str().unwrap());
+    let dir2 = std::path::PathBuf::from(params["dir2"].as_str().unwrap());
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions1 = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser, &context).await?;
+    let opened = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::ProfileDirectory {
+                    path: dir1.display().to_string(),
+                    browser: BrowserName::Chromium,
+                    chromium_profile: Some("Default".to_owned()),
+                    domains: vec!["example.com".to_owned()],
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let s1 = opened.session_id;
+    drop(sessions1);
+    drop(fake);
+
+    // Helper to read decrypted `page_sessions.source` JSON for position 1.
+    let read_source_json = |pos: u32| {
+        let browser = Arc::clone(&browser);
+        async move {
+            let sealed: Option<goodfetch_engine::run_key::Sealed> = browser
+                .state
+                .read(move |conn| {
+                    conn.query_row(
+                        "SELECT source FROM page_sessions WHERE position = ?1",
+                        rusqlite::params![pos],
+                        |row| row.get(0),
+                    )
+                })
+                .await
+                .expect("read page_sessions.source");
+            let sealed = sealed.expect("sealed source present");
+            let bytes = browser
+                .keys
+                .open(&super::SOURCE, &pos.to_string(), &sealed)
+                .await
+                .expect("open sealed source");
+            serde_json::from_slice::<Value>(&bytes).expect("parse source JSON")
+        }
+    };
+    let source_after_open = read_source_json(1).await;
+
+    // Insert three additional recorded open rows:
+    // - pos 2: valid dir2 (will be locked with SingletonLock)
+    // - pos 3: legacy row (`is_profile_directory: true` without descriptor)
+    // - pos 4: dir1 with explicit Session `browser.locale` (must fail closed with `setting_locked`)
+    let sealed_dir2 = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "2",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true,
+                "profile_directory": {
+                    "path": dir2.display().to_string(),
+                    "browser": "chromium",
+                    "chromium_profile": "Default",
+                    "layer": "run"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 2");
+    let sealed_legacy = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "3",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 3");
+    let sealed_locked_locale = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "4",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true,
+                "profile_directory": {
+                    "path": dir1.display().to_string(),
+                    "browser": "chromium",
+                    "chromium_profile": "Default",
+                    "layer": "run"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 4");
+    let locale_settings = json!({ "browser.locale": "de-DE" }).to_string();
+    browser
+        .state
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (2, 0, 0, '{}', 2, ?1, NULL)",
+                rusqlite::params![sealed_dir2],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (3, 0, 0, '{}', 3, ?1, NULL)",
+                rusqlite::params![sealed_legacy],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (4, 0, 0, ?1, 4, ?2, NULL)",
+                rusqlite::params![locale_settings, sealed_locked_locale],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert extra profile_directory rows");
+
+    let sessions2 = table();
+    sessions2.reach(&browser, &context).await?;
+    let s2 = super::session_id(&run_id, 2);
+    let s3 = super::session_id(&run_id, 3);
+    let s4 = super::session_id(&run_id, 4);
+
+    let open1 = sessions2.index.session(&s1).expect("s1 reopened");
+    let reopened_locale = open1.effective_locale.clone();
+    let reopened_is_profile = open1.is_profile_directory;
+    let reopened_s1_err = open1.reopen_failed.as_ref().map(|e| e.code().to_owned());
+    super::update_recorded_source_open(&open1)
+        .await
+        .expect("re-seal reopened profile_directory source");
+    let source_after_reseal = read_source_json(1).await;
+
+    let err_code = |res: Result<Value, CallError>| res.err().map(|e| e.code().to_owned());
+    let locked_get = err_code(
+        sessions2
+            .get_cookies(&s2, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let legacy_get = err_code(
+        sessions2
+            .get_cookies(&s3, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let legacy_add = err_code(
+        sessions2
+            .add_cookies(&s3, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let legacy_seated = sessions2
+        .index
+        .session(&s3)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+    let setting_locked_err = sessions2
+        .index
+        .session(&s4)
+        .and_then(|open| open.reopen_failed.as_ref().map(|e| e.code().to_owned()));
+    drop(open1);
+    drop(sessions2);
+
+    // Now remove dir1 and verify reopening fails closed without launching a browser.
+    std::fs::remove_dir_all(&dir1).expect("remove dir1");
+    let sessions3 = table();
+    sessions3.reach(&browser, &context).await?;
+    let missing_get = err_code(
+        sessions3
+            .get_cookies(&s1, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let missing_add = err_code(
+        sessions3
+            .add_cookies(&s1, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let missing_seated = sessions3
+        .index
+        .session(&s1)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+
+    let_go(&run).await;
+    Ok(json!({
+        "source_after_open_has_profile": source_after_open.get("profile_directory").is_some(),
+        "source_after_reseal_has_profile": source_after_reseal.get("profile_directory").is_some(),
+        "reopened_locale": reopened_locale,
+        "reopened_is_profile": reopened_is_profile,
+        "reopened_s1_err": reopened_s1_err,
+        "locked_get": locked_get,
+        "legacy_get": legacy_get,
+        "legacy_add": legacy_add,
+        "legacy_seated": legacy_seated,
+        "setting_locked_err": setting_locked_err,
+        "missing_get": missing_get,
+        "missing_add": missing_add,
+        "missing_seated": missing_seated,
+    }))
+}
+
+#[test]
+fn profile_directory_reopen_round_trips_descriptor_and_fails_closed_when_unavailable() {
+    let env = TestEnv::new();
+    let dir1 = tempfile::tempdir().expect("dir1");
+    std::fs::create_dir_all(dir1.path().join("Default")).expect("Default dir");
+    std::fs::write(
+        dir1.path().join("Default").join("Preferences"),
+        r#"{"intl":{"accept_languages":"fr-FR,en-US"}}"#,
+    )
+    .expect("Preferences");
+    let dir2 = tempfile::tempdir().expect("dir2");
+    std::fs::write(dir2.path().join("SingletonLock"), b"locked").expect("SingletonLock");
+
+    let reply = call_live(
+        &env,
+        "test.profile_directory_reopen",
+        json!({
+            "run_id": "profile-dir-reopen",
+            "dir1": dir1.path().display().to_string(),
+            "dir2": dir2.path().display().to_string(),
+        }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["source_after_open_has_profile"], json!(true), "{reply}");
+    assert_eq!(r["source_after_reseal_has_profile"], json!(true), "{reply}");
+    assert_eq!(r["reopened_locale"], json!("fr-FR"), "{reply}");
+    assert_eq!(r["reopened_is_profile"], json!(true), "{reply}");
+    assert_eq!(r["reopened_s1_err"], Value::Null, "{reply}");
+    assert_eq!(
+        r["locked_get"],
+        json!("profile_directory_in_use"),
+        "{reply}"
+    );
+    assert_eq!(r["legacy_get"], json!("capability_unavailable"), "{reply}");
+    assert_eq!(r["legacy_add"], json!("capability_unavailable"), "{reply}");
+    assert_eq!(r["legacy_seated"], json!(false), "{reply}");
+    assert_eq!(r["setting_locked_err"], json!("setting_locked"), "{reply}");
+    assert_eq!(r["missing_get"], json!("invalid_params"), "{reply}");
+    assert_eq!(r["missing_add"], json!("invalid_params"), "{reply}");
+    assert_eq!(r["missing_seated"], json!(false), "{reply}");
 }

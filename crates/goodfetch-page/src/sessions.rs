@@ -718,12 +718,26 @@ impl Drop for RestoreCancelGuard {
     }
 }
 
+/// Persisted `profile_directory` descriptor retained in `page_sessions.source`
+/// so `run.resume` reopens the Session on the same Profile directory in place
+/// rather than launching an empty browser (#4748, #4784).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RecordedProfileDirectory {
+    path: String,
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chromium_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer: Option<SettingsLayer>,
+}
+
 /// Immutable open-time source metadata retained on [`Session`] so
 /// `page_sessions.source` can be re-sealed when dynamic metadata changes
 /// (#4784).
 #[derive(Clone)]
 struct RecordedSourceBase {
     borrowed: Option<BorrowedTarget>,
+    profile_directory: Option<RecordedProfileDirectory>,
     saved_identity_name: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
 }
@@ -732,8 +746,26 @@ impl Default for RecordedSourceBase {
     fn default() -> Self {
         Self {
             borrowed: None,
+            profile_directory: None,
             saved_identity_name: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        }
+    }
+}
+
+impl RecordedSourceBase {
+    fn from_resolved(resolved: &ResolvedSource) -> Self {
+        let opened = &resolved.opened;
+        Self {
+            borrowed: opened.borrowed().cloned(),
+            profile_directory: opened.profile().map(|profile| RecordedProfileDirectory {
+                path: profile.path.to_string_lossy().into_owned(),
+                browser: profile.browser,
+                chromium_profile: profile.chromium_profile.clone(),
+                layer: resolved.source_layer,
+            }),
+            saved_identity_name: opened.saved_identity().map(|s| s.name.clone()),
+            presented_browser: resolved.presented_browser,
         }
     }
 }
@@ -1962,11 +1994,7 @@ impl Sessions {
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
             });
-            let recorded_source_base = RecordedSourceBase {
-                borrowed: borrowed.cloned(),
-                saved_identity_name: saved_identity_name.clone(),
-                presented_browser: resolved_source.presented_browser,
-            };
+            let recorded_source_base = RecordedSourceBase::from_resolved(&resolved_source);
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
                 spares: spare_store::SessionSpares::owned(owner.state_owner()),
@@ -2396,11 +2424,7 @@ impl Sessions {
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
         });
-        let recorded_source_base = RecordedSourceBase {
-            borrowed: borrowed.cloned(),
-            saved_identity_name: saved_identity_name.clone(),
-            presented_browser: resolved.presented_browser,
-        };
+        let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let borrowed_external_driver = if borrowed.is_some_and(|target| !target.cdp_url.exclusive) {
             Some(
                 run.send_window
@@ -4944,13 +4968,15 @@ impl Sessions {
             let settings = recorded_settings(&entry.settings, run, context)?;
             reopened.push(
                 reopened_session(
-                    (
+                    ReopenDeps {
                         run,
-                        &pool,
-                        &runs.human_input,
-                        &evicting_spares,
-                        &self.approvals,
-                    ),
+                        pool: &pool,
+                        human_cell: &runs.human_input,
+                        evicting_spares: &evicting_spares,
+                        approvals: &self.approvals,
+                        launcher: &self.launcher,
+                        pins: &self.pins,
+                    },
                     entry.position,
                     entry.seed,
                     settings,
@@ -5160,11 +5186,7 @@ fn encode_recorded_source(
     machine_binding: Option<&str>,
 ) -> String {
     let opened = &resolved.opened;
-    let base = RecordedSourceBase {
-        borrowed: opened.borrowed().cloned(),
-        saved_identity_name: opened.saved_identity().map(|s| s.name.clone()),
-        presented_browser: resolved.presented_browser,
-    };
+    let base = RecordedSourceBase::from_resolved(resolved);
     let holds_login = opened.carried().is_some_and(|c| !c.is_empty())
         || opened.profile().is_some()
         || opened.borrowed().is_some();
@@ -5228,6 +5250,9 @@ fn encode_session_source_blob(
                 json!(dir.to_string_lossy()),
             );
         }
+    }
+    if let Some(profile) = &base.profile_directory {
+        obj.insert("profile_directory".to_owned(), json!(profile));
     }
     if let Some(binding) = machine_binding {
         obj.insert("machine_binding".to_owned(), json!(binding));
@@ -5672,6 +5697,7 @@ enum RecordedReimport {
 /// (ADRs 0048, 0056, 0092; #4784).
 struct ReopenedSource {
     borrowed: Option<BorrowedTarget>,
+    profile_directory: Option<RecordedProfileDirectory>,
     machine_binding: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     saved_identity_name: Option<String>,
@@ -5693,6 +5719,7 @@ impl Default for ReopenedSource {
     fn default() -> Self {
         Self {
             borrowed: None,
+            profile_directory: None,
             machine_binding: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             saved_identity_name: None,
@@ -5822,6 +5849,8 @@ fn recorded_source(
         #[serde(flatten)]
         flags: RecordedSessionFlags,
         #[serde(default)]
+        profile_directory: Option<RecordedProfileDirectory>,
+        #[serde(default)]
         machine_binding: Option<String>,
         #[serde(default)]
         presented_browser: Option<String>,
@@ -5888,8 +5917,11 @@ fn recorded_source(
     } else {
         RecordedReimport::Legacy
     };
+    let is_profile_directory =
+        recorded.flags.is_profile_directory || recorded.profile_directory.is_some();
     Ok(ReopenedSource {
         borrowed: recorded.borrowed.into_target(),
+        profile_directory: recorded.profile_directory,
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
@@ -5898,7 +5930,7 @@ fn recorded_source(
             .map(|inner| inner.map(|source| source.redacted())),
         reimport,
         source_domains,
-        is_profile_directory: recorded.flags.is_profile_directory,
+        is_profile_directory,
         was_lent: recorded.flags.was_lent,
         holds_login: recorded.flags.holds_login,
         accepted_consent,
@@ -6075,6 +6107,16 @@ async fn accepted_consent_domains_from_audit(
 /// into its next browser context, under an owner of its own, a child of the
 /// Run's. A proxy or signing key it cannot reopen is kept as its
 /// `reopen_failed`, which each page it is asked for raises.
+struct ReopenDeps<'a> {
+    run: &'a Arc<BrowserRun>,
+    pool: &'a Pool,
+    human_cell: &'a OnceCell<human_input::Plan>,
+    evicting_spares: &'a EvictingSpares,
+    approvals: &'a Approvals,
+    launcher: &'a Launcher,
+    pins: &'a [PinnedArtifact],
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "reopens a recorded Session across source, state import, egress, identity, and pool seating"
@@ -6084,13 +6126,7 @@ async fn accepted_consent_domains_from_audit(
     reason = "reopening carries each persisted row field plus the Run's audit consent domains"
 )]
 async fn reopened_session(
-    (run, pool, human_cell, evicting_spares, approvals): (
-        &Arc<BrowserRun>,
-        &Pool,
-        &OnceCell<human_input::Plan>,
-        &EvictingSpares,
-        &Approvals,
-    ),
+    deps: ReopenDeps<'_>,
     position: u32,
     seed: IdentitySeed,
     settings: Values,
@@ -6099,6 +6135,15 @@ async fn reopened_session(
     audit_consent_domains: &AuditConsentDomains,
     context: &CallContext,
 ) -> Result<Session, CallError> {
+    let ReopenDeps {
+        run,
+        pool,
+        human_cell,
+        evicting_spares,
+        approvals,
+        launcher,
+        pins,
+    } = deps;
     let session = session_id(run.identity.id(), position);
     let mut reopened_source = match source {
         Some(sealed) => opened_source(&sealed, position, run, context).await?,
@@ -6112,7 +6157,7 @@ async fn reopened_session(
         }
     }
     let borrowed = reopened_source.borrowed;
-    let carried = if borrowed.is_some() {
+    let carried = if borrowed.is_some() || reopened_source.is_profile_directory {
         Carried::default()
     } else {
         opened_state(state, position, run, context).await?
@@ -6127,10 +6172,83 @@ async fn reopened_session(
         context,
     )
     .await;
+    let (reopened_profile, reopen_failed) = if reopened_source.is_profile_directory {
+        if let Some(rec) = &reopened_source.profile_directory {
+            let path = rec.path.clone();
+            let browser = rec.browser;
+            let chromium_profile = rec.chromium_profile.clone();
+            let layer = rec.layer.unwrap_or(SettingsLayer::Run);
+            let pins_owned = pins.to_vec();
+            let launcher_owned = launcher.clone();
+            match run
+                .identity
+                .owner()
+                .blocking(move || {
+                    let browser_major = crate::cdp::import::profile_browser_major(
+                        &pins_owned,
+                        &launcher_owned,
+                        browser,
+                    );
+                    crate::profile_directory::inspect(
+                        std::path::Path::new(&path),
+                        browser,
+                        chromium_profile.as_deref(),
+                        browser_major,
+                        layer,
+                    )
+                })
+                .await
+            {
+                Ok(profile) => (Some(profile), reopen_failed),
+                Err(error) => (None, reopen_failed.or(Some(error))),
+            }
+        } else {
+            let missing = CallError::new(
+                &CAPABILITY_UNAVAILABLE,
+                "This `profile_directory` Session cannot reopen because its persisted run state does not record the Profile directory descriptor; open a new Session instead.",
+                &CapabilityUnavailableDetails {
+                    key: SESSION_SOURCE.name.to_owned(),
+                    layer: SettingsLayer::Run,
+                    kind: "profile_directory".to_owned(),
+                    fix: "open a new Session with `session.source` set to the `profile_directory`"
+                        .to_owned(),
+                },
+            );
+            (None, reopen_failed.or(Some(missing)))
+        }
+    } else {
+        (None, reopen_failed)
+    };
+    let reopened_named = if let Some(rec) = &reopened_source.profile_directory {
+        Some(NamedSource {
+            source: SessionSource::ProfileDirectory {
+                path: rec.path.clone(),
+                browser: rec.browser,
+                chromium_profile: rec.chromium_profile.clone(),
+                domains: reopened_source
+                    .source_domains
+                    .as_deref()
+                    .map(|bounds| bounds.snapshot().2)
+                    .unwrap_or_default(),
+            },
+            layer: rec.layer.unwrap_or(SettingsLayer::Run),
+            acting_for_model: false,
+        })
+    } else if let RecordedReimport::Recorded(Some((source, layer))) = &reopened_source.reimport {
+        Some(NamedSource {
+            source: source.clone(),
+            layer: *layer,
+            acting_for_model: false,
+        })
+    } else {
+        None
+    };
+    let browser_family = BrowserFamily::of(reopened_named.as_ref().map(|named| &named.source));
     let (reopened, reopen_failed) = match reopened_identity(
         (run, human_cell),
         &settings,
         borrowed.is_some(),
+        reopened_named.as_ref(),
         seed,
         context,
     )
@@ -6143,9 +6261,14 @@ async fn reopened_session(
         signing,
         fingerprint,
         human_input,
-        emulation,
+        mut emulation,
         identified,
     } = reopened;
+    if let Some(profile) = &reopened_profile
+        && emulation.locale.is_none()
+    {
+        emulation.locale = profile.locale.clone();
+    }
     let gpc = GpcPlan::of_presented(
         &settings,
         run.identity.settings().map(RunSettings::resolved),
@@ -6207,8 +6330,13 @@ async fn reopened_session(
         Some((approvals, context)),
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     ));
-    let (browser_placement, window, mode) =
-        placement(run, &settings, fingerprint.as_ref(), gpc, None);
+    let (browser_placement, window, mode) = placement(
+        run,
+        &settings,
+        fingerprint.as_ref(),
+        gpc,
+        reopened_profile.as_ref(),
+    );
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -6229,14 +6357,24 @@ async fn reopened_session(
             BORROWED,
         ),
         None => (
-            Seat::with_carried(
-                pool,
-                (browser_placement, window, mode),
-                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                emulation,
-                carried,
-                TaskStarter::clone(&owner),
-            ),
+            if reopened_source.is_profile_directory {
+                Seat::new(
+                    pool,
+                    (browser_placement, window, mode),
+                    egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+                    emulation,
+                    TaskStarter::clone(&owner),
+                )
+            } else {
+                Seat::with_carried(
+                    pool,
+                    (browser_placement, window, mode),
+                    egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+                    emulation,
+                    carried,
+                    TaskStarter::clone(&owner),
+                )
+            },
             if reopened_source.is_profile_directory {
                 IN_PLACE_PROFILE
             } else {
@@ -6258,6 +6396,7 @@ async fn reopened_session(
     };
     let recorded_source_base = RecordedSourceBase {
         borrowed: borrowed.clone(),
+        profile_directory: reopened_source.profile_directory,
         saved_identity_name: reopened_source.saved_identity_name,
         presented_browser: reopened_source.presented_browser,
     };
@@ -6303,7 +6442,7 @@ async fn reopened_session(
         is_profile_directory: reopened_source.is_profile_directory,
         borrowed_source: borrowed.as_ref().map(|target| target.source_kind),
         borrowed_browser_key: once_lock_opt(borrowed.as_ref().and_then(borrowed_browser_key)),
-        browser_family: BrowserFamily::Chromium,
+        browser_family,
         access_mode,
         identity_seed: seed,
         effective_user_agent,
@@ -6668,6 +6807,7 @@ struct ResolvedSource {
     login_audit: Option<LoginAudit>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     reimport_source: Option<(SessionSource, SettingsLayer)>,
+    source_layer: Option<SettingsLayer>,
 }
 
 fn reimportable_source(
@@ -6706,6 +6846,7 @@ async fn opening_source(
             login_audit: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             reimport_source: None,
+            source_layer: None,
         });
     };
     let is_recipe_run = run.identity.is_recipe_run();
@@ -6748,6 +6889,7 @@ async fn opening_source(
         login_audit,
         presented_browser,
         reimport_source,
+        source_layer: Some(layer),
     })
 }
 
@@ -7316,6 +7458,7 @@ async fn reopened_identity(
     (run, human_cell): (&Arc<BrowserRun>, &OnceCell<human_input::Plan>),
     settings: &Values,
     borrowed: bool,
+    named: Option<&NamedSource>,
     seed: IdentitySeed,
     context: &CallContext,
 ) -> Result<ReopenedIdentity, CallError> {
@@ -7325,7 +7468,7 @@ async fn reopened_identity(
             ..ReopenedIdentity::default()
         });
     }
-    let (identity, emulation) = session_plans(settings, &run.identity, None, context)?;
+    let (identity, emulation) = session_plans(settings, &run.identity, named, context)?;
     let identified = identity.mode == crate::access_mode::AccessMode::Identified;
     let signing = open_signing(run, identity.signing.as_ref(), context).await?;
     let fingerprint = fingerprint_of(run, settings, &identity, seed, context).await?;

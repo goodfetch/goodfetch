@@ -13,14 +13,12 @@
 )]
 
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use goodfetch_saved_file::{
-    PathShape, blames_path, check_path, create_hidden, os_code, reason_of, unhide, unix_code,
+    PartialSave, PathShape, blames_path, check_path, os_code, reason_of, sync_folder, unix_code,
 };
-
-use crate::durable::sync_folder;
 
 /// Why a kept file did not reach the program's path, which holds what it
 /// held before.
@@ -124,8 +122,7 @@ pub(crate) fn save(
 /// [`Saving::finish`] syncs and renames over it. Dropped before then, it
 /// removes the temporary file, so the path holds what it held before.
 pub struct Saving {
-    partial: tempfile::NamedTempFile,
-    path: PathBuf,
+    partial: PartialSave,
     folder: PathBuf,
 }
 
@@ -186,17 +183,10 @@ impl Saving {
                 classify(&error, "make its folder")
             }
         })?;
-        let mut prefix = std::ffi::OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
-        let partial = tempfile::Builder::new()
-            .prefix(&prefix)
-            .suffix(".partial")
-            .make_in(folder, create_hidden)
+        let partial = PartialSave::create(folder, name)
             .map_err(|error| classify(&error, "create the temporary file"))?;
         Ok(Self {
             partial,
-            path: path.to_owned(),
             folder: folder.to_owned(),
         })
     }
@@ -209,8 +199,7 @@ impl Saving {
     /// full, or [`SaveError::Path`] for a file too large for it.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), SaveError> {
         self.partial
-            .as_file_mut()
-            .write_all(bytes)
+            .write(bytes)
             .map_err(|error| classify(&error, "write the file"))
     }
 
@@ -218,17 +207,13 @@ impl Saving {
     ///
     /// # Errors
     ///
-    /// As [`Saving::write`]'s; the path then holds what it held before.
+    /// As [`Saving::write`]'s; the path then holds what it held before,
+    /// unless the folder alone could not be synced: the new file is there,
+    /// and a power cut may still undo it.
     pub fn finish(self) -> Result<(), SaveError> {
         self.partial
-            .as_file()
-            .sync_all()
-            .map_err(|error| classify(&error, "sync the file"))?;
-        unhide(self.partial.path()).map_err(|error| classify(&error, "show the file"))?;
-        crate::durable::persist(self.partial, &self.path)
-            .map_err(|error| classify(&error, "rename it over the path"))?;
-        sync_folder(&self.folder).map_err(|error| classify(&error, "sync the folder"))?;
-        Ok(())
+            .install(|error, doing| classify(&error, doing))?;
+        sync_folder(&self.folder).map_err(|error| classify(&error, "sync the folder"))
     }
 }
 

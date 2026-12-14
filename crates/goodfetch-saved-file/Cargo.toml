@@ -1,6 +1,6 @@
 [package]
 name = "goodfetch-saved-file"
-description = "The operating-system part of a Saved file (ADR 0116): the hidden temporary file a save writes beside its path, and the reason and OS code a failed write reports, which the engine and Collie's client crate both use."
+description = "The operating-system part of a Saved file (ADR 0116): the hidden temporary file a save writes beside its path and renames over it, and the reason and OS code a failed write reports, which the engine and Collie's client crate both use."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ autobenches = false
 [dependencies]
 goodfetch-workspace-hack.workspace = true
 icu_normalizer.workspace = true
+# The hidden temporary file a Saved file is written to (ADR 0116).
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The hidden attribute of a Saved file's temporary file (ADR 0116).
@@ -21,6 +23,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 [dev-dependencies]
 gungraun.workspace = true
 mimalloc.workspace = true
+rstest.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.

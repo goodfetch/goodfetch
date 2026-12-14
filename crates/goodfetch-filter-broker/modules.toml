@@ -2,5 +2,6 @@
 [modules]
 broker = ["events"]
 events = []
+service_stop = ["broker", "events", "sync"]
 sync = []
-win32 = ["broker", "events", "sync"]
+win32 = ["broker", "events", "service_stop", "sync"]

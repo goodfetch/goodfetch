@@ -16,8 +16,9 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::sync::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use btls::pkey::PKey;

@@ -43,10 +43,10 @@ use std::os::windows::io::FromRawHandle as _;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::sync::Mutex;
+use crate::service_stop::{ServiceExitStatus, ServiceStopCoordinator, run_service_loop};
+use crate::sync::{AtomicBool, AtomicUsize, Mutex, Ordering};
 
 use goodfetch_confinement::attestation::{AttestationTrustRoot, release_signer, sha256_digest};
 use goodfetch_confinement::windows::broker::{
@@ -90,8 +90,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::EventLog::{
-    DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, RegisterEventSourceW,
-    ReportEventW,
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
+    RegisterEventSourceW, ReportEventW,
 };
 use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
@@ -865,6 +865,7 @@ impl EventLogSink for Win32EventLog {
         let severity = match event.severity() {
             EventSeverity::Information => EVENTLOG_INFORMATION_TYPE,
             EventSeverity::Warning => EVENTLOG_WARNING_TYPE,
+            EventSeverity::Error => EVENTLOG_ERROR_TYPE,
         };
         // SAFETY: `strings` and `message` stay live across `ReportEventW`.
         unsafe {
@@ -1357,7 +1358,7 @@ pub fn uninstall_broker() -> Result<usize, String> {
     Ok(report.removed_filter_ids.len())
 }
 
-static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
+static SERVICE_STOP: ServiceStopCoordinator = ServiceStopCoordinator::new();
 static SERVICE_USER_SID: Mutex<Option<String>> = Mutex::new(None);
 static STATUS_HANDLE: Mutex<usize> = Mutex::new(0);
 
@@ -1398,8 +1399,8 @@ unsafe extern "system" fn service_ctrl_handler(
     _context: *mut core::ffi::c_void,
 ) -> u32 {
     if control == SERVICE_CONTROL_STOP {
-        SERVICE_STOP.store(true, Ordering::Release);
-        set_scm_state(SERVICE_STOP_PENDING);
+        SERVICE_STOP.request_stop();
+        set_scm_state(SERVICE_STOP_PENDING, ServiceExitStatus::OK);
     }
     0
 }
@@ -1413,31 +1414,26 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     if let Some(mut slot) = STATUS_HANDLE.lock_if_live() {
         *slot = handle as usize;
     }
-    set_scm_state(SERVICE_START_PENDING);
+    set_scm_state(SERVICE_START_PENDING, ServiceExitStatus::OK);
     let user_sid = SERVICE_USER_SID
         .lock_if_live()
         .and_then(|slot| slot.clone())
         .or_else(|| current_user_sid().ok())
         .unwrap_or_default();
-    set_scm_state(SERVICE_RUNNING);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_watcher = Arc::clone(&stop);
-    let _ = std::thread::spawn(move || {
-        while !SERVICE_STOP.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        stop_watcher.store(true, Ordering::Release);
+    set_scm_state(SERVICE_RUNNING, ServiceExitStatus::OK);
+    let mut event_log = Win32EventLog::open();
+    let exit_status = run_service_loop(&SERVICE_STOP, &mut event_log, |stop| {
+        serve_pipe_loop(
+            DEFAULT_PIPE_NAME,
+            &user_sid,
+            AttestationTrustRoot::bundled(),
+            stop,
+        )
     });
-    let _ = serve_pipe_loop(
-        DEFAULT_PIPE_NAME,
-        &user_sid,
-        AttestationTrustRoot::bundled(),
-        &stop,
-    );
-    set_scm_state(SERVICE_STOPPED);
+    set_scm_state(SERVICE_STOPPED, exit_status);
 }
 
-fn set_scm_state(state: u32) {
+fn set_scm_state(state: u32, exit: ServiceExitStatus) {
     let handle = STATUS_HANDLE
         .lock_if_live()
         .map_or(ptr::null_mut(), |slot| *slot as SERVICE_STATUS_HANDLE);
@@ -1452,8 +1448,8 @@ fn set_scm_state(state: u32) {
         } else {
             0
         },
-        dwWin32ExitCode: 0,
-        dwServiceSpecificExitCode: 0,
+        dwWin32ExitCode: exit.win32_exit_code,
+        dwServiceSpecificExitCode: exit.service_specific_exit_code,
         dwCheckPoint: 0,
         dwWaitHint: 5_000,
     };

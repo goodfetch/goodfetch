@@ -105,15 +105,6 @@ fn a_test_runs_its_code_on_the_test_engine_s_connection_and_close_removes_its_ho
         let home = connection.engine().home.clone().unwrap();
         let existed = home.is_dir();
 
-        // A linked engine shares the test process. Its Run key must stay
-        // in the temporary home even when that process has a real keychain.
-        let explanation = connection
-            .explain_settings()
-            .keys(["run_state.key_reference"])
-            .await
-            .unwrap();
-        assert_eq!(explanation.settings[0].value, KEY_REFERENCE_IN_FILE);
-
         let lifecycle = finished(connection).await;
         engine.close().await.unwrap();
         (lifecycle, home, existed)
@@ -127,6 +118,27 @@ fn a_test_runs_its_code_on_the_test_engine_s_connection_and_close_removes_its_ho
         "{}",
         home.display()
     );
+}
+
+/// The linked engine shares the test process, even on a host with a keychain.
+#[test]
+fn the_test_engine_keeps_its_run_key_in_its_temporary_home() {
+    let env = TestEnv::new();
+    let explanation = real_time_runtime().block_on(async {
+        let engine = TestEngine::start(TestEngineOptions::new().env(env.env_os()))
+            .await
+            .unwrap();
+        let settings = engine
+            .connection()
+            .explain_settings()
+            .keys(["run_state.key_reference"])
+            .await
+            .unwrap();
+        engine.close().await.unwrap();
+        settings
+    });
+
+    assert_eq!(explanation.settings[0].value, KEY_REFERENCE_IN_FILE);
 }
 
 /// The Testing-kit case beside a Daemon: the Daemon of the caller's home

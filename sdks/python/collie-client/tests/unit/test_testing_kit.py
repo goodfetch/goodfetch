@@ -39,6 +39,13 @@ _T = TypeVar("_T")
 ENGINE_PATH = "GOODFETCH_COLLIE_ENGINE_PATH"
 """Collie's engine-path variable."""
 
+RUNTIME: dict[str, dict[str, str]] = {
+    "linux": {"XDG_RUNTIME_DIR": "/tmp/test-home"},
+    "darwin": {},
+    "win32": {},
+}
+"""Runtime variables in the private home on each supported OS (ADR 0024)."""
+
 SHORT_TIMEOUTS = {
     "action": 5_000,
     "navigation": 5_000,
@@ -122,7 +129,7 @@ def test_the_engine_reads_its_home_and_the_caller_s_browsers_and_engine_alone() 
 
     assert environment == {
         "GOODFETCH_HOME": "/tmp/test-home",
-        **({"XDG_RUNTIME_DIR": "/tmp/test-home"} if sys.platform == "linux" else {}),
+        **RUNTIME[sys.platform],
         "GOODFETCH_BROWSERS_PATH": os.path.join("/caller/home", "browsers"),
         ENGINE_PATH: "/opt/goodfetch-collie",
     }
@@ -139,7 +146,7 @@ def test_the_caller_s_browsers_path_takes_the_place_of_its_home_s_cache() -> Non
 
     assert environment == {
         "GOODFETCH_HOME": "/tmp/test-home",
-        **({"XDG_RUNTIME_DIR": "/tmp/test-home"} if sys.platform == "linux" else {}),
+        **RUNTIME[sys.platform],
         "GOODFETCH_BROWSERS_PATH": "/prepared/browsers",
     }
 

@@ -145,7 +145,9 @@ impl Connect {
             families: self.families(),
         };
         // The race keeps no attempt's error: each failed attempt leaves its
-        // own here, so the connection fails with the last one's.
+        // own here, so the connection fails with the last one's. Unbounded,
+        // yet the race tries each address once: it holds at most one error
+        // for each address of this name.
         let (failed, mut failures) = mpsc::unbounded_channel();
         let raced = race
             .connect(

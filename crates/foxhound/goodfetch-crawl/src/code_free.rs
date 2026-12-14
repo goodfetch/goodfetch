@@ -590,8 +590,8 @@ impl CodeFree {
 
     /// What the readers of each page's untouched tree read for it, once:
     /// for an extraction, under `follow: scope`, the links [`LINKS`]
-    /// matches, and its fields' locators; for a declaration, each declared
-    /// Label's own (ADR 0138).
+    /// matches, and its fields' locators when the crawl keeps Records; for a
+    /// declaration, each declared Label's own (ADR 0138).
     pub(crate) fn untouched(&self) -> Demands {
         match &self.handles {
             Handles::Extraction(handling) => Demands {
@@ -601,7 +601,11 @@ impl CodeFree {
                         .iter()
                         .map(|rule| rule.links.clone())
                         .collect(),
-                    locators(handling.extraction.fields.by_name()),
+                    if self.keeps_records {
+                        locators(handling.extraction.fields.by_name())
+                    } else {
+                        Vec::new()
+                    },
                 ),
                 labels: BTreeMap::new(),
             },
@@ -609,15 +613,18 @@ impl CodeFree {
                 run: Demand::default(),
                 labels: handlings
                     .iter()
-                    .map(|(label, handling)| (label.clone(), handling.demand()))
+                    .map(|(label, handling)| (label.clone(), handling.demand(self.keeps_records)))
                     .collect(),
             },
         }
     }
 
     /// The formats it reads of each page, as `page.formats` answers them:
-    /// none for a declaration.
+    /// none for a declaration, or when `dataset.records` is off.
     pub(crate) fn formats(&self) -> FormatsRequest {
+        if !self.keeps_records {
+            return FormatsRequest::default();
+        }
         match &self.handles {
             Handles::Extraction(handling) => handling.extraction.formats,
             Handles::Declaration(_) => FormatsRequest::default(),

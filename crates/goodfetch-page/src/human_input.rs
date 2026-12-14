@@ -712,6 +712,7 @@ impl HumanInput {
         let approach_time: Duration = approach.iter().map(|step| step.after).sum();
         let remaining_hold = hold_duration.min(budget.saturating_sub(approach_time));
         let tremor_cap = EVENTS_PER_GESTURE.saturating_sub(approach.len());
+        let anchor = viewport.clamp(to);
         let mut hold_moves = Vec::new();
         let mut elapsed = Duration::ZERO;
         let mut offset_x = 0.0_f64;
@@ -733,10 +734,13 @@ impl HumanInput {
                 offset_x *= scale;
                 offset_y *= scale;
             }
-            let point = viewport.clamp(Point {
+            let mut point = viewport.clamp(Point {
                 x: to.x + offset_x,
                 y: to.y + offset_y,
             });
+            if point.distance(to) > TREMOR_RADIUS {
+                point = constrain_tremor_point(to, anchor, point, viewport);
+            }
             offset_x = point.x - to.x;
             offset_y = point.y - to.y;
             hold_moves.push(Move {
@@ -764,6 +768,37 @@ impl HumanInput {
             y: to.y + angle.sin() * length,
         })
     }
+}
+
+/// Intersects the in-viewport segment `anchor -> point` (where
+/// `anchor = viewport.clamp(to)`) with the disk `B(to, TREMOR_RADIUS)`.
+///
+/// Because `[0, width - 1] × [0, height - 1]` is convex, every point on the
+/// segment remains inside `viewport`, and for every
+/// `to ∈ [0, width) × [0, height)` on `>= 1×1` viewports
+/// `anchor.distance(to) < √2 < TREMOR_RADIUS`, so the intersection is
+/// guaranteed non-empty.
+fn constrain_tremor_point(to: Point, anchor: Point, point: Point, viewport: Viewport) -> Point {
+    let ax = anchor.x - to.x;
+    let ay = anchor.y - to.y;
+    let headroom = TREMOR_RADIUS * TREMOR_RADIUS - (ax * ax + ay * ay);
+    if headroom <= 0.0 {
+        return anchor;
+    }
+    let dx = point.x - anchor.x;
+    let dy = point.y - anchor.y;
+    let a = dx * dx + dy * dy;
+    if a <= 0.0 {
+        return anchor;
+    }
+    // `anchor` is the orthogonal projection of `to` onto the viewport box, so
+    // `(anchor - to) · (point - anchor) >= 0` for any in-viewport `point`.
+    let b_half = (ax * dx + ay * dy).max(0.0);
+    let t = (headroom / (b_half + (b_half * b_half + a * headroom).sqrt())).clamp(0.0, 1.0);
+    viewport.clamp(Point {
+        x: anchor.x + t * dx,
+        y: anchor.y + t * dy,
+    })
 }
 
 /// `moves` within `viewport`, thinned to `cap` with the last kept, ending

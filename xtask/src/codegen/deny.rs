@@ -8,8 +8,9 @@
 //!   Collie's executable ships (ADR 0087);
 //! - in `deny.toml`, the licenses of ADR 0018's allowlist that a crate may
 //!   carry, from `license-allowlist.toml`, the one list every license check
-//!   reads: all but those allowed only for compiled Filter lists, which no
-//!   crate's code may carry (ADR 0047), or only for one npm or Python package.
+//!   reads: all but those allowed only for compiled Filter lists (ADR 0047),
+//!   only for runtime-downloaded mouse trajectory data (#4624), or only for
+//!   one npm or Python package.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -69,7 +70,10 @@ pub(super) fn crate_licenses(root: &Path) -> Result<Vec<String>> {
         .into_iter()
         .filter(|license| match &license.only {
             None | Some(Only::Use(Use::UnmodifiedFiles)) => true,
-            Some(Only::Use(Use::CompiledFilterLists) | Only::Package(_)) => false,
+            Some(
+                Only::Use(Use::CompiledFilterLists | Use::DownloadedMouseTrajectories)
+                | Only::Package(_),
+            ) => false,
         })
         .map(|license| license.id)
         .collect())

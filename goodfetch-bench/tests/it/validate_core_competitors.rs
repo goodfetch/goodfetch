@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use goodfetch_bench::competitor::{
-    CompetitorTier, RowClass, discover_competitors, load_competitor_dir, resolve_executable_on_path,
+    CompetitorManifest, CompetitorTier, LoadedCompetitor, OsCommand, RowClass,
+    discover_competitors, load_competitor_dir, resolve_executable_on_path,
 };
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
@@ -215,6 +216,233 @@ fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph()
     }
 }
 
+/// Derives a smoke-validation overlay manifest for `spider` (`#4485`) that builds
+/// the real `goodfetch-bench/competitors/spider` crate with Cargo's fast
+/// `[profile.validate]` profile (`opt-level = 0`, `debug = 0`, `lto = false`,
+/// unified host/target build-override) into an isolated `validate/` output
+/// subdirectory, while keeping the committed `competitor.toml` on `--release`
+/// (`lto = "fat"`, `codegen-units = 1`) for timed `just bench compare` runs.
+fn derive_spider_smoke_validate_manifest(loaded: &LoadedCompetitor) -> CompetitorManifest {
+    let real_dir = loaded.dir.to_string_lossy().into_owned();
+    let mut manifest = loaded.manifest.clone();
+    if manifest.lockfile != "stdlib" {
+        manifest.lockfile = loaded
+            .dir
+            .join(&manifest.lockfile)
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    let rewrite_build_argv = |argv: &mut Vec<String>, replaced: &mut bool| {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        for token in argv.drain(..) {
+            if token == "--release" {
+                out.push("--profile".to_owned());
+                out.push("validate".to_owned());
+                *replaced = true;
+            } else {
+                out.push(token.replace("{dir}", &real_dir));
+            }
+        }
+        *argv = out;
+    };
+    let rewrite_run_argv = |argv: &mut Vec<String>, replaced: &mut bool| {
+        for token in argv.iter_mut() {
+            let expanded = token.replace("{dir}", &real_dir);
+            if expanded.contains("/release/") {
+                *token = expanded.replace("/release/", "/validate/");
+                *replaced = true;
+            } else {
+                *token = expanded;
+            }
+        }
+    };
+    let rewrite_cmd_env_and_cwd = |cmd: &mut OsCommand| {
+        cmd.cwd = Some(match &cmd.cwd {
+            Some(existing) => existing.replace("{dir}", &real_dir),
+            None => real_dir.clone(),
+        });
+        for val in cmd.env.values_mut() {
+            *val = val.replace("{dir}", &real_dir);
+        }
+    };
+
+    let mut replaced_build_release = false;
+    rewrite_build_argv(&mut manifest.build_cmd.default, &mut replaced_build_release);
+    if let Some(linux) = manifest.build_cmd.linux.as_mut() {
+        rewrite_build_argv(linux, &mut replaced_build_release);
+    }
+    if let Some(macos) = manifest.build_cmd.macos.as_mut() {
+        rewrite_build_argv(macos, &mut replaced_build_release);
+    }
+    if let Some(windows) = manifest.build_cmd.windows.as_mut() {
+        rewrite_build_argv(windows, &mut replaced_build_release);
+    }
+    rewrite_cmd_env_and_cwd(&mut manifest.build_cmd);
+    assert!(
+        replaced_build_release,
+        "spider competitor.toml build_cmd must keep `--release` for timed benchmarks"
+    );
+
+    let mut replaced_run_release = false;
+    rewrite_run_argv(&mut manifest.run_cmd.default, &mut replaced_run_release);
+    if let Some(linux) = manifest.run_cmd.linux.as_mut() {
+        rewrite_run_argv(linux, &mut replaced_run_release);
+    }
+    if let Some(macos) = manifest.run_cmd.macos.as_mut() {
+        rewrite_run_argv(macos, &mut replaced_run_release);
+    }
+    if let Some(windows) = manifest.run_cmd.windows.as_mut() {
+        rewrite_run_argv(windows, &mut replaced_run_release);
+    }
+    rewrite_cmd_env_and_cwd(&mut manifest.run_cmd);
+    assert!(
+        replaced_run_release,
+        "spider competitor.toml run_cmd must keep `/release/` for timed benchmarks"
+    );
+
+    manifest
+}
+
+fn stage_spider_smoke_validate_dir(loaded: &LoadedCompetitor) -> tempfile::TempDir {
+    let manifest = derive_spider_smoke_validate_manifest(loaded);
+    let tmp = tempfile::TempDir::new().expect("create spider smoke validate overlay dir");
+    let encoded = toml::to_string(&manifest).expect("serialize spider smoke validate manifest");
+    std::fs::write(tmp.path().join("competitor.toml"), encoded)
+        .expect("write spider smoke validate competitor.toml");
+    tmp
+}
+
+fn assert_spider_smoke_overlay_manifest(spider_dir: &Path, root: &Path) {
+    // Committed competitor.toml keeps `--release` and `/release/` for timed runs,
+    // while the smoke overlay switches only the Cargo profile to `validate`.
+    let loaded = load_competitor_dir(spider_dir, root).expect("load spider manifest");
+    assert!(
+        loaded
+            .manifest
+            .build_cmd
+            .default
+            .iter()
+            .any(|arg| arg == "--release"),
+        "committed spider competitor.toml must build `--release`"
+    );
+    assert!(
+        loaded
+            .manifest
+            .run_cmd
+            .default
+            .iter()
+            .any(|arg| arg.contains("/release/")),
+        "committed spider competitor.toml must run `/release/` binary"
+    );
+
+    let staged = stage_spider_smoke_validate_dir(&loaded);
+    let overlay = load_competitor_dir(staged.path(), root)
+        .expect("spider smoke overlay manifest must validate cleanly");
+    assert_eq!(overlay.manifest.scenarios, loaded.manifest.scenarios);
+    assert_eq!(overlay.manifest.lifecycles, loaded.manifest.lifecycles);
+    assert!(
+        overlay
+            .manifest
+            .build_cmd
+            .default
+            .windows(2)
+            .any(|pair| pair == ["--profile", "validate"]),
+        "overlay build_cmd must pass `--profile validate`: {:?}",
+        overlay.manifest.build_cmd.default
+    );
+    assert!(
+        !overlay
+            .manifest
+            .build_cmd
+            .default
+            .iter()
+            .any(|arg| arg == "--release"),
+        "overlay build_cmd must not pass `--release`: {:?}",
+        overlay.manifest.build_cmd.default
+    );
+    assert!(
+        overlay
+            .manifest
+            .run_cmd
+            .default
+            .iter()
+            .any(|arg| arg.contains("/validate/goodfetch-compare-spider")),
+        "overlay run_cmd must target isolated `/validate/` binary: {:?}",
+        overlay.manifest.run_cmd.default
+    );
+}
+
+#[test]
+fn spider_release_profile_stays_fully_optimized_while_validate_profile_is_fast() {
+    let root = workspace_root();
+    let spider_dir = root.join("goodfetch-bench/competitors/spider");
+    let cargo_toml_raw =
+        std::fs::read_to_string(spider_dir.join("Cargo.toml")).expect("read spider Cargo.toml");
+    let cargo_toml: toml::Value = toml::from_str(&cargo_toml_raw).expect("parse spider Cargo.toml");
+
+    // Timed benchmarks (`just bench compare`) MUST keep full release optimization.
+    let release = cargo_toml
+        .get("profile")
+        .and_then(|p| p.get("release"))
+        .expect("spider Cargo.toml must define [profile.release]");
+    assert_eq!(
+        release.get("lto").and_then(toml::Value::as_str),
+        Some("fat")
+    );
+    assert_eq!(
+        release
+            .get("codegen-units")
+            .and_then(toml::Value::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        release.get("opt-level").and_then(toml::Value::as_integer),
+        Some(3)
+    );
+
+    // Smoke conformance validation (`case_1_spider`, #4485) builds with fast
+    // `[profile.validate]` whose host `build-override` matches target settings
+    // so Cargo unifies vendored `openssl-sys` into a single `-O0` build.
+    let validate = cargo_toml
+        .get("profile")
+        .and_then(|p| p.get("validate"))
+        .expect("spider Cargo.toml must define [profile.validate]");
+    assert_eq!(
+        validate.get("opt-level").and_then(toml::Value::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        validate.get("debug").and_then(toml::Value::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        validate.get("lto").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        validate.get("incremental").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    let build_override = validate
+        .get("build-override")
+        .expect("spider [profile.validate.build-override] must match target settings");
+    assert_eq!(
+        build_override
+            .get("opt-level")
+            .and_then(toml::Value::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        build_override
+            .get("debug")
+            .and_then(toml::Value::as_integer),
+        Some(0)
+    );
+
+    assert_spider_smoke_overlay_manifest(&spider_dir, &root);
+}
+
 #[rstest]
 #[case::spider("spider", &["cargo"], false)]
 #[case::crawlee_js("crawlee-js", &["node", "pnpm"], false)]
@@ -259,8 +487,18 @@ fn core_competitor_passes_live_validate_against_proving_ground(
         .count();
     let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
 
+    // Spider builds with `lto = "fat"` + `codegen-units = 1` in `[profile.release]`
+    // for timed benchmarks, which took ~190-215s during this 5-page smoke test
+    // (#4485). Stage an overlay manifest that builds the exact same locked Spider
+    // crate with `[profile.validate]` into an isolated `validate/` directory while
+    // leaving committed `competitor.toml` and `[profile.release]` untouched.
+    let spider_overlay = (competitor == "spider").then(|| stage_spider_smoke_validate_dir(&loaded));
+    let validate_dir = spider_overlay
+        .as_ref()
+        .map_or(dir, |tmp| tmp.path().to_path_buf());
+
     let mut req = ValidateRequest::for_target(competitor);
-    req.explicit_dir = Some(dir);
+    req.explicit_dir = Some(validate_dir);
     req.workspace_root = Some(root);
     req.smoke_pages = 5;
     req.build_timeout = std::time::Duration::from_secs(600);

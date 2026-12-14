@@ -3,13 +3,20 @@
 //! through its `Context`, the cosmetic matcher this module makes of the
 //! page's Session's cosmetic rules and of the prompts the Consent prompt
 //! runner hid (ADR 0048), before the main-content step and the Markdown
-//! converter only. Each call is a Provenance entry of the Run trace: the
-//! version of the rules applied, what they removed and, when the call read
-//! the main content, the share of its text the removal took, flagged above
-//! a fifth (G6), and how that share was measured: `estimate` by default, an
-//! upper bound read from what the removal took, or `exact` under
-//! `extraction.removal_share: exact`, one more main-content step on the page
-//! as served (ADR 0138).
+//! converter only. With `provenance.log` enabled, each cleaned-page read
+//! emits one `formats` Provenance entry (even when nothing was removed),
+//! recording the rules version, what was removed, and when Main content was
+//! read after a removal, the share of its text removed, flagged strictly
+//! above 20% (G6): `estimate` by default, an approximate ratio read from
+//! what removal took (which can miss loss when a removed shadow slot hides
+//! an article or overstate loss when an unrelated banner is removed), or
+//! `exact` under `extraction.removal_share: exact`, which compares the
+//! selected Extractor's Main content lengths before and after removal at the
+//! cost of an extra untouched-page read (length-only; different words of
+//! equal length yield zero loss). Empty, links-only, and raw-only requests
+//! emit no `formats` entry, and with `provenance.log` off cleaned output is
+//! still delivered with no log entry, so an absent entry cannot establish
+//! that no call occurred (ADR 0047, ADR 0138).
 
 use std::cell::RefCell;
 
@@ -28,17 +35,15 @@ use crate::cdp::SerializedDocument;
 use crate::interception::Cosmetic;
 use crate::page_value::RemovedFields;
 
-/// What one `page.formats` call's rules did, as Provenance records it.
-pub(super) struct FormatsRead {
+/// Provenance details captured for a cleaned-page `page.formats` call when
+/// `provenance.log` is enabled.
+struct FormatsProvenance {
     url: String,
     /// The digest of the Clean-up rules' version applied; none when no
     /// Filter list of the page's Session is on.
     version: Option<String>,
     removed: Vec<Removed>,
     removed_text: usize,
-    /// The `PageFormats` fields affected when `removed` is non-empty
-    /// (issue 1637).
-    removed_fields: RemovedFields,
     /// What the removal took of the main content's text; none when it took
     /// nothing.
     share: Option<Share>,
@@ -46,17 +51,33 @@ pub(super) struct FormatsRead {
     measure: ShareMeasure,
 }
 
+/// What one `page.formats` call's rules did: the `PageFormats` fields
+/// affected by removal (always tracked for sample comparison) and, when
+/// `provenance.log` is on, the details for its `formats` Provenance entry.
+pub(super) struct FormatsRead {
+    /// The `PageFormats` fields affected when `removed` is non-empty
+    /// (issue 1637).
+    removed_fields: RemovedFields,
+    /// Provenance payload captured when logging is enabled; `None` when
+    /// `provenance.log` is off so no share measurement, string cloning, or
+    /// trace JSON assembly runs.
+    provenance: Option<FormatsProvenance>,
+}
+
 /// How a call measures ADR 0047's share, as `extraction.removal_share`
 /// chooses (ADR 0138).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ShareMeasure {
-    /// The text removed over that text plus the main content's text left:
-    /// an upper bound of the exact share, so it never misses a removal the
-    /// exact one flags, read with no second main-content step.
+    /// Approximate share (`removed_text / (removed_text + after)`), run with
+    /// no second Main content read; can understate loss (e.g., removing a
+    /// shadow slot that hides an article) or overstate loss (e.g., removing an
+    /// unrelated banner outside Main content).
     #[default]
     Estimate,
-    /// The main content's text of the page as served against the cleaned
-    /// page's: one more main-content step.
+    /// Compares the selected Extractor's Main content lengths (white space
+    /// aside) on the untouched and cleaned documents at the cost of an extra
+    /// untouched-page read; measures length loss only (equal-length word
+    /// changes yield zero loss).
     Exact,
 }
 
@@ -86,16 +107,17 @@ impl FormatsRead {
     }
 
     /// Its Provenance entry, for the page `page_id` of the Session
-    /// `session_id`, when it has one.
-    pub(super) fn entry(&self, page_id: &PageId, session_id: Option<&SessionId>) -> Value {
-        let share = self.share.unwrap_or(Share::of(0, 0));
-        json!({
+    /// `session_id`, when Provenance logging was enabled for the read.
+    pub(super) fn entry(&self, page_id: &PageId, session_id: Option<&SessionId>) -> Option<Value> {
+        let provenance = self.provenance.as_ref()?;
+        let share = provenance.share.unwrap_or(Share::of(0, 0));
+        Some(json!({
             "action": "formats",
             "page_id": page_id,
             "session_id": session_id,
-            "url": self.url,
-            "clean_up_rules": self.version,
-            "removed": self.removed.iter().map(|element| json!({
+            "url": provenance.url,
+            "clean_up_rules": provenance.version,
+            "removed": provenance.removed.iter().map(|element| json!({
                 "rule": element.rule,
                 // A prompt the Consent prompt runner hid names no list.
                 "list": element.list.map_or("consent", |list| list.name()),
@@ -103,12 +125,12 @@ impl FormatsRead {
                 "text": element.text,
                 "links": element.links,
             })).collect::<Vec<_>>(),
-            "removed_text": self.removed_text,
-            "main_content": self.share.map(|share| json!({ "before": share.before, "after": share.after })),
+            "removed_text": provenance.removed_text,
+            "main_content": provenance.share.map(|share| json!({ "before": share.before, "after": share.after })),
             "share": share.taken(),
-            "share_measure": self.measure.name(),
+            "share_measure": provenance.measure.name(),
             "flagged": share.flagged(),
-        })
+        }))
     }
 }
 
@@ -151,17 +173,21 @@ impl CleanUp for Matcher<'_> {
 /// The formats `request` names, read from `document`, serialized as
 /// `serialization` says, its main content found by `extractor`, the
 /// cosmetic rules `cosmetic` holds and the runner's rules of the selectors
-/// `hidden` applied before its main content, and what they did, its share
-/// measured as `measure` says; none when the request reads nothing of the
-/// cleaned page, so that no rule ran and Provenance has no line of it
-/// (ADR 0138). A served page whose handler's reads keep its untouched
-/// tree, `kept`, reads a copy of it, never a parse of its HTML, and leaves
-/// it as it was.
+/// `hidden` applied before its main content, and what they did; when
+/// `measure` is `Some`, its share is measured as `measure` says and
+/// Provenance details are kept; when `measure` is `None` (`provenance.log`
+/// off), cosmetic removal still runs and `removed_fields` is still tracked
+/// while share measurement (including `ShareMeasure::Exact`'s extra
+/// untouched-page read) and Provenance capture are skipped. Returns `None`
+/// for the [`FormatsRead`] when the request reads nothing of the cleaned
+/// page, so that no rule ran and Provenance has no line of it (ADR 0138).
+/// A served page whose handler's reads keep its untouched tree, `kept`,
+/// reads a copy of it, never a parse of its HTML, and leaves it as it was.
 pub(super) fn read(
     (document, kept): (&SerializedDocument, Option<&ParsedHtml>),
     serialization: Serialization,
     request: FormatsRequest,
-    (extractor, measure): (&dyn Extractor, ShareMeasure),
+    (extractor, measure): (&dyn Extractor, Option<ShareMeasure>),
     (cosmetic, hidden): (Option<&Cosmetic>, &[String]),
     work: &CountedWork,
 ) -> (PageFormats, Option<FormatsRead>) {
@@ -192,54 +218,64 @@ pub(super) fn read(
         None => goodfetch_extractor::measured_formats(&of(&document.html), &request, &context),
     };
     let removal = matcher.removal.into_inner();
-    let (removed, removed_text, share) = match removal {
-        Some(removal) if !removal.removed.is_empty() => {
-            // The formats read the main content of the document the rules
-            // left. The estimate takes the text they removed as what the
-            // main content lost; the exact share reads the served
-            // document's main content too. A call that read no main content
-            // measures no share (story 8).
-            let share = main_content_length.map(|after| {
-                let before = match measure {
-                    ShareMeasure::Estimate => removal.removed_text + after,
-                    ShareMeasure::Exact => match kept {
-                        Some(kept) => goodfetch_extractor::main_content_length_of(
-                            &of(&document.html),
-                            kept,
-                            extractor,
-                            work,
-                        ),
-                        None => goodfetch_extractor::main_content_length(
-                            &of(&document.html),
-                            extractor,
-                            work,
-                        ),
-                    },
-                };
-                Share::of(before, after)
-            });
-            (removal.removed, removal.removed_text, share)
-        }
-        Some(_) | None => (Vec::new(), 0, None),
-    };
+    let took_any = removal
+        .as_ref()
+        .is_some_and(|removal| !removal.removed.is_empty());
     let cleaned_up = Plan::of(&Demand {
         formats: &request,
         learning: false,
     })
     .runs(Reader::CleanUp);
-    let removed_fields = if removed.is_empty() {
-        RemovedFields::EMPTY
-    } else {
+    let removed_fields = if took_any {
         RemovedFields::of_request(&request)
+    } else {
+        RemovedFields::EMPTY
     };
-    let read = cleaned_up.then(|| FormatsRead {
-        url: document.url.clone(),
-        version: cosmetic.map(|cosmetic| cosmetic.version.clone()),
-        removed,
-        removed_text,
-        removed_fields,
-        share,
-        measure,
+    let read = cleaned_up.then(|| {
+        let provenance = measure.map(|measure| {
+            let (removed, removed_text, share) = match removal {
+                Some(removal) if !removal.removed.is_empty() => {
+                    // The formats read the main content of the document the rules
+                    // left. The estimate takes the text they removed as what the
+                    // main content lost; the exact share reads the served
+                    // document's main content too. A call that read no main content
+                    // measures no share (story 8).
+                    let share = main_content_length.map(|after| {
+                        let before = match measure {
+                            ShareMeasure::Estimate => removal.removed_text + after,
+                            ShareMeasure::Exact => match kept {
+                                Some(kept) => goodfetch_extractor::main_content_length_of(
+                                    &of(&document.html),
+                                    kept,
+                                    extractor,
+                                    work,
+                                ),
+                                None => goodfetch_extractor::main_content_length(
+                                    &of(&document.html),
+                                    extractor,
+                                    work,
+                                ),
+                            },
+                        };
+                        Share::of(before, after)
+                    });
+                    (removal.removed, removal.removed_text, share)
+                }
+                Some(_) | None => (Vec::new(), 0, None),
+            };
+            FormatsProvenance {
+                url: document.url.clone(),
+                version: cosmetic.map(|cosmetic| cosmetic.version.clone()),
+                removed,
+                removed_text,
+                share,
+                measure,
+            }
+        });
+        FormatsRead {
+            removed_fields,
+            provenance,
+        }
     });
     (formats, read)
 }

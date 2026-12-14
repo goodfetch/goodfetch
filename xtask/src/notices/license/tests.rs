@@ -121,3 +121,73 @@ fn license_allowed_for_one_package(
         verdict
     );
 }
+
+/// CC-BY-4.0 is allowed for runtime-downloaded mouse trajectory data under
+/// `human-input` (`use = "download-only"`) and for `npm caniuse-lite`, never
+/// embedded into any Product executable or used by another ecosystem (#4624).
+#[rstest]
+#[case::human_input_download_only(
+    Ecosystem::HumanInput,
+    "Boğaziçi University Mouse Dynamics Dataset",
+    Usage::DownloadOnly,
+    allowed("CC-BY-4.0")
+)]
+#[case::human_input_unmodified_embedded(
+    Ecosystem::HumanInput,
+    "Boğaziçi University Mouse Dynamics Dataset",
+    Usage::Unmodified,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::human_input_modified_embedded(
+    Ecosystem::HumanInput,
+    "Boğaziçi University Mouse Dynamics Dataset",
+    Usage::Modified,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::cargo_crate(
+    Ecosystem::Cargo,
+    "some-crate",
+    Usage::Unmodified,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::cargo_download_only(
+    Ecosystem::Cargo,
+    "some-crate",
+    Usage::DownloadOnly,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::other_input_set_download_only(
+    Ecosystem::CleanUpRules,
+    "some-list",
+    Usage::DownloadOnly,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::npm_caniuse_lite_still_allowed(
+    Ecosystem::Npm,
+    "caniuse-lite",
+    Usage::Unmodified,
+    allowed("CC-BY-4.0")
+)]
+#[case::npm_other_package_refused(
+    Ecosystem::Npm,
+    "other-package",
+    Usage::Unmodified,
+    Verdict::Refused(Refusal::NotAllowed)
+)]
+#[case::compiled_filter_list_still_adapts_to_cc_by_sa(
+    Ecosystem::CleanUpRules,
+    "Fanboy Annoyance",
+    Usage::CompiledFilterList,
+    allowed("CC-BY-SA-4.0")
+)]
+fn cc_by_4_0_downloaded_mouse_trajectories_scope(
+    #[case] ecosystem: Ecosystem,
+    #[case] name: &str,
+    #[case] usage: Usage,
+    #[case] verdict: Verdict,
+) {
+    assert_eq!(
+        judge_package(ecosystem, name, Some("CC-BY-4.0"), usage),
+        verdict
+    );
+}

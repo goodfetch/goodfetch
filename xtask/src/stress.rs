@@ -45,7 +45,6 @@ use std::process::{Command as Process, ExitCode};
 use anyhow::{Context as _, Result, bail};
 
 use crate::affected::{Kind, UNOWNED, WorkspaceMembers};
-use crate::base_console;
 use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::gate;
@@ -545,8 +544,7 @@ fn base_listings(
         let target_directory = metadata::target_directory(runners.cargo, root)?.join(BASE_TARGET);
         let checkout = Checkout::new(root, base)?;
         let listed = checkout
-            .build_console(runners.cargo, &target_directory)
-            .and_then(|()| checkout.extract_docs_samples())
+            .extract_docs_samples()
             .and_then(|()| {
                 for &runner in &missing {
                     output::error(&format!(
@@ -823,20 +821,6 @@ impl<'a> Checkout<'a> {
                 .args(["sync", "--frozen", "--all-extras"])
                 .env_remove("UV_PROJECT_ENVIRONMENT"),
             "uv sync",
-        )
-    }
-
-    /// Builds the checkout's own Console, from the packages `install` gave
-    /// it, when the commit predates the Console's removal: nextest builds
-    /// the commit's tests to list them, and its executables do not compile
-    /// without their Console build (issue 2516).
-    fn build_console(&self, cargo: &OsStr, target_directory: &Path) -> Result<()> {
-        if !base_console::in_tree(&self.path) {
-            return Ok(());
-        }
-        self.run_install(
-            &mut base_console::build(cargo, &self.path, target_directory),
-            "xtask console build",
         )
     }
 

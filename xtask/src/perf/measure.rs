@@ -46,7 +46,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{base_console, child_cargo, gate_key, git, metadata, output};
+use crate::{child_cargo, gate_key, git, metadata, output};
 
 use super::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
@@ -1079,8 +1079,7 @@ struct Side<'a> {
     target_directory: &'a Path,
 }
 
-/// Builds `side`'s `targets`, after its own Console when its tree still has
-/// one.
+/// Builds `side`'s `targets`.
 fn build_side(
     cargo: &OsStr,
     side: &Side<'_>,
@@ -1101,28 +1100,6 @@ fn build_side(
             cancel,
             false,
         )?;
-        // A side that predates the Console's removal builds its own Console
-        // first (issue 2516).
-        if base_console::in_tree(side.tree) {
-            run_side_command(
-                side.name,
-                &mut base_console::install(side.tree),
-                &format!("installing the {}'s packages", side.name),
-                cancel,
-                false,
-            )?;
-            let mut console = base_console::build(cargo, side.tree, side.target_directory);
-            if let Some(jobs) = cargo_build_jobs {
-                console.env("CARGO_BUILD_JOBS", jobs.to_string());
-            }
-            run_side_command(
-                side.name,
-                &mut console,
-                &format!("building the {}'s Console", side.name),
-                cancel,
-                false,
-            )?;
-        }
     }
     let _ = build_batches(
         side.name,

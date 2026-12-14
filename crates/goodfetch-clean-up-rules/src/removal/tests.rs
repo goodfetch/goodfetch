@@ -549,3 +549,21 @@ proptest! {
         prop_assert!(with_index <= without, "{} tests against {}", with_index, without);
     }
 }
+
+/// [`super::Share::flagged`] flags only measured loss strictly above 20%
+/// (`> 1/5`), never exact 20%, equal or larger `after`, or missing (`before == 0`).
+#[test]
+fn share_flagged_checks_strictly_above_twenty_percent_without_float_drift() {
+    use super::Share;
+
+    assert!(!Share::of(0, 0).flagged());
+    assert!(!Share::of(0, 50).flagged());
+    assert!(!Share::of(100, 100).flagged());
+    assert!(!Share::of(100, 120).flagged());
+    assert!(!Share::of(100, 80).flagged());
+    assert!(!Share::of(500, 400).flagged());
+    assert!(Share::of(100, 79).flagged());
+    assert!(Share::of(500, 399).flagged());
+    // Just over 20% past f64's 53-bit significand precision: exact arithmetic still flags it.
+    assert!(Share::of(1_000_000_000_000_000_000, 799_999_999_999_999_999).flagged());
+}

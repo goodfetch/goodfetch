@@ -1403,6 +1403,61 @@ fn a_command_started_on_a_full_queue_is_written_as_its_answer_is_awaited() {
     assert_eq!(work.read(Row::CdpSends), 65);
 }
 
+/// Commands queued with `start_ordered` never overtake an earlier command on
+/// the wire even when the 64-slot driver queue is full when the first call
+/// starts (#4054).
+#[test]
+fn start_ordered_preserves_wire_order_when_queue_is_full() {
+    let work = CountedWork::default();
+    let (connection, driver, mut browser) = connected_on(&work);
+    let tail_texts = runtime().block_on(async {
+        // Fill all `REQUESTS` (64) queue slots while the driver is not running.
+        let filled: Vec<_> = (0..super::REQUESTS)
+            .map(|_| connection.start(None, &inserted("filled"), TIMEOUT))
+            .collect();
+
+        let (_, tail_texts) = tokio::join!(driver.run(), async {
+            let producer = async {
+                let first = connection
+                    .start_ordered(None, &inserted("first"), TIMEOUT)
+                    .await
+                    .unwrap();
+                let second = connection
+                    .start_ordered(None, &inserted("second"), TIMEOUT)
+                    .await
+                    .unwrap();
+                for answer in filled {
+                    answer.await.unwrap();
+                }
+                first.await.unwrap();
+                second.await.unwrap();
+            };
+            let consumer = async {
+                let mut texts = Vec::new();
+                for _ in 0..super::REQUESTS + 2 {
+                    let command = written(&mut browser).await;
+                    texts.push(command["params"]["text"].clone());
+                    browser
+                        .send(&json!({ "id": command["id"], "result": {} }))
+                        .await;
+                }
+                texts
+            };
+            let ((), texts) = tokio::join!(producer, consumer);
+            drop((connection, browser));
+            texts
+        });
+        tail_texts
+    });
+
+    assert_eq!(tail_texts.len(), super::REQUESTS + 2);
+    assert_eq!(
+        &tail_texts[super::REQUESTS..],
+        &[json!("first"), json!("second")]
+    );
+    assert_eq!(work.read(Row::CdpSends), (super::REQUESTS + 2) as u64);
+}
+
 /// Text inserted, one command of a burst of them.
 fn inserted(text: &str) -> InsertTextParams {
     InsertTextParams {

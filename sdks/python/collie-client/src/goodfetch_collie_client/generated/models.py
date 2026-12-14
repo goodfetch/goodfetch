@@ -3189,12 +3189,6 @@ class LocalAddressFailure(StrEnum):
     host's, whose connections no address of this machine can be claimed
     for (ADRs 0044 and 0056).
     """
-    proxy_not_relayed = "proxy_not_relayed"
-    """
-    The Session's proxy is one the egress relay does not chain through
-    (an `https://` proxy), so its browser would connect to it from an
-    address the OS chooses.
-    """
 
 
 class LocalAddressUnavailableDetails(BaseModel):

@@ -5113,15 +5113,13 @@ mod tests {
         );
 
         let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
-        let mut payload = serde_json::to_value(RerouteAdoptedDomainRequest {
+        let payload = serde_json::to_value(RerouteAdoptedDomainRequest {
             crawl_id: crawl_id.clone(),
             domain_key: "adopted.test".to_owned(),
             excluded_partitions: vec![0],
+            from_member: from_member.map(str::to_owned),
         })
         .unwrap();
-        if let Some(departed) = from_member {
-            payload["from_member"] = json!(departed);
-        }
         let raw = handler
             .handle("adopting-member".to_owned(), LeadEpoch::new(1), payload)
             .await

@@ -43,19 +43,19 @@ use super::{
     prepare_response_supports_marker, warm_member_host_handles,
 };
 use crate::handoff::{
-    ActivateDomainRequest, AdoptionReroute, ArchivePartitionRequest, DomainMove,
-    DrainDomainsRequest, DrainDomainsResponse, EndedSourceError, FencedDomainMove,
-    ForwardStatusRequest, ForwardStatusResponse, HandoffDomainRequest, HandoffDomainResponse,
-    ListDomainsRequest, ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
-    PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP,
-    PEER_REMOVE_MEMBER_MAP, PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
-    ReportIncompleteForwardRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerReason,
-    ResolveForwardOwnerRequest, ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
-    delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
-    install_ended_domain_snapshot, map_with_added_member, map_without_member,
-    read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
-    trace_ack_handoff, trace_admit_domain, trace_drain_inflight, trace_fence_domain,
-    trace_publish_map, trace_send_handoff,
+    ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
+    DrainDomainsResponse, EndedSourceError, FencedDomainMove, ForwardStatusRequest,
+    ForwardStatusResponse, HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest,
+    ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
+    PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
+    PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
+    ReportIncompleteForwardRequest, RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse,
+    ResolveForwardOwnerReason, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
+    TransferredRefetchStop, compute_moves, delete_refetch_stops_atomic,
+    insert_transferred_refetch_stops_atomic, install_ended_domain_snapshot, map_with_added_member,
+    map_without_member, read_ended_domain_snapshots, read_partition_records_offline,
+    remove_ended_domain_state, trace_ack_handoff, trace_admit_domain, trace_drain_inflight,
+    trace_fence_domain, trace_publish_map, trace_send_handoff,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PublicationSource};
@@ -894,15 +894,13 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
     ) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            let AdoptionReroute {
-                request: req,
-                from_member,
-            } = serde_json::from_value(payload).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
-                )
-            })?;
+            let req: RerouteAdoptedDomainRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
+                    )
+                })?;
             state.hydrate().await?;
             let Some(peer) = state.peer() else {
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
@@ -950,7 +948,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     base_epoch,
                     &req.domain_key,
                     target.partition,
-                    from_member.clone(),
+                    req.from_member.clone(),
                 )
                 .await?
                 else {

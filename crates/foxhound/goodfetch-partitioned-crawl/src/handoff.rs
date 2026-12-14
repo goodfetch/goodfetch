@@ -393,17 +393,10 @@ pub struct RerouteAdoptedDomainRequest {
     /// Partition indices already tried and known closed for this domain.
     #[serde(default)]
     pub excluded_partitions: Vec<u32>,
-}
-
-/// The machine running `runs adopt` can differ from the member whose
-/// volume it reads. Share the source with the Lead without changing the
-/// public request type. Older peers omit this field (ADR 0055).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct AdoptionReroute {
-    #[serde(flatten)]
-    pub(crate) request: RerouteAdoptedDomainRequest,
+    /// Departed member whose volume `runs adopt` reads. When an older
+    /// peer omits it, the Lead uses the previous owner (ADR 0055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) from_member: Option<String>,
+    pub from_member: Option<String>,
 }
 
 /// Response for `partition.reroute_adopted_domain` (#4501).
@@ -1099,15 +1092,13 @@ async fn adopt_one_domain_snapshot(
             .peer
             .call_lead_extension(
                 PEER_REROUTE_ADOPTED_DOMAIN.to_owned(),
-                serde_json::to_value(AdoptionReroute {
-                    request: RerouteAdoptedDomainRequest {
-                        crawl_id: target.crawl_id.clone(),
-                        domain_key: domain_key.clone(),
-                        excluded_partitions: excluded_partitions.clone(),
-                    },
+                serde_json::to_value(RerouteAdoptedDomainRequest {
+                    crawl_id: target.crawl_id.clone(),
+                    domain_key: domain_key.clone(),
+                    excluded_partitions: excluded_partitions.clone(),
                     from_member: Some(target.departed.to_owned()),
                 })
-                .expect("invariant: AdoptionReroute encodes"),
+                .expect("invariant: RerouteAdoptedDomainRequest encodes"),
             )
             .await?;
         let reroute: RerouteAdoptedDomainResponse =
@@ -1309,11 +1300,31 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        attach_domain_state, compute_moves, map_with_added_member, map_without_member,
-        read_domain_state,
+        RerouteAdoptedDomainRequest, attach_domain_state, compute_moves, map_with_added_member,
+        map_without_member, read_domain_state,
     };
     use crate::rendezvous::{PartitionMap, PartitionSlot};
     use crate::store::RUN_STATE_TABLES;
+
+    #[rstest::rstest]
+    #[case::departed_member(json!({
+        "crawl_id": "crawl-1",
+        "domain_key": "alpha.test",
+        "excluded_partitions": [0],
+        "from_member": "worker-a",
+    }))]
+    #[case::older_peer(json!({
+        "crawl_id": "crawl-1",
+        "domain_key": "alpha.test",
+        "excluded_partitions": [0],
+    }))]
+    fn adopted_domain_reroutes_preserve_the_optional_source_on_the_wire(
+        #[case] payload: serde_json::Value,
+    ) {
+        let request: RerouteAdoptedDomainRequest = serde_json::from_value(payload.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(request).unwrap(), payload);
+    }
 
     fn sample_map() -> PartitionMap {
         PartitionMap::new(

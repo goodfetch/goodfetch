@@ -1527,7 +1527,20 @@ impl End {
                 StopReason::EngineLost => RunEvent::EngineLost,
                 StopReason::EnginePanicked => RunEvent::EnginePanicked,
                 StopReason::Resources { .. } => RunEvent::ResourcesExhausted,
-                _ => unreachable!("invariant: this engine stops a Run only for a reason it knows"),
+                StopReason::Unknown(member) => {
+                    tracing::warn!(
+                        tag = %member.tag(),
+                        "unrecognized stop reason reached Run lifecycle; treating as Abort stop event"
+                    );
+                    RunEvent::Abort
+                }
+                other => {
+                    tracing::warn!(
+                        reason = ?other,
+                        "unmapped StopReason variant reached Run lifecycle; treating as Abort stop event"
+                    );
+                    RunEvent::Abort
+                }
             },
         }
     }
@@ -6393,86 +6406,67 @@ impl Registry {
     /// the registry alone sets. Its charging has read nothing yet: a new
     /// Run takes the one its start read its Limits with, and a resumed one
     /// reads them next.
-    fn new_run(
-        &mut self,
-        (run_id, kind): (&RunId, RunKind),
-        state: RunState,
-        (connection, behind_gateway): (Option<ConnectionId>, bool),
-        (settings, tags, recipe): (
-            Option<RunSettings>,
-            &Tags,
-            Option<crate::settings::RunRecipe>,
-        ),
-        keys: Keys,
-        extra_limit_scopes: &[LimitScope],
-    ) -> (LiveRun, watch::Sender<bool>) {
-        let recipe_run =
-            recipe.is_some() || tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
-        let folder = &self.folder(run_id);
-        let epoch = state.epoch();
-        let progress = self.progress(run_id, Progressing::live(epoch, Lifecycle::Running, None));
-        let resolved = settings.as_ref().map(RunSettings::resolved);
-        let share = get_or_default(resolved, &RUN_SHARE);
-        let read_interval = ledger_read_interval(settings.as_ref());
-        let thresholds = usage_thresholds(settings.as_ref());
-        let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        keys.secrets.bind_owner(owner.state_owner());
-        let (trace_owner, trace) =
-            self.new_trace(kind, folder, resolved, keys.secrets.mask().clone());
-        let (identity, stop) = RunIdentity::new(run_identity::Parts {
-            id: run_id.clone(),
-            folder: folder.to_owned(),
-            clock: self.setup.engine.clock(),
-            settings,
-            recipe_run,
-            recipe,
-            metrics: self.setup.metrics.clone(),
-            span: tracing::info_span!(parent: None, "run", run_id = %run_id),
-            owner: Arc::clone(&owner),
-        });
-        let charging = self.build_run_charging(
-            (&identity, &state, &stop),
-            (connection, extra_limit_scopes),
-            (read_interval, thresholds),
+    fn new_run(&mut self, args: NewRunArgs<'_>) -> (LiveRun, watch::Sender<bool>) {
+        let folder = &self.folder(args.run_id);
+        let progress = self.progress(
+            args.run_id,
+            Progressing::live(args.state.epoch(), Lifecycle::Running, None),
         );
+        let resolved = args.settings.as_ref().map(RunSettings::resolved);
+        let share = get_or_default(resolved, &RUN_SHARE);
+        let read_interval = ledger_read_interval(args.settings.as_ref());
+        let thresholds = usage_thresholds(args.settings.as_ref());
+        let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
+        args.keys.secrets.bind_owner(owner.state_owner());
+        let (trace_owner, trace) = self.new_trace(
+            args.kind,
+            folder,
+            resolved,
+            args.keys.secrets.mask().clone(),
+        );
+        let (identity, stop) = self.build_run_identity(
+            args.run_id,
+            folder,
+            args.settings,
+            args.tags,
+            args.recipe,
+            &owner,
+        );
+        let charging = self.build_run_charging(RunChargingArgs {
+            identity: &identity,
+            state: &args.state,
+            stop: &stop,
+            connection: args.connection,
+            extra_limit_scopes: args.extra_limit_scopes,
+            read_interval,
+            thresholds,
+        });
         let commands = self
             .runs
             .upgrade()
             .expect("invariant: the registry runs while a handle sends to it");
         let (let_finish, finish) = watch::channel(false);
-        let warnings = self.warnings(&state, keys.secrets.mask().clone());
-        let keys = self.run_keys(keys, &identity, &state);
-        let politeness = RunPoliteness::new(RunPolitenessParts {
-            shared: Arc::clone(&self.politeness),
-            run_id: run_id.to_string(),
-            epoch,
-            folder: folder.to_owned(),
-            admits: self.driving(kind).admits,
-            on_storage_failures: stop_on_politeness_failures(identity.clone(), stop.clone()),
-            on_store_degraded: Some(watch_politeness_store_degraded(
-                identity.clone(),
-                self.setup.events.clone(),
-                warnings.clone(),
-            )),
-            owner: owner.state_owner(),
-        });
+        let warnings = self.warnings(&args.state, args.keys.secrets.mask().clone());
+        let keys = self.run_keys(args.keys, &identity, &args.state);
+        let politeness =
+            self.build_run_politeness(args.kind, &identity, &args.state, &stop, &warnings);
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
             identity.clone(),
             self.setup.governor.storage(),
-            state.clone(),
+            args.state.clone(),
             self.setup.masks.clone(),
         );
         let send_window = RunSendWindow::new(
             self.setup.send_window.clone(),
             identity.clone(),
-            state.clone(),
+            args.state.clone(),
         );
         let run = LiveRun {
             shared: Arc::new(Shared {
                 stop,
                 end: RunEnd::new(
-                    run_id.clone(),
+                    args.run_id.clone(),
                     Arc::new(CommandEndSender(commands)),
                     finish,
                     send_window.clone(),
@@ -6484,8 +6478,11 @@ impl Registry {
                     &charging,
                     &warnings,
                     &trace,
-                    &state,
-                    (self.sdk_handlers.get(&connection).cloned(), behind_gateway),
+                    &args.state,
+                    (
+                        self.sdk_handlers.get(&args.connection).cloned(),
+                        args.behind_gateway,
+                    ),
                 ),
                 charging,
                 keys,
@@ -6493,14 +6490,14 @@ impl Registry {
                 governor,
                 progress,
                 politeness,
-                own_robots_txt: OwnCopies::new(state.clone()),
+                own_robots_txt: OwnCopies::new(args.state.clone()),
                 files,
                 trace,
                 entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
                 send_window,
             }),
             identity,
-            state,
+            state: args.state,
             owner,
             trace_owner,
             engine: self.setup.engine.clone(),
@@ -6508,14 +6505,69 @@ impl Registry {
         (run, let_finish)
     }
 
+    /// Builds the live Run's `RunIdentity` and `StopAsker`.
+    fn build_run_identity(
+        &self,
+        run_id: &RunId,
+        folder: &Path,
+        settings: Option<RunSettings>,
+        tags: &Tags,
+        recipe: Option<crate::settings::RunRecipe>,
+        owner: &Arc<TaskOwner>,
+    ) -> (RunIdentity, StopAsker) {
+        let recipe_run =
+            recipe.is_some() || tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
+        RunIdentity::new(run_identity::Parts {
+            id: run_id.clone(),
+            folder: folder.to_owned(),
+            clock: self.setup.engine.clock(),
+            settings,
+            recipe_run,
+            recipe,
+            metrics: self.setup.metrics.clone(),
+            span: tracing::info_span!(parent: None, "run", run_id = %run_id),
+            owner: Arc::clone(owner),
+        })
+    }
+
+    /// Builds the live Run's `RunPoliteness` wired with storage failure and
+    /// degradation callbacks.
+    fn build_run_politeness(
+        &self,
+        kind: RunKind,
+        identity: &RunIdentity,
+        state: &RunState,
+        stop: &StopAsker,
+        warnings: &ReportWarnings,
+    ) -> RunPoliteness {
+        RunPoliteness::new(RunPolitenessParts {
+            shared: Arc::clone(&self.politeness),
+            run_id: identity.id().to_string(),
+            epoch: state.epoch(),
+            folder: identity.folder().to_owned(),
+            admits: self.driving(kind).admits,
+            on_storage_failures: stop_on_politeness_failures(identity.clone(), stop.clone()),
+            on_store_degraded: Some(watch_politeness_store_degraded(
+                identity.clone(),
+                self.setup.events.clone(),
+                warnings.clone(),
+            )),
+            owner: identity.owner().state_owner(),
+        })
+    }
+
     /// Builds the live Run's `RunCharging` wired with threshold-crossing
     /// Notification dispatch (ADR 0041).
-    fn build_run_charging(
-        &self,
-        (identity, state, stop): (&RunIdentity, &RunState, &StopAsker),
-        (connection, extra_limit_scopes): (Option<ConnectionId>, &[LimitScope]),
-        (read_interval, thresholds): (Duration, Vec<u64>),
-    ) -> RunCharging {
+    fn build_run_charging(&self, args: RunChargingArgs<'_>) -> RunCharging {
+        let RunChargingArgs {
+            identity,
+            state,
+            stop,
+            connection,
+            extra_limit_scopes,
+            read_interval,
+            thresholds,
+        } = args;
         let placement = self
             .limits
             .placement(identity.id(), connection, extra_limit_scopes);
@@ -7618,14 +7670,18 @@ impl Registry {
             ..
         } = activation;
         let recipe = parse_recorded_recipe(&inputs);
-        let (run, let_finish) = self.new_run(
-            (&run_id, kind),
+        let (run, let_finish) = self.new_run(NewRunArgs {
+            run_id: &run_id,
+            kind,
             state,
-            (connection, behind_gateway),
-            (settings, &tags, recipe),
+            connection,
+            behind_gateway,
+            settings,
+            tags: &tags,
+            recipe,
             keys,
-            &extra_limit_scopes,
-        );
+            extra_limit_scopes: &extra_limit_scopes,
+        });
         run.shared.charging.hold(charging);
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
         let live = Live {
@@ -7821,16 +7877,43 @@ impl Registry {
         &mut self,
         params: NewResumedRun,
     ) -> (LiveRun, watch::Sender<bool>, Arc<TaskOwner>) {
-        let (run, let_finish) = self.new_run(
-            (&params.run_id, params.kind),
-            params.state,
-            (params.connection, params.behind_gateway),
-            (params.settings, &params.tags, params.recipe),
-            params.keys,
-            &params.extra_limit_scopes,
-        );
+        let (run, let_finish) = self.new_run(NewRunArgs {
+            run_id: &params.run_id,
+            kind: params.kind,
+            state: params.state,
+            connection: params.connection,
+            behind_gateway: params.behind_gateway,
+            settings: params.settings,
+            tags: &params.tags,
+            recipe: params.recipe,
+            keys: params.keys,
+            extra_limit_scopes: &params.extra_limit_scopes,
+        });
         (run, let_finish, Arc::clone(&self.disk))
     }
+}
+
+struct NewRunArgs<'a> {
+    run_id: &'a RunId,
+    kind: RunKind,
+    state: RunState,
+    connection: Option<ConnectionId>,
+    behind_gateway: bool,
+    settings: Option<RunSettings>,
+    tags: &'a Tags,
+    recipe: Option<crate::settings::RunRecipe>,
+    keys: Keys,
+    extra_limit_scopes: &'a [LimitScope],
+}
+
+struct RunChargingArgs<'a> {
+    identity: &'a RunIdentity,
+    state: &'a RunState,
+    stop: &'a StopAsker,
+    connection: Option<ConnectionId>,
+    extra_limit_scopes: &'a [LimitScope],
+    read_interval: Duration,
+    thresholds: Vec<u64>,
 }
 
 /// The registry's loop is gone: the engine stops, and so does the work
@@ -8960,43 +9043,59 @@ impl Closing {
             &run_id,
         )
         .await;
-        Box::pin(finish_written_end(
+        Box::pin(finish_written_end(WrittenEndArgs {
             ended,
             unwritten,
             rolled_back,
-            (run_id, folder, state, trace, trace_owner),
-            (
-                self.last_checkpoint,
-                self.checkpoint_to,
-                self.clock,
-                self.governor,
-                self.raw_endings,
-                self.writer,
-                self.lock,
-                self.metrics,
-                self.panic_counted,
-            ),
-        ))
+            run_id,
+            folder,
+            state,
+            trace,
+            trace_owner,
+            last_checkpoint: self.last_checkpoint,
+            checkpoint_to: self.checkpoint_to,
+            clock: self.clock,
+            governor: self.governor,
+            raw_endings: self.raw_endings,
+            writer: self.writer,
+            lock: self.lock,
+            metrics: self.metrics,
+            panic_counted: self.panic_counted,
+        }))
         .await
     }
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "internal helper splitting record_and_finish so neither exceeds clippy::too_many_lines"
-)]
-async fn finish_written_end(
+struct WrittenEndArgs {
     ended: WriteEnd,
     unwritten: RunReport,
     rolled_back: goodfetch_protocol::run::RedoneReport,
-    (run_id, folder, state, trace, trace_owner): (
-        RunId,
-        PathBuf,
-        RunState,
-        RunTrace,
-        Arc<TaskOwner>,
-    ),
-    (
+    run_id: RunId,
+    folder: PathBuf,
+    state: RunState,
+    trace: RunTrace,
+    trace_owner: Arc<TaskOwner>,
+    last_checkpoint: Option<Checkpoint>,
+    checkpoint_to: Option<CheckpointTo>,
+    clock: Clock,
+    governor: Governor,
+    raw_endings: mpsc::Receiver<ClosingEnding>,
+    writer: Arc<TaskOwner>,
+    lock: Arc<File>,
+    metrics: Metrics,
+    panic_counted: bool,
+}
+
+async fn finish_written_end(args: WrittenEndArgs) -> Ended {
+    let WrittenEndArgs {
+        ended,
+        unwritten,
+        rolled_back,
+        run_id,
+        folder,
+        state,
+        trace,
+        trace_owner,
         last_checkpoint,
         checkpoint_to,
         clock,
@@ -9006,18 +9105,7 @@ async fn finish_written_end(
         lock,
         metrics,
         panic_counted,
-    ): (
-        Option<Checkpoint>,
-        Option<CheckpointTo>,
-        Clock,
-        Governor,
-        mpsc::Receiver<ClosingEnding>,
-        Arc<TaskOwner>,
-        Arc<File>,
-        Metrics,
-        bool,
-    ),
-) -> Ended {
+    } = args;
     let written = matches!(ended, WriteEnd::Written(_));
     // A report its run file holds, or the unwritten one, the only one there is.
     let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
@@ -9976,6 +10064,18 @@ mod staged_checkpoint_tests {
         assert!(
             !staged.exists(),
             "post-persist sync_folder error must not leak {staged:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_stop_reason_maps_to_stop_event_without_panicking() {
+        let unknown: super::StopReason =
+            serde_json::from_str(r#"{"kind":"future_reason"}"#).expect("valid unknown stop reason");
+        assert!(matches!(unknown, super::StopReason::Unknown(_)));
+        let event = super::End::Stopped(unknown).event();
+        assert_eq!(
+            super::lifecycle::apply(super::Lifecycle::Running, event),
+            Ok(super::Next::To(super::Lifecycle::Stopped))
         );
     }
 }

@@ -104,16 +104,24 @@ pub(super) fn verify(
                 &mut problems,
                 &mut origins,
                 &mut earlier,
-                (root, records, key, docs_build_dir),
-                (
-                    &head,
-                    &tree,
-                    &record.host,
+                VerdictPaths {
+                    root,
+                    records,
+                    key,
+                    docs_build_dir,
+                },
+                VerdictRun {
+                    head: &head,
+                    tree: &tree,
+                    host: &record.host,
                     form,
                     now,
-                    allow_observe_t2_waived,
-                ),
-                (&record.units, &members),
+                    observe_t2: allow_observe_t2_waived,
+                },
+                RecordScope {
+                    units: &record.units,
+                    members: &members,
+                },
                 step,
             );
         }
@@ -133,19 +141,58 @@ pub(super) fn verify(
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Clone, Copy)]
+struct VerdictPaths<'a> {
+    root: &'a Path,
+    records: &'a Path,
+    key: &'a Key,
+    docs_build_dir: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+struct VerdictRun<'a> {
+    head: &'a str,
+    tree: &'a str,
+    host: &'a str,
+    form: Form,
+    now: u64,
+    observe_t2: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RecordScope<'a> {
+    units: &'a BTreeMap<String, Outcome>,
+    members: &'a BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct UnitIdentity<'a> {
+    step: Step,
+    name: &'a str,
+    label: &'a str,
+    checked_key: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct CoveredTarget<'a> {
+    step: Step,
+    covering: Step,
+    member: Option<&'a str>,
+    label: &'a str,
+}
+
 fn verify_step_units(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    paths: (&Path, &Path, &Key, &Path),
-    context: (&str, &str, &str, Form, u64, bool),
-    (record_units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
+    paths: VerdictPaths<'_>,
+    run: VerdictRun<'_>,
+    scope: RecordScope<'_>,
     step: Step,
 ) {
-    let (head, tree, _host, form, now, allow_observe_t2_waived) = context;
-    let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
+    let allow_waived = run.observe_t2 && run.form == Form::T2 && step.is_t2_waivable();
     let units: Vec<Option<&str>> = if step.per_member() {
-        members.iter().map(String::as_str).map(Some).collect()
+        scope.members.iter().map(String::as_str).map(Some).collect()
     } else {
         vec![None]
     };
@@ -153,25 +200,23 @@ fn verify_step_units(
         let label = member.map_or_else(String::new, |member| format!(" for {member}"));
         let name = step.name();
         let key_name = unit(step, member);
-        match record_units.get(&key_name) {
+        match scope.units.get(&key_name) {
             Some(outcome) if !outcome.status.is_not_run() => {
+                let target = UnitIdentity {
+                    step,
+                    name,
+                    label: &label,
+                    checked_key: &key_name,
+                };
                 if step == Step::DocsSiteAxe {
-                    check_docs_axe_outcome(
-                        problems,
-                        origins,
-                        earlier,
-                        paths,
-                        context,
-                        (name, &label, &key_name),
-                        outcome,
-                    );
+                    check_docs_axe_outcome(problems, origins, earlier, paths, run, target, outcome);
                 } else {
                     check_outcome(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, form, now),
-                        (step, name, &label, &key_name),
+                        run,
+                        target,
                         outcome,
                         allow_waived,
                     );
@@ -183,9 +228,14 @@ fn verify_step_units(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, form, now),
-                        (record_units, members),
-                        (step, covering, member, &label),
+                        run,
+                        scope,
+                        CoveredTarget {
+                            step,
+                            covering,
+                            member,
+                            label: &label,
+                        },
                         Some(short(&not_run.origin)),
                     );
                 } else {
@@ -201,9 +251,14 @@ fn verify_step_units(
                         problems,
                         origins,
                         earlier,
-                        (head, tree, form, now),
-                        (record_units, members),
-                        (step, covering, member, &label),
+                        run,
+                        scope,
+                        CoveredTarget {
+                            step,
+                            covering,
+                            member,
+                            label: &label,
+                        },
                         None,
                     );
                 } else {
@@ -222,25 +277,31 @@ fn verify_covered_unit(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree, form, now): (&str, &str, Form, u64),
-    (units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
-    (step, covering, member, label): (Step, Step, Option<&str>, &str),
+    run: VerdictRun<'_>,
+    scope: RecordScope<'_>,
+    target: CoveredTarget<'_>,
     self_not_run_origin: Option<&str>,
 ) {
+    let CoveredTarget {
+        step,
+        covering,
+        member,
+        label,
+    } = target;
     let name = step.name();
     let missing_msg = |suffix: &str| match self_not_run_origin {
         Some(origin) => format!("{name} was not run on {origin}{suffix} (only pass is accepted)"),
         None => format!("{name} has no result{suffix}"),
     };
     if !step.per_member() && covering.per_member() && step != Step::CodegenTests {
-        if members.is_empty() {
+        if scope.members.is_empty() {
             problems.push(missing_msg(label));
             return;
         }
-        for cov_member in members {
+        for cov_member in scope.members {
             let cov_key = unit(covering, Some(cov_member));
             let cov_label = format!(" (covered by {} for {cov_member})", covering.name());
-            match units.get(&cov_key) {
+            match scope.units.get(&cov_key) {
                 None => problems.push(missing_msg(&cov_label)),
                 Some(outcome) if outcome.status.is_not_run() => {
                     problems.push(missing_msg(&cov_label));
@@ -249,8 +310,13 @@ fn verify_covered_unit(
                     problems,
                     origins,
                     earlier,
-                    (head, tree, form, now),
-                    (covering, name, &cov_label, &cov_key),
+                    run,
+                    UnitIdentity {
+                        step: covering,
+                        name,
+                        label: &cov_label,
+                        checked_key: &cov_key,
+                    },
                     outcome,
                     false,
                 ),
@@ -264,15 +330,20 @@ fn verify_covered_unit(
         None
     };
     let cov_key = unit(covering, covering_member);
-    match units.get(&cov_key) {
+    match scope.units.get(&cov_key) {
         None => problems.push(missing_msg(label)),
         Some(outcome) if outcome.status.is_not_run() => problems.push(missing_msg(label)),
         Some(outcome) => check_outcome(
             problems,
             origins,
             earlier,
-            (head, tree, form, now),
-            (covering, name, label, &cov_key),
+            run,
+            UnitIdentity {
+                step: covering,
+                name,
+                label,
+                checked_key: &cov_key,
+            },
             outcome,
             false,
         ),
@@ -288,11 +359,19 @@ fn check_docs_axe_outcome(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (root, records, key, docs_build_dir): (&Path, &Path, &Key, &Path),
-    (head, tree, host, form, now, observe_t2): (&str, &str, &str, Form, u64, bool),
-    (name, label, checked_key): (&str, &str, &str),
+    paths: VerdictPaths<'_>,
+    run: VerdictRun<'_>,
+    target: UnitIdentity<'_>,
     outcome: &Outcome,
 ) {
+    let UnitIdentity { name, label, .. } = target;
+    let VerdictRun {
+        head,
+        tree,
+        form,
+        observe_t2,
+        ..
+    } = run;
     if !outcome.status.is_pass() {
         if outcome.status.is_not_run() {
             problems.push(format!(
@@ -338,22 +417,17 @@ fn check_docs_axe_outcome(
         return;
     }
     if let Some(content_key) = &outcome.content_key {
-        check_docs_axe_content_key(
-            problems,
-            origins,
-            (root, records, key, docs_build_dir),
-            (head, host, form, now),
-            (name, label),
-            outcome,
-            content_key,
-        );
+        check_docs_axe_content_key(problems, origins, paths, run, target, outcome, content_key);
     } else {
         check_outcome(
             problems,
             origins,
             earlier,
-            (head, tree, form, now),
-            (Step::DocsSiteAxe, name, label, checked_key),
+            run,
+            UnitIdentity {
+                step: Step::DocsSiteAxe,
+                ..target
+            },
             outcome,
             false,
         );
@@ -363,12 +437,26 @@ fn check_docs_axe_outcome(
 fn check_docs_axe_content_key(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
-    (root, records, key, docs_build_dir): (&Path, &Path, &Key, &Path),
-    (head, host, form, now): (&str, &str, Form, u64),
-    (name, label): (&str, &str),
+    paths: VerdictPaths<'_>,
+    run: VerdictRun<'_>,
+    target: UnitIdentity<'_>,
     outcome: &Outcome,
     content_key: &str,
 ) {
+    let VerdictPaths {
+        root,
+        records,
+        key,
+        docs_build_dir,
+    } = paths;
+    let VerdictRun {
+        head,
+        host,
+        form,
+        now,
+        ..
+    } = run;
+    let UnitIdentity { name, label, .. } = target;
     if !docs_axe::is_valid_content_key(content_key) {
         problems.push(format!(
             "{name}{label} content-keyed verdict rejected: invalid content key {content_key:?}"
@@ -458,11 +546,24 @@ fn check_outcome(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree, form, now): (&str, &str, Form, u64),
-    (step, name, label, checked_key): (Step, &str, &str, &str),
+    run: VerdictRun<'_>,
+    target: UnitIdentity<'_>,
     outcome: &Outcome,
     allow_waived: bool,
 ) {
+    let VerdictRun {
+        head,
+        tree,
+        form,
+        now,
+        ..
+    } = run;
+    let UnitIdentity {
+        step,
+        name,
+        label,
+        checked_key,
+    } = target;
     match outcome.status {
         Status::Fail => {
             problems.push(format!(

@@ -17,7 +17,7 @@ use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 
-use super::attempt::{Attempt, Handling, Lessons, Tiering, attempt};
+use super::attempt::{Attempt, AttemptArgs, Handling, Lessons, Tiering, attempt};
 use super::watch::Watch;
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
@@ -33,11 +33,16 @@ const MAILBOX: usize = 64;
 /// Session, its lease, its watch, how it is fetched and handed over, the
 /// Run's Hooks in code, and the HTTP admission it holds until it ends.
 pub(super) struct Start {
-    pub(super) server: (usize, CallContext),
-    pub(super) leased: (Leased, (ServingSession, PooledSession), Counted),
+    pub(super) server: usize,
+    pub(super) context: CallContext,
+    pub(super) leased: Leased,
+    pub(super) session: ServingSession,
+    pub(super) in_browser: PooledSession,
+    pub(super) counted: Counted,
     pub(super) lease: WorkItemLease,
     pub(super) watch: Watch,
-    pub(super) fetching: (Tiering, Handling),
+    pub(super) tiering: Tiering,
+    pub(super) handling: Handling,
     pub(super) admission: FetchAdmission,
 }
 
@@ -170,24 +175,35 @@ async fn page(
 ) {
     loop {
         let Start {
-            server: (server, context),
+            server,
+            context,
             leased,
+            session,
+            in_browser,
+            counted,
             lease,
             watch,
-            fetching,
+            tiering,
+            handling,
             admission,
         } = *start;
         // Boxed: an attempt's future is large, and the task keeps it only
         // while the attempt runs.
-        let ended = Box::pin(attempt(
-            Arc::clone(&run),
+        let ended = Box::pin(attempt(AttemptArgs {
+            run: Arc::clone(&run),
             server,
             context,
             leased,
-            (lease, watch),
-            fetching,
-            (Arc::clone(&in_flight), &lessons),
-        ))
+            session,
+            in_browser,
+            counted,
+            lease,
+            watch,
+            tiering,
+            handling,
+            in_flight: Arc::clone(&in_flight),
+            lessons: &lessons,
+        }))
         .await;
         admission.give_back();
         let (next, answer) = oneshot::channel();

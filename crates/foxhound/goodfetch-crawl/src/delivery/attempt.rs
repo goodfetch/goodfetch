@@ -815,15 +815,24 @@ fn served_as(choice: &TierChoice) -> &TierChoice {
 /// panic in the attempt, or in a task it started while it runs, ends it
 /// failed with `engine_panicked` ([`Watch`]); what it holds
 /// is given back as for any other end.
-pub(super) async fn attempt(
-    run: Arc<CrawlRun>,
-    server: usize,
-    context: CallContext,
-    (leased, (session, in_browser), counted): (Leased, (ServingSession, PooledSession), Counted),
-    (lease, watch): (WorkItemLease, Watch),
-    (tiering, (hand_over, code_free, hooks)): (Tiering, Handling),
-    (in_flight, lessons): (SharedInFlight, &Lessons),
-) -> Attempt {
+pub(super) struct AttemptArgs<'a> {
+    pub(super) run: Arc<CrawlRun>,
+    pub(super) server: usize,
+    pub(super) context: CallContext,
+    pub(super) leased: Leased,
+    pub(super) session: ServingSession,
+    pub(super) in_browser: PooledSession,
+    pub(super) counted: Counted,
+    pub(super) lease: WorkItemLease,
+    pub(super) watch: Watch,
+    pub(super) tiering: Tiering,
+    pub(super) handling: Handling,
+    pub(super) in_flight: SharedInFlight,
+    pub(super) lessons: &'a Lessons,
+}
+
+pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
+    let (hand_over, code_free, hooks) = args.handling;
     let (document, sent_at, revisit_meta, discovered_feeds) = (
         Mutex::new(None),
         Mutex::new(None),
@@ -832,10 +841,10 @@ pub(super) async fn attempt(
     );
     let before_request = Mutex::new(None);
     let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-    let attempt_pages = tiering.tiers.attempt_pages(Arc::clone(&hand_over));
+    let attempt_pages = args.tiering.tiers.attempt_pages(Arc::clone(&hand_over));
     let on = On {
-        permit: tiering.permit.as_ref(),
-        revisit: &tiering.revisit,
+        permit: args.tiering.permit.as_ref(),
+        revisit: &args.tiering.revisit,
         revisit_meta: &revisit_meta,
         discovered_feeds: &discovered_feeds,
         document: &document,
@@ -844,27 +853,27 @@ pub(super) async fn attempt(
         sent_at: &sent_at,
         moved: &moved,
         refused: &refused,
-        run: &run,
-        context: &context,
-        leased: &leased,
-        session: &session,
-        in_browser: &in_browser,
-        http: tiering.http.as_ref(),
-        sends_from: tiering.sends_from,
-        exempt: tiering.session_flags.exempt,
-        holds_login: tiering.session_flags.holds_login,
-        lease: &lease,
+        run: &args.run,
+        context: &args.context,
+        leased: &args.leased,
+        session: &args.session,
+        in_browser: &args.in_browser,
+        http: args.tiering.http.as_ref(),
+        sends_from: args.tiering.sends_from,
+        exempt: args.tiering.session_flags.exempt,
+        holds_login: args.tiering.session_flags.holds_login,
+        lease: &args.lease,
         hand_over: &hand_over,
         attempt_pages: &attempt_pages,
         code_free: code_free.as_deref(),
         hooks: &hooks,
-        in_flight: &in_flight,
-        lessons,
-        watch: &watch,
+        in_flight: &args.in_flight,
+        lessons: args.lessons,
+        watch: &args.watch,
     };
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
-    let ran = watch.ended(Box::pin(on.run_plan(&tiering))).await;
+    let ran = args.watch.ended(Box::pin(on.run_plan(&args.tiering))).await;
     drop(attempt_pages);
     let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
         Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
@@ -879,11 +888,12 @@ pub(super) async fn attempt(
         ),
     };
     let document = document.into_inner().filter(|_| ran);
-    note_unparsable_retry_after(run.identity(), &hand_over, document.as_ref()).await;
-    let waiting_for_admission = in_flight
+    note_unparsable_retry_after(args.run.identity(), &hand_over, document.as_ref()).await;
+    let waiting_for_admission = args
+        .in_flight
         .lock()
         .await
-        .take_admission_wait_loss(&leased.crawl_request.id);
+        .take_admission_wait_loss(&args.leased.crawl_request.id);
     let domain_key = before_request
         .into_inner()
         .and_then(|changes| changes.url)
@@ -900,29 +910,33 @@ pub(super) async fn attempt(
         } else {
             Vec::new()
         },
-        server,
-        leased,
-        _counted: counted,
-        session,
-        transport: tiering.transport.map(|drawn| drawn.session),
+        server: args.server,
+        leased: args.leased,
+        _counted: args.counted,
+        session: args.session,
+        transport: args.tiering.transport.map(|drawn| drawn.session),
         transport_answered: ran && transport_answered,
-        site_files: tiering.site_files,
+        site_files: args.tiering.site_files,
         escalated: escalated.into_inner().map(|(session, _)| session),
-        lease,
+        lease: args.lease,
         answer,
         sampled,
         forced,
         raced,
-        warc_exchanges: if ran {
-            tiering
-                .warc
-                .as_ref()
-                .map(goodfetch_fetch_tier::WarcCapture::take)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        },
+        warc_exchanges: take_warc_exchanges(ran, args.tiering.warc.as_ref()),
         waiting_for_admission,
+    }
+}
+
+fn take_warc_exchanges(
+    ran: bool,
+    warc: Option<&goodfetch_fetch_tier::WarcCapture>,
+) -> Vec<goodfetch_engine::response_recording::SanitizedExchange> {
+    if ran {
+        warc.map(goodfetch_fetch_tier::WarcCapture::take)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     }
 }
 

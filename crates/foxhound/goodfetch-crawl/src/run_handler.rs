@@ -622,21 +622,26 @@ async fn run_handler(
     .await?;
     send_window.record_effects().await;
 
-    let attempt_outcome = execute_attempt(
-        &run,
-        &send_window,
-        &context,
-        &tiers,
-        &mut opened,
-        &settings,
-        &label_settings,
-        &params,
-        &request_id,
+    let attempt_outcome = execute_attempt(AttemptExecution {
+        run: &run,
+        send_window: &send_window,
+        context: &context,
+        tiers: &tiers,
+        opened: &mut opened,
+        settings: &settings,
+        label_settings: &label_settings,
+        params: &params,
+        request_id: &request_id,
         parsed_url,
-        (effective_tier, choice),
-        (doc_status, doc_headers, doc_body, doc_origin),
-        (attempt_num, depth),
-    )
+        effective_tier,
+        choice,
+        doc_status,
+        doc_headers,
+        doc_body,
+        doc_origin,
+        attempt_num,
+        depth,
+    })
     .await;
 
     // Close crawl registration and end the ephemeral Run cleanly (never
@@ -776,31 +781,52 @@ impl Drop for PageGuard {
     }
 }
 
+struct AttemptExecution<'a> {
+    run: &'a Arc<CrawlRun>,
+    send_window: &'a RunSendWindow,
+    context: &'a CallContext,
+    tiers: &'a FetchTiers,
+    opened: &'a mut Opened,
+    settings: &'a RunSettings,
+    label_settings: &'a LabelSettings,
+    params: &'a CrawlRunHandlerParams,
+    request_id: &'a str,
+    parsed_url: Url,
+    effective_tier: FetchTier,
+    choice: TierChoice,
+    doc_status: u16,
+    doc_headers: Vec<(String, String)>,
+    doc_body: Bytes,
+    doc_origin: Option<ResponseOrigin>,
+    attempt_num: u32,
+    depth: u32,
+}
+
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "internal attempt runner keeping run_handler document serving, dispatch, and staged collection in one place"
 )]
-async fn execute_attempt(
-    run: &Arc<CrawlRun>,
-    send_window: &RunSendWindow,
-    context: &CallContext,
-    tiers: &FetchTiers,
-    opened: &mut Opened,
-    settings: &RunSettings,
-    label_settings: &LabelSettings,
-    params: &CrawlRunHandlerParams,
-    request_id: &str,
-    parsed_url: Url,
-    (effective_tier, choice): (FetchTier, TierChoice),
-    (doc_status, doc_headers, doc_body, doc_origin): (
-        u16,
-        Vec<(String, String)>,
-        Bytes,
-        Option<ResponseOrigin>,
-    ),
-    (attempt_num, depth): (u32, u32),
-) -> Result<CrawlRunHandlerResult, CallError> {
+async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerResult, CallError> {
+    let AttemptExecution {
+        run,
+        send_window,
+        context,
+        tiers,
+        opened,
+        settings,
+        label_settings,
+        params,
+        request_id,
+        parsed_url,
+        effective_tier,
+        choice,
+        doc_status,
+        doc_headers,
+        doc_body,
+        doc_origin,
+        attempt_num,
+        depth,
+    } = args;
     let run_id = run.identity().id().clone();
     let label = params.label.as_str();
     let session_id = SessionId("run-handler-session".to_owned());

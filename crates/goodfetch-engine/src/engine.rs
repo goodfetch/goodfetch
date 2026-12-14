@@ -906,14 +906,14 @@ impl Engine {
         let (context, secrets) = self.engine_context(
             &mut dependencies,
             settings,
-            (
+            EngineContextParts {
                 needs_you,
                 sandbox_probe,
                 stores,
                 daemon,
-                events.clone(),
-                governor.clone(),
-            ),
+                events: events.clone(),
+                governor: governor.clone(),
+            },
             owner,
         );
         for hook in self.group_membership_hooks.iter() {
@@ -1078,16 +1078,17 @@ impl Engine {
         &self,
         dependencies: &mut Dependencies,
         settings: Settings,
-        (needs_you, sandbox_probe, stores, daemon, events, governor): (
-            NeedsYou,
-            SandboxProbe,
-            Stores,
-            Option<Arc<dyn ToTheDaemon>>,
-            Events,
-            Governor,
-        ),
+        parts: EngineContextParts,
         owner: &TaskOwner,
     ) -> (EngineContext, Secrets) {
+        let EngineContextParts {
+            needs_you,
+            sandbox_probe,
+            stores,
+            daemon,
+            events,
+            governor,
+        } = parts;
         let audit = Arc::new(
             AuditLog::of(
                 &dependencies.home,
@@ -1698,6 +1699,16 @@ async fn accept_private_connections(
             its_owner.stop().await;
         });
     }
+}
+
+/// Subsystems wired into [`EngineContext`] alongside its settings and owner.
+struct EngineContextParts {
+    needs_you: NeedsYou,
+    sandbox_probe: SandboxProbe,
+    stores: Stores,
+    daemon: Option<Arc<dyn ToTheDaemon>>,
+    events: Events,
+    governor: Governor,
 }
 
 /// Adds the Run's Response recording summary to its report when it ends

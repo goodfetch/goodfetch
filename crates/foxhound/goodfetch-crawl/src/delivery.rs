@@ -282,6 +282,39 @@ async fn build_http_tier(
     run.build_http_tier(tiers, context, settings, local).await
 }
 
+async fn open_http_tier(
+    tiers: &FetchTiers,
+    run: &CrawlRun,
+    context: &CallContext,
+    settings: &Resolved,
+    interface: Option<&String>,
+    crawls: &Crawls,
+) -> Option<HttpTier> {
+    match build_http_tier(tiers, run, context, settings, interface).await {
+        Ok(http) => Some(http),
+        // Every request may take the `http` tier, forced or by the engine's
+        // choice: the Run cannot go on.
+        Err(error) => {
+            run.end(built_failed(run.identity(), error)).await;
+            crawls.close(run.identity().id()).await;
+            None
+        }
+    }
+}
+
+pub(crate) struct DriveArgs {
+    pub(crate) run: std::sync::Arc<CrawlRun>,
+    pub(crate) context: CallContext,
+    pub(crate) arrivals: Opened,
+    pub(crate) crawls: Crawls,
+    pub(crate) settings: RunSettings,
+    pub(crate) tiers: FetchTiers,
+    pub(crate) labels: labels::Declared,
+    pub(crate) choices: TierChoices,
+    pub(crate) code_free: Option<CodeFree>,
+    pub(crate) hooks: Vec<CrawlHookDeclaration>,
+}
+
 /// Drives `run`'s work items to the handler of `client`, and of each
 /// Connection that `arrivals` brings, keying the seeds added since whenever
 /// it says so, until each is done or the Run stops; then closes the crawl
@@ -291,25 +324,17 @@ async fn build_http_tier(
 ///
 /// Run it as one of the Run's tasks to its end: dropped, it leaves its
 /// leases to the next writer, which counts them as lost.
-pub(crate) async fn drive(
-    run: std::sync::Arc<CrawlRun>,
-    context: CallContext,
-    mut arrivals: Opened,
-    crawls: Crawls,
-    settings: RunSettings,
-    (tiers, labels, choices, (code_free, hooks)): (
-        FetchTiers,
-        labels::Declared,
-        TierChoices,
-        (Option<CodeFree>, Vec<CrawlHookDeclaration>),
-    ),
-) {
-    let resolved = settings.resolved();
-    let work = run.identity().metrics().counted_work();
+pub(crate) async fn drive(mut args: DriveArgs) {
+    let resolved = args.settings.resolved();
     // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
-    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, labels.hook_timeouts(), work));
+    let hooks = std::sync::Arc::new(Hooks::of(
+        args.hooks,
+        resolved,
+        args.labels.hook_timeouts(),
+        args.run.identity().metrics().counted_work(),
+    ));
     let mut servers = vec![Serving {
-        context,
+        context: args.context,
         left: None,
         in_flight: 0,
         gone: false,
@@ -318,39 +343,33 @@ pub(crate) async fn drive(
     // its first document (#2688); a code-free crawl that reads no format
     // never loads them for its pages (#2573). A program's handler may read
     // any format of any page.
-    if code_free.as_ref().is_none_or(CodeFree::reads_formats) {
-        run.prepare_served_formats(&tiers);
+    if args.code_free.as_ref().is_none_or(CodeFree::reads_formats) {
+        args.run.prepare_served_formats(&args.tiers);
     }
     // One HTTP tier for the Run, so its hops share connections (#763); the
     // navigation gate fetches robots.txt on it too, from the first
     // Session's local addresses under `egress.local_addresses` (ADR 0044).
     let interface = local_interface(resolved);
-    let http = match build_http_tier(
-        &tiers,
-        &run,
+    let Some(http) = open_http_tier(
+        &args.tiers,
+        &args.run,
         &servers[0].context,
         resolved,
         interface.as_ref(),
+        &args.crawls,
     )
     .await
-    {
-        Ok(http) => Some(http),
-        // Every request may take the `http` tier, forced or by the engine's
-        // choice: the Run cannot go on.
-        Err(error) => {
-            run.end(built_failed(run.identity(), error)).await;
-            crawls.close(run.identity().id()).await;
-            return;
-        }
+    else {
+        return;
     };
-    let untouched = Untouched::of(&run, &labels, code_free.as_ref());
-    let wall_test = forced_wall_test(resolved, &tiers, &run, &servers[0].context).await;
-    let (run_kept_responses, label_kept_responses) = kept_responses_for_run(resolved, &labels);
+    let untouched = Untouched::of(&args.run, &args.labels, args.code_free.as_ref());
+    let wall_test = forced_wall_test(resolved, &args.tiers, &args.run, &servers[0].context).await;
+    let (run_kept_responses, label_kept_responses) = kept_responses_for_run(resolved, &args.labels);
     let fetching = Fetching {
-        tiers: &tiers,
-        http: http.as_ref(),
+        tiers: &args.tiers,
+        http: Some(&http),
         interface,
-        labels: std::sync::Arc::new(labels),
+        labels: std::sync::Arc::new(args.labels),
         run_tier: FetchTiers::run_tier(resolved),
         http_from: HttpFrom::of_run(resolved),
         wall_test,
@@ -364,12 +383,12 @@ pub(crate) async fn drive(
         light: FetchTiers::light_allowed(resolved),
         in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
             InFlight::default(),
-            run.identity().owner().state_owner(),
+            args.run.identity().owner().state_owner(),
         )),
         untouched,
-        code_free: code_free.map(std::sync::Arc::new),
+        code_free: args.code_free.map(std::sync::Arc::new),
         hooks,
-        asking: arrivals.asking.clone(),
+        asking: args.arrivals.asking.clone(),
         continuous: resolved.get(&CRAWL_CONTINUOUS),
         run_change_check: RevisitChangeCheck::read(resolved.value(&REVISIT_CHANGE_CHECK))
             .unwrap_or_default(),
@@ -381,38 +400,40 @@ pub(crate) async fn drive(
         run_kept_responses,
         label_kept_responses,
     };
-    warm_search_index(&run).await;
-    warn_all_switched_off(&run, settings.resolved(), &fetching.labels).await;
-    arrivals
+    warm_search_index(&args.run).await;
+    warn_all_switched_off(&args.run, resolved, &fetching.labels).await;
+    args.arrivals
         .invariants
-        .prepare((run.identity(), run.state()), &work_items::SITEMAP_READ)
+        .prepare(
+            (args.run.identity(), args.run.state()),
+            &work_items::SITEMAP_READ,
+        )
         .await;
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
-    let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(arrivals.asking.clone());
+    let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(args.arrivals.asking.clone());
     let handing = run_hand_over(
-        &run,
-        settings.resolved(),
+        &args.run,
+        resolved,
         fetching.http,
-        (&arrivals.egress, hops),
+        (&args.arrivals.egress, hops),
     )
     .await;
-    let fetching = (&fetching, &handing);
-    let choices = choices.sampled_as(sampling(settings.resolved()));
+    let choices = args.choices.sampled_as(sampling(resolved));
     let sweep = SweepRun {
-        tiers: tiers.clone(),
-        run_id: run.identity().id().clone(),
+        tiers: args.tiers.clone(),
+        run_id: args.run.identity().id().clone(),
     };
     Box::pin(deliver(
-        &run,
+        &args.run,
         &mut servers,
-        &mut arrivals,
-        (&settings, choices),
-        fetching,
+        &mut args.arrivals,
+        (&args.settings, choices),
+        (&fetching, &handing),
     ))
     .await;
     drop(sweep);
-    crawls.close(run.identity().id()).await;
+    args.crawls.close(args.run.identity().id()).await;
 }
 
 /// Pre-warms `record_search`'s lazy FTS5 merge statements on `run`'s writer
@@ -895,19 +916,54 @@ type PressureWatch = tokio::sync::watch::Receiver<(
     Option<goodfetch_protocol::governor::PressureSource>,
 )>;
 
+struct DeliveryState<'a> {
+    admission: &'a mut Admission,
+    state: &'a mut RunState,
+    handoffs: &'a mut PartitionHandoffs,
+}
+
+struct ContinuousHandles<'a> {
+    maintenance: Option<&'a ContinuousMaintenance>,
+    websub: Option<&'a mut websub::WebSubManager>,
+    pressure: &'a mut PressureWatch,
+}
+
+struct IdledArgs<'a> {
+    run: &'a CrawlRun,
+    resolved: &'a Resolved,
+    delivery: DeliveryState<'a>,
+    servers: &'a mut Vec<Serving>,
+    arrivals: &'a mut Opened,
+    in_flight: &'a SharedInFlight,
+    continuous: ContinuousHandles<'a>,
+    halt: Option<Halt>,
+    starved: bool,
+}
+
 /// Run, waits for a Connection while none serves, and otherwise asks the
 /// work items whether to admit more, wait, or drain the Run.
-async fn idled(
-    (run, resolved): (&CrawlRun, &Resolved),
-    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
-    (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
-    (maintenance, mut websub, pressure): (
-        Option<&ContinuousMaintenance>,
-        Option<&mut websub::WebSubManager>,
-        &mut PressureWatch,
-    ),
-    (halt, starved): (Option<Halt>, bool),
-) -> Idled {
+async fn idled(args: IdledArgs<'_>) -> Idled {
+    let IdledArgs {
+        run,
+        resolved,
+        delivery:
+            DeliveryState {
+                admission,
+                state,
+                handoffs,
+            },
+        servers,
+        arrivals,
+        in_flight,
+        continuous:
+            ContinuousHandles {
+                maintenance,
+                mut websub,
+                pressure,
+            },
+        halt,
+        starved,
+    } = args;
     handoffs
         .resolve_ready_drains(run, admission, state, in_flight)
         .await;
@@ -950,21 +1006,26 @@ async fn idled(
     match when_idle(run, admission, state, continuous).await {
         Ok(Idle::Admit) if !starved => Idled::Again(None),
         Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
-        Ok(Idle::Done) => {
-            let state = (admission, state, handoffs);
-            again(
-                drained(
-                    run,
-                    resolved,
+        Ok(Idle::Done) => again(
+            drained(DrainedArgs {
+                run,
+                resolved,
+                delivery: DeliveryState {
+                    admission,
                     state,
-                    servers,
-                    arrivals,
-                    in_flight,
-                    (maintenance, websub, pressure),
-                )
-                .await,
-            )
-        }
+                    handoffs,
+                },
+                servers,
+                arrivals,
+                in_flight,
+                continuous: ContinuousHandles {
+                    maintenance,
+                    websub,
+                    pressure,
+                },
+            })
+            .await,
+        ),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity().id(), "the crawl's work items could not be read");
             end(run, admission, failed(run.identity(), &error)).await;
@@ -1399,16 +1460,25 @@ async fn deliver(
             if undrawn {
                 release(run, &state).await;
             }
-            let state = (&mut admission, &mut state, &mut handoffs);
-            let serving = (&mut *servers, &mut *arrivals, in_flight);
-            let continuous = (maintenance.as_ref(), websub.as_deref_mut(), &mut pressure);
-            match idled(
-                (run, effective_resolved.as_ref()),
-                state,
-                serving,
-                continuous,
-                (halt.take(), starved),
-            )
+            match idled(IdledArgs {
+                run,
+                resolved: effective_resolved.as_ref(),
+                delivery: DeliveryState {
+                    admission: &mut admission,
+                    state: &mut state,
+                    handoffs: &mut handoffs,
+                },
+                servers: &mut *servers,
+                arrivals: &mut *arrivals,
+                in_flight,
+                continuous: ContinuousHandles {
+                    maintenance: maintenance.as_ref(),
+                    websub: websub.as_deref_mut(),
+                    pressure: &mut pressure,
+                },
+                halt: halt.take(),
+                starved,
+            })
             .await
             {
                 Idled::Ended => {
@@ -2088,13 +2158,26 @@ async fn next_wake(wakes: Option<&mut Wakes>) -> Option<String> {
 /// # Cancel safety
 ///
 /// As [`drive`]'s.
-pub(crate) async fn resume(
-    run: std::sync::Arc<CrawlRun>,
-    context: CallContext,
-    settings: RunSettings,
-    (crawls, tiers, opening): (Crawls, FetchTiers, OpeningGuard),
-    hooks: Vec<CrawlHookDeclaration>,
-) {
+pub(crate) struct ResumeArgs {
+    pub(crate) run: std::sync::Arc<CrawlRun>,
+    pub(crate) context: CallContext,
+    pub(crate) settings: RunSettings,
+    pub(crate) crawls: Crawls,
+    pub(crate) tiers: FetchTiers,
+    pub(crate) opening: OpeningGuard,
+    pub(crate) hooks: Vec<CrawlHookDeclaration>,
+}
+
+pub(crate) async fn resume(args: ResumeArgs) {
+    let ResumeArgs {
+        run,
+        context,
+        settings,
+        crawls,
+        tiers,
+        opening,
+        hooks,
+    } = args;
     let policy = CrawlPolicy::of(settings.resolved());
     let retry_max = policy.retry_max;
     let bounds = Bounds::of_settings(settings.resolved());
@@ -2173,14 +2256,18 @@ pub(crate) async fn resume(
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     opening.finish();
     let code_free = CodeFree::of(code_free, &crawls, &tiers, run.identity());
-    Box::pin(drive(
+    Box::pin(drive(DriveArgs {
         run,
         context,
-        opened,
+        arrivals: opened,
         crawls,
         settings,
-        (tiers, labels, choices, (code_free, hooks)),
-    ))
+        tiers,
+        labels,
+        choices,
+        code_free,
+        hooks,
+    }))
     .await;
 }
 
@@ -2378,20 +2465,21 @@ impl Fetching<'_> {
     /// HTTP admission, the send its Permit's grant reserved, what its
     /// request's Label declares, and the tier of
     /// the Session that reads its site files, `site_files`.
-    fn hand_over(
-        &self,
-        (run, of_run): (&std::sync::Arc<CrawlRun>, &std::sync::Arc<RunHandOver>),
-        (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
-        (second_copies, fetch_admission, reserved_send, attempt_bytes): (
-            SecondCopies,
-            FetchAdmission,
-            ReservedSend,
-            AttemptBytes,
-        ),
-        site_files: Option<&HttpTier>,
-        conditional_revisit: Option<ConditionalRevisit>,
-        warc: Option<goodfetch_fetch_tier::WarcCapture>,
-    ) -> std::sync::Arc<HandOver> {
+    fn hand_over(&self, args: HandOverArgs<'_>) -> std::sync::Arc<HandOver> {
+        let HandOverArgs {
+            run,
+            of_run,
+            leased,
+            lease,
+            watch,
+            second_copies,
+            fetch_admission,
+            reserved_send,
+            attempt_bytes,
+            site_files,
+            conditional_revisit,
+            warc,
+        } = args;
         let label = leased.crawl_request.label.as_str();
         let label_overrides = self.labels.hand_over_settings(
             label,
@@ -2447,14 +2535,20 @@ impl Fetching<'_> {
     /// `transport` or `site_files`, else of the attempt's Session, keeping
     /// that Session's cookies (#2422); it asks for its Permit once its
     /// before-request Hooks ran when `permits_after_hooks` (#2905).
-    fn served(
-        &self,
-        state: &RunState,
-        leased: &Leased,
-        ((session, local, sends_from), chosen): ((&ServingSession, Local, SendsFrom), Chosen),
-        (transport, site_files): (Option<DrawnSession>, Option<DrawnSession>),
-        (second_copies, settings, permits_after_hooks): (&SecondCopies, PoolSettings, bool),
-    ) -> (Tiering, Option<HttpTier>) {
+    fn served(&self, args: ServedArgs<'_>) -> (Tiering, Option<HttpTier>) {
+        let ServedArgs {
+            state,
+            leased,
+            session,
+            local,
+            sends_from,
+            chosen,
+            transport,
+            site_files,
+            second_copies,
+            settings,
+            permits_after_hooks,
+        } = args;
         let request = &leased.crawl_request;
         let plan = match chosen {
             Chosen::Planned(plan) => plan,
@@ -2718,13 +2812,19 @@ async fn lease_to_servers(
             let copies = admission.second_copies();
             let reserved_send = ReservedSend::at(admission.reserved_send(&leased.crawl_request.id));
             let fetching = &pooled.fetching;
-            let (tiering, reader) = fetching.served(
-                pooled.state,
-                &leased,
-                ((&session, local, sends_from), chosen),
-                (transport, site_files),
-                (&copies, pooled.settings, admission.permits_after_hooks()),
-            );
+            let (tiering, reader) = fetching.served(ServedArgs {
+                state: pooled.state,
+                leased: &leased,
+                session: &session,
+                local,
+                sends_from,
+                chosen,
+                transport,
+                site_files,
+                second_copies: &copies,
+                settings: pooled.settings,
+                permits_after_hooks: admission.permits_after_hooks(),
+            });
             let tiering = tiering.session_flags(exempt, holds_login);
             let (tiering, reader) = attach_warc(run, tiering, reader);
             let (tiering, conditional_revisit) =
@@ -2734,24 +2834,35 @@ async fn lease_to_servers(
                 .expect("invariant: one admission per work item admitted");
             let admission = FetchAdmission::holding(permit);
             let watch = Watch::new(run.identity().metrics());
-            let hand_over = fetching.hand_over(
-                (run, pooled.handing),
-                (&leased, &lease, &watch),
-                (copies, admission.clone(), reserved_send, attempt_bytes),
-                reader.as_ref(),
+            let hand_over = fetching.hand_over(HandOverArgs {
+                run,
+                of_run: pooled.handing,
+                leased: &leased,
+                lease: &lease,
+                watch: &watch,
+                second_copies: copies,
+                fetch_admission: admission.clone(),
+                reserved_send,
+                attempt_bytes,
+                site_files: reader.as_ref(),
                 conditional_revisit,
-                tiering.warc().cloned(),
-            );
+                warc: tiering.warc().cloned(),
+            });
             let fetches = tiering
                 .tier()
                 .or(leased.is_source().then_some(FetchTier::Http));
             record_in_flight_start(run, &pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
-                server: (place, server.context.clone()),
-                leased: (leased, (session, in_browser), leased_count(run.identity())),
+                server: place,
+                context: server.context.clone(),
+                leased,
+                session,
+                in_browser,
+                counted: leased_count(run.identity()),
                 lease,
                 watch,
-                fetching: (tiering, fetching.handling(hand_over)),
+                tiering,
+                handling: fetching.handling(hand_over),
                 admission,
             }));
         }
@@ -2890,122 +3001,168 @@ enum Waited {
 /// what it did is in the file while it waits (ADR 0142). What that job
 /// changed of the crawl's requests by state is counted and shown with the
 /// requests `in_flight`.
-async fn drained(
-    run: &CrawlRun,
-    resolved: &Resolved,
-    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
-    servers: &mut Vec<Serving>,
-    arrivals: &mut Opened,
-    in_flight: &SharedInFlight,
-    (maintenance, websub, pressure): (
-        Option<&ContinuousMaintenance>,
-        Option<&mut websub::WebSubManager>,
-        &mut PressureWatch,
-    ),
-) -> Waited {
-    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
-    let keeps_alive = resolved.get::<bool>(&CRAWL_KEEP_ALIVE) || continuous;
-    let counted = state.counted();
-    if keeps_alive && !run.is_let_finish() {
-        if !counted.is_empty()
-            && let Err(error) = state.flush_counted(counted).await
-        {
-            tracing::warn!(%error, run_id = %run.identity().id(), "the tier choices' counts were not written");
-        }
-        // It waits for new work, for as long as none comes: what it did is
-        // sealed into the file first, so a reader sees it now rather than
-        // once the open batch's interval passed (ADR 0142).
-        if let Err(error) = state.seal().await {
-            tracing::warn!(%error, run_id = %run.identity().id(), "the open batch was not sealed");
-        }
-        let next_due = if continuous {
-            match state.next_revisit_due_at().await {
-                Ok(Some(due_ms)) => {
-                    let now_ms = wall_ms(run.identity());
-                    if due_ms <= now_ms {
-                        return Waited::Again;
-                    }
-                    let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
-                    let instant = due_instant(run, run.identity().clock().now(), due_ms);
-                    Some((wall, instant))
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::error!(%error, run_id = %run.identity().id(), "the crawl's revisit schedule could not be read");
-                    end(run, admission, failed(run.identity(), &error)).await;
-                    return Waited::Ended;
-                }
-            }
-        } else {
-            None
-        };
-        let mut wake_at =
-            wake_with_websub(run, next_due.map(|(_, instant)| instant), websub.as_deref());
-        if let Some(maint) = maintenance {
-            let sweep_wake = due_instant(
-                run,
-                run.identity().clock().now(),
-                maint.next_idle_sweep_at_ms(),
-            );
-            wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
-        }
-        progress::show_waits(
-            run,
-            &[],
-            resolved,
-            run.identity().clock().now(),
-            Room::None,
-            &[],
-            in_flight,
-        )
-        .await;
-        progress::show_idle(run, true, next_due.map(|(wall, _)| wall));
-        return waited(
-            run,
-            (admission, state, handoffs),
-            servers,
-            arrivals,
-            in_flight,
-            (websub, pressure),
-            (true, wake_at),
-        )
-        .await;
+struct HandOverArgs<'a> {
+    run: &'a std::sync::Arc<CrawlRun>,
+    of_run: &'a std::sync::Arc<RunHandOver>,
+    leased: &'a Leased,
+    lease: &'a WorkItemLease,
+    watch: &'a Watch,
+    second_copies: SecondCopies,
+    fetch_admission: FetchAdmission,
+    reserved_send: ReservedSend,
+    attempt_bytes: AttemptBytes,
+    site_files: Option<&'a HttpTier>,
+    conditional_revisit: Option<ConditionalRevisit>,
+    warc: Option<goodfetch_fetch_tier::WarcCapture>,
+}
+
+struct ServedArgs<'a> {
+    state: &'a RunState,
+    leased: &'a Leased,
+    session: &'a ServingSession,
+    local: Local,
+    sends_from: SendsFrom,
+    chosen: Chosen,
+    transport: Option<DrawnSession>,
+    site_files: Option<DrawnSession>,
+    second_copies: &'a SecondCopies,
+    settings: PoolSettings,
+    permits_after_hooks: bool,
+}
+
+struct DrainedArgs<'a> {
+    run: &'a CrawlRun,
+    resolved: &'a Resolved,
+    delivery: DeliveryState<'a>,
+    servers: &'a mut Vec<Serving>,
+    arrivals: &'a mut Opened,
+    in_flight: &'a SharedInFlight,
+    continuous: ContinuousHandles<'a>,
+}
+
+async fn drained(args: DrainedArgs<'_>) -> Waited {
+    let continuous: bool = args.resolved.get(&CRAWL_CONTINUOUS);
+    let keeps_alive = args.resolved.get::<bool>(&CRAWL_KEEP_ALIVE) || continuous;
+    if keeps_alive && !args.run.is_let_finish() {
+        return wait_kept_alive(args, continuous).await;
     }
+    let counted = args.delivery.state.counted();
     let lost = AttemptFailure::outcome_not_written("its attempt ended and left it leased");
     let unwritten = Failure {
         code: lost.code,
         message: lost.message,
         details: lost.details,
     };
-    let retry_max = CrawlPolicy::of(resolved).retry_max;
-    let ended_at = run.identity().point_in_time();
+    let retry_max = CrawlPolicy::of(args.resolved).retry_max;
+    let ended_at = args.run.identity().point_in_time();
     // Its answer promises nothing outside (#2117): the Run's end, which
     // follows it, syncs, and so does a later call's refusal, as its own
     // write commits after the close.
-    let closed = state
+    let closed = args
+        .delivery
+        .state
         .close_if_drained(counted, (unwritten, retry_max), ended_at)
         .await;
     let ending = match closed {
         Ok((short, changed)) => {
-            state.changed(changed);
-            show_counted(run, state, in_flight, []).await;
+            args.delivery.state.changed(changed);
+            show_counted(args.run, args.delivery.state, args.in_flight, []).await;
             match short {
                 Some(reasons) => Ending::Finished(reasons),
                 // A work item it gave back is pending in a batch the
                 // next reads must see (ADR 0142), and memory missed it.
-                None => match state.spill().seal().await {
+                None => match args.delivery.state.spill().seal().await {
                     Ok(()) => return Waited::Again,
-                    Err(error) => failed(run.identity(), &error),
+                    Err(error) => failed(args.run.identity(), &error),
                 },
             }
         }
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity().id(), "the crawl's work items could not be read");
-            failed(run.identity(), &error)
+            tracing::error!(%error, run_id = %args.run.identity().id(), "the crawl's work items could not be read");
+            failed(args.run.identity(), &error)
         }
     };
-    end(run, admission, ending).await;
+    end(args.run, args.delivery.admission, ending).await;
     Waited::Ended
+}
+
+async fn wait_kept_alive(args: DrainedArgs<'_>, continuous: bool) -> Waited {
+    let counted = args.delivery.state.counted();
+    if !counted.is_empty()
+        && let Err(error) = args.delivery.state.flush_counted(counted).await
+    {
+        tracing::warn!(%error, run_id = %args.run.identity().id(), "the tier choices' counts were not written");
+    }
+    // It waits for new work, for as long as none comes: what it did is
+    // sealed into the file first, so a reader sees it now rather than
+    // once the open batch's interval passed (ADR 0142).
+    if let Err(error) = args.delivery.state.seal().await {
+        tracing::warn!(%error, run_id = %args.run.identity().id(), "the open batch was not sealed");
+    }
+    let next_due = if continuous {
+        match args.delivery.state.next_revisit_due_at().await {
+            Ok(Some(due_ms)) => {
+                let now_ms = wall_ms(args.run.identity());
+                if due_ms <= now_ms {
+                    return Waited::Again;
+                }
+                let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
+                let instant = due_instant(args.run, args.run.identity().clock().now(), due_ms);
+                Some((wall, instant))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::error!(%error, run_id = %args.run.identity().id(), "the crawl's revisit schedule could not be read");
+                end(
+                    args.run,
+                    args.delivery.admission,
+                    failed(args.run.identity(), &error),
+                )
+                .await;
+                return Waited::Ended;
+            }
+        }
+    } else {
+        None
+    };
+    let mut wake_at = wake_with_websub(
+        args.run,
+        next_due.map(|(_, instant)| instant),
+        args.continuous.websub.as_deref(),
+    );
+    if let Some(maint) = args.continuous.maintenance {
+        let sweep_wake = due_instant(
+            args.run,
+            args.run.identity().clock().now(),
+            maint.next_idle_sweep_at_ms(),
+        );
+        wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
+    }
+    progress::show_waits(
+        args.run,
+        &[],
+        args.resolved,
+        args.run.identity().clock().now(),
+        Room::None,
+        &[],
+        args.in_flight,
+    )
+    .await;
+    progress::show_idle(args.run, true, next_due.map(|(wall, _)| wall));
+    waited(
+        args.run,
+        (
+            args.delivery.admission,
+            args.delivery.state,
+            args.delivery.handoffs,
+        ),
+        args.servers,
+        args.arrivals,
+        args.in_flight,
+        (args.continuous.websub, args.continuous.pressure),
+        (true, wake_at),
+    )
+    .await
 }
 
 /// Waits, with nothing to deliver now, until the Run stops at once, is

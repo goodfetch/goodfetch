@@ -2575,6 +2575,45 @@ mod tests {
     use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
     use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
+    /// Paired differences few enough to count every sign pattern and subset.
+    /// `xtask/src/chromium/perf_delta.rs` tests its own sign-flip code on the
+    /// same ones, so the two cannot drift apart.
+    const SHARED_DIFFS: [f64; 8] = [-2.0, 0.0, 1.0, 1.0, 2.0, 3.0, 5.0, 6.0];
+
+    #[test]
+    fn sign_flip_p_is_the_share_of_the_shared_vectors_signs_at_least_as_extreme() {
+        let p = exact_sign_flip_p(&SHARED_DIFFS, 1, 0.05, 0).unwrap();
+
+        // 24 of the 256 sign patterns reach the observed absolute sum.
+        assert!((p - 24.0 / 256.0).abs() < f64::EPSILON, "p = {p}");
+    }
+
+    /// The ends are the sixth and the twelfth mean from each end of the 255
+    /// nonempty subsets.
+    #[rstest]
+    #[case::tail_of_a_fortieth(0.025, (-1.0 / 3.0, 13.0 / 3.0))]
+    #[case::tail_of_a_twentieth(0.05, (0.25, 3.75))]
+    fn sign_flip_interval_ends_on_the_shared_vectors_subset_means(
+        #[case] tail: f64,
+        #[case] expected: (f64, f64),
+    ) {
+        let (low, high) =
+            sign_flip_inversion_ci(&SHARED_DIFFS, tail, 1, 0.05, 0).expect("a finite interval");
+
+        assert!(
+            (low - expected.0).abs() < 1e-12 && (high - expected.1).abs() < 1e-12,
+            "interval = {low}..{high}"
+        );
+    }
+
+    #[test]
+    fn sign_flip_interval_of_equal_differences_is_that_difference_past_the_exact_limit() {
+        // Every subset has the same mean, whatever subsets are drawn.
+        let interval = sign_flip_inversion_ci(&[2.0; 21], 0.025, 1, 0.05, 0);
+
+        assert_eq!(interval, Some((2.0, 2.0)));
+    }
+
     fn make_single_task_block(
         family: &str,
         arm: &str,

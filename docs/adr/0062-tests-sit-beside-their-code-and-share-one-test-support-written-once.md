@@ -90,6 +90,7 @@ Decided in [Test layout, naming, shared helpers and the test-first process](http
 - **Fixtures live in a `fixtures/` folder beside the tests that read them.** Data that several languages read lives once, in `test-support/fixtures/`.
 - **A test copies a fixture into its own temporary folder before changing it.**
 - **No fixture file exceeds 256 KiB.** Larger or repetitive data is generated from a seed, by the Proving ground or by a generator in test support. Git LFS is not used.
+  - **Amendment (2026-12-14).** An unmodified third-party JavaScript detector under `proving-ground/pages/access/detectors/vendor/` may occupy up to 1 MiB. The adjacent `third-party.toml` must declare its exact `bundle` filename and SHA-256 in the same detector entry. The Proving ground checks the file and served bytes against that pin. Keeping one upstream file preserves the release artifact for inspection and verification. Every other Proving ground file remains subject to the 256 KiB limit.
 - **A generated fixture or a recorded exchange is committed with a `<name>.source.toml` file beside it.** It names the generator or the recording job, its version, the seed or the recording date, and the command that regenerates it. Secrets are redacted from recordings. When recorded model exchanges are made is decided by [Testing AI features and agent skills](https://github.com/goodfetch/goodfetch/issues/281).
 
 ### Snapshots

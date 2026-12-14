@@ -1,6 +1,6 @@
 //! The `sitemaps` family: a sitemap index of more sitemaps than the
 //! protocol's 50,000, served plain and gzip-compressed, each generated on
-//! request so no committed file is larger than 256 KiB. Its sitemaps are
+//! request so no committed fixture is larger than 256 KiB. Its sitemaps are
 //! empty but every 1,024th and those past its 50,000th entry, which list
 //! one item each, so a crawl that truncates the index at the protocol's
 //! limit loses items, and the oracle names them.
@@ -14,12 +14,12 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::crawler::field;
-use crate::proving_ground::{ProvingGround, submission};
+use crate::proving_ground::{ProvingGround, submission, verify_detector_bundle};
 
 const SEED: u64 = 1538;
 /// The protocol's limit of entries in one sitemap index (sitemaps.org).
 const PROTOCOL_LIMIT: usize = 50_000;
-/// ADR 0062's limit of a committed file.
+/// ADR 0062's limit for fixtures.
 const COMMITTED_LIMIT: u64 = 256 * 1024;
 
 fn start_url(proving_ground: &ProvingGround, task: &str) -> String {
@@ -129,29 +129,39 @@ fn the_index_lists_more_sitemaps_than_the_protocol_allows_and_its_gzip_form_hold
 }
 
 #[test]
-fn no_committed_file_of_the_proving_ground_passes_256_kib() {
-    fn largest(directory: &Path) -> (u64, String) {
-        std::fs::read_dir(directory)
-            .expect("a readable directory")
-            .map(|entry| {
-                let entry = entry.expect("a readable entry");
-                let path = entry.path();
-                if entry.file_type().expect("a readable type").is_dir() {
-                    largest(&path)
-                } else {
-                    (
-                        entry.metadata().expect("readable metadata").len(),
-                        path.display().to_string(),
-                    )
-                }
-            })
-            .max()
-            .unwrap_or_default()
+fn committed_files_fit_the_fixture_or_pinned_detector_limit() {
+    const BUNDLE_LIMIT: u64 = 1024 * 1024;
+
+    fn check(directory: &Path, vendor: &Path) {
+        for entry in std::fs::read_dir(directory).expect("a readable directory") {
+            let entry = entry.expect("a readable entry");
+            let path = entry.path();
+            let kind = entry.file_type().expect("a readable type");
+            if kind.is_dir() {
+                check(&path, vendor);
+                continue;
+            }
+
+            let size = entry.metadata().expect("readable metadata").len();
+            if size <= COMMITTED_LIMIT {
+                continue;
+            }
+            assert!(
+                directory == vendor
+                    && kind.is_file()
+                    && size <= BUNDLE_LIMIT
+                    && path.extension().is_some_and(|ext| ext == "js"),
+                "{} is {size} bytes",
+                path.display()
+            );
+            let bytes = std::fs::read(&path).expect("a readable detector bundle");
+            assert_eq!(bytes.len() as u64, size, "{}", path.display());
+            verify_detector_bundle(entry.file_name().to_str().expect("a bundle name"), &bytes);
+        }
     }
 
-    let (size, path) = largest(Path::new(env!("CARGO_MANIFEST_DIR")));
-
-    assert!(size <= COMMITTED_LIMIT, "{path} is {size} bytes");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    check(root, &root.join("pages/access/detectors/vendor"));
 }
 
 /// Checks `property` of 64 sitemaps `numbers` draws, on one Proving ground.

@@ -92,12 +92,4 @@ export {
   type StandardWebhookFailureReason,
   type VerifyStandardWebhookSignatureOptions,
 } from "./webhook.ts";
-export {
-  engineEnvironment,
-  isolated,
-  makeHome,
-  partsOf,
-  reconcileRunEffect,
-  removeHome,
-  type TestEngineParts,
-} from "./test-engine.ts";
+export { engineEnvironment, isolated, startProductTestEngine } from "./test-engine.ts";

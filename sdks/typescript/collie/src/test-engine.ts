@@ -9,10 +9,7 @@ import type {
 } from "@goodfetch/collie-client/testing";
 import {
   COLLIE_ENGINE_PATH_VARIABLE,
-  makeHome,
-  partsOf,
-  reconcileRunEffect,
-  removeHome,
+  startProductTestEngine,
 } from "@goodfetch/collie-client/runtime";
 import { Collie, connectTestEngine } from "./collie.ts";
 
@@ -22,12 +19,10 @@ import { Collie, connectTestEngine } from "./collie.ts";
  * using` closes it.
  */
 export class TestEngine implements ProductTestEngine<Collie> {
-  readonly #connection: Collie;
-  readonly #home: string;
+  readonly #engine: ProductTestEngine<Collie>;
 
-  private constructor(connection: Collie, home: string) {
-    this.#connection = connection;
-    this.#home = home;
+  private constructor(engine: ProductTestEngine<Collie>) {
+    this.#engine = engine;
   }
 
   /**
@@ -36,25 +31,17 @@ export class TestEngine implements ProductTestEngine<Collie> {
    * project file that is not there, leaving no temporary home behind.
    */
   static async start(options: TestEngineOptions = {}): Promise<TestEngine> {
-    const home = await makeHome();
-    try {
-      const parts = partsOf(options, home, COLLIE_ENGINE_PATH_VARIABLE);
-      const connection = await connectTestEngine({
-        env: parts.env,
-        engine: "attached",
-        settings: parts.settings,
-        project: parts.project,
-      });
-      return new TestEngine(connection, home);
-    } catch (error) {
-      await removeHome(home);
-      throw error;
-    }
+    const engine = await startProductTestEngine({
+      options,
+      enginePathVariable: COLLIE_ENGINE_PATH_VARIABLE,
+      connect: connectTestEngine,
+    });
+    return new TestEngine(engine);
   }
 
   /** The connection to the engine, on which the code under test runs unchanged. */
   get connection(): Collie {
-    return this.#connection;
+    return this.#engine.connection;
   }
 
   /**
@@ -63,7 +50,7 @@ export class TestEngine implements ProductTestEngine<Collie> {
    * the testing kit only.
    */
   async reconcile(runId: string, key: string, answer: ReconciliationAnswer): Promise<void> {
-    await reconcileRunEffect(this.#home, this.#connection.engine().version, runId, key, answer);
+    await this.#engine.reconcile(runId, key, answer);
   }
 
   /**
@@ -71,11 +58,7 @@ export class TestEngine implements ProductTestEngine<Collie> {
    * when closing the connection rejects.
    */
   async close(): Promise<void> {
-    try {
-      await this.#connection.close();
-    } finally {
-      await removeHome(this.#home);
-    }
+    await this.#engine.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

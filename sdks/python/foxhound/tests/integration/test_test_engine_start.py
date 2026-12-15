@@ -59,10 +59,17 @@ with pytest.raises(configparser.InterpolationMissingOptionError):
 
 
 @pytest.mark.parametrize("product", list(Product), ids=str)
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param("caller", id=pytest.HIDDEN_PARAM),
+        pytest.param("shutdown", id="shutdown"),
+    ],
+)
 def test_cancelling_test_engine_start_during_home_creation_removes_the_home(
-    product: Product, test_env: TestEnv
+    product: Product, cancel: str, test_env: TestEnv
 ) -> None:
-    """Cancellation during directory creation preserves the caller's token."""
+    """Reclaim the home even when asyncio shuts down every task at once."""
     script = """
 import asyncio, os, sys, tempfile, threading
 import anyio, pytest
@@ -72,26 +79,45 @@ from goodfetch_foxhound import testing as foxhound
 assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
 kit = {"collie": collie, "foxhound": foxhound}[sys.argv[1]]
 env = {"GOODFETCH_HOME": os.environ["GOODFETCH_HOME"]}
+shutdown = sys.argv[2] == "shutdown"
+release = threading.Event()
 workers = []
 
 async def start():
-    task = asyncio.current_task()
+    async with kit.AsyncTestEngine.start(env=env):
+        pytest.fail("The engine started despite cancellation")
+
+async def main():
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
     token = object()
+    task = asyncio.create_task(start())
 
     def cancel(event, args):
         if event == "tempfile.mkdtemp":
             workers.append(threading.current_thread())
-            anyio.from_thread.run_sync(task.cancel, token)
+            if shutdown:
+                loop.call_soon_threadsafe(entered.set)
+                release.wait()
+            else:
+                anyio.from_thread.run_sync(task.cancel, token)
 
     sys.addaudithook(cancel)
-    with pytest.raises(asyncio.CancelledError) as raised:
-        async with kit.AsyncTestEngine.start(env=env):
-            pytest.fail("The engine started despite cancellation")
-    assert raised.value.args == (token,)
+    if shutdown:
+        await entered.wait()
+        # asyncio.run stops the loop when main returns and cancels all tasks
+        # before running callbacks queued from main's completion callbacks.
+        asyncio.current_task().add_done_callback(lambda _: loop.call_soon(release.set))
+    else:
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        assert raised.value.args == (token,)
+    return task
 
-asyncio.run(start())
+task = asyncio.run(main())
+assert task.cancelled()
 # A worker abandoned by the cancelled task could still be making the directory.
 worker, = workers
 worker.join()
 """
-    _check_start_failure(test_env, script, product.value)
+    _check_start_failure(test_env, script, product.value, cancel)

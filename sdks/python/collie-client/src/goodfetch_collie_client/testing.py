@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypedDict, TypeVar
@@ -205,28 +206,46 @@ async def start_async_product(
     connect: Callable[[TestEngineParts], Awaitable[AsyncProductT]],
 ) -> tuple[AsyncProductT, str]:
     """Remove an unclaimed home even when opening is cancelled."""
-    created = anyio.Future[str]()
+    # asyncio shutdown can cancel both the caller and its child while the
+    # worker is still in mkdtemp. Only the handoff needs to be atomic.
+    handoff = threading.Lock()
+    abandoned = False
+    pending: str | None = None
+    failure: BaseException | None = None
 
-    async def create_home() -> None:
-        # Native Task.cancel() bypasses AnyIO shields. The group joins this
-        # child, whose run_sync shields the worker only once it has started.
+    def create_home() -> None:
+        nonlocal pending
+        path = make_home()
+        with handoff:
+            if not abandoned:
+                pending = path
+                return
+        remove_home(path)
+
+    async def run_worker() -> None:
+        # Join the worker on caller cancellation, but keep admission cancellable.
+        nonlocal failure
         try:
-            created.return_value = await anyio.to_thread.run_sync(make_home)
+            await anyio.to_thread.run_sync(create_home)
         except BaseException as error:
             # Report the original error without wrapping it in an ExceptionGroup.
-            created.exception = error
+            failure = error
 
     try:
         async with anyio.create_task_group() as group:
-            group.start_soon(create_home)
-        if created.exception is not None:
-            raise created.exception
-        home = created.return_value
+            group.start_soon(run_worker)
+        if failure is not None:
+            raise failure
+        home = pending
+        assert home is not None
         return await connect(parts_of(options, home, engine_path_variable)), home
     except BaseException:
-        if created.status is anyio.Future.Status.FINISHED:
+        with handoff:
+            abandoned = True
+            home = pending
+        if home is not None:
             with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(remove_home, created.return_value)
+                await anyio.to_thread.run_sync(remove_home, home)
         raise
 
 

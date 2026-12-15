@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import ClientConnection
 
+__all__ = ["Opening", "open_sync"]
+
 
 class _Closeable(Protocol):
     async def close(self) -> None: ...

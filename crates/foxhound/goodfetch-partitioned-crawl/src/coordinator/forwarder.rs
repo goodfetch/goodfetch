@@ -2511,20 +2511,29 @@ async fn publish_incomplete(
             .iter()
             .filter_map(|seq| outbox.in_memory_domains.get(seq)),
     );
-    let (mut settlement, _) = next_settlement(ctx, &mut domains);
+    let (mut settlement, prior) = next_settlement(ctx, Some(&mut domains));
     settlement.count_unknown = outbox.prior == PriorOutbox::Uncounted;
     if lost > 0 {
         let total = settlement.lost.entry(reason).or_default();
         *total = total.saturating_add(u64::try_from(lost).unwrap_or(u64::MAX));
     }
     settlement.lost_domains_truncated = domains.truncated && !settlement.lost.is_empty();
-    let all = outbox.collect_unacked_domains(domains.clone()).await;
+    let mut all = outbox.collect_unacked_domains(domains.clone()).await;
+    // A missing or unreadable file says nothing about the previous rows.
+    // Fresh losses are disjoint from that lower bound.
+    let mut count = lost_count(&settlement).saturating_add(pending);
+    if outbox.prior != PriorOutbox::Counted
+        && let PreviousBalance::Pending(lower) = prior
+    {
+        count = count.saturating_add(lower);
+        settlement.count_unknown = true;
+        all.truncated = true;
+    }
     settlement.lost_domains = all
         .keys
         .iter()
         .map(|key| domains.keys.contains(key))
         .collect();
-    let count = lost_count(&settlement).saturating_add(pending);
     let message = match reason {
         ForwardingIncompleteReason::Cancelled => {
             format!("forwarding cancelled {detail} with {count} undelivered link(s)")
@@ -2590,20 +2599,23 @@ impl WorkerFailure {
 }
 
 fn lost_count(settlement: &ForwardingSettlement) -> usize {
-    let count = settlement
-        .lost
-        .values()
-        .copied()
-        .fold(0u64, u64::saturating_add);
-    usize::try_from(count).unwrap_or(usize::MAX)
+    usize::try_from(settlement.lost_count()).unwrap_or(usize::MAX)
+}
+
+enum PreviousBalance {
+    Settled,
+    /// An earlier inspection counted an empty table but could not read it.
+    Empty,
+    /// The lower bound can be zero when even the row count was unavailable.
+    Pending(usize),
 }
 
 /// Read the previous outcome only after the predecessor released its outbox.
-/// Preserve losses, never a predecessor's replaceable pending balance.
+/// Keep permanent losses separate from rows a successor may recover.
 fn next_settlement(
     ctx: &ForwarderDrainContext<'_>,
-    domains: &mut ReportDomains,
-) -> (ForwardingSettlement, bool) {
+    domains: Option<&mut ReportDomains>,
+) -> (ForwardingSettlement, PreviousBalance) {
     let mut next = ForwardingSettlement {
         source_partition: ctx.target.local_partition,
         source_run_id: ctx.target.local_run_id.clone(),
@@ -2617,16 +2629,16 @@ fn next_settlement(
     };
     let registry = ctx.state.registry.read();
     let Some(crawl) = registry.known.get(&ctx.target.crawl_id) else {
-        return (next, false);
+        return (next, PreviousBalance::Settled);
     };
-    let prior = crawl.incomplete_forwards.iter().find(|f| {
-        f.source_run_id == next.source_run_id
-            && f.source_partition == next.source_partition
-            && f.reason != ForwardingIncompleteReason::ForwarderClosed
-    });
-    let committed = crawl.forwarding_settlements.iter().find(|s| {
-        s.source_run_id == next.source_run_id && s.source_partition == next.source_partition
-    });
+    let prior = crawl
+        .incomplete_forwards
+        .iter()
+        .find(|f| next.same_worker(f));
+    let committed = crawl
+        .forwarding_settlements
+        .iter()
+        .find(|s| next.same_source(s));
     let source = ctx.handle.source.lock();
     let (previous, prior) = if let Some(failure) = &source.uncommitted
         && committed.is_none_or(|saved| saved.revision < failure.settlement.revision)
@@ -2637,35 +2649,42 @@ fn next_settlement(
     } else {
         // An older peer recorded no distinction between durable rows and
         // lost links. An empty outbox cannot disprove that failure.
-        return (next, false);
+        return (next, PreviousBalance::Settled);
     };
     next.revision = previous.revision.saturating_add(1);
     next.lost.clone_from(&previous.lost);
     if let Some(previous_failure) = prior.filter(|_| !previous.recovered) {
-        domains.truncated |= previous.lost_domains_truncated;
-        domains.extend(
-            previous_failure
-                .domains
-                .iter()
-                .zip(&previous.lost_domains)
-                .filter(|(_, lost)| **lost)
-                .map(|(name, _)| name),
-        );
-        let recovered = previous.count_unknown
-            || previous_failure.undelivered_count == 0
-            || previous_failure.undelivered_count
-                > u64::try_from(lost_count(&next)).unwrap_or(u64::MAX);
-        return (next, recovered);
+        if let Some(domains) = domains {
+            domains.truncated |= previous.lost_domains_truncated;
+            domains.extend(
+                previous_failure
+                    .domains
+                    .iter()
+                    .zip(&previous.lost_domains)
+                    .filter(|(_, lost)| **lost)
+                    .map(|(name, _)| name),
+            );
+        }
+        let pending = previous.pending(previous_failure);
+        if pending > 0 || previous.count_unknown {
+            return (
+                next,
+                PreviousBalance::Pending(usize::try_from(pending).unwrap_or(usize::MAX)),
+            );
+        }
+        if previous_failure.undelivered_count == 0 {
+            return (next, PreviousBalance::Empty);
+        }
     }
-    (next, false)
+    (next, PreviousBalance::Settled)
 }
 
 /// Only a successful drain can retire a pending balance. Keep recovery
 /// visible until both the local writer and the Lead have answered.
 async fn confirm_recovery(ctx: &ForwarderDrainContext<'_>) {
     let mut domains = ReportDomains::new(ctx.target.durability.report_domain_bytes);
-    let (mut next, needed) = next_settlement(ctx, &mut domains);
-    if !needed {
+    let (mut next, prior) = next_settlement(ctx, Some(&mut domains));
+    if matches!(prior, PreviousBalance::Settled) {
         return;
     }
     let id = &ctx.target.crawl_id;
@@ -3182,13 +3201,26 @@ impl ForwarderTask {
 async fn start_forwarding(
     outbox: &mut ForwardOutbox,
     map: &PartitionMap,
-    task: &ForwarderTask,
-    stop_rx: &watch::Receiver<ForwarderStop>,
+    ctx: &ForwarderDrainContext<'_>,
 ) -> Result<Vec<(u64, ForwardedLink)>, DrainStop> {
     outbox.recover_pending().await?;
-    match stop_reason(&task.starter, stop_rx) {
+    // A replacement must not create an empty outbox that a later worker
+    // could mistake for proof of delivery.
+    if outbox.prior == PriorOutbox::Missing
+        && outbox.store.is_some()
+        && matches!(next_settlement(ctx, None).1, PreviousBalance::Pending(_))
+    {
+        return Err(SpillFailure {
+            reason: ForwardingIncompleteReason::OutboxSpillFailed,
+            detail: "the previous forward outbox is missing".to_owned(),
+            dropped_count: 0,
+            dropped_domains: ReportDomains::new(outbox.policy.report_domain_bytes),
+        }
+        .into());
+    }
+    match stop_reason(ctx.starter, ctx.stop_rx) {
         ForwarderStop::Running => Ok(outbox
-            .refill_from_spill(map, task.target.local_partition)
+            .refill_from_spill(map, ctx.target.local_partition)
             .await?),
         ForwarderStop::Cancelled => Err(DrainStop::Cancelled("before delivery")),
         ForwarderStop::Replaced => Err(DrainStop::Replaced),
@@ -3218,14 +3250,15 @@ async fn run_forwarder_task(
         task.starter.blocking_threads(),
     );
     let initial_map = Arc::clone(&task.target.map.read());
-    let recovered_local = match start_forwarding(&mut outbox, &initial_map, &task, &stop_rx).await {
-        Ok(local) => local,
-        Err(stop) => {
-            let ctx = task.drain_ctx(&mut stop_rx);
-            settle_forwarder(&mut outbox, &mut rx, stop, &ctx).await;
-            return;
-        }
-    };
+    let recovered_local =
+        match start_forwarding(&mut outbox, &initial_map, &task.drain_ctx(&mut stop_rx)).await {
+            Ok(local) => local,
+            Err(stop) => {
+                let ctx = task.drain_ctx(&mut stop_rx);
+                settle_forwarder(&mut outbox, &mut rx, stop, &ctx).await;
+                return;
+            }
+        };
     let recovered_total = outbox.total_unacked_count() + recovered_local.len();
     task.handle.count_recovered(recovered_total);
     if recovered_total > 0 {
@@ -4619,6 +4652,108 @@ mod tests {
             terminal_status(state, drained).await["settlement"]["recovered"],
             true
         );
+        assert_eq!(recoverable_links(&env, &owner).await, 0);
+        fixture.store_owner.stop().await;
+    }
+
+    #[rstest::rstest]
+    #[case::one_pending(false, 1, 4, 5)]
+    #[case::unknown(true, 0, 3, 4)]
+    #[tokio::test]
+    async fn a_missing_predecessor_outbox_keeps_its_balance_until_restored(
+        #[case] uncounted: bool,
+        #[case] original: u64,
+        #[case] cancelled: u64,
+        #[case] replaced: u64,
+    ) {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let state = &fixture.state;
+        let prior = prepare_successor(&env, &owner, state, &fixture.peer);
+        prior.router().forward(forwarded_items(1, "beta.test", 1));
+        let exit = prior.handle().cancel_for_replacement();
+        prior.spawn(None);
+        if uncounted {
+            owner.wait().await;
+            edit_outbox(
+                &env,
+                &owner,
+                "ALTER TABLE pending_forwards RENAME TO displaced",
+            )
+            .await;
+        }
+        let old = Arc::clone(fixture.prepared.handle());
+        old.cancel();
+        fixture.prepared.spawn(Some(exit));
+        owner.wait().await;
+        assert_eq!(old.status().incomplete.unwrap().undelivered_count, original);
+        if uncounted {
+            edit_outbox(
+                &env,
+                &owner,
+                "ALTER TABLE displaced RENAME TO pending_forwards",
+            )
+            .await;
+        }
+        let path = env.folder().join(FORWARD_OUTBOX_FILE);
+        let displaced = env.folder().join("displaced.sqlite");
+        let (path, displaced) = owner
+            .blocking_threads()
+            .run(move || {
+                std::fs::rename(&path, &displaced).unwrap();
+                (path, displaced)
+            })
+            .await;
+
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let peer = deduplicating_owner(
+            "part-0",
+            Arc::clone(&exchanges),
+            Arc::clone(&fixture.reports),
+        );
+        let worker = prepare_successor(&env, &owner, state, &peer);
+        worker.router().forward(forwarded_items(3, "gamma.test", 1));
+        let stopped = Arc::clone(worker.handle());
+        stopped.cancel();
+        worker.spawn(Some(old.cancel_for_replacement()));
+        owner.wait().await;
+        let status = terminal_status(state, Arc::clone(&stopped)).await;
+        assert_eq!(
+            status["incomplete"]["undelivered_count"], cancelled,
+            "{status}"
+        );
+        assert_eq!(status["incomplete"]["reason"], "outbox_spill_failed");
+        assert_eq!(status["incomplete"]["domains_truncated"], true);
+        assert_eq!(status["settlement"]["count_unknown"], true);
+        assert_eq!(status["settlement"]["lost"]["outbox_spill_failed"], 3);
+
+        let retry = prepare_successor(&env, &owner, state, &peer);
+        retry.router().forward(forwarded_items(1, "delta.test", 1));
+        let exit = retry.handle().cancel_for_replacement();
+        retry.spawn(Some(stopped.cancel_for_replacement()));
+        owner.wait().await;
+        let idle = run_successor(&env, &owner, state, &peer, exit).await;
+        let status = terminal_status(state, Arc::clone(&idle)).await;
+        assert_eq!(
+            status["incomplete"]["undelivered_count"], replaced,
+            "{status}"
+        );
+        assert_eq!(status["settlement"]["count_unknown"], true);
+        assert!(exchanges.lock().is_empty());
+        owner
+            .blocking_threads()
+            .run(move || {
+                assert!(!path.try_exists().unwrap());
+                std::fs::rename(displaced, path).unwrap();
+            })
+            .await;
+        let restored =
+            run_successor(&env, &owner, state, &peer, idle.cancel_for_replacement()).await;
+        let status = terminal_status(state, restored).await;
+        assert_eq!(*exchanges.lock(), [(1, 1)]);
+        assert_eq!(status["incomplete"]["undelivered_count"], 4, "{status}");
+        assert!(status["settlement"].get("count_unknown").is_none());
         assert_eq!(recoverable_links(&env, &owner).await, 0);
         fixture.store_owner.stop().await;
     }

@@ -746,3 +746,83 @@ fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
         .unwrap();
     assert_eq!(pipe_out.exit, Some(4), "{pipe_out:?}");
 }
+
+/// Writes a project configuration that is no TOML in `env`'s folder, where
+/// its commands run.
+fn break_the_project(env: &TestEnv) {
+    std::fs::write(env.folder().join("goodfetch.toml"), "version = [").unwrap();
+}
+
+/// A project configuration that cannot be read never hides the refusal of a
+/// person-only command: under `--json`, `plugin add`, `plugin update` and
+/// `plugin remove` each refuse with `person_required` and exit `4`, naming
+/// their own operation.
+#[rstest]
+/// Covers: `story:7-20`, `command:plugin.add`
+#[case::add("add", reference(), "plugin.add")]
+/// Covers: `story:7-11`, `command:plugin.update`
+#[case::update("update", reference(), "plugin.update")]
+/// Covers: `story:7-15`, `command:plugin.remove`
+#[case::remove("remove", "kettle".to_owned(), "plugin.remove")]
+fn a_plugin_command_refuses_json_before_reading_the_project(
+    #[case] command: &str,
+    #[case] target: String,
+    #[case] operation: &str,
+) {
+    let env = TestEnv::new();
+    break_the_project(&env);
+
+    let output = cli(&env, COLLIE)
+        .args(["plugin", command, &target, "--json"])
+        .run()
+        .unwrap();
+
+    let failed: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(
+        (
+            output.exit,
+            &failed["error"]["code"],
+            &failed["error"]["operation"],
+        ),
+        (Some(4), &json!("person_required"), &json!(operation)),
+        "{output:?}"
+    );
+}
+
+/// At a terminal, a project configuration that cannot be read stops `plugin
+/// add`, `plugin update` and `plugin remove` with the same
+/// `setting_invalid` and exit `3`, before any question is asked.
+///
+/// Covers: `error:setting_invalid`, `exit:program`
+#[rstest]
+/// Covers: `command:plugin.add`
+#[case::add("add", reference())]
+/// Covers: `command:plugin.update`
+#[case::update("update", reference())]
+/// Covers: `command:plugin.remove`
+#[case::remove("remove", "kettle".to_owned())]
+fn a_plugin_command_at_a_terminal_stops_on_a_project_it_cannot_read(
+    #[case] command: &str,
+    #[case] target: String,
+) {
+    let env = TestEnv::new();
+    break_the_project(&env);
+
+    let output = pty(&env, COLLIE)
+        .args(["plugin", command, &target])
+        .spawn()
+        .unwrap()
+        .finish()
+        .unwrap();
+
+    let shown = output.stripped();
+    assert_eq!(
+        (
+            output.exit,
+            shown.contains("setting_invalid"),
+            shown.contains("[y/N]"),
+        ),
+        (Some(3), true, false),
+        "{shown}"
+    );
+}

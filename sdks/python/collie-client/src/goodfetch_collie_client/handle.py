@@ -125,7 +125,11 @@ class OpenedEvents(Protocol):
         payload: type[_Model],
         listener: Listener[_Model],
     ) -> Subscription:
-        """Registers `listener` for `event`, as `AsyncOpenedEvents.listen` does."""
+        """Registers `listener` for `event`, one of the value's own events.
+
+        As the engine names it, until the `Subscription` returned closes or the
+        call that opened the value ends.
+        """
         ...
 
 
@@ -333,17 +337,28 @@ class HandleHost(Protocol[_Id]):
 
     @property
     def loop(self) -> PrivateLoop:
-        """The private loop that drives this handle's async calls and Run copies."""
+        """The private loop that drives this handle's async calls and Run copies.
+
+        Internal compatibility property retained while in-flight callers in
+        `run.py` and `crawl_run.py` migrate to private loop access.
+        """
         ...
 
     def call(
         self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
     ) -> object:
-        """Sends one call and returns its result, as `AsyncHandleHost.call` does."""
+        """Sends one call and returns its result as the engine sent it.
+
+        `timeout_setting` names the setting the call's own `timeout` sets,
+        which bounds its wait for a place among the engine's calls in flight.
+        """
         ...
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
-        """Sends the raw call `operation`, as `AsyncHandleHost.raw` does."""
+        """Sends the raw call `operation` unless the value is closed (ADR 0099).
+
+        Its params and its result are the wire's JSON, unconverted.
+        """
         ...
 
     def child(self, id: _ChildId) -> HandleHost[_ChildId]:
@@ -353,7 +368,12 @@ class HandleHost(Protocol[_Id]):
     def close(self, operation: str, params: BaseModel) -> None:
         """Closes the handle through `operation`, its own `close` (ADR 0078).
 
-        Idempotent, as `AsyncHandleHost.close` is.
+        Idempotent: it is sent once, and nothing is sent for a handle already
+        closed, by its program or with the value that opened it. Every other
+        call on the handle, and on a handle it opened or built, then fails
+        with `closed`. A listener of the handle, or of one it opened or
+        built, that threw and that nothing raised yet is raised then, as
+        `listener_failed`, once the handle is closed (ADR 0081).
         """
         ...
 
@@ -366,7 +386,13 @@ class HandleHost(Protocol[_Id]):
         listener: Listener[Any],
         opens: Opens[Any, Any] | None = None,
     ) -> Subscription:
-        """Sends the listener's call, as `AsyncHandleHost.listen` does."""
+        """Sends the listener's call `operation`; `listener` gets `event`'s payloads.
+
+        The call is sent in the order the program called, with no await of
+        the program's: `on` is a plain method in both APIs (ADR 0081). With
+        `opens`, `event` opens a value whose own events the call also carries,
+        and `listener` gets that value in place of the payload.
+        """
         ...
 
     def listen_published(
@@ -378,5 +404,13 @@ class HandleHost(Protocol[_Id]):
         payload: type[_Model],
         listener: Listener[_Model],
     ) -> Subscription:
-        """Registers the listener, as `AsyncHandleHost.listen_published` does."""
+        """Registers `listener` for `event`, which the engine publishes (ADR 0081).
+
+        Such as `session.on`'s: the Connection's own Subscription is sent
+        first when none is in flight, then the call `operation`, which only
+        arms the listener in the engine and stays in flight until the
+        `Subscription` closes or the value goes. The listener gets each
+        `event` of the Connection's Subscription whose payload names the
+        handle by `param`, in the order the program called, as `listen`.
+        """
         ...

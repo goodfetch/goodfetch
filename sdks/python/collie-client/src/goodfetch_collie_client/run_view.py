@@ -339,7 +339,7 @@ class RunView:
         return self._key_value_store
 
     def progress(self) -> Sequence[RunProgress]:
-        """The Run's progress, read with `for`, as `AsyncRunView.progress` says.
+        """The Run's progress (`run.progress`, ADR 0102), read with `for`.
 
         Reads a Run's progress: what it does and why it waits. Without `after`,
         it answers at once; given `after`, the position of the value the reader
@@ -366,7 +366,7 @@ class RunView:
         return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
 
     def report(self) -> RunReport:
-        """Reads the Run's report, as `AsyncRunView.report` says.
+        """Reads the Run's report (`run.report`, ADR 0102).
 
         Reads a Run's report: at once for a Run that ended, and at its end for
         a live one, which the read never ends. A Run another engine works is
@@ -384,7 +384,7 @@ class RunView:
             raise closed_error("run.report") from None
 
     def trace(self) -> RunTrace | None:
-        """Reads the Run's trace copy, as `AsyncRunView.trace` says.
+        """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
 
         Reads a Run's trace copy as recorded so far, or null when the Run keeps
         no trace (ADRs 0102 and 0116). Returns only once the copy is whole,

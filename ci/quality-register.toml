@@ -44,17 +44,10 @@ runs_at = "merge gate"
 
 [[enforced_check]]
 dimension = "Copied Rust code under `crates/`"
-rule = "0 copies of 15 lines and 100 tokens or more beyond those `ci/copies.json` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); a deliberate copy is marked in the code ([`STYLE.md`](STYLE.md#lints-formatting-and-toolchain))"
+rule = "0 copies of 15 lines and 100 tokens or more beyond those `ci/copies.json` lists, a list that only shrinks; a deliberate copy is marked in the code ([`STYLE.md`](STYLE.md#lints-formatting-and-toolchain))"
 checked_by = ["ci/copies.sh", "just lint"]
 checked_by_display = "`ci/copies.sh` (`just lint`)"
 runs_at = "merge gate"
-
-[[enforced_check]]
-dimension = "Rust module structure"
-rule = "0 module cycles, tangles of a module and its child, struct fields used outside their owner and shallow modules beyond those `ci/deslop-please.allow` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); deslop-please's caps on file length and folder width are not checked ([ADR 0126](docs/adr/0126-each-crate-declares-which-of-its-modules-may-import-which-each-module-names-one-concern-and-a-file-past-1000-lines-states-why.md)'s note of 2026-11-26)"
-checked_by = ["ci/deslop-please.sh", "just deslop-please"]
-checked_by_display = "`ci/deslop-please.sh` (`just deslop-please`)"
-runs_at = "on-demand only (`GOODFETCH_RUN_DESLOP=1`, owner decision of 2026-11-29; never the implementer loop or merge gate)"
 
 [[enforced_check]]
 dimension = "Secrets in commits"

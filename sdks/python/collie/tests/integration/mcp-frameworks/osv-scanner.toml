@@ -1,0 +1,33 @@
+# OSV-Scanner advisory exceptions scoped solely to the isolated MCP framework
+# integration test environment (`sdks/python/collie/tests/integration/mcp-frameworks`),
+# which is never built or published. `ci/audit.sh` runs this lockfile in its
+# own OSV-Scanner invocation so none of these exceptions reach any workspace
+# or shipped package lockfile.
+#
+# Cross-OS wheel constraints (`pymupdf<2`, `lancedb<0.26`; #4091, #4194) hold
+# `crewai`/`crewai-tools` at 1.6.1, which pins `chromadb==1.1.1` (no upstream
+# fix) and `json-repair==0.25.2`. Agent decision, pending owner review.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-311"
+reason = "isolated test-only MCP framework env (never shipped); chromadb 1.1.1 has no upstream fix and is pinned by crewai"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3813"
+reason = "isolated test-only MCP framework env (never shipped); chromadb 1.1.1 has no upstream fix and is pinned by crewai"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3814"
+reason = "isolated test-only MCP framework env (never shipped); chromadb 1.1.1 has no upstream fix and is pinned by crewai"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3815"
+reason = "isolated test-only MCP framework env (never shipped); chromadb 1.1.1 has no upstream fix and is pinned by crewai"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3819"
+reason = "isolated test-only MCP framework env (never shipped); crewai-tools 1.6.1 held by pymupdf<2/lancedb<0.26 cross-OS wheel constraints (#4091/#4194)"
+
+[[IgnoredVulns]]
+id = "GHSA-xf7x-x43h-rpqh"
+reason = "isolated test-only MCP framework env (never shipped); json-repair 0.25.2 held by crewai 1.6.1 under cross-OS wheel constraints (#4091/#4194)"

@@ -12,8 +12,8 @@
 #     all`'s lint and runs the Quick suite's tests in its Pre-merge suite,
 #     only when the owner passes `--full`, whatever the change;
 #   - `just pre-merge quick`, the `T1` quick gate (skipping `t2-suite`, `20x`
-#     stress, and smoke journeys), when the owner passes `--quick`, whatever
-#     the change (mutually exclusive with `--full` and `--observe-t2`);
+#     stress, and smoke journeys), when the owner passes `--quick=<reason>`,
+#     whatever the change (mutually exclusive with `--full` and `--observe-t2`);
 #   - otherwise `just pre-merge docs` when `xtask affected` finds the change
 #     is documents alone (`gate=docs`), `just pre-merge quick` (`T1`) when no
 #     test reads the change (`gate=quick`), and `just pre-merge t2` (`T2`
@@ -44,7 +44,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--quick] [--observe-t2] [--no-resume]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--quick=<reason>] [--observe-t2] [--no-resume]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -56,21 +56,34 @@ number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
 # (advisory compatibility note recorded in the merge message; no hard cap is
-# enforced), `--full` (owner-only), `--quick` (owner-only T1 quick-gate
-# override), `--observe-t2` (T2 observation window ramp, 3-5 merges before
-# switching T2 to blocking default; D2), and `--no-resume` (bypass Level 1
-# sub-block cache & Level 2 per-test journal).
+# enforced), `--full` (owner-only), `--quick=<reason>` (owner-only T1
+# quick-gate override with mandatory reason recorded in the merge body),
+# `--observe-t2` (T2 observation window ramp, 3-5 merges before switching T2 to
+# blocking default; D2), and `--no-resume` (bypass Level 1 sub-block cache &
+# Level 2 per-test journal).
 options=("$@")
 cap=()
 full=""
 quick=""
+quick_reason=""
 observe_t2=""
 no_resume=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
-    --quick) quick=1 ;;
+    --quick=*)
+      quick_reason=${option#--quick=}
+      if [[ -z "${quick_reason//[[:space:]]/}" ]]; then
+        echo "error: --quick requires a non-empty reason (--quick=<reason>); $usage" >&2
+        exit 2
+      fi
+      quick=1
+      ;;
+    --quick)
+      echo "error: --quick requires a non-empty reason (--quick=<reason>); $usage" >&2
+      exit 2
+      ;;
     --observe-t2) observe_t2=1 ;;
     --no-resume) no_resume=1 ;;
     *)
@@ -885,9 +898,12 @@ read_pull_request() {
 # messages, floor-guard, and commit secret scans against the pull request head
 # before acquiring the exclusive merge worktree lock, so pushes that bypassed
 # local hooks fail immediately without stalling the merge queue. When the pull
-# request modifies `xtask/src/floor_guard/`, `floor-guard` is deferred from
-# `origin/main`'s pre-lock check to the merged gate worktree (where it still
-# runs unconditionally with the PR's updated rules).
+# request modifies floor-guard or ratchet checker sources
+# (`xtask/src/floor_guard.rs`, `xtask/src/floor_guard/`, `xtask/src/register.rs`,
+# `xtask/src/register/`, `xtask/src/known_failures.rs`, or
+# `xtask/src/quarantine.rs`), `floor-guard` is deferred from `origin/main`'s
+# pre-lock check to the merged gate worktree (where it still runs
+# unconditionally with the PR's updated rules).
 pre_lock_filter() {
   local check failed=() started_filter defer_floor_guard=false pre_lock_xtask=""
   local -a just_args=()
@@ -897,9 +913,15 @@ pre_lock_filter() {
   if [[ -n $pre_lock_xtask ]]; then
     just_args=(xtask_bin="$pre_lock_xtask")
   fi
-  if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
+  if [[ -n $(git diff --name-only "origin/$base...$head" -- \
+    xtask/src/floor_guard.rs \
+    xtask/src/floor_guard/ \
+    xtask/src/register.rs \
+    xtask/src/register/ \
+    xtask/src/known_failures.rs \
+    xtask/src/quarantine.rs) ]]; then
     defer_floor_guard=true
-    echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
+    echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies floor-guard source"
   fi
   for check in dco commit-messages floor-guard commit-leaks; do
     if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
@@ -1243,7 +1265,7 @@ if [[ -n $full ]]; then
   fi
 elif [[ -n $quick ]]; then
   gate=quick
-  ran="\`just pre-merge quick\` (the owner asked for it with \`--quick\`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
+  ran="\`just pre-merge quick\` (the owner asked for it with \`--quick\`, reason: $quick_reason; running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
 elif [[ $affected == docs ]]; then
   gate=docs
   ran="\`just pre-merge docs\` (the change is documents alone)"
@@ -1275,6 +1297,7 @@ set -m
 (
   trap 'exit 143' TERM
   cd "$worktree"
+  export GOODFETCH_GATE_FAIL_ON_SKIP=1
   sub_cursor=$phase_cursor
   # Before any build: whether the gate's checkout reuses the C and C++
   # objects other checkouts compiled (TESTING.md, Compiler cache); a gap
@@ -1334,6 +1357,15 @@ if ((status != 0)); then
   keep_failed_gate
   span_end 0
   exit "$status"
+fi
+if [[ -s "$worktree/target/skipped.txt" ]]; then
+  verdict_epoch=$phase_cursor
+  echo "error: refusing to merge #$number because target/skipped.txt is non-empty (BUG-11):" >&2
+  sed 's/^/  - /' "$worktree/target/skipped.txt" >&2
+  span_begin tail keep-failed-gate
+  keep_failed_gate
+  span_end 0
+  exit 1
 fi
 # Before merging, verify the signed verdict of `head` (ADR 0135): every unit
 # of every required step holds a signed green result on `head` or reused from

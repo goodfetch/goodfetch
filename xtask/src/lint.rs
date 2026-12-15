@@ -153,7 +153,13 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         skip_codegen: arguments.skip_codegen,
         skip_compat: arguments.skip_compat,
     };
-    let checks = table::checks_for_profile_scoped(arguments.profile, cargo_profile, &scope)?;
+    let has_chromium_patches = crate::chromium::has_surface_patches(&environment.root)?;
+    let checks = table::checks_for_profile_scoped(
+        arguments.profile,
+        cargo_profile,
+        &scope,
+        has_chromium_patches,
+    )?;
 
     if arguments.list || environment.steps_list {
         for check in &checks {
@@ -845,32 +851,48 @@ mod tests {
 
         let all = table::checks_for_profile(Profile::All, "test");
         // Verify exclusive target checks are properly classified.
-        for exclusive in [
+        let exclusive_checks = [
             "clippy",
             "clippy-excluded",
             "xtask-codegen",
             "xtask-compat",
             "xtask-docs-samples",
             "xtask-quarantine",
-            "xtask-chromium-surfaces",
-            "competitors-install",
-        ] {
+        ];
+        for exclusive in exclusive_checks {
             let entry = all
                 .iter()
                 .find(|c| c.name == exclusive)
                 .unwrap_or_else(|| panic!("missing check {exclusive}"));
             assert_eq!(entry.resource_class, ResourceClass::ExclusiveTarget);
         }
-        for cargo_dep in ["xtask-quarantine", "xtask-chromium-surfaces"] {
-            let entry = all
-                .iter()
-                .find(|c| c.name == cargo_dep)
-                .unwrap_or_else(|| panic!("missing check {cargo_dep}"));
-            assert!(
-                entry.after.iter().any(|dep| dep == "cargo-lock"),
-                "{cargo_dep} must depend on cargo-lock"
-            );
-        }
+        let quarantine = all
+            .iter()
+            .find(|c| c.name == "xtask-quarantine")
+            .expect("missing check xtask-quarantine");
+        assert!(
+            quarantine.after.iter().any(|dep| dep == "cargo-lock"),
+            "xtask-quarantine must depend on cargo-lock"
+        );
+        assert!(
+            !all.iter().any(|c| c.name == "competitors-install"),
+            "competitors-install must not run in routine lint"
+        );
+        let notices = all
+            .iter()
+            .find(|c| c.name == "xtask-notices")
+            .expect("missing check xtask-notices");
+        assert!(
+            notices.after.is_empty(),
+            "xtask-notices must not depend on competitors-install: {:?}",
+            notices.after
+        );
+        let child_cargo = all
+            .iter()
+            .find(|c| c.name == "xtask-child-cargo")
+            .expect("missing check xtask-child-cargo");
+        assert_eq!(child_cargo.resource_class, ResourceClass::ReadOnly);
+        assert_eq!(child_cargo.token_scope, TokenScope::Scrubbed);
 
         // Verify quarantine alone has QuarantineOnly token scope; zizmor is Scrubbed.
         let quarantine_scoped: Vec<&str> = all
@@ -1146,7 +1168,7 @@ mod tests {
             skip_codegen: true,
             skip_compat: true,
         };
-        let scoped = table::checks_for_profile_scoped(Profile::All, "test", &scope).unwrap();
+        let scoped = table::checks_for_profile_scoped(Profile::All, "test", &scope, false).unwrap();
         validate_table(&scoped).unwrap();
 
         let scoped_read_only: Vec<&str> = scoped
@@ -1176,17 +1198,14 @@ mod tests {
             );
         }
         // Unrelated ExclusiveTarget checks remain untouched.
-        for kept in [
-            "xtask-docs-samples",
-            "xtask-quarantine",
-            "xtask-chromium-surfaces",
-            "competitors-install",
-        ] {
-            assert!(
-                scoped.iter().any(|c| c.name == kept),
-                "{kept} must remain in scoped lint"
-            );
-        }
+        assert!(
+            scoped.iter().any(|c| c.name == "xtask-docs-samples"),
+            "xtask-docs-samples must remain in scoped lint"
+        );
+        assert!(
+            scoped.iter().any(|c| c.name == "xtask-quarantine"),
+            "xtask-quarantine must remain in scoped lint"
+        );
 
         // Skipping clippy removes clippy cleanly and validates.
         let skip_clippy_scope = LintScope {
@@ -1194,7 +1213,8 @@ mod tests {
             ..LintScope::default()
         };
         let without_clippy =
-            table::checks_for_profile_scoped(Profile::All, "test", &skip_clippy_scope).unwrap();
+            table::checks_for_profile_scoped(Profile::All, "test", &skip_clippy_scope, false)
+                .unwrap();
         validate_table(&without_clippy).unwrap();
         assert!(!without_clippy.iter().any(|c| c.name == "clippy"));
 
@@ -1218,10 +1238,44 @@ mod tests {
             },
         ] {
             assert!(
-                table::checks_for_profile_scoped(Profile::All, "test", &bad).is_err(),
+                table::checks_for_profile_scoped(Profile::All, "test", &bad, false).is_err(),
                 "expected invalid LintScope {bad:?} to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn chromium_surfaces_is_read_only_without_patches_and_exclusive_with_patches() {
+        let without =
+            table::checks_for_profile_scoped(Profile::All, "test", &LintScope::default(), false)
+                .unwrap();
+        validate_table(&without).unwrap();
+        let entry_without = without
+            .iter()
+            .find(|c| c.name == "xtask-chromium-surfaces")
+            .expect("xtask-chromium-surfaces present without patches");
+        assert_eq!(entry_without.resource_class, ResourceClass::ReadOnly);
+        assert_eq!(entry_without.after, Vec::<String>::new());
+
+        let with =
+            table::checks_for_profile_scoped(Profile::All, "test", &LintScope::default(), true)
+                .unwrap();
+        validate_table(&with).unwrap();
+        let entry_with = with
+            .iter()
+            .find(|c| c.name == "xtask-chromium-surfaces")
+            .expect("xtask-chromium-surfaces present with patches");
+        assert_eq!(entry_with.resource_class, ResourceClass::ExclusiveTarget);
+        assert_eq!(entry_with.after, vec!["cargo-lock"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!crate::chromium::has_surface_patches(dir.path()).unwrap());
+        let patches_dir = dir.path().join("chromium/patches/nested");
+        fs::create_dir_all(&patches_dir).unwrap();
+        fs::write(patches_dir.join("README.md"), b"not a patch\n").unwrap();
+        assert!(!crate::chromium::has_surface_patches(dir.path()).unwrap());
+        fs::write(patches_dir.join("0001-surface.patch"), b"diff --git\n").unwrap();
+        assert!(crate::chromium::has_surface_patches(dir.path()).unwrap());
     }
 
     #[cfg(unix)]
@@ -1261,7 +1315,7 @@ mod tests {
             ..LintScope::default()
         };
         let scoped_clippy: Vec<CheckSpec> =
-            table::checks_for_profile_scoped(Profile::All, "test", &scope)
+            table::checks_for_profile_scoped(Profile::All, "test", &scope, false)
                 .unwrap()
                 .into_iter()
                 .filter(|c| c.name == "cargo-lock" || c.name == "clippy")

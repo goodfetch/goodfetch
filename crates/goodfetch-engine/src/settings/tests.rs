@@ -4267,3 +4267,53 @@ fn collie_recipe_expose_crawl_key_returns_not_applicable_on_foxhound_engine() {
         })
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test creates a temporary group-store.sqlite fixture to exercise SettingsFiles::load"
+)]
+fn settings_files_load_reads_stored_group_member_via_cached_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let major_dir = home.per_major(&version);
+    std::fs::create_dir_all(&major_dir).unwrap();
+    std::fs::write(
+        major_dir.join(goodfetch_protocol::home::USER_CONFIGURATION_FILE),
+        "version = \"0.1\"\n\n[settings]\ntimeout.navigation = 10000\n\n[group_member.worker-a]\nbrowser.executable_path = \"/opt/worker-a/chromium\"\n",
+    )
+    .unwrap();
+
+    // Without group-store.sqlite, only the base user configuration applies.
+    let files = SettingsFiles::of(&home, &version);
+    let without_store = files.load(Product::Collie).unwrap();
+    assert_eq!(without_store.group_member.as_deref(), None);
+    let resolved_without = without_store.resolve(Product::Collie).unwrap();
+    assert_eq!(
+        resolved_without.get::<Duration>(&TIMEOUT_NAVIGATION),
+        Duration::from_millis(10_000)
+    );
+    assert_eq!(
+        resolved_without.get::<Option<&str>>(catalog_key("browser.executable_path")),
+        None
+    );
+
+    // With group-store.sqlite populated, SettingsFiles::load reads the member
+    // identity via prepare_cached and applies its [group_member.<name>] scope.
+    let store_path = major_dir.join(goodfetch_protocol::home::GROUP_STORE);
+    let conn = rusqlite::Connection::open(&store_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE identity (name TEXT NOT NULL); INSERT INTO identity (name) VALUES ('worker-a');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let with_store = files.load(Product::Collie).unwrap();
+    assert_eq!(with_store.group_member.as_deref(), Some("worker-a"));
+    let resolved_with = with_store.resolve(Product::Collie).unwrap();
+    assert_eq!(
+        resolved_with.get::<Option<&str>>(catalog_key("browser.executable_path")),
+        Some("/opt/worker-a/chromium")
+    );
+}

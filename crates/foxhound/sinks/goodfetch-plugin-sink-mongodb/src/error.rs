@@ -438,29 +438,26 @@ fn find_mongo_scheme(haystack: &str) -> Option<usize> {
 
 /// Decodes `%XX` sequences in a URL password so decoded copies echoed by the
 /// MongoDB driver are also redacted.
-// ADRs 0026 & 0033: first-party Sink processes are standalone executables
-// without a library dependency on `goodfetch-sink`.
-// jscpd:ignore-start
 fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
+    let mut out = Vec::with_capacity(input.len());
+    let mut rest = input.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let Some(([hi, lo], after)) = tail.split_first_chunk::<2>()
+            && let Some((a, b)) = char::from(*hi)
+                .to_digit(16)
+                .zip(char::from(*lo).to_digit(16))
+            && let Ok(decoded) = u8::try_from((a << 4) | b)
         {
-            out.push(val);
-            i += 3;
+            out.push(decoded);
+            rest = after;
             continue;
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(byte);
+        rest = tail;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-// jscpd:ignore-end
 
 /// Formats a safe error message for startup failures written to stderr.
 pub struct StartupError(pub String);

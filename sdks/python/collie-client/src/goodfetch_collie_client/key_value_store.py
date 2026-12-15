@@ -21,41 +21,40 @@ staged with it. TypeScript's `key-value-store.ts` is its twin.
 
 from __future__ import annotations
 
-import base64
-import json
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast, overload
 
-from pydantic import BaseModel
-
-from goodfetch_collie_client._framing import object_members
-from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.generated.errors import ValueInvalidError
+from goodfetch_collie_client._key_value_store_core import (
+    DELETE,
+    GET,
+    GET_BYTES,
+    KEYS,
+    SET,
+    SET_BYTES,
+    StoreCalls,
+    StoredBytes,
+    bytes_of,
+    existed,
+    key_of,
+    on_wire,
+    read_back,
+)
+from goodfetch_collie_client._key_value_store_core import (
+    KEY as KEY,
+)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
 )
-from goodfetch_collie_client.json_values import JSONValue, non_json
+from goodfetch_collie_client.json_values import JSONValue
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.schema import (
-    SchemaCodec,
-    SchemaRejectedError,
-    ValueNotJSONError,
-    schema_codec,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from pydantic import BaseModel
     from typing_extensions import TypeForm
 
-    from goodfetch_collie_client.generated.models import (
-        KeyValueStoreAttempt,
-        KeyValueStoreKeyParams,
-        KeyValueStoreSetBytesParams,
-        KeyValueStoreSetParams,
-        RunId,
-    )
+    from goodfetch_collie_client.generated.models import KeyValueStoreAttempt, RunId
     from goodfetch_collie_client.schema import JSONSchema
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
@@ -73,37 +72,6 @@ StoredValue: TypeAlias = (
     list[JSONValue] | dict[str, JSONValue] | str | bool | int | float
 )
 """What the store keeps: any JSON value but a top-level null. A nested null is kept."""
-
-GET = "key_value_store.get"
-"""The operation `get` sends."""
-
-SET = "key_value_store.set"
-"""The operation `set` sends."""
-
-GET_BYTES = "key_value_store.get_bytes"
-"""The operation `get_bytes` sends."""
-
-SET_BYTES = "key_value_store.set_bytes"
-"""The operation `set_bytes` sends."""
-
-DELETE = "key_value_store.delete"
-"""The operation `delete` sends."""
-
-KEYS = "key_value_store.keys"
-"""The operation `keys` sends."""
-
-KEY = "$/key"
-"""The notification that carries one of its keys."""
-
-
-@dataclass(frozen=True)
-class StoredBytes:
-    """Bytes a Key-value store keeps, with their content type."""
-
-    content: bytes
-    """The bytes."""
-    content_type: str
-    """Their content type, such as `image/png`."""
 
 
 class AsyncStoreHost(Protocol):
@@ -150,179 +118,6 @@ class StoreHost(Protocol):
         ...
 
 
-@dataclass(frozen=True)
-class _Calls:
-    """The params of a store's calls, which its two APIs send."""
-
-    run_id: RunId
-    """The Run whose store it is."""
-    attempt: KeyValueStoreAttempt | None
-    """The crawl attempt its handler's calls name; `None` for the program's Run."""
-
-    def key_params(self, key: str) -> KeyValueStoreKeyParams:
-        """What `get`, `get_bytes` and `delete` send for `key`."""
-        from goodfetch_collie_client.generated.models import KeyValueStoreKeyParams
-
-        return KeyValueStoreKeyParams.model_construct(None, **self._on(key))
-
-    def set_params(self, key: str, value: JSONValue) -> KeyValueStoreSetParams:
-        """What `set` sends for `key`."""
-        from goodfetch_collie_client.generated.models import KeyValueStoreSetParams
-
-        return KeyValueStoreSetParams.model_construct(
-            None, **self._on(key), value=value
-        )
-
-    def set_bytes_params(
-        self, key: str, content: bytes, content_type: str
-    ) -> KeyValueStoreSetBytesParams:
-        """What `set_bytes` sends for `key`."""
-        from goodfetch_collie_client.generated.models import (
-            KeyValueStoreContent,
-            KeyValueStoreSetBytesParams,
-        )
-
-        return KeyValueStoreSetBytesParams.model_construct(
-            None,
-            **self._on(key),
-            content=KeyValueStoreContent(base64.b64encode(content).decode("ascii")),
-            content_type=content_type,
-        )
-
-    def keys_params(self, prefix: str | None) -> dict[str, object]:
-        """What `keys` sends: its prefix, left out when `None`, and no attempt."""
-        params: dict[str, object] = {"run_id": self.run_id.root}
-        if prefix is not None:
-            params["prefix"] = prefix
-        return params
-
-    def _on(self, key: str) -> dict[str, Any]:
-        """The fields naming the Run, `key`, and the attempt when there is one."""
-        on = {} if self.attempt is None else {"attempt": self.attempt}
-        return {"run_id": self.run_id, "key": key, **on}
-
-
-def _key_of(method: str, params: object) -> str | None:
-    """The key a `$/key` notification carries; `None` for another notification."""
-    if method != KEY:
-        return None
-    members = object_members(params)
-    key = None if members is None else members.get("key")
-    return key if isinstance(key, str) else None
-
-
-def _on_wire(key: str, value: object, schema: object) -> JSONValue:
-    """`value` as `set` sends it for `key`: encoded by `schema`, or its own model.
-
-    Raises:
-        ValueInvalidError: It holds something that is not JSON, or its schema
-            would not parse its JSON back.
-        SchemaValidatorFailedError: A validator raised something other than a
-            rejection.
-    """
-    codec: SchemaCodec[Any] | None = None
-    if schema is not None:
-        codec = schema_codec(cast("TypeForm[Any]", schema))
-    elif isinstance(value, BaseModel):
-        codec = schema_codec(type(value))
-    if codec is None:
-        refused = non_json(value)
-        if refused is not None:
-            raise _not_json(key, ValueNotJSONError(refused))
-        return cast("JSONValue", value)
-    try:
-        return codec.encode(value)
-    except ValueNotJSONError as refused_value:
-        raise _not_json(key, refused_value) from None
-    except SchemaRejectedError as rejected:
-        raise _rejected(
-            key, "given", rejected, "Give a value the schema accepts."
-        ) from None
-
-
-def _read_back(key: str, result: object, schema: object) -> object:
-    """What `get` answers for `key`: its value, parsed by `schema` when one is given.
-
-    Raises:
-        ValueInvalidError: The schema rejects the stored value.
-        SchemaValidatorFailedError: A validator raised something other than a
-            rejection.
-    """
-    from goodfetch_collie_client.generated.models import KeyValueStoreValue
-
-    stored = cast("JSONValue", result_of(KeyValueStoreValue, result).value)
-    if schema is None or stored is None:
-        return stored
-    codec: SchemaCodec[object] = schema_codec(cast("TypeForm[object]", schema))
-    try:
-        return codec.decode(stored)
-    except SchemaRejectedError as rejected:
-        raise _rejected(
-            key,
-            "stored",
-            rejected,
-            "Read it with the schema it was stored under, or without one, and "
-            "store it again in the new shape.",
-        ) from None
-
-
-def _bytes_of(result: object) -> StoredBytes | None:
-    """What `get_bytes` answers: the key's bytes, or `None` when it is absent."""
-    from goodfetch_collie_client.generated.models import KeyValueStoreBytesValue
-
-    stored = result_of(KeyValueStoreBytesValue, result).bytes
-    if stored is None:
-        return None
-    return StoredBytes(base64.b64decode(stored.content.root), stored.content_type)
-
-
-def _existed(result: object) -> bool:
-    """What `delete` answers: whether the key existed."""
-    from goodfetch_collie_client.generated.models import KeyValueStoreDeleted
-
-    return result_of(KeyValueStoreDeleted, result).existed
-
-
-def _not_json(key: str, refused: ValueNotJSONError) -> ValueInvalidError:
-    """`value_invalid` for the value of `key` that is not JSON."""
-    return _refused(
-        f"The Key-value store refused the value of {_quoted(key)}: {refused}.",
-        key,
-        reason="value_not_json",
-        path=refused.path,
-        fix="Encode it as JSON first: a `str`, an `int`, a finite `float`, a `bool`, "
-        "`None`, a `list` or a `dict` with `str` keys, or give the schema that "
-        "encodes it.",
-    )
-
-
-def _rejected(
-    key: str, side: str, rejected: SchemaRejectedError, fix: str
-) -> ValueInvalidError:
-    """`value_invalid` for the value of `key` its schema rejected, on `side`."""
-    return _refused(
-        f"The schema rejected the value {side} for {_quoted(key)}: {rejected}.",
-        key,
-        reason="value_schema",
-        path=rejected.issues[0].path if rejected.issues else "",
-        fix=fix,
-    )
-
-
-def _refused(
-    message: str, key: str, *, reason: str, path: str, fix: str
-) -> ValueInvalidError:
-    return ValueInvalidError(
-        message,
-        fix=fix,
-        details={"key": key, "refused": "value", "reason": reason, "path": path},
-    )
-
-
-def _quoted(key: str) -> str:
-    return json.dumps(key, ensure_ascii=False)
-
-
 class AsyncKeyValueStore:
     """A Run's Key-value store, in the async API. A program never constructs one.
 
@@ -337,7 +132,7 @@ class AsyncKeyValueStore:
     ) -> None:
         """Takes its Run's host and, in a handler, the attempt its calls name."""
         self._host = host
-        self._calls = _Calls(host.id, attempt)
+        self._calls = StoreCalls(host.id, attempt)
 
     @overload
     async def get(self, key: str) -> JSONValue: ...
@@ -364,7 +159,7 @@ class AsyncKeyValueStore:
         """
         warn_entry(GET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         result = await self._host.call(GET, self._calls.key_params(key))
-        return cast("JSONValue | T", _read_back(key, result, schema))
+        return cast("JSONValue | T", read_back(key, result, schema))
 
     @overload
     async def set(self, key: str, value: StoredValue | BaseModel) -> None: ...
@@ -394,7 +189,7 @@ class AsyncKeyValueStore:
         rejects fails with `value_invalid`, naming its path, and nothing is sent.
         """
         warn_entry(SET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        stored = _on_wire(key, value, schema)
+        stored = on_wire(key, value, schema)
         await self._host.call(SET, self._calls.set_params(key, stored))
 
     async def get_bytes(self, key: str) -> StoredBytes | None:
@@ -408,7 +203,7 @@ class AsyncKeyValueStore:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry(GET_BYTES, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _bytes_of(await self._host.call(GET_BYTES, self._calls.key_params(key)))
+        return bytes_of(await self._host.call(GET_BYTES, self._calls.key_params(key)))
 
     async def set_bytes(self, key: str, content: bytes, content_type: str) -> None:
         """Commits `content`, of `content_type`, for `key`.
@@ -433,7 +228,7 @@ class AsyncKeyValueStore:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry(DELETE, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _existed(await self._host.call(DELETE, self._calls.key_params(key)))
+        return existed(await self._host.call(DELETE, self._calls.key_params(key)))
 
     def keys(self, *, prefix: str | None = None) -> AsyncSequence[str]:
         """The committed keys that start with `prefix`, every key when left out.
@@ -453,13 +248,16 @@ class AsyncKeyValueStore:
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
         warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return self._host.read(KEYS, self._calls.keys_params(prefix), _key_of)
+        return self._host.read(KEYS, self._calls.keys_params(prefix), key_of)
 
 
 class KeyValueStore:
     """A Run's Key-value store, in the sync API. A program never constructs one.
 
-    Its keys and its writes are those of `AsyncKeyValueStore`.
+    A key is 1 to 512 Unicode scalar values with no control character;
+    another fails with `value_invalid`, naming it. Through a crawl handler's
+    `ctx.run.key_value_store` a write is staged with the attempt; through the
+    program's own Run value it commits at once, whatever the attempt becomes.
     """
 
     def __init__(
@@ -467,7 +265,7 @@ class KeyValueStore:
     ) -> None:
         """Takes its Run's host and, in a handler, the attempt its calls name."""
         self._host = host
-        self._calls = _Calls(host.id, attempt)
+        self._calls = StoreCalls(host.id, attempt)
 
     @overload
     def get(self, key: str) -> JSONValue: ...
@@ -488,11 +286,13 @@ class KeyValueStore:
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
-        Given a schema, it answers the value as `AsyncKeyValueStore.get` does.
+        Given a schema, it answers the value as that schema parses it, and a
+        stored value the schema rejects fails with `value_invalid`, naming the
+        first issue's path.
         """
         warn_entry(GET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         result = self._host.call(GET, self._calls.key_params(key))
-        return cast("JSONValue | T", _read_back(key, result, schema))
+        return cast("JSONValue | T", read_back(key, result, schema))
 
     @overload
     def set(self, key: str, value: StoredValue | BaseModel) -> None: ...
@@ -516,10 +316,13 @@ class KeyValueStore:
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
-        Given a schema, `value` is stored as `AsyncKeyValueStore.set` stores it.
+        Given a schema, `value` is stored in the form the schema parses back; a
+        Pydantic model is stored by its own type without one. A value that is
+        not JSON (`float("nan")`, a `Decimal`, a tuple) or that the schema
+        rejects fails with `value_invalid`, naming its path, and nothing is sent.
         """
         warn_entry(SET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        stored = _on_wire(key, value, schema)
+        stored = on_wire(key, value, schema)
         self._host.call(SET, self._calls.set_params(key, stored))
 
     def get_bytes(self, key: str) -> StoredBytes | None:
@@ -533,7 +336,7 @@ class KeyValueStore:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry(GET_BYTES, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _bytes_of(self._host.call(GET_BYTES, self._calls.key_params(key)))
+        return bytes_of(self._host.call(GET_BYTES, self._calls.key_params(key)))
 
     def set_bytes(self, key: str, content: bytes, content_type: str) -> None:
         """Commits `content`, of `content_type`, for `key`.
@@ -558,7 +361,7 @@ class KeyValueStore:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry(DELETE, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _existed(self._host.call(DELETE, self._calls.key_params(key)))
+        return existed(self._host.call(DELETE, self._calls.key_params(key)))
 
     def keys(self, *, prefix: str | None = None) -> Sequence[str]:
         """The committed keys that start with `prefix`, every key when left out.
@@ -577,7 +380,7 @@ class KeyValueStore:
             ClosedError: The Run is closed.
         """
         warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return self._host.read(KEYS, self._calls.keys_params(prefix), _key_of)
+        return self._host.read(KEYS, self._calls.keys_params(prefix), key_of)
 
 
 class AsyncKeyValueStoreView:

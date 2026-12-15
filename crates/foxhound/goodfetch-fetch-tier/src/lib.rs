@@ -17,12 +17,12 @@
 //! Collie's executable (STYLE.md, reason 2).
 
 mod backend;
+#[doc(hidden)]
+pub mod bench_api;
 mod cached;
 mod canonical;
 mod chain;
 mod charset;
-// The tests of the pure modules a benchmark compiles in through `#[path]`
-// sit beside them, declared here, so the benchmark builds without them.
 #[cfg(test)]
 mod charset_tests;
 mod choice;

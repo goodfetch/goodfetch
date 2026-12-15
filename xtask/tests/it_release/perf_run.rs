@@ -435,66 +435,7 @@ printf '[{{"name":"collie-client","passed":true,"size":42000,"sizeLimit":83968}}
     (workspace, cargo)
 }
 
-#[test]
-fn perf_run_uses_node_path_for_size_limit_and_fails_closed_on_ceiling_breach() {
-    let (workspace, cargo) = setup_size_limit_workspace();
-
-    // 1. Passing size-limit uses NODE_PATH and creates zero node_modules symlinks in base worktree.
-    let passing = workspace.xtask_with_env(
-        &["perf", "run"],
-        &[
-            ("CARGO", cargo.as_os_str()),
-            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
-        ],
-    );
-    assert_eq!(passing.code, 0, "{}", passing.stderr);
-    assert!(
-        std::fs::symlink_metadata(workspace.path().join("target/perf-base-tree/node_modules"))
-            .is_err(),
-        "perf run must create zero node_modules symlinks in base worktree"
-    );
-
-    // 2. Pre-existing base size-limit ceiling breach must NOT poison a fix PR whose head passes.
-    let base_breaching = workspace.xtask_with_env(
-        &["perf", "run"],
-        &[
-            ("CARGO", cargo.as_os_str()),
-            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
-            ("TEST_BASE_BREACH", std::ffi::OsStr::new("1")),
-        ],
-    );
-    assert_eq!(
-        base_breaching.code, 0,
-        "base ceiling breach must not abort a fix PR whose head is within ceiling:\n{}",
-        base_breaching.stderr
-    );
-    assert_eq!(base_breaching.findings(), vec![]);
-
-    // 3. Head size-limit ceiling breach still cleans up reference tree, writes
-    //    perf-figures.json and summary, and fails closed via compare() findings.
-    workspace.write("target/perf/reference/Cargo.toml", b"");
-    let summary_path = workspace.path().join("target/junit/perf-summary.md");
-    let breaching = workspace.xtask_with_env(
-        &["perf", "run", "--summary", summary_path.to_str().unwrap()],
-        &[
-            ("CARGO", cargo.as_os_str()),
-            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
-            ("TEST_SIZE_BREACH", std::ffi::OsStr::new("1")),
-        ],
-    );
-    assert_ne!(
-        breaching.code, 0,
-        "perf run must fail closed when head size-limit breaches its ceiling"
-    );
-    assert!(
-        breaching
-            .findings()
-            .iter()
-            .any(|f| f.kind == "size-limit-ceiling" && f.subject.contains("collie-client")),
-        "expected size-limit-ceiling finding from compare():\nfindings={:?}\nstderr={}",
-        breaching.findings(),
-        breaching.stderr
-    );
+fn assert_size_limit_artifacts(workspace: &Workspace, summary_path: &std::path::Path) {
     assert!(
         !workspace.path().join("target/perf/reference").exists(),
         "head ceiling breach must still remove target/perf/reference worktree"
@@ -515,4 +456,100 @@ fn perf_run_uses_node_path_for_size_limit_and_fails_closed_on_ceiling_breach() {
             .is_err(),
         "perf run must create zero node_modules symlinks even when size-limit fails"
     );
+}
+
+#[test]
+fn perf_run_uses_node_path_for_size_limit_and_fails_closed_on_ceiling_breach() {
+    let (workspace, cargo) = setup_size_limit_workspace();
+
+    // 1. Passing size-limit uses NODE_PATH and creates zero node_modules symlinks in base worktree.
+    let passing = workspace.xtask_with_env(
+        &["perf", "run"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+        ],
+    );
+    assert_eq!(passing.code, 0, "{}", passing.stderr);
+    assert!(
+        std::fs::symlink_metadata(workspace.path().join("target/perf-base-tree/node_modules"))
+            .is_err(),
+        "perf run must create zero node_modules symlinks in base worktree"
+    );
+
+    // 2. Pre-existing base size-limit ceiling breach must NOT poison a fix PR whose head passes,
+    //    even under enforced gating.
+    let base_breaching = workspace.xtask_with_env(
+        &["perf", "run", "--gating", "enforced"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("TEST_BASE_BREACH", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_eq!(
+        base_breaching.code, 0,
+        "base ceiling breach must not abort a fix PR whose head is within ceiling:\n{}",
+        base_breaching.stderr
+    );
+    assert_eq!(base_breaching.findings(), vec![]);
+
+    // 3. Under default informational gating (ADR 0134 / X20), a head size-limit
+    //    ceiling breach is noted (not blocking) while cleaning up and writing artifacts.
+    workspace.write("target/perf/reference/Cargo.toml", b"");
+    let summary_path = workspace.path().join("target/junit/perf-summary.md");
+    let informational = workspace.xtask_with_env(
+        &["perf", "run", "--summary", summary_path.to_str().unwrap()],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("TEST_SIZE_BREACH", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_eq!(informational.code, 0, "{}", informational.stderr);
+    assert_eq!(informational.findings(), vec![]);
+    assert!(
+        informational
+            .notes()
+            .iter()
+            .any(|n| n.kind == "size-limit-ceiling" && n.subject.contains("collie-client")),
+        "expected size-limit-ceiling note:\nnotes={:?}\nstdout={}",
+        informational.notes(),
+        informational.stdout
+    );
+    assert_size_limit_artifacts(&workspace, &summary_path);
+
+    // 4. Under enforced gating, head size-limit ceiling breach cleans up, writes
+    //    artifacts, and fails closed via compare() findings.
+    workspace.write("target/perf/reference/Cargo.toml", b"");
+    let _ = std::fs::remove_file(&summary_path);
+    let breaching = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--gating",
+            "enforced",
+            "--summary",
+            summary_path.to_str().unwrap(),
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("TEST_SIZE_BREACH", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_ne!(
+        breaching.code, 0,
+        "enforced perf run must fail closed when head size-limit breaches its ceiling"
+    );
+    assert!(
+        breaching
+            .findings()
+            .iter()
+            .any(|f| f.kind == "size-limit-ceiling" && f.subject.contains("collie-client")),
+        "expected size-limit-ceiling finding from compare():\nfindings={:?}\nstderr={}",
+        breaching.findings(),
+        breaching.stderr
+    );
+    assert_size_limit_artifacts(&workspace, &summary_path);
 }

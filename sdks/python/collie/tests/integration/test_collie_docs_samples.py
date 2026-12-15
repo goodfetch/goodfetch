@@ -33,17 +33,18 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
 SAMPLES_FILTER = read_samples_filter_from_env()
-SAMPLES: list[DocsSample] = (
-    filter_samples(
-        select_samples(
-            read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
-        ),
-        SAMPLES_FILTER,
-    )
-    if MANIFEST_PATH.exists()
-    else []
+ALL_SAMPLES: list[DocsSample] = (
+    read_manifest(MANIFEST_PATH) if MANIFEST_PATH.exists() else []
 )
-if SAMPLES_FILTER is not None and not SAMPLES:
+SAMPLES: list[DocsSample] = filter_samples(
+    select_samples(ALL_SAMPLES, runner="pytest", product="collie", check="run"),
+    SAMPLES_FILTER,
+)
+STATIC_SAMPLES: list[DocsSample] = filter_samples(
+    select_samples(ALL_SAMPLES, runner="pytest", product="collie", check="static"),
+    SAMPLES_FILTER,
+)
+if SAMPLES_FILTER is not None and not SAMPLES and not STATIC_SAMPLES:
     msg = (
         "GOODFETCH_DOCS_SAMPLES_FILTER matched 0 Collie Python docs samples "
         f"(manifest={MANIFEST_PATH})"
@@ -168,4 +169,21 @@ def test_collie_python_docs_sample(
         cwd=REPO_ROOT,
         env=dict(env),
     )
+    executed_samples.add(f"{sample.page}:{sample.line}")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    STATIC_SAMPLES,
+    ids=[f"{entry.page}:{entry.line}" for entry in STATIC_SAMPLES],
+)
+def test_collie_python_docs_sample_static(
+    sample: DocsSample,
+    executed_samples: set[str],
+) -> None:
+    """Syntax-checks and lints one Collie Python `no_run` / static docs sample."""
+    assert sample.file is not None
+    source_path = MANIFEST_DIR / sample.file
+    compile(source_path.read_text(encoding="utf-8"), str(source_path), "exec")
+    lint_python_samples([source_path], cwd=REPO_ROOT)
     executed_samples.add(f"{sample.page}:{sample.line}")

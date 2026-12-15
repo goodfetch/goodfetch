@@ -160,6 +160,7 @@ fn check(root: &Path) -> Result<Outcome> {
     let commit = &baseline.commit;
     let mut entries: BTreeMap<String, Changes> = BTreeMap::new();
     let mut duplicates = BTreeSet::new();
+    let mut structural = Vec::new();
 
     for (product, path) in PROJECTIONS {
         let previous = previous_json(root, commit, path)?;
@@ -178,7 +179,7 @@ fn check(root: &Path) -> Result<Outcome> {
             .with_context(|| format!("reading {PUBLISHED_CATALOG}"))?;
         let current_published: Value = serde_json::from_slice(&current_bytes)
             .with_context(|| format!("parsing {PUBLISHED_CATALOG}"))?;
-        published_catalog::validate_current(&current_bytes, &current_published, &mut entries)?;
+        published_catalog::validate_current(&current_bytes, &current_published, &mut structural)?;
         if let Some(previous_published) = previous_published {
             let mut published_entries: BTreeMap<String, Changes> = BTreeMap::new();
             published_catalog::compare(
@@ -194,6 +195,7 @@ fn check(root: &Path) -> Result<Outcome> {
     }
 
     let mut outcome = baseline.verdict(|entry| !api_baseline::is_package_break(entry), &entries);
+    outcome.findings.extend(structural);
     outcome.findings.extend(duplicates.iter().map(|entry| {
         Finding::new(
             "duplicate-entry",

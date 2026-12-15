@@ -104,6 +104,7 @@ import {
   type Enqueued,
   type FetchTier,
   type FoxhoundOperationTypes,
+  type HookPageRef,
   type OutcomeKind,
   type OutcomesAfter,
   type RejectedRecord,
@@ -995,10 +996,11 @@ export class CrawlRun extends Run {
         return { context: ctx };
       }
       case "after_response": {
+        const pageRef = requireHookPage(request);
         const response = responseOf(
           this,
-          request.pageId ?? "",
-          "",
+          pageRef.pageId,
+          pageRef.sessionId,
           signal,
           request.response ?? {
             url: request.crawlRequest.url,
@@ -1026,7 +1028,8 @@ export class CrawlRun extends Run {
       case "before_navigation":
       case "after_navigation":
       case "page_ready": {
-        const page = pageOf(this, request.pageId ?? "", "", signal, lease);
+        const pageRef = requireHookPage(request);
+        const page = pageOf(this, pageRef.pageId, pageRef.sessionId, signal, lease);
         const ctx: PageHookContext = {
           request: crawlRequest,
           run,
@@ -1540,6 +1543,29 @@ function canonicalValue(value: unknown): unknown {
  * carries `stage`, `hook`, `label`, exception type/message/stack, and
  * `wrapped_code` (`null` for the program's own exception).
  */
+function requireHookPage(request: CrawlHookHandleParams): HookPageRef {
+  const page = request.page;
+  if (page === undefined || page === null) {
+    const stage = String(request.stage);
+    const message = `a \`${stage}\` Hook call carried no \`page\``;
+    throw new ProgramError(message, {
+      code: "hook_failed",
+      group: "program",
+      retryable: false,
+      details: {
+        stage,
+        hook: request.hook,
+        label: request.crawlRequest.label,
+        exception_type: "HookFailedError",
+        exception_message: message,
+        exception_stack: "",
+        wrapped_code: "invalid_params",
+      },
+    });
+  }
+  return page;
+}
+
 function hookFailed(stage: string, hook: string, label: string, thrown: unknown): ProgramError {
   const isNestedHookFailed = thrown instanceof GoodfetchError && thrown.code === "hook_failed";
   const innerWrapped =

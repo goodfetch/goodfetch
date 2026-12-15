@@ -1038,12 +1038,7 @@ impl ContinuousMaintenance {
 
     async fn prepare(&self, run: &CrawlRun) {
         if self.forget_after_ms.is_some() {
-            let _ = run
-                .state()
-                .write(|connection| {
-                    goodfetch_frontier::VisitedStore::new(connection).ensure_forget_indexes()
-                })
-                .await;
+            ensure_forget_indexes_logged(run.state(), run.identity().id()).await;
         }
     }
 
@@ -1059,10 +1054,7 @@ impl ContinuousMaintenance {
         if self.has_sinks
             && let Some(cutoff) = now.checked_sub(self.retention)
         {
-            let _ = run
-                .state()
-                .write(move |connection| goodfetch_dataset::prune_acknowledged(connection, cutoff))
-                .await;
+            prune_acknowledged_logged(run.state(), run.identity().id(), cutoff).await;
         }
         if let Some(forget_ms) = self.forget_after_ms {
             forget_stale_identities(run, state, forget_ms).await;
@@ -1070,12 +1062,74 @@ impl ContinuousMaintenance {
     }
 }
 
+async fn ensure_forget_indexes_logged(
+    run_state: &goodfetch_engine::run_state::RunState,
+    run_id: &goodfetch_protocol::run::RunId,
+) {
+    if let Err(error) = run_state
+        .write(|connection| {
+            goodfetch_frontier::VisitedStore::new(connection).ensure_forget_indexes()
+        })
+        .await
+    {
+        tracing::warn!(
+            %error,
+            run_id = %run_id,
+            "failed to create visited-identity forget indexes"
+        );
+    }
+}
+
+async fn prune_acknowledged_logged(
+    run_state: &goodfetch_engine::run_state::RunState,
+    run_id: &goodfetch_protocol::run::RunId,
+    cutoff: SystemTime,
+) {
+    if let Err(error) = run_state
+        .write(move |connection| goodfetch_dataset::prune_acknowledged(connection, cutoff))
+        .await
+    {
+        tracing::warn!(
+            %error,
+            run_id = %run_id,
+            "failed to prune acknowledged dataset records"
+        );
+    }
+}
+
+async fn stamp_unseen_logged(
+    run_state: &goodfetch_engine::run_state::RunState,
+    run_id: &goodfetch_protocol::run::RunId,
+    now_ms: u64,
+    phase: &'static str,
+) {
+    if let Err(error) = run_state
+        .write(move |connection| {
+            goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(now_ms)
+        })
+        .await
+    {
+        tracing::warn!(
+            %error,
+            run_id = %run_id,
+            phase,
+            "failed to stamp unseen visited identities"
+        );
+    }
+}
+
+/// Stamps unseen visited identities on `run`'s state, logging a structured
+/// warning if the persistence write fails (ADR 0139).
+async fn stamp_unseen_visits(run: &CrawlRun, phase: &'static str) {
+    stamp_unseen_logged(run.state(), run.identity().id(), now_ms_of(run), phase).await;
+}
+
 /// Stamps unseen visited identities and forgets any not seen within
 /// `forget_after_ms`, evicting them from in-memory caches as well (ADR 0139).
 async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_after_ms: u64) {
     let now_ms = now_ms_of(run);
     let cutoff_ms = now_ms.saturating_sub(forget_after_ms);
-    let Ok(forgotten) = run
+    let forgotten = match run
         .state()
         .write(move |connection| {
             let store = goodfetch_frontier::VisitedStore::new(connection);
@@ -1083,8 +1137,16 @@ async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_af
             store.forget_stale(cutoff_ms)
         })
         .await
-    else {
-        return;
+    {
+        Ok(forgotten) => forgotten,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                run_id = %run.identity().id(),
+                "failed to forget stale visited identities"
+            );
+            return;
+        }
     };
     if !forgotten.is_empty() {
         let (identities, work_items): (Vec<String>, Vec<String>) = forgotten.into_iter().unzip();
@@ -1723,13 +1785,7 @@ async fn answered(
         return false;
     };
     if is_seeding && state.forget_after_ms().is_some() {
-        let now_ms = now_ms_of(run);
-        let _ = run
-            .state()
-            .write(move |connection| {
-                goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(now_ms)
-            })
-            .await;
+        stamp_unseen_visits(run, "seeding").await;
     }
     for waiting in added {
         admission.enqueue(waiting);
@@ -1951,13 +2007,7 @@ async fn admit_forwarded_command(
         return false;
     };
     if state.forget_after_ms().is_some() {
-        let now_ms = now_ms_of(run);
-        let _ = run
-            .state()
-            .write(move |connection| {
-                goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(now_ms)
-            })
-            .await;
+        stamp_unseen_visits(run, "forwarded_seeds").await;
     }
     for waiting in added {
         admission.enqueue(waiting);
@@ -4892,5 +4942,123 @@ fn refused(reason: SkipReason) -> Unsuccessful {
 async fn release(run: &CrawlRun, state: &RunState) {
     if let Err(error) = state.release().await {
         tracing::warn!(%error, run_id = %run.identity().id(), "the crawl's leases were not released");
+    }
+}
+
+#[cfg(test)]
+mod maintenance_write_tests {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
+
+    use goodfetch_engine::run_state::{RunState as EngineRunState, RunStateOptions};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::TestEnv;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    use super::{ensure_forget_indexes_logged, prune_acknowledged_logged, stamp_unseen_logged};
+
+    #[derive(Clone, Default)]
+    struct WarningCapture {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only tracing subscriber captures warning messages"
+        )]
+        messages: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct MessageVisitor(String);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(self.0, "{}={value:?}", field.name());
+        }
+    }
+
+    impl Subscriber for WarningCapture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() <= Level::WARN {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.messages.lock().unwrap().push(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
+    }
+
+    #[test]
+    fn maintenance_write_failures_emit_structured_warnings_instead_of_silent_drop() {
+        let env = TestEnv::new();
+        let db_path = env.folder().join("run.sqlite");
+        let capture = WarningCapture::default();
+        let dispatch = tracing::Dispatch::new(capture.clone());
+        let run_id = RunId::parse("crawl-maint-warn").unwrap();
+
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            // Open a bare RunState with NO frontier/dataset tables so SQLite
+            // returns genuine persistence errors for all 3 maintenance writes.
+            let state =
+                EngineRunState::open(db_path, &RunStateOptions::default(), Vec::new(), 1, &owner)
+                    .await
+                    .unwrap();
+
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            ensure_forget_indexes_logged(&state, &run_id).await;
+            prune_acknowledged_logged(&state, &run_id, UNIX_EPOCH).await;
+            stamp_unseen_logged(&state, &run_id, 42, "seeding").await;
+            stamp_unseen_logged(&state, &run_id, 43, "forwarded_seeds").await;
+
+            drop(state);
+            owner.stop().await;
+        });
+
+        let messages = capture.messages.lock().unwrap();
+        assert!(
+            messages.iter().any(
+                |m| m.contains("failed to create visited-identity forget indexes")
+                    && m.contains("crawl-maint-warn")
+            ),
+            "expected forget-index warning, got: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(
+                |m| m.contains("failed to prune acknowledged dataset records")
+                    && m.contains("crawl-maint-warn")
+            ),
+            "expected prune warning, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("failed to stamp unseen visited identities")
+                    && m.contains("seeding")),
+            "expected seeding stamp_unseen warning, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("failed to stamp unseen visited identities")
+                    && m.contains("forwarded_seeds")),
+            "expected forwarded_seeds stamp_unseen warning, got: {messages:?}"
+        );
     }
 }

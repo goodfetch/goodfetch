@@ -632,24 +632,14 @@ echo "cargo $*" >>"{calls}"
     folder
 }
 
-/// The hook's static steps for a push of `head` to `spec/<n>`: the floor
-/// guard and the scan for secrets over what the push adds to `origin/main`,
-/// then the fast `xtask` static checks (`modules`, `dependency-direction`,
-/// `received-requests`, `mask-writers`, `interrupted-locks`, `wording`,
-/// `register check`, `no-retry`, and `test-tiers`).
-fn spec_static_steps(head: &str) -> [String; 11] {
+/// The hook's static steps for a push of `head` to a non-`main` PR branch:
+/// the floor guard and the scan for secrets over what the push adds to
+/// `origin/main`, then the consolidated `xtask pre-push-static` invocation.
+fn spec_static_steps(head: &str) -> [String; 3] {
     [
         format!("floor-guard origin/main {head} base=unset"),
         format!("commit-leaks  {head} base=unset"),
-        "cargo run --quiet --bin xtask -- modules".to_owned(),
-        "cargo run --quiet --bin xtask -- dependency-direction".to_owned(),
-        "cargo run --quiet --bin xtask -- received-requests".to_owned(),
-        "cargo run --quiet --bin xtask -- mask-writers".to_owned(),
-        "cargo run --quiet --bin xtask -- interrupted-locks".to_owned(),
-        "cargo run --quiet --bin xtask -- wording".to_owned(),
-        "cargo run --quiet --bin xtask -- register check".to_owned(),
-        "cargo run --quiet --bin xtask -- no-retry".to_owned(),
-        "cargo run --quiet --bin xtask -- test-tiers --rust-only".to_owned(),
+        "cargo run --quiet --bin xtask -- pre-push-static".to_owned(),
     ]
 }
 
@@ -903,11 +893,7 @@ fn a_push_to_a_pr_branch_checks_its_commits_and_static_steps_and_runs_no_quick(
 #[rstest]
 #[case::the_floor_guard("floor-guard")]
 #[case::a_secret("commit-leaks")]
-#[case::the_module_check("modules")]
-#[case::the_dependency_direction_check("dependency-direction")]
-#[case::the_received_requests_check("received-requests")]
-#[case::the_mask_writers_check("mask-writers")]
-#[case::the_test_tiers_check("test-tiers")]
+#[case::the_static_checks("pre-push-static")]
 fn a_push_to_a_spec_branch_whose_static_step_fails_is_refused(#[case] failing: &str) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in_failing(&workspace, Some(failing));
@@ -961,10 +947,9 @@ echo "$* base=${{GOODFETCH_QUICK_BASE-unset}}" >>"{calls}"
 }
 
 #[test]
-fn a_relay_push_on_a_pr_branch_keeps_fast_checks_and_skips_only_heavy_drift_and_xtask_tests() {
+fn a_drift_push_on_a_pr_branch_keeps_fast_checks_and_skips_heavy_drift_and_xtask_tests() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = drift_hook_stand_in(&workspace);
-    let calls_path = stand_in.join("calls");
 
     let (first, _) = two_commits(&workspace);
     // Touch a file inside `drift_paths` (without matching `copies_paths`).
@@ -972,126 +957,157 @@ fn a_relay_push_on_a_pr_branch_keeps_fast_checks_and_skips_only_heavy_drift_and_
     let head = workspace.commit_all();
     let refs = format!("refs/heads/ticket {head} refs/heads/spec/607 {first}\n");
 
-    // 1. Default (without GOODFETCH_RELAY_PUSH): runs heavy compat, clients, and `just test quick xtask`.
-    let normal = pre_push(&workspace, &stand_in, &refs);
-    assert_eq!(normal.code, Some(0), "{}{}", normal.stdout, normal.stderr);
-    for expected in [
-        "cargo run --quiet --bin xtask -- dependency-direction",
-        "cargo run --quiet --bin xtask -- compat check",
-        "cargo run --quiet --bin xtask -- clients check",
-    ] {
-        assert!(
-            normal.calls.iter().any(|c| c == expected),
-            "default push must run `{expected}`: {:?}",
-            normal.calls
-        );
-    }
-    assert!(
-        normal
-            .calls
-            .iter()
-            .any(|c| c.starts_with("test quick xtask ")),
-        "{:?}",
-        normal.calls
-    );
-
-    // 2. Opt-in relay push (`GOODFETCH_RELAY_PUSH=1`): keeps all commit/static/fast-drift checks,
-    //    skips ONLY heavy `xtask-compat`, `xtask-clients`, and `just test quick xtask`.
-    std::fs::remove_file(&calls_path).unwrap();
-    let relay = pre_push_with_env(
-        &workspace,
-        &stand_in,
-        &refs,
-        &[("GOODFETCH_RELAY_PUSH", "1")],
-    );
-    assert_eq!(relay.code, Some(0), "{}{}", relay.stdout, relay.stderr);
-    for required in [
+    let run = pre_push(&workspace, &stand_in, &refs);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let required = [
         format!("dco  {head} base=unset"),
         format!("commit-messages  {head} base=unset"),
         format!("floor-guard origin/main {head} base=unset"),
         format!("commit-leaks  {head} base=unset"),
-        "cargo run --quiet --bin xtask -- modules".to_owned(),
-        "cargo run --quiet --bin xtask -- dependency-direction".to_owned(),
+        "cargo run --quiet --bin xtask -- pre-push-static".to_owned(),
         "cargo run --quiet --bin xtask -- codegen --check".to_owned(),
         "cargo run --quiet --bin xtask -- api-check".to_owned(),
         "cargo run --quiet --bin xtask -- containment".to_owned(),
-    ] {
+    ];
+    for step in required {
         assert!(
-            relay.calls.contains(&required),
-            "relay push must still run `{required}`: {:?}",
-            relay.calls
+            run.calls.contains(&step),
+            "routine PR drift push must run `{step}`: {:?}",
+            run.calls
         );
     }
-    for skipped in [
+    let skipped = [
         "cargo run --quiet --bin xtask -- compat check",
         "cargo run --quiet --bin xtask -- clients check",
-    ] {
+    ];
+    for step in skipped {
         assert!(
-            !relay.calls.iter().any(|c| c == skipped),
-            "relay push must skip heavy `{skipped}`: {:?}",
-            relay.calls
+            !run.calls.iter().any(|c| c == step),
+            "routine PR drift push must skip heavy `{step}`: {:?}",
+            run.calls
         );
     }
     assert!(
-        !relay
-            .calls
-            .iter()
-            .any(|c| c.starts_with("test quick xtask ")),
-        "relay push must skip heavy `just test quick xtask`: {:?}",
-        relay.calls
-    );
-    assert!(
-        relay.stdout.contains("GOODFETCH_RELAY_PUSH=1"),
-        "{}",
-        relay.stdout
+        !run.calls.iter().any(|c| c.starts_with("test quick xtask ")),
+        "routine PR drift push must skip heavy `just test quick xtask`: {:?}",
+        run.calls
     );
 }
 
 #[test]
-fn a_relay_push_targeting_main_or_with_invalid_value_is_refused_fail_closed() {
+fn a_pr_push_touching_only_underscore_tests_rs_skips_copies_check() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in(&workspace);
-    let (first, head) = two_commits(&workspace);
+    let copies_marker = stand_in.join("copies-ran");
+    workspace.write(
+        "ci/copies.sh",
+        format!("#!/bin/sh\necho ran >>\"{}\"\n", copies_marker.display()).as_bytes(),
+    );
+    std::fs::set_permissions(
+        workspace.path().join("ci/copies.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let pnpm = stand_in.join("pnpm");
+    std::fs::write(&pnpm, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let on_main = pre_push_with_env(
-        &workspace,
-        &stand_in,
-        &format!("refs/heads/main {head} refs/heads/main {first}\n"),
-        &[("GOODFETCH_RELAY_PUSH", "1")],
+    let (first, _) = two_commits(&workspace);
+    workspace.write(
+        "crates/goodfetch-engine/src/foo_tests.rs",
+        b"#[test]\nfn unit_only() {}\n",
     );
-    assert_eq!(
-        on_main.code,
-        Some(1),
-        "{}{}",
-        on_main.stdout,
-        on_main.stderr
+    workspace.write(
+        "goodfetch-bench/src/bar_tests.rs",
+        b"#[test]\nfn bench_unit_only() {}\n",
     );
-    assert!(
-        on_main.stderr.contains("GOODFETCH_RELAY_PUSH=1") && on_main.stderr.contains("main"),
-        "{}",
-        on_main.stderr
-    );
-    assert!(on_main.calls.is_empty(), "{:?}", on_main.calls);
+    let head = workspace.commit_all();
 
-    let invalid = pre_push_with_env(
+    let run = pre_push(
         &workspace,
         &stand_in,
         &format!("refs/heads/ticket {head} refs/heads/spec/607 {first}\n"),
-        &[("GOODFETCH_RELAY_PUSH", "yes")],
     );
-    assert_eq!(
-        invalid.code,
-        Some(1),
-        "{}{}",
-        invalid.stdout,
-        invalid.stderr
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        !copies_marker.exists(),
+        "ci/copies.sh must not run when only *_tests.rs changed"
+    );
+}
+
+#[test]
+fn pre_commit_hook_formats_only_staged_files_and_exits_fast_when_none() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let calls_path = stand_in.join("calls");
+    let tools = ["rustfmt", "pnpm", "uv"];
+    for tool in tools {
+        let p = stand_in.join(tool);
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"{tool} $*\" >>\"{}\"\nexit 0\n",
+                calls_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.githooks/pre-commit");
+    workspace.git(&["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(workspace.path().join(".gitignore"), "/stand-in/\n").unwrap();
+
+    // 1. No staged formatted files -> exits 0 without calling any formatter.
+    workspace.write("notes.txt", b"hello\n");
+    workspace.write("unstaged.rs", b"fn unstaged() {}\n");
+    workspace.git(&["add", "notes.txt"]);
+    let out = workspace
+        .command(&script)
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        invalid.stderr.contains("GOODFETCH_RELAY_PUSH"),
-        "{}",
-        invalid.stderr
+        !calls_path.exists(),
+        "no formatter should run on .txt alone"
     );
-    assert!(invalid.calls.is_empty(), "{:?}", invalid.calls);
+
+    // 2. Stage one .rs, one .ts, and one .py -> each formatter checks only its staged file.
+    workspace.write("crates/a/src/lib.rs", b"pub fn a() {}\n");
+    workspace.write("sdks/a/index.ts", b"export const a = 1;\n");
+    workspace.write("sdks/a/mod.py", b"x = 1\n");
+    workspace.git(&[
+        "add",
+        "crates/a/src/lib.rs",
+        "sdks/a/index.ts",
+        "sdks/a/mod.py",
+    ]);
+    let out = workspace
+        .command(&script)
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = std::fs::read_to_string(&calls_path).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "rustfmt --edition 2024 --check crates/a/src/lib.rs",
+            "pnpm exec oxfmt --check --no-error-on-unmatched-pattern sdks/a/index.ts",
+            "uv run ruff format --check sdks/a/mod.py",
+        ]
+    );
 }
 
 /// The checkout static checks read the checkout, so a push to `spec/<n>` of
@@ -1140,31 +1156,16 @@ fn a_push_of_a_spec_branch_and_another_runs_quick_for_the_other() {
     assert_eq!(run.calls, calls);
 }
 
-/// A push of a batch's branch with an open pull request to `main`, while the
-/// pull-request workflow is active, judges its commits and runs no static
-/// steps or `just quick`: the hosted run the push starts runs the Quick suite
-/// (ADR 0135's amendment of 2026-11-22). Without the pull request, with the
-/// workflow off, or when GitHub cannot say, it falls back to the non-`main`
-/// static-only path (still without `just quick`).
-#[rstest]
-#[case::served("1", "active", false)]
-#[case::without_a_pull_request("0", "active", true)]
-#[case::with_the_workflow_off("1", "disabled_manually", true)]
-#[case::when_github_cannot_say("", "", true)]
-fn a_push_of_a_branch_the_hosted_tier_serves_judges_its_commits_alone(
-    #[case] open: &str,
-    #[case] state: &str,
-    #[case] static_steps: bool,
-) {
+/// A push of a `batch/*` branch takes the normal non-`main` static-only path
+/// without querying GitHub's API (`served()` was dropped as dead code).
+#[test]
+fn a_push_of_a_batch_branch_takes_the_static_only_path_without_calling_gh() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in(&workspace);
+    let asked_path = stand_in.join("gh-calls");
     let gh = format!(
-        "#!/bin/sh\necho \"$*\" >>\"{asked}\"\n\
-         case \"$1 $2\" in\n\
-           'pr list') [ -n '{open}' ] || exit 1; echo '{open}' ;;\n\
-           'api repos/{{owner}}/{{repo}}/actions/workflows/pull-request.yml') [ -n '{state}' ] || exit 1; echo '{state}' ;;\n\
-         esac\n",
-        asked = stand_in.join("gh-calls").display(),
+        "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 1\n",
+        asked_path.display()
     );
     let path = stand_in.join("gh");
     std::fs::write(&path, gh).unwrap();
@@ -1180,23 +1181,11 @@ fn a_push_of_a_branch_the_hosted_tier_serves_judges_its_commits_alone(
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let mut calls = commit_checks(&head).to_vec();
-    if static_steps {
-        calls.extend(spec_static_steps(&head));
-    }
+    calls.extend(spec_static_steps(&head));
     assert_eq!(run.calls, calls);
-    let asked = std::fs::read_to_string(stand_in.join("gh-calls")).unwrap();
     assert!(
-        asked.starts_with(&format!(
-            "pr list --head {branch} --base main --state open --json number --jq length\n"
-        )),
-        "{asked}"
-    );
-    assert_eq!(
-        run.stdout
-            .contains("the hosted tier serves, so its hosted run runs the Quick suite"),
-        !static_steps,
-        "{}",
-        run.stdout
+        !asked_path.exists(),
+        "pre-push must not call gh API for batch/* branches"
     );
 }
 

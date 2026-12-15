@@ -34,6 +34,7 @@ mod regenerate;
 mod surfaces;
 
 pub(crate) use gate::is_test_input;
+pub(crate) use surfaces::has_patches as has_surface_patches;
 
 /// Writes a single-testcase JUnit XML report under the `chromium-build` tier.
 fn write_junit(path: &Path, name: &str, failure: Option<&str>) -> Result<()> {

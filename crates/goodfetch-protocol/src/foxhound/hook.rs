@@ -23,7 +23,7 @@ use crate::foxhound::record::{PushedRecord, RecordData};
 use crate::hook::ReportedHookStage;
 use crate::open_value::UnknownValue;
 use crate::page::request::SecretHeader;
-use crate::page::{PageId, PageResponse};
+use crate::page::{PageId, PageResponse, SessionId};
 use crate::run::RunId;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -150,6 +150,23 @@ pub struct CrawlHookDeclaration {
     pub datasets: Option<Vec<String>>,
 }
 
+/// The page and owning Session passed to a Hook call that operates on a
+/// page (`after_response`, `before_navigation`, `after_navigation`, and
+/// `page_ready`; ADR 0104).
+///
+/// Pairing `page_id` and `session_id` in one struct keeps a page reference
+/// from reaching a Hook without its Session so `page.session()` always names
+/// the real Session without an extra RPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HookPageRef {
+    /// Collie's page ID for this attempt.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: PageId,
+    /// The Session that owns the page.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+}
+
 /// What `crawl_hook.handle` gives the program: one call of one Hook, for
 /// one attempt of a work item, under its lease.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -197,11 +214,12 @@ pub struct CrawlHookHandleParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub response: Option<PageResponse>,
-    /// At `before_navigation`, `after_navigation` and `page_ready`, Collie's
-    /// page ID for this attempt (ADR 0104).
+    /// At `after_response`, `before_navigation`, `after_navigation` and
+    /// `page_ready`, Collie's page and owning Session for this attempt
+    /// (ADR 0104).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub page_id: Option<PageId>,
+    pub page: Option<HookPageRef>,
 }
 
 /// How a Hook ended the work with a non-returning call in place of returning

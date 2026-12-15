@@ -4,7 +4,7 @@
 //! to green, never a determined author, and a shape it cannot read is left to
 //! `code-review`, which also checks the Floor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 
@@ -13,6 +13,7 @@ use regex::Regex;
 
 use super::diff::{FileChange, Line};
 use crate::check::Finding;
+use crate::runners::Runner;
 
 /// How many lines an attribute or an empty catch may span.
 const LOOK_AHEAD: usize = 12;
@@ -345,6 +346,67 @@ fn tests_in(language: Language, contents: &str) -> BTreeSet<String> {
         }
     }
     names
+}
+
+/// Extracts the leaf test name from a runner's normalized test ID so
+/// `floor_guard` and `stress::deleted` share identical cross-file/cross-module
+/// move cancellation semantics.
+///
+/// - Nextest: preserves `<fn>::<case_*>` when the leaf is an rstest case, or
+///   takes the final `::` segment after stripping the binary prefix.
+/// - Pytest: takes the final `::` segment (the test function name).
+/// - Vitest / Playwright: takes the final ` > ` segment (the test title).
+pub(crate) fn runner_test_leaf_name(runner: Runner, matched_id: &str) -> &str {
+    match runner {
+        Runner::Nextest => {
+            let path = matched_id
+                .split_once(' ')
+                .map_or(matched_id, |(_, rest)| rest);
+            let mut segments = path.rsplit("::");
+            let Some(last) = segments.next() else {
+                return path;
+            };
+            if last.starts_with("case_")
+                && let Some(func) = segments.next()
+            {
+                let start = path.len() - func.len() - 2 - last.len();
+                return &path[start..];
+            }
+            last
+        }
+        Runner::Pytest => matched_id.rsplit("::").next().unwrap_or(matched_id),
+        Runner::Vitest | Runner::Playwright => {
+            matched_id.rsplit(" > ").next().unwrap_or(matched_id)
+        }
+    }
+}
+
+/// Filters `removed` test IDs against `added` test IDs using 1-for-1 multiset
+/// cancellation on `runner_test_leaf_name`: a test moved to another file or
+/// module with the same leaf name cancels out once, while a rename or a
+/// 2-to-1 collapse stays flagged as deleted.
+pub(crate) fn filter_unmoved_deleted<T>(
+    runner: Runner,
+    removed: Vec<(&T, String)>,
+    added_matched_names: impl IntoIterator<Item = String>,
+) -> Vec<&T> {
+    let mut added_leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for added in added_matched_names {
+        let leaf = runner_test_leaf_name(runner, &added).to_owned();
+        *added_leaf_counts.entry(leaf).or_default() += 1;
+    }
+    let mut deleted = Vec::new();
+    for (test, matched) in removed {
+        let leaf = runner_test_leaf_name(runner, &matched);
+        if let Some(count) = added_leaf_counts.get_mut(leaf)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        deleted.push(test);
+    }
+    deleted
 }
 
 /// Every lowered line of the change. `contents` reads a file at the merge base

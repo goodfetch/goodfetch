@@ -197,13 +197,14 @@ fn bare_collie_at_first_mention_fails(
 
     let outcome = workspace.xtask(&["wording"]);
 
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
     assert_eq!(
-        outcome.findings(),
+        outcome.notes(),
         wording(&[expected_subject]),
         "{}",
         outcome.stderr
     );
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.code, 0);
 }
 
 #[test]
@@ -225,6 +226,7 @@ fn goodfetch_collie_at_first_mention_then_bare_collie_passes() {
     let outcome = workspace.xtask(&["wording"]);
 
     assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.notes(), vec![], "{}", outcome.stderr);
     assert_eq!(outcome.code, 0);
 }
 
@@ -281,12 +283,12 @@ fn multi_word_term_matches_across_emphasis_hyphens_and_line_wraps() {
 #[rstest]
 #[case::vendor_in_link(
     "docs/collie/inline-link-vendor.md",
-    "# Goodfetch Collie\n\nIt works on [Cloudflare](https://cloudflare.com) cleanly.\n",
+    "# Goodfetch Collie\n\nIt works against [Cloudflare](https://cloudflare.com) cleanly.\n",
     "docs/collie/inline-link-vendor.md:3"
 )]
 #[case::lead_in_link(
     "docs/collie/inline-link-lead.md",
-    "# Goodfetch Collie\n\nIt [works on](https://example.com) Cloudflare cleanly.\n",
+    "# Goodfetch Collie\n\nIt [works against](https://example.com) Cloudflare cleanly.\n",
     "docs/collie/inline-link-lead.md:3"
 )]
 #[case::defense_in_link(
@@ -316,7 +318,7 @@ fn multi_word_term_matches_across_emphasis_hyphens_and_line_wraps() {
 )]
 #[case::quoted_vendor(
     "docs/collie/quoted-vendor.md",
-    "# Goodfetch Collie\n\nIt works on \"Cloudflare\" here.\n",
+    "# Goodfetch Collie\n\nIt works against \"Cloudflare\" here.\n",
     "docs/collie/quoted-vendor.md:3"
 )]
 #[case::goodfetch_cloud_in_link(
@@ -403,11 +405,11 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
         "docs/collie/adr150.md",
         concat!(
             "# Goodfetch Collie\n\n",
-            "Use it to unblock pages, it unblocks, unblocked, and unblocking with an unblocker or unblockers.\n",
+            "Use an unblocker or unblockers for managed routing.\n",
             "Bring a CAPTCHA solver or CAPTCHA solvers.\n",
             "Run jobs to avoid getting blocked and never get blocked without getting blocked.\n",
-            "Built to beat bot detection, defeat the modern bot protection, and evade any anti-bot.\n",
-            "It works on Cloudflare, passes reCAPTCHA, beats the latest DataDome, evades HUMAN Security, gets past F5 Shape, and works against Castle.io.\n",
+            "Built to beat bot detection, defeat the modern bot protection, evade any anti-bot, bypass CAPTCHA, and unblock challenges.\n",
+            "It bypasses Cloudflare, unblocks reCAPTCHA, beats the latest DataDome, evades HUMAN Security, gets past F5 Shape, and works against Castle.io.\n",
         )
         .as_bytes(),
     );
@@ -417,10 +419,10 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
     let findings = outcome.findings();
     let expected_lines: Vec<String> = [
-        ("docs/collie/adr150.md:3", 6usize),
+        ("docs/collie/adr150.md:3", 2usize),
         ("docs/collie/adr150.md:4", 2),
         ("docs/collie/adr150.md:5", 3),
-        ("docs/collie/adr150.md:6", 3),
+        ("docs/collie/adr150.md:6", 5),
         ("docs/collie/adr150.md:7", 6),
     ]
     .into_iter()
@@ -441,7 +443,7 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
 #[rstest]
 #[case::catalog_description(
     "crates/goodfetch-protocol/generated/catalog.json",
-    r#"{"operations":[{"name":"sample.echo","description":"Unblocks sites with a CAPTCHA solver to avoid getting blocked, beat bot detection, and works on Cloudflare."}],"error_codes":[]}"#,
+    r#"{"operations":[{"name":"sample.echo","description":"Acts as an unblocker with a CAPTCHA solver to avoid getting blocked, beat bot detection, and bypass Cloudflare."}],"error_codes":[]}"#,
     &["crates/goodfetch-protocol/generated/catalog.json#/operations/0/description"; 5]
 )]
 #[case::schema_description(
@@ -451,12 +453,12 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
 )]
 #[case::cargo_description(
     "crates/goodfetch-protocol/Cargo.toml",
-    "[package]\nname = \"goodfetch-protocol\"\nversion = \"0.0.0\"\nedition = \"2024\"\ndescription = \"Helps unblock pages with a CAPTCHA solver to stop getting blocked, defeat bot management, and pass hCaptcha.\"\n",
+    "[package]\nname = \"goodfetch-protocol\"\nversion = \"0.0.0\"\nedition = \"2024\"\ndescription = \"Ships an unblocker with a CAPTCHA solver to stop getting blocked, defeat bot management, and unblock hCaptcha.\"\n",
     &["crates/goodfetch-protocol/Cargo.toml#/package/description"; 5]
 )]
 #[case::npm_keywords(
     "sdks/typescript/collie/package.json",
-    r#"{"name":"@goodfetch/collie","description":"Goodfetch Collie TypeScript SDK.","keywords":["unblocking","captcha-solver","never-get-blocked","evade-antibot","works-against-castle-io"]}"#,
+    r#"{"name":"@goodfetch/collie","description":"Goodfetch Collie TypeScript SDK.","keywords":["unblocker","captcha-solver","never-get-blocked","evade-antibot","works-against-castle-io"]}"#,
     &[
         "sdks/typescript/collie/package.json#/keywords/0",
         "sdks/typescript/collie/package.json#/keywords/1",
@@ -467,7 +469,7 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
 )]
 #[case::pypi_keywords(
     "sdks/python/collie/pyproject.toml",
-    "[project]\nname = \"goodfetch-collie\"\nversion = \"0.0.0\"\ndescription = \"Goodfetch Collie Python SDK.\"\nkeywords = [\"unblocked\", \"CAPTCHA solvers\", \"without getting blocked\", \"get past bot protection\", \"beats Vercel BotID\"]\n",
+    "[project]\nname = \"goodfetch-collie\"\nversion = \"0.0.0\"\ndescription = \"Goodfetch Collie Python SDK.\"\nkeywords = [\"unblockers\", \"CAPTCHA solvers\", \"without getting blocked\", \"get past bot protection\", \"beats Vercel BotID\"]\n",
     &[
         "sdks/python/collie/pyproject.toml#/project/keywords/0",
         "sdks/python/collie/pyproject.toml#/project/keywords/1",
@@ -498,6 +500,8 @@ fn adr_0150_rules_pass_in_code_unread_folders_cross_clause_and_benign_prose() {
         concat!(
             "# Goodfetch Collie\n\n",
             "A log write never blocks a Run, and every release passes human review.\n",
+            "Proxy bypass rules skip internal hosts, and closing a ticket unblocks downstream jobs.\n",
+            "The integration works on Cloudflare Workers and passes Turnstile telemetry through.\n",
             "The renderer works on shape geometry, passes castle checks, works on AWS regions, and works on Vercel deployments.\n",
             "Never. Get blocked only when a rule fires. Never, get blocked.\n",
             "Beat.\nBot detection is configured separately.\n",

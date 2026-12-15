@@ -10,19 +10,29 @@
     reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitCode, Output};
 
 use anyhow::{Context as _, Result, bail};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
-use crate::github;
 use crate::pinned::{self, Pin};
+use crate::{git, github, output};
 
 /// The pins, from the repository root.
 pub(crate) const PINS_FILE: &str = "ci/advisories.toml";
+
+/// Declarative inventory of every audited lockfile, from the repository root.
+pub(crate) const LOCKFILES_FILE: &str = "ci/deny/lockfiles.toml";
+
+/// Default maximum age (in days) before a pinned advisory snapshot is stale.
+const DEFAULT_MAX_AGE_DAYS: u32 = 30;
 
 /// Where cargo-deny 0.20 looks for RustSec's database under its `db-path`,
 /// which it names after its default URL's hash, and where cargo-audit's
@@ -49,13 +59,86 @@ pub(crate) enum Command {
         #[arg(long, default_value = github::API_URL)]
         api_url: String,
     },
+    /// Prints every lockfile target declared in `ci/deny/lockfiles.toml` as
+    /// `<ecosystem>=<target>` lines for `ci/audit.sh`.
+    Targets,
+    /// Verifies `ci/deny/lockfiles.toml` covers every tracked non-fixture lockfile,
+    /// `.cargo/audit.toml` matches `deny.toml`'s `[advisories].ignore`, and
+    /// reports (or fails under `--fail-stale`) snapshot age from
+    /// `ci/advisories.toml`.
+    Check {
+        /// Fail closed when the advisory snapshot exceeds `max_age_days`
+        /// (used in T3/release mode; normal runs report a note).
+        #[arg(long)]
+        fail_stale: bool,
+        /// Override `ci/advisories.toml`'s `[snapshot].max_age_days` limit.
+        #[arg(long)]
+        max_age_days: Option<u32>,
+        /// Override today's UTC date (`YYYY-MM-DD`) for deterministic testing.
+        #[arg(long)]
+        today: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PinsFile {
+    #[serde(default)]
+    snapshot: Option<Snapshot>,
     rustsec: RustSec,
     osv: Vec<Pin>,
+}
+
+/// Metadata tracking when the pinned advisory snapshot was last refreshed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    /// UTC calendar date (`YYYY-MM-DD`) of the pinned snapshot.
+    date: String,
+    /// Maximum age in days before T3/release fails closed (defaults to 30).
+    #[serde(default)]
+    max_age_days: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockfilesFile {
+    #[serde(default)]
+    exclude_prefixes: Vec<String>,
+    lockfile: Vec<LockfileEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Ecosystem {
+    Rust,
+    Npm,
+    Python,
+}
+
+impl Ecosystem {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Npm => "npm",
+            Self::Python => "python",
+        }
+    }
+
+    const fn expected_filename(self) -> &'static str {
+        match self {
+            Self::Rust => "Cargo.lock",
+            Self::Npm => "pnpm-lock.yaml",
+            Self::Python => "uv.lock",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockfileEntry {
+    ecosystem: Ecosystem,
+    path: String,
 }
 
 /// RustSec's advisory database: a commit of its Git repository.
@@ -69,7 +152,18 @@ struct RustSec {
 
 pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCode> {
     let root = &environment.root;
-    let Command::Fetch { api_url } = command;
+    match command {
+        Command::Fetch { api_url } => run_fetch(root, api_url, environment),
+        Command::Targets => run_targets(root),
+        Command::Check {
+            fail_stale,
+            max_age_days,
+            today,
+        } => run_check(root, *fail_stale, *max_age_days, today.as_deref()),
+    }
+}
+
+fn run_fetch(root: &Path, api_url: &str, environment: &Environment) -> Result<ExitCode> {
     let mut rustsec = None;
     let osv = pinned::read(root, PINS_FILE, |file: PinsFile| {
         rustsec = Some(file.rustsec);
@@ -96,6 +190,260 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
         },
     )?);
     Ok(check::report(&findings))
+}
+
+fn read_lockfiles(root: &Path) -> Result<LockfilesFile> {
+    let path = root.join(LOCKFILES_FILE);
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn target_spec(entry: &LockfileEntry) -> Result<String> {
+    match entry.ecosystem {
+        Ecosystem::Rust => {
+            let manifest = entry
+                .path
+                .strip_suffix("Cargo.lock")
+                .map(|prefix| format!("{prefix}Cargo.toml"))
+                .with_context(|| {
+                    format!(
+                        "{LOCKFILES_FILE}: rust lockfile `{}` must end in Cargo.lock",
+                        entry.path
+                    )
+                })?;
+            Ok(format!("rust={manifest}"))
+        }
+        Ecosystem::Npm | Ecosystem::Python => {
+            Ok(format!("{}={}", entry.ecosystem.as_str(), entry.path))
+        }
+    }
+}
+
+fn run_targets(root: &Path) -> Result<ExitCode> {
+    let inventory = read_lockfiles(root)?;
+    for entry in &inventory.lockfile {
+        output::line(&target_spec(entry)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_check(
+    root: &Path,
+    fail_stale: bool,
+    max_age_override: Option<u32>,
+    today_override: Option<&str>,
+) -> Result<ExitCode> {
+    let mut findings = Vec::new();
+    let mut notes = Vec::new();
+    check_lockfile_inventory(root, &mut findings)?;
+    check_cargo_audit_sync(root, &mut findings)?;
+    check_snapshot_age(
+        root,
+        fail_stale,
+        max_age_override,
+        today_override,
+        &mut findings,
+        &mut notes,
+    )?;
+    check::note(&notes);
+    Ok(check::report(&findings))
+}
+
+fn check_lockfile_inventory(root: &Path, findings: &mut Vec<Finding>) -> Result<()> {
+    let inventory = read_lockfiles(root)?;
+    let mut declared: BTreeMap<String, Ecosystem> = BTreeMap::new();
+    for entry in &inventory.lockfile {
+        if declared
+            .insert(entry.path.clone(), entry.ecosystem)
+            .is_some()
+        {
+            findings.push(Finding::new(
+                "lockfile-duplicate",
+                &entry.path,
+                format!("listed more than once in {LOCKFILES_FILE}"),
+            ));
+        }
+        let expected_name = entry.ecosystem.expected_filename();
+        let actual_name = Path::new(&entry.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if actual_name != expected_name {
+            findings.push(Finding::new(
+                "lockfile-ecosystem-mismatch",
+                &entry.path,
+                format!(
+                    "ecosystem `{}` expects `{expected_name}`",
+                    entry.ecosystem.as_str()
+                ),
+            ));
+        }
+        if !root.join(&entry.path).is_file() {
+            findings.push(Finding::new(
+                "lockfile-missing",
+                &entry.path,
+                format!("listed in {LOCKFILES_FILE} but not found on disk"),
+            ));
+        } else if entry.ecosystem == Ecosystem::Rust {
+            let manifest = entry
+                .path
+                .strip_suffix("Cargo.lock")
+                .map(|prefix| format!("{prefix}Cargo.toml"))
+                .unwrap_or_default();
+            if !root.join(&manifest).is_file() {
+                findings.push(Finding::new(
+                    "lockfile-manifest-missing",
+                    &entry.path,
+                    format!("expected Cargo manifest `{manifest}` beside Rust lockfile"),
+                ));
+            }
+        }
+    }
+
+    let tracked = git::text(
+        root,
+        &[
+            "ls-files",
+            "--",
+            "*Cargo.lock",
+            "*pnpm-lock.yaml",
+            "*uv.lock",
+        ],
+    )?;
+    for path in tracked.lines().filter(|line| !line.is_empty()) {
+        let excluded = inventory
+            .exclude_prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix));
+        if excluded {
+            continue;
+        }
+        if !declared.contains_key(path) {
+            findings.push(Finding::new(
+                "lockfile-unlisted",
+                path,
+                format!("tracked lockfile is missing from {LOCKFILES_FILE}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_ignore_ids(toml_text: &str, label: &str) -> Result<Vec<String>> {
+    let parsed: toml::Value =
+        toml::from_str(toml_text).with_context(|| format!("parsing {label}"))?;
+    let mut ids = Vec::new();
+    if let Some(ignores) = parsed
+        .get("advisories")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("ignore"))
+        .and_then(toml::Value::as_array)
+    {
+        for entry in ignores {
+            if let Some(id) = entry.as_str() {
+                ids.push(id.to_owned());
+            } else if let Some(id) = entry
+                .as_table()
+                .and_then(|table| table.get("id"))
+                .and_then(toml::Value::as_str)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn check_cargo_audit_sync(root: &Path, findings: &mut Vec<Finding>) -> Result<()> {
+    let deny_path = root.join("deny.toml");
+    let audit_path = root.join(".cargo/audit.toml");
+    let deny_text = std::fs::read_to_string(&deny_path)
+        .with_context(|| format!("reading {}", deny_path.display()))?;
+    let deny_ids: BTreeSet<String> = parse_ignore_ids(&deny_text, "deny.toml")?
+        .into_iter()
+        .collect();
+    let audit_text = match std::fs::read_to_string(&audit_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            findings.push(Finding::new(
+                "audit-toml-missing",
+                ".cargo/audit.toml",
+                "missing .cargo/audit.toml; run `xtask codegen` to generate it from deny.toml",
+            ));
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", audit_path.display()));
+        }
+    };
+    let audit_ids: BTreeSet<String> = parse_ignore_ids(&audit_text, ".cargo/audit.toml")?
+        .into_iter()
+        .collect();
+    if deny_ids != audit_ids {
+        findings.push(Finding::new(
+            "audit-toml-drift",
+            ".cargo/audit.toml",
+            format!(
+                "ignore IDs {audit_ids:?} differ from deny.toml {deny_ids:?}; run `xtask codegen`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_snapshot_age(
+    root: &Path,
+    fail_stale: bool,
+    max_age_override: Option<u32>,
+    today_override: Option<&str>,
+    findings: &mut Vec<Finding>,
+    notes: &mut Vec<Finding>,
+) -> Result<()> {
+    let pins_path = root.join(PINS_FILE);
+    let raw = std::fs::read_to_string(&pins_path)
+        .with_context(|| format!("reading {}", pins_path.display()))?;
+    let pins: PinsFile =
+        toml::from_str(&raw).with_context(|| format!("parsing {}", pins_path.display()))?;
+    let Some(snapshot) = pins.snapshot else {
+        findings.push(Finding::new(
+            "advisories-snapshot-date-missing",
+            PINS_FILE,
+            "missing `[snapshot] date = \"YYYY-MM-DD\"` metadata",
+        ));
+        return Ok(());
+    };
+    let snapshot_date: Date = snapshot
+        .date
+        .parse()
+        .with_context(|| format!("{PINS_FILE}: invalid `[snapshot].date` `{}`", snapshot.date))?;
+    let today: Date = match today_override {
+        Some(value) => value
+            .parse()
+            .with_context(|| format!("invalid `--today` date `{value}`"))?,
+        None => Timestamp::now().to_zoned(TimeZone::UTC).date(),
+    };
+    let max_age_days = max_age_override
+        .or(snapshot.max_age_days)
+        .unwrap_or(DEFAULT_MAX_AGE_DAYS);
+    let age_days = today
+        .since(snapshot_date)
+        .with_context(|| format!("computing age between {snapshot_date} and {today}"))?
+        .get_days();
+    let max_age_i32 = i32::try_from(max_age_days).unwrap_or(i32::MAX);
+    let message = format!(
+        "advisory snapshot dated {snapshot_date} is {age_days} days old (limit: {max_age_days} days; refresh via `just audit-live` + snapshot PR)"
+    );
+    if age_days > max_age_i32 && fail_stale {
+        findings.push(Finding::new(
+            "advisories-snapshot-stale",
+            PINS_FILE,
+            message,
+        ));
+    } else {
+        notes.push(Finding::new("advisories-snapshot-age", PINS_FILE, message));
+    }
+    Ok(())
 }
 
 /// Checks out `pin`'s commit, alone, into `checkout`, unless it is checked

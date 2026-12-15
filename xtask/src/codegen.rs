@@ -570,9 +570,9 @@ fn standalone(bundle: &Value, path: &[&str]) -> Result<Value> {
     compat::standalone(Value::Object(schema), definitions)
 }
 
-/// The workspace's and Collie's `cargo deny` configurations, each rendered
-/// over its committed text with Foxhound's crates and the licences in use.
-fn deny_files(root: &Path) -> Result<[(String, Vec<u8>); 2]> {
+/// The workspace's and Collie's `cargo deny` configurations, plus
+/// `.cargo/audit.toml` synced from `deny.toml`'s `[advisories].ignore`.
+fn deny_files(root: &Path) -> Result<[(String, Vec<u8>); 3]> {
     let deny_path = root.join(DENY);
     let deny_text = std::fs::read_to_string(&deny_path)
         .with_context(|| format!("reading {}", deny_path.display()))?;
@@ -581,15 +581,15 @@ fn deny_files(root: &Path) -> Result<[(String, Vec<u8>); 2]> {
     let collie_path = root.join(deny::COLLIE);
     let collie_text = std::fs::read_to_string(&collie_path)
         .with_context(|| format!("reading {}", collie_path.display()))?;
+    let rendered_deny = deny::render_workspace(&deny_text, &crates, &licenses);
+    let rendered_audit = deny::render_cargo_audit(&rendered_deny)?;
     Ok([
-        (
-            DENY.to_owned(),
-            deny::render_workspace(&deny_text, &crates, &licenses).into_bytes(),
-        ),
+        (DENY.to_owned(), rendered_deny.into_bytes()),
         (
             deny::COLLIE.to_owned(),
             deny::render_collie(&collie_text, &crates).into_bytes(),
         ),
+        (deny::AUDIT.to_owned(), rendered_audit.into_bytes()),
     ])
 }
 

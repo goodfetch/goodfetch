@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ADR 0072's code coverage, measured and never gated (TESTING.md, Code
-# coverage and mutation testing): `ci/coverage.sh [all | <change>…]`, which
+# coverage and mutation testing): `ci/coverage.sh [all | compare [<dir>] | <change>…]`, which
 # `just coverage` runs. It runs the Pre-merge suite's tests of what changed
 # (the arguments of `just test-affected`, `--local` when none), or of the
-# whole workspace with `all`:
+# whole workspace with `all` (followed by `xtask register coverage` ratchet
+# comparison against `coverage.project` in `ci/quality-register.toml`), or
+# compares existing reports with `compare`:
 #   - every workspace crate built for coverage through cargo-llvm-cov's
 #     `show-env`, into a target folder of its own, so nextest's tests and
 #     every SDK and Journey run start the instrumented executables
@@ -24,6 +26,37 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 just=${JUST:-just}
 out="$root/target/coverage"
+
+run_xtask() {
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN} ]]; then
+    "$GOODFETCH_XTASK_BIN" "$@"
+  else
+    cargo run --quiet --bin xtask -- "$@"
+  fi
+}
+
+compare_ratchet() {
+  local reports_dir=$1
+  local -a args=(register coverage --reports "$reports_dir")
+  if [[ ${GOODFETCH_COVERAGE_WRITE:-0} == 1 ]]; then
+    args+=(--write)
+  elif [[ ${GOODFETCH_COVERAGE_OPEN_ISSUES:-0} != 1 ]]; then
+    args+=(--compare-only)
+  fi
+  run_xtask "${args[@]}"
+}
+
+if [[ "${1:-}" == compare ]]; then
+  shift
+  reports_dir=${1:-$out}
+  [[ $# -le 1 ]] || {
+    echo "error: \`compare\` takes at most one reports folder argument" >&2
+    exit 2
+  }
+  compare_ratchet "$reports_dir"
+  exit
+fi
+
 rm -rf "$out"
 mkdir -p "$out/rust" "$out/python"
 
@@ -88,10 +121,16 @@ for report in "${junit[@]}"; do
   if [[ -f "$report" ]]; then cp "$report" "$failures/"; fi
 done
 summary=0
-cargo run --quiet --bin xtask -- junit-summary --junit "$failures" --summary "$failures.md" || summary=$?
+run_xtask junit-summary --junit "$failures" --summary "$failures.md" || summary=$?
 if [[ -f "$failures.md" ]]; then cat "$failures.md"; fi
 rm -rf "$failures" "$failures.md"
 [[ $status -ne 0 ]] || status=$summary
+
+if [[ "${1:-}" == all ]]; then
+  compare_status=0
+  compare_ratchet "$out" || compare_status=$?
+  [[ $status -ne 0 ]] || status=$compare_status
+fi
 
 echo "Coverage reports: $out/rust/html, $out/vitest and $out/python/html"
 exit "$status"

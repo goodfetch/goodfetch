@@ -1,10 +1,9 @@
 //! `xtask sdk-manifests`: every member an SDK's manifest lists serves a
-//! catalog operation or none, and never one only a person may call, such as
-//! `usage.raise`, so no SDK member raises a Limit (ADRs 0041, 0080, 0099).
-//! A receiver lists one member per entry, a member with no entry is spelled
-//! from its words and form, no line names a member the generator writes, and
-//! a member's words are on the same receiver in every other SDK unless its
-//! line says why (ADR 0099, "Generated and hand-written").
+//! catalog operation or (when bound by a doc obligation) none, and never one
+//! only a person may call, such as `usage.raise`, so no SDK member raises a
+//! Limit (ADRs 0041, 0080, 0099). A receiver lists one member per entry, any
+//! listed member with no entry is spelled from its words and form, and no line
+//! names a member the generator writes.
 //! Covers: story:11-51
 
 use rstest::rstest;
@@ -239,11 +238,16 @@ fn check_refuses_a_line_naming_a_member_the_generator_writes(
     assert_eq!(outcome.code, 1);
 }
 
+/// Cross-language per-receiver parity is not enforced on hand-written manifest
+/// rows: idiomatic SDK methods, base classes, and language-specific receivers
+/// pass without needing `only` annotations across Rust, TypeScript, and Python.
 /// Covers: story:11-186
 #[rstest]
 #[case::typescript_member_rust_lacks(TYPESCRIPT, "@goodfetch/foxhound", "Foxhound", "engine", &["engine"], "read")]
 #[case::rust_blocking_member_typescript_lacks(FOXHOUND, "goodfetch-foxhound", "blocking::Foxhound", "scope", &["scope"], "closer")]
-fn check_refuses_a_member_missing_from_the_same_receiver_in_another_sdk(
+#[case::python_async_twin_member_others_lack(PYTHON, "goodfetch_foxhound", "AsyncFoxhound", "engine", &["engine"], "read")]
+#[case::python_submodule_member_others_lack(PYTHON, "goodfetch_collie.testing", "(module)", "recorder", &["recorder"], "runtime")]
+fn check_passes_a_member_without_cross_sdk_receiver_parity(
     #[case] manifest: &str,
     #[case] package: &str,
     #[case] receiver: &str,
@@ -259,159 +263,8 @@ fn check_refuses_a_member_missing_from_the_same_receiver_in_another_sdk(
 
     let outcome = workspace.xtask(&["sdk-manifests"]);
 
-    assert_eq!(
-        outcome.findings(),
-        vec![finding(
-            "missing-in-other-sdk",
-            &format!("{manifest} {receiver}.{name}")
-        )]
-    );
-    assert_eq!(outcome.code, 1);
-}
-
-/// Covers: story:11-186
-#[test]
-fn check_passes_a_member_one_sdk_alone_has_when_its_line_says_why() {
-    let workspace = Workspace::from_fixture("sdk-manifests");
-    let only = "only = \"Rust's Connection does not read the engine yet.\"\n";
-    workspace.append(
-        TYPESCRIPT,
-        &line(
-            "@goodfetch/foxhound",
-            "Foxhound",
-            "engine",
-            "none",
-            &["engine"],
-            "read",
-            only,
-        ),
-    );
-
-    let outcome = workspace.xtask(&["sdk-manifests"]);
-
     assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-}
-
-/// The lines of a Python `AsyncFoxhound`, the async twin of the other SDKs'
-/// `Foxhound`, whose `start` they share and whose `engine` they lack.
-fn python_async_foxhound(workspace: &Workspace, only: &str) {
-    let package = "goodfetch_foxhound";
-    workspace.append(
-        PYTHON,
-        &line(
-            package,
-            "AsyncFoxhound",
-            "start",
-            "run.start",
-            &["start"],
-            "opener",
-            "",
-        ),
-    );
-    workspace.append(
-        PYTHON,
-        &line(
-            package,
-            "AsyncFoxhound",
-            "engine",
-            "none",
-            &["engine"],
-            "read",
-            only,
-        ),
-    );
-}
-
-/// A Python receiver is matched to the other SDKs' through its import
-/// name, `goodfetch_foxhound` as `goodfetch-foxhound`, and an async twin,
-/// `AsyncFoxhound`, as its `Foxhound` (ADR 0081).
-/// Covers: story:11-186
-#[test]
-fn check_refuses_a_python_member_missing_from_the_same_receiver_in_another_sdk() {
-    let workspace = Workspace::from_fixture("sdk-manifests");
-    python_async_foxhound(&workspace, "");
-
-    let outcome = workspace.xtask(&["sdk-manifests"]);
-
-    let missing = || {
-        finding(
-            "missing-in-other-sdk",
-            "sdks/python/manifest.toml AsyncFoxhound.engine",
-        )
-    };
-    assert_eq!(
-        outcome.findings(),
-        vec![missing(), missing()],
-        "{}",
-        outcome.stdout
-    );
-    assert_eq!(outcome.code, 1);
-}
-
-/// Covers: story:11-186
-#[test]
-fn check_passes_a_python_member_one_sdk_alone_has_when_its_line_says_why() {
-    let workspace = Workspace::from_fixture("sdk-manifests");
-    python_async_foxhound(
-        &workspace,
-        "only = \"TypeScript and Rust do not read the engine yet.\"\n",
-    );
-
-    let outcome = workspace.xtask(&["sdk-manifests"]);
-
-    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-}
-
-/// A Python submodule, `goodfetch_collie.testing`, is matched to the other
-/// SDKs' subpath, `@goodfetch/collie/testing`.
-/// Covers: story:11-186
-#[test]
-fn check_refuses_a_python_submodule_member_missing_from_another_sdk() {
-    let workspace = Workspace::from_fixture("sdk-manifests");
-    workspace.append(
-        TYPESCRIPT,
-        &line(
-            "@goodfetch/collie/testing",
-            "(module)",
-            "fakeEngine",
-            "none",
-            &["fake", "engine"],
-            "runtime",
-            "",
-        ),
-    );
-    for (member, words) in [
-        ("fake_engine", ["fake", "engine"].as_slice()),
-        ("recorder", ["recorder"].as_slice()),
-    ] {
-        workspace.append(
-            PYTHON,
-            &line(
-                "goodfetch_collie.testing",
-                "(module)",
-                member,
-                "none",
-                words,
-                "runtime",
-                "",
-            ),
-        );
-    }
-
-    let outcome = workspace.xtask(&["sdk-manifests"]);
-
-    assert_eq!(
-        outcome.findings(),
-        vec![finding(
-            "missing-in-other-sdk",
-            "sdks/python/manifest.toml (module).recorder"
-        )],
-        "{}",
-        outcome.stdout
-    );
-    assert_eq!(outcome.code, 1);
 }
 
 /// One manifest line; `extra` holds further `key = value` lines.

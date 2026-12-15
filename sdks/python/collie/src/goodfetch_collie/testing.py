@@ -27,6 +27,7 @@ from goodfetch_collie_client.testing import (
     remove_home,
 )
 
+from goodfetch_collie._internal import enable_empty_replay_by_default
 from goodfetch_collie.collie import (
     AsyncCollie,
     Collie,
@@ -154,7 +155,7 @@ class StartingTestEngine:
                 settings=parts.settings,
                 project=parts.project,
             )
-            connection._connection.enable_empty_replay_by_default()  # pyright: ignore[reportPrivateUsage]
+            enable_empty_replay_by_default(connection)
         except BaseException:
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(remove_home, home)
@@ -188,7 +189,7 @@ class TestEngine:
                 settings=parts.settings,
                 project=parts.project,
             )
-            connection._connection.enable_empty_replay_by_default()  # pyright: ignore[reportPrivateUsage]
+            enable_empty_replay_by_default(connection)
         except BaseException:
             remove_home(home)
             raise

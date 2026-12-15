@@ -152,11 +152,10 @@ impl SettingsFiles {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .ok()?;
-        connection
-            .query_row("SELECT name FROM identity LIMIT 1", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .ok()
+        let mut statement = connection
+            .prepare_cached("SELECT name FROM identity LIMIT 1")
+            .ok()?;
+        statement.query_row([], |row| row.get::<_, String>(0)).ok()
     }
 
     /// Reads both files as [`Self::load`] does, applying the `[group_member.<name>]`

@@ -47,7 +47,14 @@ fn list_mode_prints_declarative_checks_without_running_them() {
     assert!(
         stdout.contains("ci/clippy-excluded.sh  # clippy-excluded, after cargo-lock kennel-lock")
     );
-    assert!(stdout.contains("xtask -- notices --competitors-dir goodfetch-bench/competitors  # xtask-notices, after competitors-install"));
+    assert!(stdout.contains(
+        "xtask -- notices --competitors-dir goodfetch-bench/competitors  # xtask-notices\n"
+    ));
+    assert!(!stdout.contains("competitors-install"));
+    assert!(stdout.contains("xtask -- child-cargo  # xtask-child-cargo\n"));
+    assert!(stdout.contains(
+        "xtask -- chromium surfaces check --cargo-profile test  # xtask-chromium-surfaces\n"
+    ));
     assert!(stdout.contains("xtask -- container-rm  # xtask-container-rm"));
     assert!(stdout.contains("xtask -- agents-drift  # xtask-agents-drift"));
     assert!(!workspace.path().join("target").exists());

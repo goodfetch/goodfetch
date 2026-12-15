@@ -3,17 +3,30 @@
 // against that Product's packages on `STYLE.md`'s TypeScript 6 alias, strips
 // Twoslash cut markers from the rendered code, and attaches hover info.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type Stats,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createTwoslasher, type TS, type TwoslashInstance, type TwoslashReturn } from "twoslash";
-import ts6 from "typescript-6";
+import ts6, { type CompilerOptions as Ts6CompilerOptions } from "typescript-6";
 import { visit, where, type MarkdownNode, type RemarkPlugin } from "./language-check.ts";
 import { parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
 
 export { parseTwoslashHovers, type TwoslashHover };
 export type ProductRendering = "collie" | "foxhound";
+export type TwoslashCompilerOptions = Ts6CompilerOptions;
+export type TwoslashCompilerOptionOverrides = {
+  [K in keyof TwoslashCompilerOptions]?: TwoslashCompilerOptions[K] | undefined;
+};
 
 export interface TwoslashCodeNode extends MarkdownNode {
   type: "code";
@@ -37,6 +50,8 @@ export interface TwoslashCheckOptions {
   timingsPath?: string | undefined;
   /** Optional explicit context fingerprint override (defaults to hashing SDK TypeScript sources and toolchain versions). */
   contextFingerprint?: string | undefined;
+  /** Optional TypeScript compiler option overrides merged into the effective Twoslash options. */
+  compilerOptions?: TwoslashCompilerOptionOverrides | undefined;
 }
 
 export interface TwoslashProductTiming {
@@ -75,7 +90,7 @@ interface CachedTwoslashEntry {
   readonly hovers: readonly TwoslashHover[];
 }
 
-const CACHE_SCHEMA_VERSION = 1;
+const CACHE_SCHEMA_VERSION = 3;
 const MAX_PERSISTED_CACHE_ENTRIES = 8192;
 const MAX_SLOWEST_BLOCKS = 10;
 
@@ -99,23 +114,196 @@ function readPackageVersion(specifier: string): string {
   return "unknown";
 }
 
-function collectTypeScriptSources(dir: string, out: string[]): void {
-  if (!existsSync(dir)) {
+const EXCLUDED_SOURCE_DIRS: ReadonlySet<string> = new Set(["node_modules", "dist"]);
+const EXCLUDED_TYPE_DIRS: ReadonlySet<string> = new Set(["node_modules"]);
+const TEST_FILE_PATTERN = /\.(?:test|spec)\./;
+
+function safeStat(path: string): Stats | undefined {
+  try {
+    return statSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeRealpath(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function isDirectoryFollowingSymlinks(path: string): boolean {
+  return safeStat(path)?.isDirectory() === true;
+}
+
+function isTypeScriptSourceFile(name: string): boolean {
+  if (TEST_FILE_PATTERN.test(name)) {
+    return false;
+  }
+  return name.endsWith(".ts") || name.endsWith(".mts") || name.endsWith(".cts");
+}
+
+function isTypeDeclarationFile(name: string): boolean {
+  return name.endsWith(".d.ts") || name.endsWith(".d.mts") || name.endsWith(".d.cts");
+}
+
+function collectFilesFollowingSymlinks(
+  dir: string,
+  out: string[],
+  excludedDirs: ReadonlySet<string>,
+  includeFile: (name: string) => boolean,
+  seenDirs: Set<string> = new Set(),
+): void {
+  const realDir = safeRealpath(dir);
+  if (realDir === undefined || seenDirs.has(realDir) || !isDirectoryFollowingSymlinks(realDir)) {
     return;
   }
+  seenDirs.add(realDir);
+
   const entries = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
+    if (excludedDirs.has(entry.name)) {
+      continue;
+    }
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectTypeScriptSources(full, out);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".ts") || entry.name.endsWith(".d.ts")) &&
-      !entry.name.endsWith(".test.ts")
-    ) {
+    const stat = safeStat(full);
+    if (stat === undefined) {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      collectFilesFollowingSymlinks(full, out, excludedDirs, includeFile, seenDirs);
+    } else if (stat.isFile() && includeFile(entry.name)) {
       out.push(full);
+    }
+  }
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function resolveProductPackageDirs(repoRoot: string, product: ProductRendering): string[] {
+  const dirs = [
+    join(repoRoot, "sdks/typescript/collie-client"),
+    join(repoRoot, "sdks/typescript", product),
+  ];
+  for (const group of ["adapters", "integrations"] as const) {
+    const groupDir = join(repoRoot, group, product);
+    if (!existsSync(groupDir)) {
+      continue;
+    }
+    const entries = readdirSync(groupDir, { withFileTypes: true }).toSorted((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      const candidate = join(groupDir, entry.name);
+      if (!isDirectoryFollowingSymlinks(candidate)) {
+        continue;
+      }
+      if (existsSync(join(candidate, "package.json"))) {
+        dirs.push(candidate);
+      }
+    }
+  }
+  return dirs;
+}
+
+function discoverTypeRootPackages(typeRoots: readonly string[]): string[] {
+  const discovered = new Set<string>();
+  for (const root of typeRoots) {
+    if (!isDirectoryFollowingSymlinks(root)) {
+      continue;
+    }
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.name.startsWith(".") && isDirectoryFollowingSymlinks(join(root, entry.name))) {
+        discovered.add(entry.name);
+      }
+    }
+  }
+  return [...discovered].toSorted();
+}
+
+function hashExternalTypes(
+  hash: ReturnType<typeof createHash>,
+  compilerOptions: TwoslashCompilerOptions,
+): void {
+  const typeRoots = Array.isArray(compilerOptions.typeRoots) ? compilerOptions.typeRoots : [];
+  let typeNames: string[];
+  if (Array.isArray(compilerOptions.types)) {
+    const requested = new Set(compilerOptions.types);
+    if (requested.has("*")) {
+      requested.delete("*");
+      for (const discovered of discoverTypeRootPackages(typeRoots)) {
+        requested.add(discovered);
+      }
+    }
+    typeNames = [...requested].toSorted();
+  } else {
+    typeNames = discoverTypeRootPackages(typeRoots);
+  }
+
+  for (const typeName of typeNames) {
+    let resolvedDir: string | undefined;
+    for (const root of typeRoots) {
+      const candidate = join(root, typeName);
+      if (isDirectoryFollowingSymlinks(candidate)) {
+        resolvedDir = candidate;
+        break;
+      }
+    }
+    if (resolvedDir !== undefined) {
+      const pkgPath = join(resolvedDir, "package.json");
+      if (safeStat(pkgPath)?.isFile() === true) {
+        const rawPkg = readFileSync(pkgPath);
+        let version = "unknown";
+        try {
+          const parsed: unknown = JSON.parse(rawPkg.toString("utf8"));
+          if (isRecord(parsed) && typeof parsed["version"] === "string") {
+            version = parsed["version"];
+          }
+        } catch {
+          // Keep fallback version token; raw package.json bytes are still hashed below.
+        }
+        hash.update(`types:${typeName}:version:${version}\0`);
+        hash.update(rawPkg);
+        hash.update("\0");
+      } else {
+        hash.update(`types:${typeName}:no-package-json\0`);
+      }
+
+      const declFiles: string[] = [];
+      collectFilesFollowingSymlinks(
+        resolvedDir,
+        declFiles,
+        EXCLUDED_TYPE_DIRS,
+        isTypeDeclarationFile,
+      );
+      for (const declFile of declFiles) {
+        const rel = relative(resolvedDir, declFile).split(sep).join("/");
+        hash.update(`types:${typeName}:file:${rel}\0`);
+        hash.update(readFileSync(declFile));
+        hash.update("\0");
+      }
+    } else {
+      const fallbackVersion = readPackageVersion(`@types/${typeName}/package.json`);
+      hash.update(`types:${typeName}:fallback:${fallbackVersion}\0`);
     }
   }
 }
@@ -123,6 +311,7 @@ function collectTypeScriptSources(dir: string, out: string[]): void {
 function computeProductContextHash(
   repoRoot: string,
   product: ProductRendering,
+  compilerOptions: TwoslashCompilerOptions,
   explicitFingerprint?: string,
 ): string {
   const hash = createHash("sha256");
@@ -130,17 +319,17 @@ function computeProductContextHash(
   hash.update(`product:${product}\0`);
   hash.update(`twoslash:${readPackageVersion("twoslash/package.json")}\0`);
   hash.update(`ts6:${readPackageVersion("typescript-6/package.json")}\0`);
+  hash.update(`compilerOptions:${JSON.stringify(canonicalizeJsonValue(compilerOptions))}\0`);
+  hashExternalTypes(hash, compilerOptions);
   if (explicitFingerprint !== undefined) {
     hash.update(`override:${explicitFingerprint}\0`);
     return hash.digest("hex");
   }
-  const sourceDirs = [
-    join(repoRoot, "sdks/typescript/collie-client/src"),
-    join(repoRoot, "sdks/typescript", product, "src"),
-  ];
   const files: string[] = [];
-  for (const dir of sourceDirs) {
-    collectTypeScriptSources(dir, files);
+  for (const pkgDir of resolveProductPackageDirs(repoRoot, product)) {
+    const srcDir = join(pkgDir, "src");
+    const sourceRoot = isDirectoryFollowingSymlinks(srcDir) ? srcDir : pkgDir;
+    collectFilesFollowingSymlinks(sourceRoot, files, EXCLUDED_SOURCE_DIRS, isTypeScriptSourceFile);
   }
   for (const file of files) {
     hash.update(relative(repoRoot, file).split(sep).join("/"));
@@ -228,25 +417,62 @@ function takeNamedProduct(node: MarkdownNode): ProductRendering | undefined {
   return named;
 }
 
-function productPaths(repoRoot: string, product: ProductRendering): Record<string, string[]> {
-  const shared: Record<string, string[]> = {
-    "@goodfetch/collie-client": [join(repoRoot, "sdks/typescript/collie-client/src/index.ts")],
-  };
-  if (product === "foxhound") {
-    return {
-      ...shared,
-      "@goodfetch/foxhound": [join(repoRoot, "sdks/typescript/foxhound/src/index.ts")],
-      "@goodfetch/foxhound/testing": [join(repoRoot, "sdks/typescript/foxhound/src/testing.ts")],
-      "@goodfetch/foxhound/generated": [
-        join(repoRoot, "sdks/typescript/foxhound/src/generated/index.ts"),
-      ],
-    };
+function resolveExportTarget(target: unknown): string | undefined {
+  if (typeof target === "string") {
+    return target;
   }
-  return {
-    ...shared,
-    "@goodfetch/collie": [join(repoRoot, "sdks/typescript/collie/src/index.ts")],
-    "@goodfetch/collie/testing": [join(repoRoot, "sdks/typescript/collie/src/testing.ts")],
-  };
+  if (isRecord(target)) {
+    for (const key of ["types", "import", "default"] as const) {
+      const candidate = resolveExportTarget(target[key]);
+      if (candidate !== undefined) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Builds the TypeScript `paths` map for one Product's docs rendering from
+ * every workspace `package.json` `exports` table belonging to that Product
+ * (`collie-client`, the Product SDK, its adapters, and its integrations; CH-25).
+ */
+export function productPaths(
+  repoRoot: string,
+  product: ProductRendering,
+): Record<string, string[]> {
+  const collected = new Map<string, string[]>();
+  for (const pkgDir of resolveProductPackageDirs(repoRoot, product)) {
+    const pkgJsonPath = join(pkgDir, "package.json");
+    if (!existsSync(pkgJsonPath)) {
+      continue;
+    }
+    const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+    if (!isRecord(parsed) || typeof parsed["name"] !== "string" || !isRecord(parsed["exports"])) {
+      continue;
+    }
+    const pkgName = parsed["name"];
+    for (const [subpath, target] of Object.entries(parsed["exports"])) {
+      const relTarget = resolveExportTarget(target);
+      if (relTarget === undefined) {
+        continue;
+      }
+      const absTarget = join(pkgDir, relTarget);
+      if (!existsSync(absTarget)) {
+        continue;
+      }
+      const specifier = subpath === "." ? pkgName : `${pkgName}/${subpath.replace(/^\.\//, "")}`;
+      collected.set(specifier, [absTarget]);
+    }
+  }
+  const sorted: Record<string, string[]> = {};
+  for (const specifier of [...collected.keys()].toSorted()) {
+    const entry = collected.get(specifier);
+    if (entry !== undefined) {
+      sorted[specifier] = entry;
+    }
+  }
+  return sorted;
 }
 
 function isTsModule(value: unknown): value is TS {
@@ -257,7 +483,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function buildTwoslasher(repoRoot: string, product: ProductRendering): TwoslashInstance {
+function buildCompilerOptions(
+  repoRoot: string,
+  product: ProductRendering,
+  overrides?: TwoslashCompilerOptionOverrides,
+): TwoslashCompilerOptions {
+  const options: TwoslashCompilerOptions = {
+    strict: true,
+    exactOptionalPropertyTypes: true,
+    noUncheckedIndexedAccess: true,
+    target: ts6.ScriptTarget.ESNext,
+    module: ts6.ModuleKind.ESNext,
+    moduleResolution: ts6.ModuleResolutionKind.Bundler,
+    jsx: ts6.JsxEmit.ReactJSX,
+    noEmit: true,
+    skipLibCheck: true,
+    types: ["node"],
+    typeRoots: [
+      join(repoRoot, "website/node_modules/@types"),
+      join(repoRoot, "node_modules/@types"),
+    ],
+    paths: productPaths(repoRoot, product),
+  };
+  if (overrides === undefined) {
+    return options;
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete options[key];
+    } else {
+      options[key] = value;
+    }
+  }
+  return options;
+}
+
+function buildTwoslasher(
+  repoRoot: string,
+  product: ProductRendering,
+  compilerOptions: TwoslashCompilerOptions,
+): TwoslashInstance {
   // `twoslash` types `tsModule` against the workspace's `typescript` package,
   // while STYLE.md keeps `typescript-6` (`npm:typescript@6.0.3`) as the
   // compiler-API alias for Twoslash.
@@ -269,21 +534,7 @@ function buildTwoslasher(repoRoot: string, product: ProductRendering): TwoslashI
     tsModule: candidate,
     tsLibDirectory: ts6LibDirectory(),
     vfsRoot: join(repoRoot, "sdks/typescript", product),
-    compilerOptions: {
-      strict: true,
-      target: ts6.ScriptTarget.ESNext,
-      module: ts6.ModuleKind.ESNext,
-      moduleResolution: ts6.ModuleResolutionKind.Bundler,
-      jsx: ts6.JsxEmit.ReactJSX,
-      noEmit: true,
-      skipLibCheck: true,
-      types: ["node"],
-      typeRoots: [
-        join(repoRoot, "website/node_modules/@types"),
-        join(repoRoot, "node_modules/@types"),
-      ],
-      paths: productPaths(repoRoot, product),
-    },
+    compilerOptions,
   });
 }
 
@@ -308,6 +559,7 @@ export function createTwoslashCheckController(
   options: TwoslashCheckOptions,
 ): TwoslashCheckController {
   const instances = new Map<ProductRendering, TwoslashInstance>();
+  const compilerOptionsByProduct = new Map<ProductRendering, TwoslashCompilerOptions>();
   const contextHashes = new Map<ProductRendering, string>();
   const cache = loadDiskCache(options.cachePath);
   const seenKeys = new Set<string>();
@@ -323,6 +575,16 @@ export function createTwoslashCheckController(
   let totalElapsedMs = 0;
   const missTimings: TwoslashSlowBlock[] = [];
 
+  const getCompilerOptions = (product: ProductRendering): TwoslashCompilerOptions => {
+    const existing = compilerOptionsByProduct.get(product);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const computed = buildCompilerOptions(options.repoRoot, product, options.compilerOptions);
+    compilerOptionsByProduct.set(product, computed);
+    return computed;
+  };
+
   const getContextHash = (product: ProductRendering): string => {
     const existing = contextHashes.get(product);
     if (existing !== undefined) {
@@ -331,6 +593,7 @@ export function createTwoslashCheckController(
     const computed = computeProductContextHash(
       options.repoRoot,
       product,
+      getCompilerOptions(product),
       options.contextFingerprint,
     );
     contextHashes.set(product, computed);
@@ -342,7 +605,7 @@ export function createTwoslashCheckController(
     if (existing !== undefined) {
       return existing;
     }
-    const created = buildTwoslasher(options.repoRoot, product);
+    const created = buildTwoslasher(options.repoRoot, product, getCompilerOptions(product));
     instances.set(product, created);
     return created;
   };

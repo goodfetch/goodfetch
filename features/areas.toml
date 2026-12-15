@@ -1,9 +1,16 @@
-# The owning area of each generated Feature (ADR 0072): every Feature of
-# `kind` whose ID, after `<kind>:`, starts with `prefix` belongs to the area
-# `number` of ADR 0037's table. The Feature check fails on a generated
-# Feature no entry owns, or two do. Schema: `areas.schema.json`.
+# Explicit area ownership overrides for generated Features (ADR 0072, OD-08).
+#
+# Most generated Features derive their owning ADR 0037 area automatically in
+# `xtask/src/features/areas.rs` from Feature kind, CLI command group, dotted
+# namespace, and `crates/goodfetch-protocol/src/` module layout. Keep only
+# non-derivable or cross-area overrides here; matching entries override the
+# derived default, while two matching entries still fail with `two-areas`.
+# Schema: `areas.schema.json`.
 
-# The sample entries that carry `xtask codegen`'s pipeline (spec #130).
+# ---------------------------------------------------------------------------
+# Area 1: sample entries carrying `xtask codegen`'s pipeline (spec #130)
+# ---------------------------------------------------------------------------
+
 [[area]]
 number = 1
 kind = "operation"
@@ -24,8 +31,11 @@ number = 1
 kind = "setting"
 prefix = "sample."
 
-# The hidden command both executables print their command line with, which
-# `xtask codegen` commits (ADR 0072).
+[[area]]
+number = 1
+kind = "setting"
+prefix = "crawl.sample_"
+
 [[area]]
 number = 1
 kind = "command"
@@ -33,699 +43,17 @@ prefix = "command-line"
 
 [[area]]
 number = 1
-kind = "setting"
-prefix = "crawl.sample_"
+kind = "plugin-kind"
+prefix = "sample_"
 
-# Area 3, the engine runtime (spec #213): the engine's own operations, the
-# Connection's Error codes and the formats it registers.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "engine."
+# ---------------------------------------------------------------------------
+# Formats whose registry name does not match a domain or protocol module slug
+# ---------------------------------------------------------------------------
 
 [[area]]
-number = 3
-kind = "error"
-prefix = "protocol_version_unsupported"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "not_in_product"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "call_cancelled"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "deadline_exceeded"
-
-# A transition a lifecycle table refuses that only a bug causes (ADR 0128),
-# which area 5's Session and page tables raise first (#731).
-[[area]]
-number = 3
-kind = "error"
-prefix = "internal"
-
-# The engine's own DNS resolver and Smart App Control's refusal (#260).
-[[area]]
-number = 3
-kind = "error"
-prefix = "name_not_resolved"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "name_lookup_failed"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "address_family_unavailable"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "resolver."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "executable_blocked_by_smart_app_control"
-
-# Partitioned crawls and borrowed-browser refusal (#248, ADRs 0054 and 0056).
-[[area]]
-number = 3
-kind = "error"
-prefix = "browser_borrowed"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "partitions_need_group"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "partitions_exceed_group_members"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "partition_forward_incomplete"
-
-[[area]]
-number = 3
+number = 1
 kind = "format"
-prefix = "protocol"
-
-# The Daemon group's peer link (spec #213, #242): its peer protocol and the
-# lead epoch's refusal.
-[[area]]
-number = 3
-kind = "format"
-prefix = "peer-protocol"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "lead_epoch"
-
-# Forming a Daemon group (spec #213, #242): `group.*` operations, commands and
-# their refusals.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "group."
-
-[[area]]
-number = 3
-kind = "command"
-prefix = "group."
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "group."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "group_"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "authority_key_mismatch"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "join_token_refused"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "lead_cannot_leave"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "lead_unconfirmed"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "lead_unreachable"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "not_in_a_group"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "not_lead_daemon"
-
-# Area 3's Runs (spec #213, #215): the run operations, a crawl's start, their
-# Error codes, run state's location and the run-state and Run index formats.
-# `run.new_page` is area 5's.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.start"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.finish"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.stop"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.abort"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.usage"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.failed_requests"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.outcomes"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.checkpoint"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.migrate"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.pause"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.resume"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.set_progress_message"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.discard"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.progress"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.report"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.list"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "run.trace"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "checkpoint."
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "trace."
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "crawl.start"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "run_"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "handler_"
-
-# A handler's own request to retry its attempt, `ctx.retry` (ADR 0093,
-# issue 2804).
-[[area]]
-number = 3
-kind = "error"
-prefix = "retry_requested"
-
-# A crawl's wiring mistakes (ADR 0093, ADR 0104, issue 2800).
-[[area]]
-number = 3
-kind = "error"
-prefix = "label_"
-
-# The Error codes of Hooks: a crawl's Hooks in code and a Collie Run's
-# Script Hooks (ADRs 0051, 0104 and 0105, issue 2339).
-[[area]]
-number = 7
-kind = "error"
-prefix = "hook_"
-
-# A process Plugin refused at its `hello`, one that crashed, and one the
-# host cannot confine (ADR 0033, spec #596).
-[[area]]
-number = 7
-kind = "error"
-prefix = "plugin_"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "confinement_unavailable"
-
-# Each Plugin's settings, by its name (ADR 0033, issue 861), the Plugin index
-# setting (`plugin.index.url`, issue 916), and settings-named Hooks (`hooks`,
-# ADR 0104, issue 954).
-[[area]]
-number = 7
-kind = "setting"
-prefix = "plugins"
-
-[[area]]
-number = 7
-kind = "setting"
-prefix = "plugin."
-
-[[area]]
-number = 7
-kind = "setting"
-prefix = "hooks"
-
-# `goodfetch plugin add`, its command and the operation it calls (ADR 0033,
-# issue 889).
-[[area]]
-number = 7
-kind = "command"
-prefix = "plugin."
-
-[[area]]
-number = 7
-kind = "operation"
-prefix = "plugin."
-
-# The plugin protocol and the Plugin manifest (ADRs 0033 and 0066, spec #596).
-[[area]]
-number = 7
-kind = "format"
-prefix = "plugin-"
-
-# An Extractor's answer the engine cannot take, and an Extractor no one
-# answers for (ADRs 0104 and 0127, issue 823).
-[[area]]
-number = 7
-kind = "error"
-prefix = "extract_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "extractor_unavailable"
-
-# A Notification channel's answer the engine cannot take, and a Notification
-# channel no one answers for (ADRs 0027, 0104 and 0127, issue 1023).
-[[area]]
-number = 7
-kind = "error"
-prefix = "notification_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "notification_channel_unavailable"
-
-# Foxhound's Fetch backend Plugin kind, its `fetch.backend` setting, and its
-# Error codes (spec #597, issue 1103; ADRs 0033, 0104 and 0127).
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "fetch"
-
-[[area]]
-number = 7
-kind = "setting"
-prefix = "fetch.backend"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "fetch_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "fetch_backend_unavailable"
-
-# Collie's Plugin kinds, choosing settings and SDK handler Error codes
-# (ADRs 0033, 0104 and 0127, issue 3400).
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "browser"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "challenge"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "code"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "decision"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "model"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "proxy"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "search"
-
-[[area]]
-number = 7
-kind = "setting"
-prefix = "challenge.solver"
-
-[[area]]
-number = 7
-kind = "setting"
-prefix = "search.provider"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "browser_backend_unavailable"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "browser_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "challenge_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "challenge_solver_unavailable"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "code_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "code_source_unavailable"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "decision_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "decision_provider_unavailable"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "model_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "search_handler_failed"
-
-[[area]]
-number = 7
-kind = "error"
-prefix = "search_provider_unavailable"
-
-# Foxhound's Sink Plugin kind (spec #597, issue 1129; ADRs 0026, 0033, 0104 and 0127).
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "sink"
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "crawl.serve"
-
-[[area]]
-number = 11
-kind = "operation"
-prefix = "crawl.run_handler"
-
-[[area]]
-number = 11
-kind = "operation"
-prefix = "crawl.run_hook"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "lease_lost"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "client_gone"
-
-# A site failing for now, or holding a crawl request unsent past the bound
-# on its `Retry-After` (#1541, ADR 0118).
-[[area]]
-number = 3
-kind = "error"
-prefix = "response_unavailable"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "run_state."
-
-# Area 3's Checkpoints and resume (#218): the periodic interval, a write that
-# fails where the engine keeps its files, a file of a version this engine
-# cannot read, and a Run bound to another machine.
-[[area]]
-number = 3
-kind = "setting"
-prefix = "checkpoint."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "file_write_failed"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "format_version_unsupported"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "session_bound_to_machine"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "checkpoint_behind"
-
-[[area]]
-number = 3
-kind = "format"
-prefix = "run-"
-
-# Area 3's declared Effects (#1550, ADR 0106): `effect.open` and
-# `effect.close`, their Error codes and the cap on a body's output.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "effect."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "effect_key_"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "effect_output_invalid"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "effect_uncertain"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "effect."
-
-# Area 3's Browser cache (#259): a missing build's Error codes, the download's
-# progress event, the clean-up's setting and the cache's entry format.
-[[area]]
-number = 3
-kind = "error"
-prefix = "browser_not_installed"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "artifact_"
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "browser_cache."
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "browser_cache."
-
-[[area]]
-number = 3
-kind = "format"
-prefix = "browser-cache"
-
-# Area 3's Daemon (#220): `daemon.*`, its Error code and idle timeout, and
-# the list of installed executables.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "daemon."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "not_a_daemon"
-
-# Area 3's logs and traces (#257): a Connection's log level, the log
-# format and the OTLP export of the engine's spans.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "connection."
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "log."
-
-# The OTLP exports of the spans (#257) and of the metrics (#230).
-[[area]]
-number = 3
-kind = "setting"
-prefix = "otlp."
-
-# Area 3's ops listener (#230): its address.
-[[area]]
-number = 3
-kind = "setting"
-prefix = "ops."
-
-# Area 3's Resource governor (#234, #1627): its settings, every key under
-# `governor.`, `governor.waiting_for_admission`, and `engine.system_info`.
-[[area]]
-number = 3
-kind = "setting"
-prefix = "governor."
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "governor."
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "engine."
-
-# Area 3's storage levels (#1566, ADR 0122): every key under `storage.`.
-[[area]]
-number = 3
-kind = "setting"
-prefix = "storage."
-
-# Area 3's foreground Daemon (#228): its drain's Error code.
-[[area]]
-number = 3
-kind = "error"
-prefix = "daemon_draining"
-
-# Area 3's detached starts (ADR 0102, issue 2829): the refusal of a
-# `detached` start on an engine or a Run that cannot outlive its Connection.
-[[area]]
-number = 3
-kind = "error"
-prefix = "detach_unsupported"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "daemon."
+prefix = "published-catalog"
 
 [[area]]
 number = 3
@@ -735,116 +63,17 @@ prefix = "installed-executables"
 [[area]]
 number = 3
 kind = "format"
-prefix = "politeness-file"
-
-[[area]]
-number = 3
-kind = "format"
-prefix = "politeness-store"
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "politeness."
-
-[[area]]
-number = 3
-kind = "command"
-prefix = "daemon."
-
-# Area 3's versions (#226): `upgrade-files`, its refusal, and the setting
-# that turns the age notice off.
-[[area]]
-number = 3
-kind = "command"
-prefix = "upgrade-files"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "upgrade_source_unsupported"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "version."
-
-# Area 3's writer lock and Run index (#219): `runs reindex`.
-[[area]]
-number = 3
-kind = "command"
-prefix = "runs."
-
-# Area 3's Usage ledger (#231): Limits across runs, `usage`, their Error
-# codes and the ledger's format.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "usage."
-
-[[area]]
-number = 3
-kind = "command"
-prefix = "usage"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "limit_"
-
-[[area]]
-number = 3
-kind = "format"
-prefix = "usage-ledger"
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "usage."
-
-# Area 3's person-only marker (#232): the refusal of a person's answer
-# asked by any surface but a person's, such as the CLI's interactive prompt.
-[[area]]
-number = 3
-kind = "error"
-prefix = "person_required"
-
-# The Error code the engine refuses a new call with on a Connection at its
-# cap of calls in flight (issue 2312).
-[[area]]
-number = 3
-kind = "error"
-prefix = "too_many_calls"
-
-# The Error code of what a panic in the engine ended (ADR 0148, issue 2426).
-[[area]]
-number = 3
-kind = "error"
-prefix = "engine_panicked"
-
-# Area 3's settings (#225): `config.explain`, the refusals of a setting, the
-# Operator policy's and user configuration's formats, and the keys the
-# runtime itself waits on or resolves (ADR 0059).
-[[area]]
-number = 3
-kind = "operation"
-prefix = "config."
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "setting_"
-
-# ADR 0083's refusal of a capability the engine cannot provide (#697).
-[[area]]
-number = 3
-kind = "error"
-prefix = "capability_unavailable"
-
-[[area]]
-number = 3
-kind = "format"
 prefix = "operator-policy"
+
+[[area]]
+number = 3
+kind = "format"
+prefix = "peer-protocol"
+
+[[area]]
+number = 3
+kind = "format"
+prefix = "protocol"
 
 [[area]]
 number = 3
@@ -852,117 +81,147 @@ kind = "format"
 prefix = "user-configuration"
 
 [[area]]
+number = 4
+kind = "format"
+prefix = "known-certificates"
+
+[[area]]
+number = 4
+kind = "format"
+prefix = "session-export"
+
+# ---------------------------------------------------------------------------
+# Cross-area operations whose owning area differs from their defining module
+# ---------------------------------------------------------------------------
+
+[[area]]
+number = 3
+kind = "operation"
+prefix = "page.body"
+
+[[area]]
+number = 6
+kind = "operation"
+prefix = "page.formats"
+
+[[area]]
+number = 6
+kind = "operation"
+prefix = "run.retry_failed"
+
+[[area]]
+number = 9
+kind = "operation"
+prefix = "page.aria_snapshot"
+
+[[area]]
+number = 11
+kind = "operation"
+prefix = "page.content"
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "dataset.erase"
+
+# ---------------------------------------------------------------------------
+# Cross-area settings whose owning area differs from their module/namespace
+# ---------------------------------------------------------------------------
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "fetch.coalesce"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "fetch.hedge."
+
+[[area]]
 number = 3
 kind = "setting"
 prefix = "network.resolve"
 
 [[area]]
-number = 3
+number = 4
 kind = "setting"
-prefix = "timeout."
+prefix = "network.max_hello_size"
 
 [[area]]
-number = 3
+number = 5
 kind = "setting"
-prefix = "crawl.retry."
+prefix = "crawl.browser."
 
 [[area]]
-number = 3
+number = 5
 kind = "setting"
-prefix = "crawl.handler."
+prefix = "site_preferences.robots_txt_user_agent"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.domain_keys"
+prefix = "crawl.content_types"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.domain_order"
+prefix = "crawl.handle_statuses"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.analysis."
+prefix = "crawl.max_staged_enqueues"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.keep_alive"
+prefix = "dataset.records"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.continuous"
+prefix = "fetch.encoding"
 
 [[area]]
-number = 3
+number = 6
 kind = "setting"
-prefix = "crawl.revisit."
+prefix = "fetch.kept_responses."
 
 [[area]]
-number = 3
+number = 7
 kind = "setting"
-prefix = "crawl.sitemap."
+prefix = "fetch.backend"
 
 [[area]]
-number = 3
+number = 8
 kind = "setting"
-prefix = "crawl.syndication."
+prefix = "crawl.trap_links."
+
+# ---------------------------------------------------------------------------
+# Cross-area errors whose owning area differs from their defining module
+# ---------------------------------------------------------------------------
 
 [[area]]
 number = 3
 kind = "error"
-prefix = "websub_"
+prefix = "body_not_found"
 
 [[area]]
 number = 3
-kind = "setting"
-prefix = "revisit."
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "admission."
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "politeness."
-
-# The keys #225 declares for the areas that build what they shape, each with
-# its area first (ADR 0083): Security and egress (4), Site access (5),
-# Collection (6).
-[[area]]
-number = 4
-kind = "setting"
-prefix = "tls."
-
-[[area]]
-number = 4
-kind = "setting"
-prefix = "egress."
-
-[[area]]
-number = 4
-kind = "setting"
-prefix = "secrets."
-
-# Area 4's limits on what the engine reads (#644, SC-05): its three keys
-# and the Error code past them.
-[[area]]
-number = 4
-kind = "setting"
-prefix = "network.max_"
-
-[[area]]
-number = 4
 kind = "error"
-prefix = "response_limit_exceeded"
+prefix = "body_unavailable"
 
-# Area 4's hostile input (#644, ADR 0067) and forbidden request headers (#3660,
-# ADR 0033): a header or path the engine refuses.
+[[area]]
+number = 3
+kind = "error"
+prefix = "browser_borrowed"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "run_key_mismatch"
+
 [[area]]
 number = 4
 kind = "error"
@@ -971,218 +230,47 @@ prefix = "header_forbidden"
 [[area]]
 number = 4
 kind = "error"
-prefix = "header_value_invalid"
-
-[[area]]
-number = 4
-kind = "error"
-prefix = "path_unsafe"
-
-# Area 4's egress policy (#620): the Error code a refused request fails with.
-[[area]]
-number = 4
-kind = "error"
-prefix = "egress_"
-
-# Area 4's `cdp_url` address rule (#633); the other `cdp_url_` codes, the
-# probe's, are area 5's (ADR 0115).
-[[area]]
-number = 4
-kind = "error"
-prefix = "cdp_url_not_allowed"
-
-# Area 5's `cdp_url` probe (#743, ADR 0115): nothing answered, something
-# that is not a browser answered, or the credentials sent were refused.
-[[area]]
-number = 5
-kind = "error"
-prefix = "cdp_url_unreachable"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "cdp_url_not_browser"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "cdp_url_unauthorized"
-
-# Area 4's local addresses (#637, ADR 0044): a value that yields no address.
-[[area]]
-number = 4
-kind = "error"
-prefix = "local_address_unavailable"
-
-# Area 4's certificate verification (#625): the Error codes a certificate
-# fails with.
-[[area]]
-number = 4
-kind = "error"
-prefix = "certificate_"
-
-# Area 4's Secret references (#615): the Error codes a resolution fails
-# with.
-[[area]]
-number = 4
-kind = "error"
-prefix = "secret_"
-
-# Area 4's Exposed Daemon first-time setup (#668, ADR 0049): the Error code
-# refusing calls until `daemon.setup` completes.
-[[area]]
-number = 4
-kind = "error"
 prefix = "setup_required"
 
-# Area 4's session export bundles (#663): the Error code an import fails
-# with when a bundle does not open, and the format of what one holds.
 [[area]]
-number = 4
+number = 5
 kind = "error"
-prefix = "session_export_"
+prefix = "proxy_handler_failed"
 
 [[area]]
-number = 4
-kind = "format"
-prefix = "session-export"
-
-# Area 4's external Secret providers (#645): each provider's
-# `secret_providers.<scheme>.*` settings.
-[[area]]
-number = 4
-kind = "setting"
-prefix = "secret_providers."
-
-# Area 4's Audit log (#612): `audit.verify`, Collie's `audit verify` and the
-# log's format.
-[[area]]
-number = 4
-kind = "operation"
-prefix = "audit."
-
-[[area]]
-number = 4
-kind = "command"
-prefix = "audit."
-
-[[area]]
-number = 4
-kind = "format"
-prefix = "audit-log"
-
-# Area 4's Audit log settings (#613): `audit.retention` and `audit.otlp`.
-[[area]]
-number = 4
-kind = "setting"
-prefix = "audit."
-
-# Area 4's personal data retention and erasure (#694): `datasets.<name>.retention`
-# and `run.erase`.
-[[area]]
-number = 4
-kind = "setting"
-prefix = "datasets"
-
-[[area]]
-number = 4
-kind = "operation"
-prefix = "run.erase"
-
-# Area 4's switchable security controls (#614): the `security.*` settings.
-[[area]]
-number = 4
-kind = "setting"
-prefix = "security."
-
-[[area]]
-number = 4
+number = 5
 kind = "error"
-prefix = "browser_sandbox_unavailable"
-
-# Area 4's known-certificates store (#628): `certs.list`, Collie's `certs
-# list` and the store's format.
-[[area]]
-number = 4
-kind = "operation"
-prefix = "certs."
-
-[[area]]
-number = 4
-kind = "command"
-prefix = "certs."
-
-[[area]]
-number = 4
-kind = "format"
-prefix = "known-certificates"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "consent."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "wall."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "filter_lists."
-
-# The version of the Clean-up rules a Run holds to (#714, ADR 0047): its
-# settings and its manifest's format.
-[[area]]
-number = 5
-kind = "setting"
-prefix = "clean_up."
-
-[[area]]
-number = 5
-kind = "format"
-prefix = "clean-up-rules"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "session.source"
-
-# A crawl's Session pool (#920, ADR 0088): its keys are area 6's.
-[[area]]
-number = 6
-kind = "setting"
-prefix = "session.pool."
-
-# Area 8's proxy-tier escalation (#600, ADR 0021): its `escalation.*` keys.
-[[area]]
-number = 8
-kind = "setting"
-prefix = "escalation."
-
-# The Response cache (spec #580, #793, #798, ADR 0046): its settings, the
-# refusal of a `replay` the Operator policy does not allow, its format, and
-# its upkeep's `cache.*` operations with their commands.
-[[area]]
-number = 6
-kind = "setting"
-prefix = "cache."
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "cache."
-
-[[area]]
-number = 6
-kind = "command"
-prefix = "cache."
+prefix = "responses_not_kept"
 
 [[area]]
 number = 6
 kind = "error"
-prefix = "replay_not_allowed"
+prefix = "attempt_ended"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "browser_required"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "effect_staging_refused"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "recording_invalid"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "response_not_document"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "response_not_ok"
 
 [[area]]
 number = 6
@@ -1192,809 +280,28 @@ prefix = "response_not_recorded"
 [[area]]
 number = 6
 kind = "error"
-prefix = "recording_invalid"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "recording."
-
-[[area]]
-number = 6
-kind = "format"
-prefix = "response-cache"
-
-[[area]]
-number = 6
-kind = "format"
-prefix = "warc"
-
-# The tier that fetches a crawl request's document (spec #579, #759).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.tier"
-
-# Where a Label's HTTP leaves from under `auto`: the Session's browser,
-# the transport, or what was learned (spec #2413, #2415).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.http_from"
-
-# Whether a crawl may use the light-browser tier (spec #579, #771).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.light_browser"
-
-# How the tier choice samples a Label on a domain (spec #579's
-# `comparison`, #768).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.sample."
-
-# The encoding forced on a crawl request's document, in spec #582's
-# settings table (#926 declares it; `fetch.tier_race` falls under area 5's
-# `fetch.tier`).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "fetch.encoding"
-
-# The responses a Label keeps for its handler (ADR 0110): area 5 keeps them
-# at interception (#778), area 11 reads them; #939 declares the key and area 6's
-# refusal at the Run's start.
-[[area]]
-number = 6
-kind = "setting"
-prefix = "fetch.kept_responses."
-
-[[area]]
-number = 5
-kind = "command"
-prefix = "crawl-request.kept-responses"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "responses_not_kept"
-
-# The media types a Label's handler takes (ADR 0119, #950).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.content_types"
-
-# The main-content step `page.formats` reads with (ADR 0007, #788).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "content."
-
-# How `page.formats` measures ADR 0047's share of the main content the
-# Clean-up rules removed (ADR 0138, #1913).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "extraction."
-
-# Area 6, Collection, Foxhound: a Label that keeps its URLs' fragments
-# (ADR 0120, #939).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.keep_url_fragment"
-
-# Area 8, Stealth and Challenge solving, Foxhound: trap-link avoidance
-# (ADRs 0023 and 0035, #1157).
-[[area]]
-number = 8
-kind = "setting"
-prefix = "crawl.trap_links."
-
-# The Frontier's learning from the crawl's pages, switchable (ADR 0138).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "frontier.learning"
-
-# The per-page features a crawl switches off for throughput (ADR 0138,
-# #1921): its Provenance log, its Records and its Block classification.
-[[area]]
-number = 6
-kind = "setting"
-prefix = "provenance.log"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "dataset.records"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.block_classification"
-
-# The redirects and refresh stubs a crawl request's fetch follows (spec
-# #579, #762, ADR 0118).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.redirect."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "fetch.refresh."
-
-# The statuses a handler is handed, and the responses it is not (ADRs 0093
-# and 0118; #762).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.handle_statuses"
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "response_not_ok"
-
-# The operator's robots.txt product token, which the navigation gate's
-# group selection merges with Foxhound's (spec #579's `robots_token`, #760).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "site_preferences.robots_txt_user_agent"
-
-# A crawl's robots.txt switch and Crawl-delay bound, and every run's
-# Purpose and AI-use signal switch (spec #581, #883; ADR 0086).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.respect_robots_txt"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.mark_robots_txt_ignored"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.max_crawl_delay"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.respect_use_signals"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.purpose"
-
-# Whether a program's own navigation reads robots.txt for Provenance
-# (spec #580, #2448; ADR 0086).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "site_preferences.read_robots_txt_for_navigation"
-
-# The HTTP tier's hedged requests and coalescing (RT-20, #238).
-[[area]]
-number = 3
-kind = "setting"
-prefix = "fetch.hedge."
-
-[[area]]
-number = 3
-kind = "setting"
-prefix = "fetch.coalesce"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "paid_fetch."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "browser."
-
-# Area 5, Browser automation: Spare browser pages held by a Session between
-# crawl requests (ADR 0143; #2182).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "crawl.browser."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "network.throttle"
-
-# Live hiding (#715): ADR 0083 names ADR 0047's `live_hiding`
-# `live_view.hiding`.
-[[area]]
-number = 5
-kind = "setting"
-prefix = "live_view.hiding"
-
-# Area 5, Site access (specs #576 to #579): a Run's pages, their navigations
-# and the Error codes of their browsers (#695, #698).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "run.new_page"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.goto"
-
-# A Session's proxy (#708): `proxy.*` and its two Error codes.
-[[area]]
-number = 5
-kind = "setting"
-prefix = "proxy."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "proxy_"
-
-# A Run's own Sessions (#697): `run.new_session`, `session.new_page` and
-# `session.close`.
-[[area]]
-number = 5
-kind = "operation"
-prefix = "run.new_session"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.new_page"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.close"
-
-# The other navigations (#698): `page.reload`, `page.go_back`, `page.go_forward`.
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.reload"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.go_"
-
-# Area 6, Collection (spec #580): the page formats (#783).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "page.formats"
-
-# Area 11, Client surfaces (spec #611): a page's HTML content on every tier
-# (ADR 0093, #1473).
-[[area]]
-number = 11
-kind = "operation"
-prefix = "page.content"
-
-# Area 6, Collection (spec #580): a page's fields read in one call on
-# every tier (ADR 0147, #2402).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "page.read"
-
-# A call a forced fetch tier cannot serve exactly (ADR 0093): area 6's
-# served-call table (#931) raises it; #767 declares it first.
-[[area]]
-number = 6
-kind = "error"
-prefix = "browser_required"
-
-# A call on the document of a page with no document (ADR 0119; #931).
-[[area]]
-number = 6
-kind = "error"
-prefix = "response_not_document"
-
-# The refusal the page's navigation gate raises, which area 6 declares
-# (spec #578; #720 builds the gate).
-[[area]]
-number = 6
-kind = "error"
 prefix = "site_preferences_refused"
 
 [[area]]
-number = 5
-kind = "error"
-prefix = "navigation_"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_crashed"
-
-# A page's events the engine fell behind (#703).
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_events_lost"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "browser_launch_failed"
-
-# The full build's headless launch with no GUI session on macOS (#3224).
-[[area]]
-number = 5
-kind = "error"
-prefix = "browser_needs_gui_session"
-
-# The guard's locator actions and their refusal (#700).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "locator."
-
-# Input with no target, each call marked unguarded (#3280).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.keyboard."
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.mouse."
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.touchscreen."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "target_not_unique"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "target_unsupported"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "action."
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "locator."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "selector_invalid"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "pattern_unsupported"
-
-# The Page check and its verdicts (#710, ADRs 0006 and 0092).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "session.page_check"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_check_failed"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "logged_out"
-
-# The Human pause (#732, ADRs 0092 and 0113).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.pause"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "human_pause_declined"
-
-# HTTP authentication credentials bound to domains (#733, ADR 0092).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "session.http_credentials"
-
-# Two-factor code sources and Human pause recovery toggle (#734, ADRs 0006, 0092).
-[[area]]
-number = 5
-kind = "setting"
-prefix = "code_sources"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "session.recovery."
-
-# Profile directory used in place and session.save_identity (#737, ADRs 0056, 0092).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.save_identity"
-
-# SDK-only cookies and Web Storage (#746, ADR 0092).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.cookies"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.add_cookies"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.clear_cookies"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.local_storage"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.session_storage"
-
-# Saved identities: encrypted install store and identity.* operations (#736, ADRs 0015, 0035, 0056, 0098).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "identity."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "saved_identity_"
-
-[[area]]
-number = 5
-kind = "setting"
-prefix = "saved_identity."
-
-[[area]]
-number = 5
-kind = "command"
-prefix = "identity."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "profile_directory_"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "session_not_savable"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "session_persistence_failed"
-
-# Consented remote debugging of the person's running browser (#742, ADR 0056).
-[[area]]
-number = 5
-kind = "error"
-prefix = "remote_debugging_disabled_by_policy"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "running_browser_unsupported"
-
-# Source domain bounds (#745, ADR 0056); `needs_you.answer_approval` is covered by `needs_you.`.
-[[area]]
-number = 5
-kind = "error"
-prefix = "domain_not_allowed"
-
-# Raw CDP sessions (page.newCDPSession(), #751, ADR 0085).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.new_cdp_session"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "cdp_session."
-
-[[area]]
-number = 5
-kind = "event"
-prefix = "cdp_session."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "cdp_command_refused"
-
-# Lending a page to a third-party CDP library (page.lend(), #749, ADR 0089).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.lend"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "cdp_endpoint."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "session_reserved"
-
-# Borrowing the program's own browser over the SDK connection (run.borrow(), #744, ADR 0056/0089).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "run.borrow"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "borrow_requires_cdp"
-
-# A Block cause on a Session a program or an Agent opened (#711, ADRs 0088
-# and 0092).
-[[area]]
-number = 5
-kind = "error"
-prefix = "blocked"
-
-# The page's and the Session's routes, their answers and their Error codes
-# (#702).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.route"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.route"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "route."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_handler_failed"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "route_already_handled"
-
-# Page functions and init scripts, and their Error codes (#704).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.evaluate"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.add_init_script"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_function_failed"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "page_value_invalid"
-
-# A page's events, its listener and its responses' bodies (#703).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.on"
-
-# The page's app-state waits, `page.wait_for_request_finished` among them
-# (#703, #705); the locator waits fall under `locator.`.
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.wait_for_"
-
-# Dialogs, popups and the page's close (#719).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "dialog."
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "dialog_already_handled"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.close"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.on"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "session.pages"
-
-[[area]]
-number = 5
-kind = "event"
-prefix = "session.page"
-
-# The request API on a page's Session, through the browser-fetch tier
-# (#706).
-[[area]]
-number = 5
-kind = "operation"
-prefix = "page.request"
-
-[[area]]
-number = 5
-kind = "operation"
-prefix = "response."
-
-[[area]]
-number = 5
-kind = "event"
-prefix = "web_socket."
-
-# A navigation's redirect loops, cut documents and downloads (#699).
-[[area]]
-number = 5
-kind = "error"
-prefix = "too_many_redirects"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "response_truncated"
-
-[[area]]
-number = 5
-kind = "event"
-prefix = "page."
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "delivery."
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "webhook."
-
-# A crawl's Sinks, one map of entries by name (#1121), their operations,
-# commands, error codes and crawl-level Sink settings (#1128, #1142, #1146, #1149).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "sinks"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "sink."
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.min_sink_guarantee"
-
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.on_sink_failure"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "sink."
-
-[[area]]
-number = 6
-kind = "command"
-prefix = "sink."
-
-[[area]]
 number = 6
 kind = "error"
-prefix = "sink_"
-# The Browser cache's commands (#259, #1203): `browser install` and `browser clean`.
-[[area]]
-number = 3
-kind = "command"
-prefix = "browser."
-
-# The hidden Attached-engine entry of both executables, which an SDK starts
-# (spec #213).
-[[area]]
-number = 3
-kind = "command"
-prefix = "attached-engine"
-
-# Area 3's event stream and page bodies (spec #213, #216): the subscription
-# and its events, a Run's axis changes, and `page.body` with its Error code.
-[[area]]
-number = 3
-kind = "operation"
-prefix = "events."
+prefix = "staging_full"
 
 [[area]]
-number = 3
-kind = "event"
-prefix = "events."
-
-[[area]]
-number = 3
-kind = "event"
-prefix = "run."
-
-[[area]]
-number = 3
-kind = "operation"
-prefix = "page.body"
-
-[[area]]
-number = 3
+number = 7
 kind = "error"
-prefix = "body_"
+prefix = "fetch_backend_unavailable"
 
-# Area 3's settings command (#225): `config explain`.
 [[area]]
-number = 3
-kind = "command"
-prefix = "config."
+number = 7
+kind = "error"
+prefix = "fetch_handler_failed"
 
-# Area 11, the Client surfaces (spec #606): the Error codes an SDK's own
-# runtime raises about its Connection (#1216).
+[[area]]
+number = 8
+kind = "error"
+prefix = "challenge_unsolved"
+
 [[area]]
 number = 11
 kind = "error"
@@ -2008,18 +315,8 @@ prefix = "connection_forked"
 [[area]]
 number = 11
 kind = "error"
-prefix = "engine_exited"
+prefix = "connection_overloaded"
 
-# The Error code the Python SDK raises for an async value used from another
-# event loop or thread (ADR 0081; issue 1275).
-[[area]]
-number = 11
-kind = "error"
-prefix = "event_loop_mismatch"
-
-# The Error code an SDK raises for handlers asked on an edge runtime (ADR
-# 0049; issue 3175) or a non-importable Crawl with `workers > 1` (ADR 0024;
-# issue 1497).
 [[area]]
 number = 11
 kind = "error"
@@ -2028,7 +325,17 @@ prefix = "crawl_not_importable"
 [[area]]
 number = 11
 kind = "error"
+prefix = "daemon_unreachable"
+
+[[area]]
+number = 11
+kind = "error"
 prefix = "edge_handlers_unsupported"
+
+[[area]]
+number = 11
+kind = "error"
+prefix = "engine_exited"
 
 [[area]]
 number = 11
@@ -2040,662 +347,22 @@ number = 11
 kind = "error"
 prefix = "engine_output_invalid"
 
-# The Error code an SDK raises for a listener that threw (ADR 0081; issue
-# 1277).
 [[area]]
 number = 11
 kind = "error"
-prefix = "listener_failed"
+prefix = "event_loop_mismatch"
 
-# The Error code an SDK raises when a program asks AI work for an output its
-# Verdict does not prove (ADR 0079; issue 1243).
-[[area]]
-number = 11
-kind = "error"
-prefix = "not_verified"
-
-# The Error code an AI verb fails with when a navigation it did not start
-# replaces the document it read, which the SDKs' error catalog declares
-# (ADR 0114; issue 3168).
-[[area]]
-number = 11
-kind = "error"
-prefix = "page_navigated_during_call"
-
-# The Error code an SDK raises for a listener of published events that fell
-# too far behind its own queue (ADR 0081; issue 2986).
-[[area]]
-number = 11
-kind = "error"
-prefix = "listener_events_lost"
-
-# The Error code an SDK raises when a schema's own validation throws
-# something other than a rejection (ADR 0082; issue 1338).
-[[area]]
-number = 11
-kind = "error"
-prefix = "schema_validator_failed"
-
-# The Error code a Connection's own bounds refuse a call with (issue 2332).
-[[area]]
-number = 11
-kind = "error"
-prefix = "connection_overloaded"
-
-# The Error code an SDK's webhook verification helper raises for a call
-# that is no verified delivery (ADR 0027; issue 1391).
-[[area]]
-number = 11
-kind = "error"
-prefix = "webhook_invalid"
-
-# The body of a `webhook` channel's delivery, which each SDK's verification
-# helper reads (ADRs 0027 and 0030; issue 1391).
-[[area]]
-number = 11
-kind = "format"
-prefix = "notification-payload"
-
-# A Client's own bounds on its transport, set in `connect()`'s own
-# `settings` (issue 2518).
-[[area]]
-number = 11
-kind = "setting"
-prefix = "connection.max_"
-
-# The Notification channels (ADR 0027; issue 1385).
-[[area]]
-number = 11
-kind = "setting"
-prefix = "notifications."
-
-# Integration Notification subscriptions (ADR 0027; issue 1403).
-[[area]]
-number = 11
-kind = "operation"
-prefix = "notification."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "notification."
-
-# The Daemon's HTTP listener (ADR 0027; issue 1400).
-[[area]]
-number = 11
-kind = "setting"
-prefix = "http_listener."
-
-# The Error code an SDK's `json()` raises itself for a body that is not
-# the JSON asked for (ADR 0085; issue 2803).
 [[area]]
 number = 11
 kind = "error"
 prefix = "response_not_json"
 
-# Area 11, the Client surfaces (spec #608): ADR 0069's exit-code table,
-# every row of which is a CLI exit code (#1188).
-[[area]]
-number = 11
-kind = "exit"
-prefix = ""
-
-# The Error codes whose rows of the exit-code table #1188 declared before
-# their areas raise them: a path the program chose that cannot be written
-# (ADR 0116) and exhausted resources (ADRs 0040, 0122) are area 3's, an
-# outdated Browser host (ADR 0096) area 5's.
-[[area]]
-number = 3
-kind = "error"
-prefix = "path_not_writable"
-
-[[area]]
-number = 3
-kind = "error"
-prefix = "resources_exhausted"
-
-# Area 3's shedding ladder (#236, ADR 0040): a page the Resource governor
-# ends past its memory cap.
-[[area]]
-number = 3
-kind = "error"
-prefix = "page_memory_exceeded"
-
-[[area]]
-number = 5
-kind = "error"
-prefix = "browser_host_outdated"
-
-# A hosted Browser host whose link is lost (spec #594, decision 4; #756).
-[[area]]
-number = 5
-kind = "error"
-prefix = "browser_host_unreachable"
-
-# The `browser-host` command (ADRs 0022, 0096; #753).
-[[area]]
-number = 5
-kind = "command"
-prefix = "browser-host"
-
-# Area 10, Scheduling (specs #588 and #589): the Schedule operations, the
-# CLI's `schedule` commands and their Error codes (#854).
-[[area]]
-number = 10
-kind = "operation"
-prefix = "schedule."
-
-[[area]]
-number = 10
-kind = "command"
-prefix = "schedule."
-
-[[area]]
-number = 10
-kind = "error"
-prefix = "schedule_"
-
-[[area]]
-number = 10
-kind = "setting"
-prefix = "schedule."
-
-# Area 12 (spec #592).
-# Foxhound's Datasets screen (#1211, spec #593): `dataset.list` and
-# `dataset.page`, which the Records grid reads.
-[[area]]
-number = 12
-kind = "operation"
-prefix = "dataset."
-
-# Its Operator policy editor (#874): the Error code of a stale digest.
-[[area]]
-number = 12
-kind = "error"
-prefix = "policy_conflict"
-
-# Area 12's "Needs you" (#852): its operations, its event and its commands.
-[[area]]
-number = 12
-kind = "operation"
-prefix = "needs_you."
-
-[[area]]
-number = 12
-kind = "event"
-prefix = "needs_you."
-
-[[area]]
-number = 12
-kind = "command"
-prefix = "needs-you"
-
-# Area 12's Live view (ADR 0031, spec #1937): its settings and the Error
-# code of a full channel. Live hiding stays area 5's.
-[[area]]
-number = 12
-kind = "setting"
-prefix = "live_view.enabled"
-
-[[area]]
-number = 12
-kind = "setting"
-prefix = "live_view.max_viewers"
-
-[[area]]
-number = 12
-kind = "setting"
-prefix = "live_view.tier"
-
-[[area]]
-number = 12
-kind = "error"
-prefix = "live_view_viewer_limit"
-
-# The Error code a Client raises when its Connection drops (#817).
 [[area]]
 number = 12
 kind = "error"
 prefix = "connection_lost"
 
-# Area 12's Accounts store (#1941, spec #1937): `accounts.enabled` and the
-# store's format.
-[[area]]
-number = 12
-kind = "setting"
-prefix = "accounts."
-
-[[area]]
-number = 12
-kind = "format"
-prefix = "accounts-store"
-
-# Area 11, the Client surfaces (spec #608): the Error code a CLI command
-# fails with when no Daemon answers it (G14).
-[[area]]
-number = 11
-kind = "error"
-prefix = "daemon_unreachable"
-
-# Area 11, the Client surfaces (spec #608): the commands generated from the
-# catalog (#1174).
-[[area]]
-number = 11
-kind = "command"
-prefix = "engine."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "run."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "sample."
-
-# The sequences, offered with `--follow` (#1180).
-[[area]]
-number = 11
-kind = "command"
-prefix = "events."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "page."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "response."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "locator."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "session."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "key-value-store."
-
-# Foxhound's crawl commands beside Collie's (#1512).
-[[area]]
-number = 11
-kind = "command"
-prefix = "crawl."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "dataset."
-
-# The starts of Runs with no handler in the program, a Recipe's run and a
-# code-free catalog run, their operations and their commands (#3396).
-[[area]]
-number = 11
-kind = "operation"
-prefix = "recipe.start"
-
-[[area]]
-number = 11
-kind = "operation"
-prefix = "catalog_run.start"
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "recipe.start"
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "catalog-run.start"
-
-# The Recipe format: its manifest and the refusal of a Recipe that is not
-# valid (issue 1663).
-[[area]]
-number = 11
-kind = "format"
-prefix = "recipe-manifest"
-
-# The published Operation catalog format attached to every GitHub Release
-# (issue 1662).
-[[area]]
-number = 1
-kind = "format"
-prefix = "published-catalog"
-
-[[area]]
-number = 11
-kind = "error"
-prefix = "recipe_invalid"
-
-# The command that prints a Recipe's digest (#1664).
-[[area]]
-number = 11
-kind = "command"
-prefix = "recipe.digest"
-
-# The check of the installation (#1206).
-[[area]]
-number = 11
-kind = "command"
-prefix = "doctor"
-
-# A project started from a starter (#1422).
-[[area]]
-number = 11
-kind = "command"
-prefix = "init"
-
-# Area 8, Stealth and Challenge solving (specs #599 and #600): every Block
-# cause, the closed list both Products share (#849).
-[[area]]
-number = 8
-kind = "block-cause"
-prefix = ""
-
-# A Session's Identity profile, the `stealth.*` items (#904).
-# `browser.access_mode` stays with area 5's `browser.` entry.
-[[area]]
-number = 8
-kind = "setting"
-prefix = "stealth."
-
-# What an `identified` Session signs its requests with, Web Bot Auth's key
-# and directory (#1551).
-[[area]]
-number = 8
-kind = "setting"
-prefix = "identified."
-
-# The key an `identified` Session signs with and its key directory, made
-# and exported by `signing_key.*` and `signing-key` (#1551).
-[[area]]
-number = 8
-kind = "operation"
-prefix = "signing_key."
-
-[[area]]
-number = 8
-kind = "command"
-prefix = "signing-key."
-
-# A Challenge the ladder ended without passing (spec #598, ADR 0088).
-[[area]]
-number = 8
-kind = "error"
-prefix = "challenge_unsolved"
-
-# Area 9, AI and agent: a Model provider that cannot answer for now, after
-# the engine's retries (ADR 0101, #3167).
-[[area]]
-number = 9
-kind = "error"
-prefix = "model_unavailable"
-
-# Area 9, AI and agent (spec #601, #2464): default-mode page accessibility
-# snapshot (ADRs 0091 and 0121).
-[[area]]
-number = 9
-kind = "operation"
-prefix = "page.aria_snapshot"
-
-# Area 6, Collection, Foxhound (specs #581 and #582): what the Frontier
-# answers each seed and a handler's enqueue (#828), and the call on an
-# attempt that ended, which every member of a handler's context answers
-# (ADR 0093).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "crawl_request."
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.seeds"
-
-# A Dataset's cursor, `run.records` (#961, ADR 0103).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.records"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.add_seed"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.retry_failed"
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "attempt_ended"
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "effect_staging_refused"
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "staging_full"
-
-# Area 6, Collection, Foxhound: Datasets and their Records (#956).
-[[area]]
-number = 6
-kind = "error"
-prefix = "dataset_"
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "record_invalid"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.rejected_records"
-
-# A Dataset's Export and the engine side of an `Export` (#980, ADR 0103).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "run.export"
-
-[[area]]
-number = 6
-kind = "operation"
-prefix = "export."
-
-[[area]]
-number = 6
-kind = "format"
-prefix = "export"
-
-# The `export.*` settings that shape an Export's format (#984, ADR 0119).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "export."
-
-# The `warc.*` settings that configure a crawl's WARC 1.1 archive output (#1031, ADRs 0105 and 0122).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "warc."
-
-# The refusal of an XLSX Export past what a sheet holds (#1678).
-[[area]]
-number = 6
-kind = "error"
-prefix = "sheet_"
-
-# Area 6, Collection, Foxhound: the crawl's scope (#840).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.scope."
-
-# Area 6, Collection, Foxhound: the crawl's bounds and the caps on a URL's
-# shape (#843).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.max_"
-
-# Area 6, Collection, Foxhound: per-path budgets (#847).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.path_budgets"
-
-# Area 6, Collection, Foxhound: a Payload's cap, its check at enqueue and
-# the schema check a resume runs (#860).
-[[area]]
-number = 6
-kind = "setting"
-prefix = "crawl.payload."
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "payload_"
-
-# Area 6, Collection (spec #580, Collie's part): a Run's Key-value store
-# (#791).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "key_value_store."
-
-# A Download's file the engine keeps with its Run, saved under ADR 0116's
-# rule (#790).
-[[area]]
-number = 6
-kind = "operation"
-prefix = "download."
-
-[[area]]
-number = 6
-kind = "error"
-prefix = "value_invalid"
-
-# The SQL tab (spec #593): `dataset.query`'s limits and its Error codes;
-# the operation is under `dataset.` above.
-[[area]]
-number = 12
-kind = "setting"
-prefix = "dataset.query."
-
 [[area]]
 number = 12
 kind = "error"
-prefix = "query_"
-
-# Full-text search (#1217, spec #593): `dataset.search` is under `dataset.`
-# above; search across runs, its command, and the indexing setting.
-[[area]]
-number = 12
-kind = "operation"
-prefix = "record."
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "record."
-
-[[area]]
-number = 12
-kind = "setting"
-prefix = "dataset.search."
-
-# Area 11, the Client surfaces (spec #608): the MCP profiles and the agent
-# skills, each a Feature once it exists.
-[[area]]
-number = 11
-kind = "mcp-profile"
-prefix = ""
-
-[[area]]
-number = 11
-kind = "skill"
-prefix = ""
-
-# `skill install` and its refusal.
-[[area]]
-number = 11
-kind = "command"
-prefix = "skill."
-
-# `mcp` server command and settings (spec #608, tickets #1359, #1363).
-[[area]]
-number = 11
-kind = "command"
-prefix = "mcp"
-
-[[area]]
-number = 11
-kind = "setting"
-prefix = "mcp."
-
-[[area]]
-number = 11
-kind = "error"
-prefix = "skill_"
-
-[[area]]
-number = 11
-kind = "command"
-prefix = "auth"
-
-# Sample Plugin kinds (area 1) and the real Plugin kinds (area 7, spec #596).
-[[area]]
-number = 1
-kind = "plugin-kind"
-prefix = "sample_"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "extract"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "secret"
-
-[[area]]
-number = 7
-kind = "plugin-kind"
-prefix = "notification"
-
-# Area 6, Collection (spec #582): every built-in Sink.
-[[area]]
-number = 6
-kind = "sink"
-prefix = ""
-
-# Area 11, the Client surfaces (specs #608 and #611): every Framework adapter
-# and every Integration action or trigger.
-[[area]]
-number = 11
-kind = "adapter"
-prefix = ""
-
-[[area]]
-number = 11
-kind = "integration"
-prefix = ""
+prefix = "policy_conflict"

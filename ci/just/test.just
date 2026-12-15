@@ -63,12 +63,15 @@ docs-samples-changed base="" head="":
     source ci/output-value.sh
     mkdir -p target/docs-samples
     filter_file="$PWD/target/docs-samples/changed-filter.json"
-    diff_args=(--write-filter "$filter_file")
+    tmp_filter="$PWD/target/docs-samples-changed-filter.json"
+    trap 'rm -f "$tmp_filter"' EXIT
+    diff_args=(--write-filter "$tmp_filter")
     [[ -z "{{ base }}" ]] || diff_args+=(--base "{{ base }}")
     [[ -z "{{ head }}" ]] || diff_args+=(--head "{{ head }}")
     summary=$({{ _xtask }} docs-samples changed "${diff_args[@]}")
     count=$(output_value count "$summary")
     if [[ "$count" == "0" ]]; then
+      mv -f "$tmp_filter" "$filter_file"
       echo "docs-samples-changed: zero newly added or modified runnable samples; skipping sample runners."
       exit 0
     fi
@@ -85,6 +88,7 @@ docs-samples-changed base="" head="":
     rustdoc_foxhound=$(output_value rustdoc_foxhound "$summary")
     echo "docs-samples-changed: executing $count changed runnable sample(s) via [$runners]"
     {{ _xtask }} docs-samples extract
+    mv -f "$tmp_filter" "$filter_file"
     tools=(--tool proving_ground --tool test_env)
     if (( vitest_collie + pytest_collie + trycmd_collie + rmcp_collie > 0 )) || [[ -n "$rustdoc_collie" ]]; then
       tools+=(--tool collie)

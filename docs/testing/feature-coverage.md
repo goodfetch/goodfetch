@@ -9,7 +9,7 @@ Decided in [ADR 0072](../adr/0072-every-feature-in-a-generated-inventory-has-a-p
 - **Write a Feature as `<kind>:<id>`.** Declared kinds: `row:` (an ADR 0037 matrix row that is not `excluded`) and `story:<area>-<n>` (a spec's user story). Generated kinds: `operation:`, `error:`, `event:`, `setting:`, `command:`, `exit:`, `format:`, `plugin-kind:`, `block-cause:`, `sink:`, `mcp-profile:`, `skill:`, `adapter:` and `integration:`.
 - **A contract you add is a Feature in the same pull request,** and that pull request adds a test that declares it. The Quick suite fails until it does.
 - **Never renumber or reuse a story ID.** A new story takes its spec's next number; a removed one stays with `status = "retired"` and a `reason`.
-- **Give every declared Feature a milestone**, and every generated Feature an owning area through `features/areas.toml`.
+- **Give every declared Feature a milestone**, and every generated Feature an owning area (auto-derived from Feature kind, CLI command group, dotted namespace, or `crates/goodfetch-protocol/src/` module layout, with explicit overrides in `features/areas.toml` when non-derivable).
 
 ### Declaring what a test proves
 

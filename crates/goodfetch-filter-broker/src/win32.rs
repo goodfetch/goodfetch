@@ -30,10 +30,6 @@
     clippy::disallowed_methods,
     reason = "the filter broker service runs blocking Win32 I/O outside any async engine runtime"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "Windows service control callbacks and pipe handler threads run outside loom-tested engine concurrency (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -43,10 +39,10 @@ use std::os::windows::io::FromRawHandle as _;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::sync::Mutex;
+use crate::service_stop::{ServiceExitStatus, ServiceStopCoordinator, run_service_loop};
+use crate::sync::{AtomicBool, AtomicUsize, Mutex, Ordering};
 
 use goodfetch_confinement::attestation::{AttestationTrustRoot, release_signer, sha256_digest};
 use goodfetch_confinement::windows::broker::{
@@ -90,8 +86,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::EventLog::{
-    DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, RegisterEventSourceW,
-    ReportEventW,
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
+    RegisterEventSourceW, ReportEventW,
 };
 use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
@@ -865,6 +861,7 @@ impl EventLogSink for Win32EventLog {
         let severity = match event.severity() {
             EventSeverity::Information => EVENTLOG_INFORMATION_TYPE,
             EventSeverity::Warning => EVENTLOG_WARNING_TYPE,
+            EventSeverity::Error => EVENTLOG_ERROR_TYPE,
         };
         // SAFETY: `strings` and `message` stay live across `ReportEventW`.
         unsafe {
@@ -968,6 +965,45 @@ pub fn current_user_sid() -> io::Result<String> {
     Ok(result)
 }
 
+fn create_broker_pipe_instance(
+    pipe_name: &str,
+    pipe_wide: &[u16],
+    sd: PSECURITY_DESCRIPTOR,
+    first: bool,
+) -> Result<HANDLE, String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("invariant: SECURITY_ATTRIBUTES fits in u32"),
+        lpSecurityDescriptor: sd,
+        bInheritHandle: FALSE,
+    };
+    let open_mode = if first {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
+    // SAFETY: creates one duplex byte-mode named pipe instance rejecting remote clients.
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            pipe_wide.as_ptr(),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &raw const sa,
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
+        return Err(format!(
+            "CreateNamedPipeW({pipe_name}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(pipe)
+}
+
 /// Serves the named pipe at `pipe_name` (restricted by `allowed_user_sid`'s
 /// SDDL DACL) until `stop_flag` becomes `true`, reconciling orphan filters on
 /// startup and coordinating engine drain on stop.
@@ -1023,37 +1059,8 @@ pub fn serve_pipe_loop(
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut first = true;
     while !stop_flag.load(Ordering::Acquire) {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("invariant: SECURITY_ATTRIBUTES fits in u32"),
-            lpSecurityDescriptor: sd,
-            bInheritHandle: FALSE,
-        };
-        let open_mode = if first {
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-        } else {
-            PIPE_ACCESS_DUPLEX
-        };
+        let pipe = create_broker_pipe_instance(pipe_name, &pipe_wide, sd, first)?;
         first = false;
-        // SAFETY: creates one duplex byte-mode named pipe instance rejecting remote clients.
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                pipe_wide.as_ptr(),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                64 * 1024,
-                64 * 1024,
-                0,
-                &raw const sa,
-            )
-        };
-        if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
-            return Err(format!(
-                "CreateNamedPipeW({pipe_name}) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
         // SAFETY: waits for one client connection.
         let connected = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if connected == FALSE {
@@ -1357,7 +1364,7 @@ pub fn uninstall_broker() -> Result<usize, String> {
     Ok(report.removed_filter_ids.len())
 }
 
-static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
+static SERVICE_STOP: ServiceStopCoordinator = ServiceStopCoordinator::new();
 static SERVICE_USER_SID: Mutex<Option<String>> = Mutex::new(None);
 static STATUS_HANDLE: Mutex<usize> = Mutex::new(0);
 
@@ -1398,8 +1405,8 @@ unsafe extern "system" fn service_ctrl_handler(
     _context: *mut core::ffi::c_void,
 ) -> u32 {
     if control == SERVICE_CONTROL_STOP {
-        SERVICE_STOP.store(true, Ordering::Release);
-        set_scm_state(SERVICE_STOP_PENDING);
+        SERVICE_STOP.request_stop();
+        set_scm_state(SERVICE_STOP_PENDING, ServiceExitStatus::OK);
     }
     0
 }
@@ -1413,31 +1420,26 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     if let Some(mut slot) = STATUS_HANDLE.lock_if_live() {
         *slot = handle as usize;
     }
-    set_scm_state(SERVICE_START_PENDING);
+    set_scm_state(SERVICE_START_PENDING, ServiceExitStatus::OK);
     let user_sid = SERVICE_USER_SID
         .lock_if_live()
         .and_then(|slot| slot.clone())
         .or_else(|| current_user_sid().ok())
         .unwrap_or_default();
-    set_scm_state(SERVICE_RUNNING);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_watcher = Arc::clone(&stop);
-    let _ = std::thread::spawn(move || {
-        while !SERVICE_STOP.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        stop_watcher.store(true, Ordering::Release);
+    set_scm_state(SERVICE_RUNNING, ServiceExitStatus::OK);
+    let mut event_log = Win32EventLog::open();
+    let exit_status = run_service_loop(&SERVICE_STOP, &mut event_log, |stop| {
+        serve_pipe_loop(
+            DEFAULT_PIPE_NAME,
+            &user_sid,
+            AttestationTrustRoot::bundled(),
+            stop,
+        )
     });
-    let _ = serve_pipe_loop(
-        DEFAULT_PIPE_NAME,
-        &user_sid,
-        AttestationTrustRoot::bundled(),
-        &stop,
-    );
-    set_scm_state(SERVICE_STOPPED);
+    set_scm_state(SERVICE_STOPPED, exit_status);
 }
 
-fn set_scm_state(state: u32) {
+fn set_scm_state(state: u32, exit: ServiceExitStatus) {
     let handle = STATUS_HANDLE
         .lock_if_live()
         .map_or(ptr::null_mut(), |slot| *slot as SERVICE_STATUS_HANDLE);
@@ -1452,8 +1454,8 @@ fn set_scm_state(state: u32) {
         } else {
             0
         },
-        dwWin32ExitCode: 0,
-        dwServiceSpecificExitCode: 0,
+        dwWin32ExitCode: exit.win32_exit_code,
+        dwServiceSpecificExitCode: exit.service_specific_exit_code,
         dwCheckPoint: 0,
         dwWaitHint: 5_000,
     };

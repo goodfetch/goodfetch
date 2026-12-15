@@ -60,8 +60,12 @@ fn sends_protocol_events_then_hangs() {
 }
 
 /// The probe's record of each event it sent, before it sent it, in the
-/// folder its parent gives it as its temporary folder.
+/// folder its parent passes via [`SENT_LOG_ENV`].
 pub(crate) const SENT: &str = "sent.log";
+
+/// Environment variable carrying the explicit path for the probe's [`SENT`]
+/// log, avoiding any implicit fallback to `/tmp`.
+pub(crate) const SENT_LOG_ENV: &str = "GOODFETCH_PROBE_SENT_LOG";
 
 #[test]
 #[ignore = "run as a child by seeded_kill::no_event_after_the_moment_is_sent"]
@@ -70,7 +74,9 @@ pub(crate) const SENT: &str = "sent.log";
     reason = "the probe paces its events and records them, as a slow engine would"
 )]
 fn sends_protocol_events_slowly_then_hangs() {
-    let sent = std::env::temp_dir().join(SENT);
+    let sent = std::path::PathBuf::from(
+        std::env::var_os(SENT_LOG_ENV).expect("parent test must pass GOODFETCH_PROBE_SENT_LOG"),
+    );
     for n in 1..=3 {
         for method in ["delivery.begin", "delivery.commit"] {
             let mut log = std::fs::OpenOptions::new()

@@ -12,8 +12,8 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use goodfetch_protocol::home::DaemonFile;
@@ -25,14 +25,55 @@ use crate::site::Site;
 
 const GOVERNOR: &str = "governor.http.floor = 16\ngovernor.http.ceiling = 16\n";
 
+struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut active = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Reads a complete HTTP/1.1 request header (`\r\n\r\n`). Returns `true` only
+/// when a non-empty, header-terminated HTTP request was received without I/O
+/// error or premature EOF.
+fn read_http_request_head(stream: &mut TcpStream) -> bool {
+    const MAX_HEAD_BYTES: usize = 16 * 1024;
+    let mut received = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                received.extend_from_slice(&chunk[..n]);
+                if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    return received.starts_with(b"GET ")
+                        || received.starts_with(b"HEAD ")
+                        || received.starts_with(b"POST ");
+                }
+                if received.len() >= MAX_HEAD_BYTES {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// Minimal loopback HTTP/1.1 server serving exact-size HTML pages and counting
 /// total and peak concurrent requests received.
 struct FixedSizeSite {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     received: Arc<AtomicUsize>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
     max_in_flight: Arc<AtomicUsize>,
+    workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -42,8 +83,9 @@ impl FixedSizeSite {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let received = Arc::new(AtomicUsize::new(0));
-        let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new((Mutex::new(0_usize), Condvar::new()));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let prefix = "<html><body><main>";
         let suffix = "</main></body></html>";
@@ -59,25 +101,45 @@ impl FixedSizeSite {
         let recv_loop = Arc::clone(&received);
         let in_flight_loop = Arc::clone(&in_flight);
         let max_loop = Arc::clone(&max_in_flight);
+        let workers_loop = Arc::clone(&workers);
         let thread = thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
                 if stop_loop.load(Ordering::Acquire) {
                     break;
                 }
                 let response = Arc::clone(&response);
+                let stop_worker = Arc::clone(&stop_loop);
                 let recv = Arc::clone(&recv_loop);
                 let cur_in_flight = Arc::clone(&in_flight_loop);
                 let peak = Arc::clone(&max_loop);
-                thread::spawn(move || {
-                    let mut buf = [0_u8; 2048];
-                    let _ = stream.read(&mut buf);
-                    let active = cur_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                let handle = thread::spawn(move || {
+                    if !read_http_request_head(&mut stream) {
+                        return;
+                    }
+                    let active = {
+                        let mut guard = cur_in_flight
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard += 1;
+                        *guard
+                    };
+                    let _in_flight_guard = InFlightGuard(Arc::clone(&cur_in_flight));
                     peak.fetch_max(active, Ordering::AcqRel);
                     recv.fetch_add(1, Ordering::AcqRel);
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
-                    cur_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    let written = stream
+                        .write_all(response.as_bytes())
+                        .and_then(|()| stream.flush());
+                    if let Err(err) = written
+                        && !stop_worker.load(Ordering::Acquire)
+                    {
+                        panic!("fixed-size test site failed to send HTTP response: {err}");
+                    }
                 });
+                workers_loop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(handle);
             }
         });
 
@@ -87,6 +149,7 @@ impl FixedSizeSite {
             received,
             in_flight,
             max_in_flight,
+            workers,
             thread: Some(thread),
         }
     }
@@ -104,8 +167,16 @@ impl FixedSizeSite {
     }
 
     fn reset_counts(&self) {
+        let (lock, cvar) = &*self.in_flight;
+        let mut active = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active > 0 {
+            active = cvar
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         self.received.store(0, Ordering::Release);
-        self.in_flight.store(0, Ordering::Release);
         self.max_in_flight.store(0, Ordering::Release);
     }
 }
@@ -115,7 +186,22 @@ impl Drop for FixedSizeSite {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.addr);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let result = thread.join();
+            if !thread::panicking() {
+                result.expect("fixed-size test site accept thread panicked");
+            }
+        }
+        let handles = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in handles {
+            let result = handle.join();
+            if !thread::panicking() {
+                result.expect("fixed-size test site worker thread panicked");
+            }
         }
     }
 }

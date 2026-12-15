@@ -35,14 +35,22 @@ function connectFailure(env: Readonly<Record<string, string>>): Promise<unknown>
 
 /** The members a class's values and the class itself carry, its constructor left out. */
 function members(type: { readonly prototype: object }): string[] {
-  return [
-    ...Reflect.ownKeys(type.prototype).filter((key) => key !== "constructor"),
-    ...Reflect.ownKeys(type).filter(
-      (key) => !["length", "name", "prototype"].includes(String(key)),
-    ),
-  ]
-    .map(String)
-    .toSorted();
+  const keys = new Set<string>();
+  for (
+    let proto: object | null = type.prototype;
+    proto !== null && proto !== Object.prototype;
+    proto = Object.getPrototypeOf(proto)
+  ) {
+    for (const key of Reflect.ownKeys(proto)) {
+      if (key !== "constructor") keys.add(String(key));
+    }
+  }
+  for (const key of Reflect.ownKeys(type)) {
+    if (!["length", "name", "prototype"].includes(String(key))) {
+      keys.add(String(key));
+    }
+  }
+  return [...keys].toSorted();
 }
 
 describe("a Foxhound Connection", () => {

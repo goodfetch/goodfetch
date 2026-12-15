@@ -607,11 +607,26 @@ mod tests {
         );
 
         // Standard Proving ground hostnames and non-hostile names resolve immediately.
-        for host in ["1.catalog.test", "scale.test", "1.bombs.test", "dos.test"] {
+        for host in [
+            "1.catalog.test",
+            "scale.test",
+            "1.bombs.test",
+            "dos.test",
+            "slowloris.dos.test",
+            "stalled-chunked.dos.test",
+            "minified.dos.test",
+            "robots.dos.test",
+        ] {
+            let zone = Zone::new([host], site);
             assert_eq!(
                 zone.lookup(host, Family::V4),
                 Reply::Addresses(vec![site], 0),
                 "{host} must resolve immediately"
+            );
+            let query = encode_query(0x1234, host, message::A);
+            assert!(
+                matches!(zone.respond(&query), WireResponse::Immediate(_)),
+                "{host} must answer WireResponse::Immediate"
             );
         }
         assert_eq!(
@@ -619,5 +634,88 @@ mod tests {
             Reply::NameError(0)
         );
         assert_eq!(zone.resolve("drop-dns.test"), None);
+    }
+
+    fn encode_query(id: u16, name: &str, record_type: u16) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&id.to_be_bytes());
+        msg.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.split('.') {
+            msg.push(u8::try_from(label.len()).expect("label length fits in u8"));
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.push(0);
+        msg.extend_from_slice(&record_type.to_be_bytes());
+        msg.extend_from_slice(&1_u16.to_be_bytes());
+        msg
+    }
+
+    #[test]
+    fn delayed_drop_dns_does_not_block_immediate_udp_queries_on_virtual_clock() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let mut hold = goodfetch_test_support::HeldClock::acquire();
+            let site: IpAddr = "127.0.0.1".parse().unwrap();
+            let zone = Arc::new(Zone::new(["1.catalog.test"], site));
+            let observations = Arc::new(Observations::with_mode(
+                BTreeMap::new(),
+                crate::observation::ObservationMode::Full,
+            ));
+            let server = DnsServer::bind("127.0.0.1:0".parse().unwrap(), zone, observations)
+                .await
+                .expect("bind DNS server");
+            let addr = server.address().unwrap();
+            let tracker = TaskTracker::new();
+            let stop = CancellationToken::new();
+            let server_task = tracker.spawn(server.run(tracker.clone(), stop.clone()));
+
+            let slow_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let fast_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+            slow_client
+                .send_to(
+                    &encode_query(0x0001, "delay-350.drop-dns.test", message::A),
+                    addr,
+                )
+                .await
+                .unwrap();
+            // Wait for the server task to read the delayed UDP packet and spawn
+            // its timer task, then yield once so the virtual sleep registers at t = 0.
+            while tracker.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+
+            fast_client
+                .send_to(&encode_query(0x0002, "1.catalog.test", message::A), addr)
+                .await
+                .unwrap();
+
+            // Standard hostname answers immediately while virtual time is still at t = 0.
+            let mut fast_buf = [0_u8; 512];
+            let fast_len = fast_client.recv(&mut fast_buf).await.unwrap();
+            assert_eq!(&fast_buf[..2], &0x0002_u16.to_be_bytes());
+            assert!(fast_len > 12);
+
+            // Before 350ms virtual time has elapsed, the delayed query has still not answered.
+            let mut slow_buf = [0_u8; 512];
+            hold.advance(Duration::from_millis(299)).await;
+            assert!(
+                matches!(slow_client.try_recv(&mut slow_buf), Err(ref e) if e.kind() == ErrorKind::WouldBlock),
+                "delay-350.drop-dns.test must not answer before 350ms of virtual time"
+            );
+
+            // Once 350ms elapses on the virtual clock, the delayed query completes.
+            hold.advance(Duration::from_millis(51)).await;
+            let slow_len = slow_client.recv(&mut slow_buf).await.unwrap();
+            assert_eq!(&slow_buf[..2], &0x0001_u16.to_be_bytes());
+            assert!(slow_len > 12);
+
+            stop.cancel();
+            let _ = server_task.await;
+            tracker.close();
+            tracker.wait().await;
+            hold.finish().await;
+        });
     }
 }

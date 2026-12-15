@@ -28,12 +28,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::ffi;
+use tokio::sync::watch;
 
 /// A counting VFS, registered for the process's life under a name of its own.
 #[derive(Clone, Debug)]
 pub struct CountingVfs {
     name: String,
     syncs: Arc<AtomicU64>,
+    sync_tx: Arc<watch::Sender<u64>>,
     opens: Arc<AtomicU64>,
     files: Arc<Mutex<Vec<PathBuf>>>,
 }
@@ -50,6 +52,8 @@ impl CountingVfs {
         let name = format!("counting-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let c_name = CString::new(name.clone()).expect("invariant: a name with no NUL");
         let syncs = Arc::new(AtomicU64::new(0));
+        let (sync_tx, _sync_rx) = watch::channel(0_u64);
+        let sync_tx = Arc::new(sync_tx);
         let opens = Arc::new(AtomicU64::new(0));
         let files = Arc::new(Mutex::new(Vec::new()));
         // SAFETY: a null name asks for the default VFS, which SQLite never
@@ -59,6 +63,7 @@ impl CountingVfs {
         let shared = Box::leak(Box::new(Shared {
             base,
             syncs: Arc::clone(&syncs),
+            sync_tx: Arc::clone(&sync_tx),
             opens: Arc::clone(&opens),
             files: Arc::clone(&files),
             tables: Mutex::new(Vec::new()),
@@ -78,6 +83,7 @@ impl CountingVfs {
         Self {
             name,
             syncs,
+            sync_tx,
             opens,
             files,
         }
@@ -93,6 +99,13 @@ impl CountingVfs {
     #[must_use]
     pub fn syncs(&self) -> u64 {
         self.syncs.load(Ordering::Relaxed)
+    }
+
+    /// Waits asynchronously until at least `target` `xSync` calls have been
+    /// observed through this VFS.
+    pub async fn wait_for_syncs(&self, target: u64) {
+        let mut rx = self.sync_tx.subscribe();
+        let _ = rx.wait_for(|count| *count >= target).await;
     }
 
     /// How many times a database was opened through it so far, by any
@@ -119,6 +132,7 @@ impl CountingVfs {
 struct Shared {
     base: *mut ffi::sqlite3_vfs,
     syncs: Arc<AtomicU64>,
+    sync_tx: Arc<watch::Sender<u64>>,
     opens: Arc<AtomicU64>,
     files: Arc<Mutex<Vec<PathBuf>>>,
     /// One table per original method table the default VFS gave: it has a few,
@@ -133,6 +147,7 @@ struct Table {
     methods: ffi::sqlite3_io_methods,
     original: *const ffi::sqlite3_io_methods,
     syncs: Arc<AtomicU64>,
+    sync_tx: Arc<watch::Sender<u64>>,
 }
 
 // SAFETY: the pointers are SQLite's static method tables and its default VFS,
@@ -166,6 +181,7 @@ impl Shared {
             methods,
             original,
             syncs: Arc::clone(&self.syncs),
+            sync_tx: Arc::clone(&self.sync_tx),
         }));
         tables.push(table);
         table
@@ -210,7 +226,12 @@ unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     // original table's `xSync` takes the same file.
     unsafe {
         let table: &Table = &*(*file).pMethods.cast::<Table>();
-        table.syncs.fetch_add(1, Ordering::Relaxed);
+        let next = table.syncs.fetch_add(1, Ordering::Relaxed) + 1;
+        table.sync_tx.send_modify(|count| {
+            if next > *count {
+                *count = next;
+            }
+        });
         let original = (*table.original)
             .xSync
             .expect("invariant: a file's methods include xSync");

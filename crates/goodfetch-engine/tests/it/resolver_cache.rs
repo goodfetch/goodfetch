@@ -15,9 +15,7 @@ use goodfetch_engine::dns::{
     Dns, HostMapping, IpFamily, LookupError, ResolverConfiguration, Route,
 };
 use goodfetch_protocol::dns::NameResolver;
-use goodfetch_test_support::{ProvingGround, TestEnv};
-
-use crate::held_clock::held;
+use goodfetch_test_support::{HeldClock, ProvingGround, TestEnv};
 
 const SEED: u64 = 1542;
 
@@ -54,7 +52,9 @@ fn lookups(proving_ground: &ProvingGround, name: &str, after: &[Duration]) -> Ve
         let mut looked = Vec::new();
         for wait in std::iter::once(&Duration::ZERO).chain(after) {
             clock.sleep(*wait).await;
-            looked.push(held(dns.addresses(name, IpFamily::Ipv4, Route::LocalAddress)).await);
+            looked.push(
+                HeldClock::run(dns.addresses(name, IpFamily::Ipv4, Route::LocalAddress)).await,
+            );
         }
         looked
     })
@@ -144,10 +144,9 @@ mod linux {
 
     use goodfetch_engine::clock::Clock;
     use goodfetch_engine::dns::{Dns, HostMapping, IpFamily, ResolverConfiguration, Route};
-    use goodfetch_test_support::{DnsNamespace, ProvingGround, TestEnv};
+    use goodfetch_test_support::{DnsNamespace, HeldClock, ProvingGround, TestEnv};
 
     use super::{SEED, loopback};
-    use crate::held_clock::held;
 
     const NAME: &str = "ttl-60.127-0-0-1.127-0-0-2.alternating.dns.test";
     const CHILD: &str =
@@ -198,7 +197,8 @@ mod linux {
                 Duration::from_secs(1),
             ] {
                 clock.sleep(wait).await;
-                let addresses = held(dns.addresses(NAME, IpFamily::Ipv4, Route::Direct)).await;
+                let addresses =
+                    HeldClock::run(dns.addresses(NAME, IpFamily::Ipv4, Route::Direct)).await;
                 looked.push(addresses.unwrap());
             }
             looked

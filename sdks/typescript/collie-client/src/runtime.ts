@@ -32,7 +32,14 @@ export {
 } from "./file-saving.ts";
 export type { Transport } from "./rpc.ts";
 export { holdInRealm } from "./realm.ts";
-export { nonJSON, type NonJSON } from "./json.ts";
+export {
+  assertJsonObject,
+  assertJsonValue,
+  checkJsonObject,
+  nonJSON,
+  type JsonCheck,
+  type NonJSON,
+} from "./json.ts";
 export { parse, type SchemaIssue, wireSchema } from "./schema.ts";
 export { thrownException } from "./thrown.ts";
 export { alsoInNamespace } from "./raw-call.ts";

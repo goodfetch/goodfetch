@@ -61,6 +61,20 @@ const NOT_IN_SHEET_NAMES: [char; 7] = [':', '\\', '/', '?', '*', '[', ']'];
 /// The field a Record's Wall marker is written in.
 pub(crate) const WALL_FIELD: &str = "#wall";
 
+/// Why a committed Record could not be decoded or encoded for an Export.
+#[derive(Debug, thiserror::Error)]
+pub enum EncodingError {
+    /// A committed Record's JSON text could not be parsed.
+    #[error("a committed Record's value is not valid JSON: {0}")]
+    InvalidRecordJson(#[source] serde_json::Error),
+    /// A committed Record's Provenance Wall marker could not be parsed as JSON.
+    #[error("a Provenance's Wall marker is not valid JSON: {0}")]
+    InvalidWallJson(#[source] serde_json::Error),
+    /// A parsed JSON value could not be formatted as indented JSON.
+    #[error("a committed Record could not be formatted as JSON: {0}")]
+    FormatJson(#[source] serde_json::Error),
+}
+
 /// One committed Record as an Export writes it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Exported<'a> {
@@ -75,22 +89,26 @@ pub(crate) struct Exported<'a> {
     pub committed_at: &'a str,
 }
 
-impl Exported<'_> {
+impl<'a> Exported<'a> {
     /// Its value's JSON text with its Wall marker as a `#wall` field
     /// (top-level fields starting with `#` are reserved for the engine and
     /// refused at push); as committed where it has none.
-    #[must_use]
-    pub(crate) fn marked(&self) -> Cow<'_, str> {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError::InvalidRecordJson`] when the committed Record's text
+    /// is not valid JSON, or [`EncodingError::InvalidWallJson`] when its Wall
+    /// marker is not valid JSON.
+    pub(crate) fn marked(&self) -> Result<Cow<'a, str>, EncodingError> {
         let Some(wall) = self.wall else {
-            return Cow::Borrowed(self.value);
+            return Ok(Cow::Borrowed(self.value));
         };
-        let mut value = parsed(self.value);
-        let marker: Value =
-            serde_json::from_str(wall).expect("invariant: a Provenance's Wall marker is JSON");
+        let mut value = parsed(self.value)?;
+        let marker: Value = serde_json::from_str(wall).map_err(EncodingError::InvalidWallJson)?;
         if let Value::Object(object) = &mut value {
             object.insert(WALL_FIELD.to_owned(), marker);
         }
-        Cow::Owned(value.to_string())
+        Ok(Cow::Owned(value.to_string()))
     }
 }
 
@@ -411,8 +429,17 @@ impl ExportEncoder {
     }
 
     /// Writes the next Record into `out`.
-    pub(crate) fn value(&mut self, record: &Exported<'_>, out: &mut Vec<u8>) {
-        let marked = record.marked();
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when the committed Record's value or Wall marker
+    /// cannot be parsed or formatted as JSON.
+    pub(crate) fn value(
+        &mut self,
+        record: &Exported<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodingError> {
+        let marked = record.marked()?;
         let json = marked.as_ref();
         match &mut self.writer {
             Writer::Json(0) => {
@@ -421,23 +448,24 @@ impl ExportEncoder {
                 }
                 out.extend_from_slice(json.as_bytes());
             }
-            Writer::Json(indent) => indented(json, *indent, self.values == 0, out),
+            Writer::Json(indent) => indented(json, *indent, self.values == 0, out)?,
             Writer::Jsonl => {
                 out.extend_from_slice(json.as_bytes());
                 out.push(b'\n');
             }
-            Writer::Csv(csv) => csv.row(&self.columns.row(json), out),
-            Writer::Xlsx(xlsx) => xlsx.row(&self.columns.row(json), out),
-            Writer::HtmlTable(_) => HtmlTable::row(&self.columns.row(json), out),
-            Writer::Markdown => Markdown::row(&self.columns.row(json), out),
-            Writer::Columnar(columnar) => columnar.row(self.columns.row(json), out),
-            Writer::Avro(avro) => avro.row(&self.columns.row(json), out),
-            Writer::Xml(xml) => xml.value(&parsed(json), out),
+            Writer::Csv(csv) => csv.row(&self.columns.row(json)?, out),
+            Writer::Xlsx(xlsx) => xlsx.row(&self.columns.row(json)?, out),
+            Writer::HtmlTable(_) => HtmlTable::row(&self.columns.row(json)?, out),
+            Writer::Markdown => Markdown::row(&self.columns.row(json)?, out),
+            Writer::Columnar(columnar) => columnar.row(self.columns.row(json)?, out),
+            Writer::Avro(avro) => avro.row(&self.columns.row(json)?, out),
+            Writer::Xml(xml) => xml.value(&parsed(json)?, out),
             Writer::Feed(feed) => {
-                feed.value(record.number, &parsed(json), record.committed_at, out);
+                feed.value(record.number, &parsed(json)?, record.committed_at, out);
             }
         }
         self.values += 1;
+        Ok(())
     }
 
     /// Writes what comes after the last value into `out`.
@@ -469,15 +497,20 @@ impl ExportEncoder {
 /// Writes `json`, one value of a JSON array indented by `indent` spaces a
 /// level, on lines of its own after the array's `[` or the previous
 /// value's `,`.
-fn indented(json: &str, indent: usize, first: bool, out: &mut Vec<u8>) {
+fn indented(
+    json: &str,
+    indent: usize,
+    first: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodingError> {
+    let value = parsed(json)?;
     let spaces = " ".repeat(indent);
     let mut text = Vec::new();
     let mut serializer = serde_json::Serializer::with_formatter(
         &mut text,
         serde_json::ser::PrettyFormatter::with_indent(spaces.as_bytes()),
     );
-    serde::Serialize::serialize(&parsed(json), &mut serializer)
-        .expect("invariant: a JSON value serializes into memory");
+    serde::Serialize::serialize(&value, &mut serializer).map_err(EncodingError::FormatJson)?;
     if !first {
         out.push(b',');
     }
@@ -486,12 +519,13 @@ fn indented(json: &str, indent: usize, first: bool, out: &mut Vec<u8>) {
         out.extend_from_slice(spaces.as_bytes());
         out.extend_from_slice(line);
     }
+    Ok(())
 }
 
 /// The value of a Record's JSON text, which the Dataset checked was JSON
 /// when it was pushed.
-fn parsed(json: &str) -> Value {
-    serde_json::from_str(json).expect("invariant: a committed Record's text is JSON")
+fn parsed(json: &str) -> Result<Value, EncodingError> {
+    serde_json::from_str(json).map_err(EncodingError::InvalidRecordJson)
 }
 
 #[cfg(test)]

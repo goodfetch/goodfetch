@@ -72,6 +72,11 @@ const MAX_OVERFLOW_INBOX_ITEMS: usize = 4096;
 /// forwarded links under the effective durability policy / memory spill budget.
 pub(super) const FORWARD_OUTBOX_FILE: &str = "forward-outbox.sqlite";
 
+const FORWARD_OUTBOX_SCHEMA: &str = "CREATE TABLE pending_forwards (
+    seq INTEGER NOT NULL PRIMARY KEY,
+    link_json TEXT NOT NULL
+) STRICT";
+
 /// Effective durability and memory-spill policy for a Partition's outbound
 /// link forwarder (ADR 0142, Q22, #4478).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1029,13 +1034,8 @@ impl OutboxDb {
             Err(error) => return Err(format!("create forward outbox: {error}")),
         }
         let conn = self.open_existing()?;
-        conn.execute_batch(
-            "CREATE TABLE pending_forwards (
-                 seq INTEGER NOT NULL PRIMARY KEY,
-                 link_json TEXT NOT NULL
-             ) STRICT",
-        )
-        .map_err(|e| format!("init forward outbox schema: {e}"))?;
+        conn.execute_batch(FORWARD_OUTBOX_SCHEMA)
+            .map_err(|e| format!("init forward outbox schema: {e}"))?;
         Ok(conn)
     }
 
@@ -3987,21 +3987,24 @@ mod tests {
         owner.stop().await;
     }
 
-    async fn locked_outbox(env: &TestEnv, owner: &TaskStarter) -> Connection {
-        let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
-        let mut outbox = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
-        outbox
-            .flush_for_replacement(forwarded_items(1, "beta.test", 1))
-            .await
-            .unwrap();
-        drop(outbox);
+    fn locked_outbox(env: &TestEnv) -> Connection {
         let path = env.folder().join(FORWARD_OUTBOX_FILE);
         let other = Connection::open(&path).unwrap();
-        other
-            .execute_batch(
-                "DELETE FROM pending_forwards; PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE",
-            )
+        other.execute_batch(FORWARD_OUTBOX_SCHEMA).unwrap();
+        let initial_mode: String = other
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
+        assert_eq!(initial_mode.to_ascii_lowercase(), "delete");
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Confirm that the pending writer blocks a WAL switch before
+        // handing its still-open transaction to the release thread.
+        let probe = Connection::open(&path).unwrap();
+        probe.busy_timeout(Duration::ZERO).unwrap();
+        let busy = goodfetch_engine::sqlite_wal::enter(&probe, Duration::ZERO).unwrap_err();
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
         other
     }
 
@@ -4010,7 +4013,7 @@ mod tests {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let env = TestEnv::new();
         let path = env.folder().join(FORWARD_OUTBOX_FILE);
-        let other = locked_outbox(&env, &owner).await;
+        let other = locked_outbox(&env);
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             other.execute_batch("COMMIT").unwrap();
@@ -6319,7 +6322,7 @@ mod tests {
     async fn outbox_sqlite_runs_on_blocking_threads_without_stalling_async_worker() {
         let env = TestEnv::new();
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
-        let other = locked_outbox(&env, &owner).await;
+        let other = locked_outbox(&env);
 
         let release_lock = Arc::new(Mutex::new(false));
         let release_for_thread = Arc::clone(&release_lock);

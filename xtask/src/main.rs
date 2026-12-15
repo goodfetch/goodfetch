@@ -311,7 +311,8 @@ enum Command {
         command: existing_code::Command,
     },
     /// Fails on any production `.expect("...")` string literal under `crates/`
-    /// that does not start with `"invariant: "` (STYLE.md).
+    /// that does not start with `"invariant: "` (STYLE.md), and also runs the
+    /// production SQLite / `RunState` `Result` drop check (`CD-04`).
     ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and

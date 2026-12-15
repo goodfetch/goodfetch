@@ -216,6 +216,14 @@ fn a_durable_replace_fs_copy_or_tempfile_writer_fails_when_unlisted() {
             "crates/goodfetch-engine/src/create_hidden_case.rs",
             "fn save(d: &Path) { let _ = tempfile::Builder::new().make_in(d, create_hidden); }\n",
         ),
+        (
+            "crates/goodfetch-engine/src/aliased_copy_case.rs",
+            "use std::fs::copy as c;\nfn dup(a: &Path, b: &Path) { let _ = c(a, b); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/tempfile_free_case.rs",
+            "fn tmp() { let _ = tempfile::tempfile(); }\n",
+        ),
     ];
     let workspace = workspace("writer = []\n", &cases);
 
@@ -224,6 +232,10 @@ fn a_durable_replace_fs_copy_or_tempfile_writer_fails_when_unlisted() {
     assert_eq!(
         outcome.findings(),
         vec![
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/aliased_copy_case.rs",
+            ),
             finding(
                 "mask-writer-unlisted",
                 "crates/goodfetch-engine/src/body_case.rs"
@@ -243,6 +255,10 @@ fn a_durable_replace_fs_copy_or_tempfile_writer_fails_when_unlisted() {
             finding(
                 "mask-writer-unlisted",
                 "crates/goodfetch-engine/src/named_temp_case.rs",
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/tempfile_free_case.rs",
             ),
         ]
     );

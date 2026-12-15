@@ -178,7 +178,7 @@ how = "masked: the CLI prints what the engine's replies hold, masked by the RPC 
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/plugin_test.rs"
-how = "holds no value: `write_result_file` writes the Plugin conformance test `ResultDocument` JSON via `durable::replace`, holding only capability verdicts and check counts, never a Run's resolved value"
+how = "holds no value: `write_result_file` writes the Plugin conformance test `ResultDocument` JSON via `durable::replace` (capability verdicts and check counts), and `RunningProvingGround::start_with_timeout` allocates an unnamed `tempfile::tempfile()` solely to capture the local Proving ground child's stderr, never a Run's resolved value"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/saved_identities.rs"
@@ -301,6 +301,10 @@ path = "crates/goodfetch-engine/src/ops.rs"
 how = "holds no value: `writable` probes run-folder writability with an empty `NamedTempFile::new_in` and writes no bytes"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/pinned_download.rs"
+how = "holds no value: a pinned download's bytes"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/plugin_add.rs"
 how = "holds no value: `write_lockfile` writes the Plugin lockfile pins (names, origins, digests) via `durable::replace`, never a Run's value"
 
@@ -315,10 +319,6 @@ how = "holds no value: updates the Plugin lockfile via `durable::replace` after 
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_setup.rs"
 how = "holds no value: `write_atomic` writes verified first-party Plugin release artifacts via `NamedTempFile::new_in`, never a Run's value"
-
-[[writer]]
-path = "crates/goodfetch-engine/src/pinned_download.rs"
-how = "holds no value: a pinned download's bytes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/politeness.rs"

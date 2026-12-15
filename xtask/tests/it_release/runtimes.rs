@@ -289,14 +289,7 @@ fn runtimes_shell_script_emits_lf_only_and_passes_shellcheck(#[case] use_xtask: 
         command.output().unwrap()
     };
 
-    for (args, expected) in [
-        (&["ids", "pre-merge"][..], "node-26\ncpython-3.14\n"),
-        (&["version", "cpython-3.11"][..], "3.11.15\n"),
-        (
-            &["outputs", "pre-merge"][..],
-            "node-26=26.13.0\ncpython-3.14=3.14.2\n",
-        ),
-    ] {
+    let assert_lf = |args: &[&str], expected: &str| {
         let out = run(args);
         assert!(
             out.status.success(),
@@ -309,7 +302,13 @@ fn runtimes_shell_script_emits_lf_only_and_passes_shellcheck(#[case] use_xtask: 
             String::from_utf8_lossy(&out.stdout)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
-    }
+    };
+    assert_lf(&["ids", "pre-merge"], "node-26\ncpython-3.14\n");
+    assert_lf(&["version", "cpython-3.11"], "3.11.14\n");
+    assert_lf(
+        &["outputs", "pre-merge"],
+        "node-26=26.13.0\ncpython-3.14=3.14.2\n",
+    );
 
     let syntax = workspace
         .command("bash")

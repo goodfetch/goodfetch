@@ -66,17 +66,17 @@ impl Entropy {
 /// forks an `Entropy` of its own from, in the order they ask. Clones share
 /// the stream.
 #[derive(Clone, Debug)]
-pub struct RunEntropy(Arc<crate::sync::AsyncMutex<Entropy>>);
+pub struct RunEntropy(Arc<crate::sync::Mutex<Entropy>>);
 
 impl RunEntropy {
     /// The entropy of a Run whose stream is `stream`.
     pub fn new(stream: Entropy) -> Self {
-        Self(Arc::new(crate::sync::AsyncMutex::new(stream)))
+        Self(Arc::new(crate::sync::Mutex::new(stream)))
     }
 
     /// As [`Self::new`], binding the stream lock to `owner` (ADR 0148).
     pub fn owned(stream: Entropy, owner: crate::sync::StateOwner) -> Self {
-        Self(Arc::new(crate::sync::AsyncMutex::owned(stream, owner)))
+        Self(Arc::new(crate::sync::Mutex::owned(stream, owner)))
     }
 
     /// An `Entropy` of its own for one of the Run's owners, forked from the
@@ -84,8 +84,8 @@ impl RunEntropy {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future loses only the answer.
-    pub async fn fork(&self) -> Entropy {
-        self.0.lock().await.fork()
+    /// A fork draws its seed on first poll. Dropping it before then draws nothing.
+    pub fn fork(&self) -> impl Future<Output = Entropy> + Send {
+        futures_util::future::lazy(move |_| self.0.lock().fork())
     }
 }

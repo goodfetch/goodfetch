@@ -25,6 +25,7 @@ use super::{Client, attached_on, attached_with, dependencies, engine_with, hello
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Dependencies;
+use crate::entropy::{Entropy, RunEntropy};
 use crate::home::RunStateLocation;
 use crate::runs::{EndedBy, Ending, Start, Started};
 
@@ -246,6 +247,21 @@ fn a_generated_run_id_is_a_lowercase_ulid_from_the_clock_and_the_entropy() {
         ),
         ("01ke6p4ym0", 26, true, true)
     );
+}
+
+#[test]
+fn run_clones_fork_in_poll_order_and_an_unpolled_fork_draws_nothing() {
+    let env = TestEnv::new();
+    let run = RunEntropy::new(Entropy::seeded(env.seed()));
+    let other = run.clone();
+    let mut expected = Entropy::seeded(env.seed());
+
+    let deferred = run.fork();
+    drop(run.fork());
+    goodfetch_test_support::runtime().block_on(async {
+        assert_eq!(other.fork().await.next_u64(), expected.fork().next_u64());
+        assert_eq!(deferred.await.next_u64(), expected.fork().next_u64());
+    });
 }
 
 /// Covers: `story:3-28`, `setting:run_state.location`

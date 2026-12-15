@@ -3,10 +3,11 @@
 //! and its [`StateOwner`] (when bound) is told at once so it ends by its panic
 //! rule.
 //!
-//! This is the one module that `disallowed-types` and `xtask interrupted-locks`
-//! let name `std::sync` and `tokio::sync` locks. Under `--cfg goodfetch_loom`,
-//! `Mutex`, `Condvar`, `Arc`, and the non-static atomics map to loom's so loom
-//! tests explore every interleaving of their threads (#2200).
+//! This crate's `sync` module (with `async_locks`) is the shared home that
+//! `disallowed-types` and `xtask interrupted-locks` let name `std::sync` and
+//! `tokio::sync` locks. Under `--cfg goodfetch_loom`, `Mutex`, `Condvar`,
+//! `Arc`, and the non-static atomics map to loom's so loom tests explore every
+//! interleaving of their threads (#2200).
 #![expect(
     clippy::disallowed_types,
     reason = "the shared sync leaf module, the one place raw locks and atomics are named (ADRs 0060 and 0148)"
@@ -252,7 +253,6 @@ impl<T> Mutex<T> {
 
     /// Mutable access when uniquely held; panics and tells the owner if
     /// an earlier panic interrupted it.
-    #[cfg(not(goodfetch_loom))]
     pub fn get_mut(&mut self) -> &mut T {
         let Self { inner, owner } = self;
         if let Ok(value) = inner.get_mut() {
@@ -267,7 +267,6 @@ impl<T> Mutex<T> {
 
     /// Consumes the lock if intact; returns `None` (telling the owner without
     /// panicking) if an earlier panic interrupted it.
-    #[cfg(not(goodfetch_loom))]
     pub fn into_inner_if_live(self) -> Option<T> {
         let owner = self.owner;
         if let Ok(value) = self.inner.into_inner() {

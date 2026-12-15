@@ -1,19 +1,13 @@
 //! Unit tests for [`super`] interrupted-state lock semantics (ADR 0148).
-#![expect(
-    clippy::disallowed_types,
-    reason = "tests use std::sync::atomic::AtomicUsize as a counter outside goodfetch_loom"
-)]
-
-use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
 
 use super::*;
 
-fn counter_owner() -> (StateOwner, std::sync::Arc<StdAtomicUsize>) {
-    let told = std::sync::Arc::new(StdAtomicUsize::new(0));
+fn counter_owner() -> (StateOwner, std::sync::Arc<AtomicUsize>) {
+    let told = std::sync::Arc::new(AtomicUsize::new(0));
     let telling = std::sync::Arc::clone(&told);
     (
         StateOwner::new(move || {
-            telling.fetch_add(1, StdOrdering::SeqCst);
+            telling.fetch_add(1, Ordering::SeqCst);
         }),
         told,
     )
@@ -30,7 +24,7 @@ fn mutex_tells_owner_on_unwind_and_refuses_later_readers() {
         panic!("interrupted");
     }));
     assert!(first.is_err());
-    assert_eq!(told.load(StdOrdering::SeqCst), 1);
+    assert_eq!(told.load(Ordering::SeqCst), 1);
 
     let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = mutex.lock();
@@ -38,6 +32,27 @@ fn mutex_tells_owner_on_unwind_and_refuses_later_readers() {
     assert!(second.is_err());
     assert!(mutex.lock_if_live().is_none());
     assert!(mutex.into_inner_if_live().is_none());
+}
+
+#[test]
+fn mutex_get_mut_and_into_inner_if_live_return_live_state_and_refuse_interrupted() {
+    let mut live = Mutex::new(10_u32);
+    *live.get_mut() = 20;
+    assert_eq!(live.into_inner_if_live(), Some(20));
+
+    let (owner, told) = counter_owner();
+    let mut interrupted = Mutex::owned(1_u32, owner);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = interrupted.lock();
+        panic!("interrupted");
+    }));
+    assert_eq!(told.load(Ordering::SeqCst), 1);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = interrupted.get_mut();
+    }));
+    assert!(failed.is_err());
+    assert_eq!(told.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -64,7 +79,7 @@ fn async_mutex_held_across_await_marks_interrupted_on_panic_and_not_on_cancel() 
             *mutex.lock().await
         };
         assert_eq!(cancelled, 2);
-        assert_eq!(told.load(StdOrdering::SeqCst), 0);
+        assert_eq!(told.load(Ordering::SeqCst), 0);
 
         // A panic while holding the guard across an `.await` marks it
         // interrupted, tells the owner, and refuses later readers.
@@ -79,7 +94,7 @@ fn async_mutex_held_across_await_marks_interrupted_on_panic_and_not_on_cancel() 
             futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(future)).await
         };
         assert!(panicked.is_err());
-        assert_eq!(told.load(StdOrdering::SeqCst), 1);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
 
         let after = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
             let _ = mutex.lock().await;
@@ -99,18 +114,35 @@ fn async_rwlock_marks_interrupted_on_writer_panic_and_refuses_readers_and_writer
         let lock = std::sync::Arc::new(AsyncRwLock::owned(1_u32, owner));
         assert_eq!(*lock.read().await, 1);
 
+        // Normal cancellation while holding the write guard leaves state intact.
+        let cancelled = {
+            let holding = std::sync::Arc::clone(&lock);
+            let mut fut = Box::pin(async move {
+                let mut guard = holding.write().await;
+                *guard = 2;
+                std::future::pending::<()>().await;
+            });
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+            drop(fut);
+            *lock.read().await
+        };
+        assert_eq!(cancelled, 2);
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+
         let panicked = {
             let lock = std::sync::Arc::clone(&lock);
             let future = async move {
                 let mut guard = lock.write().await;
-                *guard = 2;
+                *guard = 3;
                 tokio::task::yield_now().await;
                 panic!("interrupted writer");
             };
             futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(future)).await
         };
         assert!(panicked.is_err());
-        assert_eq!(told.load(StdOrdering::SeqCst), 1);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
 
         let reader = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
             let _ = lock.read().await;
@@ -155,7 +187,7 @@ fn condvar_wait_timeout_tells_owner_once_when_poisoned_during_wait() {
     assert!(waiter.join().is_err());
     // Once when the panicking holder dropped its guard, and once when
     // `wait_timeout` saw the poisoned lock (not twice from `wait_timeout`).
-    assert_eq!(told.load(StdOrdering::SeqCst), 2);
+    assert_eq!(told.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -207,7 +239,34 @@ fn lock_on_drop_does_not_abort_when_unwinding_past_an_interrupted_lock() {
     assert!(caught.is_err());
     // Owner told when `MutexGuard` unwound (and when `Guard::drop` saw the
     // interrupted lock via `lock_on_drop`), without aborting the process.
-    assert!(told.load(StdOrdering::SeqCst) >= 1);
+    assert!(told.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn owner_slot_and_state_owner_from_arc_forward_interruption() {
+    let slot = OwnerSlot::new();
+    let forwarded = slot.state_owner();
+    // Unbound slot is a no-op.
+    forwarded.interrupted();
+
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counting = std::sync::Arc::clone(&hits);
+    let callback: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+        counting.fetch_add(1, Ordering::SeqCst);
+    });
+    slot.bind(StateOwner::from_arc(callback));
+    forwarded.interrupted();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn static_atomics_work_in_statics() {
+    static COUNTER: StaticAtomicU64 = StaticAtomicU64::new(10);
+    static FLAG: StaticAtomicBool = StaticAtomicBool::new(false);
+    assert_eq!(COUNTER.fetch_add(1, Ordering::Relaxed), 10);
+    assert_eq!(COUNTER.load(Ordering::Relaxed), 11);
+    assert!(!FLAG.swap(true, Ordering::Relaxed));
+    assert!(FLAG.load(Ordering::Relaxed));
 }
 
 #[test]

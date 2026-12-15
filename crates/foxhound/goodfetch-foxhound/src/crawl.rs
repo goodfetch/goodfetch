@@ -51,7 +51,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::Foxhound;
-use crate::sync::AtomicU64;
+use crate::sync::StaticAtomicU64;
 
 mod context;
 mod declaration;
@@ -91,7 +91,7 @@ pub use view::CrawlRunView;
 
 /// The source of each crawl's own number, which its Labels and Datasets
 /// carry, so a crawl tells its own from another's.
-static NEXT_CRAWL: AtomicU64 = AtomicU64::new(0);
+static NEXT_CRAWL: StaticAtomicU64 = StaticAtomicU64::new(0);
 
 /// A crawl's own number within the process, which its Labels, Datasets
 /// and seeds carry.

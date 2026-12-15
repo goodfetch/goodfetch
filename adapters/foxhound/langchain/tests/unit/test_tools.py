@@ -29,7 +29,14 @@ from goodfetch_foxhound.generated.mcp_tools import (
     foxhound_mcp_tools,
 )
 from goodfetch_foxhound.generated.models import RecordProvenance
+from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_foxhound_langchain import FoxhoundTool, foxhound_tools
+from goodfetch_test_support import Finished, play_script
+from goodfetch_test_support.langchain_model import BindToolsChatModel
+from langchain.agents import (
+    create_agent,  # pyright: ignore[reportUnknownVariableType]
+)
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_tests.unit_tests import ToolsUnitTests
@@ -38,6 +45,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from goodfetch_collie_client.generated.models import Form
+    from goodfetch_foxhound import AsyncFoxhound, Foxhound
+    from langchain.agents.middleware.types import InputAgentState, OutputAgentState
+    from langchain_core.runnables import Runnable
     from pydantic import JsonValue
 
 ALL_PROFILES: tuple[FoxhoundMcpProfile, ...] = (
@@ -325,6 +335,57 @@ def test_run_start_only_sends_nullable_options_as_null() -> None:
 
 
 @pytest.mark.covers("adapter:langchain", "story:11-1137")
+@pytest.mark.parametrize(
+    "asynchronous", [pytest.param(False, id="sync"), pytest.param(True, id="async")]
+)
+def test_run_records_stops_at_the_committed_cursor(asynchronous: bool) -> None:
+    """Probe the Dataset once in tool form and avoid opening a live stream."""
+    played = play_script("sdk-python/crawl/run-records-caught-up.json")
+    request = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "id": "records",
+                "type": "tool_call",
+                "name": "run_records",
+                "args": {"run_id": "read-run", "dataset": "catalog", "after": 2},
+            }
+        ],
+    )
+    model = BindToolsChatModel(messages=iter([request, AIMessage(content="done")]))
+    inputs: InputAgentState = {
+        "messages": [HumanMessage(content="Read the next Records")]
+    }
+
+    def agent(
+        client: Foxhound | AsyncFoxhound,
+    ) -> Runnable[InputAgentState, OutputAgentState[Any]]:
+        return create_agent(
+            model=model, tools=foxhound_tools(client), context_schema=type(None)
+        )
+
+    async def read_async() -> object:
+        async with async_connect_over(played.transport) as client:
+            result = await agent(client).ainvoke(inputs)
+            return result["messages"][-2]
+
+    if asynchronous:
+        # LangGraph's async agent loop needs an asyncio event loop.
+        message = anyio.run(read_async)
+    else:
+        with connect_over(played.transport) as sync_client:
+            message = agent(sync_client).invoke(inputs)["messages"][-2]
+
+    assert played.done() == Finished()
+    assert isinstance(message, ToolMessage)
+    assert isinstance(message.content, str)
+    assert json.loads(message.content) == {
+        "ok": True,
+        "result": {"count": 0, "records": []},
+    }
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-1137")
 def test_form_tool_error_formatting_and_run_records_forwarding() -> None:
     """Tools announce form='tool', format GoodfetchError, and forward through/wall."""
     observed_records_kwargs: list[dict[str, object]] = []
@@ -381,6 +442,7 @@ def test_form_tool_error_formatting_and_run_records_forwarding() -> None:
     )
     rec_parsed: dict[str, Any] = json.loads(str(rec_raw))
     assert rec_parsed["ok"] is True
+    assert conn.calls == [("run.report", {"run_id": "missing"}, "tool")]
     assert rec_parsed["result"]["count"] == 1
     assert observed_records_kwargs == [
         {"dataset": "catalog", "after": 1, "through": 2, "wall": False}

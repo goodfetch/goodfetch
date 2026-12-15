@@ -610,6 +610,66 @@ fn a_stray_file_beside_the_special_purpose_table_is_flagged_and_removed() {
     assert!(workspace.read(stray).is_none());
 }
 
+/// The helper both Foxhound Python adapters bound a finite Dataset read with,
+/// and the copy each package ships.
+const DATASET_PAGE: &str = "adapters/foxhound/shared/_dataset_page.py";
+const DATASET_PAGE_COPIES: [&str; 2] = [
+    "adapters/foxhound/langchain/src/goodfetch_foxhound_langchain/generated/_dataset_page.py",
+    "adapters/foxhound/llamaindex/src/goodfetch_foxhound_llamaindex/generated/_dataset_page.py",
+];
+
+/// Covers: `story:1-57`
+#[test]
+fn codegen_copies_the_dataset_page_helper_into_each_foxhound_python_adapter() {
+    let workspace = generated();
+    let source = "def page_through():\n    return 1\n";
+    workspace.write(DATASET_PAGE, source.as_bytes());
+
+    codegen(&workspace);
+
+    for copy in DATASET_PAGE_COPIES {
+        let text = workspace.read_text(copy);
+        let (header, body) = text.split_once('\n').unwrap();
+        assert!(
+            header.starts_with("# ") && header.contains(DATASET_PAGE),
+            "{copy}: {header}"
+        );
+        assert_eq!(body, source, "{copy}");
+    }
+
+    workspace.edit(DATASET_PAGE, "return 1", "return 2");
+    let checked = workspace.xtask(&["codegen", "--check"]);
+
+    assert_eq!(
+        checked.findings(),
+        DATASET_PAGE_COPIES.map(|copy| finding("drift", copy)),
+        "{}",
+        checked.stderr
+    );
+    assert_eq!(checked.code, 1);
+}
+
+/// An adapter without the helper's source would lose its copy, so codegen
+/// refuses rather than removing it.
+///
+/// Covers: `story:1-57`
+#[test]
+fn codegen_fails_when_an_adapter_is_there_without_the_dataset_page_helper() {
+    let workspace = Workspace::from_fixture("codegen");
+    workspace.write(DATASET_PAGE_COPIES[0], b"a copy whose source is gone\n");
+
+    let outcome = workspace.xtask(&["codegen", "--check"]);
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("{DATASET_PAGE} is missing")),
+        "{}",
+        outcome.stderr
+    );
+}
+
 /// Covers: story:1-57
 #[test]
 fn codegen_writes_a_fact_its_source_gives_to_each_of_its_files() {

@@ -16,6 +16,7 @@ import sys
 import threading
 import traceback
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import anyio
@@ -293,8 +294,35 @@ async def _cmd_j081_follow(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "followed_numbers": followed_numbers}
 
 
+def _unit_read(script: str, way: str) -> None:
+    """Replay the same cursor scenarios as the LangChain loader."""
+    played = play_script(f"sdk-python/crawl/loader-{script}.json")
+
+    def reader(client: FoxhoundReaderClient) -> FoxhoundReader:
+        return FoxhoundReader(
+            client,
+            run_id="read-run",
+            dataset="catalog",
+            after=None if script == "empty" else 2,
+            follow=script == "follow",
+        )
+
+    async def read_async() -> list[Document]:
+        async with async_connect_over(played.transport) as client:
+            return await reader(client).aload_data()
+
+    if way == "sync":
+        with connect_over(played.transport) as sync_client:
+            documents = reader(sync_client).load_data()
+    else:
+        documents = anyio.run(read_async, backend=way)
+
+    assert played.done() == Finished()
+    assert documents == []
+
+
 def _cmd_unit_batch() -> dict[str, Any]:
-    """Run all five LlamaIndex unit cases in a single isolated Python process."""
+    """Run the LlamaIndex unit cases in a single isolated Python process."""
     cases: list[tuple[str, Any]] = [
         ("unit-lazy-sync", _cmd_unit_lazy_sync),
         (
@@ -314,6 +342,11 @@ def _cmd_unit_batch() -> dict[str, Any]:
             lambda: anyio.run(_run_unit_offload, backend="trio"),
         ),
     ]
+    cases.extend(
+        (f"unit-read-{script}:{way}", partial(_unit_read, script, way))
+        for script in ("empty", "caught-up", "boolean", "follow")
+        for way in ("sync", "asyncio", "trio")
+    )
     results: dict[str, dict[str, Any]] = {}
     for key, fn in cases:
         try:

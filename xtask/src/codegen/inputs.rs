@@ -20,7 +20,7 @@ use crate::{compat, deploy_templates, features, license_allowlist, products, reg
 /// Fixed files and folders `xtask codegen` reads directly or builds through
 /// Cargo, besides the per-module slices and structural rules checked in
 /// [`is_input`].
-const FIXED_INPUTS: [&str; 48] = [
+const FIXED_INPUTS: [&str; 49] = [
     // Workspace manifests, lockfiles, toolchain, cargo-deny, license allowlist
     // and typed Quality register.
     "Cargo.toml",
@@ -75,6 +75,7 @@ const FIXED_INPUTS: [&str; 48] = [
     super::special_purpose::FOLDER,
     super::rust::MANIFEST,
     deploy_templates::DIGESTS_FILE,
+    super::DATASET_PAGE,
 ];
 
 /// Executable CLI sources (`goodfetch-foxhound`'s `command-lines` example) and
@@ -250,6 +251,7 @@ mod tests {
     #[case::scope_matrix("docs/adr/0037-v1-scope-matrix.md", true)]
     #[case::features_story("features/stories/01.toml", true)]
     #[case::adapter_manifest("adapters/collie/langchain/package.json", true)]
+    #[case::foxhound_dataset_page("adapters/foxhound/shared/_dataset_page.py", true)]
     #[case::integration_manifest("integrations/foxhound/n8n/integration.toml", true)]
     #[case::compat_releases("compat/releases.toml", true)]
     #[case::compat_skew_checks("compat/skew-checks.toml", true)]

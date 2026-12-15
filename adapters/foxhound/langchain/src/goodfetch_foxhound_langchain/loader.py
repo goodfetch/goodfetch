@@ -16,6 +16,8 @@ from goodfetch_foxhound.crawl import Dataset
 from langchain_core.document_loaders import BaseLoader
 from langchain_core.documents import Document
 
+from .generated._dataset_page import committed_page, page_through, records_exhausted
+
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
@@ -114,38 +116,6 @@ def _record_to_document(
     )
 
 
-def _read_through_sync(
-    foxhound: _SyncLoaderClient, run_id: str, dataset: str
-) -> int | None:
-    if not hasattr(foxhound, "call"):
-        return None
-    page = foxhound.call(
-        "dataset.page",
-        {"run_id": run_id, "dataset": dataset, "columns": [], "limit": 1},
-    )
-    if isinstance(page, dict):
-        through = page.get("through")
-        if isinstance(through, int) and not isinstance(through, bool):
-            return through
-    return None
-
-
-async def _read_through_async(
-    foxhound: _AsyncLoaderClient, run_id: str, dataset: str
-) -> int | None:
-    if not hasattr(foxhound, "call"):
-        return None
-    page = await foxhound.call(
-        "dataset.page",
-        {"run_id": run_id, "dataset": dataset, "columns": [], "limit": 1},
-    )
-    if isinstance(page, dict):
-        through = page.get("through")
-        if isinstance(through, int) and not isinstance(through, bool):
-            return through
-    return None
-
-
 class FoxhoundDatasetLoader(BaseLoader):
     """Lazily loads committed Records from a Foxhound crawl's Dataset.
 
@@ -183,14 +153,12 @@ class FoxhoundDatasetLoader(BaseLoader):
             )
             raise TypeError(msg)
         client = cast("_SyncLoaderClient", self._foxhound)
-        through = (
-            None
-            if self.follow
-            else _read_through_sync(client, self.run_id, self.dataset)
-        )
-        if through is not None and (
-            through == 0 or (self.after is not None and self.after >= through)
-        ):
+        through = None
+        if not self.follow and hasattr(client, "call"):
+            through = page_through(
+                committed_page(client.call, self.run_id, self.dataset)
+            )
+        if records_exhausted(self.after, through):
             return
 
         with client.open_crawl_run(self.run_id) as view:
@@ -231,14 +199,12 @@ class FoxhoundDatasetLoader(BaseLoader):
             return
 
         client = cast("_AsyncLoaderClient", self._foxhound)
-        through = (
-            None
-            if self.follow
-            else await _read_through_async(client, self.run_id, self.dataset)
-        )
-        if through is not None and (
-            through == 0 or (self.after is not None and self.after >= through)
-        ):
+        through = None
+        if not self.follow and hasattr(client, "call"):
+            through = page_through(
+                await committed_page(client.call, self.run_id, self.dataset)
+            )
+        if records_exhausted(self.after, through):
             return
 
         async with await client.open_crawl_run(self.run_id) as view:

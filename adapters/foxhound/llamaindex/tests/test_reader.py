@@ -3,7 +3,8 @@
 Executes real `FoxhoundReader(llama_index.core.readers.base.BaseReader)` and
 real `llama_index.core.schema.Document` inside `adapters/foxhound/llamaindex`'s
 isolated uv environment (`tests/_runner.py`) against the Scripted engine
-(`sdk-python/crawl/loader-lazy.json`):
+(`sdk-python/crawl/loader-*.json`):
+- finite reads stop at the committed Record, while live reads skip the probe;
 - `FoxhoundReader` subclasses real `BaseReader` and yields real `Document`;
 - 2-record laziness (`$/cancel` sent immediately after 2 Documents);
 - authoritative provenance keys (`run_id`, `dataset`, `number`, `url`,
@@ -71,7 +72,7 @@ def _run_llamaindex(
 
 @pytest.fixture(scope="module")
 def _unit_batch_results() -> dict[str, dict[str, Any]]:
-    """Run all 5 isolated LlamaIndex unit cases in a single `uv run` process."""
+    """Run the isolated LlamaIndex unit cases in a single `uv run` process."""
     batch = _run_llamaindex("unit-batch")
     results: dict[str, dict[str, Any]] = batch["results"]
     return results
@@ -110,3 +111,13 @@ def test_aiter_data_offloads_sync_client_and_detects_async(
 ) -> None:
     """`aiter_data` offloads sync clients and detects async via `open_crawl_run`."""
     _assert_batch_case(_unit_batch_results, f"unit-offload:{backend}")
+
+
+@pytest.mark.covers("adapter:llamaindex", "story:11-1138")
+@pytest.mark.parametrize("way", ["sync", "asyncio", "trio"])
+@pytest.mark.parametrize("script", ["empty", "caught-up", "boolean", "follow"])
+def test_reader_observes_the_committed_cursor_only_for_finite_reads(
+    script: str, way: str, _unit_batch_results: dict[str, dict[str, Any]]
+) -> None:
+    """Only finite reads probe a page and only integer cursors can end them."""
+    _assert_batch_case(_unit_batch_results, f"unit-read-{script}:{way}")

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import anyio.to_thread
@@ -25,6 +25,13 @@ from goodfetch_foxhound.generated.mcp_tools import (
 )
 from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
+
+from .generated._dataset_page import (
+    committed_page,
+    page_through,
+    record_number,
+    records_exhausted,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -178,10 +185,6 @@ def _format_error(error: GoodfetchError, fallback_operation: str) -> str:
 _MAX_RECORDS_PER_CALL = 10_000
 
 
-def _optional_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _optional_bool(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
@@ -192,30 +195,8 @@ class _SyncRunOpener(Protocol):
 
 
 @runtime_checkable
-class _SyncCaller(Protocol):
-    def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        form: Form | str | None = None,
-    ) -> JsonValue: ...
-
-
-@runtime_checkable
 class _AsyncRunOpener(Protocol):
     async def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView: ...
-
-
-@runtime_checkable
-class _AsyncCaller(Protocol):
-    async def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        form: Form | str | None = None,
-    ) -> JsonValue: ...
 
 
 def _call_records_sync(
@@ -223,22 +204,14 @@ def _call_records_sync(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after = _optional_int(params.get("after"))
-    through = _optional_int(params.get("through"))
+    after = record_number(params.get("after"))
+    through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, _SyncCaller):
-        page = connection.call(
-            "dataset.page",
-            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
-            form="tool",
-        )
-        if isinstance(page, dict):
-            through = _optional_int(cast("dict[str, object]", page).get("through"))
-
-    if through is not None and (
-        through == 0 or (after is not None and after >= through)
-    ):
+    if through is None and isinstance(connection, SyncFoxhoundCaller):
+        call = partial(connection.call, form="tool")
+        through = page_through(committed_page(call, run_id, dataset_name))
+    if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []
@@ -266,22 +239,14 @@ async def _call_records_async(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after = _optional_int(params.get("after"))
-    through = _optional_int(params.get("through"))
+    after = record_number(params.get("after"))
+    through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, _AsyncCaller):
-        page = await connection.call(
-            "dataset.page",
-            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
-            form="tool",
-        )
-        if isinstance(page, dict):
-            through = _optional_int(cast("dict[str, object]", page).get("through"))
-
-    if through is not None and (
-        through == 0 or (after is not None and after >= through)
-    ):
+    if through is None and isinstance(connection, AsyncFoxhoundCaller):
+        call = partial(connection.call, form="tool")
+        through = page_through(await committed_page(call, run_id, dataset_name))
+    if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []

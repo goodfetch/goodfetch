@@ -393,6 +393,22 @@ fn policy_with(item: &str) -> String {
     "pub use retry::backoff as pacing;",
     "use crate::*; fn pacing() {} type Wait = pacing::Delay;"
 )]
+#[case::self_crate(
+    "extern crate self as origin; pub use retry::backoff as pacing;",
+    "type Wait = origin::pacing::Delay;"
+)]
+#[case::absolute_self_crate(
+    "extern crate self as origin; pub use retry::backoff as pacing;",
+    "type Wait = ::origin::pacing::Delay;"
+)]
+#[case::absolute_self_import(
+    "extern crate self as origin; pub use retry::backoff as pacing;",
+    "use ::origin::pacing as local; type Wait = local::Delay;"
+)]
+#[case::absolute_self_in_a_macro(
+    "extern crate self as origin; pub use retry::backoff as pacing;",
+    "fn count() -> usize { vec![::origin::pacing::Delay].len() }"
+)]
 fn submodule_import_through_the_crate_root_fails(#[case] root: &str, #[case] item: &str) {
     let workspace = Workspace::from_fixture("modules");
     workspace.write(ROOT, root_with(root).as_bytes());
@@ -498,11 +514,7 @@ fn a_block_import_shadows_the_module_alias_only_in_that_block() {
     assert_eq!(outcome.code, 0);
 }
 
-#[rstest]
-#[case::local("fn count() -> u64 { let delay = 2; delay }")]
-#[case::parameter("fn count(delay: u64) -> u64 { delay }")]
-#[case::test_method("struct Test; impl Test { #[cfg(test)] fn count() -> u64 { delay() } }")]
-fn an_unreferenced_glob_name_does_not_import_its_sibling(#[case] item: &str) {
+fn policy_with_root_glob(item: &str) -> Workspace {
     let workspace = Workspace::from_fixture("modules");
     workspace.edit(RETRY, "mod backoff;", "pub(crate) mod backoff;");
     workspace.edit(BACKOFF, "pub(super) fn delay", "pub(crate) fn delay");
@@ -510,6 +522,85 @@ fn an_unreferenced_glob_name_does_not_import_its_sibling(#[case] item: &str) {
     workspace.write(
         POLICY,
         policy_with(&format!("use crate::*; {item}")).as_bytes(),
+    );
+    workspace
+}
+
+#[rstest]
+#[case::local("fn count() -> u64 { let delay = 2; delay }")]
+#[case::parameter("fn count(delay: u64) -> u64 { delay }")]
+#[case::test_method("struct Test; impl Test { #[cfg(test)] fn count() -> u64 { delay() } }")]
+#[case::closure("fn count() -> Option<u64> { Some(4).map(|delay| delay + 1) }")]
+#[case::match_arm(
+    "fn count() -> u64 { match Some(4) { Some(delay) if delay > 1 => delay, _ => 0 } }"
+)]
+#[case::if_let(
+    "fn count() -> u64 { if let Some(delay) = Some(4) && delay > 1 { delay } else { 0 } }"
+)]
+#[case::while_let(
+    "fn count(mut n: Option<u64>) { while let Some(delay) = n.take() { let _ = delay; } }"
+)]
+#[case::for_loop("fn count() { for (delay,) in [(4,)] { let _ = delay; } }")]
+#[case::local_in_format(r#"fn count() -> String { let delay = || 2; format!("{}", delay()) }"#)]
+fn an_unreferenced_glob_name_does_not_import_its_sibling(#[case] item: &str) {
+    let workspace = policy_with_root_glob(item);
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[rstest]
+#[case::closure("fn count() -> Option<u64> { Some(4).map(|wait| wait + delay()) }")]
+#[case::after_closure(
+    "fn count() -> u64 { let offset = (|delay| delay + 1)(4); offset + delay() }"
+)]
+#[case::other_arm("fn count() -> u64 { match Some(4) { Some(delay) => delay, None => delay() } }")]
+#[case::else_branch(
+    "fn count() -> u64 { if let Some(delay) = Some(4) { delay } else { delay() } }"
+)]
+#[case::initializer("fn count() { if let Some(delay) = Some(delay()) { let _ = delay; } }")]
+#[case::iterator("fn count() { for delay in [delay()] { let _ = delay; } }")]
+#[case::format(r#"fn count() -> String { format!("{}", delay()) }"#)]
+#[case::repeated_element("fn count() -> Vec<u64> { vec![delay(); 2] }")]
+#[case::named_argument(r#"fn count() -> String { format!("{delay}", delay = delay()) }"#)]
+fn a_glob_import_reaches_a_sibling_outside_the_shadowing_pattern(#[case] item: &str) {
+    let workspace = policy_with_root_glob(item);
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_self_crate_alias_does_not_hide_a_glob_imported_function() {
+    let workspace = policy_with_root_glob("fn count() -> u64 { delay() }");
+    workspace.edit(ROOT, "mod retry;", "mod retry; extern crate self as delay;");
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_named_macro_argument_does_not_import_its_label() {
+    let workspace = policy_with_root_glob(
+        r#"fn count() -> String { let _ = Tick; format!("{delay}", delay = 4) }"#,
     );
 
     let outcome = workspace.xtask(&["modules"]);

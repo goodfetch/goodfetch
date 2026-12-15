@@ -26,16 +26,19 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+mod imports;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens as _;
 use serde::Deserialize;
 use syn::ext::IdentExt as _;
-use syn::visit::{self, Visit};
+
+use imports::{Bindings, Scope};
 
 use crate::check::Finding;
 use crate::metadata;
@@ -328,122 +331,6 @@ fn names_in_tokens(stream: TokenStream, walled: &str) -> bool {
     })
 }
 
-/// A qualifier uses the type namespace. A `use` can bind both namespaces.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Namespace {
-    Type,
-    Value,
-    Both,
-}
-
-impl Namespace {
-    fn for_head(self, suffix: &[String]) -> Self {
-        if suffix.is_empty() { self } else { Self::Type }
-    }
-
-    fn includes(self, other: Self) -> bool {
-        self == Self::Both || self == other
-    }
-}
-
-/// Names introduced by a module or block. Import paths stay relative to
-/// their declaring scope until lookup so order and chains of aliases work.
-#[derive(Default)]
-struct Bindings {
-    aliases: BTreeMap<String, BTreeSet<Vec<String>>>,
-    globs: BTreeSet<Vec<String>>,
-    declared: BTreeMap<String, Namespace>,
-}
-
-impl Bindings {
-    fn parameters(signature: &syn::Signature) -> Self {
-        let mut bindings = Self::default();
-        bindings.visit_signature(signature);
-        bindings
-    }
-
-    fn record(&mut self, item: &syn::Item) {
-        let (ident, namespace) = match item {
-            syn::Item::Use(item) => {
-                self.record_use(&item.tree, &mut Vec::new(), item.leading_colon.is_some());
-                return;
-            }
-            syn::Item::Fn(item) => (&item.sig.ident, Namespace::Value),
-            syn::Item::Const(item) => (&item.ident, Namespace::Value),
-            syn::Item::Static(item) => (&item.ident, Namespace::Value),
-            syn::Item::Mod(item) => (&item.ident, Namespace::Type),
-            syn::Item::Type(item) => (&item.ident, Namespace::Type),
-            syn::Item::Enum(item) => (&item.ident, Namespace::Type),
-            syn::Item::Struct(item) => (&item.ident, Namespace::Both),
-            syn::Item::Trait(item) => (&item.ident, Namespace::Type),
-            syn::Item::Union(item) => (&item.ident, Namespace::Type),
-            _ => return,
-        };
-        self.declare(ident, namespace);
-    }
-
-    fn declare(&mut self, ident: &syn::Ident, namespace: Namespace) {
-        self.declared
-            .entry(ident.unraw().to_string())
-            .and_modify(|previous| {
-                if *previous != namespace {
-                    *previous = Namespace::Both;
-                }
-            })
-            .or_insert(namespace);
-    }
-
-    /// Retain the module prefix for `{self as name}`. A leading `::`
-    /// binds the local name but cannot reach a module in this crate.
-    fn record_use(&mut self, tree: &syn::UseTree, path: &mut Vec<String>, external: bool) {
-        let (ident, rename) = match tree {
-            syn::UseTree::Path(segment) => {
-                path.push(segment.ident.unraw().to_string());
-                self.record_use(&segment.tree, path, external);
-                path.pop();
-                return;
-            }
-            syn::UseTree::Group(group) => {
-                for item in &group.items {
-                    self.record_use(item, path, external);
-                }
-                return;
-            }
-            syn::UseTree::Glob(_) => {
-                if !external {
-                    self.globs.insert(path.clone());
-                }
-                return;
-            }
-            syn::UseTree::Name(name) => (&name.ident, None),
-            syn::UseTree::Rename(alias) => (&alias.ident, Some(alias.rename.unraw().to_string())),
-        };
-        if ident != "self" {
-            path.push(ident.unraw().to_string());
-        }
-        if let Some(name) = rename.or_else(|| path.last().cloned()) {
-            let origins = self.aliases.entry(name).or_default();
-            if !external {
-                origins.insert(path.clone());
-            }
-        }
-        if ident != "self" {
-            path.pop();
-        }
-    }
-}
-
-impl Visit<'_> for Bindings {
-    fn visit_pat_ident(&mut self, pattern: &syn::PatIdent) {
-        self.declare(&pattern.ident, Namespace::Value);
-        visit::visit_pat_ident(self, pattern);
-    }
-
-    fn visit_type_param(&mut self, parameter: &syn::TypeParam) {
-        self.declare(&parameter.ident, Namespace::Type);
-    }
-}
-
 /// The crate's `lib.rs`, `main.rs`, and `src/bin/*` roots, which only declare
 /// modules (STYLE.md).
 fn crate_roots(package: &metadata::Package, crate_folder: &Path) -> Vec<PathBuf> {
@@ -507,41 +394,9 @@ fn non_test_items(items: &[syn::Item]) -> impl Iterator<Item = &syn::Item> {
         .filter(|item| !cfg_test_exactly(item_attributes(item)))
 }
 
-/// The path from the root to the table being checked, followed by the
-/// caller's modules and lexical blocks. Only modules count towards `super`.
-struct Scope<'a> {
-    table: Vec<&'a str>,
-    levels: Vec<&'a Level>,
-    blocks: Vec<Bindings>,
-    reached: BTreeSet<String>,
-}
-
-impl<'a> Scope<'a> {
-    fn root(root: &'a Level) -> Self {
-        Self {
-            table: Vec::new(),
-            levels: vec![root],
-            blocks: Vec::new(),
-            reached: BTreeSet::new(),
-        }
-    }
-
-    fn descend(&mut self, module: &str) -> Option<&'a Level> {
-        let mut level = self.levels[0];
-        for name in module.split("::") {
-            let (name, child) = level.modules.get_key_value(name)?;
-            self.table.push(name);
-            self.levels.push(child);
-            level = child;
-        }
-        Some(level)
-    }
-
+impl Scope<'_> {
     fn glob_re_exports(&mut self, prefix: &str, parent: &str, findings: &mut Vec<Finding>) {
-        for path in &self.levels[self.table.len()].bindings.globs {
-            self.resolve(path, Namespace::Type);
-        }
-        for module in std::mem::take(&mut self.reached) {
+        for module in self.glob_targets() {
             findings.push(Finding::new(
                 "glob-re-export",
                 format!("{prefix}{module}"),
@@ -561,13 +416,14 @@ impl<'a> Scope<'a> {
         let mut prefix = format!("{name}/");
         let mut rule = MODULES_FILE.to_owned();
         let mut kind = "module";
-        if !self.table.is_empty() {
-            let path = self.table.join("::");
+        let (parents, level) = self.table();
+        if !parents.is_empty() {
+            let path = parents.join("::");
             prefix = format!("{name}/{path}::");
             rule = format!("{MODULES_FILE}'s [submodules.{path}]");
             kind = "submodule";
         }
-        let modules = &self.levels[self.table.len()].modules;
+        let modules = &level.modules;
         for (module, child) in modules {
             let Some(allowed) = table.get(module) else {
                 findings.push(Finding::new(
@@ -577,8 +433,7 @@ impl<'a> Scope<'a> {
                 ));
                 continue;
             };
-            self.scan(child);
-            let reached = std::mem::take(&mut self.reached);
+            let reached = self.imports(child);
             for sibling in &reached {
                 if sibling != module && !allowed.contains(sibling) {
                     findings.push(Finding::new(
@@ -601,234 +456,6 @@ impl<'a> Scope<'a> {
             }
         }
     }
-
-    fn scan(&mut self, module: &'a Level) {
-        self.levels.push(module);
-        self.scan_uses();
-        for source in &module.sources {
-            for item in non_test_items(&source.syntax.items) {
-                self.visit_item(item);
-            }
-        }
-        for child in module.modules.values() {
-            self.scan(child);
-        }
-        self.levels.pop();
-    }
-
-    fn bindings(&self, depth: usize) -> &Bindings {
-        match self.levels.get(depth) {
-            Some(level) => &level.bindings,
-            None => &self.blocks[depth - self.levels.len()],
-        }
-    }
-
-    fn scan_uses(&mut self) {
-        let from = self.levels.len() + self.blocks.len() - 1;
-        let bindings = self.bindings(from);
-        let mut reached = BTreeSet::new();
-        for path in bindings.aliases.values().flatten().chain(&bindings.globs) {
-            self.follow(
-                from,
-                path,
-                Namespace::Both,
-                &mut BTreeSet::new(),
-                &mut reached,
-            );
-        }
-        self.reached.extend(reached);
-    }
-
-    fn resolve(&mut self, path: &[String], namespace: Namespace) {
-        let from = self.levels.len() + self.blocks.len() - 1;
-        let mut reached = BTreeSet::new();
-        self.follow(from, path, namespace, &mut BTreeSet::new(), &mut reached);
-        self.reached.extend(reached);
-    }
-
-    fn scan_path(&mut self, path: &syn::Path, namespace: Namespace) {
-        // Named imports already count at the use site. Only a glob can
-        // introduce another unqualified name from outside the module.
-        if path.leading_colon.is_none()
-            && (path.segments.len() > 1
-                || !self.levels[self.levels.len() - 1].bindings.globs.is_empty()
-                || self.blocks.iter().any(|block| !block.globs.is_empty()))
-        {
-            let names: Vec<_> = path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.unraw().to_string())
-                .collect();
-            self.resolve(&names, namespace);
-        }
-        visit::visit_path(self, path);
-    }
-
-    /// Expand each binding in the scope that introduced it. Keep the suffix
-    /// so even an alias of the crate itself can lead to a sibling.
-    fn follow(
-        &self,
-        from: usize,
-        path: &[String],
-        namespace: Namespace,
-        expanding: &mut BTreeSet<(usize, String)>,
-        reached: &mut BTreeSet<String>,
-    ) {
-        let module = from.min(self.levels.len() - 1);
-        let (from, path) = match path.first().map(String::as_str) {
-            Some("crate") => (0, &path[1..]),
-            Some("self") => (module, &path[1..]),
-            Some("super") => {
-                let up = path.iter().take_while(|name| *name == "super").count();
-                let Some(parent) = module.checked_sub(up) else {
-                    return;
-                };
-                (parent, &path[up..])
-            }
-            _ => (from, path),
-        };
-        let Some((name, suffix)) = path.split_first() else {
-            return;
-        };
-        let bindings = self.bindings(from);
-        if from == self.table.len()
-            && let Some(child) = self.levels[from].modules.get(name)
-            && child.accepts(suffix, namespace)
-        {
-            reached.insert(name.clone());
-        }
-        if self.table.get(from).is_some_and(|child| name == child) {
-            self.follow(from + 1, suffix, namespace, expanding, reached);
-        }
-        if bindings
-            .declared
-            .get(name)
-            .is_some_and(|declared| declared.includes(namespace.for_head(suffix)))
-        {
-            return;
-        }
-        let binding = (from, name.clone());
-        if !expanding.insert(binding.clone()) {
-            return;
-        }
-        if let Some(origins) = bindings.aliases.get(name) {
-            for origin in origins {
-                self.follow(
-                    from,
-                    &[origin.as_slice(), suffix].concat(),
-                    namespace,
-                    expanding,
-                    reached,
-                );
-            }
-        } else {
-            for glob in &bindings.globs {
-                self.follow(
-                    from,
-                    &[glob.as_slice(), path].concat(),
-                    namespace,
-                    expanding,
-                    reached,
-                );
-            }
-            if from >= self.levels.len() {
-                self.follow(from - 1, path, namespace, expanding, reached);
-            }
-        }
-        expanding.remove(&binding);
-    }
-}
-
-impl Level {
-    /// A function can share a module's spelling, including via re-exports.
-    /// A value-only item cannot qualify another path segment.
-    fn accepts(&self, path: &[String], namespace: Namespace) -> bool {
-        let Some((name, suffix)) = path.split_first() else {
-            return namespace != Namespace::Value;
-        };
-        if !suffix.is_empty()
-            && let Some(child) = self.modules.get(name)
-        {
-            return child.accepts(suffix, namespace);
-        }
-        let wanted = namespace.for_head(suffix);
-        wanted == Namespace::Both
-            || self.bindings.aliases.contains_key(name)
-            || self
-                .bindings
-                .declared
-                .get(name)
-                .is_none_or(|declared| declared.includes(wanted))
-    }
-}
-
-impl<'ast> Visit<'ast> for Scope<'_> {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if !matches!(item, syn::Item::Mod(_) | syn::Item::Use(_))
-            && !cfg_test_exactly(item_attributes(item))
-        {
-            visit::visit_item(self, item);
-        }
-    }
-
-    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        self.blocks.push(Bindings::parameters(&item.sig));
-        visit::visit_item_fn(self, item);
-        self.blocks.pop();
-    }
-
-    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        if !cfg_test_exactly(rust_source::impl_item_attributes(item)) {
-            visit::visit_impl_item(self, item);
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        self.blocks.push(Bindings::parameters(&item.sig));
-        visit::visit_impl_item_fn(self, item);
-        self.blocks.pop();
-    }
-
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        // The binding shadows a glob only after its initializer.
-        visit::visit_local(self, local);
-        if let Some(bindings) = self.blocks.last_mut() {
-            bindings.visit_pat(&local.pat);
-        }
-    }
-
-    fn visit_block(&mut self, block: &'ast syn::Block) {
-        let mut bindings = Bindings::default();
-        for statement in &block.stmts {
-            if let syn::Stmt::Item(item) = statement
-                && !cfg_test_exactly(item_attributes(item))
-            {
-                bindings.record(item);
-            }
-        }
-        self.blocks.push(bindings);
-        self.scan_uses();
-        visit::visit_block(self, block);
-        self.blocks.pop();
-    }
-
-    fn visit_path(&mut self, path: &'ast syn::Path) {
-        self.scan_path(path, Namespace::Type);
-    }
-
-    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        for attribute in &expr.attrs {
-            self.visit_attribute(attribute);
-        }
-        if let Some(qualifier) = &expr.qself {
-            self.visit_qself(qualifier);
-        }
-        self.scan_path(&expr.path, Namespace::Value);
-    }
-
-    fn visit_token_stream(&mut self, stream: &'ast TokenStream) {
-        scan_tokens(stream.clone(), self);
-    }
 }
 
 pub(crate) fn is_path_separator(tokens: &[TokenTree], index: usize) -> bool {
@@ -841,60 +468,6 @@ pub(crate) fn is_path_separator(tokens: &[TokenTree], index: usize) -> bool {
 
 pub(crate) fn is_ident(tokens: &[TokenTree], index: usize, word: &str) -> bool {
     matches!(tokens.get(index), Some(TokenTree::Ident(ident)) if ident == word)
-}
-
-/// Inspect unparsed paths inside macros too.
-fn scan_tokens(stream: TokenStream, scope: &mut Scope<'_>) {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    for (index, token) in tokens.iter().enumerate() {
-        if let TokenTree::Group(group) = token {
-            scan_tokens(group.stream(), scope);
-        }
-        let after_separator = index > 1 && is_path_separator(&tokens, index - 2);
-        if !after_separator
-            && matches!(token, TokenTree::Ident(_))
-            && is_path_separator(&tokens, index + 1)
-        {
-            record_targets(&tokens, index, &mut Vec::new(), &mut |path| {
-                scope.resolve(path, Namespace::Both);
-            });
-        }
-    }
-}
-
-/// Keep each group's prefix, including the parent in `crate::{parent::{child}}`.
-fn record_targets(
-    tokens: &[TokenTree],
-    index: usize,
-    path: &mut Vec<String>,
-    visit: &mut impl FnMut(&[String]),
-) {
-    match tokens.get(index) {
-        Some(TokenTree::Ident(ident)) if ident != "self" => {
-            path.push(ident.unraw().to_string());
-            if is_path_separator(tokens, index + 1) {
-                record_targets(tokens, index + 3, path, visit);
-            } else {
-                visit(path);
-            }
-            path.pop();
-        }
-        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
-            let inner: Vec<TokenTree> = group.stream().into_iter().collect();
-            if inner.is_empty() {
-                visit(path);
-            }
-            let mut at_segment_start = true;
-            for (position, token) in inner.iter().enumerate() {
-                if at_segment_start {
-                    record_targets(&inner, position, path, visit);
-                }
-                at_segment_start =
-                    matches!(token, TokenTree::Punct(punct) if punct.as_char() == ',');
-            }
-        }
-        _ => visit(path),
-    }
 }
 
 /// ADR 0126's size alarm: the file's lines, less its `#[cfg(test)]` items'.

@@ -2,7 +2,7 @@
 name = "goodfetch-mcp-frameworks-example-env"
 version = "0.0.0"
 description = "Isolated uv environment for running the OpenAI Agents SDK, Pydantic AI, CrewAI, LlamaIndex, and Strands model-free MCP examples (issue 1384); never built or published."
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = [
   "crewai-tools[mcp]>=1.6.0",
   "llama-index-tools-mcp>=0.4.8",
@@ -15,8 +15,15 @@ dependencies = [
 [tool.uv]
 package = false
 # `pymupdf>=2` pulls `onnxruntime`, which has no Intel macOS (`x86_64-apple-darwin`)
-# wheel or sdist (issue 4091), and `lancedb>=0.26` dropped `macosx_x86_64` wheels,
-# forcing a 30+ minute Rust/protoc sdist build on `macos-15-intel` (issue 4194).
-# Constraining both keeps `crewai-tools[mcp]` wheel-installable across macOS arm64,
-# macOS x64, Windows, and Linux.
-constraint-dependencies = ["pymupdf<2", "lancedb<0.26"]
+# wheel or sdist (issue 4091), `lancedb>=0.26` dropped `macosx_x86_64` wheels,
+# forcing a 30+ minute Rust/protoc sdist build on `macos-15-intel` (issue 4194),
+# and `onnxruntime>=1.24` (pulled via `chromadb==1.1.1`) dropped `macosx_x86_64`
+# wheels while `1.23.2` ships `macosx_13_0_x86_64` wheels for CPython 3.11–3.13
+# (issue 412). Constraining `onnxruntime<1.24` solely for `darwin`/`x86_64`
+# keeps `crewai-tools[mcp]` wheel-installable on `macos-x64` (CPython 3.11)
+# without downgrading Linux, Windows, or macOS arm64 (CPython 3.14).
+constraint-dependencies = [
+  "pymupdf<2",
+  "lancedb<0.26",
+  "onnxruntime<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]

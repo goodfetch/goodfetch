@@ -45,8 +45,8 @@ commit = "2295466c4e9df26647fd67d8fa1c705ac2fc7f81"
 # ecosystem as OSV spells it.
 [[osv]]
 name = "npm.zip"
-release = { repository = "goodfetch/goodfetch", tag = "advisories-2026-11-01", asset = "osv-npm-2026-11-01.zip" }
-sha256 = "1b6e2af7b66b05bb56b4e0994477c17f3bb1ca4dd544e7361775cc39d67dac88"
+release = { repository = "goodfetch/goodfetch", tag = "advisories-2026-12-15", asset = "osv-npm-2026-12-15.zip" }
+sha256 = "65d269692742af80b9ac69e759d733fd4c7bab94738041c9751a8d6faad3c304"
 
 [[osv]]
 name = "PyPI.zip"

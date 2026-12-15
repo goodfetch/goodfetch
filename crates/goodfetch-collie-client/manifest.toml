@@ -494,7 +494,7 @@ entries = [
   "route.fulfill",
   "session.route",
 ]
-reason = "Routes, dialogs and init scripts take a handler or script the program registers, which the generators do not write; issues 1297 and 2266 add their members."
+reason = "Routes, dialogs and init scripts take a handler or script the program registers, which the generators do not write; issue 1297 adds their members."
 
 [[unreached]]
 entries = ["download.save_as"]
@@ -529,7 +529,7 @@ entries = ["notification.subscribe", "notification.unsubscribe"]
 reason = "Offered on the HTTP listener and the CLI for Integration triggers, not as an SDK method (ADR 0027; issue 1403)."
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "Checkpoint"
 member = "save_as"
 entry = "checkpoint.save_as"
@@ -537,7 +537,7 @@ words = ["save", "as"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "Checkpoint"
 member = "stream"
 entry = "checkpoint.stream"
@@ -545,7 +545,7 @@ words = ["stream"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunTrace"
 member = "save_as"
 entry = "trace.save_as"
@@ -553,7 +553,7 @@ words = ["save", "as"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunTrace"
 member = "stream"
 entry = "trace.stream"
@@ -561,7 +561,7 @@ words = ["stream"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "KeyValueStore"
 member = "keys"
 entry = "key_value_store.keys"
@@ -569,7 +569,7 @@ words = ["keys"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "KeyValueStoreView"
 member = "get"
 entry = "key_value_store.get"
@@ -577,7 +577,7 @@ words = ["get"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "KeyValueStoreView"
 member = "get_bytes"
 entry = "key_value_store.get_bytes"
@@ -585,7 +585,7 @@ words = ["get", "bytes"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "KeyValueStoreView"
 member = "keys"
 entry = "key_value_store.keys"
@@ -593,7 +593,7 @@ words = ["keys"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunView"
 member = "progress"
 entry = "run.progress"
@@ -601,7 +601,7 @@ words = ["progress"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunView"
 member = "report"
 entry = "run.report"
@@ -609,7 +609,7 @@ words = ["report"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunView"
 member = "trace"
 entry = "run.trace"
@@ -617,7 +617,7 @@ words = ["trace"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::Checkpoint"
 member = "save_as"
 entry = "checkpoint.save_as"
@@ -625,7 +625,7 @@ words = ["save", "as"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::Checkpoint"
 member = "stream"
 entry = "checkpoint.stream"
@@ -633,7 +633,7 @@ words = ["stream"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunTrace"
 member = "save_as"
 entry = "trace.save_as"
@@ -641,7 +641,7 @@ words = ["save", "as"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunTrace"
 member = "stream"
 entry = "trace.stream"
@@ -649,7 +649,7 @@ words = ["stream"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::KeyValueStore"
 member = "keys"
 entry = "key_value_store.keys"
@@ -657,7 +657,7 @@ words = ["keys"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::KeyValueStoreView"
 member = "get"
 entry = "key_value_store.get"
@@ -665,7 +665,7 @@ words = ["get"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::KeyValueStoreView"
 member = "get_bytes"
 entry = "key_value_store.get_bytes"
@@ -673,7 +673,7 @@ words = ["get", "bytes"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::KeyValueStoreView"
 member = "keys"
 entry = "key_value_store.keys"
@@ -681,7 +681,7 @@ words = ["keys"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunView"
 member = "progress"
 entry = "run.progress"
@@ -689,7 +689,7 @@ words = ["progress"]
 form = "read"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunView"
 member = "report"
 entry = "run.report"
@@ -697,7 +697,7 @@ words = ["report"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunView"
 member = "trace"
 entry = "run.trace"
@@ -705,7 +705,7 @@ words = ["trace"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "Run"
 member = "save_recording"
 entry = "recording.save_as"
@@ -713,7 +713,7 @@ words = ["save", "recording"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "RunView"
 member = "save_recording"
 entry = "recording.save_as"
@@ -721,7 +721,7 @@ words = ["save", "recording"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::Run"
 member = "save_recording"
 entry = "recording.save_as"
@@ -729,7 +729,7 @@ words = ["save", "recording"]
 form = "round_trip"
 
 [[member]]
-package = "goodfetch-collie-client"
+crate = "goodfetch-collie-client"
 receiver = "blocking::RunView"
 member = "save_recording"
 entry = "recording.save_as"

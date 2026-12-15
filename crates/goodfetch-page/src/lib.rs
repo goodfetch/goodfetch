@@ -79,7 +79,7 @@ mod version_check;
 mod wall_state;
 mod walls;
 
-pub use access_mode::{SigningPlan, run_signing_plan, run_signing_plan_for_sources};
+pub use access_mode::{SigningPlan, run_signing_plan_for_sources};
 pub use browser_run::BrowserRun;
 pub use cdp::launch::{CdpEndpoint, Launcher};
 pub use clean_up_versions::manifest_file;

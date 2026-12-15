@@ -1,0 +1,6 @@
+# Which of goodfetch-build-info's top-level modules may import which (ADR 0126).
+[modules]
+digest = []
+emit = ["digest", "flags", "json"]
+flags = []
+json = []

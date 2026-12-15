@@ -1,0 +1,21 @@
+[package]
+name = "goodfetch-build-info"
+description = "Shared build-script helpers for Product `BuildInfo` metadata, PGO corpus SHA-256 hashing, and extracted Rust docs-sample wiring (CH-06, CD-02)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sha2.workspace = true
+goodfetch-workspace-hack.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

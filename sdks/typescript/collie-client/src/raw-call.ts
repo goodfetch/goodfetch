@@ -22,9 +22,13 @@ import { toWire, type WirePath } from "./wire.ts";
 export interface RawCallOptions {
   /**
    * The operation's own `timeout` (ADR 0080), in milliseconds, sent as its
-   * `timeout` parameter: `null` for none, left out for its setting's. The
-   * engine refuses one that is no whole number of 1 or more, naming the
-   * operation's setting, which the SDK does not know.
+   * `timeout` parameter: `null` for none, left out for its setting's. A
+   * positive whole number bounds queued waits locally and sends the remaining
+   * milliseconds (at least `1 ms`), except for Run-lifetime openers
+   * (`run.start`, `recipe.start`, `catalog_run.start`, `crawl.start`), whose
+   * `timeout` sets the Run's lifetime untouched. The engine refuses one that
+   * is no whole number of 1 or more, naming the operation's setting, which
+   * the SDK does not know.
    */
   readonly timeout?: number | null | undefined;
   /** Stops the call: it is cancelled and fails with the signal's reason. */
@@ -74,6 +78,36 @@ function refused(operation: string, reason: string, fix: string): ProgramError {
 
 /** The method `JSON.stringify` calls to replace the value it serializes. */
 const TO_JSON = "toJSON";
+
+/**
+ * Operations whose `timeout` parameter bounds the Run's own lifetime
+ * (`timeout.run`, ADR 0080) rather than the call's wait for an answer.
+ */
+const RUN_LIFETIME_OPENERS: ReadonlySet<string> = new Set([
+  "run.start",
+  "recipe.start",
+  "catalog_run.start",
+  "crawl.start",
+]);
+
+/**
+ * Queue deadline for a raw call with explicit `timeout`: only positive whole
+ * millisecond timeouts on non-opener operations bound queued waits locally;
+ * Run-lifetime openers keep their Run lifetime untouched, and `null`, `0`,
+ * or invalid values pass through untouched for the engine to handle.
+ */
+function rawCallDeadline(
+  operation: string,
+  timeout: unknown,
+): { readonly key: "timeout"; readonly value: number } | undefined {
+  if (RUN_LIFETIME_OPENERS.has(operation)) {
+    return undefined;
+  }
+  if (typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout >= 1) {
+    return { key: "timeout", value: timeout };
+  }
+  return undefined;
+}
 
 /**
  * Refuses `params` that hold a `_meta`, the envelope the SDK writes and a
@@ -150,9 +184,10 @@ export async function rawCall(
   // The envelope's raw mark, `RequestMeta`'s `raw` (ADR 0099, ADR 0132),
   // plus any per-call naming form override (e.g. `"tool"` for Framework adapters).
   sent[META] = options.form === undefined ? { raw: true } : { raw: true, form: options.form };
+  const explicitTimeout = options.timeout !== undefined ? options.timeout : params["timeout"];
   const result = await send(operation, sent, {
     signal: options.signal,
-    deadline: { key: "timeout", value: options.timeout },
+    deadline: rawCallDeadline(operation, explicitTimeout),
   });
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine answers are not validated beyond `hello`'s protocol version (STYLE.md): a result is JSON.
   return result as JSONValue;

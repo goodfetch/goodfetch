@@ -17,6 +17,7 @@ html5ever.workspace = true
 lol_html.workspace = true
 moka.workspace = true
 regex.workspace = true
+goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]

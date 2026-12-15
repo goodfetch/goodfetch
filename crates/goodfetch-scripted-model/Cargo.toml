@@ -13,6 +13,7 @@ futures-util.workspace = true
 goodfetch-model-provider.workspace = true
 goodfetch-protocol.workspace = true
 serde_json.workspace = true
+goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 # Its unit tests call it within a live Run of an in-memory engine, as the

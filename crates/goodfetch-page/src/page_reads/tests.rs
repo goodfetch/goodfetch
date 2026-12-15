@@ -1198,9 +1198,9 @@ fn guard_bundle_evaluates_once_per_document_and_once_more_after_navigation() {
 /// `in_page_if_readable` (ADR 0140's C1, #2071).
 #[test]
 fn typed_page_reads_decode_once_and_classify_unreadable_shapes() {
-    use goodfetch_engine::sync::{AtomicU64, Ordering};
+    use goodfetch_engine::sync::{Ordering, StaticAtomicU64};
 
-    static DECODES: AtomicU64 = AtomicU64::new(0);
+    static DECODES: StaticAtomicU64 = StaticAtomicU64::new(0);
     struct CountedNumber(i64);
     impl<'de> serde::Deserialize<'de> for CountedNumber {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

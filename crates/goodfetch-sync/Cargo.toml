@@ -1,0 +1,29 @@
+[package]
+name = "goodfetch-sync"
+description = "Locks and atomics carrying Goodfetch's interrupted-state rule (ADRs 0060 and 0148): shared across workspace crates and mapped to loom under --cfg goodfetch_loom."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# No Goodfetch crate (`xtask dependency-direction`): every crate that needs
+# interrupted-state locks or atomics takes this leaf crate, including the
+# Proving ground and the confinement helpers.
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }
+goodfetch-workspace-hack.workspace = true
+
+# Built only by `just loom`, which sets `--cfg goodfetch_loom` (ADR 0060).
+[target.'cfg(goodfetch_loom)'.dependencies]
+loom.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+goodfetch-runtime.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

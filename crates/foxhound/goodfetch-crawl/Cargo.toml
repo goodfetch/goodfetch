@@ -33,6 +33,7 @@ serde_json_canonicalizer.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]

@@ -1828,3 +1828,613 @@ async fn webhook_sink_enforces_no_private_endpoints() {
         .probe(&run)
         .expect("public webhook endpoint must be allowed under no_private_endpoints");
 }
+
+const FINISH_LIFETIME_OP: Operation = Operation {
+    name: "test.finish_lifetime",
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    ..SINK_PROBE
+};
+
+const FINISH_LIFETIME_RUN_ID: &str = "finish-lifetime-run";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelledStartCase {
+    EndedOnly,
+    Reused,
+    LiveStill,
+}
+
+async fn send_jsonrpc(
+    write: &mut transport::ConnectionWriter,
+    id: u64,
+    method: &str,
+    params: Value,
+) {
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn hello_and_start_run(
+    write: &mut transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    run_id: &str,
+) {
+    send_jsonrpc(
+        write,
+        1,
+        "hello",
+        json!({
+            "protocol_version": "0.1",
+            "surface": "rust",
+            "needs": "foxhound",
+            "product_version": env!("CARGO_PKG_VERSION"),
+        }),
+    )
+    .await;
+    let _ = sink_reply(lines, 1).await;
+    send_jsonrpc(write, 2, "run.start", json!({"run_id": run_id})).await;
+    assert_eq!(sink_reply(lines, 2).await["started_as"], "new");
+}
+
+async fn deliver_for_run(
+    context: &CallContext,
+    run: &goodfetch_engine::runs::RunParts,
+) -> (goodfetch_sink::Delivery, Arc<TaskOwner>) {
+    let snapshot = context.engine().settings().snapshot().await;
+    let settings = snapshot.resolved().unwrap();
+    let daemon = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let host = goodfetch_sink::DeliveryHost {
+        notification_turns: context.engine().notification_turns(),
+        daemon: Some(Arc::clone(&daemon)),
+        http_listener_origin: None,
+        home_root: None,
+    };
+    let delivery =
+        Sinks::new().deliver(run, settings, context.runs(), host, None, &BTreeSet::new());
+    (delivery, daemon)
+}
+
+async fn commit_default_records(
+    run: &goodfetch_engine::runs::RunParts,
+    first: i64,
+    records: Vec<Value>,
+) {
+    run.state
+        .write(move |db| {
+            crate::run_files::commit(db, "default", first, &records);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn destination_records(dest: &std::path::Path) -> (bool, Vec<Value>) {
+    if !dest.try_exists().unwrap() {
+        return (false, Vec::new());
+    }
+    let conn = rusqlite::Connection::open(dest).unwrap();
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let records = if has_table {
+        crate::run_files::rows(dest)
+            .into_iter()
+            .map(|row| row.record)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (true, records)
+}
+
+async fn run_finish_lifetime_engine<F, Fut>(
+    env: &TestEnv,
+    clock: Clock,
+    receivers: (&Receiver, &Receiver),
+    dest: std::path::PathBuf,
+    handler_fn: impl Fn(Value, CallContext) -> Fut + Send + Sync + 'static,
+    drive: F,
+) -> Value
+where
+    Fut: std::future::Future<Output = Result<Value, CallError>> + Send + 'static,
+    F: FnOnce(
+        transport::Connection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
+{
+    let (ops, spare) = receivers;
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_notification::contribution())
+        .with(goodfetch_sink::contribution())
+        .with(
+            Contribution::new("finish-lifetime-test")
+                .with_run_state_tables(goodfetch_dataset::TABLES)
+                .with_handler(Handler::new(&FINISH_LIFETIME_OP, handler_fn)),
+        );
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        channel: goodfetch_engine::Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition).unwrap();
+    let deps = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        environment: [
+            ("ORDERS".into(), dest.into_os_string()),
+            ("OPS".into(), ops.url().as_str().into()),
+            (
+                "SPARE".into(),
+                spare
+                    .url()
+                    .as_str()
+                    .replace("127.0.0.1", "localhost")
+                    .into(),
+            ),
+            ("SIGNING_KEY".into(), TEST_SIGNING_SECRET.into()),
+        ]
+        .into(),
+        clock,
+        entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: goodfetch_engine::home::RunStateLocation::default(),
+        run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+    };
+    let (network, dialer) = transport::in_memory();
+    HeldClock::run(async {
+        let server = engine.run_attached(transport::Network::InMemory(network), deps);
+        let client = async { drive(dialer.connect().await.unwrap()).await };
+        let deadline = clock.now() + INTERVAL * 10;
+        let (server_res, outcome) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(server, client) })
+                .await
+                .expect("finish lifetime test timed out on simulated clock");
+        server_res.unwrap();
+        assert!(clock.now() < deadline);
+        outcome
+    })
+    .await
+}
+
+async fn finish_late_after_abort_and_reuse(
+    context: CallContext,
+    pause: Arc<ActivationPause>,
+    dest: std::path::PathBuf,
+    finished: bool,
+) -> Result<Value, CallError> {
+    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+    let run1 = context.runs().live(id.clone()).await.unwrap();
+    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+
+    delivery1.start().await.unwrap();
+    assert_eq!(destination_records(&dest), (true, Vec::new()));
+
+    pause.wait().await;
+    let run2 = context.runs().live(id.clone()).await.unwrap();
+    assert!(run1.end.is_decided());
+    assert!(!run2.end.is_decided());
+    commit_default_records(&run2, 1, vec![json!({"owner": "run-2"})]).await;
+    assert_eq!(destination_records(&dest), (true, Vec::new()));
+
+    delivery1.finish(finished).await;
+    let ending = if finished {
+        Ending::Finished(Vec::new())
+    } else {
+        Ending::Failed(goodfetch_protocol::run::EndingError {
+            code: "limit_exceeded".to_owned(),
+            message: "delayed limits.give refusal".to_owned(),
+            details: serde_json::Map::new(),
+        })
+    };
+    run1.end.end(ending).await;
+    daemon1.wait().await;
+
+    let (dest_exists, leaked_rows) = destination_records(&dest);
+    let replacement = context.runs().live(id.clone()).await.ok();
+    let replacement_live = replacement.is_some();
+    if let Some(live_run2) = replacement {
+        assert_eq!(
+            context
+                .runs()
+                .progress(id.clone(), None)
+                .await
+                .unwrap()
+                .epoch,
+            1
+        );
+        assert!(!live_run2.end.is_decided());
+        live_run2.end.end(Ending::Finished(Vec::new())).await;
+        let ended = context.runs().ended(id.clone()).await.unwrap();
+        assert_eq!(ended.lifecycle, Lifecycle::Finished);
+        let report = context.runs().report(id).await.unwrap();
+        assert_eq!(report.lifecycle, Lifecycle::Finished);
+        assert!(report.error.is_none());
+    }
+
+    Ok(json!({
+        "dest_exists": dest_exists,
+        "leaked_rows": leaked_rows,
+        "replacement_live": replacement_live,
+    }))
+}
+
+/// Covers: `story:11-270`
+#[rstest::rstest]
+#[case::failed_stop(false)]
+#[case::finished(true)]
+fn late_finish_after_started_delivery_and_reuse_cannot_deliver_replacement_records(
+    #[case] finished: bool,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(ALERT_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("late-finish.sqlite");
+        let pause = Arc::new(ActivationPause::default());
+        let handler_pause = Arc::clone(&pause);
+        let handler_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                finish_late_after_abort_and_reuse(
+                    context,
+                    Arc::clone(&handler_pause),
+                    handler_dest.clone(),
+                    finished,
+                )
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    hello_and_start_run(&mut write, &mut lines, FINISH_LIFETIME_RUN_ID).await;
+
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.abort",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    assert_eq!(sink_reply(&mut lines, 4).await["lifecycle"], "stopped");
+                    send_jsonrpc(
+                        &mut write,
+                        5,
+                        "run.discard",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    let _ = sink_reply(&mut lines, 5).await;
+                    send_jsonrpc(
+                        &mut write,
+                        6,
+                        "run.start",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    assert_eq!(sink_reply(&mut lines, 6).await["started_as"], "new");
+
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "dest_exists": true,
+                "leaked_rows": [],
+                "replacement_live": true,
+            })
+        );
+        assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+    });
+}
+
+async fn finish_after_cancelled_start(
+    context: CallContext,
+    pause: Arc<ActivationPause>,
+    dest: std::path::PathBuf,
+    case: CancelledStartCase,
+) -> Result<Value, CallError> {
+    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+    let run1 = context.runs().live(id.clone()).await.unwrap();
+    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+    let delivery1 = Arc::new(delivery1);
+
+    let start_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let suspended = Arc::new(tokio::sync::Notify::new());
+    let suspended_tx = Arc::clone(&suspended);
+    let del_for_task = Arc::clone(&delivery1);
+    let owner_token = start_owner.token().clone();
+    start_owner.spawn(async move {
+        let mut start_fut = std::pin::pin!(del_for_task.start());
+        assert!(futures_util::poll!(&mut start_fut).is_pending());
+        suspended_tx.notify_one();
+        owner_token.cancelled().await;
+    });
+    suspended.notified().await;
+    start_owner.stop().await;
+    assert!(!dest.try_exists().unwrap());
+
+    if case == CancelledStartCase::LiveStill {
+        assert!(!run1.end.is_decided());
+        commit_default_records(&run1, 1, vec![json!({"owner": "run-1"})]).await;
+        delivery1.finish(false).await;
+        let (dest_exists, leaked_rows) = destination_records(&dest);
+        run1.end.end(Ending::Finished(Vec::new())).await;
+        let ended = context.runs().ended(id).await.unwrap();
+        assert_eq!(ended.lifecycle, Lifecycle::Finished);
+        daemon1.wait().await;
+        return Ok(json!({
+            "dest_exists": dest_exists,
+            "leaked_rows": leaked_rows,
+            "replacement_live": false,
+        }));
+    }
+
+    pause.wait().await;
+    assert!(run1.end.is_decided());
+    let run2 = if case == CancelledStartCase::Reused {
+        let run2 = context.runs().live(id.clone()).await.unwrap();
+        commit_default_records(&run2, 1, vec![json!({"owner": "run-2"})]).await;
+        Some(run2)
+    } else {
+        None
+    };
+    assert!(!dest.try_exists().unwrap());
+
+    delivery1.finish(false).await;
+    run1.end
+        .end(Ending::Failed(goodfetch_protocol::run::EndingError {
+            code: "cancelled".to_owned(),
+            message: "start owner cancelled".to_owned(),
+            details: serde_json::Map::new(),
+        }))
+        .await;
+    daemon1.wait().await;
+
+    let (dest_exists, leaked_rows) = destination_records(&dest);
+    let replacement_live = context.runs().live(id.clone()).await.is_ok();
+    if let Some(live_run2) = run2
+        && replacement_live
+    {
+        assert_eq!(
+            context
+                .runs()
+                .progress(id.clone(), None)
+                .await
+                .unwrap()
+                .epoch,
+            1
+        );
+        live_run2.end.end(Ending::Finished(Vec::new())).await;
+        let ended = context.runs().ended(id).await.unwrap();
+        assert_eq!(ended.lifecycle, Lifecycle::Finished);
+    }
+
+    Ok(json!({
+        "dest_exists": dest_exists,
+        "leaked_rows": leaked_rows,
+        "replacement_live": replacement_live,
+    }))
+}
+
+/// Covers: `story:11-270`
+#[rstest::rstest]
+#[case::ended_only(CancelledStartCase::EndedOnly)]
+#[case::reused(CancelledStartCase::Reused)]
+#[case::live_still(CancelledStartCase::LiveStill)]
+fn cancelled_start_owner_before_finish_cannot_open_destination_or_read_replacement(
+    #[case] case: CancelledStartCase,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(ALERT_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("cancel-start.sqlite");
+        let pause = Arc::new(ActivationPause::default());
+        let handler_pause = Arc::clone(&pause);
+        let handler_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                finish_after_cancelled_start(
+                    context,
+                    Arc::clone(&handler_pause),
+                    handler_dest.clone(),
+                    case,
+                )
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    hello_and_start_run(&mut write, &mut lines, FINISH_LIFETIME_RUN_ID).await;
+
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    if case != CancelledStartCase::LiveStill {
+                        pause.ready.notified().await;
+                        send_jsonrpc(
+                            &mut write,
+                            4,
+                            "run.abort",
+                            json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                        )
+                        .await;
+                        assert_eq!(sink_reply(&mut lines, 4).await["lifecycle"], "stopped");
+                        if case == CancelledStartCase::Reused {
+                            send_jsonrpc(
+                                &mut write,
+                                5,
+                                "run.discard",
+                                json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                            )
+                            .await;
+                            let _ = sink_reply(&mut lines, 5).await;
+                            send_jsonrpc(
+                                &mut write,
+                                6,
+                                "run.start",
+                                json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                            )
+                            .await;
+                            assert_eq!(sink_reply(&mut lines, 6).await["started_as"], "new");
+                        }
+                        pause.proceed.notify_one();
+                    }
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "dest_exists": false,
+                "leaked_rows": [],
+                "replacement_live": case == CancelledStartCase::Reused,
+            })
+        );
+        assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+    });
+}
+
+/// Covers: `story:11-270`
+#[rstest::rstest]
+#[case::append_finished(false, true)]
+#[case::append_graceful_stop(false, false)]
+#[case::replace_finished(true, true)]
+#[case::replace_graceful_stop(true, false)]
+fn live_finish_delivers_committed_records_before_run_end(
+    #[case] replace: bool,
+    #[case] finished: bool,
+) {
+    let env = TestEnv::new();
+    let config = if replace {
+        ALERT_CONFIG.replace(
+            "destination = \"env:ORDERS\"",
+            "destination = \"env:ORDERS\"\nmode = \"replace\"\nkey = [\"seq\"]",
+        )
+    } else {
+        ALERT_CONFIG.to_owned()
+    };
+    env.user_configuration(&config);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("live-finish.sqlite");
+        let handler_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let dest = handler_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run = context.runs().live(id.clone()).await.unwrap();
+                    let (delivery, daemon) = deliver_for_run(&context, &run).await;
+
+                    delivery.start().await.unwrap();
+                    commit_default_records(
+                        &run,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    assert!(!run.end.is_decided());
+
+                    delivery.finish(finished).await;
+                    let (dest_exists, rows) = destination_records(&dest);
+
+                    let ending = if finished {
+                        Ending::Finished(Vec::new())
+                    } else {
+                        Ending::Stopped(StopReason::Pause)
+                    };
+                    run.end.end(ending).await;
+                    let ended = context.runs().ended(id.clone()).await.unwrap();
+                    let report = context.runs().report(id).await.unwrap();
+                    daemon.wait().await;
+
+                    let expected_lifecycle = if finished {
+                        Lifecycle::Finished
+                    } else {
+                        Lifecycle::Stopped
+                    };
+                    assert_eq!(ended.lifecycle, expected_lifecycle);
+                    assert_eq!(report.lifecycle, expected_lifecycle);
+                    assert!(report.error.is_none());
+
+                    Ok(json!({
+                        "dest_exists": dest_exists,
+                        "rows": rows,
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    hello_and_start_run(&mut write, &mut lines, FINISH_LIFETIME_RUN_ID).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        let expected_rows = if replace && !finished {
+            Vec::new()
+        } else {
+            vec![
+                json!({"owner": "run-1", "seq": 1}),
+                json!({"owner": "run-1", "seq": 2}),
+            ]
+        };
+        assert_eq!(
+            outcome,
+            json!({
+                "dest_exists": true,
+                "rows": expected_rows,
+            })
+        );
+        assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+    });
+}

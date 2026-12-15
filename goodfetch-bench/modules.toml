@@ -76,7 +76,7 @@ compare = [
     "witness",
 ]
 competitor = []
-container_pod = ["competitor", "types"]
+container_pod = ["competitor", "platform", "types"]
 extraction = [
     "backend",
     "identity",
@@ -152,6 +152,6 @@ validate = [
 ]
 valgrind = ["schema", "types"]
 views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types"]
-witness = ["adapter", "antibot_w8", "collie_actions", "competitor", "extraction", "gate", "proving_ground", "schema", "types"]
+witness = ["adapter", "antibot_w8", "collie_actions", "competitor", "extraction", "gate", "platform", "proving_ground", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

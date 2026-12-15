@@ -6,6 +6,11 @@
 //! decoupled `waitid` timing, and `/proc` + cgroup process-tree accounting).
 
 pub mod parse;
+pub(crate) mod proc_metrics;
+
+pub use proc_metrics::parse_ppid_from_stat;
+#[cfg(any(target_os = "linux", test))]
+use proc_metrics::parse_proc_stat_comm_state_starttime;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,13 +62,6 @@ pub fn parse_proc_children_line(raw: &str) -> Vec<u32> {
     raw.split_whitespace()
         .filter_map(|tok| tok.parse::<u32>().ok())
         .collect()
-}
-
-/// Parses PPID from a `/proc/<pid>/stat` line, safely skipping parenthesized `comm`.
-#[must_use]
-pub fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
-    let after_comm = stat.rsplit_once(')')?.1;
-    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
 }
 
 /// Walks recursive child processes starting at `root_pid` inside `proc_root`
@@ -2942,22 +2940,6 @@ pub(crate) fn read_cgroup_psi_totals(dir: &Path) -> (u64, u64) {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_comm_state_starttime(raw: &str) -> Option<(&str, char, u64)> {
-    let open = raw.find('(')?;
-    let close = raw.rfind(')')?;
-    if close <= open {
-        return None;
-    }
-    let comm = &raw[open + 1..close];
-    let after = &raw[close + 1..];
-    let mut fields = after.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    // Field 3 is `state` (consumed above); field 22 is `starttime` (18 tokens further).
-    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
-    Some((comm, state, starttime))
-}
-
-#[cfg(any(target_os = "linux", test))]
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous /proc/<pid>/stat liveness and starttime check for conmon PID reuse guard (STYLE.md)"
@@ -3140,6 +3122,7 @@ mod native {
         parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
         parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
     };
+    use crate::platform::linux::proc_metrics::{accounting_ticks_per_second, is_zombie};
     use crate::platform::linux::{
         BASELINE_ADVANCE_MIN_INTERVAL, CompletedSutScopePsi, ConmonContainerTracker,
         LinuxSmapsAggregate, MidBlockPsiScopeRequest, MidBlockPsiState, ProcConflictScan,
@@ -3149,6 +3132,9 @@ mod native {
         parse_netstat_listen_overflows, read_cgroup_psi_totals,
         scan_proc_conflicts_and_cgroups_in_root, scope_mid_block_psi_with_window,
         snapshot_external_cgroups_with_lingering,
+    };
+    use crate::platform::unix::{
+        is_pid_alive, isolate_process_group, send_sigkill, send_sigkill_pgroup, workload_pid,
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
@@ -3718,10 +3704,6 @@ mod native {
     }
 
     #[expect(
-        unsafe_code,
-        reason = "converting /proc/<pid>/stat ticks to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
-    )]
-    #[expect(
         clippy::cast_precision_loss,
         reason = "clock tick counts convert cleanly to CPU seconds as f64"
     )]
@@ -3729,9 +3711,7 @@ mod native {
         per_pid: &BTreeMap<u32, ProcPidCpuTicks>,
         root_pid: u32,
     ) -> CpuUsage {
-        // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let ticks_per_sec = if hz > 0 { hz as f64 } else { 100.0 };
+        let ticks_per_sec = accounting_ticks_per_second();
         let sum_user: u64 = per_pid.values().map(|t| t.utime).sum();
         let sum_sys: u64 = per_pid.values().map(|t| t.stime).sum();
         let (root_user, root_sys) = per_pid.get(&root_pid).map_or((0, 0), |r| {
@@ -4343,13 +4323,7 @@ mod native {
         })
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "process-group isolation fallback calls libc::setpgid in pre_exec (STYLE.md)"
-    )]
     fn spawn_in_process_group(spec: &CommandSpec) -> Result<Child, HostError> {
-        use std::os::unix::process::CommandExt as _;
-
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args);
         if let Some(cwd) = &spec.cwd {
@@ -4359,16 +4333,7 @@ mod native {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the child in
-        // its own process group before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        isolate_process_group(&mut cmd);
         cmd.spawn().map_err(|source| HostError::Io {
             context: format!("spawning `{}`", spec.program.display()),
             source,
@@ -4448,10 +4413,6 @@ mod native {
     }
 
     #[expect(
-        unsafe_code,
-        reason = "converting /proc/<pid>/stat tick deltas to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
-    )]
-    #[expect(
         clippy::cast_precision_loss,
         reason = "clock tick deltas convert cleanly to CPU seconds as f64"
     )]
@@ -4460,9 +4421,7 @@ mod native {
         after: &BTreeMap<u32, ProcPidCpuTicks>,
         root_pid: u32,
     ) -> CpuUsage {
-        // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let ticks_per_sec = if hz > 0 { hz as f64 } else { 100.0 };
+        let ticks_per_sec = accounting_ticks_per_second();
         let mut sum_user = 0u64;
         let mut sum_sys = 0u64;
         for (&pid, &aft) in after {
@@ -4517,56 +4476,10 @@ mod native {
             .collect()
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "sending SIGKILL to isolated workload PIDs requires libc::kill (STYLE.md)"
-    )]
-    pub(crate) fn send_sigkill(pid: u32) {
-        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
-            && raw_pid > 1
-        {
-            // SAFETY: `raw_pid` is a validated positive PID in our workload tree.
-            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-        }
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "killing a dedicated process group requires libc::killpg (STYLE.md)"
-    )]
-    pub(crate) fn send_sigkill_pgroup(pgid: u32) {
-        if let Ok(raw_pgid) = libc::pid_t::try_from(pgid)
-            && raw_pgid > 1
-        {
-            // SAFETY: `raw_pgid` is the child's dedicated process group ID.
-            let _ = unsafe { libc::killpg(raw_pgid, libc::SIGKILL) };
-        }
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "liveness probe for zero-orphan verification uses libc::kill(pid, 0) (STYLE.md)"
-    )]
     pub(crate) fn is_pid_alive_not_zombie(pid: u32) -> bool {
-        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        if raw_pid <= 1 {
-            return false;
-        }
-        // SAFETY: signal 0 only checks process existence without delivering a signal.
-        let exists = unsafe { libc::kill(raw_pid, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        if !exists {
-            return false;
-        }
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(after) = stat.rsplit_once(')').map(|(_, r)| r)
-            && after.split_whitespace().next() == Some("Z")
-        {
-            return false;
-        }
-        true
+        is_pid_alive(pid)
+            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| is_zombie(&stat))
     }
 
     fn probe_cgroup_v2() -> OptionalCapabilityState {
@@ -4750,6 +4663,61 @@ mod native {
         })
     }
 
+    // Pre-exec pinning rejects invalid cores. The explicitly partial
+    // dev-isolated fallback applies the representable subset after spawn.
+    #[derive(Clone, Copy)]
+    enum Affinity {
+        Required,
+        BestEffort,
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "initialize the native Linux CPU bitset after checking libc's bitset bounds (STYLE.md)"
+    )]
+    fn affinity_set(pinned_cores: &[u32], policy: Affinity) -> std::io::Result<libc::cpu_set_t> {
+        // SAFETY: Linux cpu_set_t is an integer bitset. All-zero bits
+        // represent a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+        for &core in pinned_cores {
+            let Some(idx) = usize::try_from(core).ok().filter(|&idx| idx < max_cpus) else {
+                if matches!(policy, Affinity::BestEffort) {
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("core index {core} exceeds Linux CPU_SETSIZE ({max_cpus})"),
+                ));
+            };
+            // SAFETY: the initialized set is exclusively borrowed and the
+            // index is strictly below this target's CPU_SETSIZE.
+            unsafe { libc::CPU_SET(idx, &mut set) };
+        }
+        Ok(set)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Linux sched_setaffinity requires a native CPU bitset (STYLE.md)"
+    )]
+    fn set_affinity(pid: libc::pid_t, set: &libc::cpu_set_t) -> std::io::Result<()> {
+        // SAFETY: the initialized mask stays readable for exactly the
+        // supplied byte count. The kernel copies it during this call.
+        if unsafe { libc::sched_setaffinity(pid, std::mem::size_of_val(set), set) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_warm_child_affinity(pid: u32, pinned_cores: &[u32]) {
+        if let Some(raw_pid) = workload_pid(pid)
+            && let Ok(set) = affinity_set(pinned_cores, Affinity::BestEffort)
+        {
+            let _ = set_affinity(raw_pid, &set);
+        }
+    }
+
     /// Applies hard Linux CPU affinity (`sched_setaffinity`) to `cmd` via
     /// `CommandExt::pre_exec` so the spawned child and all of its worker
     /// threads execute strictly on `pinned_cores`.
@@ -4771,44 +4739,11 @@ mod native {
             return Ok(());
         }
 
-        // SAFETY: `cpu_set_t` is a POD bitset initialized via `CPU_ZERO`.
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `set` is a valid stack `cpu_set_t`.
-        unsafe { libc::CPU_ZERO(&mut set) };
-
-        let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(1024);
-        for &core in pinned_cores {
-            let Ok(idx) = usize::try_from(core) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("core index {core} cannot be represented as usize"),
-                ));
-            };
-            if idx >= max_cpus {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("core index {core} exceeds Linux CPU_SETSIZE ({max_cpus})"),
-                ));
-            }
-            // SAFETY: `idx < max_cpus <= CPU_SETSIZE` was verified above.
-            unsafe { libc::CPU_SET(idx, &mut set) };
-        }
-
-        // SAFETY: `sched_setaffinity(0, size_of::<cpu_set_t>(), &set)` is an
-        // async-signal-safe Linux syscall operating on a copied POD `cpu_set_t`.
-        unsafe {
-            cmd.pre_exec(move || {
-                let rc = libc::sched_setaffinity(
-                    0,
-                    std::mem::size_of::<libc::cpu_set_t>(),
-                    &raw const set,
-                );
-                if rc != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let set = affinity_set(pinned_cores, Affinity::Required)?;
+        // SAFETY: the closure owns its initialized mask. Between fork and
+        // exec it only asks the kernel to pin the child itself (PID 0)
+        // and reads errno on failure.
+        unsafe { cmd.pre_exec(move || set_affinity(0, &set)) };
         Ok(())
     }
 
@@ -4826,10 +4761,10 @@ pub use native::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use native::{
-    collect_proc_descendants, discover_scope_cgroup, is_pid_alive_not_zombie, kill_cgroup_unit,
-    proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
-    read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
-    send_sigkill, send_sigkill_pgroup,
+    apply_warm_child_affinity, collect_proc_descendants, discover_scope_cgroup,
+    is_pid_alive_not_zombie, kill_cgroup_unit, proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat,
+    read_cgroup_memory_peak_bytes, read_cgroup_pids, read_cgroup_working_set_bytes,
+    sample_pids_cpu_ticks, sample_pids_smaps,
 };
 
 #[cfg(test)]
@@ -4911,6 +4846,22 @@ mod tests {
         let mut pids = collect_proc_children_in_root(dir.path(), 100);
         pids.sort_unstable();
         assert_eq!(pids, vec![100, 200, 300]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "build a Command to test affinity validation without spawning it"
+    )]
+    fn hard_affinity_rejects_an_out_of_range_core_before_spawn() {
+        let mut command = std::process::Command::new("unused");
+        let first_invalid = u32::try_from(libc::CPU_SETSIZE).expect("positive CPU set size");
+
+        let error = apply_linux_core_affinity_pre_exec(&mut command, &[0, first_invalid])
+            .expect_err("out-of-range CPU");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

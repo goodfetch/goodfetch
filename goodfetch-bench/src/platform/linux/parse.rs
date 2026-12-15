@@ -4,6 +4,9 @@
 //! Size: one concern, the pure cross-platform Linux `/proc`, `/sys`, PSI,
 //! cgroup v2, and process-conflict parsers plus their co-located unit tests.
 
+pub use super::proc_metrics::{
+    ProcPidCpuTicks, ProcStatSummary, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_summary,
+};
 use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ThermalState};
 
 /// Parsed Linux `cgroup v2` `cpu.stat` accounting values.
@@ -382,35 +385,6 @@ pub fn compute_disk_busy_percent(
     max_delta.map(|delta| ((delta as f64 / elapsed_ms) * 100.0).clamp(0.0, 100.0))
 }
 
-/// Parsed `(utime, stime, cutime, cstime)` clock ticks from `/proc/<pid>/stat`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProcPidCpuTicks {
-    /// User-mode ticks for this process.
-    pub utime: u64,
-    /// Kernel-mode ticks for this process.
-    pub stime: u64,
-    /// User-mode ticks of waited-for children.
-    pub cutime: u64,
-    /// Kernel-mode ticks of waited-for children.
-    pub cstime: u64,
-}
-
-/// Parses `(utime, stime, cutime, cstime)` ticks from `/proc/<pid>/stat`,
-/// handling process names containing spaces or parentheses.
-pub fn parse_proc_pid_stat_cpu_ticks(raw: &str) -> Option<ProcPidCpuTicks> {
-    let (_, rest) = raw.rsplit_once(')')?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    if fields.len() < 15 {
-        return None;
-    }
-    Some(ProcPidCpuTicks {
-        utime: fields[11].parse().ok()?,
-        stime: fields[12].parse().ok()?,
-        cutime: fields[13].parse().ok()?,
-        cstime: fields[14].parse().ok()?,
-    })
-}
-
 /// Maps Linux thermal zone temperature in millidegrees Celsius to [`ThermalState`].
 pub fn classify_thermal_millicelsius(max_millic: Option<i64>) -> ThermalState {
     match max_millic {
@@ -437,34 +411,6 @@ pub fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix("0::").map(str::trim))
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
-}
-
-/// Summary fields extracted from `/proc/<pid>/stat` for conflict scanning.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcStatSummary {
-    /// Process short name (`comm`, inside parentheses).
-    pub comm: String,
-    /// Single-character kernel process state (`R`, `S`, `D`, `Z`, `T`, `X`, etc.).
-    pub state: char,
-    /// Parent PID (`ppid`).
-    pub ppid: u32,
-}
-
-/// Parses `comm`, `state`, and `ppid` from `/proc/<pid>/stat`, safely handling
-/// process names containing spaces or parentheses.
-#[must_use]
-pub fn parse_proc_stat_summary(raw: &str) -> Option<ProcStatSummary> {
-    let open = raw.find('(')?;
-    let close = raw.rfind(')')?;
-    if close <= open {
-        return None;
-    }
-    let comm = raw[open + 1..close].to_owned();
-    let after = &raw[close + 1..];
-    let mut fields = after.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let ppid = fields.next()?.parse::<u32>().ok()?;
-    Some(ProcStatSummary { comm, state, ppid })
 }
 
 /// Parses NUL-separated `/proc/<pid>/cmdline` bytes into argument strings.
@@ -1421,6 +1367,15 @@ mod tests {
                 cstime: 3,
             })
         );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_waited_children("17 23")]
+    #[case::negative_child_ticks("17 23 -7 125 20 0 1 0 789")]
+    fn tree_cpu_requires_all_four_unsigned_counters(#[case] counters: &str) {
+        let stat = format!("42 (worker) S 1 1 1 0 -1 0 0 0 0 0 {counters}");
+
+        assert!(parse_proc_pid_stat_cpu_ticks(&stat).is_none());
     }
 
     #[test]

@@ -157,6 +157,7 @@ mod native {
         parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
     };
     use crate::platform::read_through_file;
+    use crate::platform::unix::{is_pid_alive, send_sigkill, send_sigkill_pgroup};
     use crate::types::{
         CommandSpec, HostCapabilities, HostError, HostProbe, OptionalCapabilityState,
         PageCacheMode, RunTermination, ThermalState, TransparentHugePagesState, WorkloadRun,
@@ -349,19 +350,11 @@ mod native {
         }
 
         fn terminate_group(&mut self) -> u32 {
-            if self.root_pid > 1 {
-                // SAFETY: `root_pid` is the dedicated process group leader spawned via `POSIX_SPAWN_SETPGROUP`.
-                let _ = unsafe { libc::killpg(self.root_pid, libc::SIGKILL) };
-                // SAFETY: send `SIGKILL` directly to root PID as well.
-                let _ = unsafe { libc::kill(self.root_pid, libc::SIGKILL) };
-            }
+            let root = self.root_pid_u32();
+            send_sigkill_pgroup(root);
+            send_sigkill(root);
             for &pid in &self.seen_pids {
-                if let Ok(raw_pid) = libc::pid_t::try_from(pid)
-                    && raw_pid > 1
-                {
-                    // SAFETY: `raw_pid` is a validated descendant PID.
-                    let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-                }
+                send_sigkill(pid);
             }
             if !self.reaped {
                 let mut status: c_int = 0;
@@ -380,20 +373,12 @@ mod native {
         }
 
         fn count_surviving_pids(&self) -> u32 {
-            let mut alive = 0u32;
-            for &pid in &self.seen_pids {
-                if let Ok(raw_pid) = libc::pid_t::try_from(pid)
-                    && raw_pid > 1
-                {
-                    // SAFETY: signal 0 queries process liveness without delivering a signal.
-                    let exists = unsafe { libc::kill(raw_pid, 0) } == 0
-                        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-                    if exists {
-                        alive = alive.saturating_add(1);
-                    }
-                }
-            }
-            alive
+            let alive = self
+                .seen_pids
+                .iter()
+                .filter(|&&pid| is_pid_alive(pid))
+                .count();
+            u32::try_from(alive).unwrap_or(u32::MAX)
         }
     }
 
@@ -681,27 +666,6 @@ mod native {
         })
     }
 
-    pub(crate) fn is_pid_alive(pid: u32) -> bool {
-        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        if raw_pid <= 1 {
-            return false;
-        }
-        // SAFETY: signal 0 queries process liveness without delivering a signal.
-        unsafe { libc::kill(raw_pid, 0) == 0 }
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-
-    pub(crate) fn send_sigkill(pid: u32) {
-        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
-            && raw_pid > 1
-        {
-            // SAFETY: `raw_pid` is a validated positive PID in the warm process tree.
-            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-        }
-    }
-
     // `goodfetch-bench` is a standalone metrology harness independent of `goodfetch-engine` (ADRs 0025 and 0087).
     // jscpd:ignore-start
     fn direct_children(pid: c_int) -> Vec<u32> {
@@ -805,9 +769,7 @@ mod native {
 #[cfg(target_os = "macos")]
 pub use native::MacOsHostBackend;
 #[cfg(target_os = "macos")]
-pub(crate) use native::{
-    collect_descendants, is_pid_alive, read_pid_rusage, read_timebase, send_sigkill,
-};
+pub(crate) use native::{collect_descendants, read_pid_rusage, read_timebase};
 
 #[cfg(test)]
 mod tests {

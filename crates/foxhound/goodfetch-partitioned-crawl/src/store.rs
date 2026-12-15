@@ -211,18 +211,33 @@ pub struct ForwardingSettlement {
 }
 
 impl ForwardingSettlement {
+    pub(crate) fn lost_count(&self) -> u64 {
+        self.lost.values().copied().fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn pending(&self, failure: &ForwardingIncompleteRecord) -> u64 {
+        failure.undelivered_count.saturating_sub(self.lost_count())
+    }
+
     pub(crate) fn same_worker(&self, entry: &ForwardingIncompleteRecord) -> bool {
         entry.source_run_id == self.source_run_id
             && entry.source_partition == self.source_partition
             && entry.reason != ForwardingIncompleteReason::ForwarderClosed
     }
 
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        self.source_run_id == other.source_run_id && self.source_partition == other.source_partition
+    }
+
     pub(crate) fn advances(&self, previous: &Self) -> bool {
-        self.revision > previous.revision
-            && previous
-                .lost
-                .iter()
-                .all(|(reason, count)| self.lost.get(reason) >= Some(count))
+        self.revision > previous.revision && self.preserves_losses(previous)
+    }
+
+    pub(crate) fn preserves_losses(&self, previous: &Self) -> bool {
+        previous
+            .lost
+            .iter()
+            .all(|(reason, count)| self.lost.get(reason) >= Some(count))
     }
 
     pub(crate) fn belongs_to(&self, record: &PartitionedCrawlRecord) -> bool {

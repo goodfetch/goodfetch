@@ -2053,6 +2053,37 @@ fn refusal_status(count: u64, pending: u64) -> Value {
     json!({"pending":pending, "incomplete":entry})
 }
 
+async fn report_after_reopen(env: &TestEnv, crawl: &PartitionedCrawlRecord) -> Value {
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        forwarding_peer(|| Ok(json!({"pending":0}))),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn refusals_reported_with_a_recovery_survive_reopening_the_lead_store() {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut status = recovered_status(3, 0);
+    status["refused"] = refusal_status(2, 0)["incomplete"].clone();
+    let first = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    assert_eq!(
+        first["result"]["error"]["details"]["undelivered_count"], 2,
+        "{first}"
+    );
+
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let result = &reopened["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reopened}");
+    let details = &result["error"]["details"];
+    assert_eq!(details["reason"], "forwarder_closed");
+    assert_eq!(details["undelivered_count"], 2);
+}
+
 fn failed_worker_status(permanent: bool) -> Value {
     let crawl = pending_crawl();
     let mut status = json!({"pending":0, "incomplete":crawl.incomplete_forwards[0],
@@ -2062,6 +2093,96 @@ fn failed_worker_status(permanent: bool) -> Value {
         status["settlement"]["lost_domains"] = json!([true]);
     }
     status
+}
+
+fn add_waiting_member(
+    crawl: &mut PartitionedCrawlRecord,
+    first: Value,
+    last: Value,
+) -> impl Fn() -> Result<Value, CallError> + use<> {
+    crawl.map.slots.push(PartitionSlot {
+        partition: 1,
+        member: "second".to_owned(),
+        run_id: RunId::parse("pending-p1").unwrap(),
+        peer_address: "second:9671".to_owned(),
+    });
+    waiting_replies(first, last)
+}
+
+fn waiting_replies(first: Value, last: Value) -> impl Fn() -> Result<Value, CallError> {
+    let replies = Mutex::new(
+        [
+            // The progress RPC samples both members before the report starts.
+            json!({"pending":0}),
+            json!({"pending":0}),
+            first,
+            json!({"pending":1}),
+            last,
+            json!({"pending":0}),
+        ]
+        .into_iter(),
+    );
+    move || Ok(replies.lock().next().unwrap())
+}
+
+#[rstest::rstest]
+#[case::interim_only(None, false, 4)]
+#[case::refused_commit(Some(4), true, 4)]
+#[case::committed(Some(4), false, 1)]
+#[case::stale_final(Some(3), false, 4)]
+#[tokio::test]
+async fn a_partial_drain_reduces_the_report_only_after_final_confirmation_and_commit(
+    #[case] final_revision: Option<u64>,
+    #[case] refuse_commit: bool,
+    #[case] remaining: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    // Three of the four links are pending. One can never be recovered.
+    let worker = &mut crawl.forwarding_settlements[0];
+    worker
+        .lost
+        .insert(crate::store::ForwardingIncompleteReason::Cancelled, 1);
+    worker.lost_domains = vec![true];
+    let mut drained = json!({
+        "pending":0, "settlement":worker, "incomplete":crawl.incomplete_forwards[0]
+    });
+    drained["settlement"]["revision"] = json!(4);
+    drained["incomplete"]["undelivered_count"] = json!(1);
+    let last = if let Some(revision) = final_revision {
+        let mut last = drained.clone();
+        last["settlement"]["revision"] = json!(revision);
+        last
+    } else {
+        json!({"pending":0})
+    };
+    let status = add_waiting_member(&mut crawl, drained, last);
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    if refuse_commit {
+        refuse_forwarding_commit(&store).await;
+    }
+    owner.stop().await;
+
+    let reply = query_forwarding_report(
+        &env,
+        &CrawlRuntime::default(),
+        forwarding_peer(status),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], remaining,
+        "{reply}"
+    );
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], remaining,
+        "{reopened}"
+    );
 }
 
 #[rstest::rstest]
@@ -2075,6 +2196,11 @@ fn failed_worker_status(permanent: bool) -> Value {
 )]
 #[case::outbox_then_stale(failed_worker_status(false), recovered_status(1, 0), Some(4))]
 #[case::outbox_then_drain(failed_worker_status(false), recovered_status(3, 0), None)]
+#[case::unclassified_then_empty(
+    json!({"pending":0, "incomplete":pending_crawl().incomplete_forwards[0]}),
+    json!({"pending":0}),
+    Some(4)
+)]
 #[tokio::test]
 async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
     #[case] first: Value,
@@ -2083,32 +2209,9 @@ async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
 ) {
     let env = TestEnv::new();
     let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
-    crawl.map.slots.push(PartitionSlot {
-        partition: 1,
-        member: "second".to_owned(),
-        run_id: RunId::parse("pending-p1").unwrap(),
-        peer_address: "second:9671".to_owned(),
-    });
     crawl.report_domain_bytes = Some(0);
-    let replies = Mutex::new(
-        [
-            // The progress RPC samples both members before the report starts.
-            json!({"pending":0}),
-            json!({"pending":0}),
-            first,
-            json!({"pending":1}),
-            last,
-            json!({"pending":0}),
-        ]
-        .into_iter(),
-    );
-    let reply = report_from_store(
-        &env,
-        &crawl,
-        move || Ok(replies.lock().next().unwrap()),
-        None,
-    )
-    .await;
+    let status = add_waiting_member(&mut crawl, first, last);
+    let reply = report_from_store(&env, &crawl, status, None).await;
     let result = &reply["result"];
     if let Some(count) = remaining {
         assert_eq!(
@@ -2117,6 +2220,11 @@ async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
         );
         assert!(!result.to_string().contains("beta.test"));
         assert_eq!(result["error"]["details"]["domains_truncated"], true);
+        let reopened = report_after_reopen(&env, &crawl).await;
+        assert_eq!(
+            reopened["result"]["error"]["details"]["undelivered_count"], count,
+            "{reopened}"
+        );
     } else {
         assert_eq!(result["completeness"], "complete", "{reply}");
         let path = env.home().join("0.1").join(crate::store::STORE.file());
@@ -2129,6 +2237,38 @@ async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
         assert_eq!(saved.forwarding_settlements[0].revision, 3);
         assert!(saved.forwarding_settlements[0].recovered);
     }
+}
+
+#[tokio::test]
+async fn interim_losses_survive_without_accepting_a_smaller_pending_balance() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut lost = failed_worker_status(true);
+    lost["settlement"]["revision"] = json!(3);
+    let status = add_waiting_member(&mut crawl, lost.clone(), json!({"pending":0}));
+    let reply = report_from_store(&env, &crawl, status, None).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 8,
+        "{reply}"
+    );
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], 8,
+        "{reopened}"
+    );
+    let confirmed = waiting_replies(lost.clone(), lost);
+    let reply = query_forwarding_report(
+        &env,
+        &CrawlRuntime::default(),
+        forwarding_peer(confirmed),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
 }
 
 #[tokio::test]

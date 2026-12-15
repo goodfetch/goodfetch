@@ -1,4 +1,4 @@
-//! Async locks carrying the interrupted-state rule across `.await` (ADRs 0060
-//! and 0148): re-exported from [`goodfetch_sync`].
+//! Locks from [`goodfetch_sync`] enforce the interrupted-state rule (ADRs 0060
+//! and 0148).
 
-pub(crate) use goodfetch_sync::{AsyncMutex, AsyncRwLock};
+pub(crate) use goodfetch_sync::{AsyncMutex, AsyncRwLock, Mutex};

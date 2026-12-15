@@ -2097,7 +2097,7 @@ fn failed_worker_status(permanent: bool) -> Value {
 
 fn add_waiting_member(
     crawl: &mut PartitionedCrawlRecord,
-    first: Value,
+    earlier: Vec<Value>,
     last: Value,
 ) -> impl Fn() -> Result<Value, CallError> + use<> {
     crawl.map.slots.push(PartitionSlot {
@@ -2106,22 +2106,17 @@ fn add_waiting_member(
         run_id: RunId::parse("pending-p1").unwrap(),
         peer_address: "second:9671".to_owned(),
     });
-    waiting_replies(first, last)
+    waiting_replies(earlier, last)
 }
 
-fn waiting_replies(first: Value, last: Value) -> impl Fn() -> Result<Value, CallError> {
-    let replies = Mutex::new(
-        [
-            // The progress RPC samples both members before the report starts.
-            json!({"pending":0}),
-            json!({"pending":0}),
-            first,
-            json!({"pending":1}),
-            last,
-            json!({"pending":0}),
-        ]
-        .into_iter(),
-    );
+fn waiting_replies(earlier: Vec<Value>, last: Value) -> impl Fn() -> Result<Value, CallError> {
+    // The progress RPC samples both members before the report starts.
+    let mut replies = vec![json!({"pending":0}), json!({"pending":0})];
+    for status in earlier {
+        replies.extend([status, json!({"pending":1})]);
+    }
+    replies.extend([last, json!({"pending":0})]);
+    let replies = Mutex::new(replies.into_iter());
     move || Ok(replies.lock().next().unwrap())
 }
 
@@ -2156,7 +2151,7 @@ async fn a_partial_drain_reduces_the_report_only_after_final_confirmation_and_co
     } else {
         json!({"pending":0})
     };
-    let status = add_waiting_member(&mut crawl, drained, last);
+    let status = add_waiting_member(&mut crawl, vec![drained], last);
     let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
     crate::store::save_record(&store, crawl.clone())
         .await
@@ -2210,7 +2205,7 @@ async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
     let env = TestEnv::new();
     let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
     crawl.report_domain_bytes = Some(0);
-    let status = add_waiting_member(&mut crawl, first, last);
+    let status = add_waiting_member(&mut crawl, vec![first], last);
     let reply = report_from_store(&env, &crawl, status, None).await;
     let result = &reply["result"];
     if let Some(count) = remaining {
@@ -2245,7 +2240,11 @@ async fn interim_losses_survive_without_accepting_a_smaller_pending_balance() {
     let mut crawl = pending_crawl();
     let mut lost = failed_worker_status(true);
     lost["settlement"]["revision"] = json!(3);
-    let status = add_waiting_member(&mut crawl, lost.clone(), json!({"pending":0}));
+    let status = add_waiting_member(
+        &mut crawl,
+        vec![failed_worker_status(false), lost.clone()],
+        json!({"pending":0}),
+    );
     let reply = report_from_store(&env, &crawl, status, None).await;
     assert_eq!(
         reply["result"]["error"]["details"]["undelivered_count"], 8,
@@ -2256,7 +2255,7 @@ async fn interim_losses_survive_without_accepting_a_smaller_pending_balance() {
         reopened["result"]["error"]["details"]["undelivered_count"], 8,
         "{reopened}"
     );
-    let confirmed = waiting_replies(lost.clone(), lost);
+    let confirmed = waiting_replies(vec![lost.clone()], lost);
     let reply = query_forwarding_report(
         &env,
         &CrawlRuntime::default(),

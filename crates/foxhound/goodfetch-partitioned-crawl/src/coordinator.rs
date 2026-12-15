@@ -767,10 +767,14 @@ impl RunLocks {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ForwardingUpdate {
+type ObservedRevisions = BTreeMap<(u32, RunId), u64>;
+
+#[derive(Clone, Copy)]
+enum ForwardingUpdate<'a> {
     /// A poll can reveal losses before it can establish delivery.
     Observed,
+    /// The latest loss may be newer than the pending balance we kept.
+    Retained(&'a ObservedRevisions),
     /// A direct report, or a settled source in the final poll on the writer.
     Confirmed,
     /// The store may have learned more losses at the same pending revision.
@@ -1158,7 +1162,7 @@ impl State {
         record: &mut PartitionedCrawlRecord,
         incoming: impl IntoIterator<Item = ForwardingIncompleteRecord>,
         settlements: impl IntoIterator<Item = ForwardingSettlement>,
-        update: ForwardingUpdate,
+        update: ForwardingUpdate<'_>,
     ) -> bool {
         let domain_bytes = ForwardDurabilityPolicy::for_record(record).report_domain_bytes;
         let mut remaining: Vec<_> = incoming.into_iter().collect();
@@ -1193,7 +1197,7 @@ impl State {
         record: &mut PartitionedCrawlRecord,
         mut next: ForwardingSettlement,
         failure: Option<ForwardingIncompleteRecord>,
-        update: ForwardingUpdate,
+        update: ForwardingUpdate<'_>,
     ) -> bool {
         let previous = record
             .forwarding_settlements
@@ -1206,9 +1210,15 @@ impl State {
         if let Some(index) = previous {
             let saved = &mut record.forwarding_settlements[index];
             if !next.advances(saved) {
-                if update == ForwardingUpdate::Cached
+                let learned_losses = match update {
+                    ForwardingUpdate::Cached => next.revision == saved.revision,
+                    ForwardingUpdate::Retained(revisions) => revisions
+                        .get(&(next.source_partition, next.source_run_id.clone()))
+                        .is_some_and(|revision| *revision > saved.revision),
+                    ForwardingUpdate::Confirmed | ForwardingUpdate::Observed => false,
+                };
+                if learned_losses
                     && !saved.recovered
-                    && next.revision == saved.revision
                     && next.preserves_losses(saved)
                     && let (Some(entry), Some(new)) = (prior, &failure)
                 {
@@ -1216,8 +1226,10 @@ impl State {
                 }
                 return false;
             }
-            if update == ForwardingUpdate::Observed
-                && !saved.recovered
+            if matches!(
+                update,
+                ForwardingUpdate::Observed | ForwardingUpdate::Retained(_)
+            ) && !saved.recovered
                 && let Some(entry) = prior
                 && let Some(new) = &failure
             {
@@ -4616,6 +4628,7 @@ async fn poll_forwarders(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
     observed: &mut PartitionedCrawlRecord,
+    revisions: &mut ObservedRevisions,
 ) -> ForwardingPoll {
     let mut progress = ForwardingProgress::Settled;
     let mut settled = Vec::new();
@@ -4639,17 +4652,27 @@ async fn poll_forwarders(
                 });
             }
         }
+        // A drain can add losses while retiring rows. Keep one revision
+        // per source for those losses, independent of the pending balance.
+        if let Some(worker) = &status.settlement {
+            let latest = revisions
+                .entry((slot.partition, slot.run_id.clone()))
+                .or_default();
+            if worker.revision < *latest
+                || observed.forwarding_settlements.iter().any(|previous| {
+                    worker.same_source(previous) && !worker.preserves_losses(previous)
+                })
+            {
+                status.incomplete = status.incomplete.filter(|entry| !worker.same_worker(entry));
+                status.settlement = None;
+            } else if !worker.recovered {
+                *latest = worker.revision;
+            }
+        }
         // Keep the worker's pair for this round only. A successful drain
         // can leave an incomplete record when some losses are permanent.
         if status.pending == 0
             && let Some(mut worker) = status.settlement.clone()
-            && observed
-                .forwarding_settlements
-                .iter()
-                .filter(|previous| worker.same_source(previous))
-                .all(|previous| {
-                    worker.revision >= previous.revision && worker.preserves_losses(previous)
-                })
         {
             let mut failure = status
                 .incomplete
@@ -4807,6 +4830,7 @@ async fn wait_for_partitions(
         record.map.clone(),
         record.created_at,
     );
+    let mut revisions = ObservedRevisions::new();
     let final_poll = loop {
         let current = state
             .get_known(&record.crawl_id)
@@ -4835,8 +4859,9 @@ async fn wait_for_partitions(
             });
             observed.report_domain_bytes = Some(bytes);
             State::trim_forwarding(&mut observed, bytes);
+            revisions.retain(|(partition, run), _| current.has_source(run, *partition));
             observed.map = current.map;
-            let poll = poll_forwarders(state, peer, &mut observed).await;
+            let poll = poll_forwarders(state, peer, &mut observed, &mut revisions).await;
             if poll.progress != ForwardingProgress::Pending {
                 break poll;
             }
@@ -4867,9 +4892,10 @@ async fn wait_for_partitions(
         // Reconcile on the writer's latest row. Neither the poll nor a
         // failed write can retire a pending link on its own.
         let evidence = observed.clone();
+        let latest_revisions = revisions.clone();
         let result = state
             .commit_known_record(&record.crawl_id, move |latest, _| {
-                merge_observed(latest, evidence);
+                merge_observed(latest, evidence, &latest_revisions);
                 for (worker, failure) in final_poll.settled {
                     State::merge_forwarding(
                         latest,
@@ -4885,20 +4911,24 @@ async fn wait_for_partitions(
             Err(error) => {
                 tracing::warn!(%error, "could not commit forwarding status on the Lead");
                 current = state.get_known(&record.crawl_id).unwrap_or(current);
-                merge_observed(&mut current, observed);
+                merge_observed(&mut current, observed, &revisions);
             }
         }
     }
     Ok((current, unavailable))
 }
 
-fn merge_observed(current: &mut PartitionedCrawlRecord, mut observed: PartitionedCrawlRecord) {
+fn merge_observed(
+    current: &mut PartitionedCrawlRecord,
+    mut observed: PartitionedCrawlRecord,
+    revisions: &ObservedRevisions,
+) {
     retain_observed_sources(&mut observed, current);
     State::merge_forwarding(
         current,
         observed.incomplete_forwards,
         observed.forwarding_settlements,
-        ForwardingUpdate::Observed,
+        ForwardingUpdate::Retained(revisions),
     );
 }
 
@@ -5049,7 +5079,9 @@ async fn handle_progress(
         let mut observed = current;
         // An unavailable status leaves coverage unverified in run.report.
         // Only confirmed pending work extends the progress stream.
-        if poll_forwarders(state, &peer, &mut observed).await.progress
+        if poll_forwarders(state, &peer, &mut observed, &mut ObservedRevisions::new())
+            .await
+            .progress
             == ForwardingProgress::Pending
         {
             lifecycle = Lifecycle::Running;

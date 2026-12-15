@@ -44,6 +44,35 @@ use rusqlite::Connection;
 
 use super::{Adding, Changed, Failure, TABLES, Unsuccessful};
 
+#[rstest]
+#[case::punctuation("Az09!#$%&'*+-.^_`|~", None, None)]
+#[case::empty("", Some("invalid_params"), Some("header_forbidden"))]
+#[case::separator("x:y", Some("invalid_params"), Some("header_forbidden"))]
+#[case::non_ascii("xé", Some("invalid_params"), Some("header_forbidden"))]
+#[case::line_break("x\ny", Some("header_value_invalid"), Some("header_forbidden"))]
+#[case::reserved_name("Host", Some("header_forbidden"), None)]
+fn request_header_names_and_authorization_schemes_keep_their_own_refusals(
+    #[case] token: &str,
+    #[case] name_error: Option<&str>,
+    #[case] scheme_error: Option<&str>,
+) {
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    let plain = BTreeMap::from([(token.to_owned(), "value".to_owned())]);
+    let secret = BTreeMap::from([(
+        "Authorization".to_owned(),
+        SecretHeader::Value {
+            prefix: Some(format!("{token} ")),
+            placeholder: "api_token".to_owned(),
+        },
+    )]);
+
+    let name = super::check_headers(&plain, &BTreeMap::new());
+    let scheme = super::check_headers(&BTreeMap::new(), &secret);
+    assert_eq!(name.err().map(|error| error.code()), name_error);
+    assert_eq!(scheme.err().map(|error| error.code()), scheme_error);
+}
+
 /// The bound of each domain's queue after the crash, small so that a
 /// queue drains and fills again from the run file.
 const BOUND: usize = 2;
@@ -1004,15 +1033,6 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
             conn.execute_batch(stmt).unwrap();
         }
     }
-    conn.execute_batch(
-        "CREATE TABLE partition_domain_state (
-            domain_key TEXT NOT NULL,
-            area TEXT NOT NULL,
-            state_json TEXT NOT NULL,
-            PRIMARY KEY (domain_key, area)
-        ) STRICT;",
-    )
-    .unwrap();
 
     let frontier =
         goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
@@ -1101,15 +1121,6 @@ fn draining_out_sentinel_persists_across_resume_and_clears_on_rollback_or_commit
             conn.execute_batch(stmt).unwrap();
         }
     }
-    conn.execute_batch(
-        "CREATE TABLE partition_domain_state (
-            domain_key TEXT NOT NULL,
-            area TEXT NOT NULL,
-            state_json TEXT NOT NULL,
-            PRIMARY KEY (domain_key, area)
-        ) STRICT;",
-    )
-    .unwrap();
 
     let frontier =
         goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
@@ -1637,16 +1648,21 @@ fn a_corrupt_method_cannot_match_a_seen_get_during_handoff() {
 }
 
 #[test]
+fn a_live_handoff_cannot_export_without_its_domain_fences() {
+    let (conn, _invariants) = open_handoff_purge_fixture();
+    conn.execute_batch("DROP TABLE IF EXISTS partition_domain_state")
+        .unwrap();
+
+    let result = super::export_domains(&conn, &["moving.test".to_owned()]);
+
+    assert!(matches!(result, Err(rusqlite::Error::SqliteFailure(..))));
+}
+
+#[test]
 fn exporting_a_domain_refuses_corrupt_attached_state() {
     let (conn, _invariants) = open_handoff_purge_fixture();
-    conn.execute_batch(
-        "CREATE TABLE partition_domain_state (
-            domain_key TEXT NOT NULL, area TEXT NOT NULL, state_json TEXT NOT NULL,
-            PRIMARY KEY (domain_key, area)
-         ) STRICT;
-         INSERT INTO partition_domain_state VALUES ('moving.test', 'wall', '{');",
-    )
-    .unwrap();
+    conn.execute_batch("INSERT INTO partition_domain_state VALUES ('moving.test', 'wall', '{');")
+        .unwrap();
 
     let result = super::export_domains(&conn, &["moving.test".to_owned()]);
 

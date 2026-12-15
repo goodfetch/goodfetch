@@ -67,9 +67,9 @@ pub(crate) use handoff::{
     InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
     remove_drained_domain, remove_drained_domain_preserving_held,
 };
-pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, is_http_token_byte};
+pub(crate) use validation::{CheckedSeed, check_headers, check_seeds};
 
-/// The tables of a crawl's work items, Records and outcomes.
+/// The tables of a crawl's work items, Records, outcomes and domain handoffs.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
     name: "goodfetch-crawl",
     statements: &[
@@ -144,6 +144,15 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             reason TEXT NOT NULL,
             count INTEGER NOT NULL,
             PRIMARY KEY (dataset, reason)
+        ) STRICT",
+        // Per-domain handoff fences and area-attached state (ADR 0054). Every
+        // live crawl opens this table alongside its work items, including on
+        // resume; an offline reader can instead encounter a partial run file.
+        "CREATE TABLE IF NOT EXISTS partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
         ) STRICT",
     ],
 };

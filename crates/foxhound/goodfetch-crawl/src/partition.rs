@@ -78,16 +78,6 @@ fn has_work_items_fallback_columns(connection: &Connection) -> rusqlite::Result<
     Ok(count == 4)
 }
 
-/// Checks whether the `partition_domain_state` table exists in `connection`
-/// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
-///
-/// # Errors
-///
-/// SQLite errors while querying `sqlite_master`.
-pub(crate) fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
-    has_sqlite_table(connection, "partition_domain_state")
-}
-
 /// Reads every domain key durably fenced as `held_incoming` or `draining_out`
 /// in `partition_domain_state` in a single query on `run.resume` (#4475, #4502).
 ///
@@ -97,9 +87,6 @@ pub(crate) fn has_partition_domain_state_table(connection: &Connection) -> rusql
 pub(crate) fn read_fenced_domains(
     connection: &Connection,
 ) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
-    if !has_partition_domain_state_table(connection)? {
-        return Ok((Vec::new(), Vec::new()));
-    }
     let mut held = Vec::new();
     let mut draining = Vec::new();
     let mut stmt = connection.prepare_cached(
@@ -136,9 +123,6 @@ pub(crate) fn mark_draining_out_domain(
     connection: &Connection,
     domain_key: &str,
 ) -> rusqlite::Result<()> {
-    if !has_partition_domain_state_table(connection)? {
-        return Ok(());
-    }
     mark_domain_fences(connection, [domain_key], DRAINING_OUT_DOMAIN_STATE_AREA)
 }
 
@@ -177,15 +161,7 @@ pub(crate) fn clear_draining_out_domains(
     connection: &Connection,
     domains: &[String],
 ) -> rusqlite::Result<()> {
-    if domains.is_empty() || !has_partition_domain_state_table(connection)? {
-        return Ok(());
-    }
-    let mut stmt = connection
-        .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2")?;
-    for domain in domains {
-        stmt.execute((domain.as_str(), DRAINING_OUT_DOMAIN_STATE_AREA))?;
-    }
-    Ok(())
+    clear_domain_fences(connection, domains, DRAINING_OUT_DOMAIN_STATE_AREA)
 }
 
 /// Deletes the durable `held_incoming` sentinel rows for `domains` from
@@ -198,13 +174,21 @@ pub(crate) fn clear_held_incoming_domains(
     connection: &Connection,
     domains: &[String],
 ) -> rusqlite::Result<()> {
-    if domains.is_empty() || !has_partition_domain_state_table(connection)? {
+    clear_domain_fences(connection, domains, HELD_INCOMING_DOMAIN_STATE_AREA)
+}
+
+fn clear_domain_fences(
+    connection: &Connection,
+    domains: &[String],
+    area: &str,
+) -> rusqlite::Result<()> {
+    if domains.is_empty() {
         return Ok(());
     }
     let mut stmt = connection
         .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2")?;
     for domain in domains {
-        stmt.execute((domain.as_str(), HELD_INCOMING_DOMAIN_STATE_AREA))?;
+        stmt.execute((domain.as_str(), area))?;
     }
     Ok(())
 }
@@ -360,7 +344,7 @@ fn find_seen_pending_ids(
     keeps_fragment: Option<&dyn Fn(&str) -> bool>,
 ) -> rusqlite::Result<Vec<String>> {
     let mut purged_ids = BTreeSet::new();
-    if !has_work_items_fallback_columns(connection)? {
+    if keeps_fragment.is_none() && !has_work_items_fallback_columns(connection)? {
         let mut stmt = connection.prepare_cached(
             "SELECT w.id, v.identity
              FROM work_items AS w
@@ -443,7 +427,8 @@ fn find_seen_pending_ids(
 /// is replaced cleanly by `(identity, 'handoff:<domain_key>')` and preserved
 /// across 2nd-hop handoffs.
 ///
-/// When `keeps_fragment` is `None` (offline ended-Partition install), reads
+/// A live install supplies `keeps_fragment` and uses the tables opened for
+/// this Run. When it is `None` (offline ended-Partition install), reads
 /// `url_fragments` lazily if a pending row lacks a `visited` entry and the
 /// table exists. Tolerates minimal offline schemas where `work_items`,
 /// `payloads`, or fallback columns (`url`/`method`/`body`/`label`) are absent.
@@ -458,7 +443,9 @@ pub fn purge_seen_pending_work_items(
     seen_fingerprints: &[String],
     keeps_fragment: Option<&dyn Fn(&str) -> bool>,
 ) -> rusqlite::Result<Vec<String>> {
-    if seen_fingerprints.is_empty() || !has_sqlite_table(connection, "work_items")? {
+    if seen_fingerprints.is_empty()
+        || (keeps_fragment.is_none() && !has_sqlite_table(connection, "work_items")?)
+    {
         return Ok(Vec::new());
     }
     let seen: BTreeSet<&str> = seen_fingerprints.iter().map(String::as_str).collect();
@@ -472,7 +459,7 @@ pub fn purge_seen_pending_work_items(
     for id in &purged_ids {
         del_visited.execute([id.as_str()])?;
     }
-    if has_sqlite_table(connection, "payloads")? {
+    if keeps_fragment.is_some() || has_sqlite_table(connection, "payloads")? {
         let mut del_payload =
             connection.prepare_cached("DELETE FROM payloads WHERE request = ?1")?;
         for id in &purged_ids {
@@ -550,8 +537,8 @@ struct PendingHandoffRow {
 /// Which work and tables are available when exporting a domain.
 #[derive(Clone, Copy, Debug)]
 pub enum HandoffSource {
-    /// A live Partition drains leases before export. Attached state is optional.
-    Live { has_state_table: bool },
+    /// A live Partition drains leases before export and opens all crawl tables.
+    Live,
     /// A departed Partition cannot return leases. Adopt them as pending work.
     Kept { has_payloads: bool },
 }
@@ -569,9 +556,9 @@ pub fn read_domain_handoff_snapshot(
     domain_key: &str,
     source: HandoffSource,
 ) -> rusqlite::Result<DomainHandoffSnapshot> {
-    let (include_leased, has_payloads, has_state_table) = match source {
-        HandoffSource::Live { has_state_table } => (false, true, has_state_table),
-        HandoffSource::Kept { has_payloads } => (true, has_payloads, true),
+    let (include_leased, has_payloads) = match source {
+        HandoffSource::Live => (false, true),
+        HandoffSource::Kept { has_payloads } => (true, has_payloads),
     };
     let pending_rows: Vec<PendingHandoffRow> = connection
         .prepare_cached(
@@ -627,7 +614,7 @@ pub fn read_domain_handoff_snapshot(
     }
 
     let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
-    let domain_state = read_domain_attached_state(connection, domain_key, has_state_table)?;
+    let domain_state = read_domain_attached_state(connection, domain_key)?;
 
     Ok(DomainHandoffSnapshot {
         domain_key: domain_key.to_owned(),
@@ -640,12 +627,8 @@ pub fn read_domain_handoff_snapshot(
 fn read_domain_attached_state(
     connection: &Connection,
     domain_key: &str,
-    has_state_table: bool,
 ) -> rusqlite::Result<BTreeMap<String, Value>> {
     let mut domain_state = BTreeMap::new();
-    if !has_state_table {
-        return Ok(domain_state);
-    }
     let rows: Vec<(String, String)> = connection
         .prepare_cached(
             "SELECT area, state_json FROM partition_domain_state

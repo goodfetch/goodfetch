@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::io::{self, Write as _};
 
 use flate2::{Compression, GzBuilder};
+use goodfetch_protocol::hook::is_http_token;
 use sha2::{Digest as _, Sha256};
 
 /// The version of Goodfetch's WARC writer recorded in `warcinfo` (issue 800).
@@ -365,10 +366,6 @@ fn sanitize_value(value: &str) -> String {
         .collect()
 }
 
-fn valid_header_name(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(super::is_token)
-}
-
 fn http_request_block(
     method: &str,
     target_uri: &str,
@@ -410,7 +407,7 @@ fn http_request_block(
         }
     }
     for (name, value) in headers {
-        if !valid_header_name(name)
+        if !is_http_token(name)
             || name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("content-length")
         {
@@ -439,7 +436,7 @@ fn http_response_block(
     let mut block = Vec::with_capacity(128 + body.len());
     let _ = write!(block, "HTTP/1.1 {status} {reason}\r\n");
     for (name, value) in headers {
-        if !valid_header_name(name) || name.eq_ignore_ascii_case("transfer-encoding") {
+        if !is_http_token(name) || name.eq_ignore_ascii_case("transfer-encoding") {
             continue;
         }
         if !truncated && name.eq_ignore_ascii_case("content-length") {

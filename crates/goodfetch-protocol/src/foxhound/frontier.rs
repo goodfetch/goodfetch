@@ -101,9 +101,7 @@ impl HttpMethod {
     ///
     /// When `text` is no token, or a method Fetch forbids.
     pub fn parse(text: &str) -> Result<Self, HttpMethodInvalid> {
-        let is_token_character =
-            |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
-        if text.is_empty() || !text.as_bytes().iter().all(is_token_character) {
+        if !crate::hook::is_http_token(text) {
             return Err(HttpMethodInvalid::NotAToken);
         }
         if FORBIDDEN_METHODS

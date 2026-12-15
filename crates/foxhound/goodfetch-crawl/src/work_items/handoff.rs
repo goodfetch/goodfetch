@@ -18,8 +18,7 @@ use super::admission::{Adding, Positions, add};
 use super::{Changed, Leased, counted_as, leasable_added};
 use crate::invariants::{DrainedTallyDelta, Invariants};
 use crate::partition::{
-    HELD_INCOMING_DOMAIN_STATE_AREA, HandoffSource, has_partition_domain_state_table,
-    read_domain_handoff_snapshot,
+    HELD_INCOMING_DOMAIN_STATE_AREA, HandoffSource, read_domain_handoff_snapshot,
 };
 
 /// Source-side deletions performed after a drained domain is acknowledged by
@@ -42,13 +41,12 @@ pub(crate) fn export_domains(
     connection: &Connection,
     domains: &[String],
 ) -> rusqlite::Result<Vec<crate::partition::DomainHandoffSnapshot>> {
-    let has_state_table = has_partition_domain_state_table(connection)?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
         snapshots.push(read_domain_handoff_snapshot(
             connection,
             domain_key,
-            HandoffSource::Live { has_state_table },
+            HandoffSource::Live,
         )?);
     }
     Ok(snapshots)
@@ -82,18 +80,16 @@ fn remove_drained_domain_inner(
     domain_key: &str,
     preserve_held_incoming: bool,
 ) -> rusqlite::Result<DrainedDomain> {
-    if has_partition_domain_state_table(connection)? {
-        if preserve_held_incoming {
-            connection
-                .prepare_cached(
-                    "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area <> ?2",
-                )?
-                .execute((domain_key, HELD_INCOMING_DOMAIN_STATE_AREA))?;
-        } else {
-            connection
-                .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
-                .execute([domain_key])?;
-        }
+    if preserve_held_incoming {
+        connection
+            .prepare_cached(
+                "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area <> ?2",
+            )?
+            .execute((domain_key, HELD_INCOMING_DOMAIN_STATE_AREA))?;
+    } else {
+        connection
+            .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
+            .execute([domain_key])?;
     }
     remove_domain_pending_and_counts(connection, domain_key)
 }
@@ -109,16 +105,14 @@ pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    if has_partition_domain_state_table(connection)? {
-        let state_domains = connection
-            .prepare_cached(
-                "SELECT DISTINCT domain_key FROM partition_domain_state
-                 WHERE substr(area, 1, 12) <> '__goodfetch_'",
-            )?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        domains.extend(state_domains);
-    }
+    let state_domains = connection
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM partition_domain_state
+             WHERE substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    domains.extend(state_domains);
     domains.extend(crate::partition::distinct_handoff_visited_domains(
         connection,
     )?);
@@ -216,9 +210,6 @@ fn install_handoff_domain_state(
     connection: &Connection,
     snapshot: &crate::partition::DomainHandoffSnapshot,
 ) -> rusqlite::Result<()> {
-    if !has_partition_domain_state_table(connection)? {
-        return Ok(());
-    }
     // Persist durable `held_incoming` sentinel in the same SQLite
     // transaction as the snapshot install so receiver crash + `run.resume`
     // before `activate_domain` keeps the domain fenced (#4502).

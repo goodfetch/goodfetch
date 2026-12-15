@@ -78,28 +78,14 @@ pub fn is_forbidden_request_header(name: &str) -> bool {
     ) || lower.starts_with("proxy-")
 }
 
-/// Whether `byte` is an RFC 9110 `tchar` token byte.
-const fn is_http_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
+/// Whether `text` is a nonempty HTTP token (RFC 9110 §5.6.2).
+/// Methods, header names and authorization schemes apply their own rules after this check.
+#[must_use]
+pub fn is_http_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
 /// Whether `(name, header)` is allowed in a crawl request's `secret_headers`
@@ -136,9 +122,7 @@ pub fn is_allowed_crawl_secret_header(
             if prefix.is_empty() {
                 return true;
             }
-            prefix
-                .strip_suffix(' ')
-                .is_some_and(|scheme| !scheme.is_empty() && scheme.bytes().all(is_http_token_byte))
+            prefix.strip_suffix(' ').is_some_and(is_http_token)
         }
         crate::page::request::SecretHeader::Basic { .. } => false,
     }

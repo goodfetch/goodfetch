@@ -40,7 +40,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use serde_json::Value;
 
-use super::TransferredRefetchStop;
+use super::{TransferredRefetchStop, has_sqlite_table};
 use crate::store::ArchivedPartition;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -723,14 +723,6 @@ pub(crate) fn delete_refetch_stops_atomic(
         }
         Ok(())
     })
-}
-
-fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
-        .query_row([table], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 fn has_sqlite_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {

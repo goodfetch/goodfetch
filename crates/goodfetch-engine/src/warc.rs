@@ -28,6 +28,7 @@ use std::io::Read as _;
 
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
+use goodfetch_protocol::hook::is_http_token;
 use sha2::{Digest as _, Sha256};
 
 use crate::response_limits::RATIO_APPLIES_PAST;
@@ -281,7 +282,7 @@ fn record(contents: &Bytes, start: usize, first: bool) -> Result<(Record, usize)
                 let colon = memchr::memchr(b':', text)
                     .ok_or_else(|| malformed("a header line has no colon"))?;
                 let name = &text[..colon];
-                if name.is_empty() || !name.iter().all(|&byte| is_token(byte)) {
+                if !std::str::from_utf8(name).is_ok_and(is_http_token) {
                     return Err(malformed("a header's name is not a token"));
                 }
                 headers.push((
@@ -329,11 +330,6 @@ fn trim(bytes: &[u8]) -> &[u8] {
         .rposition(|byte| !blank(byte))
         .map_or(start, |end| end + 1);
     &bytes[start..end]
-}
-
-/// Whether `byte` may be in a header's name: a `tchar` (RFC 9110 §5.6.2).
-fn is_token(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 /// Fails when `record` names a `sha256:` block digest its block does not

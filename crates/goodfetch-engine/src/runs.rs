@@ -8465,103 +8465,90 @@ struct Taking {
     object_storage: Option<(Arc<Resolved>, RunSecrets)>,
 }
 
+/// An object upload keeps its staging guard through the last read. The
+/// governor, writer and driver all use the path owned by that guard.
+enum CheckpointDestination {
+    Local(PathBuf),
+    ObjectStore {
+        target: crate::checkpoint_storage::ObjectLocation,
+        driver: Box<crate::checkpoint_storage::Driver>,
+        staged: StagedCheckpointFile,
+    },
+}
+
+impl CheckpointDestination {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) => path,
+            Self::ObjectStore { staged, .. } => staged.path(),
+        }
+    }
+
+    async fn remove_staging(self, blocking: &crate::tasks::BlockingThreads) {
+        match self {
+            Self::Local(_) => {}
+            Self::ObjectStore { staged, .. } => staged.remove(blocking).await,
+        }
+    }
+}
+
 impl Taking {
-    /// Resolves whether the Checkpoint destination is local or object storage,
-    /// initializing the object-storage driver (and resolving Secret references)
-    /// before any bytes are written or sent.
-    async fn prepare_destination(
-        &self,
-    ) -> Result<
-        (
-            Option<(
-                crate::checkpoint_storage::ObjectLocation,
-                crate::checkpoint_storage::Driver,
-            )>,
-            PathBuf,
-            Option<StagedCheckpointFile>,
-        ),
-        RunError,
-    > {
-        let parsed = match self.destination.to_str() {
-            Some(raw) => crate::checkpoint_storage::Location::parse(raw).map_err(|error| {
-                RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: "invalid_input",
-                    os_code: None,
-                }
-            })?,
-            None => crate::checkpoint_storage::Location::Local(self.destination.clone()),
+    fn store_error(&self, error: &crate::checkpoint_storage::StoreError) -> RunError {
+        RunError::WriteFailed {
+            run_id: self.run_id.clone(),
+            message: error.to_string(),
+            folder: self.folder.clone(),
+            reason: error.write_reason(),
+            os_code: None,
+        }
+    }
+
+    /// Resolve credentials before announcing a Checkpoint or writing any bytes.
+    async fn prepare_destination(&self) -> Result<CheckpointDestination, RunError> {
+        use crate::checkpoint_storage::{Driver, Location};
+
+        let location = match self.destination.to_str() {
+            Some(raw) => Location::parse(raw).map_err(|error| self.store_error(&error.into()))?,
+            None => Location::Local(self.destination.clone()),
         };
-        match parsed {
-            crate::checkpoint_storage::Location::Local(path) => Ok((None, path, None)),
-            crate::checkpoint_storage::Location::Object(object) => {
-                let (settings, secrets) =
-                    self.object_storage
-                        .as_ref()
-                        .ok_or_else(|| {
-                            RunError::WriteFailed {
-                        run_id: self.run_id.clone(),
-                        message:
-                            "object-storage Checkpoints require a live Run's settings and Secrets"
-                                .to_owned(),
-                        folder: self.folder.clone(),
-                        reason: "invalid_input",
-                        os_code: None,
-                    }
-                        })?;
-                let driver = crate::checkpoint_storage::Driver::from_settings(
-                    object.scheme,
-                    settings,
-                    secrets,
-                    Some(&self.run_id),
-                    self.clock,
-                    self.tasks.blocking_threads(),
-                )
-                .await
-                .map_err(|error| RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: error.write_reason(),
-                    os_code: None,
-                })?;
-                let staged = self
-                    .folder
-                    .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
-                let guard = StagedCheckpointFile::new(staged.clone());
-                Ok((Some((object, driver)), staged, Some(guard)))
-            }
-        }
+        let target = match location {
+            Location::Local(path) => return Ok(CheckpointDestination::Local(path)),
+            Location::Object(target) => target,
+        };
+        let Some((settings, secrets)) = &self.object_storage else {
+            return Err(RunError::WriteFailed {
+                run_id: self.run_id.clone(),
+                message: "object-storage Checkpoints require a live Run's settings and Secrets"
+                    .to_owned(),
+                folder: self.folder.clone(),
+                reason: "invalid_input",
+                os_code: None,
+            });
+        };
+        let driver = Driver::from_settings(
+            target.scheme,
+            settings,
+            secrets,
+            Some(&self.run_id),
+            self.clock,
+            self.tasks.blocking_threads(),
+        )
+        .await
+        .map_err(|error| self.store_error(&error))?;
+        let path = self
+            .folder
+            .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
+        Ok(CheckpointDestination::ObjectStore {
+            target,
+            driver: Box::new(driver),
+            staged: StagedCheckpointFile::new(path),
+        })
     }
 
-    /// Writes it: a live Run's, of `live_epoch`, announced first; an
-    /// interrupted Run's under its writer lock. A destination on a
-    /// filesystem at the `critical` storage level fails at once with a
-    /// full disk, before a byte is written (ADR 0122).
-    async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
-        let (object_target, local_destination, staged_guard) = self.prepare_destination().await?;
-        let blocking = self.tasks.blocking_threads();
-        let result = self
-            .take_prepared(live_epoch, object_target, local_destination)
-            .await;
-        if let Some(guard) = staged_guard {
-            guard.remove(&blocking).await;
-        }
-        result
-    }
-
-    async fn take_prepared(
-        self,
-        live_epoch: Option<u64>,
-        object_target: Option<(
-            crate::checkpoint_storage::ObjectLocation,
-            crate::checkpoint_storage::Driver,
-        )>,
-        local_destination: PathBuf,
-    ) -> Result<Checkpoint, RunError> {
-        let (governor, check_path) = (self.governor.clone(), local_destination.clone());
+    /// Refuse a critical filesystem first (ADR 0122), then announce a live
+    /// Checkpoint and seal any open Run-state batch before copying it (ADR 0142).
+    async fn begin_copy(&self, live_epoch: Option<u64>, path: &Path) -> Result<(), RunError> {
+        let (governor, check_path) = (self.governor.clone(), path.to_owned());
         let critical = self
             .tasks
             .blocking(move || governor.storage_at(&check_path))
@@ -8569,12 +8556,12 @@ impl Taking {
             .is_some_and(|filesystem| filesystem.is_critical());
         if critical {
             return Err(RunError::WriteFailed {
-                run_id: self.run_id,
+                run_id: self.run_id.clone(),
                 message: format!(
                     "the filesystem of `{}` is at the critical storage level",
-                    local_destination.display()
+                    path.display()
                 ),
-                folder: self.folder,
+                folder: self.folder.clone(),
                 reason: "storage_full",
                 os_code: None,
             });
@@ -8597,12 +8584,20 @@ impl Taking {
                 RunError::of_write(&self.run_id, &self.folder, WriteError::Source(error))
             })?;
         }
-        let (folder, destination, vfs, nonce) = (
-            self.folder.clone(),
-            local_destination.clone(),
-            self.vfs.clone(),
-            self.nonce,
-        );
+        Ok(())
+    }
+
+    async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
+        let destination = self.prepare_destination().await?;
+        let blocking = self.tasks.blocking_threads();
+        if let Err(error) = self.begin_copy(live_epoch, destination.path()).await {
+            destination.remove_staging(&blocking).await;
+            return Err(error);
+        }
+
+        // A blocking copy can outlive its waiter. Its guard travels with the
+        // write and comes back only with a complete file.
+        let (folder, vfs, nonce) = (self.folder.clone(), self.vfs.clone(), self.nonce);
         let written = self
             .tasks
             .blocking(move || {
@@ -8621,34 +8616,43 @@ impl Taking {
                 };
                 let run_file = folder.join(RUN_FILE);
                 let written = if live_epoch.is_some() {
-                    checkpoint::write_live(&run_file, vfs.as_deref(), &destination, nonce)
+                    checkpoint::write_live(&run_file, vfs.as_deref(), destination.path(), nonce)
                 } else {
-                    checkpoint::write(&run_file, vfs.as_deref(), &destination, nonce)
+                    checkpoint::write(&run_file, vfs.as_deref(), destination.path(), nonce)
                 };
-                written.map(Some)
+                written.map(|written| Some((written, destination)))
             })
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;
-        let Some(written) = written else {
+        let Some((written, destination)) = written else {
             return Err(RunError::Busy {
                 run_id: self.run_id,
                 folder: self.folder,
             });
         };
-        let reported_location = if let Some((object, driver)) = object_target {
-            driver
-                .upload(&local_destination, &object)
-                .await
-                .map_err(|error| RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: error.write_reason(),
-                    os_code: None,
-                })?;
-            object.raw
-        } else {
-            self.destination.display().to_string()
+        let result = self.finish(written, &destination).await;
+        destination.remove_staging(&blocking).await;
+        result
+    }
+
+    async fn finish(
+        self,
+        written: checkpoint::Written,
+        destination: &CheckpointDestination,
+    ) -> Result<Checkpoint, RunError> {
+        let reported_location = match destination {
+            CheckpointDestination::Local(path) => path.display().to_string(),
+            CheckpointDestination::ObjectStore {
+                target,
+                driver,
+                staged,
+            } => {
+                driver
+                    .upload(staged.path(), target)
+                    .await
+                    .map_err(|error| self.store_error(&error))?;
+                target.raw.clone()
+            }
         };
         Ok(Checkpoint {
             run_id: self.run_id,

@@ -327,6 +327,111 @@ fn assert_no_canary_in_tree(dir: &std::path::Path, canaries: &[&str]) {
     }
 }
 
+fn staged_uploads(env: &TestEnv, run_id: &str) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(HomeLayout::of(env.home()).run_folder(run_id))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".upload-checkpoint-")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn assert_no_staged_uploads(env: &TestEnv, run_id: &str) {
+    assert_eq!(
+        staged_uploads(env, run_id),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
+/// Hold the GCS acknowledgement while the caller cancels an admitted Checkpoint.
+/// The catalog promises it finishes even if the caller stops waiting.
+#[test]
+fn a_checkpoint_upload_finishes_and_is_cleaned_up_despite_cancellation() {
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let env = TestEnv::new();
+    write_user_config(
+        &env,
+        &format!("[settings.checkpoint.object_storage.gs]\nendpoint = \"http://{address}\"\n"),
+    );
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    engine.next().unwrap();
+    let started = engine.ask(1, "run.start", &json!({}));
+    let run_id = started["result"]["run_id"].as_str().unwrap();
+    let location = "gs://checkpoints//held.sqlite";
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "run.checkpoint",
+        "params": { "run_id": run_id, "location": location },
+    }));
+
+    let cancel = json!({ "jsonrpc": "2.0", "method": "$/cancel", "params": { "id": 2 } });
+    engine.send(&cancel);
+    let (mut stream, bytes) = runtime.block_on(async {
+        tokio::time::timeout(MESSAGE_DEADLINE, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut length = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.expect("GCS media upload has a known size")];
+            reader.read_exact(&mut body).await.unwrap();
+            (reader.into_inner(), body)
+        })
+        .await
+        .expect("the Checkpoint upload arrived")
+    });
+    engine.send(&cancel);
+    // A reply to a later request proves the engine processed the cancellation.
+    let barrier = engine.ask(3, "engine.info", &json!({}));
+    assert_eq!(barrier["id"], 3, "{barrier}");
+    let staged = staged_uploads(&env, run_id);
+    assert_eq!(staged.len(), 1);
+    let digest = Sha256::digest(&bytes);
+    assert_eq!(Sha256::digest(std::fs::read(&staged[0]).unwrap()), digest);
+    runtime
+        .block_on(
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+
+    let reply = engine.next().unwrap();
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["result"]["location"], location, "{reply}");
+    assert_eq!(reply["result"]["size"], bytes.len());
+    assert_eq!(reply["result"]["digest"], format!("{digest:x}"));
+    assert_no_staged_uploads(&env, run_id);
+    engine.send(&cancel);
+    let finished = engine.ask(4, "run.finish", &json!({ "run_id": run_id }));
+    assert_eq!(
+        finished["result"]["checkpoint"]["location"], location,
+        "{finished}"
+    );
+    let _ = engine.finish();
+}
+
 /// Runs a full Checkpoint-to-object-storage + delete local run folder +
 /// `run.resume` round trip on Collie's executable, returning the checkpoint
 /// report and checking that `canaries` appear nowhere in report, logs, or Run trace.
@@ -360,6 +465,7 @@ fn round_trip_object_checkpoint(
         cp_resp.get("result").is_some(),
         "run.checkpoint to {location} failed: {cp_resp}"
     );
+    assert_no_staged_uploads(env, &run_id);
     let cp = cp_resp["result"].clone();
     assert_eq!(cp["location"], location);
     assert!(cp["size"].as_u64().unwrap_or(0) > 0, "{cp}");
@@ -602,6 +708,7 @@ fn run_layer_loopback_object_storage_endpoint_is_refused_by_page_reachable_egres
         failed["error"]["data"]["reason"], "permission_denied",
         "{failed}"
     );
+    assert_no_staged_uploads(&env, &run_id);
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
     let _ = engine.finish();
 
@@ -667,6 +774,7 @@ fn unresolved_credential_fails_before_sending_any_request() {
         failed["error"]["data"]["code"], "file_write_failed",
         "{failed}"
     );
+    assert_no_staged_uploads(&env, &run_id);
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
     let _ = engine.finish();
 
@@ -717,6 +825,7 @@ fn failed_upload_returns_file_write_failed_and_leaves_no_object() {
         ),
     );
     assert_eq!(status, 404, "no object may exist after a failed upload");
+    assert_no_staged_uploads(&env, &run_id);
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
     let _ = engine.finish();
 }
@@ -763,6 +872,7 @@ fn migrate_and_stopped_run_checkpoint_round_trip_through_fake_gcs() {
         migrated.get("result").is_some(),
         "run.migrate to {migrate_loc} failed: {migrated}"
     );
+    assert_no_staged_uploads(&env, &run_id);
     assert_eq!(migrated["result"]["lifecycle"], "stopped", "{migrated}");
     assert_eq!(
         migrated["result"]["stop_reason"]["kind"], "migrate",
@@ -799,6 +909,8 @@ fn migrate_and_stopped_run_checkpoint_round_trip_through_fake_gcs() {
         stopped_cp["result"]["location"], stopped_loc,
         "{stopped_cp}"
     );
+
+    assert_no_staged_uploads(&env, &run_id);
 
     // Remove the local run folder and verify `run.resume` restores from the
     // stopped-Run object-storage Checkpoint.

@@ -451,35 +451,30 @@ impl OAuthResourceServer {
         Err(TokenRejection::InvalidSignature)
     }
 
+    async fn cached_keys(&self, now: u64, force_refresh: bool) -> Option<Vec<Jwk>> {
+        let max_age = if force_refresh {
+            JWKS_MIN_REFRESH_INTERVAL_SECS
+        } else {
+            JWKS_CACHE_TTL_SECS
+        };
+        let guard = self.cache.read().await;
+        let cached = guard.as_ref()?;
+        (now.saturating_sub(cached.fetched_at) < max_age).then(|| cached.keys.clone())
+    }
+
     async fn current_keys(
         &self,
         now: u64,
         force_refresh: bool,
     ) -> Result<Vec<Jwk>, TokenRejection> {
-        {
-            let guard = self.cache.read().await;
-            if let Some(cached) = guard.as_ref() {
-                let age = now.saturating_sub(cached.fetched_at);
-                let fresh = age < JWKS_CACHE_TTL_SECS;
-                let in_cooldown = age < JWKS_MIN_REFRESH_INTERVAL_SECS;
-                if (!force_refresh && fresh) || (force_refresh && in_cooldown) {
-                    return Ok(cached.keys.clone());
-                }
-            }
+        if let Some(keys) = self.cached_keys(now, force_refresh).await {
+            return Ok(keys);
         }
-
+        // One caller refreshes at a time. Waiters re-check the same window
+        // after acquiring the lock. Cancellation publishes no partial keys.
         let _refresh_guard = self.refresh_lock.lock().await;
-        // Re-check after acquiring refresh lock to coalesce concurrent refreshes.
-        {
-            let guard = self.cache.read().await;
-            if let Some(cached) = guard.as_ref() {
-                let age = now.saturating_sub(cached.fetched_at);
-                if (!force_refresh && age < JWKS_CACHE_TTL_SECS)
-                    || (force_refresh && age < JWKS_MIN_REFRESH_INTERVAL_SECS)
-                {
-                    return Ok(cached.keys.clone());
-                }
-            }
+        if let Some(keys) = self.cached_keys(now, force_refresh).await {
+            return Ok(keys);
         }
 
         let keys = self.discover_and_fetch_jwks().await?;

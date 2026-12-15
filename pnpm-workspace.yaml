@@ -107,6 +107,9 @@ allowBuilds:
   # `@modelcontextprotocol/inspector` postinstall only tries to install optional clients;
   # its prebuilt CLI (`--cli`) runs directly without running install scripts.
   "@modelcontextprotocol/inspector": false
+  # `@parcel/watcher`, which Jest brings, builds its addon only where no
+  # prebuilt one is installed, and Jest runs here without watching.
+  "@parcel/watcher": false
 
 # Fixes to dependencies, each upstreamable; remove one once a release has it.
 # The local search (website/src/search.ts) builds a section's index with the

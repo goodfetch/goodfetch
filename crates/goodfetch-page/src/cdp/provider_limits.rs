@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
-    SharedRule, Step, Verdict, milliseconds,
+    SharedRule, Step, Verdict,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::browser_run::BrowserRun;
+use crate::proxy::AdaptiveCeiling;
 pub(crate) use crate::proxy::take_politeness_permit as taken;
 
 /// The table the rule keeps each cloud-browser provider key's shared state in.
@@ -177,10 +178,6 @@ impl KeyState for ProviderState {
     }
 }
 
-fn duration_milliseconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
 /// The rule governing concurrent Sessions on one cloud-browser provider key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProviderRule {
@@ -220,12 +217,8 @@ impl PermitRule for ProviderRule {
 
     fn reads(&self, _: Step) {}
 
-    fn admit(&self, state: &ProviderState, in_flight: u64, _now: SystemTime) -> Verdict {
-        if state.ceiling.is_some_and(|cap| in_flight >= cap) {
-            Verdict::Busy
-        } else {
-            Verdict::Go
-        }
+    fn admit(&self, state: &ProviderState, in_flight: u64, now: SystemTime) -> Verdict {
+        self.store_admit(state, in_flight, now)
     }
 
     fn started(&self, _state: &mut ProviderState, _now: SystemTime) {}
@@ -237,25 +230,10 @@ impl PermitRule for ProviderRule {
         ending: Ending,
         now: SystemTime,
     ) -> (Option<SystemTime>, ()) {
-        let now = milliseconds(now);
+        let ceiling = AdaptiveCeiling::new(&mut state.ceiling, &mut state.ceiling_changed_at);
         match ending {
-            Ending::TooManyRequests(_) => {
-                // The provider refused this many concurrent Sessions, the
-                // ending one included.
-                let tried = in_flight.saturating_add(1);
-                let base = state.ceiling.map_or(tried, |ceiling| ceiling.min(tried));
-                state.ceiling = Some((base / 2).max(1));
-                state.ceiling_changed_at = Some(now);
-            }
-            Ending::Done => {
-                if let (Some(ceiling), Some(changed_at)) = (state.ceiling, state.ceiling_changed_at)
-                    && in_flight.saturating_add(1) >= ceiling
-                    && now >= changed_at.saturating_add(duration_milliseconds(self.recovery))
-                {
-                    state.ceiling = Some(ceiling.saturating_add(1));
-                    state.ceiling_changed_at = Some(now);
-                }
-            }
+            Ending::TooManyRequests(_) => ceiling.refused(in_flight, now),
+            Ending::Done => ceiling.completed(in_flight, now, self.recovery),
             // Abandoned opens (non-429 failures) release the Permit without
             // changing the learned ceiling.
             Ending::BackOff(_) | Ending::Until(_) => {}

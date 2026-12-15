@@ -238,6 +238,45 @@ fn duration_milliseconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The ceiling one proxy or provider key learned and when it last changed,
+/// borrowed from the rule's own state, so each rule keeps its own table.
+pub(crate) struct AdaptiveCeiling<'a> {
+    ceiling: &'a mut Option<u64>,
+    changed_at: &'a mut Option<i64>,
+}
+
+impl<'a> AdaptiveCeiling<'a> {
+    pub(crate) fn new(ceiling: &'a mut Option<u64>, changed_at: &'a mut Option<i64>) -> Self {
+        Self {
+            ceiling,
+            changed_at,
+        }
+    }
+
+    /// Halves the ceiling, to no less than one: the key refused this many at
+    /// once, `in_flight` and the ending one, whatever the ceiling allowed.
+    pub(crate) fn refused(self, in_flight: u64, now: SystemTime) {
+        let tried = in_flight.saturating_add(1);
+        let base = self.ceiling.map_or(tried, |ceiling| ceiling.min(tried));
+        *self.ceiling = Some((base / 2).max(1));
+        *self.changed_at = Some(milliseconds(now));
+    }
+
+    /// Raises the ceiling by one when it last changed `recovery` ago or more.
+    /// Only one that ended well at the ceiling shows the key takes as many:
+    /// one below it teaches nothing.
+    pub(crate) fn completed(self, in_flight: u64, now: SystemTime, recovery: Duration) {
+        let now = milliseconds(now);
+        if let (Some(ceiling), Some(changed_at)) = (*self.ceiling, *self.changed_at)
+            && in_flight.saturating_add(1) >= ceiling
+            && now >= changed_at.saturating_add(duration_milliseconds(recovery))
+        {
+            *self.ceiling = Some(ceiling.saturating_add(1));
+            *self.changed_at = Some(now);
+        }
+    }
+}
+
 impl PermitRule for ProxyRule {
     type State = Limits;
 
@@ -270,22 +309,13 @@ impl PermitRule for ProxyRule {
     fn reads(&self, _: Step) {}
 
     fn admit(&self, limits: &Limits, in_flight: u64, now: SystemTime) -> Verdict {
-        let now = milliseconds(now);
         if let (Some(interval), Some(last_start)) = (self.interval, limits.last_start) {
             let next = last_start.saturating_add(duration_milliseconds(interval));
-            if next > now {
+            if next > milliseconds(now) {
                 return Verdict::Until(moment(next), Hold::Delay);
             }
         }
-        let cap = match (self.concurrency, limits.ceiling) {
-            (Some(own), Some(ceiling)) => Some(own.min(ceiling)),
-            (own, ceiling) => own.or(ceiling),
-        };
-        if cap.is_some_and(|cap| in_flight >= cap) {
-            Verdict::Busy
-        } else {
-            Verdict::Go
-        }
+        self.store_admit(limits, in_flight, now)
     }
 
     fn started(&self, limits: &mut Limits, now: SystemTime) {
@@ -299,27 +329,12 @@ impl PermitRule for ProxyRule {
         ending: Ending,
         now: SystemTime,
     ) -> (Option<SystemTime>, ()) {
-        let now = milliseconds(now);
+        let ceiling = AdaptiveCeiling::new(&mut limits.ceiling, &mut limits.ceiling_changed_at);
         match ending {
-            Ending::TooManyRequests(_) => {
-                // The proxy refused this many at once, the ending one
-                // included, whatever the ceiling allowed.
-                let tried = in_flight.saturating_add(1);
-                let base = limits.ceiling.map_or(tried, |ceiling| ceiling.min(tried));
-                limits.ceiling = Some((base / 2).max(1));
-                limits.ceiling_changed_at = Some(now);
-            }
+            Ending::TooManyRequests(_) => ceiling.refused(in_flight, now),
+            // The proxy carried a response that asks its site's key to wait.
             Ending::Done | Ending::BackOff(_) | Ending::Until(_) => {
-                // Only a request that ended well at the ceiling shows the
-                // proxy takes as many: one below it teaches nothing.
-                if let (Some(ceiling), Some(changed_at)) =
-                    (limits.ceiling, limits.ceiling_changed_at)
-                    && in_flight.saturating_add(1) >= ceiling
-                    && now >= changed_at.saturating_add(duration_milliseconds(self.recovery))
-                {
-                    limits.ceiling = Some(ceiling.saturating_add(1));
-                    limits.ceiling_changed_at = Some(now);
-                }
+                ceiling.completed(in_flight, now, self.recovery);
             }
         }
         (None, ())

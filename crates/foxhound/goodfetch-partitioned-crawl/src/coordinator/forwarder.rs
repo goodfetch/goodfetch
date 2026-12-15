@@ -30,7 +30,7 @@ use goodfetch_protocol::run::durability::{
     DURABILITY_BATCH, DURABILITY_FAST, DURABILITY_OFF, DURABILITY_PERIODIC, MEMORY_BUDGET,
     RUN_STATE_DURABILITY, RUN_STATE_MEMORY_BUDGET,
 };
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -981,27 +981,40 @@ impl OutboxDb {
         }
     }
 
-    fn ensure_open(&mut self) -> Result<(), String> {
-        if self.conn.is_some() {
-            return Ok(());
-        }
-        let conn = Connection::open(&self.path).map_err(|e| format!("open forward outbox: {e}"))?;
+    fn open_existing(&self) -> Result<Connection, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags)
+            .map_err(|e| format!("open forward outbox: {e}"))?;
         let busy_timeout = Duration::from_secs(5);
-        let _ = conn.busy_timeout(busy_timeout);
+        conn.busy_timeout(busy_timeout)
+            .map_err(|e| format!("configure forward outbox timeout: {e}"))?;
         goodfetch_engine::sqlite_wal::enter(&conn, busy_timeout)
             .map_err(|e| format!("enter forward outbox WAL: {e}"))?;
         let sync_level = if self.sync_writes { "FULL" } else { "NORMAL" };
         conn.pragma_update(None, "synchronous", sync_level)
             .map_err(|e| format!("configure forward outbox: {e}"))?;
+        Ok(conn)
+    }
+
+    fn open_for_write(&self) -> Result<Connection, String> {
+        // Only the first writer may initialize the schema. An existing
+        // database without its table is damage, even if it is empty.
+        match std::fs::File::create_new(&self.path) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return self.open_existing();
+            }
+            Err(error) => return Err(format!("create forward outbox: {error}")),
+        }
+        let conn = self.open_existing()?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS pending_forwards (
+            "CREATE TABLE pending_forwards (
                  seq INTEGER NOT NULL PRIMARY KEY,
                  link_json TEXT NOT NULL
              ) STRICT",
         )
         .map_err(|e| format!("init forward outbox schema: {e}"))?;
-        self.conn = Some(conn);
-        Ok(())
+        Ok(conn)
     }
 
     fn open_existing_stats(&mut self) -> Result<Option<(usize, u64)>, String> {
@@ -1012,12 +1025,14 @@ impl OutboxDb {
         {
             return Ok(None);
         }
-        self.ensure_open()?;
-        let Some(conn) = self.conn.as_ref() else {
-            return Ok(None);
-        };
+        let conn = self.open_existing()?;
+        // Keep the connection for the independent COUNT(*) fallback.
+        let conn = self.conn.insert(conn);
         let (count, max_seq): (i64, i64) = conn
-            .prepare_cached("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM pending_forwards")
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(seq), 0)
+                 FROM (SELECT seq, link_json FROM pending_forwards)",
+            )
             .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
             .map_err(|e| format!("query forward outbox stats: {e}"))?;
         Ok(Some((
@@ -1030,9 +1045,9 @@ impl OutboxDb {
         if entries.is_empty() {
             return Ok(());
         }
-        self.ensure_open()?;
-        let Some(conn) = self.conn.as_mut() else {
-            return Ok(());
+        let conn = match self.conn.as_mut() {
+            Some(conn) => conn,
+            None => self.conn.insert(self.open_for_write()?),
         };
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1106,7 +1121,9 @@ impl OutboxDb {
         loaded_seqs: &BTreeSet<u64>,
         limit: usize,
     ) -> Result<Vec<(u64, ForwardedLink)>, String> {
-        self.ensure_open()?;
+        if self.conn.is_none() {
+            self.conn = Some(self.open_existing()?);
+        }
         let mut out = Vec::with_capacity(limit);
         self.for_each_pending(|seq, json| {
             if loaded_seqs.contains(&seq) {
@@ -3898,13 +3915,30 @@ mod tests {
         owner.stop().await;
     }
 
+    async fn locked_outbox(env: &TestEnv, owner: &TaskStarter) -> Connection {
+        let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
+        let mut outbox = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
+        outbox
+            .flush_for_replacement(forwarded_items(1, "beta.test", 1))
+            .await
+            .unwrap();
+        drop(outbox);
+        let path = env.folder().join(FORWARD_OUTBOX_FILE);
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch(
+                "DELETE FROM pending_forwards; PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE",
+            )
+            .unwrap();
+        other
+    }
+
     #[tokio::test]
     async fn forward_outbox_switches_to_wal_beside_concurrent_write_lock() {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let env = TestEnv::new();
         let path = env.folder().join(FORWARD_OUTBOX_FILE);
-        let other = Connection::open(&path).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let other = locked_outbox(&env, &owner).await;
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             other.execute_batch("COMMIT").unwrap();
@@ -4446,6 +4480,72 @@ mod tests {
         .await;
         assert_eq!(reply["result"]["completeness"], "incomplete", "{reply}");
         reply["result"]["error"]["details"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_missing_link_column_prevents_an_empty_outbox_from_certifying_recovery() {
+        let details = assert_outbox_refusal(|path| {
+            Connection::open(path)
+                .unwrap()
+                .execute_batch("CREATE TABLE pending_forwards (seq INTEGER PRIMARY KEY)")
+                .unwrap();
+            Some("ALTER TABLE pending_forwards ADD COLUMN link_json TEXT")
+        })
+        .await;
+        assert_eq!(details["undelivered_count"], 0);
+        assert!(details.get("undelivered_count_unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_outbox_table_stays_missing_until_the_original_is_restored() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let state = &fixture.state;
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let peer = deduplicating_owner(
+            "part-0",
+            Arc::clone(&exchanges),
+            Arc::clone(&fixture.reports),
+        );
+        fixture
+            .prepared
+            .router()
+            .forward(forwarded_items(3, "beta.test", 1));
+        let exit = fixture.prepared.handle().cancel_for_replacement();
+        fixture.prepared.spawn(None);
+        owner.wait().await;
+        assert_recovered_links(&env, &owner, 3).await;
+        edit_outbox(
+            &env,
+            &owner,
+            "ALTER TABLE pending_forwards RENAME TO displaced",
+        )
+        .await;
+
+        let stopped = run_successor(&env, &owner, state, &peer, exit).await;
+        let status = terminal_status(state, Arc::clone(&stopped)).await;
+        assert_eq!(
+            status["incomplete"]["reason"], "outbox_spill_failed",
+            "{status}"
+        );
+        assert_eq!(status["settlement"]["count_unknown"], true);
+        assert!(exchanges.lock().is_empty());
+        edit_outbox(
+            &env,
+            &owner,
+            "ALTER TABLE displaced RENAME TO pending_forwards",
+        )
+        .await;
+        let drained =
+            run_successor(&env, &owner, state, &peer, stopped.cancel_for_replacement()).await;
+        assert_eq!(*exchanges.lock(), [(3, 3)]);
+        assert_eq!(
+            terminal_status(state, drained).await["settlement"]["recovered"],
+            true
+        );
+        assert_eq!(recoverable_links(&env, &owner).await, 0);
+        fixture.store_owner.stop().await;
     }
 
     #[tokio::test]
@@ -6035,9 +6135,8 @@ mod tests {
     #[tokio::test]
     async fn outbox_sqlite_runs_on_blocking_threads_without_stalling_async_worker() {
         let env = TestEnv::new();
-        let path = env.folder().join(FORWARD_OUTBOX_FILE);
-        let other = Connection::open(&path).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let other = locked_outbox(&env, &owner).await;
 
         let release_lock = Arc::new(Mutex::new(false));
         let release_for_thread = Arc::clone(&release_lock);
@@ -6063,7 +6162,6 @@ mod tests {
             ],
         );
         map.domain_overrides.insert("beta.test".to_owned(), 1);
-        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
         let starter: TaskStarter = (**owner).clone();
         let (tx, rx) = mpsc::channel(4);
         let (handle, cancel_rx) = test_handle();

@@ -2,5 +2,6 @@
 [modules]
 batch_seals = ["sync"]
 compiled = []
+counters = ["batch_seals", "compiled", "html", "sync"]
 html = []
 sync = []

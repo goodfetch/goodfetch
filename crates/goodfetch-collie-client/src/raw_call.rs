@@ -14,7 +14,7 @@ use std::time::Duration;
 use goodfetch_protocol::jsonrpc::{META, RequestMeta};
 use serde_json::{Map, Value};
 
-use crate::call::{Call, Note, Reply, Timeout, WIRE_TIMEOUT};
+use crate::call::{Call, Note, Reply, Timeout, WIRE_TIMEOUT, wire_millis};
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
 use crate::rpc::Sender;
@@ -22,6 +22,15 @@ use crate::rpc::Sender;
 /// What a handle's raw call checks when it is awaited: whether its value
 /// is closed.
 type Closed = Box<dyn FnOnce() -> bool + Send + 'static>;
+
+/// Operations whose `timeout` parameter bounds a Run's lifetime
+/// (`timeout.run`) rather than a single call's wait (ADR 0080).
+fn is_run_lifetime_opener(operation: &str) -> bool {
+    matches!(
+        operation,
+        "run.start" | "recipe.start" | "catalog_run.start" | "crawl.start"
+    )
+}
 
 /// The `_meta` of a raw call: its raw mark (ADR 0099), which tells the
 /// engine the program made it through the raw call.
@@ -97,6 +106,14 @@ impl RawCall {
     /// 0080), in milliseconds, rounded up: the engine fails the call with
     /// `deadline_exceeded` past it. Without it, the operation's setting
     /// decides, or a `timeout` in the params.
+    ///
+    /// For non-opener operations, an explicit `.timeout(d)` or a positive
+    /// integer `params["timeout"]` also bounds queued wait behind
+    /// `max_calls_in_flight` and subtracts queued time from the wire
+    /// `timeout` on first dispatch (floored at 1 ms). Run-opening
+    /// operations (`run.start`, `recipe.start`, `catalog_run.start`,
+    /// `crawl.start`) pass `timeout` through as `timeout.run` (the Run's
+    /// lifetime) without treating it as a queued-call wait deadline.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Timeout::After(timeout);
         self
@@ -166,12 +183,40 @@ impl RawCall {
             params.insert(value.param.to_owned(), value.id?);
             note = value.note;
         }
+        let opener = is_run_lifetime_opener(&operation);
+        let raw_param_timeout = if !opener && timeout == Timeout::Default {
+            params
+                .get(WIRE_TIMEOUT)
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms >= 1)
+                .map(Duration::from_millis)
+        } else {
+            None
+        };
+        if opener {
+            match timeout {
+                Timeout::Default => {}
+                Timeout::Off => {
+                    params.insert(WIRE_TIMEOUT.to_owned(), Value::Null);
+                }
+                Timeout::After(after) => {
+                    params.insert(WIRE_TIMEOUT.to_owned(), Value::from(wire_millis(after)));
+                }
+            }
+        }
         params.insert(META.to_owned(), raw_mark());
         let call = Call::new(sender, redirect, &operation, Ok(Value::Object(params)));
-        let call = match timeout {
-            Timeout::Default => call,
-            Timeout::Off => call.no_timeout().wire_timeout(WIRE_TIMEOUT),
-            Timeout::After(after) => call.timeout(after).wire_timeout(WIRE_TIMEOUT),
+        let call = if opener {
+            call
+        } else {
+            match timeout {
+                Timeout::Default => match raw_param_timeout {
+                    Some(after) => call.raw_wire_deadline(after),
+                    None => call,
+                },
+                Timeout::Off => call.no_timeout().wire_timeout(WIRE_TIMEOUT),
+                Timeout::After(after) => call.timeout(after).wire_timeout(WIRE_TIMEOUT),
+            }
         };
         Ok(match note {
             Some(note) => call.note(note),

@@ -40,6 +40,20 @@ impl Frame {
         &self.line
     }
 
+    /// Replaces the frame's encoded line and adjusts the shared unwritten byte
+    /// count by the exact signed delta so `connection.max_queued_write_bytes`
+    /// accounting stays exact.
+    pub(crate) fn replace_line(&mut self, new_line: Vec<u8>) {
+        let old_len = self.line.len();
+        let new_len = new_line.len();
+        if new_len > old_len {
+            self.count.0.fetch_add(new_len - old_len, Ordering::Relaxed);
+        } else if old_len > new_len {
+            self.count.0.fetch_sub(old_len - new_len, Ordering::Relaxed);
+        }
+        self.line = new_line;
+    }
+
     /// Called under the admission lock, so admission sees one charge.
     pub(crate) fn dispatch(&mut self, writer: &Unwritten) {
         writer.0.fetch_add(self.line.len(), Ordering::Relaxed);

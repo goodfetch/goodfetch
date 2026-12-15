@@ -167,6 +167,15 @@ pub(crate) struct Core(Arc<Inner>);
 /// of a `fork`, each use of it or of a value under it fails with
 /// `connection_forked` before anything reaches its engine, and that
 /// process opens a Connection of its own (ADR 0078).
+///
+/// After `hello`, the Connection paces calls to the engine's
+/// `max_calls_in_flight`, queues excess calls in admission order under
+/// their explicit or `hello.timeouts` deadlines, and enforces the Client's
+/// own `connection.max_pending_calls` and
+/// `connection.max_queued_write_bytes` bounds (`connection_overloaded`,
+/// distinct from the engine's `too_many_calls`). Each event stream on its
+/// Subscription holds up to `max_listener_queue` unread events before
+/// ending with `listener_events_lost`.
 #[derive(Clone, Debug)]
 pub struct ClientConnection(Core);
 
@@ -217,9 +226,13 @@ impl ClientConnection {
     /// `runtime`, and says `hello`, waiting for its answer as long as it
     /// takes. The Connection holds its calls within the bounds `hello`'s
     /// own settings give, `connection.max_pending_calls` and
-    /// `connection.max_queued_write_bytes`, and sends at most the
-    /// `max_calls_in_flight` its engine answers at once, queuing the rest
-    /// (issue 3189).
+    /// `connection.max_queued_write_bytes` (refusing excess calls unsent
+    /// with `connection_overloaded`, distinct from the engine's
+    /// `too_many_calls`), and sends at most the `max_calls_in_flight` its
+    /// engine answers at once, queuing the rest under their explicit
+    /// `timeout` or resolved `hello.timeouts` deadlines (failing with
+    /// `deadline_exceeded` and `waited_for: calls_in_flight`, or `hello`
+    /// while reconnecting; issue 3189).
     ///
     /// # Errors
     ///
@@ -248,11 +261,13 @@ impl ClientConnection {
     /// Opens a Connection as [`ClientConnection::open`] does, waiting for
     /// `hello`'s answer within `timeout` (ADR 0083); past it, the
     /// Connection is closed. Each stream of its own Subscription, such as a
-    /// Session's, holds at most `listener_queue` unread events. Each Run it
-    /// starts and its own `config.explain` carry `project`, the project
-    /// file its program read, if any (ADR 0083). Each call, `hello`'s
-    /// included, carries the Trace context `trace_context_source` reads on
-    /// the thread that makes it, and none without it (ADR 0132).
+    /// Session's, holds at most `listener_queue` (`max_listener_queue`,
+    /// 1,024 by default) unread events before losing further events and
+    /// ending with `listener_events_lost`. Each Run it starts and its own
+    /// `config.explain` carry `project`, the project file its program read,
+    /// if any (ADR 0083). Each call, `hello`'s included, carries the Trace
+    /// context `trace_context_source` reads on the thread that makes it,
+    /// and none without it (ADR 0132).
     ///
     /// # Errors
     ///
@@ -384,9 +399,7 @@ impl ClientConnection {
         said: &HelloResult,
     ) {
         let sender = &self.0.0.sender;
-        if let Some(cap) = said.max_calls_in_flight {
-            sender.cap_calls_in_flight(cap);
-        }
+        sender.greeted(said.max_calls_in_flight, said.timeouts.clone());
         // Follow `run_moved` redirects to a Group member's
         // `advertise_url` once on Daemon connections (ADR 0055).
         if self.0.0.is_daemon {

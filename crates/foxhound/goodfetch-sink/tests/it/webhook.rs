@@ -2438,3 +2438,530 @@ fn live_finish_delivers_committed_records_before_run_end(
         assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
     });
 }
+
+const BACKLOG_CONFIG: &str = r#"
+[settings.sinks.orders]
+type = "sqlite"
+datasets = ["default"]
+destination = "env:ORDERS"
+rate.per_second = 1
+rate.burst = 1
+batch.max_records = 1
+
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:OPS"
+events = ["sink_failed"]
+webhook.secret = "env:SIGNING_KEY"
+"#;
+
+async fn start_crawl_run(context: &CallContext, run_id: &str) -> goodfetch_engine::runs::RunParts {
+    let id = RunId::parse(run_id).unwrap();
+    let started = context
+        .runs()
+        .start(goodfetch_engine::runs::Start {
+            run_id: Some(id),
+            tags: goodfetch_protocol::run::Tags::default(),
+            kind: goodfetch_protocol::run::RunKind::Crawl,
+            needs: Product::Foxhound,
+            inputs: std::collections::BTreeMap::new(),
+            ended_by: goodfetch_engine::runs::EndedBy::Driver,
+            initialize: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: None,
+            detached: false,
+        })
+        .await
+        .unwrap();
+    match started {
+        goodfetch_engine::runs::Started::New(parts) => parts,
+        _ => panic!("expected Started::New for {run_id}"),
+    }
+}
+
+fn sink_statuses_in_run(
+    run: &goodfetch_engine::runs::RunParts,
+) -> Vec<(String, goodfetch_protocol::foxhound::report::SinkStatus)> {
+    let conn = rusqlite::Connection::open(run.identity.folder().join("run.sqlite")).unwrap();
+    goodfetch_sink::report::reports(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|report| (report.name, report.status))
+        .collect()
+}
+
+fn table_records(dest: &std::path::Path, table: &str) -> Vec<Value> {
+    if !dest.try_exists().unwrap() {
+        return Vec::new();
+    }
+    let conn = rusqlite::Connection::open(dest).unwrap();
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if !has_table {
+        return Vec::new();
+    }
+    let cols = crate::run_files::user_columns(&conn, table);
+    let select_cols = cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_cols} FROM \"{table}\" ORDER BY rowid");
+    let mut stmt = conn.prepare(&sql).unwrap();
+    stmt.query_map([], |row| crate::run_files::user_record_of(row, &cols, 0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+async fn send_hello(
+    write: &mut transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+) {
+    send_jsonrpc(
+        write,
+        1,
+        "hello",
+        json!({
+            "protocol_version": "0.1",
+            "surface": "rust",
+            "needs": "foxhound",
+            "product_version": env!("CARGO_PKG_VERSION"),
+        }),
+    )
+    .await;
+    let _ = sink_reply(lines, 1).await;
+}
+
+/// Daemon backlog delivery spawned by a live `Delivery::finish(true)` on a
+/// `Behind` Sink must not read or deliver Records from a replacement Run
+/// started under the same `RunId` after `run.discard`, nor overwrite the
+/// replacement Run's stored report (`kind_parts["sinks"]`).
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[rstest::rstest]
+#[case::run2_live(false)]
+#[case::run2_ended(true)]
+fn daemon_backlog_after_live_finish_true_and_discard_reuse(#[case] end_run2_first: bool) {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-reuse.sqlite");
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(
+                        destination_records(&dest).1,
+                        vec![json!({"owner": "run-1", "seq": 1})]
+                    );
+
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+
+                    // Client discards Run 1 before the 1s backlog retry wait elapses.
+                    pause.wait().await;
+                    let run2 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    commit_default_records(
+                        &run2,
+                        1,
+                        vec![
+                            json!({"owner": "run-2", "seq": 1}),
+                            json!({"owner": "run-2", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    if end_run2_first {
+                        run2.end.end(Ending::Finished(Vec::new())).await;
+                        let before = context.runs().report(id.clone()).await.unwrap();
+                        assert!(
+                            before.kind_parts.get("sinks").is_none(),
+                            "Run 2 had no Sinks of its own before stale backlog woke"
+                        );
+                    }
+
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    daemon1.wait().await;
+
+                    let (_, dest_rows) = destination_records(&dest);
+                    let leaked_run2_rows: Vec<Value> = dest_rows
+                        .into_iter()
+                        .filter(|row| row["owner"] == "run-2")
+                        .collect();
+                    let run2_report_sinks_corrupted = if end_run2_first {
+                        let after = context.runs().report(id.clone()).await.unwrap();
+                        after.kind_parts.get("sinks").is_some()
+                    } else {
+                        let live2 = context.runs().live(id.clone()).await.unwrap();
+                        live2.end.end(Ending::Finished(Vec::new())).await;
+                        let after = context.runs().report(id.clone()).await.unwrap();
+                        assert_eq!(after.lifecycle, Lifecycle::Finished);
+                        after.kind_parts.get("sinks").is_some()
+                    };
+
+                    Ok(json!({
+                        "leaked_run2_rows": leaked_run2_rows,
+                        "run2_report_sinks_corrupted": run2_report_sinks_corrupted,
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.discard",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    let _ = sink_reply(&mut lines, 4).await;
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "leaked_run2_rows": [],
+                "run2_report_sinks_corrupted": false,
+            })
+        );
+        assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+    });
+}
+
+/// Even when replacement Run 2 configures the exact same Sink name (`orders`)
+/// and enters `Behind` at the same `RunId`, `epoch = 1`, and paused clock tick,
+/// Run 1's Daemon backlog must not read or deliver Run 2's Records while Run 2's
+/// own Daemon backlog completes cleanly.
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[test]
+fn daemon_backlog_ignores_replacement_run_with_same_sink_behind() {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-same-sink.sqlite");
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+
+                    pause.wait().await;
+                    let run2 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run2_values = Values::read(
+                        SettingsLayer::UserConfiguration,
+                        json!({
+                            "sinks": {
+                                "orders": {
+                                    "type": "sqlite",
+                                    "datasets": ["default"],
+                                    "destination": "env:ORDERS",
+                                    "target": "records_run2",
+                                    "rate": { "per_second": 1, "burst": 1 },
+                                    "batch": { "max_records": 1 },
+                                }
+                            }
+                        })
+                        .as_object()
+                        .unwrap(),
+                        Product::Foxhound,
+                    )
+                    .unwrap();
+                    let run2_settings = resolve(
+                        &Layers {
+                            user_configuration: run2_values,
+                            ..Layers::default()
+                        },
+                        Product::Foxhound,
+                        Product::Foxhound,
+                    )
+                    .unwrap();
+                    let daemon2 = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                    let host2 = goodfetch_sink::DeliveryHost {
+                        notification_turns: context.engine().notification_turns(),
+                        daemon: Some(Arc::clone(&daemon2)),
+                        http_listener_origin: None,
+                        home_root: None,
+                    };
+                    let delivery2 = Sinks::new().deliver(
+                        &run2,
+                        &run2_settings,
+                        context.runs(),
+                        host2,
+                        None,
+                        &BTreeSet::new(),
+                    );
+                    delivery2.start().await.unwrap();
+                    commit_default_records(
+                        &run2,
+                        1,
+                        vec![
+                            json!({"owner": "run-2", "seq": 1}),
+                            json!({"owner": "run-2", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run2)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery2.finish(true).await;
+                    run2.end.end(Ending::Finished(Vec::new())).await;
+
+                    // Let both spawned backlog tasks register their timers before advancing.
+                    for _ in 0..3 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+                    daemon2.wait().await;
+
+                    let run1_rows = table_records(&dest, "records");
+                    let run2_rows = table_records(&dest, "records_run2");
+                    let report2 = context.runs().report(id).await.unwrap();
+                    Ok(json!({
+                        "run1_rows": run1_rows,
+                        "run2_rows": run2_rows,
+                        "run2_sink_status": report2.kind_parts["sinks"][0]["status"],
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.discard",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    let _ = sink_reply(&mut lines, 4).await;
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "run1_rows": [{"owner": "run-1", "seq": 1}],
+                "run2_rows": [
+                    {"owner": "run-2", "seq": 1},
+                    {"owner": "run-2", "seq": 2},
+                ],
+                "run2_sink_status": "complete",
+            })
+        );
+    });
+}
+
+/// Control: Daemon backlog delivery for an ended-but-not-discarded Run delivers
+/// remaining Records across multiple retry passes (advancing maintenance epochs),
+/// refreshes the stored Run report from `behind` to `complete`, and cleans up
+/// its backlog ownership marker.
+///
+/// Covers: `story:6-292`
+#[test]
+fn daemon_backlog_delivers_ended_not_discarded_run_records_and_refreshes_report() {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-control.sqlite");
+        let h_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                            json!({"owner": "run-1", "seq": 3}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+
+                    let before = context.runs().report(id.clone()).await.unwrap();
+                    assert_eq!(before.lifecycle, Lifecycle::Finished);
+                    assert_eq!(before.kind_parts["sinks"][0]["status"], json!("behind"));
+                    assert_eq!(
+                        destination_records(&dest).1,
+                        vec![json!({"owner": "run-1", "seq": 1})]
+                    );
+
+                    // Two 1-second retry waits deliver seq 2 (pass 1) and seq 3 (pass 2).
+                    for _ in 0..3 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let (_, rows) = destination_records(&dest);
+                    let after = context.runs().report(id).await.unwrap();
+                    let leftover_markers: Vec<String> = std::fs::read_dir(&run_folder)
+                        .unwrap()
+                        .filter_map(|entry| {
+                            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                            name.starts_with('.').then_some(name)
+                        })
+                        .collect();
+
+                    Ok(json!({
+                        "rows": rows,
+                        "status": after.kind_parts["sinks"][0]["status"],
+                        "leftover_markers": leftover_markers,
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "rows": [
+                    {"owner": "run-1", "seq": 1},
+                    {"owner": "run-1", "seq": 2},
+                    {"owner": "run-1", "seq": 3},
+                ],
+                "status": "complete",
+                "leftover_markers": [],
+            })
+        );
+    });
+}

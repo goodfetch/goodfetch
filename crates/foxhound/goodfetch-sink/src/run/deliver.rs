@@ -3,13 +3,14 @@
 //! and `backfill`) against past Runs and Sinks configured later.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::run_row;
-use goodfetch_engine::runs::RunError;
+use goodfetch_engine::runs::{RunError, RunReader};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CallContext, CallError, named};
@@ -106,68 +107,215 @@ pub(super) async fn conclude(
     })
 }
 
-/// Spawns a task on `engine_owner` (the Daemon's task owner, which outlives
-/// the Run) to keep retrying a behind Sink's backlog after its Run finishes
-/// (ADR 0026).
-pub(super) fn spawn_backlog(
+/// Per-Run-instance marker file inside the originating Run's folder
+/// (`.sink-backlog-<32-hex>`), created on the live Run's writer actor while it
+/// holds `run.lock` and removed automatically by `run.discard`. Verifying its
+/// presence inside reads and `Runs::update_ended_if` proves the folder still
+/// holds the originating Run instance even if a replacement Run reuses the same
+/// `RunId`, epoch, clock tick, and Sink name.
+#[derive(Clone, Debug)]
+struct BacklogMarker {
+    path: PathBuf,
+}
+
+impl BacklogMarker {
+    fn for_run(folder: &Path, nonce: [u8; 16]) -> Self {
+        let mut hex = String::with_capacity(32);
+        for byte in nonce {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
+        Self {
+            path: folder.join(format!(".sink-backlog-{hex}")),
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs on RunState::write while the live Run holds run.lock, outside per-unit Shared paths"
+    )]
+    fn create_sync(&self) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.path)?;
+        Ok(())
+    }
+
+    fn exists(&self) -> bool {
+        self.path.try_exists().unwrap_or(false)
+    }
+
+    async fn exists_blocking(&self, owner: &TaskStarter) -> bool {
+        let marker = self.clone();
+        owner.blocking(move || marker.exists()).await
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs under TaskOwner::blocking when a post-Run Daemon backlog task exits, outside per-unit Shared paths"
+    )]
+    fn remove_sync(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    async fn remove(&self, owner: &TaskStarter) {
+        let marker = self.clone();
+        owner.blocking(move || marker.remove_sync()).await;
+    }
+}
+
+/// Captures a live [`RunReader`] and creates a per-Run-instance backlog marker
+/// while the Run is still live, then spawns a task on `engine_owner` (the
+/// Daemon's task owner, which outlives the Run) to keep retrying a behind
+/// Sink's backlog after its Run finishes (ADR 0026).
+pub(super) async fn spawn_backlog(
     sink: Arc<Sink>,
     engine_owner: &Arc<TaskOwner>,
     initial_wait: Duration,
 ) {
+    if sink.notifier.activation.ensure_live().is_err() {
+        return;
+    }
+    let run_id = sink.identity.id().clone();
+    let Ok(run_reader) = sink.runs.reader(run_id).await else {
+        return;
+    };
+    if sink.notifier.activation.ensure_live().is_err() {
+        return;
+    }
+    let nonce = sink.notifier.activation.backlog_nonce().await;
+    let marker = BacklogMarker::for_run(sink.identity.folder(), nonce);
+    let activation = Arc::clone(&sink.notifier.activation);
+    let marker_for_create = marker.clone();
+    let created = sink
+        .state
+        .write(move |_connection| {
+            if activation.ensure_live().is_err() {
+                return Ok(false);
+            }
+            if let Err(error) = marker_for_create.create_sync() {
+                tracing::warn!(%error, "could not create Daemon backlog ownership marker");
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await;
+    if !matches!(created, Ok(true)) {
+        return;
+    }
+    if sink.notifier.activation.ensure_live().is_err() {
+        marker.remove(sink.identity.owner()).await;
+        return;
+    }
     let owner = Arc::clone(engine_owner);
     engine_owner.spawn(async move {
-        deliver_backlog(sink, owner, initial_wait).await;
+        deliver_backlog(sink, owner, initial_wait, run_reader, marker).await;
     });
 }
 
-/// Retries `sink`'s backlog against the ended Run's file until every Record
-/// lands, the Sink pauses/fails/is superseded, or the Daemon shuts down.
-async fn deliver_backlog(sink: Arc<Sink>, engine_owner: Arc<TaskOwner>, mut wait: Duration) {
+/// Retries `sink`'s backlog against the originating ended Run's file until
+/// every Record lands, the Sink pauses/fails/is superseded, the Run is
+/// discarded or replaced, or the Daemon shuts down.
+async fn deliver_backlog(
+    sink: Arc<Sink>,
+    engine_owner: Arc<TaskOwner>,
+    mut wait: Duration,
+    mut run_reader: RunReader,
+    marker: BacklogMarker,
+) {
     let Some(Ok(driver)) = sink.driver.get().cloned() else {
+        marker.remove(&engine_owner).await;
         return;
     };
-    let run_id = sink.identity.id().clone();
     let clock = sink.identity.clock();
     let masks = sink.keys.secrets().mask().masks().clone();
     loop {
         tokio::select! {
             biased;
-            () = engine_owner.cancelled() => return,
+            () = engine_owner.cancelled() => break,
             () = clock.sleep(wait) => {}
         }
-        let Ok(mut reader) = sink.runs.reader(run_id.clone()).await else {
-            return;
-        };
+        let mut cancelled = false;
+        while run_reader.is_live().await {
+            tokio::select! {
+                biased;
+                () = engine_owner.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                () = run_reader.changed() => {}
+            }
+        }
+        if cancelled {
+            break;
+        }
         let driver_for_read = Arc::clone(&driver);
-        let delivered = reader
-            .read(move |run_file| driver_for_read.lock().deliver_pass(run_file, true))
+        let marker_for_read = marker.clone();
+        let delivered = run_reader
+            .read(move |run_file| {
+                if !marker_for_read.exists() || run_row::lifecycle(run_file)? != Lifecycle::Finished
+                {
+                    return Ok(None);
+                }
+                driver_for_read
+                    .lock()
+                    .deliver_pass(run_file, true)
+                    .map(Some)
+            })
             .await;
-        drop(reader);
-        let Ok(status) = delivered else {
-            return;
+        let Ok(Some(status)) = delivered else {
+            break;
         };
-        let Some(PassOutput {
-            next,
-            rejected,
-            notifications,
-            state_row,
-            acknowledged,
-            ..
-        }) = conclude(&driver, &sink.name, status, true, &engine_owner).await
-        else {
-            return;
+        if !marker.exists_blocking(&engine_owner).await {
+            break;
+        }
+        let Some(output) = conclude(&driver, &sink.name, status, true, &engine_owner).await else {
+            break;
         };
-        let sink_name = sink.name.clone();
-        let sink_name_for_write = sink_name.clone();
-        let masks_for_write = masks.clone();
-        // Share the ended writer only for bookkeeping, never for a send.
-        let _edit = match sink.notifier.reader.get() {
-            Some(reader) => Some(reader.lock().await),
-            None => None,
-        };
-        if let Err(error) = sink
-            .runs
-            .update_ended(run_id.clone(), move |connection| {
+        match persist_backlog_pass(&sink, &marker, &masks, output).await {
+            Some(Next::Retry(after)) => wait = after,
+            Some(Next::Wait | Next::Stop) | None => break,
+        }
+    }
+    marker.remove(&engine_owner).await;
+}
+
+/// Persists one Daemon backlog delivery pass into the originating ended Run's
+/// file under `Runs::update_ended_if`. Returns `None` when the originating Run
+/// is gone, replaced, or no longer `Finished`.
+async fn persist_backlog_pass(
+    sink: &Sink,
+    marker: &BacklogMarker,
+    masks: &goodfetch_engine::mask::Masks,
+    output: PassOutput,
+) -> Option<Next> {
+    let PassOutput {
+        next,
+        rejected,
+        notifications,
+        state_row,
+        acknowledged,
+        ..
+    } = output;
+    let run_id = sink.identity.id().clone();
+    let sink_name = sink.name.clone();
+    let sink_name_for_write = sink_name.clone();
+    let masks_for_write = masks.clone();
+    let marker_for_check = marker.clone();
+    // Share the ended writer only for bookkeeping, never for a send.
+    let _edit = match sink.notifier.reader.get() {
+        Some(reader) => Some(reader.lock().await),
+        None => None,
+    };
+    match sink
+        .runs
+        .update_ended_if(
+            run_id.clone(),
+            move |connection| {
+                Ok(marker_for_check.exists()
+                    && run_row::lifecycle(connection)? == Lifecycle::Finished)
+            },
+            move |connection| {
                 for entry in &rejected {
                     dead_letters::record(connection, entry, &masks_for_write)?;
                 }
@@ -185,19 +333,22 @@ async fn deliver_backlog(sink: Arc<Sink>, engine_owner: Arc<TaskOwner>, mut wait
                 }
                 report::record_state(connection, &state_row)?;
                 report::refresh_stored_report(connection)
-            })
-            .await
-        {
+            },
+        )
+        .await
+    {
+        Ok(Some(())) => Some(next),
+        Ok(None) | Err(RunError::NotFound(_) | RunError::Live(_) | RunError::Discarding { .. }) => {
+            None
+        }
+        Err(error) => {
             tracing::warn!(
                 sink = %sink_name,
                 %run_id,
                 %error,
                 "Daemon backlog delivery could not persist updated Sink state"
             );
-        }
-        match next {
-            Next::Retry(after) => wait = after,
-            Next::Wait | Next::Stop => return,
+            Some(next)
         }
     }
 }

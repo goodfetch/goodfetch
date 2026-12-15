@@ -3665,6 +3665,7 @@ fn running_browser_checks_policy_in_the_engine_environment() {
         "{opened}"
     );
     assert_eq!(error["policy_key"], "RemoteDebuggingAllowed");
+    assert_eq!(error["policy_path"], json!(managed.join("policy.json")));
     assert!(finished["result"].is_object(), "{finished}");
 }
 

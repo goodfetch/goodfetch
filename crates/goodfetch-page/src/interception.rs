@@ -126,7 +126,6 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::warning::{BLOCK_RESOURCES_VISIBLE, FINGERPRINT_JS_INJECTION};
 use goodfetch_protocol::run::{RunId, RunWarning};
 use goodfetch_protocol::settings::{FILTER_LISTS_PAGE_SCRIPTLETS, SettingsLayer};
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -1830,8 +1829,9 @@ impl Interception {
         own: &Values,
         hooks: PageHooks,
     ) -> Result<HeldPage, CallError> {
-        let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
+        let policy =
+            Policy::of_optional(resolved).map_err(|invalid| invalid.into_call_error(None))?;
         let choices = clean_up::choices(resolved, own);
         let page_scriptlets = clean_up::page_scriptlets(resolved, own);
         let blocked = (!choices.block_resources.is_empty())
@@ -2348,8 +2348,10 @@ impl Interception {
         run: &RunPowers,
         own: &Values,
     ) -> Result<EngineRequests, CallError> {
-        let policy = policy_of(run.identity())?;
-        let choices = clean_up::choices(run.identity().settings().map(RunSettings::resolved), own);
+        let resolved = run.identity().settings().map(RunSettings::resolved);
+        let policy =
+            Policy::of_optional(resolved).map_err(|invalid| invalid.into_call_error(None))?;
+        let choices = clean_up::choices(resolved, own);
         let (blocking, _, _) = self.shared.blocking(choices, &run.lists).await;
         Ok(EngineRequests {
             policy,
@@ -2791,35 +2793,6 @@ impl Drop for DiscoveryArmed {
             *discovery = None;
         }
     }
-}
-
-/// The domain policy of `run`'s pages, every host's when it has no
-/// settings.
-///
-/// # Errors
-///
-/// `setting_invalid` for a domain list of the Run's that holds no host.
-fn policy_of(run: &RunIdentity) -> Result<Policy, CallError> {
-    match run.settings() {
-        Some(settings) => Policy::of(settings.resolved()),
-        None => Policy::new(&["*"], &[] as &[&str]),
-    }
-    .map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: None,
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
 }
 
 /// `closed` for a page or Session the interception does not hold.

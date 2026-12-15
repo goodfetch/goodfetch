@@ -62,7 +62,8 @@ fn skill_install_writes_foxhounds_skills() {
             vec![
                 "goodfetch-foxhound",
                 "goodfetch-foxhound-cli",
-                "goodfetch-foxhound-mcp"
+                "goodfetch-foxhound-crawl",
+                "goodfetch-foxhound-mcp",
             ],
             files(Path::new(RENDERINGS)),
         ),

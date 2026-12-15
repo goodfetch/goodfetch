@@ -1,20 +1,29 @@
 ---
 name: goodfetch-collie-mcp
-description: "Drives a browser through the goodfetch-collie Model Context Protocol (MCP) server: starts the server over stdio, calls projected Run, page and locator tools, and checks Run reports and Usage. Use when an MCP host needs a web page loaded, acted on or read."
+description: "Drives a browser through the goodfetch-collie Model Context Protocol (MCP) server over stdio or Streamable HTTP: starts the server, chooses a tool profile or Code mode, calls projected Run, page and locator tools, and checks Run reports and Usage. Use when an MCP host needs a web page loaded, acted on or read."
 ---
 # Driving a browser with the goodfetch-collie MCP server
 
-`goodfetch-collie mcp` runs the Model Context Protocol server over standard input and output. Standard output carries only JSON-RPC frames; logs go to standard error.
+`goodfetch-collie mcp` runs the Model Context Protocol server over standard input and output by default, or over Streamable HTTP with `--http`. Over stdio, standard output carries only JSON-RPC frames; logs go to standard error.
 
 ## Starting the server
 
-Start the server in your MCP host configuration:
+Start the server over stdio in your MCP host configuration:
 
 ```console
 $ goodfetch-collie mcp
 ```
 
-By default it connects to a running Daemon (starting one when configured) or runs the engine in-process. Pass `--daemon` to require a Daemon, or `--attached` to run an in-process engine that stops when the MCP session ends.
+To serve MCP over Streamable HTTP instead of stdio, pass `--http` with an optional bind address (`127.0.0.1:0` by default):
+
+```console
+$ goodfetch-collie mcp --http
+$ goodfetch-collie mcp --http 127.0.0.1:8080
+```
+
+Before serving, `goodfetch-collie mcp --http` prints one JSON startup record on standard output (`{"address":"...","token":"..."}` on loopback) and serves MCP requests at `/mcp`. On loopback, callers authenticate with `Authorization: Bearer <token>` (query-string tokens are refused). Binding a non-loopback address requires TLS (daemon.tls.cert_file and daemon.tls.key_file, or daemon.tls.upstream behind an ingress that terminates TLS) and OAuth 2.1 (`mcp.oauth.issuer` and `mcp.oauth.audience` in user configuration or an Operator policy); remote OAuth 2.1 servers publish RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource` and omit `token` from the startup record.
+
+By default `goodfetch-collie mcp` connects to a running Daemon (starting one when configured) or runs an Attached engine in-process. Pass `--daemon` to require a Daemon, or `--attached` to run an in-process engine that stops when the MCP session ends. Pass `--profile <name>` to override `mcp.profile`, and `--code-mode` to expose `code_mode_run` alongside the active profile with `goodfetch://code-mode/declarations` trimmed to that profile.
 
 ## Tools and workflow
 
@@ -23,7 +32,7 @@ Each catalog operation is projected onto an MCP tool name with `_` in place of `
 A browser Run over MCP follows the same lifecycle as the CLI:
 
 1. Start a Run with `run_start` (`run.start`), which returns `run_id`.
-2. Open a session with `run_new_session` (`run.new_session`) and a page with `session_new_page` (`session.new_page`), which returns `page_id`.
+2. Open a Session with `run_new_session` (`run.new_session`) and a Page with `session_new_page` (`session.new_page`), which returns `page_id`.
 3. Navigate with `page_goto` (`page.goto`), read fields with `page_read` (`page.read`), and interact with elements using `locator_click` (`locator.click`), `locator_fill` (`locator.fill`), and `locator_press` (`locator.press`).
 4. Check progress with `run_progress` (`run.progress`), stop safely with `run_stop` (`run.stop`), or finish with `run_finish` (`run.finish`) and read the Run report with `run_report` (`run.report`).
 

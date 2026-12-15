@@ -59,11 +59,48 @@ with pytest.raises(configparser.InterpolationMissingOptionError):
 
 
 @pytest.mark.parametrize("product", list(Product), ids=str)
+def test_cancelling_a_failed_test_engine_start_removes_the_home(
+    product: Product, test_env: TestEnv
+) -> None:
+    """Cancellation at the first await after an options error must allow cleanup."""
+    script = """
+import asyncio, configparser, os, sys, tempfile
+import pytest
+from goodfetch_collie import testing as collie
+from goodfetch_foxhound import testing as foxhound
+
+assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
+kit = {"collie": collie, "foxhound": foxhound}[sys.argv[1]]
+token = object()
+
+class CancelOnRead(configparser.BasicInterpolation):
+    def before_get(self, *args):
+        asyncio.get_running_loop().call_soon(asyncio.current_task().cancel, token)
+        return super().before_get(*args)
+
+config = configparser.ConfigParser(interpolation=CancelOnRead())
+config.read_dict({"env": {"GOODFETCH_HOME": "%(missing)s"}})
+
+async def start():
+    await kit.AsyncTestEngine.start(env=config["env"])
+
+with pytest.raises(asyncio.CancelledError) as raised:
+    asyncio.run(start())
+assert raised.value.args == (token,)
+assert isinstance(
+    raised.value.__context__, configparser.InterpolationMissingOptionError
+)
+"""
+    _check_start_failure(test_env, script, product.value)
+
+
+@pytest.mark.parametrize("product", list(Product), ids=str)
 @pytest.mark.parametrize(
     "cancel",
     [
         pytest.param("caller", id=pytest.HIDDEN_PARAM),
         pytest.param("shutdown", id="shutdown"),
+        pytest.param("twice", id="cancel-during-cleanup"),
     ],
 )
 def test_cancelling_test_engine_start_during_home_creation_removes_the_home(
@@ -80,6 +117,7 @@ assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
 kit = {"collie": collie, "foxhound": foxhound}[sys.argv[1]]
 env = {"GOODFETCH_HOME": os.environ["GOODFETCH_HOME"]}
 shutdown = sys.argv[2] == "shutdown"
+twice = sys.argv[2] == "twice"
 release = threading.Event()
 workers = []
 
@@ -92,6 +130,10 @@ async def main():
     entered = asyncio.Event()
     token = object()
     task = asyncio.create_task(start())
+    repeated = []
+
+    def cancel_again():
+        repeated.append(task.cancel(object()))
 
     def cancel(event, args):
         if event == "tempfile.mkdtemp":
@@ -101,6 +143,9 @@ async def main():
                 release.wait()
             else:
                 anyio.from_thread.run_sync(task.cancel, token)
+        if twice and event == "shutil.rmtree":
+            assert threading.current_thread() is not threading.main_thread()
+            loop.call_soon_threadsafe(cancel_again)
 
     sys.addaudithook(cancel)
     if shutdown:
@@ -111,6 +156,8 @@ async def main():
     else:
         with pytest.raises(asyncio.CancelledError) as raised:
             await task
+        if twice:
+            assert repeated == [True]
         assert raised.value.args == (token,)
     return task
 

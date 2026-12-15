@@ -13,6 +13,7 @@ Rust's `testing` module of `goodfetch-collie-client` is its twin.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import shutil
@@ -244,8 +245,7 @@ async def start_async_product(
             abandoned = True
             home = pending
         if home is not None:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(remove_home, home)
+            await _remove_home_async(home)
         raise
 
 
@@ -284,8 +284,7 @@ class AsyncProductEngine(Generic[AsyncProductT]):
         try:
             await self._connection.close()
         finally:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(remove_home, self._home)
+            await _remove_home_async(self._home)
 
     async def __aenter__(self) -> Self:
         """The test engine, for an `async with` block that closes it."""
@@ -363,6 +362,37 @@ def make_home() -> str:
 def remove_home(home: str) -> None:
     """Removes the temporary Goodfetch home `home` and all it holds; it blocks."""
     shutil.rmtree(home, ignore_errors=True)
+
+
+async def _remove_home_async(home: str) -> None:
+    """Finish removing the home before propagating cancellation."""
+    with anyio.CancelScope(shield=True):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is None:
+            await anyio.to_thread.run_sync(remove_home, home)
+            return
+
+        # Native Task.cancel() can interrupt AnyIO before it queues the work.
+        # Submit before the first await and join the same job even at shutdown.
+        removal = loop.run_in_executor(None, remove_home, home)
+        cancellation = None
+        while not removal.done():
+            try:
+                await asyncio.shield(removal)
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        removal.result()
+        # Let an earlier cancellation keep unwinding. Otherwise raise outside
+        # the handler so the startup or close error remains its context.
+        if cancellation is not None and not isinstance(
+            sys.exception(), asyncio.CancelledError
+        ):
+            raise cancellation
 
 
 def engine_environment(

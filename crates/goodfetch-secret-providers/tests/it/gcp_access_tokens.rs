@@ -74,6 +74,8 @@ enum Instance {
     WithoutAccount,
     /// Another server answers, without `Metadata-Flavor: Google`.
     NotGoogle,
+    /// Google's answer contains a credential but lacks `access_token`.
+    MissingToken,
     /// It holds the token request unanswered.
     Silent,
 }
@@ -98,6 +100,11 @@ async fn answer(
             Instance::WithAccount => (StatusCode::OK, google, token()),
             Instance::WithoutAccount => (StatusCode::NOT_FOUND, google, String::new()),
             Instance::NotGoogle => (StatusCode::OK, Vec::new(), token()),
+            Instance::MissingToken => (
+                StatusCode::OK,
+                google,
+                json!({ "unexpected": held.access_token }).to_string(),
+            ),
             Instance::Silent => {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 (StatusCode::GATEWAY_TIMEOUT, Vec::new(), String::new())
@@ -472,6 +479,24 @@ fn each_ambient_source_gives_the_token_and_no_credential_reaches_an_output(
         ),
         (true, expected, Vec::<String>::new())
     );
+}
+
+/// Covers: `story:4-50`, `error:secret_unavailable`
+#[test]
+fn a_missing_access_token_stops_before_reading_secret_manager_and_keeps_the_reply_private() {
+    let fixture = fixture(Instance::MissingToken);
+    let secrets = fixture.driver(Ambient::Metadata, json!({}));
+
+    let (failure, message) = unavailable(fixture.read(&secrets));
+
+    assert_eq!(failure, SecretFailure::ProviderFailed);
+    assert_eq!(fixture.requests(), [format!("GET {METADATA_TOKEN}")]);
+    let found = leaks(
+        &fixture.canaries,
+        &fixture.env,
+        &[("message", message.as_bytes())],
+    );
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// Each source's failure is `secret_unavailable` naming the source and

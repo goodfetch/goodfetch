@@ -1,0 +1,17 @@
+---
+source: crates/goodfetch-collie/tests/it/plugin_approval.rs
+expression: output.to_string()
+---
+exit: 4
+----- stdout -----
+{
+  "error": {
+    "code": "person_required",
+    "fix": "Run `plugin add` in a terminal, without `--json`.",
+    "group": "refused",
+    "message": "`plugin add` is a person's answer, asked at a terminal",
+    "operation": "plugin.add",
+    "retryable": false
+  }
+}
+----- stderr -----

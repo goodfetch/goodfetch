@@ -14,7 +14,7 @@ use goodfetch_engine::plugin_oci::{
     INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform, TAR_GZIP_MEDIA_TYPE,
 };
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{TestEnv, cli, pty};
+use goodfetch_test_support::{TestEnv, assert_cli_snapshot, cli, pty};
 use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -757,12 +757,14 @@ fn break_the_project(env: &TestEnv) {
 /// person-only command: under `--json`, `plugin add`, `plugin update` and
 /// `plugin remove` each refuse with `person_required` and exit `4`, naming
 /// their own operation.
+///
+/// Covers: `story:11-204`, `error:person_required`, `exit:refused`
 #[rstest]
-/// Covers: `story:7-20`, `command:plugin.add`
+/// Covers: `command:plugin.add`
 #[case::add("add", reference(), "plugin.add")]
-/// Covers: `story:7-11`, `command:plugin.update`
+/// Covers: `command:plugin.update`
 #[case::update("update", reference(), "plugin.update")]
-/// Covers: `story:7-15`, `command:plugin.remove`
+/// Covers: `command:plugin.remove`
 #[case::remove("remove", "kettle".to_owned(), "plugin.remove")]
 fn a_plugin_command_refuses_json_before_reading_the_project(
     #[case] command: &str,
@@ -772,20 +774,25 @@ fn a_plugin_command_refuses_json_before_reading_the_project(
     let env = TestEnv::new();
     break_the_project(&env);
 
-    let output = cli(&env, COLLIE)
+    let checked = cli(&env, COLLIE)
         .args(["plugin", command, &target, "--json"])
-        .run()
+        .json("CommandFailed")
         .unwrap();
 
-    let failed: Value = serde_json::from_str(&output.stdout).unwrap();
+    let failed = &checked.documents[0];
     assert_eq!(
         (
-            output.exit,
+            checked.output.exit,
             &failed["error"]["code"],
             &failed["error"]["operation"],
         ),
         (Some(4), &json!("person_required"), &json!(operation)),
-        "{output:?}"
+        "{:?}",
+        checked.output
+    );
+    assert_cli_snapshot!(
+        format!("plugin_{command}_refuses_json_before_reading_the_project"),
+        checked.output
     );
 }
 

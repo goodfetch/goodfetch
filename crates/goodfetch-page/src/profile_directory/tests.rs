@@ -7,6 +7,9 @@
     reason = "unit tests create temporary profile directories on disk"
 )]
 
+use std::collections::BTreeMap;
+
+use goodfetch_engine::BrowserRoots;
 use goodfetch_protocol::page::session::{
     PROFILE_DIRECTORY_BROWSER_MISMATCH, PROFILE_DIRECTORY_IN_USE,
     PROFILE_DIRECTORY_NEWER_THAN_BROWSER,
@@ -15,7 +18,7 @@ use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::settings::session_source::BrowserName;
 use rstest::rstest;
 
-use super::{BrowserRoots, inspect};
+use super::inspect;
 
 #[rstest]
 #[case::profile(" nl-NL ,nl", "nl-NL")]
@@ -39,6 +42,7 @@ fn inspection_uses_the_named_profiles_first_language_then_the_app_locale(
     .unwrap();
 
     let checked = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chrome,
         Some("Profile 2"),
@@ -59,18 +63,29 @@ fn inspection_uses_the_named_profiles_first_language_then_the_app_locale(
 #[case::windows("local/Microsoft/Edge/User Data")]
 fn inspection_rejects_default_profile_locations_on_every_platform(#[case] relative: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let roots = BrowserRoots::from_environment(|name| match name {
-        "HOME" => Some(dir.path().join("home")),
-        "XDG_CONFIG_HOME" => Some(dir.path().join("xdg")),
-        "LOCALAPPDATA" => Some(dir.path().join("local")),
-        _ => None,
-    });
+    let roots = BrowserRoots::from_environment(&BTreeMap::from([
+        ("HOME".into(), dir.path().join("home").into_os_string()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            dir.path().join("xdg").into_os_string(),
+        ),
+        (
+            "LOCALAPPDATA".into(),
+            dir.path().join("local").into_os_string(),
+        ),
+    ]));
     let path = dir.path().join(relative);
     std::fs::create_dir_all(&path).unwrap();
 
-    let error = roots
-        .inspect(&path, BrowserName::Chrome, None, None, SettingsLayer::Run)
-        .unwrap_err();
+    let error = inspect(
+        &roots,
+        &path,
+        BrowserName::Chrome,
+        None,
+        None,
+        SettingsLayer::Run,
+    )
+    .unwrap_err();
 
     assert_eq!(error.code(), PROFILE_DIRECTORY_IN_USE.name);
     assert_eq!(
@@ -87,26 +102,24 @@ fn chrome_uses_a_nonempty_config_home_before_the_home_directory(
     #[case] config: &str,
     #[case] expected: &str,
 ) {
-    let roots = BrowserRoots::from_environment(|name| match name {
-        "HOME" => Some("home".into()),
-        "XDG_CONFIG_HOME" => Some(config.into()),
-        _ => None,
-    });
+    let roots = BrowserRoots::from_environment(&BTreeMap::from([
+        ("HOME".into(), "home".into()),
+        ("XDG_CONFIG_HOME".into(), config.into()),
+    ]));
 
     assert_eq!(
-        roots.default_user_data_dir(BrowserName::Chrome),
+        super::default_user_data_dir(&roots, BrowserName::Chrome),
         Some(expected.into())
     );
 }
 
 #[test]
 fn windows_checks_the_users_install_before_the_machine_installs() {
-    let roots = BrowserRoots::from_environment(|name| match name {
-        "LOCALAPPDATA" => Some("local".into()),
-        "PROGRAMFILES" => Some("programs".into()),
-        "PROGRAMFILES(X86)" => Some("x86".into()),
-        _ => None,
-    });
+    let roots = BrowserRoots::from_environment(&BTreeMap::from([
+        ("LOCALAPPDATA".into(), "local".into()),
+        ("PROGRAMFILES".into(), "programs".into()),
+        ("PROGRAMFILES(X86)".into(), "x86".into()),
+    ]));
 
     assert_eq!(
         roots.windows_executable_bases().collect::<Vec<_>>(),
@@ -122,6 +135,7 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
     std::fs::write(dir.path().join("SingletonLock"), "pid").unwrap();
 
     let err = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chrome,
         None,
@@ -137,6 +151,7 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
     std::fs::remove_file(dir.path().join("SingletonLock")).unwrap();
     std::fs::write(dir.path().join("lockfile"), "").unwrap();
     let err2 = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chromium,
         None,
@@ -153,6 +168,7 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_bra
     let ff = tempfile::tempdir().unwrap();
     std::fs::write(ff.path().join("compatibility.ini"), "[Compatibility]\n").unwrap();
     let err = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         ff.path(),
         BrowserName::Chrome,
         None,
@@ -169,6 +185,7 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_bra
     let cr = tempfile::tempdir().unwrap();
     std::fs::write(cr.path().join("Local State"), "{}").unwrap();
     let err2 = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         cr.path(),
         BrowserName::Firefox,
         None,
@@ -186,6 +203,7 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_bra
     )
     .unwrap();
     let err3 = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         brave.path(),
         BrowserName::Chrome,
         None,
@@ -203,6 +221,7 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_bra
     )
     .unwrap();
     let err4 = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         edge.path(),
         BrowserName::Chrome,
         None,
@@ -222,6 +241,7 @@ fn refuses_profile_written_by_newer_browser_version() {
     std::fs::write(dir.path().join("Last Version"), "199.0.9999.0").unwrap();
 
     let err = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chrome,
         None,
@@ -249,6 +269,7 @@ fn reads_profile_locale_and_rejects_traversal_in_chromium_profile() {
     std::fs::write(dir.path().join("Last Version"), "135.0.0.0").unwrap();
 
     let traversal = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chrome,
         Some("../escape"),
@@ -259,6 +280,7 @@ fn reads_profile_locale_and_rejects_traversal_in_chromium_profile() {
     assert_eq!(traversal.code(), "invalid_params");
 
     let ok = inspect(
+        &BrowserRoots::from_environment(&BTreeMap::new()),
         dir.path(),
         BrowserName::Chrome,
         Some("Default"),

@@ -14,7 +14,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use goodfetch_engine::CallError;
+use goodfetch_engine::{BrowserRoots, CallError};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::session::{
     PROFILE_DIRECTORY_BROWSER_MISMATCH, PROFILE_DIRECTORY_IN_USE,
@@ -39,13 +39,51 @@ pub(crate) struct ProfileDirectory {
 /// Validates `path` for launching `browser` in place (runs inside
 /// `owner.blocking(...)`).
 pub(crate) fn inspect(
+    roots: &BrowserRoots,
     path: &Path,
     browser: BrowserName,
     chromium_profile: Option<&str>,
     browser_major: Option<u32>,
     layer: SettingsLayer,
 ) -> Result<ProfileDirectory, CallError> {
-    BrowserRoots::current().inspect(path, browser, chromium_profile, browser_major, layer)
+    let display = path.display().to_string();
+
+    if let Some(profile_name) = chromium_profile {
+        validate_chromium_profile_name(profile_name)?;
+    }
+
+    if is_default_browser_data_dir(roots, path) {
+        return Err(CallError::new(
+            &PROFILE_DIRECTORY_IN_USE,
+            format!(
+                "Profile directory `{display}` is a browser's default user data directory; use `running_browser` instead of launching on it in place."
+            ),
+            &ProfileDirectoryInUseDetails {
+                path: display,
+                reason: "default_user_data_directory".to_owned(),
+                fix: "running_browser".to_owned(),
+            },
+        ));
+    }
+
+    if !path.is_dir() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("profile_directory `{display}` does not exist or is not a directory"),
+        ));
+    }
+
+    check_browser_family(path, &display, browser, chromium_profile, layer)?;
+    check_lock_files(path, &display)?;
+    check_version(path, &display, browser_major)?;
+    let locale = read_profile_locale(path, chromium_profile);
+
+    Ok(ProfileDirectory {
+        path: path.to_path_buf(),
+        chromium_profile: chromium_profile.map(str::to_owned),
+        browser,
+        locale,
+    })
 }
 
 fn validate_chromium_profile_name(name: &str) -> Result<(), CallError> {
@@ -280,149 +318,59 @@ const fn default_data_subpaths(browser: BrowserName) -> Option<DefaultDataSubpat
     }
 }
 
-/// A single snapshot for profile validation, default directories and
-/// executable discovery in the same blocking operation.
-pub(crate) struct BrowserRoots {
-    home: Option<PathBuf>,
-    xdg: Option<PathBuf>,
-    local: Option<PathBuf>,
-    program_files: Option<PathBuf>,
-    program_files_x86: Option<PathBuf>,
+/// The OS default user data directory for `browser`, when known.
+pub(crate) fn default_user_data_dir(roots: &BrowserRoots, browser: BrowserName) -> Option<PathBuf> {
+    let subpaths = default_data_subpaths(browser)?;
+    if cfg!(target_os = "macos") {
+        Some(roots.home()?.join(subpaths.macos))
+    } else if cfg!(windows) {
+        Some(roots.local_app_data()?.join(subpaths.windows))
+    } else if let Some(config) = roots.config_home() {
+        Some(config.join(subpaths.linux))
+    } else {
+        Some(roots.home()?.join(".config").join(subpaths.linux))
+    }
 }
 
-impl BrowserRoots {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "capture user and installation directories once per blocking browser lookup (ADR 0056)"
-    )]
-    pub(crate) fn current() -> Self {
-        Self::from_environment(|name| std::env::var(name).ok().map(PathBuf::from))
+/// Protect every known default directory, even when it belongs to a
+/// different OS or the active Linux config root overrides `~/.config`.
+fn is_default_browser_data_dir(roots: &BrowserRoots, path: &Path) -> bool {
+    let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut defaults: Vec<PathBuf> = Vec::new();
+    let linux_subpaths = || {
+        KNOWN_BROWSERS
+            .into_iter()
+            .filter_map(default_data_subpaths)
+            .map(|subpaths| subpaths.linux)
+            .chain(LINUX_EXTRA_CHROME_DIRS.iter().copied())
+    };
+    if let Some(xdg) = roots.config_home() {
+        defaults.extend(linux_subpaths().map(|sub| xdg.join(sub)));
     }
-
-    fn from_environment(read: impl Fn(&str) -> Option<PathBuf>) -> Self {
-        Self {
-            home: read("HOME"),
-            xdg: read("XDG_CONFIG_HOME").filter(|path| !path.as_os_str().is_empty()),
-            local: read("LOCALAPPDATA"),
-            program_files: read("PROGRAMFILES"),
-            program_files_x86: read("PROGRAMFILES(X86)"),
-        }
-    }
-
-    pub(crate) fn windows_executable_bases(&self) -> impl Iterator<Item = &Path> {
-        [
-            self.local.as_deref(),
-            self.program_files.as_deref(),
-            self.program_files_x86.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-    }
-
-    /// The OS default user data directory for `browser`, when known.
-    pub(crate) fn default_user_data_dir(&self, browser: BrowserName) -> Option<PathBuf> {
-        let subpaths = default_data_subpaths(browser)?;
-        if cfg!(target_os = "macos") {
-            Some(self.home.as_ref()?.join(subpaths.macos))
-        } else if cfg!(windows) {
-            Some(self.local.as_ref()?.join(subpaths.windows))
-        } else {
-            let config = self
-                .xdg
-                .clone()
-                .or_else(|| self.home.as_ref().map(|home| home.join(".config")))?;
-            Some(config.join(subpaths.linux))
-        }
-    }
-
-    pub(crate) fn inspect(
-        &self,
-        path: &Path,
-        browser: BrowserName,
-        chromium_profile: Option<&str>,
-        browser_major: Option<u32>,
-        layer: SettingsLayer,
-    ) -> Result<ProfileDirectory, CallError> {
-        let display = path.display().to_string();
-
-        if let Some(profile_name) = chromium_profile {
-            validate_chromium_profile_name(profile_name)?;
-        }
-
-        if self.is_default_browser_data_dir(path) {
-            return Err(CallError::new(
-                &PROFILE_DIRECTORY_IN_USE,
-                format!(
-                    "Profile directory `{display}` is a browser's default user data directory; use `running_browser` instead of launching on it in place."
-                ),
-                &ProfileDirectoryInUseDetails {
-                    path: display,
-                    reason: "default_user_data_directory".to_owned(),
-                    fix: "running_browser".to_owned(),
-                },
-            ));
-        }
-
-        if !path.is_dir() {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("profile_directory `{display}` does not exist or is not a directory"),
-            ));
-        }
-
-        check_browser_family(path, &display, browser, chromium_profile, layer)?;
-        check_lock_files(path, &display)?;
-        check_version(path, &display, browser_major)?;
-        let locale = read_profile_locale(path, chromium_profile);
-
-        Ok(ProfileDirectory {
-            path: path.to_path_buf(),
-            chromium_profile: chromium_profile.map(str::to_owned),
-            browser,
-            locale,
-        })
-    }
-
-    /// Protect every known default directory, even when it belongs to a
-    /// different OS or the active Linux config root overrides `~/.config`.
-    fn is_default_browser_data_dir(&self, path: &Path) -> bool {
-        let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut defaults: Vec<PathBuf> = Vec::new();
-        let linux_subpaths = || {
+    if let Some(home) = roots.home() {
+        // Linux defaults
+        let config = home.join(".config");
+        defaults.extend(linux_subpaths().map(|sub| config.join(sub)));
+        // macOS defaults
+        defaults.extend(
             KNOWN_BROWSERS
                 .into_iter()
                 .filter_map(default_data_subpaths)
-                .map(|subpaths| subpaths.linux)
-                .chain(LINUX_EXTRA_CHROME_DIRS.iter().copied())
-        };
-        if let Some(xdg) = &self.xdg {
-            defaults.extend(linux_subpaths().map(|sub| xdg.join(sub)));
-        }
-        if let Some(home) = &self.home {
-            // Linux defaults
-            let config = home.join(".config");
-            defaults.extend(linux_subpaths().map(|sub| config.join(sub)));
-            // macOS defaults
-            defaults.extend(
-                KNOWN_BROWSERS
-                    .into_iter()
-                    .filter_map(default_data_subpaths)
-                    .map(|subpaths| home.join(subpaths.macos)),
-            );
-        }
-        if let Some(local) = &self.local {
-            defaults.extend(
-                KNOWN_BROWSERS
-                    .into_iter()
-                    .filter_map(default_data_subpaths)
-                    .map(|subpaths| local.join(subpaths.windows)),
-            );
-        }
-        defaults.into_iter().any(|candidate| {
-            let cand = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-            normalized == cand || normalized.starts_with(&cand)
-        })
+                .map(|subpaths| home.join(subpaths.macos)),
+        );
     }
+    if let Some(local) = roots.local_app_data() {
+        defaults.extend(
+            KNOWN_BROWSERS
+                .into_iter()
+                .filter_map(default_data_subpaths)
+                .map(|subpaths| local.join(subpaths.windows)),
+        );
+    }
+    defaults.into_iter().any(|candidate| {
+        let cand = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        normalized == cand || normalized.starts_with(&cand)
+    })
 }
 
 fn validated_subdir(chromium_profile: Option<&str>) -> Option<&str> {

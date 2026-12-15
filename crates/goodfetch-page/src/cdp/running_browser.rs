@@ -27,11 +27,12 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::egress::CdpUrlOrigin;
 use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{BrowserRoots, CallError};
 use goodfetch_protocol::connection::{CancelledBy, ClosedValue};
 use goodfetch_protocol::page::cdp_url::{
     CDP_URL_UNREACHABLE, CdpUrlConnectFailure, CdpUrlUnreachableDetails,
@@ -75,6 +76,7 @@ pub(crate) async fn discover(
     deadline: Duration,
     stopping: CancellationToken,
     owner: &TaskStarter,
+    roots: Arc<BrowserRoots>,
 ) -> Result<DiscoveredRunningBrowser, CallError> {
     check_browser_supported(request.browser)?;
 
@@ -82,7 +84,7 @@ pub(crate) async fn discover(
     let explicit_path = request.path.clone();
     let layer = request.origin.layer;
     let data_dir = owner
-        .blocking(move || resolve_and_check_policy(browser, explicit_path, layer))
+        .blocking(move || resolve_and_check_policy(browser, explicit_path, layer, &roots))
         .await?;
 
     let ws_url = watch_active_port(&data_dir, browser, layer, deadline, stopping, owner).await?;
@@ -152,19 +154,18 @@ fn resolve_and_check_policy(
     browser: BrowserName,
     explicit_path: Option<PathBuf>,
     layer: SettingsLayer,
+    roots: &BrowserRoots,
 ) -> Result<PathBuf, CallError> {
     let data_dir = match explicit_path {
         Some(path) => path,
-        None => profile_directory::BrowserRoots::current()
-            .default_user_data_dir(browser)
-            .ok_or_else(|| {
-                unreachable_active_port(
-                    &format!("running_browser:{}", browser.as_str()),
-                    browser,
-                    layer,
-                    "could not resolve the browser's default user data directory",
-                )
-            })?,
+        None => profile_directory::default_user_data_dir(roots, browser).ok_or_else(|| {
+            unreachable_active_port(
+                &format!("running_browser:{}", browser.as_str()),
+                browser,
+                layer,
+                "could not resolve the browser's default user data directory",
+            )
+        })?,
     };
 
     check_remote_debugging_policy(browser, &data_dir)?;

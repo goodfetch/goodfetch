@@ -3,15 +3,28 @@
 // temporary directory outside the repository, symlinks ONLY the pinned lowest
 // peer from `tests/lowest-version/node_modules`, compiles an isolated consumer
 // against the emitted `.d.ts` with zero casts, and runs the compiled JS.
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../../..");
 const TSC_SCRIPT = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
 const DIR_SYMLINK_TYPE: "dir" | "junction" = process.platform === "win32" ? "junction" : "dir";
+// Upstream lowest-peer `.d.ts` files (notably `@mastra/core@1.0.0`, ~24k lines)
+// emit several megabytes of diagnostics under `--skipLibCheck false`.
+const OWN_DECLARATION_MAX_BUFFER = 64 * 1024 * 1024;
+const FILE_DIAGNOSTIC_RE = /^(.+?)\(\d+,\d+\):\s+(?:error|warning)\s+TS\d+:/;
+const GLOBAL_DIAGNOSTIC_RE = /^(?:error|warning)\s+TS\d+:/;
 
 /** Configuration for compiling and running an isolated lowest-peer consumer. */
 export interface IsolatedLowestPeerSpec {
@@ -35,8 +48,18 @@ export interface IsolatedConsumerResult {
   readonly consumerPeerVersion: string;
 }
 
+/** Options for compiling an isolated lowest-peer consumer project. */
+export interface CompileIsolatedConsumerOptions {
+  /**
+   * Enables `exactOptionalPropertyTypes` in the isolated consumer `tsconfig.json`.
+   * Defaults to `true`; `@mastra/core@1.0.0`'s own `Tool` class is incompatible
+   * with its own `ToolsInput` under `exactOptionalPropertyTypes: true`.
+   */
+  readonly exactOptionalPropertyTypes?: boolean | undefined;
+}
+
 /** Narrowing guard for non-null, non-array plain objects. */
-export function isRecord(value: unknown): value is Record<string, unknown> {
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -196,6 +219,168 @@ function linkDirectory(target: string, linkPath: string): void {
   symlinkSync(target, linkPath, DIR_SYMLINK_TYPE);
 }
 
+interface TscDiagnostic {
+  readonly file: string | undefined;
+  readonly lines: string[];
+}
+
+function parseTscDiagnostics(output: string): {
+  readonly diagnostics: readonly TscDiagnostic[];
+  readonly unexpectedLines: readonly string[];
+} {
+  const diagnostics: TscDiagnostic[] = [];
+  const unexpectedLines: string[] = [];
+  let current: TscDiagnostic | undefined;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) {
+      current = undefined;
+      continue;
+    }
+    const fileMatch = FILE_DIAGNOSTIC_RE.exec(rawLine);
+    if (fileMatch?.[1] !== undefined) {
+      current = { file: fileMatch[1], lines: [rawLine] };
+      diagnostics.push(current);
+      continue;
+    }
+    if (GLOBAL_DIAGNOSTIC_RE.test(rawLine)) {
+      current = { file: undefined, lines: [rawLine] };
+      diagnostics.push(current);
+      continue;
+    }
+    if (/^\s+/.test(rawLine) && current !== undefined) {
+      current.lines.push(rawLine);
+      continue;
+    }
+    current = undefined;
+    unexpectedLines.push(rawLine);
+  }
+
+  return { diagnostics, unexpectedLines };
+}
+
+function isOwnedDiagnosticFile(
+  rawPath: string,
+  projectDir: string,
+  realProjectDir: string,
+): boolean {
+  const normalized = rawPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (normalized === "consumer.ts" || normalized.startsWith("node_modules/@goodfetch/")) {
+    return true;
+  }
+  const absFromProject = resolve(projectDir, rawPath);
+  const consumerAbs = resolve(projectDir, "consumer.ts");
+  const ownedPrefix = `${resolve(projectDir, "node_modules", "@goodfetch")}${sep}`;
+  if (absFromProject === consumerAbs || absFromProject.startsWith(ownedPrefix)) {
+    return true;
+  }
+  const realConsumerAbs = resolve(realProjectDir, "consumer.ts");
+  const realOwnedPrefix = `${resolve(realProjectDir, "node_modules", "@goodfetch")}${sep}`;
+  return absFromProject === realConsumerAbs || absFromProject.startsWith(realOwnedPrefix);
+}
+
+/**
+ * Type-checks the isolated consumer project with `--skipLibCheck false` so
+ * broken `@goodfetch/*` `.d.ts` declarations (e.g. `TS2305` missing peer
+ * exports or `TS2707` invalid peer generic arity) are never silently collapsed
+ * to `any`, while ignoring diagnostics that originate solely inside external
+ * third-party peer `.d.ts` files.
+ */
+function verifyOwnedDeclarations(projectDir: string, tsconfigPath: string): void {
+  const args = [
+    "-p",
+    tsconfigPath,
+    "--noEmit",
+    "true",
+    "--skipLibCheck",
+    "false",
+    "--pretty",
+    "false",
+  ];
+  const result = spawnSync(process.execPath, [TSC_SCRIPT, ...args], {
+    cwd: projectDir,
+    encoding: "utf8",
+    maxBuffer: OWN_DECLARATION_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  if (result.error !== undefined) {
+    throw new Error(`tsc ${args.join(" ")} failed to execute`, { cause: result.error });
+  }
+  if (result.signal !== null) {
+    throw new Error(`tsc ${args.join(" ")} terminated by signal ${result.signal}`);
+  }
+  if (result.status === 0) {
+    return;
+  }
+
+  const combined = [result.stdout.trim(), result.stderr.trim()]
+    .filter((part) => part.length > 0)
+    .join("\n");
+  const { diagnostics, unexpectedLines } = parseTscDiagnostics(combined);
+  const realProjectDir = realpathSync(projectDir);
+  const owned = diagnostics.filter(
+    (diag) =>
+      diag.file === undefined || isOwnedDiagnosticFile(diag.file, projectDir, realProjectDir),
+  );
+
+  if (owned.length > 0) {
+    const formatted = owned.map((diag) => diag.lines.join("\n")).join("\n");
+    throw new Error(
+      `tsc ${args.join(" ")} found diagnostics in consumer or @goodfetch/* declarations:\n${formatted}`,
+    );
+  }
+
+  if (diagnostics.length === 0 || unexpectedLines.length > 0) {
+    const detail = unexpectedLines.length > 0 ? unexpectedLines.join("\n") : combined;
+    throw new Error(
+      `tsc ${args.join(" ")} exited with status ${String(result.status)} without parseable third-party diagnostics:\n${detail}`,
+    );
+  }
+}
+
+/**
+ * Writes `tsconfig.json` for an isolated lowest-peer consumer project,
+ * compiles `consumer.ts`, and verifies that neither `consumer.ts` nor any
+ * staged `node_modules/@goodfetch/**` declaration file produces diagnostics
+ * under `--skipLibCheck false`.
+ */
+export function compileIsolatedConsumer(
+  projectDir: string,
+  options?: CompileIsolatedConsumerOptions,
+): void {
+  const tsconfigPath = join(projectDir, "tsconfig.json");
+  writeFileSync(
+    tsconfigPath,
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: "es2024",
+          lib: ["es2024", "dom"],
+          module: "nodenext",
+          moduleResolution: "nodenext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: options?.exactOptionalPropertyTypes ?? true,
+          verbatimModuleSyntax: true,
+          erasableSyntaxOnly: true,
+          noEmit: false,
+          outDir: "out",
+          skipLibCheck: true,
+          types: ["node"],
+        },
+        include: ["consumer.ts"],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  runTsc(["-p", tsconfigPath], projectDir);
+  verifyOwnedDeclarations(projectDir, tsconfigPath);
+}
+
 /**
  * Emits the adapter's `.d.ts` + `.js` and its `@goodfetch/*` SDK dependencies
  * into a temporary directory outside the workspace, links only the pinned
@@ -236,37 +421,13 @@ export function runIsolatedLowestPeerConsumer(
       JSON.stringify({ name: "lowest-peer-consumer", private: true, type: "module" }, null, 2),
       "utf8",
     );
-    writeFileSync(
-      join(tempDir, "tsconfig.json"),
-      JSON.stringify(
-        {
-          compilerOptions: {
-            target: "es2024",
-            lib: ["es2024", "dom"],
-            module: "nodenext",
-            moduleResolution: "nodenext",
-            strict: true,
-            noUncheckedIndexedAccess: true,
-            exactOptionalPropertyTypes: spec.exactOptionalPropertyTypes ?? true,
-            verbatimModuleSyntax: true,
-            erasableSyntaxOnly: true,
-            noEmit: false,
-            outDir: "out",
-            skipLibCheck: true,
-            types: ["node"],
-          },
-          include: ["consumer.ts"],
-        },
-        null,
-        2,
-      ),
-      "utf8",
-    );
 
     const consumerTsPath = join(tempDir, "consumer.ts");
     writeFileSync(consumerTsPath, spec.consumerSource, "utf8");
 
-    runTsc(["-p", join(tempDir, "tsconfig.json")], tempDir);
+    compileIsolatedConsumer(tempDir, {
+      exactOptionalPropertyTypes: spec.exactOptionalPropertyTypes,
+    });
 
     const adapterRequire = createRequire(adapterEntryJs);
     const consumerEntryJs = join(tempDir, "out", "consumer.js");

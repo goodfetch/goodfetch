@@ -314,7 +314,7 @@ mod tests {
     ) {
         let mut columns = Columns::new(Nested::Json);
         for _ in 0..records {
-            columns.see("{}");
+            columns.see("{}").unwrap();
         }
 
         let fitted = fits(&columns);

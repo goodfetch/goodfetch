@@ -11,9 +11,9 @@ use super::super::subblock_exec::{
     L2Plan, SubblockSession, is_unowned_sentinel, materialize_filter_invocations, non_rust_kind,
     subblock_suite_for,
 };
-use super::non_rust::{NonRustL1Record, NonRustL2Acc, NonRustSubExecutor};
+use super::non_rust::{NonRustL1Record, NonRustL2Acc, NonRustSubExecutor, NonRustUnitIo};
 use super::process::{interrupted_result, resolve_existing_xml};
-use super::suite::RanNonRustUnit;
+use super::suite::{L2SubblockKeys, RanNonRustUnit};
 use crate::output;
 use crate::runners::Runner;
 
@@ -290,15 +290,22 @@ impl NonRustSubExecutor {
         &self,
         runner: Runner,
         pkg_opt: Option<&str>,
-        (spec, jkey, content_key): (
-            &super::super::subblock_key::SubblockSpec,
-            &super::super::journal::JournalKey,
-            &super::super::subblock_key::ContentKey,
-        ),
+        keys: L2SubblockKeys<'_>,
         invocations: &[Vec<(String, String)>],
         base_env: &[(String, String)],
-        (label, log_path, junit_abs, prefix): (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
     ) -> Result<Option<i32>, FatalGateError> {
+        let L2SubblockKeys {
+            spec,
+            jkey,
+            content_key,
+        } = keys;
+        let NonRustUnitIo {
+            label,
+            log_path,
+            junit_abs,
+            prefix,
+        } = io;
         let jrunner = JournalRunner::from(runner);
         let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
         let suite_arg = if self.step_name == "t2-suite" {
@@ -383,9 +390,14 @@ impl NonRustSubExecutor {
         pkg_opt: Option<&str>,
         plan: &super::super::subblock_exec::L2ResumePlan,
         base_env: &[(String, String)],
-        io: (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
-        let (label, log_path, junit_abs, prefix) = io;
+        let NonRustUnitIo {
+            label,
+            log_path,
+            junit_abs,
+            prefix,
+        } = io;
         let jrunner = JournalRunner::from(runner);
         let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
         let pkg_slug = pkg_opt.unwrap_or("unowned").replace('/', "_");
@@ -414,7 +426,11 @@ impl NonRustSubExecutor {
         let Some(batch_failed) = self.run_non_rust_l2_batches(
             runner,
             pkg_opt,
-            (&plan.spec, &plan.jkey, &plan.content_key),
+            L2SubblockKeys {
+                spec: &plan.spec,
+                jkey: &plan.jkey,
+                content_key: &plan.content_key,
+            },
             &invocations,
             base_env,
             io,
@@ -565,7 +581,12 @@ impl NonRustSubExecutor {
                         pkg_opt.as_deref(),
                         &plan,
                         &base_env,
-                        (label, log_path, junit_abs, prefix),
+                        NonRustUnitIo {
+                            label,
+                            log_path,
+                            junit_abs,
+                            prefix,
+                        },
                     )?
                     else {
                         return Ok(Some(interrupted_result(
@@ -586,7 +607,12 @@ impl NonRustSubExecutor {
                 runner,
                 &fresh_pkgs,
                 &base_env,
-                (label, log_path, junit_abs, prefix),
+                NonRustUnitIo {
+                    label,
+                    log_path,
+                    junit_abs,
+                    prefix,
+                },
             )?
             else {
                 return Ok(Some(interrupted_result(

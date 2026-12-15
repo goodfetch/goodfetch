@@ -22,6 +22,14 @@ struct DoctestL2Plan {
     remaining_count: usize,
     filter_plan: super::super::journal::ResumeFilterPlan,
 }
+
+#[derive(Clone, Copy)]
+struct DoctestL2Context<'a> {
+    step_name: &'a str,
+    suite: super::super::subblock_key::SubblockSuite,
+    nextest_profile: &'a str,
+    base_env: &'a [(&'a str, &'a str)],
+}
 fn clean_rustdoc_siblings(
     crates: Vec<String>,
     log_text: &str,
@@ -90,25 +98,26 @@ impl ProcessStepExecutor {
         }
         (fresh, resumed)
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "running a resumed rustdoc crate needs step coordinates, crate name, filter plan, base env, and shared state"
-    )]
     fn run_resumed_doctest_crate(
         &self,
-        step_name: &str,
-        suite: super::super::subblock_key::SubblockSuite,
-        nextest_profile: &str,
-        krate: &str,
-        (passed_count, remaining_count, filter_plan): (
-            usize,
-            usize,
-            &super::super::journal::ResumeFilterPlan,
-        ),
-        base_env: &[(&str, &str)],
+        ctx: DoctestL2Context<'_>,
+        plan: &DoctestL2Plan,
         state: &mut ChunkedSuiteState,
         l1_state: &mut SuiteL1State,
     ) -> Result<bool, FatalGateError> {
+        let DoctestL2Context {
+            step_name,
+            suite,
+            nextest_profile,
+            base_env,
+        } = ctx;
+        let DoctestL2Plan {
+            krate,
+            passed_count,
+            remaining_count,
+            filter_plan,
+        } = plan;
+        let krate = krate.as_str();
         let target = self.root.join("target");
         self.emit_line(
             None,
@@ -147,22 +156,11 @@ impl ProcessStepExecutor {
             )?;
             let interrupted = self.interrupted();
             let log_text = std::fs::read_to_string(&doc_log).unwrap_or_default();
-            if !log_text.is_empty()
-                && let Ok(guard) = self.subblock.lock()
-                && let Some(session) = guard.as_ref()
-                && let Ok(Some(rep)) = session.record_rustdoc_journal_from_log(
-                    step_name,
-                    suite,
-                    nextest_profile,
-                    krate,
-                    &log_text,
-                    doc_status,
-                    interrupted,
-                    SubblockSession::current_unix_secs(),
-                )
+            if let Some((rep_earliest, rep_l1_allowed)) =
+                self.record_resumed_rustdoc_journal(ctx, krate, &log_text, doc_status, interrupted)
             {
-                earliest_at = Some(earliest_at.map_or(rep.earliest_at, |t| t.min(rep.earliest_at)));
-                if !rep.l1_promotion_allowed {
+                earliest_at = Some(earliest_at.map_or(rep_earliest, |t| t.min(rep_earliest)));
+                if !rep_l1_allowed {
                     l1_allowed = false;
                 }
             }
@@ -202,6 +200,33 @@ impl ProcessStepExecutor {
             }
         }
         Ok(true)
+    }
+    fn record_resumed_rustdoc_journal(
+        &self,
+        ctx: DoctestL2Context<'_>,
+        krate: &str,
+        log_text: &str,
+        doc_status: i32,
+        interrupted: bool,
+    ) -> Option<(u64, bool)> {
+        if log_text.is_empty() {
+            return None;
+        }
+        let guard = self.subblock.lock().ok()?;
+        let session = guard.as_ref()?;
+        let rep = session
+            .record_rustdoc_journal_from_log(
+                ctx.step_name,
+                ctx.suite,
+                ctx.nextest_profile,
+                krate,
+                log_text,
+                doc_status,
+                interrupted,
+                SubblockSession::current_unix_secs(),
+            )
+            .ok()??;
+        Some((rep.earliest_at, rep.l1_promotion_allowed))
     }
     #[expect(
         clippy::too_many_arguments,
@@ -339,20 +364,17 @@ impl ProcessStepExecutor {
 
         let (mut fresh_crates, resumed_plans) =
             self.plan_doctests_l2(step_name, suite, nextest_profile, doctest_crates, l1_state);
+        let ctx = DoctestL2Context {
+            step_name,
+            suite,
+            nextest_profile,
+            base_env: &base_env,
+        };
         for plan in resumed_plans {
             if self.interrupted() || state.halt_kind.is_halted() {
                 break;
             }
-            if !self.run_resumed_doctest_crate(
-                step_name,
-                suite,
-                nextest_profile,
-                &plan.krate,
-                (plan.passed_count, plan.remaining_count, &plan.filter_plan),
-                &base_env,
-                state,
-                l1_state,
-            )? {
+            if !self.run_resumed_doctest_crate(ctx, &plan, state, l1_state)? {
                 fresh_crates.push(plan.krate);
             }
         }

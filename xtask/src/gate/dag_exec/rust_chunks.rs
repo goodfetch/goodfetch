@@ -15,8 +15,23 @@ use super::ProcessStepExecutor;
 use super::args::{ChunkedPaths, build_rust_chunk_env};
 use super::evidence::ratchet_to_record_status;
 use super::process::{resolve_existing_xml, try_reserve_retry_budget};
-use super::suite::{ChunkedSuiteState, RanNextestChunk, SuiteL1State};
+use super::suite::{
+    ChunkedSuiteState, L2SubblockKeys, RanNextestChunk, RustChunkFlags, SuiteL1State,
+};
 use crate::output;
+
+#[derive(Clone, Copy)]
+struct RustChunkIdentity<'a> {
+    label: &'a str,
+    ev_dir: &'a str,
+    log: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+struct RustChunkErrors {
+    compile_error: bool,
+    manifest_missing: bool,
+}
 
 impl ProcessStepExecutor {
     #[expect(
@@ -220,16 +235,13 @@ impl ProcessStepExecutor {
             Some(&junit_abs),
         );
         if self.interrupted() {
-            if let Some(ref xml_path) = journal_xml {
-                self.record_nextest_chunk_journal_attempt(
-                    step_name,
-                    &chunk_crates,
-                    xml_path,
-                    chunk_status,
-                    true,
-                    refs_file.as_deref(),
-                );
-            }
+            self.record_interrupted_rust_chunk(
+                step_name,
+                &chunk_crates,
+                journal_xml.as_deref(),
+                chunk_status,
+                refs_file.as_deref(),
+            );
             return Ok(());
         }
         let (chunk_compile_error, chunk_manifest_missing) = self.inspect_rust_chunk_artifacts(
@@ -241,33 +253,74 @@ impl ProcessStepExecutor {
             paths,
             state,
         );
-        if !self.check_worktree_clean(&format!("{step_name} {chunk_label}")) {
-            if chunk_status != 0 && state.raw_overall == 0 {
-                state.raw_overall = chunk_status;
-            }
-            if state.overall == 0 {
-                state.overall = if chunk_status == 0 { 1 } else { chunk_status };
-            }
-            state.halt_kind = HaltKind::DirtyWorktree;
-            state.breaker_reason = self.is_dirty_halted();
+        if !self.check_rust_chunk_worktree_clean(step_name, &chunk_label, chunk_status, state) {
             return Ok(());
         }
         self.finish_rust_chunk_with_optional_retry(
             step_name,
             suite_name,
             junit_rel,
-            (&chunk_label, &chunk_ev_dir, &chunk_log),
+            RustChunkIdentity {
+                label: &chunk_label,
+                ev_dir: &chunk_ev_dir,
+                log: &chunk_log,
+            },
             &chunk_crates,
             chunk_status,
-            (chunk_compile_error, chunk_manifest_missing),
+            RustChunkErrors {
+                compile_error: chunk_compile_error,
+                manifest_missing: chunk_manifest_missing,
+            },
             journal_xml.as_deref(),
             refs_file,
-            (chunked_rust, capture_insta_refs),
+            RustChunkFlags {
+                chunked_rust,
+                capture_insta_refs,
+            },
             extra_env,
             paths,
             state,
             l1_state,
         )
+    }
+    fn record_interrupted_rust_chunk(
+        &self,
+        step_name: &str,
+        chunk_crates: &[String],
+        journal_xml: Option<&Path>,
+        chunk_status: i32,
+        refs_file: Option<&Path>,
+    ) {
+        if let Some(xml_path) = journal_xml {
+            self.record_nextest_chunk_journal_attempt(
+                step_name,
+                chunk_crates,
+                xml_path,
+                chunk_status,
+                true,
+                refs_file,
+            );
+        }
+    }
+    fn check_rust_chunk_worktree_clean(
+        &self,
+        step_name: &str,
+        chunk_label: &str,
+        chunk_status: i32,
+        state: &mut ChunkedSuiteState,
+    ) -> bool {
+        if self.check_worktree_clean(&format!("{step_name} {chunk_label}")) {
+            return true;
+        }
+        if chunk_status != 0 && state.raw_overall == 0 {
+            state.raw_overall = chunk_status;
+        }
+        if state.overall == 0 {
+            state.overall = if chunk_status == 0 { 1 } else { chunk_status };
+        }
+        state.halt_kind = HaltKind::DirtyWorktree;
+        state.breaker_reason = self.is_dirty_halted();
+        false
     }
     #[expect(
         clippy::too_many_arguments,
@@ -278,18 +331,31 @@ impl ProcessStepExecutor {
         step_name: &str,
         suite_name: &str,
         junit_rel: &str,
-        (chunk_label, chunk_ev_dir, chunk_log): (&str, &str, &Path),
+        chunk: RustChunkIdentity<'_>,
         chunk_crates: &[String],
         chunk_status: i32,
-        (chunk_compile_error, chunk_manifest_missing): (bool, bool),
+        errors: RustChunkErrors,
         journal_xml: Option<&Path>,
         refs_file: Option<PathBuf>,
-        (chunked_rust, capture_insta_refs): (bool, bool),
+        flags: RustChunkFlags,
         extra_env: &[(&str, &str)],
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
         l1_state: &mut SuiteL1State,
     ) -> Result<(), FatalGateError> {
+        let RustChunkIdentity {
+            label: chunk_label,
+            ev_dir: chunk_ev_dir,
+            log: chunk_log,
+        } = chunk;
+        let RustChunkErrors {
+            compile_error: chunk_compile_error,
+            manifest_missing: chunk_manifest_missing,
+        } = errors;
+        let RustChunkFlags {
+            chunked_rust,
+            capture_insta_refs,
+        } = flags;
         self.record_chunk_l1_and_l2(
             step_name,
             chunk_crates,
@@ -393,9 +459,16 @@ impl ProcessStepExecutor {
             suite_name,
             junit_rel,
             krate,
-            (&retry_plan.spec, &retry_plan.jkey, &retry_plan.content_key),
+            L2SubblockKeys {
+                spec: &retry_plan.spec,
+                jkey: &retry_plan.jkey,
+                content_key: &retry_plan.content_key,
+            },
             &retry_invocations,
-            (chunked_rust, capture_insta_refs),
+            RustChunkFlags {
+                chunked_rust,
+                capture_insta_refs,
+            },
             extra_env,
             log_path,
             paths,
@@ -632,9 +705,16 @@ impl ProcessStepExecutor {
             suite_name,
             junit_rel,
             krate,
-            (&plan.spec, &plan.jkey, &plan.content_key),
+            L2SubblockKeys {
+                spec: &plan.spec,
+                jkey: &plan.jkey,
+                content_key: &plan.content_key,
+            },
             &invocations,
-            (chunked_rust, capture_insta_refs),
+            RustChunkFlags {
+                chunked_rust,
+                capture_insta_refs,
+            },
             extra_env,
             &retry_log,
             paths,

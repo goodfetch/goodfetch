@@ -1407,32 +1407,55 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         newly_measured_base,
         newly_measured_head,
         newly_measured_ref,
-        ref_aux.0.as_deref(),
-        ref_aux.1.as_deref(),
+        ref_aux.size.as_deref(),
+        ref_aux.protocol.as_deref(),
     )?;
     let head_base_aux = measure_head_base_aux_reports(root, &tree, &out, options.size_limit)?;
     copy_reports(root)?;
     remove_reference_tree(root)?;
     Ok(build_reports(
         root,
-        (&base_report, &head_report, reference_report.as_deref()),
+        GungraunReportPaths {
+            base: &base_report,
+            head: &head_report,
+            reference: reference_report.as_deref(),
+        },
         admission.as_deref(),
         head_base_aux,
         ref_aux,
     ))
 }
 
+#[derive(Clone, Copy)]
+struct GungraunReportPaths<'a> {
+    base: &'a Path,
+    head: &'a Path,
+    reference: Option<&'a Path>,
+}
+
+struct ReferenceAuxReports {
+    size: Option<PathBuf>,
+    protocol: Option<PathBuf>,
+}
+
 fn build_reports(
     root: &Path,
-    gungraun_paths: (&Path, &Path, Option<&Path>),
+    gungraun_paths: GungraunReportPaths<'_>,
     admission: Option<&Path>,
     head_base_aux: AuxReports,
-    ref_aux: (Option<PathBuf>, Option<PathBuf>),
+    ref_aux: ReferenceAuxReports,
 ) -> Reports {
     let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
-    let (base, head, reference) = gungraun_paths;
+    let GungraunReportPaths {
+        base,
+        head,
+        reference,
+    } = gungraun_paths;
     let (size_base, size_head, protocol_base, protocol_head) = head_base_aux;
-    let (size_reference, protocol_reference) = ref_aux;
+    let ReferenceAuxReports {
+        size: size_reference,
+        protocol: protocol_reference,
+    } = ref_aux;
     Reports {
         base: relative(base),
         head: relative(head),
@@ -1899,7 +1922,7 @@ fn resolve_reference_aux_reports(
     plan: &Plan,
     cached_entry: Option<&CacheEntry>,
     size_limit: BundleRunner,
-) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+) -> Result<ReferenceAuxReports> {
     if let Some(entry) = cached_entry {
         let size_ref = entry
             .size_json
@@ -1919,10 +1942,16 @@ fn resolve_reference_aux_reports(
                 Ok(path)
             })
             .transpose()?;
-        return Ok((size_ref, protocol_ref));
+        return Ok(ReferenceAuxReports {
+            size: size_ref,
+            protocol: protocol_ref,
+        });
     }
     if plan.reference.is_none() {
-        return Ok((None, None));
+        return Ok(ReferenceAuxReports {
+            size: None,
+            protocol: None,
+        });
     }
     let ref_tree = reference_tree(root);
     let size_ref =
@@ -1943,7 +1972,10 @@ fn resolve_reference_aux_reports(
     } else {
         None
     };
-    Ok((size_ref, protocol_ref))
+    Ok(ReferenceAuxReports {
+        size: size_ref,
+        protocol: protocol_ref,
+    })
 }
 
 #[expect(

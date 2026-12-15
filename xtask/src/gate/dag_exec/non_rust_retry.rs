@@ -9,8 +9,9 @@ use super::super::subblock_exec::{
     IsolatedRetryPlan, materialize_filter_invocations, stage_single_runner_evidence_with_status,
     subblock_suite_for,
 };
-use super::non_rust::{NonRustL1Record, NonRustL2Acc, NonRustSubExecutor};
+use super::non_rust::{NonRustL1Record, NonRustL2Acc, NonRustSubExecutor, NonRustUnitIo};
 use super::process::{interrupted_result, try_reserve_retry_budget};
+use super::suite::L2SubblockKeys;
 use crate::output;
 use crate::runners::Runner;
 
@@ -21,7 +22,7 @@ impl NonRustSubExecutor {
         pkg_opt: Option<&str>,
         plan: &super::super::subblock_exec::L2ResumePlan,
         base_env: &[(String, String)],
-        io: (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
         current_rc: i32,
     ) -> Result<Option<(i32, bool)>, FatalGateError> {
         if self.step_name != "t2-suite" || current_rc == 0 || self.parent.interrupted() {
@@ -62,7 +63,11 @@ impl NonRustSubExecutor {
         let Some(retry_rc) = self.run_non_rust_l2_batches(
             runner,
             pkg_opt,
-            (&retry_plan.spec, &retry_plan.jkey, &retry_plan.content_key),
+            L2SubblockKeys {
+                spec: &retry_plan.spec,
+                jkey: &retry_plan.jkey,
+                content_key: &retry_plan.content_key,
+            },
             &retry_invocations,
             base_env,
             io,
@@ -140,7 +145,7 @@ impl NonRustSubExecutor {
         ev_dir: &str,
         xml_path: &Path,
         base_env: &[(String, String)],
-        io: (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
         elapsed: u64,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
         if self.step_name != "t2-suite"
@@ -157,7 +162,7 @@ impl NonRustSubExecutor {
             Ok(manifest) if manifest.non_test_failures.is_empty() => {}
             _ => return Ok(None),
         }
-        let (label, log_path, junit_abs, prefix) = io;
+        let log_path = io.log_path;
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
         let filter_root = self.parent.root.join("target/t2-l2-filters");
         let retried_snapshot = self
@@ -203,13 +208,7 @@ impl NonRustSubExecutor {
         let _ = std::fs::remove_dir_all(self.parent.root.join(ev_dir));
 
         let mut acc = NonRustL2Acc::default();
-        self.stage_non_rust_retry_siblings(
-            request,
-            runner,
-            &retry_plan.siblings,
-            (label, log_path, junit_abs),
-            &mut acc,
-        )?;
+        self.stage_non_rust_retry_siblings(request, runner, &retry_plan.siblings, io, &mut acc)?;
         for (pkg_opt, plan) in &retry_plan.retries {
             let Some(unit_res) = self.run_one_isolated_non_rust_retry(
                 request,
@@ -218,7 +217,7 @@ impl NonRustSubExecutor {
                 plan,
                 &filter_root,
                 base_env,
-                (label, log_path, junit_abs, prefix),
+                io,
             )?
             else {
                 return Ok(Some(interrupted_result(143, elapsed, Some(log_path), true)));
@@ -237,9 +236,15 @@ impl NonRustSubExecutor {
         request: &StepExecutionRequest,
         runner: Runner,
         siblings: &[super::super::subblock_exec::SiblingPackageEvidence],
-        (label, log_path, junit_abs): (&str, &Path, Option<&Path>),
+        io: NonRustUnitIo<'_>,
         acc: &mut NonRustL2Acc,
     ) -> Result<(), FatalGateError> {
+        let NonRustUnitIo {
+            label,
+            log_path,
+            junit_abs,
+            ..
+        } = io;
         for sibling in siblings {
             let pkg_slug = sibling
                 .package
@@ -311,8 +316,14 @@ impl NonRustSubExecutor {
         plan: &IsolatedRetryPlan,
         filter_root: &Path,
         base_env: &[(String, String)],
-        (label, log_path, junit_abs, prefix): (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
+        let NonRustUnitIo {
+            label,
+            log_path,
+            junit_abs,
+            ..
+        } = io;
         let jrunner = JournalRunner::from(runner);
         let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
         self.mark_retried(runner, pkg_opt);
@@ -336,10 +347,14 @@ impl NonRustSubExecutor {
         let Some(retry_rc) = self.run_non_rust_l2_batches(
             runner,
             pkg_opt,
-            (&plan.spec, &plan.jkey, &plan.content_key),
+            L2SubblockKeys {
+                spec: &plan.spec,
+                jkey: &plan.jkey,
+                content_key: &plan.content_key,
+            },
             &invocations,
             base_env,
-            (label, log_path, junit_abs, prefix),
+            io,
         )?
         else {
             return Ok(None);
@@ -402,7 +417,7 @@ impl NonRustSubExecutor {
         raw_status: i32,
         ev_dir: Option<&str>,
         xml_src: Option<&Path>,
-        io: (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
         elapsed: u64,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
         if self.step_name != "t2-suite" || raw_status == 0 {

@@ -433,8 +433,9 @@ struct CrawlRegistry {
     report_limits: BTreeMap<RunId, ReportLimit>,
     /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
     by_partition_run: BTreeMap<RunId, (RunId, u32)>,
-    /// Old routers can still refuse links after a replacement starts.
-    refused_links: forwarder::Refusals,
+    /// Old routers can still refuse links and a replacement can inherit
+    /// a worker failure the local writer could not commit.
+    forwarding_sources: forwarder::ForwardingSources,
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
     prepared: BTreeMap<RunId, PreparedEntry>,

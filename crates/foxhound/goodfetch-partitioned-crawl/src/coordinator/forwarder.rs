@@ -267,25 +267,33 @@ struct ForwarderHandleState {
     overflow_inbox: VecDeque<ForwardedItem>,
 }
 
-/// One total and one publisher per source. Only live routers, workers and
-/// their reports keep a total alive. Prune dead entries at each attachment.
+/// Only live routers, workers and their reports keep a source alive.
+/// Prune dead entries at each attachment.
 #[derive(Default)]
-pub(super) struct Refusals {
-    by_source: BTreeMap<(RunId, u32, RunId), Weak<Mutex<RejectedLinks>>>,
+pub(super) struct ForwardingSources {
+    by_source: BTreeMap<(RunId, u32, RunId), Weak<Mutex<SourceEvidence>>>,
 }
 
-/// Links refused after admission closed. The worker never held them, so they
-/// are counted apart from its own outcome.
 #[derive(Debug)]
-struct RejectedLinks {
+struct SourceEvidence {
+    /// Links refused after admission closed, apart from the worker outcome.
     count: usize,
     domains: ReportDomains,
     /// One task reports the running total, so the Lead, which keeps the
     /// latest report, never ends on an older one.
     publishing: bool,
+    /// At most one typed failure needs another local commit. Only the
+    /// worker owning the outbox may replace this pair.
+    uncommitted: Option<WorkerFailure>,
 }
 
-impl RejectedLinks {
+#[derive(Clone, Debug)]
+struct WorkerFailure {
+    record: ForwardingIncompleteRecord,
+    settlement: ForwardingSettlement,
+}
+
+impl SourceEvidence {
     fn for_source(
         state: &State,
         crawl: &RunId,
@@ -294,7 +302,7 @@ impl RejectedLinks {
         bytes: u64,
     ) -> Arc<Mutex<Self>> {
         let mut registry = state.registry.write();
-        let sources = &mut registry.refused_links.by_source;
+        let sources = &mut registry.forwarding_sources.by_source;
         sources.retain(|_, links| links.strong_count() > 0);
         let key = (crawl.clone(), partition, run.clone());
         if let Some(links) = sources.get(&key).and_then(Weak::upgrade) {
@@ -311,6 +319,7 @@ impl RejectedLinks {
             count: 0,
             domains: ReportDomains::new(bytes),
             publishing: false,
+            uncommitted: None,
         };
         if let Some(record) = registry.known.get(crawl)
             && let Some(previous) = record.incomplete_forwards.iter().find(|entry| {
@@ -325,7 +334,7 @@ impl RejectedLinks {
         }
         let links = Arc::new(Mutex::new(total));
         registry
-            .refused_links
+            .forwarding_sources
             .by_source
             .insert(key, Arc::downgrade(&links));
         links
@@ -365,7 +374,7 @@ pub(super) struct ForwarderHandle {
     source_partition: u32,
     source_run_id: RunId,
     report_domain_bytes: u64,
-    rejected: Arc<Mutex<RejectedLinks>>,
+    source: Arc<Mutex<SourceEvidence>>,
     late_reporter: LateReporter,
 }
 
@@ -406,7 +415,7 @@ impl ForwarderHandle {
     ) -> (Arc<Self>, watch::Receiver<ForwarderStop>) {
         let (stop_tx, stop_rx) = watch::channel(ForwarderStop::Running);
         let (exit_tx, _exit_rx) = watch::channel(false);
-        let rejected = RejectedLinks::for_source(
+        let source = SourceEvidence::for_source(
             state,
             &crawl_id,
             source_partition,
@@ -423,7 +432,7 @@ impl ForwarderHandle {
                 source_partition,
                 source_run_id,
                 report_domain_bytes,
-                rejected,
+                source,
                 late_reporter: LateReporter {
                     runtime: tokio::runtime::Handle::current(),
                     starter,
@@ -454,7 +463,20 @@ impl ForwarderHandle {
     pub(super) fn status(&self) -> ForwardStatusResponse {
         let guard = self.state.lock();
         let pending = u64::try_from(self.pending(&guard)).unwrap_or(u64::MAX);
-        let mut refused = self.rejected_record(&self.rejected.lock());
+        let source = self.source.lock();
+        let mut refused = self.rejected_record(&source);
+        if pending == 0
+            && guard.failure.is_none()
+            && guard.settlement.is_none()
+            && let Some(failure) = &source.uncommitted
+        {
+            return ForwardStatusResponse {
+                pending,
+                incomplete: Some(failure.record.clone()),
+                settlement: Some(failure.settlement.clone()),
+                refused,
+            };
+        }
         let incomplete = match &guard.failure {
             Some(ForwarderFailure::Overflow { domains, .. }) => {
                 Some(self.overflow_error(guard.queued_items, domains.clone()))
@@ -516,7 +538,7 @@ impl ForwarderHandle {
         }
     }
 
-    fn rejected_record(&self, rejected: &RejectedLinks) -> Option<ForwardingIncompleteRecord> {
+    fn rejected_record(&self, rejected: &SourceEvidence) -> Option<ForwardingIncompleteRecord> {
         let count = rejected.count;
         (count > 0).then(|| {
             self.build_incomplete_record(
@@ -531,7 +553,7 @@ impl ForwarderHandle {
     /// Counts `items` as refused. Returns whether the caller has to start the
     /// task that reports the total: a running one picks the new total up.
     fn note_rejected(&self, items: &[ForwardedItem]) -> bool {
-        let mut rejected = self.rejected.lock();
+        let mut rejected = self.source.lock();
         rejected.count = rejected.count.saturating_add(items.len());
         rejected
             .domains
@@ -541,7 +563,7 @@ impl ForwarderHandle {
 
     /// Stop the publisher only if no new batch arrived during the last attempt.
     fn next_rejected_total(&self, attempted: &mut usize) -> Option<ForwardingIncompleteRecord> {
-        let mut rejected = self.rejected.lock();
+        let mut rejected = self.source.lock();
         if rejected.count == *attempted {
             rejected.publishing = false;
             return None;
@@ -2324,12 +2346,19 @@ impl ForwardingReport<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum LocalCommit {
+    Advanced,
+    Unchanged,
+    Unavailable,
+}
+
 async fn report_terminal(
     crawl_id: &RunId,
     mut peer: Option<&Arc<dyn GroupPeer>>,
     state: Option<&Arc<State>>,
     report: ForwardingReport<'_>,
-) -> bool {
+) -> LocalCommit {
     // A final revision may have no later total to carry it. Retry its
     // idempotent snapshot once, only where the first attempt failed.
     let (entry, settlement) = match report {
@@ -2337,14 +2366,15 @@ async fn report_terminal(
         ForwardingReport::Recovered(record, settlement) => (record, Some(settlement)),
     };
     let mut uncommitted = state;
-    let mut committed = false;
+    let mut committed = LocalCommit::Unavailable;
     for _ in 0..2 {
         if let Some(local) = uncommitted.take() {
             match local
                 .record_forwarding(crawl_id, entry.cloned(), settlement.cloned())
                 .await
             {
-                Ok(advanced) => committed = advanced,
+                Ok(true) => committed = LocalCommit::Advanced,
+                Ok(false) => committed = LocalCommit::Unchanged,
                 Err(error) => {
                     tracing::warn!(%crawl_id, %error, "could not commit forwarding status locally");
                     if error.code() != ProtocolFailure::InvalidParams.name() {
@@ -2355,7 +2385,7 @@ async fn report_terminal(
         }
         // A failure remains useful if only the Lead can record it. A
         // recovery must never outrun its evidence on the source.
-        if matches!(report, ForwardingReport::Recovered(..)) && !committed {
+        if matches!(report, ForwardingReport::Recovered(..)) && committed != LocalCommit::Advanced {
             continue;
         }
         if let Some(lead) = peer.take() {
@@ -2515,17 +2545,47 @@ async fn publish_incomplete(
         reason = %record.reason,
         "Partition link forwarding ended incomplete with structured error"
     );
-    report_terminal(
-        &ctx.target.crawl_id,
-        Some(ctx.peer),
-        Some(ctx.state),
-        ForwardingReport::Incomplete(&record, Some(&settlement)),
-    )
-    .await;
+    WorkerFailure { record, settlement }.publish(ctx).await;
     if reason == ForwardingIncompleteReason::Cancelled {
         DrainOutcome::Cancelled
     } else {
         DrainOutcome::TerminalIncomplete
+    }
+}
+
+impl WorkerFailure {
+    async fn publish(self, ctx: &ForwarderDrainContext<'_>) {
+        let committed = report_terminal(
+            &ctx.target.crawl_id,
+            Some(ctx.peer),
+            Some(ctx.state),
+            ForwardingReport::Incomplete(&self.record, Some(&self.settlement)),
+        )
+        .await;
+        ctx.handle.source.lock().uncommitted =
+            (committed == LocalCommit::Unavailable).then_some(self);
+    }
+
+    async fn retry(ctx: &ForwarderDrainContext<'_>) {
+        let previous = ctx.handle.source.lock().uncommitted.clone();
+        if let Some(mut failure) = previous {
+            let limit = ctx.target.durability.report_domain_bytes;
+            let current = ctx.state.report_limit(&ctx.target.crawl_id);
+            if let Some(bytes) = current {
+                State::trim_diagnostic(
+                    &mut failure.record,
+                    Some(&mut failure.settlement),
+                    bytes.min(limit),
+                );
+            } else {
+                State::trim_failure(
+                    &mut failure.record,
+                    Some(&mut failure.settlement),
+                    &mut DomainBudget::new(limit),
+                );
+            }
+            failure.publish(ctx).await;
+        }
     }
 }
 
@@ -2563,9 +2623,17 @@ fn next_settlement(
             && f.source_partition == next.source_partition
             && f.reason != ForwardingIncompleteReason::ForwarderClosed
     });
-    let Some(previous) = crawl.forwarding_settlements.iter().find(|s| {
+    let committed = crawl.forwarding_settlements.iter().find(|s| {
         s.source_run_id == next.source_run_id && s.source_partition == next.source_partition
-    }) else {
+    });
+    let source = ctx.handle.source.lock();
+    let (previous, prior) = if let Some(failure) = &source.uncommitted
+        && committed.is_none_or(|saved| saved.revision < failure.settlement.revision)
+    {
+        (&failure.settlement, Some(&failure.record))
+    } else if let Some(saved) = committed {
+        (saved, prior)
+    } else {
         // An older peer recorded no distinction between durable rows and
         // lost links. An empty outbox cannot disprove that failure.
         return (next, false);
@@ -2613,17 +2681,19 @@ async fn confirm_recovery(ctx: &ForwarderDrainContext<'_>) {
         next.recovered = true;
         None
     };
-    if !report_terminal(
+    if report_terminal(
         id,
         Some(ctx.peer),
         Some(ctx.state),
         ForwardingReport::Recovered(failure.as_ref(), &next),
     )
     .await
+        != LocalCommit::Advanced
     {
         return;
     }
     let mut guard = ctx.handle.state.lock();
+    ctx.handle.source.lock().uncommitted = None;
     if guard.failure.is_none() {
         guard.failure = failure.map(ForwarderFailure::Recorded);
         guard.settlement = Some(next);
@@ -3140,6 +3210,7 @@ async fn run_forwarder_task(
     };
     let mut rx = rx;
     wait_for_previous_exit(previous_exit).await;
+    WorkerFailure::retry(&task.drain_ctx(&mut stop_rx)).await;
     let mut outbox = ForwardOutbox::new(
         task.target.run_folder.as_deref(),
         task.target.durability,
@@ -5637,6 +5708,117 @@ mod tests {
             },
             |_, _| unreachable!("a report uses the peer extension"),
         ))
+    }
+
+    #[rstest::rstest]
+    #[case::retry(false, 1, 3)]
+    #[case::already_superseded(true, 2, 4)]
+    #[tokio::test]
+    async fn replacements_preserve_the_latest_loss_after_both_writes_fail(
+        #[case] superseded: bool,
+        #[case] revision: u64,
+        #[case] count: u64,
+    ) {
+        use crate::coordinator::handoff_tests::{refuse_forwarding_commit, report_from_store};
+
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let state = &fixture.state;
+        let id = &fixture.original.crawl_id;
+        refuse_forwarding_commit(&fixture.store).await;
+        let reports = Arc::clone(&fixture.reports);
+        let offline: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            |method, _| panic!("unexpected delivery {method}"),
+            move |method, payload| {
+                assert_eq!(method, PEER_REPORT_INCOMPLETE_FORWARD);
+                reports.lock().push(payload.clone());
+                Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "offline",
+                ))
+            },
+            |method, _| panic!("unexpected RPC {method}"),
+        ));
+        let worker = prepare_successor(&env, &owner, state, &offline);
+        let old = Arc::clone(worker.handle());
+        worker.router().forward(forwarded_items(3, "beta.test", 1));
+        old.cancel();
+        worker.spawn(None);
+        owner.wait().await;
+        let before = terminal_status(state, Arc::clone(&old)).await;
+        assert_eq!(before["settlement"]["lost"]["cancelled"], 3);
+        assert_eq!(fixture.reports.lock().len(), 2);
+
+        let first =
+            run_successor(&env, &owner, state, &offline, old.cancel_for_replacement()).await;
+        let retry = terminal_status(state, Arc::clone(&first)).await;
+        assert_eq!(retry, before);
+        assert_eq!(fixture.reports.lock().len(), 4);
+        assert_eq!(
+            crate::store::load_record(&fixture.store, id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&fixture.original)
+        );
+        fixture
+            .store
+            .write(|db| db.execute_batch("DROP TRIGGER refuse_report"))
+            .await
+            .unwrap();
+        state.commit_report_budget(id, 0, None).await.unwrap();
+        if superseded {
+            use goodfetch_engine::PeerExtensionHandler;
+            use goodfetch_protocol::group::LeadEpoch;
+
+            let mut notice = fixture.reports.lock()[0].clone();
+            notice["settlement"]["revision"] = json!(2);
+            notice["settlement"]["lost"]["cancelled"] = json!(4);
+            notice["record"]["undelivered_count"] = json!(4);
+            crate::coordinator::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
+                .handle("part-0".to_owned(), LeadEpoch::new(1), notice)
+                .await
+                .unwrap();
+        }
+
+        let second = run_successor(
+            &env,
+            &owner,
+            state,
+            &fixture.peer,
+            first.cancel_for_replacement(),
+        )
+        .await;
+        let after = terminal_status(state, second).await;
+        assert_eq!(after["settlement"]["revision"], revision);
+        assert_eq!(after["settlement"]["lost"]["cancelled"], count);
+        let notices = fixture.reports.lock().clone();
+        assert_eq!(notices.len(), 5);
+        assert!(!notices[4].to_string().contains("beta.test"));
+        fixture.store_owner.stop().await;
+        let (reader, store) = inline_store(&env);
+        let saved = crate::store::load_record(&store, id)
+            .await
+            .unwrap()
+            .unwrap();
+        reader.stop().await;
+        assert_eq!(saved.incomplete_forwards[0].undelivered_count, count);
+        assert!(saved.incomplete_forwards[0].domains.is_empty());
+        assert!(saved.incomplete_forwards[0].domains_truncated);
+        let replies = Mutex::new([after, json!({"pending":0})].into_iter().cycle());
+        let reply = report_from_store(
+            &env,
+            &saved,
+            move || Ok(replies.lock().next().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            reply["result"]["error"]["details"]["undelivered_count"], count,
+            "{reply}"
+        );
     }
 
     #[tokio::test]

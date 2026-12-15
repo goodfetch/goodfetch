@@ -49,9 +49,7 @@ use goodfetch_sink::{
     Batch, DEFAULT_MAX_BATCH_BYTES, Delivered, DeliveryId, Driver, PauseReason, Primitives as _,
     RunCopy, Sinks, SmtpError, SmtpSink, Status, WebhookConfig, WebhookError, WebhookSink,
 };
-use goodfetch_test_support::{
-    HeaderSource, HostileTables, TestEnv, webhook_signatures, with_the_blocking_pool_held,
-};
+use goodfetch_test_support::{HeaderSource, HeldClock, HostileTables, TestEnv, webhook_signatures};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -941,21 +939,21 @@ async fn deliver_alert(
         keychain: goodfetch_engine::secrets::Keychain::absent(),
     };
     let (network, dialer) = transport::in_memory();
-    let (ledger, held) = with_the_blocking_pool_held(async {
+    HeldClock::run(async {
         let server = engine.run_attached(transport::Network::InMemory(network), deps);
         let client =
             async { drive_sink_end(dialer.connect().await.unwrap(), case, env, &pause).await };
         // The last booked turn is at nine seconds on the held clock.
+        let deadline = clock.now() + INTERVAL * 10;
         let (result, ledger) =
-            tokio::time::timeout(INTERVAL * 10, async { tokio::join!(server, client) })
+            tokio::time::timeout_at(deadline, async { tokio::join!(server, client) })
                 .await
                 .expect("Sink alert delivery did not finish after its reserved turn");
         result.unwrap();
+        assert!(clock.now() < deadline);
         ledger
     })
-    .await;
-    assert!(held);
-    ledger
+    .await
 }
 
 /// Covers: `story:11-270`

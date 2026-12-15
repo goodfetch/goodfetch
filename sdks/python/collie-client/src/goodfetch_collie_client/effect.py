@@ -94,7 +94,12 @@ class EffectReconciled:
 
 @dataclass(frozen=True)
 class EffectSourceUnknown:
-    """A source a newer engine sent that this SDK does not know (ADR 0079)."""
+    """An `effect.open` reply the SDK could not decode.
+
+    A newer engine may send an unknown `answer` (ADR 0079). A known answer
+    may also lack a required field, such as `idempotency_key` for `perform`.
+    In either case, `raw` preserves all the fields the engine sent.
+    """
 
     source: str
     """The `answer` string the engine sent."""

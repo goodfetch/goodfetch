@@ -1,0 +1,56 @@
+"""The scope and thread ownership shared by both Products' bindings."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
+
+from goodfetch_collie_client.portal import PrivateLoop
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Generator
+
+    from goodfetch_collie_client.connection import ClientConnection
+
+
+class _Closeable(Protocol):
+    async def close(self) -> None: ...
+
+
+_Opened = TypeVar("_Opened", bound=_Closeable)
+_Sync = TypeVar("_Sync")
+
+
+class Opening(Generic[_Opened]):
+    """Open on await or entry. Only the context manager owns its result."""
+
+    def __init__(self, opening: Callable[[], Awaitable[_Opened]]) -> None:
+        """Defer opening until the caller chooses how to take ownership."""
+        self._opening = opening
+        self._entered: _Opened | None = None
+
+    def __await__(self) -> Generator[object, None, _Opened]:
+        """Open once for this await."""
+        return self._opening().__await__()
+
+    async def enter(self) -> _Opened:
+        """Keep the opened value until this scope exits."""
+        self._entered = await self._opening()
+        return self._entered
+
+    async def close(self) -> None:
+        """Close the value this scope opened."""
+        if self._entered is not None:
+            await self._entered.close()
+
+
+def open_sync(
+    opening: Callable[[], Awaitable[ClientConnection]],
+    wrap: Callable[[PrivateLoop, ClientConnection], _Sync],
+) -> _Sync:
+    """Open on a private loop and stop it if opening or wrapping fails."""
+    loop = PrivateLoop()
+    try:
+        return wrap(loop, loop.call(opening))
+    except BaseException:
+        loop.stop()
+        raise

@@ -13,7 +13,9 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import os
 import signal
+import subprocess
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
@@ -64,7 +66,12 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound.generated.errors import ClientGoneError
-from goodfetch_foxhound.testing import async_connect_over, connect_over
+from goodfetch_foxhound.testing import (
+    AsyncTestEngine,
+    TestEngine,
+    async_connect_over,
+    connect_over,
+)
 from goodfetch_test_support import (
     Closed,
     Finished,
@@ -76,6 +83,7 @@ from goodfetch_test_support import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from goodfetch_collie_client.secrets import SecretRequest
@@ -176,6 +184,65 @@ async def test_connects_again_after_a_close(way: Way) -> None:
 def public_members(product: type[object]) -> set[str]:
     """The public members a Connection type carries, its own and inherited."""
     return {name for name in dir(product) if not name.startswith("_")}
+
+
+@three_ways
+async def test_test_engine_closes_and_removes_its_home_on_error(
+    way: Way, tmp_path: Path
+) -> None:
+    """A failed test still closes its Scripted connection and removes its home."""
+    home = tmp_path / "engine"
+    home.mkdir()
+    played = play_script("sdk-python/connect/foxhound-accepted.json")
+    error = ValueError()
+
+    def run_sync() -> None:
+        with TestEngine(connect_over(played.transport), str(home)):
+            raise error
+
+    with pytest.raises(ValueError) as raised:
+        if way is Way.SYNC:
+            await anyio.to_thread.run_sync(run_sync)
+        else:
+            connection = await async_connect_over(played.transport)
+            async with AsyncTestEngine(connection, str(home)):
+                raise error
+
+    assert raised.value is error
+    assert played.done() == Finished()
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("way", list(Way), ids=lambda way: way.value)
+def test_test_engine_removes_its_home_if_reading_the_environment_fails(
+    way: Way, tmp_path: Path
+) -> None:
+    """Use a fresh interpreter so only this test has its temporary directory."""
+    script = """
+import configparser, os, sys, tempfile
+import anyio, pytest
+from goodfetch_foxhound.testing import AsyncTestEngine, TestEngine
+
+assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
+config = configparser.ConfigParser()
+config.read_dict({"env": {"GOODFETCH_HOME": "%(missing)s"}})
+
+async def start():
+    await AsyncTestEngine.start(env=config["env"])
+
+with pytest.raises(configparser.InterpolationMissingOptionError):
+    if sys.argv[1] == "sync":
+        TestEngine.start(env=config["env"])
+    else:
+        anyio.run(start, backend=sys.argv[1])
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, way.value],
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        check=True,
+        timeout=30,
+    )
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.covers("story:11-1003")

@@ -21,8 +21,10 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypedDict, TypeVar
 
+import anyio
+import anyio.to_thread
 from pydantic import BaseModel
 
 from goodfetch_collie_client._installed_executables import BROWSERS_PATH_VARIABLE
@@ -31,9 +33,10 @@ from goodfetch_collie_client.generated.errors import RunNotFoundError, ValueInva
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from typing import Self, Unpack
 
+    from goodfetch_collie_client.connection_type import AsyncConnection, Connection
     from goodfetch_collie_client.generated.models import ModelUsage, SettingLimit
     from goodfetch_collie_client.generated.settings import (
         ConnectionBrowserCacheSettings,
@@ -176,6 +179,129 @@ class TestEngineParts:
     """The connection's settings, the test's over the kit's."""
     project: str | os.PathLike[str] | None
     """The project file the test named, else `None`, which reads none."""
+
+
+AsyncProductT = TypeVar("AsyncProductT", bound="AsyncConnection")
+ProductT = TypeVar("ProductT", bound="Connection")
+
+
+def start_product(
+    options: TestEngineOptions,
+    engine_path_variable: str,
+    connect: Callable[[TestEngineParts], ProductT],
+) -> tuple[ProductT, str]:
+    """Transfer the home to the caller only when the Connection is ready."""
+    home = make_home()
+    try:
+        return connect(parts_of(options, home, engine_path_variable)), home
+    except BaseException:
+        remove_home(home)
+        raise
+
+
+async def start_async_product(
+    options: TestEngineOptions,
+    engine_path_variable: str,
+    connect: Callable[[TestEngineParts], Awaitable[AsyncProductT]],
+) -> tuple[AsyncProductT, str]:
+    """Remove an unclaimed home even when opening is cancelled."""
+    home = await anyio.to_thread.run_sync(make_home)
+    try:
+        return await connect(parts_of(options, home, engine_path_variable)), home
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(remove_home, home)
+        raise
+
+
+class AsyncProductEngine(Generic[AsyncProductT]):
+    """Async testing kit ownership shared by the Products."""
+
+    __test__ = False
+    """Not a test class, though a test module imports it: pytest never collects it."""
+
+    def __init__(self, connection: AsyncProductT, home: str) -> None:
+        """Takes the open connection and the temporary home it removes on close."""
+        self._connection = connection
+        self._home = home
+
+    async def reconcile(
+        self, run_id: str, key: str, answer: ReconciliationAnswer
+    ) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        await anyio.to_thread.run_sync(
+            reconcile_run_effect,
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
+
+    async def close(self) -> None:
+        """Closes the connection, then removes the temporary Goodfetch home.
+
+        The home is removed even when closing the connection raises.
+        """
+        try:
+            await self._connection.close()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(remove_home, self._home)
+
+    async def __aenter__(self) -> Self:
+        """The test engine, for an `async with` block that closes it."""
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        """Closes the test engine."""
+        await self.close()
+
+
+class ProductEngine(Generic[ProductT]):
+    """Sync testing kit ownership shared by the Products."""
+
+    __test__ = False
+    """Not a test class, though a test module imports it: pytest never collects it."""
+
+    def __init__(self, connection: ProductT, home: str) -> None:
+        """Takes the open connection and the temporary home it removes on close."""
+        self._connection = connection
+        self._home = home
+
+    def reconcile(self, run_id: str, key: str, answer: ReconciliationAnswer) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        reconcile_run_effect(
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
+
+    def close(self) -> None:
+        """Closes the connection, then removes the temporary Goodfetch home.
+
+        The home is removed even when closing the connection raises.
+        """
+        try:
+            self._connection.close()
+        finally:
+            remove_home(self._home)
+
+    def __enter__(self) -> Self:
+        """The test engine, for a `with` block that closes it."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Closes the test engine."""
+        self.close()
 
 
 def parts_of(

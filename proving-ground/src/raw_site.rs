@@ -97,10 +97,17 @@ fn family_of(host: &str) -> Option<&'static str> {
     })
 }
 
-/// A task of `family`, served on `<ordinal>.<family_host>` over TLS, starting
+/// Family name and base host shared by all tasks in a raw-site family.
+#[derive(Clone, Copy)]
+struct Family<'a> {
+    name: &'static str,
+    host: &'a str,
+}
+
+/// A task of `family`, served on `<ordinal>.<family.host>` over TLS, starting
 /// at `path`, on `port` when `serve` lists it, or on none when `tasks` does.
 fn task(
-    (family, family_host): (&'static str, &str),
+    family: Family<'_>,
     ordinal: u64,
     kind: Kind,
     path: &str,
@@ -108,6 +115,10 @@ fn task(
     expected: Expected,
     port: Option<u16>,
 ) -> Task {
+    let Family {
+        name: family,
+        host: family_host,
+    } = family;
     let host = format!("{ordinal}.{family_host}");
     let origin = port.map_or_else(
         || format!("https://{host}"),

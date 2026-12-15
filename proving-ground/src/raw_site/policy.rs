@@ -304,7 +304,10 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 },
             };
             super::task(
-                (FAMILY, HOST),
+                super::Family {
+                    name: FAMILY,
+                    host: HOST,
+                },
                 ordinal,
                 Kind::Crawl,
                 "/catalog/1",

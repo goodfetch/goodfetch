@@ -599,14 +599,15 @@ pub fn main(start: &Start) -> ExitCode {
     let (logs, entropy) = match observe(
         start,
         &binary,
-        (
-            home.as_ref(),
-            settings.as_ref().and_then(|read| read.as_ref().ok()),
-        ),
         &parsed,
         clock,
         &log_events,
-        (&masks, &keys),
+        ObserveConfig {
+            home: home.as_ref(),
+            settings: settings.as_ref().and_then(|read| read.as_ref().ok()),
+            masks: &masks,
+            keys: &keys,
+        },
     ) {
         Ok(installed) => installed,
         Err(exit) => return exit,
@@ -878,24 +879,38 @@ fn instrumented(
     }
 }
 
+/// Resolved paths, settings, and redaction/key sinks passed to [`observe`].
+#[derive(Clone, Copy)]
+struct ObserveConfig<'a> {
+    home: Option<&'a Home>,
+    settings: Option<&'a Resolved>,
+    masks: &'a Masks,
+    keys: &'a DriverSlot,
+}
+
 /// Installs the `tracing` subscriber of `parsed`'s process, with
-/// `log_events` and every writer masking with `masks`, under the `log.*`
-/// settings of the machine's `settings`, their defaults when they cannot be
-/// read, so that the command can log why, and its crash reports, and answers
-/// it with the process's `Entropy` from the OS, a fork of which draws its
-/// export's trace and span IDs; its exports' collector reads its client
-/// certificate's key through the driver the engine fills `keys` with. Fails
-/// once it has logged why the logs cannot go where the `log.*` settings say,
-/// with the Error code (ADR 0122).
+/// `log_events` and every writer masking with `config.masks`, under the
+/// `log.*` settings of the machine's `config.settings`, their defaults when
+/// they cannot be read, so that the command can log why, and its crash
+/// reports, and answers it with the process's `Entropy` from the OS, a fork
+/// of which draws its export's trace and span IDs; its exports' collector
+/// reads its client certificate's key through the driver the engine fills
+/// `config.keys` with. Fails once it has logged why the logs cannot go where
+/// the `log.*` settings say, with the Error code (ADR 0122).
 fn observe(
     start: &Start,
     binary: &str,
-    (home, settings): (Option<&Home>, Option<&Resolved>),
     parsed: &Parsed,
     clock: Clock,
     log_events: &LogEvents,
-    (masks, keys): (&Masks, &DriverSlot),
+    config: ObserveConfig<'_>,
 ) -> Result<(logs::Installed, Result<Entropy, NoSeed>), ExitCode> {
+    let ObserveConfig {
+        home,
+        settings,
+        masks,
+        keys,
+    } = config;
     let mut entropy = Entropy::from_os();
     let handles = logs::Handles {
         clock,

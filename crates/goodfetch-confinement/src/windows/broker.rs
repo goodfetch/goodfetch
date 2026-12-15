@@ -285,6 +285,13 @@ pub fn pipe_sddl_for_user_sid(user_sid: &str) -> Result<String, BrokerProtocolEr
     Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})"))
 }
 
+#[derive(Clone, Copy, Default)]
+struct RuleMatch {
+    protocol: Option<u8>,
+    remote_ip: Option<IpRange>,
+    remote_port: Option<u16>,
+}
+
 fn make_rule(
     app_container_name: &str,
     instance_id: &str,
@@ -292,7 +299,7 @@ fn make_rule(
     layer: FilterLayer,
     action: FilterAction,
     weight: u8,
-    (protocol, remote_ip, remote_port): (Option<u8>, Option<IpRange>, Option<u16>),
+    matcher: RuleMatch,
 ) -> WfpRule {
     WfpRule {
         tag: format_filter_tag(app_container_name, instance_id, rule_name),
@@ -300,9 +307,9 @@ fn make_rule(
         layer,
         action,
         weight,
-        protocol,
-        remote_ip,
-        remote_port,
+        protocol: matcher.protocol,
+        remote_ip: matcher.remote_ip,
+        remote_port: matcher.remote_port,
     }
 }
 
@@ -314,7 +321,7 @@ fn push_inbound_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_i
         FilterLayer::AleAuthRecvAcceptV4,
         FilterAction::Block,
         100,
-        (None, None, None),
+        RuleMatch::default(),
     ));
     rules.push(make_rule(
         app_container,
@@ -323,7 +330,7 @@ fn push_inbound_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_i
         FilterLayer::AleAuthRecvAcceptV6,
         FilterAction::Block,
         100,
-        (None, None, None),
+        RuleMatch::default(),
     ));
 }
 
@@ -337,7 +344,7 @@ fn compile_proxy_tcp_rules(app_container: &str, instance_id: &str, port: u16) ->
         FilterLayer::AleAuthConnectV4,
         FilterAction::Block,
         10,
-        (None, None, None),
+        RuleMatch::default(),
     ));
     rules.push(make_rule(
         app_container,
@@ -346,7 +353,7 @@ fn compile_proxy_tcp_rules(app_container: &str, instance_id: &str, port: u16) ->
         FilterLayer::AleAuthConnectV6,
         FilterAction::Block,
         10,
-        (None, None, None),
+        RuleMatch::default(),
     ));
     rules.push(make_rule(
         app_container,
@@ -355,14 +362,14 @@ fn compile_proxy_tcp_rules(app_container: &str, instance_id: &str, port: u16) ->
         FilterLayer::AleAuthConnectV4,
         FilterAction::Permit,
         50,
-        (
-            Some(IPPROTO_TCP),
-            Some(IpRange::V4 {
+        RuleMatch {
+            protocol: Some(IPPROTO_TCP),
+            remote_ip: Some(IpRange::V4 {
                 addr: Ipv4Addr::LOCALHOST,
                 mask: Ipv4Addr::BROADCAST,
             }),
-            Some(port),
-        ),
+            remote_port: Some(port),
+        },
     ));
     rules
 }
@@ -488,14 +495,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV4,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V4 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V4 {
                 addr: Ipv4Addr::new(169, 254, 0, 0),
                 mask: Ipv4Addr::new(255, 255, 0, 0),
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
     rules.push(make_rule(
         app_container,
@@ -504,14 +510,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV4,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V4 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V4 {
                 addr: Ipv4Addr::new(100, 100, 100, 200),
                 mask: Ipv4Addr::BROADCAST,
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
     rules.push(make_rule(
         app_container,
@@ -520,14 +525,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV6,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V6 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V6 {
                 addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
                 prefix_len: 10,
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
     rules.push(make_rule(
         app_container,
@@ -536,14 +540,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV6,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V6 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V6 {
                 addr: Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
                 prefix_len: 128,
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
     rules.push(make_rule(
         app_container,
@@ -552,14 +555,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV6,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V6 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V6 {
                 addr: Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0),
                 prefix_len: 112,
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
     rules.push(make_rule(
         app_container,
@@ -568,14 +570,13 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
         FilterLayer::AleAuthConnectV6,
         FilterAction::Block,
         100,
-        (
-            None,
-            Some(IpRange::V6 {
+        RuleMatch {
+            remote_ip: Some(IpRange::V6 {
                 addr: Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6464, 0x64c8),
                 prefix_len: 128,
             }),
-            None,
-        ),
+            ..RuleMatch::default()
+        },
     ));
 }
 
@@ -595,7 +596,10 @@ fn compile_direct_rules(
             FilterLayer::AleAuthConnectV4,
             FilterAction::Block,
             50,
-            (None, Some(IpRange::V4 { addr, mask }), None),
+            RuleMatch {
+                remote_ip: Some(IpRange::V4 { addr, mask }),
+                ..RuleMatch::default()
+            },
         ));
     }
     for &(name, addr, prefix_len) in DIRECT_PRIVATE_V6 {
@@ -606,7 +610,10 @@ fn compile_direct_rules(
             FilterLayer::AleAuthConnectV6,
             FilterAction::Block,
             50,
-            (None, Some(IpRange::V6 { addr, prefix_len }), None),
+            RuleMatch {
+                remote_ip: Some(IpRange::V6 { addr, prefix_len }),
+                ..RuleMatch::default()
+            },
         ));
     }
     for (index, dest) in allowed_destinations.iter().enumerate() {
@@ -633,7 +640,11 @@ fn compile_direct_rules(
             layer,
             FilterAction::Permit,
             80,
-            (None, Some(range), dest.port),
+            RuleMatch {
+                remote_ip: Some(range),
+                remote_port: dest.port,
+                ..RuleMatch::default()
+            },
         ));
     }
     rules

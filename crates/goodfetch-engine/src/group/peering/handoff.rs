@@ -808,7 +808,10 @@ pub async fn adopt_runs_with_hooks(
         adopt_prepared_run(
             &kept,
             identity,
-            (clock, opening_timeout),
+            AdoptTiming {
+                clock,
+                opening_timeout,
+            },
             lead_epoch,
             from_member,
             &prepared,
@@ -819,15 +822,25 @@ pub async fn adopt_runs_with_hooks(
     Ok(summary)
 }
 
+#[derive(Clone, Copy)]
+struct AdoptTiming {
+    clock: Clock,
+    opening_timeout: Duration,
+}
+
 async fn adopt_prepared_run(
     kept: &KeptIdentity,
     identity: &Identity,
-    (clock, opening_timeout): (Clock, Duration),
+    timing: AdoptTiming,
     lead_epoch: LeadEpoch,
     from_member: Option<&str>,
     prepared: &PreparedCheckpoint,
     summary: &mut AdoptedSummary,
 ) -> Result<(), CallError> {
+    let AdoptTiming {
+        clock,
+        opening_timeout,
+    } = timing;
     if matches!(
         prepared.held.lifecycle,
         Lifecycle::Finished | Lifecycle::Failed

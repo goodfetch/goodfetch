@@ -70,6 +70,26 @@ use crate::secrets::{RunSecrets, SecretError};
 use crate::settings::{Layers, Resolved, RunRecipe, resolve};
 use crate::tasks::TaskOwner;
 
+/// Inputs for [`RunPlugins::prepare_gate_and_environment`].
+struct PluginGateInput<'a> {
+    manifest: &'a PluginManifest,
+    approved: &'a goodfetch_protocol::plugin::approvals::Approvals,
+    origin: Origin,
+    given: serde_json::Map<String, Value>,
+    layer: Option<goodfetch_protocol::settings::SettingsLayer>,
+    resolved: &'a Resolved,
+}
+
+/// Host confinement and settings context for [`RunPlugins::build_launch`].
+#[derive(Clone, Copy)]
+struct LaunchTarget<'a> {
+    name: &'a str,
+    probe: &'a SandboxProbe,
+    network_level: NetworkLevel,
+    resolved: &'a Resolved,
+    reduced_confinement: bool,
+}
+
 /// A running Plugin instance tracked by [`RunPlugins`] so revocations can
 /// stop it immediately.
 struct RunningInstance {
@@ -1293,8 +1313,14 @@ impl RunPlugins {
         let (fetch, effects, environment, direct_destinations) = self
             .prepare_gate_and_environment(
                 &name,
-                (&installed.manifest, &entry.approved, origin),
-                (given, layer, resolved),
+                PluginGateInput {
+                    manifest: &installed.manifest,
+                    approved: &entry.approved,
+                    origin,
+                    given,
+                    layer,
+                    resolved,
+                },
                 secrets,
                 &cannot_start,
             )
@@ -1313,7 +1339,13 @@ impl RunPlugins {
                 installed,
                 environment,
                 resolved_runtime,
-                (&name, probe, network_level, resolved, reduced_confinement),
+                LaunchTarget {
+                    name: &name,
+                    probe,
+                    network_level,
+                    resolved,
+                    reduced_confinement,
+                },
                 &cannot_start,
             )
             .await?,
@@ -1321,7 +1353,32 @@ impl RunPlugins {
                 .clone()
                 .map(|accountant| PluginSpend::new(accountant).with_overrides(entry.spend)),
         );
-        let instance = PluginInstance::start_with(
+        let instance = self.start_process_instance(plugin, fetch, spend, direct_destinations);
+        self.record_started(
+            StartedPlugin {
+                name,
+                network_level,
+                origin,
+                digest,
+                signer,
+                confinement,
+                confinement_missing,
+                layer,
+            },
+            instance.clone(),
+        )
+        .await;
+        Ok((instance, effects, confinement))
+    }
+
+    fn start_process_instance(
+        &self,
+        plugin: SetUp,
+        fetch: PluginFetch,
+        spend: Option<PluginSpend>,
+        direct_destinations: Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
+    ) -> PluginInstance {
+        PluginInstance::start_with(
             &self.owner,
             instance::Plugin {
                 launcher: plugin.launcher,
@@ -1341,22 +1398,7 @@ impl RunPlugins {
                 direct_destinations,
                 ..InstanceHooks::default()
             },
-        );
-        self.record_started(
-            StartedPlugin {
-                name,
-                network_level,
-                origin,
-                digest,
-                signer,
-                confinement,
-                confinement_missing,
-                layer,
-            },
-            instance.clone(),
         )
-        .await;
-        Ok((instance, effects, confinement))
     }
 
     async fn build_launch(
@@ -1364,15 +1406,16 @@ impl RunPlugins {
         installed: Installed,
         environment: BTreeMap<String, String>,
         resolved_runtime: Option<(PathBuf, PathBuf)>,
-        (name, probe, network_level, resolved, reduced_confinement): (
-            &str,
-            &SandboxProbe,
-            NetworkLevel,
-            &Resolved,
-            bool,
-        ),
+        target: LaunchTarget<'_>,
         cannot_start: &impl Fn(&dyn std::fmt::Display) -> StartError,
     ) -> Result<SetUp, StartError> {
+        let LaunchTarget {
+            name,
+            probe,
+            network_level,
+            resolved,
+            reduced_confinement,
+        } = target;
         let folder = self.instances.join(format!("{}-{name}", self.run_id));
         let places = self.places.clone();
         let cache_root = self.cache.root().to_path_buf();
@@ -1579,16 +1622,7 @@ impl RunPlugins {
     async fn prepare_gate_and_environment(
         &self,
         name: &str,
-        (manifest, approved, origin): (
-            &PluginManifest,
-            &goodfetch_protocol::plugin::approvals::Approvals,
-            Origin,
-        ),
-        (given, layer, resolved): (
-            serde_json::Map<String, Value>,
-            Option<goodfetch_protocol::settings::SettingsLayer>,
-            &Resolved,
-        ),
+        input: PluginGateInput<'_>,
         secrets: &RunSecrets,
         cannot_start: &impl Fn(&dyn std::fmt::Display) -> StartError,
     ) -> Result<
@@ -1600,6 +1634,14 @@ impl RunPlugins {
         ),
         StartError,
     > {
+        let PluginGateInput {
+            manifest,
+            approved,
+            origin,
+            given,
+            layer,
+            resolved,
+        } = input;
         let checked_settings = PluginSettings::checked(name, manifest, given, layer)
             .map_err(|invalid| StartError::Refused(invalid.into()))?;
         let (fetch, effects) = self
@@ -1618,12 +1660,15 @@ impl RunPlugins {
             Vec::new()
         };
         let environment = checked_settings
-            .environment(
+            .environment(plugin_settings::EnvironmentContext {
                 name,
-                (manifest, approved, origin),
+                manifest,
+                approved,
+                plugin_origin: origin,
                 secrets,
-                (&self.run_id, layer),
-            )
+                run_id: &self.run_id,
+                layer,
+            })
             .await
             .map_err(|error| match error {
                 EnvironmentError::Secret(error) => StartError::Secret(error),

@@ -1694,6 +1694,14 @@ class DaemonSetupResult(BaseModel):
     """When setup completed, in RFC 3339, UTC."""
 
 
+class DaemonStopUnconfirmedDetails(BaseModel):
+    """What `daemon_stop_unconfirmed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class DaemonStopping(BaseModel):
     """What `daemon.stop` answers, before the Daemon stops."""
 

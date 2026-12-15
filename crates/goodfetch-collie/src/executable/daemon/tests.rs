@@ -740,33 +740,35 @@ fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
     );
 }
 
-/// A stop whose serving lock is still held after 30 seconds fails as a
-/// Daemon that cannot be reached, and says what is known: whether the
+/// A stop whose serving lock is still held after 30 seconds is
+/// unconfirmed. Its failure says what is known: whether the
 /// Daemon accepted the stop, its process only while the runtime file still
 /// names it, and that ending that process can cost its Runs' Checkpoints.
 /// Each Daemon lets go after twice the limit, so a stop without one ends
 /// late and never hangs this test.
+///
+/// Covers: `error:daemon_stop_unconfirmed`
 #[rstest]
 #[case::its_runs_are_still_ending(
     Some(2),
     false,
     true,
     Some(std::process::id()),
-    "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+    "Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
 )]
 #[case::it_never_answered(
     None,
     false,
     false,
     Some(std::process::id()),
-    "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+    "Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
 )]
 #[case::a_replacement_holds_the_lock(
     Some(0),
     true,
     true,
     None,
-    "Check `daemon status`, then run the command again."
+    "Check `daemon status` before deciding whether to stop a replacement."
 )]
 fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
     #[case] answers: Option<u32>,
@@ -799,9 +801,7 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
     assert_eq!(major, "2");
     assert_eq!(accepted, expected_acceptance);
     assert_eq!(pid, expected_pid);
-    let error = failure.into_error();
-    assert_eq!(error.data.code, "daemon_unreachable");
-    assert_eq!(error.data.details["fix"], fix);
+    assert_unconfirmed_stop(failure, fix);
 }
 
 /// A failed restart can say only what it started. A handover may already
@@ -810,12 +810,12 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
 #[case::its_runs_are_still_ending(
     2,
     false,
-    "This restart started no Daemon. Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+    "This restart started no Daemon. Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
 )]
 #[case::a_replacement_may_be_starting(
     0,
     true,
-    "This restart started no Daemon. Check `daemon status`, then run the command again."
+    "This restart started no Daemon. Check `daemon status` before deciding whether to stop a replacement."
 )]
 fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
     #[case] live_runs: u32,
@@ -830,11 +830,21 @@ fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
 
     let (restarted, lasted) = slow.during(|machine, stop| super::restart(machine, stop, false));
 
-    let error = restarted
+    let failure = restarted
         .map(|(started, _)| started)
-        .map_err(Failure::into_error)
         .expect_err("the restart succeeded though the old Daemon had not stopped");
     assert_eq!(lasted, Duration::from_secs(30));
-    assert_eq!(error.data.code, "daemon_unreachable");
-    assert_eq!(error.data.details["fix"], fix);
+    assert_unconfirmed_stop(failure, fix);
+}
+
+#[track_caller]
+pub(in crate::executable) fn assert_unconfirmed_stop(failure: Failure, fix: &str) {
+    let (failed, exit) = failure.command_failed();
+    let printed = serde_json::to_value(failed).unwrap();
+    assert_eq!(exit, std::process::ExitCode::from(8));
+    assert_eq!(printed["error"]["operation"], "daemon.stop");
+    assert_eq!(printed["error"]["code"], "daemon_stop_unconfirmed");
+    assert_eq!(printed["error"]["group"], "unavailable");
+    assert_eq!(printed["error"]["retryable"], false);
+    assert_eq!(printed["error"]["fix"], fix);
 }

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use goodfetch_protocol::daemon::{InstalledService, ServiceManager};
 
-use super::super::daemon::tests::SlowDaemon;
-use super::{Failure, rotate_token};
+use super::super::daemon::tests::{SlowDaemon, assert_unconfirmed_stop};
+use super::rotate_token;
 
 /// A rotation whose service's Daemon is still stopping at the limit has
 /// replaced the tokens already, so its failure says that and how to finish,
@@ -44,17 +44,10 @@ fn a_rotation_whose_daemon_is_slow_to_stop_says_that_the_tokens_are_replaced() {
         rotation
     });
 
-    let error = rotation
-        .map_err(Failure::into_error)
-        .expect_err("the rotation succeeded though the Daemon had not stopped");
+    let failure = rotation.expect_err("the rotation succeeded though the Daemon had not stopped");
     assert_eq!(lasted, Duration::from_secs(30));
-    assert_eq!(
-        (error.data.code.as_str(), error.data.details["fix"].as_str()),
-        (
-            "daemon_unreachable",
-            Some(
-                "The tokens are already replaced: do not run `daemon rotate-token` again. Let its Runs finish saving their Checkpoints, then run `daemon stop`. The next Daemon takes the new tokens."
-            ),
-        )
+    assert_unconfirmed_stop(
+        failure,
+        "The tokens are already replaced: do not run `daemon rotate-token` again. Let its Runs finish saving their Checkpoints, then check `daemon status`. Run `daemon stop` only if the old Daemon is still running. The next Daemon takes the new tokens.",
     );
 }

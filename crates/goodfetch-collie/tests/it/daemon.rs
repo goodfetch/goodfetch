@@ -120,6 +120,27 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// A runtime file that cannot be read prevents the Client from calling
+/// the Daemon, so the failure carries no operation.
+///
+/// Covers: `command:daemon.stop`, `error:daemon_unreachable`
+#[test]
+fn a_stop_blocked_by_an_unreadable_runtime_file_names_no_operation() {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(runtime_file(&env)).unwrap();
+
+    let stopped = cli(&env, COLLIE)
+        .args(["daemon", "stop", "--json"])
+        .json("CommandFailed")
+        .unwrap();
+
+    let error = &stopped.documents[0]["error"];
+    assert_eq!(stopped.output.exit, Some(8));
+    assert_eq!(error["code"], "daemon_unreachable");
+    assert_eq!(error["retryable"], true);
+    assert!(error.get("operation").is_none());
+}
+
 /// Covers: `story:3-11`, `story:3-12`, `story:3-20`, `story:3-22`, `story:3-139`, `command:daemon.start`, `command:daemon.status`, `command:daemon.stop`, `operation:daemon.status`, `operation:daemon.stop`
 #[test]
 fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home() {

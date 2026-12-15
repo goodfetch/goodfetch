@@ -51,7 +51,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{self, CacheLocation, HOME_FOLDER, MaxUnusedAge};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
@@ -60,14 +59,17 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, fingerprint, pick, stores_floor};
 use goodfetch_engine::run::{local_settings_error, store_refusal};
 use goodfetch_engine::settings::{Resolved, SettingsError};
+use goodfetch_engine::{CallError, Identity};
 use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::cli::CommandFailed;
 use goodfetch_protocol::connection::{
     CONNECTION_LOST, NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, ProductVersion,
 };
 use goodfetch_protocol::daemon::{
-    DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile, DaemonState, DaemonStatus,
-    DaemonStopping, DaemonToken, HealthProbe, InstalledService, ServiceManager, Unready,
+    DAEMON_STOP_UNCONFIRMED, DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile,
+    DaemonState, DaemonStatus, DaemonStopUnconfirmedDetails, DaemonStopping, DaemonToken,
+    HealthProbe, InstalledService, STOP, ServiceManager, Unready,
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -203,21 +205,15 @@ impl Failure {
     /// The same failure with the `fix` that `reword` makes of its own, for
     /// a command that did more or less than the step that failed knows.
     pub(super) fn with_fix(self, reword: impl FnOnce(&str) -> String) -> Self {
-        let reworded = |mut error: ErrorObject| {
-            let fix = error.data.details.get("fix").and_then(Value::as_str);
-            let fix = reword(fix.unwrap_or_default()).trim().to_owned();
-            error.data.details.insert("fix".to_owned(), fix.into());
-            error
-        };
-        match self {
-            Self::Refused { error, operation } => Self::Refused {
-                error: reworded(error),
-                operation,
-            },
-            Self::DaemonRefused(error) => Self::DaemonRefused(reworded(error)),
-            Self::StopTimedOut { .. } | Self::Unavailable(_) => {
-                Self::of(reworded(self.into_error()))
-            }
+        let refused = matches!(self, Self::DaemonRefused(_));
+        let (mut error, operation) = self.error_and_operation();
+        let fix = error.data.details.get("fix").and_then(Value::as_str);
+        let fix = reword(fix.unwrap_or_default()).trim().to_owned();
+        error.data.details.insert("fix".to_owned(), fix.into());
+        if refused {
+            Self::DaemonRefused(error)
+        } else {
+            Self::Refused { error, operation }
         }
     }
 
@@ -251,29 +247,45 @@ impl Failure {
     /// `retryable` and `fix` on stderr; answers its exit code, its Error
     /// code's row, or `11` for a refusal of `hello` by Product or version.
     pub(super) fn print(self, json: bool, human: &Human) -> ExitCode {
-        match self {
-            Self::Refused { error, operation } => {
-                output::fail(error, operation.as_deref(), json, human)
-            }
-            Self::DaemonRefused(error) => {
-                output::fail_exiting(error, None, exit_codes::DAEMON_REFUSED, json, human)
-            }
-            Self::StopTimedOut { .. } | Self::Unavailable(_) => {
-                output::fail(self.into_error(), None, json, human)
-            }
-        }
+        let (failed, exit) = self.command_failed();
+        output::failed(&failed, json, human);
+        exit
+    }
+
+    fn command_failed(self) -> (CommandFailed, ExitCode) {
+        let refused = matches!(self, Self::DaemonRefused(_));
+        let (error, operation) = self.error_and_operation();
+        let exit = if refused {
+            exit_codes::DAEMON_REFUSED
+        } else {
+            exit_codes::of_error(&error.data.code, error.group())
+        };
+        (
+            output::command_failed(error, operation.as_deref()),
+            ExitCode::from(exit),
+        )
     }
 
     /// Its error object, with its Error code.
     pub(super) fn into_error(self) -> ErrorObject {
+        self.error_and_operation().0
+    }
+
+    /// Keep a call's identity even when a command adds its own `fix`.
+    /// The serving lock wait follows the stop call, even without a reply.
+    fn error_and_operation(self) -> (ErrorObject, Option<String>) {
         match self {
-            Self::Refused { error, .. } | Self::DaemonRefused(error) => error,
+            Self::Refused { error, operation } => (error, operation),
+            Self::DaemonRefused(error) => (error, None),
             Self::StopTimedOut {
                 major,
                 accepted,
                 pid,
-            } => stop_timeout(&major, accepted, pid),
-            Self::Unavailable(problem) => unreachable(problem, UNAVAILABLE_FIX),
+            } => (
+                stop_timeout(&major, accepted, pid),
+                Some(STOP.name.to_owned()),
+            ),
+            Self::Unavailable(problem) => (unreachable(problem, UNAVAILABLE_FIX), None),
         }
     }
 
@@ -287,7 +299,7 @@ impl Failure {
 }
 
 /// The failure of a stop that found the serving lock still held after
-/// [`STOPPING`]: `daemon_unreachable`. `accepted` tells whether the
+/// [`STOPPING`]: `daemon_stop_unconfirmed`. `accepted` tells whether the
 /// Daemon answered the stop, and `pid` is its process while the runtime
 /// file still names it. A Daemon removes that file when it begins a
 /// handover or, on a normal stop, after its Runs end and just before
@@ -306,16 +318,19 @@ fn stop_timeout(major: &str, accepted: bool, pid: Option<u32>) -> ErrorObject {
             format!(
                 "The Daemon of major {major} (PID {pid}) {asked}, but still holds its serving lock after {limit} seconds: its Runs may still be ending."
             ),
-            "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost.",
+            "Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost.",
         ),
         None => (
             format!(
                 "The Daemon of major {major} {asked}, but its serving lock is still held after {limit} seconds, perhaps by a Daemon starting in its place."
             ),
-            "Check `daemon status`, then run the command again.",
+            "Check `daemon status` before deciding whether to stop a replacement.",
         ),
     };
-    unreachable(message, fix)
+    let details = DaemonStopUnconfirmedDetails {
+        fix: fix.to_owned(),
+    };
+    CallError::new(&DAEMON_STOP_UNCONFIRMED, message, &details).to_error_object()
 }
 
 fn unavailable(what: &str) -> impl Fn(std::io::Error) -> Failure + '_ {
@@ -1070,7 +1085,7 @@ impl Connected {
             token: self.token.clone(),
             pid: self.pid,
         };
-        let response = self.call("daemon.stop", &serde_json::json!({}));
+        let response = self.call(STOP.name, &serde_json::json!({}));
         self.close();
         Stop::after_response(waiting, daemon, response)
     }

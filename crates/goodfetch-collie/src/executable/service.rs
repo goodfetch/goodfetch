@@ -273,7 +273,7 @@ pub(super) fn rotate_token(machine: &Machine<'_>, stop: Stop<'_>) -> Result<Toke
         machine.stop(stop).map_err(|failure| {
             after_rotation(
                 failure,
-                "Let its Runs finish saving their Checkpoints, then run `daemon stop`. The next Daemon takes the new tokens.",
+                "Let its Runs finish saving their Checkpoints, then check `daemon status`. Run `daemon stop` only if the old Daemon is still running. The next Daemon takes the new tokens.",
             )
         })?;
     }

@@ -537,6 +537,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Client called `daemon.stop`, but the serving lock is still held. The Daemon may still be stopping or a replacement may hold the lock. Check `daemon status` and follow the command's `fix`.",
+      "details": {
+        "$ref": "#/$defs/DaemonStopUnconfirmedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "daemon_stop_unconfirmed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "No Daemon could be reached, so nothing was called: nothing answers where `GOODFETCH_URL` or its runtime file says it listens, it closed the Connection before it answered `hello`, as one does for a wrong `GOODFETCH_TOKEN`, it went away while the command connected, or its files cannot be read or its major's pick cannot be started. The message says which, and the `fix` what to do.",
       "details": {
         "$ref": "#/$defs/DaemonUnreachableDetails"

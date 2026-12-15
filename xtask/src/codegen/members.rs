@@ -3,6 +3,7 @@
 //! renderer uses the linked catalog and the generators' own declarations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -11,18 +12,43 @@ use serde_json::Value;
 
 use super::{
     PROTOCOL_GENERATED, emit, emitter, handles,
-    layer::{Layer, input_name},
+    layer::{Layer, Operation, input_name},
     naming, projection, python, rust, typescript,
 };
 use crate::tree;
 
 /// Members of async handles as the generators declare them. A sub-object is
 /// the receiver of its methods. Both Products use Collie's handles.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct SdkSignatures {
     pub(crate) typescript: String,
     pub(crate) python: String,
     pub(crate) rust: String,
+}
+
+impl SdkSignatures {
+    fn push(&mut self, receiver: &str, ts: &str, py: &str, rs: &str) {
+        let separator = if self.typescript.is_empty() {
+            ""
+        } else {
+            "\n\n"
+        };
+        let _ = write!(self.typescript, "{separator}// {receiver}\n{ts}");
+        let _ = write!(self.python, "{separator}# Async{receiver}\n{py}");
+        let _ = write!(self.rust, "{separator}// {receiver}\n{rs}");
+    }
+
+    /// Connection and Run import the result directly. The generated handle
+    /// qualifies it through the module that defines the models (ADR 0083).
+    fn handwritten_settings(operation: &Operation) -> Self {
+        let ts = typescript::explain_declaration(&operation.result.0);
+        let py = python::explain_declaration(&operation.result.0);
+        let rs = rust::explain_declaration(operation);
+        let mut scopes = Self::default();
+        scopes.push("Connection", &ts, &py, &rs);
+        scopes.push("Run", &format!("async {ts}"), &py, &format!("pub {rs}"));
+        scopes
+    }
 }
 
 /// Handle declarations and the models Foxhound imports from the client
@@ -40,19 +66,19 @@ pub(crate) fn sdk_signatures() -> Result<SdkReference> {
     // The reference pages use the linked catalog. Resolve its Rust types
     // in the same crate even when the pages belong to another workspace.
     let mut declarations = rust::declarations(Path::new(emitter::BUILT_FROM), &layer, &handles)?;
-    let mut signatures = BTreeMap::new();
+    let mut signatures = handles
+        .iter()
+        .filter_map(|handle| handle.explains)
+        .map(|op| (op.name.clone(), SdkSignatures::handwritten_settings(op)))
+        .collect::<BTreeMap<_, _>>();
     let mut record = |name: &str, receiver: &str, ts: String, py: String| -> Result<()> {
         let rs = declarations
             .remove(name)
             .with_context(|| format!("no Rust declaration of {name}"))?;
-        signatures.insert(
-            name.to_owned(),
-            SdkSignatures {
-                typescript: format!("// {receiver}\n{ts}"),
-                python: format!("# Async{receiver}\n{py}"),
-                rust: format!("// {receiver}\n{rs}"),
-            },
-        );
+        signatures
+            .entry(name.to_owned())
+            .or_default()
+            .push(receiver, &ts, &py, &rs);
         Ok(())
     };
     for handle in handles {
@@ -72,6 +98,14 @@ pub(crate) fn sdk_signatures() -> Result<SdkReference> {
                     python::member_declaration(&layer, member, &handle.id)?,
                 )?;
             }
+        }
+        if let Some(explain) = handle.explains {
+            record(
+                &explain.name,
+                &class,
+                typescript::explain_member(explain, &handle.id).declaration,
+                python::explain_handle_declaration(explain, &handle.id),
+            )?;
         }
         if let Some(reads) = &handle.reads {
             for read in &reads.members {

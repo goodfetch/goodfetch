@@ -423,6 +423,24 @@ struct ExplainModel {
     id_param: String,
 }
 
+impl ExplainModel {
+    fn declaration(&self, twin: Twin) -> String {
+        let query = format!("{}::Query", twin.builders());
+        format!(
+            "pub {}",
+            explain_signature(&query, &self.result, &self.params)
+        )
+    }
+}
+
+fn explain_signature(query: &str, result: &str, params: &str) -> String {
+    format!("fn explain_settings(&self) -> {query}<{result}, {params}>")
+}
+
+pub(super) fn explain_declaration(operation: &super::layer::Operation) -> String {
+    explain_signature("Query", &operation.result.0, &operation.params.0)
+}
+
 /// A handle, resolved against the protocol crate.
 struct HandleModel {
     namespace: &'static str,
@@ -777,6 +795,9 @@ pub(super) fn declarations(
     };
     for handle in handles {
         let model = HandleModel::new(&index, layer, handle)?;
+        if let Some(explain) = &model.explains {
+            record(&explain.method, &explain.declaration(Twin::Async));
+        }
         if let Some(reads) = &model.reads {
             for (name, signature) in reads.declarations() {
                 record(name, &signature);
@@ -1205,17 +1226,7 @@ impl Module {
                 );
             }
         }
-        let returns = match self.twin {
-            Twin::Async => format!("crate::Query<{}, {}>", explain.result, explain.params),
-            Twin::Blocking => format!(
-                "crate::blocking::Query<{}, {}>",
-                explain.result, explain.params
-            ),
-        };
-        let _ = writeln!(
-            self.body,
-            "    pub fn explain_settings(&self) -> {returns} {{"
-        );
+        let _ = writeln!(self.body, "    {} {{", explain.declaration(self.twin));
         match self.twin {
             Twin::Async => {
                 if let Some(warn) = &explain.warn {

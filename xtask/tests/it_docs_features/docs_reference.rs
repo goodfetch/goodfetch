@@ -414,13 +414,23 @@ enum Sdk {
     Rust,
 }
 
+impl Sdk {
+    fn source(&self, path: &str) -> String {
+        let client = match self {
+            Self::TypeScript => "sdks/typescript/collie-client/src",
+            Self::Python => "sdks/python/collie-client/src/goodfetch_collie_client",
+            Self::Rust => "crates/goodfetch-collie-client/src",
+        };
+        fs::read_to_string(repo_root().join(client).join(path)).unwrap()
+    }
+}
+
 enum RustHandle {
     Method(&'static str, &'static [&'static str]),
     Listener,
 }
 
-/// Only this test reads the checked-in SDKs. The docs-site fixture itself
-/// contains neither a catalog nor a generated SDK.
+/// The docs-site fixture itself contains neither a catalog nor a generated SDK.
 ///
 /// Covers: `story:1-42`
 #[rstest]
@@ -456,10 +466,9 @@ fn operation_tab_matches_the_generated_handle(
     let root = workspace.path().join(DOCS).join(product);
     let slug = operation.replace(['.', '_'], "-");
     let page = fs::read_to_string(root.join(format!("reference/operations/{slug}.mdx"))).unwrap();
-    let source = |file: &str| fs::read_to_string(repo_root().join(file)).unwrap();
     match sdk {
         Sdk::TypeScript => {
-            let ts = source("sdks/typescript/collie-client/src/generated/handles.ts");
+            let ts = sdk.source("generated/handles.ts");
             let class = between(&ts, &format!("export class {receiver} "), "\n}");
             let tab = indexed_tab(&root, &page, operation, "typescript");
             assert_handle(
@@ -469,9 +478,7 @@ fn operation_tab_matches_the_generated_handle(
             );
         }
         Sdk::Python => {
-            let py = source(
-                "sdks/python/collie-client/src/goodfetch_collie_client/generated/handles.py",
-            );
+            let py = sdk.source("generated/handles.py");
             let class = between(&py, &format!("class Async{receiver}("), "\nclass ");
             let tab = indexed_tab(&root, &page, operation, "python");
             let (method, body) = python;
@@ -487,7 +494,7 @@ fn operation_tab_matches_the_generated_handle(
             let owner = format!("// {receiver}");
             match rust {
                 RustHandle::Method(method, builders) => {
-                    let rs = source("crates/goodfetch-collie-client/src/generated/handles.rs");
+                    let rs = sdk.source("generated/handles.rs");
                     let handle = between(&rs, &format!("impl {receiver} {{"), "\n}");
                     assert_handle(tab, &owner, sdk_method(handle, method, "{"));
                     let declaration = compact(rust_tab);
@@ -499,7 +506,7 @@ fn operation_tab_matches_the_generated_handle(
                     }
                 }
                 RustHandle::Listener => {
-                    let events = source("crates/goodfetch-collie-client/src/generated/events.rs");
+                    let events = sdk.source("generated/events.rs");
                     let handle = between(
                         &events,
                         &format!("impl super::handles::{receiver} {{"),
@@ -508,6 +515,94 @@ fn operation_tab_matches_the_generated_handle(
                     assert_handle(tab, &owner, sdk_method(handle, "pub fn events<", "{"));
                 }
             }
+        }
+    }
+}
+
+/// The Connection and Run are handwritten. Their Session uses the generated method.
+///
+/// Covers: `story:1-42`, `story:1-47`
+#[rstest]
+#[case::typescript(Sdk::TypeScript)]
+#[case::python(Sdk::Python)]
+#[case::rust(Sdk::Rust)]
+fn config_explain_shows_each_settings_scope(
+    #[case] sdk: Sdk,
+    #[values("collie", "foxhound")] product: &str,
+) {
+    let workspace = rendered_site();
+    let root = workspace.path().join(DOCS).join(product);
+    let page = fs::read_to_string(root.join("reference/operations/config-explain.mdx")).unwrap();
+    let tab = match sdk {
+        Sdk::TypeScript => indexed_tab(&root, &page, "config.explain", "typescript"),
+        Sdk::Python => indexed_tab(&root, &page, "config.explain", "python"),
+        Sdk::Rust => tab_signature(&page, "rust"),
+    };
+    let scopes = tab.split("\n\n").collect::<Vec<_>>();
+    let [connection, run, session] = scopes.as_slice() else {
+        panic!("expected Connection, Run and Session in {tab}");
+    };
+    match sdk {
+        Sdk::TypeScript => {
+            let interface = sdk.source("connection.ts");
+            let runs = sdk.source("run.ts");
+            let handles = sdk.source("generated/handles.ts");
+            let sessions = between(&handles, "export class Session ", "\n}");
+            assert_handle(
+                connection,
+                "// Connection",
+                sdk_method(&interface, "explainSettings(", ";"),
+            );
+            assert_handle(
+                run,
+                "// Run",
+                sdk_method(&runs, "async explainSettings(", " {"),
+            );
+            assert_handle(
+                session,
+                "// Session",
+                sdk_method(sessions, "async explainSettings(", " {"),
+            );
+        }
+        Sdk::Python => {
+            let interface = sdk.source("connection_type.py");
+            let runs = sdk.source("run.py");
+            let handles = sdk.source("generated/handles.py");
+            let sessions = between(&handles, "class AsyncSession(", "\nclass ");
+            let method = "async def explain_settings(";
+            assert_handle(
+                connection,
+                "# AsyncConnection",
+                sdk_method(&interface, method, ":\n"),
+            );
+            assert_handle(run, "# AsyncRun", sdk_method(&runs, method, ":\n"));
+            assert_handle(
+                session,
+                "# AsyncSession",
+                sdk_method(sessions, method, ":\n"),
+            );
+        }
+        Sdk::Rust => {
+            let interface = sdk.source("connection_type.rs");
+            let runs = sdk.source("run.rs");
+            let handles = sdk.source("generated/handles.rs");
+            let runs = between(&runs, "impl Run {", "\n}");
+            let sessions = between(&handles, "impl Session {", "\n}");
+            assert_handle(
+                connection,
+                "// Connection",
+                sdk_method(&interface, "fn explain_settings(", ";"),
+            );
+            assert_handle(
+                run,
+                "// Run",
+                sdk_method(runs, "pub fn explain_settings(", "{"),
+            );
+            assert_handle(
+                session,
+                "// Session",
+                sdk_method(sessions, "pub fn explain_settings(", "{"),
+            );
         }
     }
 }
@@ -562,11 +657,13 @@ fn compact(declaration: &str) -> String {
         .collect::<String>()
         .replace("::goodfetch_protocol::page::", "")
         .replace("::goodfetch_protocol::run::", "")
+        .replace("::goodfetch_protocol::settings::", "")
         .replace("crate::events::", "")
         .replace("crate::", "")
         .replace("settings::Settings", "Settings")
         .replace("std::time::Duration", "Duration")
         .replace(",)", ")")
+        .replace(",>", ">")
         .replace(";}", "}")
 }
 

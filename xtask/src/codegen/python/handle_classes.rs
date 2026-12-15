@@ -895,12 +895,30 @@ fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<super::
     })
 }
 
+fn explain_signature(mode: Mode, result: &str) -> String {
+    format!(
+        "{}def explain_settings(self, keys: Iterable[str] | None = None) -> {result}",
+        mode.asynchronous
+    )
+}
+
+pub(in crate::codegen) fn explain_declaration(result: &str) -> String {
+    explain_signature(ASYNC, result)
+}
+
+pub(in crate::codegen) fn explain_handle_declaration(
+    operation: &super::super::layer::Operation,
+    id: &HandleId,
+) -> String {
+    explain_member(operation, id, ASYNC, &mut Imports::default()).declaration
+}
+
 fn explain_member(
     operation: &super::super::layer::Operation,
     id: &HandleId,
     mode: Mode,
     imports: &mut Imports,
-) -> String {
+) -> super::super::Method {
     imports.collections_abc.insert("Iterable");
     let params = imports.model(&operation.params.0);
     let result = imports.model(&operation.result.0);
@@ -909,11 +927,8 @@ fn explain_member(
         imports.deprecated = true;
         text.push_str(&deprecated_decorator(deprecated));
     }
-    let _ = writeln!(
-        text,
-        "    {}def explain_settings(self, keys: Iterable[str] | None = None) -> {result}:",
-        mode.asynchronous
-    );
+    let declaration = explain_signature(mode, &result);
+    let _ = writeln!(text, "    {declaration}:");
     text.push_str(&docstring(
         "        ",
         &operation.description,
@@ -937,7 +952,10 @@ fn explain_member(
         "        return result_of({result}, {}self._host.call({:?}, params))",
         mode.awaits, operation.name
     );
-    text
+    super::super::Method {
+        declaration,
+        source: text,
+    }
 }
 
 /// One handle's classes in `mode`: its sub-objects', then its own.
@@ -1003,7 +1021,7 @@ fn classes(
     }
     if let Some(explain) = handle.explains {
         text.push('\n');
-        text.push_str(&explain_member(explain, &handle.id, mode, imports));
+        text.push_str(&explain_member(explain, &handle.id, mode, imports).source);
     }
     for held in handle.reads() {
         text.push('\n');

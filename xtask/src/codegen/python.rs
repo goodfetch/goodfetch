@@ -176,7 +176,10 @@ pub(super) const DATAMODEL_CODEGEN_OPTIONS: [&str; 19] = [
 mod durations;
 mod enum_members;
 mod handle_classes;
-pub(super) use handle_classes::{listener_declaration, member_declaration, read_declaration};
+pub(super) use handle_classes::{
+    explain_declaration, explain_handle_declaration, listener_declaration, member_declaration,
+    read_declaration,
+};
 mod mcp_tools;
 pub(super) mod model_defaults;
 mod points_in_time;

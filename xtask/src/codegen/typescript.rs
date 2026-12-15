@@ -995,13 +995,21 @@ fn handles_imports(
     ))
 }
 
+pub(super) fn explain_declaration(result: &str) -> String {
+    format!("explainSettings(keys?: readonly string[]): Promise<{result}>")
+}
+
 /// `explainSettings`, an async method that calls `config.explain` for this
 /// handle's ID (`session_id` on `Session`, ADR 0083).
-fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -> String {
+pub(super) fn explain_member(
+    operation: &super::layer::Operation,
+    id: &handles::HandleId,
+) -> super::Method {
     let id_field = camel(&id.param);
-    let result = &operation.result.0;
-    format!(
-        "{}  async explainSettings(keys?: readonly string[]): Promise<types.{result}> {{\n{}    return this.#host.call({:?}, defined({{ {id_field}: this.#host.id, keys: keys === undefined ? undefined : [...keys] }}), {{}});\n  }}\n",
+    let result = format!("types.{}", operation.result.0);
+    let declaration = format!("async {}", explain_declaration(&result));
+    let source = format!(
+        "{}  {declaration} {{\n{}    return this.#host.call({:?}, defined({{ {id_field}: this.#host.id, keys: keys === undefined ? undefined : [...keys] }}), {{}});\n  }}\n",
         doc(
             "  ",
             &operation.description,
@@ -1010,7 +1018,11 @@ fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -
         ),
         warnings(operation),
         operation.name
-    )
+    );
+    super::Method {
+        declaration,
+        source,
+    }
 }
 
 pub(super) fn read_declaration(read: &handles::Read<'_>, opened: &str) -> String {
@@ -1316,7 +1328,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         if let Some(explain) = handle.explains {
             text.push('\n');
-            text.push_str(&explain_member(explain, &handle.id));
+            text.push_str(&explain_member(explain, &handle.id).source);
         }
         if let Some(reads) = &handle.reads {
             for read in &reads.members {

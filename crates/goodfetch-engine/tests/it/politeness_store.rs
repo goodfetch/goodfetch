@@ -1002,6 +1002,60 @@ fn store_precedence_routes_shared_to_store_per_daemon_to_file_and_run_to_memory(
     });
 }
 
+/// Another namespace opening on the same engine cannot reset the number
+/// of Permits in flight under a key's Delegation.
+///
+/// Covers: `story:3-83`, `setting:politeness.delegation`
+#[test]
+fn opening_another_store_preserves_the_delegated_permit_limit() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let secrets = secrets_with_env(&env, &owner, "UNUSED_STORE_PW", "unused");
+        let shared = shared_politeness_for(&env, "politeness.sqlite", "engine", secrets, &owner);
+        let settings = |namespace: &str| {
+            let layers = Layers {
+                user_configuration: layer_values(
+                    SettingsLayer::UserConfiguration,
+                    json!({ "politeness": { "store": server(&valkey, namespace) } }),
+                ),
+                ..Layers::default()
+            };
+            resolve(&layers, Product::Collie, Product::Collie).unwrap()
+        };
+        let current = settings("current");
+        let first = run_politeness_for(&env, Arc::clone(&shared), "first");
+        let other = run_politeness_for(&env, Arc::clone(&shared), "other");
+        let second = run_politeness_for(&env, shared, "second");
+        let (store, holder) = first.open(&current).await.unwrap();
+        assert!(holder.delegates);
+        let rule = ceiling_rule(1);
+        let now = env.start_time();
+        let Taken::Granted(permit) = store
+            .take("shared.example", &holder, rule.clone(), now)
+            .await
+            .unwrap()
+        else {
+            panic!("the first Run gets the only Permit");
+        };
+
+        other.open(&settings("other")).await.unwrap();
+        let (reopened, next) = second.open(&current).await.unwrap();
+        assert!(next.delegates);
+        let attempt = reopened
+            .take("shared.example", &next, rule.clone(), now)
+            .await
+            .unwrap();
+        store
+            .give_back(permit, rule, Ending::Done, now)
+            .await
+            .unwrap();
+        owner.stop().await;
+        assert_eq!(attempt, Taken::Wait(None));
+    });
+}
+
 /// A cloud-browser provider's learned ceiling after a vendor refusal (429)
 /// is written to the Politeness store and respected account-wide by another
 /// engine on another machine.
@@ -3023,6 +3077,7 @@ fn resp_single_shard_slots(port: u16) -> Vec<u8> {
 #[derive(Default)]
 struct StoreNode {
     connections: AtomicU64,
+    connected: tokio::sync::Notify,
     loaded_scripts: tokio::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -3048,6 +3103,7 @@ async fn serve_fake_cluster_node(
             break;
         };
         node.connections.fetch_add(1, Ordering::Relaxed);
+        node.connected.notify_one();
         let node = Arc::clone(&node);
         let conn_token = token.clone();
         owner.spawn(async move {
@@ -3124,6 +3180,40 @@ async fn serve_fake_cluster_node(
     owner.stop().await;
 }
 
+async fn loopback_store(
+    owner: &TaskOwner,
+) -> (goodfetch_engine::settings::Resolved, Arc<StoreNode>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let node = Arc::new(StoreNode::default());
+    owner.spawn(serve_fake_cluster_node(
+        listener,
+        address.port(),
+        None,
+        Arc::clone(&node),
+        owner.child(),
+    ));
+    (
+        precedence_settings(&format!("redis://{address}"), None),
+        node,
+    )
+}
+
+fn password_resolutions(env: &TestEnv, owner: &Arc<TaskOwner>) -> usize {
+    AuditLog::of(
+        &Home::new(env.home().to_path_buf()),
+        None,
+        Arc::clone(owner),
+    )
+    .export()
+    .unwrap()
+    .iter()
+    .filter(|entry| entry.entry.details["reference"] == "env:TEST_VALKEY_PW")
+    .count()
+}
+
 /// Two Runs opening the same store concurrently resolve its password once
 /// and share its command and wake connections.
 ///
@@ -3134,19 +3224,7 @@ fn runs_opening_the_same_store_at_once_share_one_connection() {
     let env = TestEnv::new();
     goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        let node = Arc::new(StoreNode::default());
-        owner.spawn(serve_fake_cluster_node(
-            listener,
-            address.port(),
-            None,
-            Arc::clone(&node),
-            owner.child(),
-        ));
-        let settings = precedence_settings(&format!("redis://{address}"), None);
+        let (settings, node) = loopback_store(&owner).await;
         let secrets = secrets_with_env(&env, &owner, "TEST_VALKEY_PW", PASSWORD);
         let shared = shared_politeness_for(&env, "politeness.sqlite", "engine", secrets, &owner);
         let first = run_politeness_for(&env, Arc::clone(&shared), "first");
@@ -3159,19 +3237,89 @@ fn runs_opening_the_same_store_at_once_share_one_connection() {
         assert!(futures_util::poll!(&mut joining).is_pending());
         tokio::try_join!(opening, joining).unwrap();
 
-        let audit = AuditLog::of(
-            &Home::new(env.home().to_path_buf()),
-            None,
-            Arc::clone(&owner),
-        );
-        let resolutions = audit
-            .export()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry.entry.details["reference"] == "env:TEST_VALKEY_PW")
-            .count();
+        let resolutions = password_resolutions(&env, &owner);
         assert_eq!(resolutions, 1, "both Runs share one password resolution");
         assert_eq!(node.connections.load(Ordering::Relaxed), 2);
+        owner.stop().await;
+    });
+}
+
+/// A Run can hand off its store handle even if a different store finishes
+/// opening later. The next Run still shares the live connections.
+///
+/// Covers: `story:3-83`
+#[rstest]
+#[case::previous_finishes_first(false)]
+#[case::previous_finishes_last(true)]
+fn runs_reuse_a_live_store_in_either_opening_order(#[case] previous_finishes_last: bool) {
+    let env = TestEnv::new();
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let (previous, previous_node) = loopback_store(&owner).await;
+        let (current, current_node) = loopback_store(&owner).await;
+        let secrets = secrets_with_env(&env, &owner, "TEST_VALKEY_PW", "fake-store-password");
+        let shared = shared_politeness_for(&env, "politeness.sqlite", "engine", secrets, &owner);
+        let old = run_politeness_for(&env, Arc::clone(&shared), "old");
+        let first = run_politeness_for(&env, Arc::clone(&shared), "first");
+        let second = run_politeness_for(&env, shared, "second");
+
+        // Stop driving the previous open at its first socket until its turn to finish.
+        let opening = old.open(&previous);
+        tokio::pin!(opening);
+        tokio::select! {
+            biased;
+            () = previous_node.connected.notified() => {}
+            result = &mut opening => panic!("previous store finished before accepting: {result:?}"),
+        }
+        assert_eq!(password_resolutions(&env, &owner), 1);
+        let live = if previous_finishes_last {
+            let live = first.open(&current).await.unwrap();
+            opening.await.unwrap();
+            live
+        } else {
+            opening.await.unwrap();
+            first.open(&current).await.unwrap()
+        };
+        drop(first);
+        second.open(&current).await.unwrap();
+
+        let observed = (
+            password_resolutions(&env, &owner),
+            current_node.connections.load(Ordering::Relaxed),
+            previous_node.connections.load(Ordering::Relaxed),
+        );
+        drop(live);
+        owner.stop().await;
+        assert_eq!(
+            observed,
+            (2, 2, 2),
+            "passwords, current sockets, previous sockets"
+        );
+    });
+}
+
+/// After all Runs have dropped their handles, only the last store opened
+/// stays connected for the next Run.
+///
+/// Covers: `story:3-83`
+#[test]
+fn only_the_latest_store_stays_connected_between_runs() {
+    let env = TestEnv::new();
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let (previous, previous_node) = loopback_store(&owner).await;
+        let (current, current_node) = loopback_store(&owner).await;
+        let secrets = secrets_with_env(&env, &owner, "TEST_VALKEY_PW", "fake-store-password");
+        let shared = shared_politeness_for(&env, "politeness.sqlite", "engine", secrets, &owner);
+        let run = |id| run_politeness_for(&env, Arc::clone(&shared), id);
+
+        run("first").open(&previous).await.unwrap();
+        run("second").open(&current).await.unwrap();
+        run("third").open(&current).await.unwrap();
+        run("fourth").open(&previous).await.unwrap();
+
+        assert_eq!(current_node.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(previous_node.connections.load(Ordering::Relaxed), 4);
         owner.stop().await;
     });
 }

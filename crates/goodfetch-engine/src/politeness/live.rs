@@ -18,7 +18,7 @@ use tokio::sync::{OnceCell, watch};
 
 use super::store::PolitenessStore;
 use super::{
-    Holder, HolderGone, OwnPoliteness, Politeness, PolitenessError, PolitenessOptions,
+    Holder, HolderGone, Inner, OwnPoliteness, Politeness, PolitenessError, PolitenessOptions,
     PolitenessTables, StoreDegradedStatus,
 };
 use crate::clock::Clock;
@@ -66,36 +66,58 @@ struct StoreCell {
     politeness: OnceCell<Politeness>,
 }
 
-/// The Politeness stores the engine's Runs open. Its lock is held only to
-/// find or keep a cell, never while one opens, so a store slow to open holds
-/// up only the Runs that name it.
+enum Store {
+    Opening(Arc<StoreCell>),
+    Live(Politeness),
+}
+
+/// The engine holds the lock only to look up or publish a store. Runs
+/// waiting for the same open share its cell, then keep only the Politeness.
 #[derive(Default)]
 struct Stores {
     /// The store opened last, kept for the Runs to come.
-    latest: Option<Arc<StoreCell>>,
-    /// Every store a Run is opening, and the latest.
-    known: Vec<Weak<StoreCell>>,
+    latest: Option<Politeness>,
+    opening: Vec<Weak<StoreCell>>,
+    /// A Run's handle can outlive both its opening cell and its turn as latest.
+    live: Vec<(PolitenessStoreConfiguration, Weak<Inner>)>,
 }
 
 impl Stores {
-    /// The cell of the store `configuration` names, a new one when no Run is
-    /// opening it and it is not the latest.
-    fn cell(&mut self, configuration: &PolitenessStoreConfiguration) -> Arc<StoreCell> {
-        self.known.retain(|cell| cell.strong_count() > 0);
+    fn lookup(&mut self, configuration: &PolitenessStoreConfiguration) -> Store {
+        self.opening.retain(|cell| cell.strong_count() > 0);
+        self.live.retain(|(_, store)| store.strong_count() > 0);
+        if let Some(inner) = self
+            .live
+            .iter()
+            .find(|(config, _)| config == configuration)
+            .and_then(|(_, store)| store.upgrade())
+        {
+            return Store::Live(Politeness(inner));
+        }
         if let Some(cell) = self
-            .known
+            .opening
             .iter()
             .filter_map(Weak::upgrade)
             .find(|cell| cell.configuration == *configuration)
         {
-            return cell;
+            return Store::Opening(cell);
         }
         let cell = Arc::new(StoreCell {
             configuration: configuration.clone(),
             politeness: OnceCell::new(),
         });
-        self.known.push(Arc::downgrade(&cell));
-        cell
+        self.opening.push(Arc::downgrade(&cell));
+        Store::Opening(cell)
+    }
+
+    fn keep(
+        &mut self,
+        configuration: &PolitenessStoreConfiguration,
+        store: &Politeness,
+    ) -> Option<Politeness> {
+        self.live
+            .push((configuration.clone(), Arc::downgrade(&store.0)));
+        self.latest.replace(store.clone())
     }
 }
 
@@ -164,25 +186,28 @@ impl SharedPoliteness {
             .get::<Duration>(&TIMEOUT_NAVIGATION)
             .max(settings.get::<Duration>(&TIMEOUT_FIRST_BYTE))
             .max(settings.get::<Duration>(&TIMEOUT_ACTION));
-        let cell = self.stores.lock().cell(configuration);
+        let store = self.stores.lock().lookup(configuration);
         let mut opened = false;
-        let politeness = cell
-            .politeness
-            .get_or_try_init(|| {
-                opened = true;
-                // Keep Secret resolution and connection out of the nested
-                // fetch future. Only the Run opening the store allocates.
-                Box::pin(self.open_store(configuration, settings, longest_timeout))
-            })
-            .await?
-            .clone();
+        let politeness = match &store {
+            Store::Live(politeness) => politeness,
+            Store::Opening(cell) => {
+                cell.politeness
+                    .get_or_try_init(|| {
+                        opened = true;
+                        // Keep Secret resolution and connection out of the nested
+                        // fetch future. Only the Run opening the store allocates.
+                        Box::pin(self.open_store(configuration, settings, longest_timeout))
+                    })
+                    .await?
+            }
+        };
         if opened {
-            let replaced = self.stores.lock().latest.replace(cell);
+            let replaced = self.stores.lock().keep(configuration, politeness);
             drop(replaced);
         } else if longest_timeout > Duration::ZERO {
             politeness.report_store_timeout(longest_timeout).await;
         }
-        Ok(politeness)
+        Ok(politeness.clone())
     }
 
     /// Opens the Politeness store `configuration` names: its password, its

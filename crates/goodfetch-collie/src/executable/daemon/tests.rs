@@ -19,8 +19,9 @@ use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonStoppi
 use goodfetch_protocol::formats::RUN_INDEX;
 use rstest::rstest;
 use serde_json::Value;
+use tokio_util::task::TaskTracker;
 
-use super::Machine;
+use super::{Failure, Machine};
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -632,11 +633,10 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
     );
 }
 
-/// A Daemon of major 2 that is asked to stop once and takes its time. Its
-/// runtime file, its locks and its loopback Connection are real; what it
-/// waits for is a task on the paused runtime the stop waits on, so time
-/// moves only from one of the stop's looks to the next, with no Connection
-/// open, and no test waits in real time.
+/// A Daemon of major 2 that takes its time to stop. The peer runs on a
+/// thread and the Client uses its own real-time runtime for the Connection.
+/// Only after it closes does the stop drive the paused runtime, which
+/// advances between synchronous probes of the real serving lock.
 #[derive(Clone, Copy)]
 pub(in crate::executable) struct SlowDaemon {
     /// The live Runs it answers `daemon.stop` with; `None` closes the
@@ -669,8 +669,7 @@ impl SlowDaemon {
             SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
         let environment = BTreeMap::new();
         let waiting = goodfetch_test_support::runtime();
-        let _on_waiting = waiting.enter();
-        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let clock = waiting.block_on(async { Clock::paused(std::time::UNIX_EPOCH) });
         let machine = Machine {
             identity: &identity,
             home: &home,
@@ -691,13 +690,15 @@ impl SlowDaemon {
                 pid,
             })
             .unwrap();
-        let letting_go = files.clone();
-        waiting.spawn(async move {
-            clock.sleep(self.lets_go_after).await;
-            letting_go.unpublish(pid).unwrap();
-            drop(serving_lock);
-        });
-        let asked_at = clock.now();
+        let asked_at = waiting.block_on(async { clock.now() });
+        let tasks = TaskTracker::new();
+        let release = tasks.spawn_on(
+            async move {
+                clock.sleep(self.lets_go_after).await;
+                drop(serving_lock);
+            },
+            waiting.handle(),
+        );
 
         let returned = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -709,7 +710,9 @@ impl SlowDaemon {
             });
             command(&machine, &waiting)
         });
-        (returned, clock.now().duration_since(asked_at))
+        let waited = waiting.block_on(async { clock.now().duration_since(asked_at) });
+        waiting.block_on(release).unwrap();
+        (returned, waited)
     }
 }
 
@@ -719,7 +722,7 @@ impl SlowDaemon {
 fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
     let slow = SlowDaemon {
         answers: Some(2),
-        unpublishes: false,
+        unpublishes: true,
         lets_go_after: Duration::from_secs(15),
     };
 
@@ -743,25 +746,29 @@ fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
 #[case::its_runs_are_still_ending(
     Some(2),
     false,
-    "The Daemon of major 2 (PID {pid}) accepted the stop, but still holds its serving lock after 30 seconds: its Runs may still be ending.",
+    true,
+    Some(std::process::id()),
     "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
 )]
 #[case::it_never_answered(
     None,
     false,
-    "The Daemon of major 2 (PID {pid}) closed the Connection without answering the stop, but still holds its serving lock after 30 seconds: its Runs may still be ending.",
+    false,
+    Some(std::process::id()),
     "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
 )]
 #[case::a_replacement_holds_the_lock(
     Some(0),
     true,
-    "The Daemon of major 2 accepted the stop, but its serving lock is still held after 30 seconds, perhaps by a Daemon starting in its place.",
+    true,
+    None,
     "Check `daemon status`, then run the command again."
 )]
 fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
     #[case] answers: Option<u64>,
     #[case] unpublishes: bool,
-    #[case] message: &str,
+    #[case] expected_acceptance: bool,
+    #[case] expected_pid: Option<u32>,
     #[case] fix: &str,
 ) {
     let slow = SlowDaemon {
@@ -770,26 +777,27 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (stopped, lasted) =
-        slow.during(|machine, waiting| machine.stop(waiting).map_err(super::Failure::into_error));
+    let (failure, lasted) = slow.during(|machine, waiting| {
+        machine
+            .stop(waiting)
+            .expect_err("the stop succeeded though the serving lock was still held")
+    });
 
-    let error = stopped.expect_err("the stop succeeded though the serving lock was still held");
-    assert_eq!(
-        (
-            error.data.code.as_str(),
-            error.message.as_str(),
-            error.data.details["fix"].as_str(),
-            lasted,
-        ),
-        (
-            "daemon_unreachable",
-            message
-                .replace("{pid}", &std::process::id().to_string())
-                .as_str(),
-            Some(fix),
-            Duration::from_secs(30),
-        )
-    );
+    let Failure::StopTimedOut {
+        ref major,
+        accepted,
+        pid,
+    } = failure
+    else {
+        panic!("unexpected failure: {:?}", failure.into_error());
+    };
+    assert_eq!(lasted, Duration::from_secs(30));
+    assert_eq!(major, "2");
+    assert_eq!(accepted, expected_acceptance);
+    assert_eq!(pid, expected_pid);
+    let error = failure.into_error();
+    assert_eq!(error.data.code, "daemon_unreachable");
+    assert_eq!(error.data.details["fix"], fix);
 }
 
 /// A failed restart can say only what it started. A handover may already
@@ -816,14 +824,14 @@ fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (restarted, _) = slow.during(|machine, waiting| machine.restart(waiting, false));
+    let (restarted, lasted) =
+        slow.during(|machine, waiting| super::restart(machine, waiting, false));
 
     let error = restarted
         .map(|(started, _)| started)
-        .map_err(super::Failure::into_error)
+        .map_err(Failure::into_error)
         .expect_err("the restart succeeded though the old Daemon had not stopped");
-    assert_eq!(
-        (error.data.code.as_str(), error.data.details["fix"].as_str()),
-        ("daemon_unreachable", Some(fix))
-    );
+    assert_eq!(lasted, Duration::from_secs(30));
+    assert_eq!(error.data.code, "daemon_unreachable");
+    assert_eq!(error.data.details["fix"], fix);
 }

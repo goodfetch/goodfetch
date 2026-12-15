@@ -96,9 +96,14 @@ pub(super) fn uninstall(machine: &Machine<'_>, json: bool, human: &Human) -> Exi
     }
 }
 
-/// `daemon rotate-token`.
-pub(super) fn rotate_token(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCode {
-    match rotated(machine, &runtime()) {
+/// Prints the outcome of `daemon rotate-token`.
+pub(super) fn report_rotation(
+    machine: &Machine<'_>,
+    rotation: Result<TokenRotated, Failure>,
+    json: bool,
+    human: &Human,
+) -> ExitCode {
+    match rotation {
         Ok(rotated) => {
             if json {
                 output::json(&rotated);
@@ -225,7 +230,7 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
 
 /// Replaces both tokens, then stops the Daemons that still take the old
 /// ones, waiting on `waiting` as [`Machine::stop`] does.
-fn rotated(
+pub(super) fn rotate_token(
     machine: &Machine<'_>,
     waiting: &tokio::runtime::Runtime,
 ) -> Result<TokenRotated, Failure> {

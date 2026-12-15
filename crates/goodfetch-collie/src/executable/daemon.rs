@@ -178,6 +178,13 @@ pub(super) enum Failure {
     /// version and cannot hand over, its `fix` naming this executable's
     /// `daemon restart`.
     DaemonRefused(ErrorObject),
+    /// The serving lock is still held. Only a reply confirms acceptance,
+    /// and only a published runtime file still identifies the process.
+    StopTimedOut {
+        major: String,
+        accepted: bool,
+        pid: Option<u32>,
+    },
     /// The Daemon cannot be started or reached: `daemon_unreachable`.
     Unavailable(String),
 }
@@ -209,27 +216,35 @@ impl Failure {
                 operation,
             },
             Self::DaemonRefused(error) => Self::DaemonRefused(reworded(error)),
-            Self::Unavailable(problem) => Self::of(reworded(unreachable(problem, UNAVAILABLE_FIX))),
+            Self::StopTimedOut { .. } | Self::Unavailable(_) => {
+                Self::of(reworded(self.into_error()))
+            }
         }
     }
 
     /// Logs it and answers its exit code, as `daemon launched` does, whose
     /// output is the Daemon's log.
     pub(super) fn report(&self) -> ExitCode {
-        match self {
-            Self::Refused { error, .. } => {
-                tracing::error!(code = error.data.code.as_str(), "{}", self.text());
-                ExitCode::from(exit_codes::of_error(&error.data.code, error.group()))
-            }
-            Self::DaemonRefused(error) => {
-                tracing::error!(code = error.data.code.as_str(), "{}", self.text());
-                ExitCode::from(exit_codes::DAEMON_REFUSED)
-            }
+        let error = match self {
+            Self::Refused { error, .. } | Self::DaemonRefused(error) => error,
+            Self::StopTimedOut {
+                major,
+                accepted,
+                pid,
+            } => &stop_timeout(major, *accepted, *pid),
             Self::Unavailable(problem) => {
                 tracing::error!("{problem}");
-                ExitCode::FAILURE
+                return ExitCode::FAILURE;
             }
-        }
+        };
+        let fix = error.data.details.get("fix").and_then(Value::as_str);
+        let text = format!("{} {}", error.message, fix.unwrap_or_default());
+        tracing::error!(code = error.data.code.as_str(), "{}", text.trim());
+        ExitCode::from(if matches!(self, Self::DaemonRefused(_)) {
+            exit_codes::DAEMON_REFUSED
+        } else {
+            exit_codes::of_error(&error.data.code, error.group())
+        })
     }
 
     /// Prints it as every command's failure prints (ADR 0069): under
@@ -244,8 +259,8 @@ impl Failure {
             Self::DaemonRefused(error) => {
                 output::fail_exiting(error, None, exit_codes::DAEMON_REFUSED, json, human)
             }
-            Self::Unavailable(problem) => {
-                output::fail(unreachable(problem, UNAVAILABLE_FIX), None, json, human)
+            Self::StopTimedOut { .. } | Self::Unavailable(_) => {
+                output::fail(self.into_error(), None, json, human)
             }
         }
     }
@@ -254,6 +269,11 @@ impl Failure {
     pub(super) fn into_error(self) -> ErrorObject {
         match self {
             Self::Refused { error, .. } | Self::DaemonRefused(error) => error,
+            Self::StopTimedOut {
+                major,
+                accepted,
+                pid,
+            } => stop_timeout(&major, accepted, pid),
             Self::Unavailable(problem) => unreachable(problem, UNAVAILABLE_FIX),
         }
     }
@@ -265,19 +285,38 @@ impl Failure {
             Self::Refused { error, .. } if error.data.code == CONNECTION_LOST.name
         )
     }
+}
 
-    /// What it says, for people: its message and its `fix`.
-    fn text(&self) -> String {
-        match self {
-            Self::Refused { error, .. } | Self::DaemonRefused(error) => {
-                let fix = error.data.details.get("fix").and_then(Value::as_str);
-                format!("{} {}", error.message, fix.unwrap_or_default())
-                    .trim()
-                    .to_owned()
-            }
-            Self::Unavailable(problem) => problem.clone(),
-        }
-    }
+/// The failure of a stop that found the serving lock still held after
+/// [`STOPPING`]: `daemon_unreachable`. `accepted` tells whether the
+/// Daemon answered the stop, and `pid` is its process while the runtime
+/// file still names it. A Daemon removes that file when it begins a
+/// handover or, on a normal stop, after its Runs end and just before
+/// it releases the lock. With the file gone, a replacement may already
+/// hold the lock without having published its own file, so no process
+/// is named.
+fn stop_timeout(major: &str, accepted: bool, pid: Option<u32>) -> ErrorObject {
+    let limit = STOPPING.as_secs();
+    let asked = if accepted {
+        "accepted the stop"
+    } else {
+        "closed the Connection without answering the stop"
+    };
+    let (message, fix) = match pid {
+        Some(pid) => (
+            format!(
+                "The Daemon of major {major} (PID {pid}) {asked}, but still holds its serving lock after {limit} seconds: its Runs may still be ending."
+            ),
+            "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost.",
+        ),
+        None => (
+            format!(
+                "The Daemon of major {major} {asked}, but its serving lock is still held after {limit} seconds, perhaps by a Daemon starting in its place."
+            ),
+            "Check `daemon status`, then run the command again.",
+        ),
+    };
+    unreachable(message, fix)
 }
 
 fn unavailable(what: &str) -> impl Fn(std::io::Error) -> Failure + '_ {
@@ -877,7 +916,7 @@ impl Machine<'_> {
     /// Waits, at most [`STOPPING`], for `stopped` to release its serving
     /// lock without blocking unconditionally on a fast-handover
     /// replacement's serving lock. Once that deadline passes with the lock
-    /// still held, it fails as [`Self::not_stopped`] says, `accepted` telling
+    /// still held, it fails as [`Failure::StopTimedOut`], `accepted` telling
     /// whether `stopped` answered the stop. The deadline and each wait
     /// between two looks are the Machine's Clock's, on `runtime`, the
     /// runtime that Clock runs on.
@@ -911,45 +950,16 @@ impl Machine<'_> {
                     }
                     let now = self.clock.now();
                     if now >= deadline {
-                        return Err(self.not_stopped(accepted, current.map(|current| current.pid)));
+                        return Err(Failure::StopTimedOut {
+                            major: self.major(),
+                            accepted,
+                            pid: current.map(|current| current.pid),
+                        });
                     }
                     runtime.block_on(self.clock.sleep_until(deadline.min(now + STOP_POLL)));
                 }
             }
         }
-    }
-
-    /// The failure of a stop that found the serving lock still held after
-    /// [`STOPPING`]: `daemon_unreachable`. `accepted` tells whether the
-    /// Daemon answered the stop, and `pid` is its process while the runtime
-    /// file still names it. A Daemon removes that file when it begins a
-    /// handover or, on a normal stop, after its Runs end and just before
-    /// it releases the lock. With the file gone, a replacement may already
-    /// hold the lock without having published its own file, so no process
-    /// is named.
-    fn not_stopped(&self, accepted: bool, pid: Option<u32>) -> Failure {
-        let major = self.major();
-        let limit = STOPPING.as_secs();
-        let asked = if accepted {
-            "accepted the stop"
-        } else {
-            "closed the Connection without answering the stop"
-        };
-        let (message, fix) = match pid {
-            Some(pid) => (
-                format!(
-                    "The Daemon of major {major} (PID {pid}) {asked}, but still holds its serving lock after {limit} seconds: its Runs may still be ending."
-                ),
-                "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost.",
-            ),
-            None => (
-                format!(
-                    "The Daemon of major {major} {asked}, but its serving lock is still held after {limit} seconds, perhaps by a Daemon starting in its place."
-                ),
-                "Check `daemon status`, then run the command again.",
-            ),
-        };
-        Failure::of(unreachable(message, fix))
     }
 
     /// Waits for any in-flight start or handover holding an existing
@@ -1071,25 +1081,6 @@ impl Machine<'_> {
         let daemon: DaemonState = connected.call("daemon.status", &serde_json::json!({}))?;
         connected.close();
         Ok((started, daemon))
-    }
-
-    /// Stops the running Daemon, waiting on `waiting` as [`Self::stop`]
-    /// does, then starts the pick as [`Self::start`] does. A stop that
-    /// fails starts none, which the failure's `fix` says: the Daemon it
-    /// asked to stop may still end.
-    fn restart(
-        &self,
-        waiting: &tokio::runtime::Runtime,
-        keep_alive: bool,
-    ) -> Result<(bool, DaemonState), Failure> {
-        // Before the stop: settings the start cannot use leave the running
-        // Daemon serving, with its Runs, rather than ending it and starting
-        // none.
-        self.settings()?;
-        self.stop(waiting).map_err(|failure| {
-            failure.with_fix(|fix| format!("This restart started no Daemon. {fix}"))
-        })?;
-        self.start(keep_alive)
     }
 
     /// The major's Daemon as `--json` prints it: `daemon`, or none, and the
@@ -1275,7 +1266,8 @@ pub(super) fn start(
     report_start(machine, machine.start(keep_alive), json, human)
 }
 
-fn report_start(
+/// Prints the outcome of `daemon start` or `daemon restart`.
+pub(super) fn report_start(
     machine: &Machine<'_>,
     started: Result<(bool, DaemonState), Failure>,
     json: bool,
@@ -1325,15 +1317,20 @@ fn report_stop(machine: &Machine<'_>, json: bool, stopped: Option<&DaemonStoppin
     }
 }
 
-/// `daemon restart`: stops the running Daemon, then starts the pick.
+/// `daemon restart` stops the running Daemon on the clock used by
+/// [`Machine::stop`], then starts the pick. A handover can start another
+/// Daemon even if this restart fails to stop the old one.
 pub(super) fn restart(
     machine: &Machine<'_>,
+    waiting: &tokio::runtime::Runtime,
     keep_alive: bool,
-    json: bool,
-    human: &Human,
-) -> ExitCode {
-    let restarted = machine.restart(&runtime(), keep_alive);
-    report_start(machine, restarted, json, human)
+) -> Result<(bool, DaemonState), Failure> {
+    // Settings the start cannot use leave the running Daemon serving.
+    machine.settings()?;
+    machine.stop(waiting).map_err(|failure| {
+        failure.with_fix(|fix| format!("This restart started no Daemon. {fix}"))
+    })?;
+    machine.start(keep_alive)
 }
 
 /// `daemon status`.

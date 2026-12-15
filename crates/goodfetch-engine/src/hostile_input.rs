@@ -1,7 +1,6 @@
 //! Hostile input a caller or a configuration hands the engine (ADR 0067):
-//! a header value it would send, and a name or path from outside input it
-//! would write a file under. Each is judged before it is used, so nothing it
-//! carries reaches the wire, the browser or the file system.
+//! a header value to send, a name or path to write under, or a file to
+//! import. File imports enforce the caller's byte limit while reading.
 //!
 //! A header value holding a CR, an LF or a NUL is refused with
 //! `header_value_invalid`, before it reaches CDP or a connection: it could
@@ -22,6 +21,8 @@
 //! `/` and `\` alike. ADR 0067's note for #644 puts the check in each
 //! module that makes a file of such a name (a screenshot, Run trace, Plan
 //! or download name); none calls it yet.
+
+use std::path::Path;
 
 use goodfetch_protocol::hostile_input::{
     HEADER_VALUE_INVALID, HeaderCharacter, HeaderValueInvalidDetails, PATH_UNSAFE, PathHazard,
@@ -173,6 +174,45 @@ const fn hazard_of(issue: PathIssue) -> PathHazard {
         PathIssue::Overlong => PathHazard::Overlong,
         PathIssue::DotName => PathHazard::DotName,
         PathIssue::Separator => PathHazard::Separator,
+    }
+}
+
+/// Reads the complete input on a blocking thread, probing one byte past
+/// the limit so a growing file cannot bypass a prior size check.
+///
+/// # Errors
+///
+/// Returns an error string if the file cannot be opened/read or exceeds
+/// `max_bytes`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Session, Saved identity and Filter list imports open the file on the engine's blocking pool"
+)]
+pub fn read_file_capped_blocking(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let display = path.display();
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not read `{display}`: {error}"))?;
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read `{display}`: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "`{display}` exceeds the {} limit",
+            format_byte_limit(max_bytes)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn format_byte_limit(max_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+        format!("{} MiB", max_bytes / MIB)
+    } else {
+        format!("{max_bytes} bytes")
     }
 }
 

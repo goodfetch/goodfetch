@@ -38,7 +38,8 @@ impl<'ast> Visit<'ast> for TypeIdents {
     }
 }
 
-/// Collects the public field types of `struct RunParts` from parsed Rust items.
+/// Collects the visible (`pub` and `pub(...)`) field types of `struct RunParts`
+/// from parsed Rust items.
 fn collect_run_parts_fields(items: &[syn::Item], out: &mut BTreeSet<String>) -> bool {
     let mut found = false;
     for item in items {
@@ -46,7 +47,7 @@ fn collect_run_parts_fields(items: &[syn::Item], out: &mut BTreeSet<String>) -> 
             syn::Item::Struct(item_struct) if item_struct.ident == "RunParts" => {
                 found = true;
                 for field in &item_struct.fields {
-                    if !matches!(field.vis, syn::Visibility::Public(_)) {
+                    if matches!(field.vis, syn::Visibility::Inherited) {
                         continue;
                     }
                     let mut visitor = TypeIdents {
@@ -69,7 +70,7 @@ fn collect_run_parts_fields(items: &[syn::Item], out: &mut BTreeSet<String>) -> 
 }
 
 /// A live Run's parts and the registry's own record of it, and the domain type
-/// of each public field of `RunParts`, parsed structurally via `syn`.
+/// of each visible field of `RunParts`, parsed structurally via `syn`.
 fn run_types_in(source: &str) -> BTreeSet<String> {
     let file = syn::parse_file(source).expect("invariant: runs.rs parses as valid Rust");
     let mut types: BTreeSet<String> = ["RunParts", "LiveRun", "RunSecrets"]
@@ -83,7 +84,12 @@ fn run_types_in(source: &str) -> BTreeSet<String> {
     types
 }
 
-/// Whether `ty` refers to `CallContext` (bare or path-qualified).
+/// Sentinel recorded when an `impl` touching `CallContext` contains an
+/// unexpanded macro or verbatim item that cannot be statically audited.
+const UNEXPANDED_IMPL_ITEM: &str = "<unexpanded-impl-item>";
+
+/// Whether `ty` refers to `CallContext` (bare, path-qualified, referenced,
+/// pointer, or grouped/parenthesized).
 fn is_call_context_type(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Path(path) => path
@@ -91,15 +97,117 @@ fn is_call_context_type(ty: &syn::Type) -> bool {
             .segments
             .last()
             .is_some_and(|segment| segment.ident == "CallContext"),
+        syn::Type::Reference(reference) => is_call_context_type(&reference.elem),
+        syn::Type::Ptr(ptr) => is_call_context_type(&ptr.elem),
         syn::Type::Group(group) => is_call_context_type(&group.elem),
         syn::Type::Paren(paren) => is_call_context_type(&paren.elem),
         _ => false,
     }
 }
 
-/// Collects every method across all `impl CallContext` blocks (inherent or
-/// trait) from parsed Rust items, recording its name and every type identifier
-/// appearing in its return type.
+/// Collects all type identifiers referenced inside `ty`.
+fn type_idents_in(ty: &syn::Type) -> BTreeSet<String> {
+    let mut visitor = TypeIdents {
+        skip_wrappers: false,
+        idents: BTreeSet::new(),
+    };
+    visitor.visit_type(ty);
+    visitor.idents
+}
+
+/// Whether any type argument inside `trait_path` references `CallContext`
+/// (e.g., `From<&CallContext>` or `TryFrom<CallContext>`).
+fn trait_mentions_call_context(trait_path: &syn::Path) -> bool {
+    let mut visitor = TypeIdents {
+        skip_wrappers: false,
+        idents: BTreeSet::new(),
+    };
+    visit::visit_path(&mut visitor, trait_path);
+    visitor.idents.contains("CallContext")
+}
+
+/// Records all exposed surfaces inside an `impl` block that touches `CallContext`.
+fn collect_impl_exposures(
+    item_impl: &syn::ItemImpl,
+    self_is_ctx: bool,
+    trait_has_ctx: bool,
+    found: &mut Vec<(String, BTreeSet<String>)>,
+) {
+    if trait_has_ctx {
+        let trait_name = item_impl
+            .trait_
+            .as_ref()
+            .and_then(|(path, _)| path.segments.last())
+            .map_or_else(|| "Trait".to_owned(), |seg| seg.ident.to_string());
+        found.push((
+            format!("impl {trait_name}"),
+            type_idents_in(&item_impl.self_ty),
+        ));
+    }
+
+    if self_is_ctx && let Some((trait_path, _)) = &item_impl.trait_ {
+        let mut visitor = TypeIdents {
+            skip_wrappers: false,
+            idents: BTreeSet::new(),
+        };
+        visit::visit_path(&mut visitor, trait_path);
+        if !visitor.idents.is_empty() {
+            let trait_name = trait_path
+                .segments
+                .last()
+                .map_or_else(|| "Trait".to_owned(), |seg| seg.ident.to_string());
+            found.push((format!("impl {trait_name}"), visitor.idents));
+        }
+    }
+
+    for impl_item in &item_impl.items {
+        match impl_item {
+            syn::ImplItem::Fn(method) => {
+                let mut visitor = TypeIdents {
+                    skip_wrappers: false,
+                    idents: BTreeSet::new(),
+                };
+                visitor.visit_return_type(&method.sig.output);
+                found.push((method.sig.ident.to_string(), visitor.idents));
+            }
+            syn::ImplItem::Type(assoc_ty) => {
+                found.push((
+                    format!("type {}", assoc_ty.ident),
+                    type_idents_in(&assoc_ty.ty),
+                ));
+            }
+            syn::ImplItem::Const(assoc_const) => {
+                found.push((
+                    format!("const {}", assoc_const.ident),
+                    type_idents_in(&assoc_const.ty),
+                ));
+            }
+            syn::ImplItem::Macro(mac) => {
+                let name = mac
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map_or_else(|| "unknown".to_owned(), |seg| seg.ident.to_string());
+                found.push((
+                    format!("macro!({name})"),
+                    BTreeSet::from([UNEXPANDED_IMPL_ITEM.to_owned()]),
+                ));
+            }
+            _ => {
+                found.push((
+                    "verbatim".to_owned(),
+                    BTreeSet::from([UNEXPANDED_IMPL_ITEM.to_owned()]),
+                ));
+            }
+        }
+    }
+}
+
+/// Collects every surface through which `CallContext` can expose a type:
+/// visible fields on `struct CallContext`, methods, associated types/constants,
+/// trait type arguments, `From<CallContext>`-style reverse trait impls, and
+/// unexpanded macro/verbatim items (which fail closed).
 fn collect_call_context_accessors(
     items: &[syn::Item],
     found: &mut Vec<(String, BTreeSet<String>)>,
@@ -107,18 +215,27 @@ fn collect_call_context_accessors(
     let mut impl_blocks = 0;
     for item in items {
         match item {
-            syn::Item::Impl(item_impl) if is_call_context_type(&item_impl.self_ty) => {
-                impl_blocks += 1;
-                for impl_item in &item_impl.items {
-                    let syn::ImplItem::Fn(method) = impl_item else {
+            syn::Item::Struct(item_struct) if item_struct.ident == "CallContext" => {
+                for (index, field) in item_struct.fields.iter().enumerate() {
+                    if matches!(field.vis, syn::Visibility::Inherited) {
                         continue;
-                    };
-                    let mut visitor = TypeIdents {
-                        skip_wrappers: false,
-                        idents: BTreeSet::new(),
-                    };
-                    visitor.visit_return_type(&method.sig.output);
-                    found.push((method.sig.ident.to_string(), visitor.idents));
+                    }
+                    let label = field.ident.as_ref().map_or_else(
+                        || format!("field {index}"),
+                        |ident| format!("field {ident}"),
+                    );
+                    found.push((label, type_idents_in(&field.ty)));
+                }
+            }
+            syn::Item::Impl(item_impl) => {
+                let self_is_ctx = is_call_context_type(&item_impl.self_ty);
+                let trait_has_ctx = item_impl
+                    .trait_
+                    .as_ref()
+                    .is_some_and(|(path, _)| trait_mentions_call_context(path));
+                if self_is_ctx || trait_has_ctx {
+                    impl_blocks += 1;
+                    collect_impl_exposures(item_impl, self_is_ctx, trait_has_ctx, found);
                 }
             }
             syn::Item::Mod(item_mod) => {
@@ -132,8 +249,8 @@ fn collect_call_context_accessors(
     impl_blocks
 }
 
-/// Each method across every `impl CallContext` block in `source`, with the set
-/// of type identifiers referenced in its return type.
+/// Each surface across `struct CallContext` and every `impl` touching
+/// `CallContext` in `source`, with the set of type identifiers it exposes.
 fn accessors_in(source: &str) -> Vec<(String, BTreeSet<String>)> {
     let file = syn::parse_file(source).expect("invariant: composition.rs parses as valid Rust");
     let mut found = Vec::new();
@@ -145,13 +262,15 @@ fn accessors_in(source: &str) -> Vec<(String, BTreeSet<String>)> {
     found
 }
 
-/// Accessors of `CallContext` whose return type exposes any Run power type.
+/// Accessors or impl surfaces of `CallContext` that expose any Run power type
+/// (or contain an unexpanded macro/verbatim item that cannot be audited).
 fn leaking_accessors(composition_source: &str, runs_source: &str) -> Vec<(String, Vec<String>)> {
-    let run_types = run_types_in(runs_source);
+    let mut forbidden = run_types_in(runs_source);
+    forbidden.insert(UNEXPANDED_IMPL_ITEM.to_owned());
     accessors_in(composition_source)
         .into_iter()
         .filter_map(|(name, returned)| {
-            let leaked: Vec<String> = returned.intersection(&run_types).cloned().collect();
+            let leaked: Vec<String> = returned.intersection(&forbidden).cloned().collect();
             (!leaked.is_empty()).then_some((name, leaked))
         })
         .collect()
@@ -217,6 +336,69 @@ fn syn_call_context_check_catches_leaks_in_secondary_impl_blocks_and_wrapped_ret
             ("leaked_identity".to_owned(), vec!["RunIdentity".to_owned()]),
             ("leaked_plugins".to_owned(), vec!["RunPlugins".to_owned()]),
             ("leaked_live_run".to_owned(), vec!["LiveRun".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn syn_call_context_check_catches_deref_ref_impl_from_restricted_fields_and_macros() {
+    let synthetic_runs = r"
+        pub struct RunParts {
+            pub identity: RunIdentity,
+            pub end: RunEnd,
+            pub(super) internal_power: RunInternalPower,
+            pub(crate) crate_power: Arc<RunCratePower>,
+        }
+    ";
+    let synthetic_composition = r"
+        pub struct CallContext {
+            private_ok: EngineContext,
+            pub leaked_field: RunIdentity,
+            pub(crate) leaked_crate_power: Arc<RunCratePower>,
+        }
+
+        impl CallContext {
+            pub(crate) fn leak_internal(&self) -> &RunInternalPower { loop {} }
+            leak_macro!();
+        }
+
+        impl std::ops::Deref for CallContext {
+            type Target = RunIdentity;
+            fn deref(&self) -> &Self::Target { loop {} }
+        }
+
+        impl RunAccess for &CallContext {
+            fn leaked_end(self) -> RunEnd { loop {} }
+        }
+
+        impl From<&CallContext> for RunIdentity {
+            fn from(_: &CallContext) -> Self { loop {} }
+        }
+    ";
+
+    let leaks = leaking_accessors(synthetic_composition, synthetic_runs);
+    assert_eq!(
+        leaks,
+        vec![
+            (
+                "field leaked_field".to_owned(),
+                vec!["RunIdentity".to_owned()]
+            ),
+            (
+                "field leaked_crate_power".to_owned(),
+                vec!["RunCratePower".to_owned()]
+            ),
+            (
+                "leak_internal".to_owned(),
+                vec!["RunInternalPower".to_owned()]
+            ),
+            (
+                "macro!(leak_macro)".to_owned(),
+                vec![UNEXPANDED_IMPL_ITEM.to_owned()]
+            ),
+            ("type Target".to_owned(), vec!["RunIdentity".to_owned()]),
+            ("leaked_end".to_owned(), vec!["RunEnd".to_owned()]),
+            ("impl From".to_owned(), vec!["RunIdentity".to_owned()]),
         ]
     );
 }

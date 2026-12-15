@@ -2,9 +2,10 @@
 // settings and environment. Rust's unit tests of `goodfetch-collie-client`'s and
 // `goodfetch-collie`'s `testing` modules and Python's `test_testing_kit.py`
 // are their twins.
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import { playScript, type PlayedScript } from "@goodfetch/test-support";
+import { playScript, protocolCounts, type InMemoryTransport } from "@goodfetch/test-support";
 import { describe, expect, test } from "vitest";
 import { ClientConnection } from "./client-connection.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
@@ -34,9 +35,9 @@ const SHORT_TIMEOUTS = {
   close: 5_000,
 };
 
-function openScripted(played: PlayedScript, needs: Product): Promise<ClientConnection> {
+function openScripted(transport: InMemoryTransport, needs: Product): Promise<ClientConnection> {
   return ClientConnection.open({
-    transport: played.transport,
+    transport,
     needs,
     errorClasses: collieErrorClasses,
     operationNames: collieOperationNames,
@@ -80,7 +81,7 @@ describe("a Product test engine", () => {
             GOODFETCH_BROWSERS_PATH: join("/caller", "browsers"),
             [enginePathVariable]: `/${needs}`,
           });
-          return openScripted(played, needs);
+          return openScripted(played.transport, needs);
         },
       });
 
@@ -92,6 +93,17 @@ describe("a Product test engine", () => {
 
   test("disposal waits for close and removes the home even when close fails", async () => {
     const played = playScript("run/abort-refused.json");
+    const closing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    // Let the Scripted engine answer the abort, then hold EOF until we inspect the home.
+    const readable = played.transport.readable.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        flush() {
+          closing.resolve();
+          return release.promise;
+        },
+      }),
+    );
     let home = "";
     const kit = await startProductTestEngine({
       enginePathVariable: ENGINE_PATH,
@@ -99,7 +111,7 @@ describe("a Product test engine", () => {
       connect(parts) {
         home = parts.env["GOODFETCH_HOME"] ?? "";
         expect(parts.project).toBeNull();
-        return openScripted(played, "collie");
+        return openScripted({ readable, writable: played.transport.writable }, "collie");
       },
     });
 
@@ -107,9 +119,19 @@ describe("a Product test engine", () => {
       await kit.connection.start({ runId: "nightly" });
       expect((await stat(home)).isDirectory()).toBe(true);
     } finally {
-      await expect(kit[Symbol.asyncDispose]()).rejects.toMatchObject({
-        code: "run_state_unavailable",
-      });
+      const aborting = played.until((messages) =>
+        protocolCounts(messages).requests.includes("run.abort"),
+      );
+      const disposed = kit[Symbol.asyncDispose]();
+      try {
+        await aborting;
+        expect(existsSync(home)).toBe(true);
+        await closing.promise;
+        expect((await stat(home)).isDirectory()).toBe(true);
+      } finally {
+        release.resolve();
+        await expect(disposed).rejects.toMatchObject({ code: "run_state_unavailable" });
+      }
     }
     expect(played.done()).toEqual({ kind: "finished" });
     await expect(stat(home)).rejects.toMatchObject({ code: "ENOENT" });
@@ -120,7 +142,7 @@ describe("a Product test engine", () => {
     await using kit = await startProductTestEngine({
       enginePathVariable: ENGINE_PATH,
       options: { env: {} },
-      connect: () => openScripted(played, "collie"),
+      connect: () => openScripted(played.transport, "collie"),
     });
 
     await expect(kit.reconcile("missing", "action", "happened")).rejects.toMatchObject({

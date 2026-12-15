@@ -101,18 +101,6 @@ pub(crate) struct ChromiumImportOutcome {
     pub(crate) warnings: Vec<ImportWarning>,
 }
 
-/// Returns the canonical browser family label for `browser`.
-pub(crate) const fn browser_family_label(browser: BrowserName) -> &'static str {
-    match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    }
-}
-
 /// Returns the running browser family label for the engine's default launched
 /// Chromium build based on `pins` and the current platform (`"chrome"` when
 /// launching pinned Chrome for Testing; `"chromium"` when launching
@@ -155,7 +143,8 @@ pub(crate) fn profile_browser_major(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
     ) {
-        let exe = launch::resolve_installed_executable(browser).ok()?;
+        let roots = profile_directory::BrowserRoots::current();
+        let exe = launch::resolve_installed_executable(browser, &roots).ok()?;
         return read_executable_major_version(&exe);
     }
     match browser_source(
@@ -242,7 +231,7 @@ pub(crate) async fn read_chromium_browser(
         request.browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave | BrowserName::Chromium
     ) {
-        let name = browser_family_label(request.browser);
+        let name = request.browser.as_str();
         return Err(CallError::new(
             &CAPABILITY_UNAVAILABLE,
             format!(
@@ -291,7 +280,7 @@ pub(crate) async fn read_chromium_browser(
     reader_owner.stop().await;
 
     let (state, warnings) = read_result?;
-    let source_family = browser_family_label(request.browser);
+    let source_family = request.browser.as_str();
 
     Ok(ChromiumImportOutcome {
         state,
@@ -320,14 +309,15 @@ async fn prepare_source(
 
     owner
         .blocking(move || {
+            let roots = profile_directory::BrowserRoots::current();
             let data_dir = match explicit_dir {
                 Some(path) => path,
-                None => profile_directory::default_user_data_dir(browser).ok_or_else(|| {
+                None => roots.default_user_data_dir(browser).ok_or_else(|| {
                     CallError::new(
                         &BROWSER_NOT_INSTALLED,
                         format!(
                             "Could not determine a default user data directory for `{}`.",
-                            browser_family_label(browser)
+                            browser.as_str()
                         ),
                         &BrowserNotInstalledDetails {
                             missing: MissingBrowser::Path {
@@ -339,15 +329,13 @@ async fn prepare_source(
                     )
                 })?,
             };
-            let _validated = profile_directory::inspect(
+            let validated = roots.inspect(
                 &data_dir,
                 browser,
                 chromium_profile.as_deref(),
                 None,
                 layer,
             )?;
-            let locale =
-                profile_directory::read_profile_locale(&data_dir, chromium_profile.as_deref());
 
             let executable = if let Some(path) = explicit_exe {
                 if !path.is_file() {
@@ -355,18 +343,13 @@ async fn prepare_source(
                 }
                 path
             } else {
-                let candidates = launch::candidate_executables(browser);
-                candidates
-                    .iter()
-                    .find(|path| path.is_file())
-                    .cloned()
-                    .ok_or_else(|| launch::missing_browser_error(browser, &candidates))?
+                launch::resolve_installed_executable(browser, &roots)?
             };
 
             Ok(PreparedSource {
                 data_dir,
                 executable,
-                locale,
+                locale: validated.locale,
             })
         })
         .await

@@ -13,8 +13,106 @@ use goodfetch_protocol::page::session::{
 };
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::settings::session_source::BrowserName;
+use rstest::rstest;
 
-use super::inspect;
+use super::{BrowserRoots, inspect};
+
+#[rstest]
+#[case::profile(" nl-NL ,nl", "nl-NL")]
+#[case::local_state("  ", "en-GB")]
+fn inspection_uses_the_named_profiles_first_language_then_the_app_locale(
+    #[case] languages: &str,
+    #[case] expected: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("Profile 2");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(
+        dir.path().join("Local State"),
+        r#"{"intl":{"app_locale":"en-GB"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("Preferences"),
+        serde_json::json!({"intl": {"accept_languages": languages}}).to_string(),
+    )
+    .unwrap();
+
+    let checked = inspect(
+        dir.path(),
+        BrowserName::Chrome,
+        Some("Profile 2"),
+        None,
+        SettingsLayer::Run,
+    )
+    .unwrap();
+
+    assert_eq!(checked.locale.as_deref(), Some(expected));
+}
+
+/// Covers: `story:5-66`, `error:profile_directory_in_use`
+#[rstest]
+#[case::xdg("xdg/google-chrome/Default")]
+#[case::beta("xdg/google-chrome-beta")]
+#[case::home_even_with_xdg("home/.config/chromium")]
+#[case::macos("home/Library/Application Support/Google/Chrome")]
+#[case::windows("local/Microsoft/Edge/User Data")]
+fn inspection_rejects_default_profile_locations_on_every_platform(#[case] relative: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = BrowserRoots::from_environment(|name| match name {
+        "HOME" => Some(dir.path().join("home")),
+        "XDG_CONFIG_HOME" => Some(dir.path().join("xdg")),
+        "LOCALAPPDATA" => Some(dir.path().join("local")),
+        _ => None,
+    });
+    let path = dir.path().join(relative);
+    std::fs::create_dir_all(&path).unwrap();
+
+    let error = roots
+        .inspect(&path, BrowserName::Chrome, None, None, SettingsLayer::Run)
+        .unwrap_err();
+
+    assert_eq!(error.code(), PROFILE_DIRECTORY_IN_USE.name);
+    assert_eq!(
+        error.details().unwrap()["reason"],
+        "default_user_data_directory"
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[rstest]
+#[case::configured("xdg", "xdg/google-chrome")]
+#[case::empty("", "home/.config/google-chrome")]
+fn chrome_uses_a_nonempty_config_home_before_the_home_directory(
+    #[case] config: &str,
+    #[case] expected: &str,
+) {
+    let roots = BrowserRoots::from_environment(|name| match name {
+        "HOME" => Some("home".into()),
+        "XDG_CONFIG_HOME" => Some(config.into()),
+        _ => None,
+    });
+
+    assert_eq!(
+        roots.default_user_data_dir(BrowserName::Chrome),
+        Some(expected.into())
+    );
+}
+
+#[test]
+fn windows_checks_the_users_install_before_the_machine_installs() {
+    let roots = BrowserRoots::from_environment(|name| match name {
+        "LOCALAPPDATA" => Some("local".into()),
+        "PROGRAMFILES" => Some("programs".into()),
+        "PROGRAMFILES(X86)" => Some("x86".into()),
+        _ => None,
+    });
+
+    assert_eq!(
+        roots.windows_executable_bases().collect::<Vec<_>>(),
+        ["local", "programs", "x86"].map(std::path::Path::new),
+    );
+}
 
 /// Covers: `story:5-66`, `error:profile_directory_in_use`
 #[test]

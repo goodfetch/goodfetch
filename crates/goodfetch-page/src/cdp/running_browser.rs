@@ -139,17 +139,6 @@ fn unsupported(browser: &str, reason: &str, fix: &str) -> CallError {
     )
 }
 
-fn browser_label(browser: BrowserName) -> &'static str {
-    match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    }
-}
-
 fn inspect_url(browser: BrowserName) -> &'static str {
     match browser {
         BrowserName::Edge => "edge://inspect/#remote-debugging",
@@ -166,14 +155,16 @@ fn resolve_and_check_policy(
 ) -> Result<PathBuf, CallError> {
     let data_dir = match explicit_path {
         Some(path) => path,
-        None => profile_directory::default_user_data_dir(browser).ok_or_else(|| {
-            unreachable_active_port(
-                &format!("running_browser:{}", browser_label(browser)),
-                browser,
-                layer,
-                "could not resolve the browser's default user data directory",
-            )
-        })?,
+        None => profile_directory::BrowserRoots::current()
+            .default_user_data_dir(browser)
+            .ok_or_else(|| {
+                unreachable_active_port(
+                    &format!("running_browser:{}", browser.as_str()),
+                    browser,
+                    layer,
+                    "could not resolve the browser's default user data directory",
+                )
+            })?,
     };
 
     check_remote_debugging_policy(browser, &data_dir)?;
@@ -286,7 +277,7 @@ fn policy_disabled_error(
     policy_path: Option<String>,
     policy_key: &str,
 ) -> CallError {
-    let label = browser_label(browser);
+    let label = browser.as_str();
     CallError::new(
         &REMOTE_DEBUGGING_DISABLED_BY_POLICY,
         format!(
@@ -361,7 +352,7 @@ fn unreachable_active_port(
         &CDP_URL_UNREACHABLE,
         format!(
             "No consented remote debugging endpoint found for `{}` at `{target}`: {why}.",
-            browser_label(browser)
+            browser.as_str()
         ),
         &CdpUrlUnreachableDetails {
             url: target.to_owned(),
@@ -370,7 +361,7 @@ fn unreachable_active_port(
             fix: format!(
                 "Open `{}` in `{}` and enable remote debugging, then approve the connection prompt.",
                 inspect_url(browser),
-                browser_label(browser),
+                browser.as_str(),
             ),
         },
     )

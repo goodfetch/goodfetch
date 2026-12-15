@@ -18,7 +18,7 @@ use goodfetch_protocol::group::{
     GROUP_MEMBER_UNKNOWN, MemberCapabilities, MemberHeadroom, MemberRoute, PlacementRequest,
 };
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
 };
@@ -130,15 +130,14 @@ fn slot_changed_noticeably(prev: u32, cur: u32) -> bool {
 #[must_use]
 pub fn machine_bound_source_key(source: &SessionSource) -> Option<String> {
     match source {
-        SessionSource::ProfileDirectory { path, browser, .. } => Some(format!(
-            "profile_directory:{}:{path}",
-            browser_name(*browser)
-        )),
+        SessionSource::ProfileDirectory { path, browser, .. } => {
+            Some(format!("profile_directory:{}:{path}", browser.as_str()))
+        }
         SessionSource::InstalledBrowser { browser, .. } => {
-            Some(format!("installed_browser:{}", browser_name(*browser)))
+            Some(format!("installed_browser:{}", browser.as_str()))
         }
         SessionSource::RunningBrowser { browser, .. } => {
-            Some(format!("running_browser:{}", browser_name(*browser)))
+            Some(format!("running_browser:{}", browser.as_str()))
         }
         SessionSource::CdpUrl { url, .. } if is_loopback_cdp_url(url) => {
             Some(format!("cdp_url:{url}"))
@@ -167,17 +166,6 @@ pub fn is_loopback_cdp_url(url: &str) -> bool {
     trimmed
         .parse::<IpAddr>()
         .is_ok_and(|ip| ip.to_canonical().is_loopback())
-}
-
-fn browser_name(browser: BrowserName) -> &'static str {
-    match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    }
 }
 
 /// Selects the best eligible Group member from `members` to run `request`
@@ -424,7 +412,7 @@ fn member_has_source(member: &MemberRecord, source: &SessionSource, source_key: 
     match source {
         SessionSource::InstalledBrowser { browser, .. }
         | SessionSource::RunningBrowser { browser, .. } => {
-            let name = browser_name(*browser);
+            let name = browser.as_str();
             member
                 .capabilities
                 .browsers

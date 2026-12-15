@@ -28,6 +28,7 @@ use goodfetch_engine::politeness::{
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::{Carried, Keychain, Secrets};
 use goodfetch_engine::settings::{Layers, Values, resolve};
+use goodfetch_engine::sync::{AtomicU64, Ordering};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{
@@ -3019,6 +3020,12 @@ fn resp_single_shard_slots(port: u16) -> Vec<u8> {
     format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n").into_bytes()
 }
 
+#[derive(Default)]
+struct StoreNode {
+    connections: AtomicU64,
+    loaded_scripts: tokio::sync::Mutex<std::collections::HashSet<String>>,
+}
+
 /// Runs a minimal loopback RESP2 cluster node for testing `MOVED` -> `NOSCRIPT`
 /// recovery. When `redirect_to` is `Some(port)`, `EVALSHA`/`EVAL` answer
 /// `-MOVED 0 127.0.0.1:<port>`; otherwise the node serves scripts from its own
@@ -3028,7 +3035,7 @@ async fn serve_fake_cluster_node(
     listener: tokio::net::TcpListener,
     advertised_seed_port: u16,
     redirect_to: Option<u16>,
-    loaded_scripts: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    node: Arc<StoreNode>,
     owner: TaskOwner,
 ) {
     let token = owner.token().clone();
@@ -3040,7 +3047,8 @@ async fn serve_fake_cluster_node(
         let Ok((socket, _)) = accepted else {
             break;
         };
-        let loaded = Arc::clone(&loaded_scripts);
+        node.connections.fetch_add(1, Ordering::Relaxed);
+        let node = Arc::clone(&node);
         let conn_token = token.clone();
         owner.spawn(async move {
             let (read_half, mut write_half) = socket.into_split();
@@ -3071,7 +3079,7 @@ async fn serve_fake_cluster_node(
                                 .map(|b| String::from_utf8_lossy(b).into_owned())
                                 .unwrap_or_default();
                             let sha = redis::Script::new(&source).get_hash().to_owned();
-                            loaded.lock().await.insert(sha.clone());
+                            node.loaded_scripts.lock().await.insert(sha.clone());
                             format!("${}\r\n{sha}\r\n", sha.len()).into_bytes()
                         } else {
                             b"+OK\r\n".to_vec()
@@ -3085,7 +3093,7 @@ async fn serve_fake_cluster_node(
                                 .get(1)
                                 .map(|b| String::from_utf8_lossy(b).into_owned())
                                 .unwrap_or_default();
-                            if loaded.lock().await.contains(&sha) {
+                            if node.loaded_scripts.lock().await.contains(&sha) {
                                 b"*2\r\n:1\r\n:1\r\n".to_vec()
                             } else {
                                 b"-NOSCRIPT No matching script. Please use EVAL.\r\n".to_vec()
@@ -3101,7 +3109,7 @@ async fn serve_fake_cluster_node(
                                 .map(|b| String::from_utf8_lossy(b).into_owned())
                                 .unwrap_or_default();
                             let sha = redis::Script::new(&source).get_hash().to_owned();
-                            loaded.lock().await.insert(sha);
+                            node.loaded_scripts.lock().await.insert(sha);
                             b"*2\r\n:1\r\n:1\r\n".to_vec()
                         }
                     }
@@ -3114,6 +3122,58 @@ async fn serve_fake_cluster_node(
         });
     }
     owner.stop().await;
+}
+
+/// Two Runs opening the same store concurrently resolve its password once
+/// and share its command and wake connections.
+///
+/// Covers: `story:3-83`
+#[test]
+fn runs_opening_the_same_store_at_once_share_one_connection() {
+    const PASSWORD: &str = "fake-store-password";
+    let env = TestEnv::new();
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let node = Arc::new(StoreNode::default());
+        owner.spawn(serve_fake_cluster_node(
+            listener,
+            address.port(),
+            None,
+            Arc::clone(&node),
+            owner.child(),
+        ));
+        let settings = precedence_settings(&format!("redis://{address}"), None);
+        let secrets = secrets_with_env(&env, &owner, "TEST_VALKEY_PW", PASSWORD);
+        let shared = shared_politeness_for(&env, "politeness.sqlite", "engine", secrets, &owner);
+        let first = run_politeness_for(&env, Arc::clone(&shared), "first");
+        let second = run_politeness_for(&env, shared, "second");
+        let opening = first.open(&settings);
+        let joining = second.open(&settings);
+        tokio::pin!(opening, joining);
+
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        assert!(futures_util::poll!(&mut joining).is_pending());
+        tokio::try_join!(opening, joining).unwrap();
+
+        let audit = AuditLog::of(
+            &Home::new(env.home().to_path_buf()),
+            None,
+            Arc::clone(&owner),
+        );
+        let resolutions = audit
+            .export()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.entry.details["reference"] == "env:TEST_VALKEY_PW")
+            .count();
+        assert_eq!(resolutions, 1, "both Runs share one password resolution");
+        assert_eq!(node.connections.load(Ordering::Relaxed), 2);
+        owner.stop().await;
+    });
 }
 
 /// When a Cluster `EVALSHA` is redirected via `MOVED` to a shard that was
@@ -3138,8 +3198,7 @@ fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_scrip
         let seed_port = seed_listener.local_addr().unwrap().port();
         let target_port = target_listener.local_addr().unwrap().port();
 
-        let seed_scripts = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
-        let target_scripts = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let target = Arc::new(StoreNode::default());
 
         let seed_owner = owner.child();
         let target_owner = owner.child();
@@ -3147,14 +3206,14 @@ fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_scrip
             seed_listener,
             seed_port,
             Some(target_port),
-            Arc::clone(&seed_scripts),
+            Arc::new(StoreNode::default()),
             seed_owner,
         ));
         owner.spawn(serve_fake_cluster_node(
             target_listener,
             seed_port,
             None,
-            Arc::clone(&target_scripts),
+            Arc::clone(&target),
             target_owner,
         ));
 
@@ -3173,7 +3232,7 @@ fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_scrip
             .with_work(work.clone());
 
         assert!(
-            target_scripts.lock().await.is_empty(),
+            target.loaded_scripts.lock().await.is_empty(),
             "target shard omitted from stale CLUSTER SLOTS must start with an empty script cache"
         );
 
@@ -3188,7 +3247,7 @@ fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_scrip
             "NOSCRIPT fallback must count exactly one Row::PolitenessScriptSends"
         );
         assert_eq!(
-            target_scripts.lock().await.len(),
+            target.loaded_scripts.lock().await.len(),
             1,
             "EVAL fallback must populate the target shard's script cache"
         );

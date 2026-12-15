@@ -170,7 +170,9 @@ impl SharedPoliteness {
             .politeness
             .get_or_try_init(|| {
                 opened = true;
-                self.open_store(configuration, settings, longest_timeout)
+                // Keep Secret resolution and connection out of the nested
+                // fetch future. Only the Run opening the store allocates.
+                Box::pin(self.open_store(configuration, settings, longest_timeout))
             })
             .await?
             .clone();
@@ -504,9 +506,7 @@ mod tests {
     use goodfetch_protocol::secret_reference::{Provider, SecretReference};
     use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_test_support::TestEnv;
-    use secrecy::SecretString;
     use serde_json::json;
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::{
         PolitenessError, PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
@@ -540,12 +540,10 @@ mod tests {
         resolve(&layers, Product::Collie, Product::Collie).unwrap()
     }
 
-    /// A Secret provider that counts the passwords asked of it, and answers
-    /// each once the test releases it.
+    /// A Secret provider that reports a missing password once released.
     struct PasswordGate {
         attempts: AtomicU64,
         release: tokio::sync::Semaphore,
-        password: Option<&'static str>,
     }
 
     impl PasswordGate {
@@ -559,9 +557,7 @@ mod tests {
             Box::pin(async move {
                 self.attempts.fetch_add(1, Ordering::Relaxed);
                 let _permit = self.release.acquire().await.unwrap();
-                self.password
-                    .map(SecretString::from)
-                    .ok_or(ProviderFailure::Missing)
+                Err(ProviderFailure::Missing)
             })
         }
 
@@ -570,14 +566,13 @@ mod tests {
         }
     }
 
-    /// Settings naming the Politeness store `namespace` on loopback `port`.
-    fn store_settings(namespace: &str, port: u16) -> crate::settings::Resolved {
+    fn store_settings(namespace: &str) -> crate::settings::Resolved {
         let config = json!({
             "politeness": {
                 "sharing": "shared",
                 "store": {
                     "namespace": namespace,
-                    "addressing": { "kind": "server", "url": format!("redis://127.0.0.1:{port}") },
+                    "addressing": { "kind": "server", "url": "redis://127.0.0.1:6379" },
                     "password": "env:STORE_PASSWORD"
                 }
             }
@@ -594,17 +589,14 @@ mod tests {
         resolve(&layers, Product::Collie, Product::Collie).unwrap()
     }
 
-    /// Two Runs of one engine, whose store passwords come from the gate,
-    /// which answers `password`, or that it is missing.
+    /// Two Runs of one engine sharing the same Secret provider.
     fn store_runs(
         env: &TestEnv,
         owner: &Arc<TaskOwner>,
-        password: Option<&'static str>,
     ) -> ([RunPoliteness; 2], Arc<PasswordGate>) {
         let gate = Arc::new(PasswordGate {
             attempts: AtomicU64::new(0),
             release: tokio::sync::Semaphore::new(0),
-            password,
         });
         let provider = Arc::clone(&gate) as Arc<dyn SecretProvider>;
         let clock = Clock::paused(env.start_time());
@@ -667,36 +659,6 @@ mod tests {
         woken
     }
 
-    /// Answers every RESP2 command of `socket` as a store with nothing in it
-    /// answers the ones that open it: a loaded script's hash, `OK` otherwise.
-    async fn answer_empty(socket: tokio::net::TcpStream) -> std::io::Result<()> {
-        let (read, mut write) = socket.into_split();
-        let mut read = BufReader::new(read);
-        let mut line = String::new();
-        while read.read_line(&mut line).await? > 0 {
-            let parts: usize = line.trim_end()[1..].parse().unwrap();
-            let mut command = Vec::new();
-            for _ in 0..parts {
-                line.clear();
-                read.read_line(&mut line).await?;
-                let length: usize = line.trim_end()[1..].parse().unwrap();
-                let mut part = vec![0; length + 2];
-                read.read_exact(&mut part).await?;
-                part.truncate(length);
-                command.push(String::from_utf8(part).unwrap());
-            }
-            line.clear();
-            let answer = match command.as_slice() {
-                [script, load, body] if script == "SCRIPT" && load == "LOAD" => {
-                    format!("+{}\r\n", redis::Script::new(body).get_hash())
-                }
-                _ => "+OK\r\n".to_owned(),
-            };
-            write.write_all(answer.as_bytes()).await?;
-        }
-        Ok(())
-    }
-
     /// A Run whose Secret provider is slow to answer its store's password
     /// holds up no Run that names another store.
     ///
@@ -706,8 +668,8 @@ mod tests {
         let env = TestEnv::new();
         goodfetch_test_support::runtime().block_on(async {
             let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-            let ([first, second], gate) = store_runs(&env, &owner, None);
-            let (one, two) = (store_settings("one", 6379), store_settings("two", 6379));
+            let ([first, second], gate) = store_runs(&env, &owner);
+            let (one, two) = (store_settings("one"), store_settings("two"));
             let mut slow = Box::pin(first.open(&one));
             let mut other = Box::pin(second.open(&two));
 
@@ -727,57 +689,6 @@ mod tests {
         });
     }
 
-    /// Two Runs that open the same store at once share one connection: its
-    /// password is asked for once.
-    ///
-    /// Covers: `story:3-83`
-    #[test]
-    fn runs_opening_the_same_store_at_once_share_one_connection() {
-        let env = TestEnv::new();
-        goodfetch_test_support::real_time_runtime().block_on(async {
-            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
-            let settings = store_settings("same", listener.local_addr().unwrap().port());
-            let connected = Arc::new(AtomicU64::new(0));
-            let accepted = Arc::clone(&connected);
-            let sockets = owner.child();
-            let stopped = owner.token().clone();
-            owner.spawn(async move {
-                while let Some(Ok((socket, _))) =
-                    stopped.run_until_cancelled(listener.accept()).await
-                {
-                    accepted.fetch_add(1, Ordering::Relaxed);
-                    let stopped = stopped.clone();
-                    sockets.spawn(async move {
-                        stopped.run_until_cancelled(answer_empty(socket)).await;
-                    });
-                }
-                sockets.stop().await;
-            });
-            let ([first, second], gate) = store_runs(&env, &owner, Some("hunter2"));
-            let mut opening = Box::pin(first.open(&settings));
-            let mut joining = Box::pin(second.open(&settings));
-
-            assert_pending(opening.as_mut());
-            assert_pending(joining.as_mut());
-            assert_eq!(gate.attempts(), 1, "the second Run joins the first's open");
-
-            gate.release.add_permits(1);
-            let (opened, joined) = tokio::join!(opening, joining);
-            opened.unwrap();
-            joined.unwrap();
-            assert_eq!(gate.attempts(), 1, "the store is opened once");
-            assert_eq!(
-                connected.load(Ordering::Relaxed),
-                2,
-                "one connection for its commands and one for its wakes"
-            );
-            owner.stop().await;
-        });
-    }
-
     /// A Run that leaves while it opens a store hands the open over to the
     /// Run waiting for the same one.
     ///
@@ -787,8 +698,8 @@ mod tests {
         let env = TestEnv::new();
         goodfetch_test_support::runtime().block_on(async {
             let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-            let ([first, second], gate) = store_runs(&env, &owner, None);
-            let settings = store_settings("left", 6379);
+            let ([first, second], gate) = store_runs(&env, &owner);
+            let settings = store_settings("left");
             let mut opening = Box::pin(first.open(&settings));
             let mut waiting = Box::pin(second.open(&settings));
 

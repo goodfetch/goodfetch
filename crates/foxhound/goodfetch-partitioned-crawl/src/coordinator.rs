@@ -969,8 +969,14 @@ impl State {
             .forwarding_settlements
             .iter()
             .find(|s| s.source_run_id == *run_id && s.source_partition == partition);
+        // The live worker may retain more names than the shared crawl
+        // budget allowed on disk. Prefer it at equal revision unless the
+        // store also carries an unclassified loss or a drain watermark.
         if let Some(worker) = &status.settlement
-            && saved.is_none_or(|s| s.revision < worker.revision)
+            && saved.is_none_or(|s| {
+                s.revision < worker.revision
+                    || (s.revision == worker.revision && !s.recovered && s.unclassified.is_none())
+            })
         {
             return Some(status);
         }
@@ -4531,15 +4537,21 @@ enum ForwardingProgress {
     Unavailable,
 }
 
+struct ForwardingPoll {
+    progress: ForwardingProgress,
+    recoveries: Vec<ForwardingSettlement>,
+}
+
 async fn poll_forwarders(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
     observed: &mut PartitionedCrawlRecord,
-) -> ForwardingProgress {
+) -> ForwardingPoll {
     let mut progress = ForwardingProgress::Settled;
+    let mut recoveries = Vec::new();
     for index in 0..observed.map.slots.len() {
         let slot = &observed.map.slots[index];
-        let Some(status) = query_slot_forward_status(state, peer, slot).await else {
+        let Some(mut status) = query_slot_forward_status(state, peer, slot).await else {
             if progress != ForwardingProgress::Pending {
                 progress = ForwardingProgress::Unavailable;
             }
@@ -4547,7 +4559,20 @@ async fn poll_forwarders(
         };
         if status.pending > 0 {
             progress = ForwardingProgress::Pending;
-            continue;
+            // A live overflow is still settling. A closed router's refusal
+            // total is final for those links even while its successor works.
+            if status.settlement.is_none() {
+                status.incomplete = status.incomplete.filter(|entry| {
+                    entry.reason == store::ForwardingIncompleteReason::ForwarderClosed
+                });
+            }
+        }
+        // Negative evidence survives polling rounds. A recovery is only a
+        // candidate in the round that saw it, until committed by the Lead.
+        if let Some(recovery) = status.settlement.take_if(|s| s.recovered)
+            && status.pending == 0
+        {
+            recoveries.push(recovery);
         }
         State::merge_forwarding(
             observed,
@@ -4555,7 +4580,10 @@ async fn poll_forwarders(
             status.settlement,
         );
     }
-    progress
+    ForwardingPoll {
+        progress,
+        recoveries,
+    }
 }
 
 struct ForwardingCause {
@@ -4699,7 +4727,7 @@ async fn wait_for_partitions(
         record.map.clone(),
         record.created_at,
     );
-    let unavailable = loop {
+    let final_poll = loop {
         let current = state
             .get_known(&record.crawl_id)
             .unwrap_or_else(|| record.clone());
@@ -4721,15 +4749,16 @@ async fn wait_for_partitions(
             }
         }
         if !any_running {
-            observed.incomplete_forwards.clear();
-            observed.forwarding_settlements.clear();
-            observed.report_domain_bytes =
-                Some(ForwardDurabilityPolicy::for_record(&current).report_domain_bytes);
+            retain_observed_sources(&mut observed, &current);
+            let bytes = state.report_limit(&record.crawl_id).unwrap_or_else(|| {
+                ForwardDurabilityPolicy::for_record(&current).report_domain_bytes
+            });
+            observed.report_domain_bytes = Some(bytes);
+            State::trim_forwarding(&mut observed, bytes);
             observed.map = current.map;
-            match poll_forwarders(state, peer, &mut observed).await {
-                ForwardingProgress::Settled => break false,
-                ForwardingProgress::Unavailable => break true,
-                ForwardingProgress::Pending => {}
+            let poll = poll_forwarders(state, peer, &mut observed).await;
+            if poll.progress != ForwardingProgress::Pending {
+                break poll;
             }
         }
         tokio::select! {
@@ -4745,41 +4774,56 @@ async fn wait_for_partitions(
 
     // A poll can repair a lost notification. A transient answer cannot
     // retire a committed failure unless the Lead also commits the repair.
-    for recovery in observed
-        .forwarding_settlements
-        .iter()
-        .filter(|s| s.recovered)
-    {
-        let needs_update = state
-            .registry
-            .read()
-            .known
-            .get(&record.crawl_id)
-            .is_some_and(|known| {
-                known.forwarding_settlements.iter().any(|previous| {
-                    previous.source_run_id == recovery.source_run_id
-                        && previous.source_partition == recovery.source_partition
-                        && previous.revision < recovery.revision
-                })
-            });
+    for recovery in final_poll.recoveries {
+        let source = |previous: &&ForwardingSettlement| {
+            previous.source_run_id == recovery.source_run_id
+                && previous.source_partition == recovery.source_partition
+        };
+        let earlier = observed.forwarding_settlements.iter().find(source);
+        if earlier.is_some_and(|previous| !recovery.advances(previous)) {
+            continue;
+        }
+        let needs_update = earlier.is_some()
+            || state
+                .registry
+                .read()
+                .known
+                .get(&record.crawl_id)
+                .and_then(|known| known.forwarding_settlements.iter().find(source))
+                .is_some_and(|previous| recovery.advances(previous));
         if needs_update
             && let Err(error) = state
-                .record_forwarding(&record.crawl_id, None, Some(recovery.clone()))
+                .record_forwarding(&record.crawl_id, None, Some(recovery))
                 .await
         {
             tracing::warn!(%error, "could not confirm forwarding recovery on the Lead");
         }
     }
-    observed.forwarding_settlements.retain(|s| !s.recovered);
     let mut current = state
         .get_known(&record.crawl_id)
         .unwrap_or_else(|| record.clone());
+    retain_observed_sources(&mut observed, &current);
     State::merge_forwarding(
         &mut current,
         observed.incomplete_forwards,
         observed.forwarding_settlements,
     );
-    Ok((current, unavailable))
+    Ok((
+        current,
+        final_poll.progress == ForwardingProgress::Unavailable,
+    ))
+}
+
+fn retain_observed_sources(
+    observed: &mut PartitionedCrawlRecord,
+    current: &PartitionedCrawlRecord,
+) {
+    observed
+        .incomplete_forwards
+        .retain(|entry| current.has_source(&entry.source_run_id, entry.source_partition));
+    observed
+        .forwarding_settlements
+        .retain(|worker| worker.belongs_to(current));
 }
 
 async fn handle_report(
@@ -4917,7 +4961,9 @@ async fn handle_progress(
         let mut observed = current;
         // An unavailable status leaves coverage unverified in run.report.
         // Only confirmed pending work extends the progress stream.
-        if poll_forwarders(state, &peer, &mut observed).await == ForwardingProgress::Pending {
+        if poll_forwarders(state, &peer, &mut observed).await.progress
+            == ForwardingProgress::Pending
+        {
             lifecycle = Lifecycle::Running;
             last = false;
         }

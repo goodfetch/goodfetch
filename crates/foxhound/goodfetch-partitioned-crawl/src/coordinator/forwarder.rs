@@ -5806,7 +5806,7 @@ mod tests {
             .unwrap();
         reader.stop().await;
         assert_eq!(saved.incomplete_forwards[0].undelivered_count, count);
-        assert!(saved.incomplete_forwards[0].domains.is_empty());
+        assert_eq!(saved.incomplete_forwards[0].domains, Vec::<String>::new());
         assert!(saved.incomplete_forwards[0].domains_truncated);
         let replies = Mutex::new([after, json!({"pending":0})].into_iter().cycle());
         let reply = report_from_store(

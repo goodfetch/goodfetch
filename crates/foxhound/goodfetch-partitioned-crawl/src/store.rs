@@ -226,11 +226,7 @@ impl ForwardingSettlement {
     }
 
     pub(crate) fn belongs_to(&self, record: &PartitionedCrawlRecord) -> bool {
-        record.map.slots.iter().any(|slot| {
-            slot.run_id == self.source_run_id && slot.partition == self.source_partition
-        }) || record.departed.iter().any(|slot| {
-            slot.run_id == self.source_run_id && slot.partition == self.source_partition
-        })
+        record.has_source(&self.source_run_id, self.source_partition)
     }
 
     /// Validate the two halves of the worker snapshot before allowing it to
@@ -365,6 +361,17 @@ impl FailedStartGuard {
 }
 
 impl PartitionedCrawlRecord {
+    pub(crate) fn has_source(&self, run_id: &RunId, partition: u32) -> bool {
+        self.map
+            .slots
+            .iter()
+            .any(|slot| slot.run_id == *run_id && slot.partition == partition)
+            || self
+                .departed
+                .iter()
+                .any(|slot| slot.run_id == *run_id && slot.partition == partition)
+    }
+
     /// A map can reach a member before the full crawl registration.
     pub(crate) fn from_map(crawl_id: RunId, map: PartitionMap, created_at: i64) -> Self {
         Self {

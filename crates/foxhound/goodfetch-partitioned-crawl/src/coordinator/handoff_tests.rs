@@ -2046,6 +2046,91 @@ async fn overlapping_reports_do_not_assign_unclassified_links_to_a_known_cause()
     );
 }
 
+fn refusal_status(count: u64, pending: u64) -> Value {
+    let mut entry = pending_crawl().incomplete_forwards.pop().unwrap();
+    entry.reason = crate::store::ForwardingIncompleteReason::ForwarderClosed;
+    entry.undelivered_count = count;
+    json!({"pending":pending, "incomplete":entry})
+}
+
+fn failed_worker_status(permanent: bool) -> Value {
+    let crawl = pending_crawl();
+    let mut status = json!({"pending":0, "incomplete":crawl.incomplete_forwards[0],
+        "settlement":crawl.forwarding_settlements[0]});
+    if permanent {
+        status["settlement"]["lost"] = json!({"cancelled":4});
+        status["settlement"]["lost_domains"] = json!([true]);
+    }
+    status
+}
+
+#[rstest::rstest]
+#[case::refusals_then_empty(refusal_status(5, 0), json!({"pending":0}), Some(5))]
+#[case::pending_with_refusals(refusal_status(5, 1), refusal_status(2, 0), Some(5))]
+#[case::permanent_loss_then_empty(failed_worker_status(true), json!({"pending":0}), Some(4))]
+#[case::permanent_loss_then_contradiction(
+    failed_worker_status(true),
+    recovered_status(3, 0),
+    Some(4)
+)]
+#[case::outbox_then_stale(failed_worker_status(false), recovered_status(1, 0), Some(4))]
+#[case::outbox_then_drain(failed_worker_status(false), recovered_status(3, 0), None)]
+#[tokio::test]
+async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
+    #[case] first: Value,
+    #[case] last: Value,
+    #[case] remaining: Option<u64>,
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
+    crawl.map.slots.push(PartitionSlot {
+        partition: 1,
+        member: "second".to_owned(),
+        run_id: RunId::parse("pending-p1").unwrap(),
+        peer_address: "second:9671".to_owned(),
+    });
+    crawl.report_domain_bytes = Some(0);
+    let replies = Mutex::new(
+        [
+            // The progress RPC samples both members before the report starts.
+            json!({"pending":0}),
+            json!({"pending":0}),
+            first,
+            json!({"pending":1}),
+            last,
+            json!({"pending":0}),
+        ]
+        .into_iter(),
+    );
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || Ok(replies.lock().next().unwrap()),
+        None,
+    )
+    .await;
+    let result = &reply["result"];
+    if let Some(count) = remaining {
+        assert_eq!(
+            result["error"]["details"]["undelivered_count"], count,
+            "{reply}"
+        );
+        assert!(!result.to_string().contains("beta.test"));
+        assert_eq!(result["error"]["details"]["domains_truncated"], true);
+    } else {
+        assert_eq!(result["completeness"], "complete", "{reply}");
+        let path = env.home().join("0.1").join(crate::store::STORE.file());
+        let (reader, reopened) = inline_store_at(path);
+        let saved = crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reader.stop().await;
+        assert_eq!(saved.forwarding_settlements[0].revision, 3);
+        assert!(saved.forwarding_settlements[0].recovered);
+    }
+}
+
 #[tokio::test]
 async fn pending_then_stale_observations_cannot_certify_recovery() {
     let env = TestEnv::new();

@@ -806,15 +806,19 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             );
             run_docs_axe_record(
                 environment,
-                (
-                    &records,
-                    key.as_deref(),
-                    build_dir.as_deref(),
-                    pages_file.as_deref(),
-                ),
-                (&head, host_tag.as_deref(), by, now, &env_vars),
-                &junit,
-                policy,
+                &DocsAxeRecordInput {
+                    records: &records,
+                    key: key.as_deref(),
+                    build_dir: build_dir.as_deref(),
+                    pages_file: pages_file.as_deref(),
+                    head: &head,
+                    host_tag: host_tag.as_deref(),
+                    by,
+                    now,
+                    env_vars: &env_vars,
+                    junit: &junit,
+                    policy,
+                },
             )
         }
     }
@@ -882,13 +886,34 @@ fn run_docs_axe_lookup(
     Ok(())
 }
 
-fn run_docs_axe_record(
-    environment: &Environment,
-    (records, key, build_dir, pages_file): (&Path, Option<&Path>, Option<&Path>, Option<&Path>),
-    (head, host_tag, by, now, env_vars): (&str, Option<&str>, Layer, u64, &str),
-    junit: &[std::path::PathBuf],
+struct DocsAxeRecordInput<'a> {
+    records: &'a Path,
+    key: Option<&'a Path>,
+    build_dir: Option<&'a Path>,
+    pages_file: Option<&'a Path>,
+    head: &'a str,
+    host_tag: Option<&'a str>,
+    by: Layer,
+    now: u64,
+    env_vars: &'a str,
+    junit: &'a [std::path::PathBuf],
     policy: docs_axe::CachePolicy,
-) -> Result<()> {
+}
+
+fn run_docs_axe_record(environment: &Environment, input: &DocsAxeRecordInput<'_>) -> Result<()> {
+    let DocsAxeRecordInput {
+        records,
+        key,
+        build_dir,
+        pages_file,
+        head,
+        host_tag,
+        by,
+        now,
+        env_vars,
+        junit,
+        policy,
+    } = *input;
     let root = environment.root.as_path();
     let records = environment.path(records);
     let build_dir = resolve_docs_build_dir(environment, build_dir);
@@ -1138,28 +1163,15 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         options.full,
         options.assume_green.as_deref(),
     )?;
-    let target = plan_target_dir(environment, options)?;
-    let reader = Reader {
-        root,
-        cargo: &environment.cargo,
-        members: &members_read,
-        head: &head,
-        target: &target,
-    };
-    let of_tree = (options.layer == Layer::Release).then_some(tree.as_str());
-    let touched_result =
-        reader.touched_by_origin(earlier.reachable_runs().chain(&hosted), of_tree)?;
-    let plan_earlier = plan::Earlier {
-        previous: &earlier.chain,
-        no_previous: &earlier.why_none,
-        hosted: &hosted,
-    };
-    let mut planned = plan::plan(&gated, &plan_earlier, &touched_result.touched);
-    attach_compile_scopes(
-        &mut planned,
-        (&head, &gated, &plan_earlier, &touched_result),
-        (&members_read, &environment.cargo, root),
-    );
+    let evaluated = evaluate_gate_plan(
+        environment,
+        options,
+        &members_read,
+        &head,
+        &gated,
+        &earlier,
+        &hosted,
+    )?;
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
     let run_meta = PlanRecordMeta::new(root, head, base, tree, options);
     emit_and_write_plan(
@@ -1170,24 +1182,88 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &hosted,
         &members,
         &unowned,
-        &planned,
+        &evaluated.planned,
         &perf_base,
-        &touched_result.beyond,
+        &evaluated.beyond,
         options.dry_run,
         &key,
     )?;
     if !options.dry_run {
         write_shadow_plan(
-            (root, &environment.cargo, &target, &members_read),
+            ShadowPlanWorkspace {
+                root,
+                cargo: &environment.cargo,
+                target: &evaluated.target,
+                workspace: &members_read,
+            },
             records,
             &record_key,
             &run_meta,
             &host_details,
-            (&members, &shuffled, &unowned),
-            touched_result.rust_inputs,
+            ShadowPlanMembers {
+                members: &members,
+                shuffled: &shuffled,
+                unowned: &unowned,
+            },
+            evaluated.rust_inputs,
         );
     }
     Ok(())
+}
+
+struct EvaluatedPlan {
+    planned: Vec<Planned>,
+    target: std::path::PathBuf,
+    beyond: Vec<String>,
+    rust_inputs: Option<RustInputs>,
+}
+
+fn evaluate_gate_plan(
+    environment: &Environment,
+    options: &PlanArguments,
+    members_read: &WorkspaceMembers,
+    head: &str,
+    gated: &Head<'_>,
+    earlier: &Previous,
+    hosted: &[GateRun],
+) -> Result<EvaluatedPlan> {
+    let target = plan_target_dir(environment, options)?;
+    let reader = Reader {
+        root: environment.root.as_path(),
+        cargo: &environment.cargo,
+        members: members_read,
+        head,
+        target: &target,
+    };
+    let of_tree = (gated.layer == Layer::Release).then_some(gated.tree);
+    let touched_result =
+        reader.touched_by_origin(earlier.reachable_runs().chain(hosted), of_tree)?;
+    let plan_earlier = plan::Earlier {
+        previous: &earlier.chain,
+        no_previous: &earlier.why_none,
+        hosted,
+    };
+    let mut planned = plan::plan(gated, &plan_earlier, &touched_result.touched);
+    attach_compile_scopes(
+        &mut planned,
+        &CompileScopePlan {
+            head_commit: head,
+            gated,
+            earlier: &plan_earlier,
+            touched: &touched_result,
+        },
+        &CompileScopeWorkspace {
+            members: members_read,
+            cargo: &environment.cargo,
+            root: environment.root.as_path(),
+        },
+    );
+    Ok(EvaluatedPlan {
+        planned,
+        target,
+        beyond: touched_result.beyond,
+        rust_inputs: touched_result.rust_inputs,
+    })
 }
 
 impl PlanRecordMeta {
@@ -1206,15 +1282,41 @@ impl PlanRecordMeta {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ShadowPlanWorkspace<'a> {
+    root: &'a Path,
+    cargo: &'a OsStr,
+    target: &'a Path,
+    workspace: &'a WorkspaceMembers,
+}
+
+#[derive(Clone, Copy)]
+struct ShadowPlanMembers<'a> {
+    members: &'a BTreeSet<String>,
+    shuffled: &'a BTreeSet<String>,
+    unowned: &'a [String],
+}
+
 fn write_shadow_plan(
-    (root, cargo, target, workspace): (&Path, &OsStr, &Path, &WorkspaceMembers),
+    ws: ShadowPlanWorkspace<'_>,
     records: &Path,
     record_key: &runs::RecordKey,
     meta: &PlanRecordMeta,
     host_details: &host::HostFingerprint,
-    (members, shuffled, unowned): (&BTreeSet<String>, &BTreeSet<String>, &[String]),
+    plan_members: ShadowPlanMembers<'_>,
     cached_rust: Option<RustInputs>,
 ) {
+    let ShadowPlanWorkspace {
+        root,
+        cargo,
+        target,
+        workspace,
+    } = ws;
+    let ShadowPlanMembers {
+        members,
+        shuffled,
+        unowned,
+    } = plan_members;
     let rust_inputs = cached_rust.or_else(|| {
         target
             .is_dir()
@@ -1933,11 +2035,23 @@ impl Reader<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WorkspaceParityContext<'a> {
+    cargo: &'a OsStr,
+    root: &'a Path,
+    ws_crates: &'a BTreeSet<String>,
+}
+
 fn resolve_cross_compile_scope(
-    (cargo, root, ws_crates): (&OsStr, &Path, &BTreeSet<String>),
+    parity: WorkspaceParityContext<'_>,
     crates: BTreeSet<String>,
     include_benches_examples: bool,
 ) -> Option<StepScopeKind> {
+    let WorkspaceParityContext {
+        cargo,
+        root,
+        ws_crates,
+    } = parity;
     if crates.is_empty() || (crates.len() >= ws_crates.len() && include_benches_examples) {
         return None;
     }
@@ -2045,15 +2159,39 @@ fn resolve_lint_scope(
     )
 }
 
+struct CompileScopePlan<'a> {
+    head_commit: &'a str,
+    gated: &'a Head<'a>,
+    earlier: &'a plan::Earlier<'a>,
+    touched: &'a TouchedByOrigin,
+}
+
+struct CompileScopeWorkspace<'a> {
+    members: &'a WorkspaceMembers,
+    cargo: &'a OsStr,
+    root: &'a Path,
+}
+
 /// Attaches fail-closed [`StepScope`] metadata to `Step::CrossCompile` and
 /// `Step::Lint` when planning `Form::Quick` or `Form::T2` backed by a signed,
 /// unexpired, closed, same-host ancestor green record and verified via
 /// `cargo -Z unstable-options --unit-graph` parity (`SC1`, spec `#4360` / `#4364`).
 fn attach_compile_scopes(
     planned: &mut [Planned],
-    (head_commit, gated, earlier, touched): (&str, &Head<'_>, &plan::Earlier<'_>, &TouchedByOrigin),
-    (members, cargo, root): (&WorkspaceMembers, &OsStr, &Path),
+    plan_ctx: &CompileScopePlan<'_>,
+    ws: &CompileScopeWorkspace<'_>,
 ) {
+    let CompileScopePlan {
+        head_commit,
+        gated,
+        earlier,
+        touched,
+    } = *plan_ctx;
+    let CompileScopeWorkspace {
+        members,
+        cargo,
+        root,
+    } = *ws;
     let mut workspace_crates: Option<BTreeSet<String>> = None;
     for entry in planned.iter_mut() {
         if !matches!(entry.step, Step::CrossCompile | Step::Lint)
@@ -2082,7 +2220,11 @@ fn attach_compile_scopes(
         let ws_crates = workspace_crates.get_or_insert_with(|| members.crate_names());
         let kind = match entry.step {
             Step::CrossCompile => resolve_cross_compile_scope(
-                (cargo, root, ws_crates),
+                WorkspaceParityContext {
+                    cargo,
+                    root,
+                    ws_crates,
+                },
                 crates,
                 include_benches_examples,
             ),

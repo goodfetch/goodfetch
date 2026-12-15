@@ -537,14 +537,40 @@ fn read_plan_scope(
     Ok(Some((ancestor.to_owned(), ancestor_at)))
 }
 
+#[derive(Clone, Copy)]
+struct RunStamp<'a> {
+    head: &'a str,
+    tree: &'a str,
+    now: u64,
+    by: Layer,
+}
+
+#[derive(Clone, Copy)]
+struct ReusedSubblocks<'a> {
+    step: &'a [u64],
+    by_member: &'a BTreeMap<String, Vec<u64>>,
+}
+
+#[derive(Clone, Copy)]
+struct HostClock<'a> {
+    host: &'a str,
+    now: u64,
+}
+
 fn build_unit_outcome(
-    (head, tree, now, by): (&str, &str, u64, Layer),
+    stamp: RunStamp<'_>,
     earned: &BTreeMap<String, super::plan::EarnedPasses>,
     scoped: Option<&(String, u64)>,
-    reused_subblocks: (&[u64], &BTreeMap<String, Vec<u64>>),
+    reused_subblocks: ReusedSubblocks<'_>,
     member: Option<&str>,
     unit_status: Status,
 ) -> Outcome {
+    let RunStamp {
+        head,
+        tree,
+        now,
+        by,
+    } = stamp;
     // A green result that counted earlier passes is as old as they are.
     let counted = member
         .and_then(|member| earned.get(member))
@@ -560,7 +586,10 @@ fn build_unit_outcome(
         now
     };
     let at = if unit_status.is_pass() {
-        let (step_reused, member_reused) = reused_subblocks;
+        let ReusedSubblocks {
+            step: step_reused,
+            by_member: member_reused,
+        } = reused_subblocks;
         let mut reused_ats: Vec<u64> = step_reused.to_vec();
         if let Some(m) = member {
             if let Some(exact) = member_reused.get(m) {
@@ -601,12 +630,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         now,
         step,
         status,
-        halted,
-        unhalted_non_test_failure,
         evidence,
-        docs_axe,
-        reused_subblock_at,
-        member_reused_at,
+        ..
     } = recorded;
     let id = runs::resolve_key(records, head, host_tag.as_deref())?;
     let plan_file = runs::plan_file_for(records, &id);
@@ -646,45 +671,26 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         BTreeMap::new()
     };
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let outcome = |member: Option<&str>, unit_status: Status| {
-        build_unit_outcome(
-            (head, &tree, *now, *by),
-            &earned,
-            scoped.as_ref(),
-            (reused_subblock_at.as_slice(), member_reused_at),
-            member,
-            unit_status,
-        )
+    let stamp = RunStamp {
+        head,
+        tree: &tree,
+        now: *now,
+        by: *by,
     };
-    let mut recorded_units: Vec<(String, Status)> = Vec::new();
-    let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
-        recorded_units.push((unit(Step::DocsSiteAxe, None), Status::Pass));
-        record_docs_site_axe(root, records, key, &id, (head, &tree, *now, *by), docs_axe)?
-    } else if step.per_member() {
-        members
-            .iter()
-            .map(|member| {
-                let unit_status = member_status(member, &judged, recorded);
-                let unit_name = unit(*step, Some(member));
-                recorded_units.push((unit_name.clone(), unit_status));
-                runs::line_keyed(
-                    &id,
-                    &unit_name,
-                    &outcome(Some(member.as_str()), unit_status),
-                    key,
-                )
-            })
-            .collect()
-    } else {
-        let unit_status = if *status == Status::Waived && (*unhalted_non_test_failure || *halted) {
-            Status::Fail
-        } else {
-            *status
-        };
-        let unit_name = unit(*step, None);
-        recorded_units.push((unit_name.clone(), unit_status));
-        runs::line_keyed(&id, &unit_name, &outcome(None, unit_status), key)
-    };
+    let (text, recorded_units) = render_step_records(
+        root,
+        records,
+        key,
+        &id,
+        stamp,
+        recorded,
+        &RecordStepContext {
+            members: &members,
+            judged: &judged,
+            earned: &earned,
+            scoped: scoped.as_ref(),
+        },
+    )?;
     output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
@@ -693,6 +699,69 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
     }
     shadow::record_step_telemetry_best_effort(records, &id, *now, *step, &recorded_units);
     Ok(())
+}
+
+struct RecordStepContext<'a> {
+    members: &'a [String],
+    judged: &'a Judged,
+    earned: &'a BTreeMap<String, super::plan::EarnedPasses>,
+    scoped: Option<&'a (String, u64)>,
+}
+
+fn render_step_records(
+    root: &Path,
+    records: &Path,
+    key: &Key,
+    id: &runs::RecordKey,
+    stamp: RunStamp<'_>,
+    recorded: &Recorded,
+    ctx: &RecordStepContext<'_>,
+) -> Result<(String, Vec<(String, Status)>)> {
+    let outcome = |member: Option<&str>, unit_status: Status| {
+        build_unit_outcome(
+            stamp,
+            ctx.earned,
+            ctx.scoped,
+            ReusedSubblocks {
+                step: recorded.reused_subblock_at.as_slice(),
+                by_member: &recorded.member_reused_at,
+            },
+            member,
+            unit_status,
+        )
+    };
+    let mut recorded_units: Vec<(String, Status)> = Vec::new();
+    let text: String = if recorded.step == Step::DocsSiteAxe && recorded.status == Status::Pass {
+        recorded_units.push((unit(Step::DocsSiteAxe, None), Status::Pass));
+        record_docs_site_axe(root, records, key, id, stamp, &recorded.docs_axe)?
+    } else if recorded.step.per_member() {
+        ctx.members
+            .iter()
+            .map(|member| {
+                let unit_status = member_status(member, ctx.judged, recorded);
+                let unit_name = unit(recorded.step, Some(member));
+                recorded_units.push((unit_name.clone(), unit_status));
+                runs::line_keyed(
+                    id,
+                    &unit_name,
+                    &outcome(Some(member.as_str()), unit_status),
+                    key,
+                )
+            })
+            .collect()
+    } else {
+        let unit_status = if recorded.status == Status::Waived
+            && (recorded.unhalted_non_test_failure || recorded.halted)
+        {
+            Status::Fail
+        } else {
+            recorded.status
+        };
+        let unit_name = unit(recorded.step, None);
+        recorded_units.push((unit_name.clone(), unit_status));
+        runs::line_keyed(id, &unit_name, &outcome(None, unit_status), key)
+    };
+    Ok((text, recorded_units))
 }
 
 /// Validates fail-closed guards and renders the signed `docs-site-axe` record
@@ -705,9 +774,15 @@ fn record_docs_site_axe(
     records: &Path,
     key: &Key,
     id: &runs::RecordKey,
-    (head, tree, now, by): (&str, &str, u64, Layer),
+    stamp: RunStamp<'_>,
     docs_axe: &DocsAxeEvidence,
 ) -> Result<String> {
+    let RunStamp {
+        head,
+        tree,
+        now,
+        by,
+    } = stamp;
     let quarantined = docs_axe::has_quarantined_docs_axe(root)?;
     let policy = CachePolicy::from_flags(
         Form::T2,
@@ -724,7 +799,10 @@ fn record_docs_site_axe(
             records,
             key,
             id,
-            (&existing_record.host, now),
+            HostClock {
+                host: &existing_record.host,
+                now,
+            },
             docs_axe,
             reused,
         );
@@ -794,10 +872,11 @@ fn record_reused_docs_site_axe(
     records: &Path,
     key: &Key,
     id: &runs::RecordKey,
-    (host, now): (&str, u64),
+    host_clock: HostClock<'_>,
     docs_axe: &DocsAxeEvidence,
     reused: &ReusedDocsAxe,
 ) -> Result<String> {
+    let HostClock { host, now } = host_clock;
     let content_key = docs_axe
         .content_key
         .as_deref()

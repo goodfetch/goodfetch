@@ -157,6 +157,14 @@ impl ProcessStepExecutor {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct NonRustUnitIo<'a> {
+    pub(super) label: &'a str,
+    pub(super) log_path: &'a Path,
+    pub(super) junit_abs: Option<&'a Path>,
+    pub(super) prefix: Option<&'a str>,
+}
+
 pub(super) struct NonRustSubExecutor {
     pub(super) parent: ProcessStepExecutor,
     pub(super) step_name: String,
@@ -316,7 +324,12 @@ impl StepExecutor for NonRustSubExecutor {
             raw_status,
             ev_dir.as_deref(),
             fresh_xml_src.as_deref(),
-            (&label, &log_path, junit_abs.as_deref(), prefix),
+            NonRustUnitIo {
+                label: &label,
+                log_path: &log_path,
+                junit_abs: junit_abs.as_deref(),
+                prefix,
+            },
             elapsed,
         )? {
             return Ok(retried);
@@ -517,8 +530,14 @@ impl NonRustSubExecutor {
         runner: Runner,
         fresh_pkgs: &[Option<String>],
         base_env: &[(String, String)],
-        (label, log_path, junit_abs, prefix): (&str, &Path, Option<&Path>, Option<&str>),
+        io: NonRustUnitIo<'_>,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
+        let NonRustUnitIo {
+            label,
+            log_path,
+            junit_abs,
+            prefix,
+        } = io;
         let suite_arg = if self.step_name == "t2-suite" {
             "t2"
         } else {
@@ -575,7 +594,7 @@ impl NonRustSubExecutor {
                 &ev_dir,
                 xml_path,
                 base_env,
-                (label, log_path, junit_abs, prefix),
+                io,
                 elapsed,
             )?
         {

@@ -991,7 +991,16 @@ pub(crate) fn plan(
             } else if let Some(not_reached) = not_reached_in_form(step, head) {
                 not_reached
             } else if step.covered_by() == Some(Step::PreMerge) {
-                plan_covered(step, (head, earlier, touched), &pre_merge, &in_hand)
+                plan_covered(
+                    step,
+                    &PlanContext {
+                        head,
+                        earlier,
+                        touched,
+                    },
+                    &pre_merge,
+                    &in_hand,
+                )
             } else if let Some(planned_covered) = covered(step, head.form) {
                 planned_covered
             } else {
@@ -1022,6 +1031,12 @@ fn held_by(pre_merge: &Planned, head: &Head<'_>) -> BTreeSet<String> {
         .collect()
 }
 
+struct PlanContext<'a> {
+    head: &'a Head<'a>,
+    earlier: &'a Earlier<'a>,
+    touched: &'a BTreeMap<String, Touched>,
+}
+
 /// The plan of a step the Pre-merge suite's units cover ([`Step::covered_by`]):
 /// covered in full where the form runs that suite for every member, else
 /// member by member, by the members whose Pre-merge unit the run holds
@@ -1029,10 +1044,15 @@ fn held_by(pre_merge: &Planned, head: &Head<'_>) -> BTreeSet<String> {
 /// the head's tree is the gate's verdict (ADR 0064).
 fn plan_covered(
     step: Step,
-    (head, earlier, touched): (&Head<'_>, &Earlier<'_>, &BTreeMap<String, Touched>),
+    ctx: &PlanContext<'_>,
     pre_merge: &Planned,
     in_hand: &BTreeSet<String>,
 ) -> Planned {
+    let PlanContext {
+        head,
+        earlier,
+        touched,
+    } = *ctx;
     if head.layer != Layer::Hosted
         && let Some(planned) = covered(step, head.form)
     {
@@ -1551,8 +1571,15 @@ fn judge(
     still_holds(
         step,
         member,
-        (&outcome.origin, outcome.at),
-        (head, previous, rule),
+        ResultOrigin {
+            head: &outcome.origin,
+            at: outcome.at,
+        },
+        ReuseCheck {
+            head,
+            previous,
+            rule,
+        },
         touched,
     )
     .map_err(Unreused::Rerun)?;
@@ -1616,12 +1643,32 @@ fn kept_passes(
     still_holds(
         step,
         Some(member),
-        (&passes.origin, passes.at),
-        (head, previous, Rule::SameHost),
+        ResultOrigin {
+            head: &passes.origin,
+            at: passes.at,
+        },
+        ReuseCheck {
+            head,
+            previous,
+            rule: Rule::SameHost,
+        },
         touched,
     )
     .ok()?;
     Some(passes.clone())
+}
+
+#[derive(Clone, Copy)]
+struct ResultOrigin<'a> {
+    head: &'a str,
+    at: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ReuseCheck<'a> {
+    head: &'a Head<'a>,
+    previous: &'a GateRun,
+    rule: Rule,
 }
 
 /// Whether what ran on `origin` at `at` still holds for this run: why not, if
@@ -1629,10 +1676,19 @@ fn kept_passes(
 fn still_holds(
     step: Step,
     member: Option<&str>,
-    (origin_head, at): (&str, u64),
-    (head, previous, rule): (&Head<'_>, &GateRun, Rule),
+    origin: ResultOrigin<'_>,
+    check: ReuseCheck<'_>,
     touched: &BTreeMap<String, Touched>,
 ) -> Result<(), String> {
+    let ResultOrigin {
+        head: origin_head,
+        at,
+    } = origin;
+    let ReuseCheck {
+        head,
+        previous,
+        rule,
+    } = check;
     let origin = short(origin_head);
     if rule == Rule::SameHost && previous.host != head.host {
         return Err(format!(

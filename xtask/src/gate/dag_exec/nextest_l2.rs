@@ -13,9 +13,31 @@ use super::super::subblock_key::SubblockKind;
 use super::ProcessStepExecutor;
 use super::args::{ChunkedPaths, append_prebuilt_nextest_env, build_rust_chunk_env};
 use super::process::resolve_existing_xml;
-use super::suite::{ChunkedSuiteState, RanNextestChunk, SuiteL1State};
+use super::suite::{
+    ChunkedSuiteState, L2SubblockKeys, RanNextestChunk, RustChunkFlags, SuiteL1State,
+};
 use crate::output;
 use crate::runners::Runner;
+
+#[derive(Clone, Copy)]
+struct NextestBatchAttempt<'a> {
+    xml_path: &'a Path,
+    batch_status: i32,
+    interrupted: bool,
+    attempt_refs: Option<&'a Path>,
+    test_records_dir: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+struct L2ResumedFinalize<'a> {
+    step_name: &'a str,
+    krate: &'a str,
+    krate_slug: &'a str,
+    log_path: &'a Path,
+    capture_insta_refs: bool,
+    last_status: i32,
+    any_compile_error: bool,
+}
 
 impl ProcessStepExecutor {
     pub(super) fn record_nextest_chunk_journal_attempt(
@@ -307,18 +329,18 @@ impl ProcessStepExecutor {
         suite_name: &str,
         junit_rel: &str,
         krate: &str,
-        (spec, jkey, content_key): (
-            &super::super::subblock_key::SubblockSpec,
-            &super::super::journal::JournalKey,
-            &super::super::subblock_key::ContentKey,
-        ),
+        keys: L2SubblockKeys<'_>,
         invocations: &[Vec<(String, String)>],
-        (chunked_rust, capture_insta_refs): (bool, bool),
+        flags: RustChunkFlags,
         extra_env: &[(&str, &str)],
         log_path: &Path,
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
     ) -> Result<Option<(i32, bool)>, FatalGateError> {
+        let RustChunkFlags {
+            chunked_rust,
+            capture_insta_refs,
+        } = flags;
         let target = self.root.join("target");
         let krate_slug = krate.replace('/', "_");
         let test_records_dir = self.root.join("target/test-records");
@@ -374,12 +396,14 @@ impl ProcessStepExecutor {
             if let Some(ref xml_path) = xml_src {
                 self.record_l2_nextest_batch_attempt(
                     step_name,
-                    (spec, jkey, content_key),
-                    xml_path,
-                    batch_status,
-                    interrupted,
-                    attempt_refs.as_deref(),
-                    &test_records_dir,
+                    keys,
+                    NextestBatchAttempt {
+                        xml_path,
+                        batch_status,
+                        interrupted,
+                        attempt_refs: attempt_refs.as_deref(),
+                        test_records_dir: &test_records_dir,
+                    },
                 );
             }
             if let Some(ref p) = attempt_refs {
@@ -412,24 +436,24 @@ impl ProcessStepExecutor {
         }
         Ok(Some((last_status, any_compile_error)))
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "recording one L2 nextest batch attempt binds step, journal keys, JUnit/side paths, and exit/interrupt flags"
-    )]
     fn record_l2_nextest_batch_attempt(
         &self,
         step_name: &str,
-        (spec, jkey, content_key): (
-            &super::super::subblock_key::SubblockSpec,
-            &super::super::journal::JournalKey,
-            &super::super::subblock_key::ContentKey,
-        ),
-        xml_path: &Path,
-        batch_status: i32,
-        interrupted: bool,
-        attempt_refs: Option<&Path>,
-        test_records_dir: &Path,
+        keys: L2SubblockKeys<'_>,
+        attempt: NextestBatchAttempt<'_>,
     ) {
+        let L2SubblockKeys {
+            spec,
+            jkey,
+            content_key,
+        } = keys;
+        let NextestBatchAttempt {
+            xml_path,
+            batch_status,
+            interrupted,
+            attempt_refs,
+            test_records_dir,
+        } = attempt;
         let records_opt =
             (step_name == "pre-merge" && test_records_dir.is_dir()).then_some(test_records_dir);
         if let Ok(guard) = self.subblock.lock()
@@ -494,9 +518,16 @@ impl ProcessStepExecutor {
             suite_name,
             junit_rel,
             krate,
-            (&plan.spec, &plan.jkey, &plan.content_key),
+            L2SubblockKeys {
+                spec: &plan.spec,
+                jkey: &plan.jkey,
+                content_key: &plan.content_key,
+            },
             &invocations,
-            (chunked_rust, capture_insta_refs),
+            RustChunkFlags {
+                chunked_rust,
+                capture_insta_refs,
+            },
             extra_env,
             &log_path,
             paths,
@@ -522,6 +553,39 @@ impl ProcessStepExecutor {
         else {
             return Ok(());
         };
+        self.finalize_l2_resumed_nextest_crate(
+            plan,
+            L2ResumedFinalize {
+                step_name,
+                krate,
+                krate_slug: &krate_slug,
+                log_path: &log_path,
+                capture_insta_refs,
+                last_status,
+                any_compile_error,
+            },
+            paths,
+            state,
+            l1_state,
+        )
+    }
+    fn finalize_l2_resumed_nextest_crate(
+        &self,
+        plan: &super::super::subblock_exec::L2ResumePlan,
+        info: L2ResumedFinalize<'_>,
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+        l1_state: &mut SuiteL1State,
+    ) -> Result<(), FatalGateError> {
+        let L2ResumedFinalize {
+            step_name,
+            krate,
+            krate_slug,
+            log_path,
+            capture_insta_refs,
+            last_status,
+            any_compile_error,
+        } = info;
         let merged_slug = format!("resumed-nextest-{krate_slug}");
         let merged_ev_rel = self.next_evidence_dir_rel(step_name, Some(&merged_slug));
         let refs_out =
@@ -563,7 +627,7 @@ impl ProcessStepExecutor {
             step_name,
             merged_status,
             &merged_ev_rel,
-            &log_path,
+            log_path,
             any_compile_error,
             false,
             paths,

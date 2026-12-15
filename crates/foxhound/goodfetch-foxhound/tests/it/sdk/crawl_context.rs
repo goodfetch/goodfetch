@@ -3666,13 +3666,17 @@ fn enable_page_and_navigate_wait_load(
     )
     .unwrap();
     if nav["result"]["errorText"].is_null() && nav["error"].is_null() {
-        let _ = wait_for_ws_event(ws, events, Duration::from_secs(5), |evts| {
+        let loaded = wait_for_ws_event(ws, events, Duration::from_secs(5), |evts| {
             evts[before..].iter().find_map(|e| {
                 (e.get("sessionId").and_then(Value::as_str) == Some(sid)
                     && e.get("method").and_then(Value::as_str) == Some("Page.loadEventFired"))
                 .then_some(())
             })
         });
+        assert!(
+            loaded.is_some(),
+            "Page.loadEventFired must arrive after Page.navigate to {url} on session {sid}: {nav}"
+        );
     }
     nav
 }
@@ -4055,10 +4059,16 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                                                 &mut events,
                                             )
                                             .unwrap();
-                                            if let Some(nested_popup_session) =
-                                                p2_attached["result"]["sessionId"].as_str()
-                                            {
-                                                let _ = wait_for_session_document_loaded(
+                                            let nested_popup_session = p2_attached["result"]
+                                                ["sessionId"]
+                                                .as_str()
+                                                .unwrap_or_else(|| {
+                                                    panic!(
+                                                        "lending must allow Target.attachToTarget on popup2 {p2}: {p2_attached}"
+                                                    )
+                                                });
+                                            assert!(
+                                                wait_for_session_document_loaded(
                                                     &mut lib,
                                                     &mut id,
                                                     nested_popup_session,
@@ -4066,8 +4076,9 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                                                     false,
                                                     &mut events,
                                                     Duration::from_secs(4),
-                                                );
-                                            }
+                                                ),
+                                                "popup2 must load ?p=2"
+                                            );
                                         }
                                         // Confirm both popups are visible in Target.getTargets.
                                         id += 1;
@@ -4195,8 +4206,15 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                                     &mut events,
                                 )
                                 .unwrap();
-                                if let Some(psid) = attached["result"]["sessionId"].as_str() {
-                                    let _ = wait_for_session_document_loaded(
+                                let psid = attached["result"]["sessionId"]
+                                    .as_str()
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "lending must allow Target.attachToTarget on err popup {tid}: {attached}"
+                                        )
+                                    });
+                                assert!(
+                                    wait_for_session_document_loaded(
                                         &mut lib,
                                         &mut id,
                                         psid,
@@ -4204,8 +4222,9 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                                         false,
                                         &mut events,
                                         Duration::from_secs(4),
-                                    );
-                                }
+                                    ),
+                                    "err popup must load ?err=1"
+                                );
                             }
                             (child, abort_popup_target)
                         })

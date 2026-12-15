@@ -258,7 +258,7 @@ fn every_deprecation_names_an_entry_of_its_section_and_a_later_major() {
 
 #[test]
 fn every_catalog_operation_has_a_daemon_group_route() {
-    use super::GroupRouting;
+    use super::{GroupRouting, OperationKind};
 
     for operation in crate::entries::operations_of(Product::Foxhound) {
         let expected = match operation.name {
@@ -278,6 +278,14 @@ fn every_catalog_operation_has_a_daemon_group_route() {
             },
         };
         assert_eq!(operation.group_routing(), expected, "{}", operation.name);
+        if operation.kind == OperationKind::Opener {
+            assert_eq!(
+                operation.group_routing(),
+                GroupRouting::Placement,
+                "opener {} must route via Placement",
+                operation.name,
+            );
+        }
     }
 }
 

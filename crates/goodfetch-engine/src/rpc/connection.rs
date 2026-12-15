@@ -2078,13 +2078,10 @@ impl Session<'_> {
         handler: &Handler,
         params: Option<&str>,
     ) -> Result<(), (RequestId, CallError)> {
-        let routing = handler.operation().group_routing();
-        if routing == GroupRouting::Local {
-            return self.call(id, handler, params).await;
-        }
-        let run_id = extract_run_id_fast(params);
-        let placement =
-            (routing == GroupRouting::Placement && !has_partitions_param(params)).then(|| {
+        let placement = match handler.operation().group_routing() {
+            GroupRouting::Local => return self.call(id, handler, params).await,
+            GroupRouting::RunOwner => None,
+            GroupRouting::Placement => (!has_partitions_param(params)).then(|| {
                 extract_placement_request(
                     params,
                     self.connection.settings.get(),
@@ -2094,7 +2091,9 @@ impl Session<'_> {
                         .map(|r| r.member_name().to_owned())
                         .unwrap_or_default(),
                 )
-            });
+            }),
+        };
+        let run_id = extract_run_id_fast(params);
         if run_id.is_none() && placement.is_none() {
             return self.call(id, handler, params).await;
         }
@@ -2497,7 +2496,9 @@ impl Dispatch {
         // Its request span takes only the HTTP headers, never query fields.
         let preamble = match policy {
             DispatchPolicy::HttpRecords { .. } => Preamble::default(),
-            _ => arrived.preamble()?,
+            DispatchPolicy::Client { .. }
+            | DispatchPolicy::GroupLocal { .. }
+            | DispatchPolicy::Forwarded => arrived.preamble()?,
         };
         let meta = preamble.meta.as_ref();
         let (trace, form, cancellable) = match policy {

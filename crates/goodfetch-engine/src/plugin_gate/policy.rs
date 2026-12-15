@@ -123,11 +123,18 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
     let operation = CALLBACKS
         .iter()
         .find(|operation| operation.name == method)?;
-    match (operation.class, method.split_once('.')?.0) {
-        (OperationClass::Read, "locator" | "page") => Some(PluginAction::PageRead),
-        (OperationClass::Effect, "locator") => Some(PluginAction::PageMutate),
-        (OperationClass::Effect, "page") => Some(PluginAction::PageNavigate),
-        _ => None,
+    let namespace = method.split_once('.')?.0;
+    match operation.class {
+        OperationClass::Read => match namespace {
+            "locator" | "page" => Some(PluginAction::PageRead),
+            _ => None,
+        },
+        OperationClass::Effect => match namespace {
+            "locator" => Some(PluginAction::PageMutate),
+            "page" => Some(PluginAction::PageNavigate),
+            _ => None,
+        },
+        OperationClass::IdempotentWrite => None,
     }
 }
 

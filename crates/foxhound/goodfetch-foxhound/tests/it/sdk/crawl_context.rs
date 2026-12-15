@@ -2929,6 +2929,431 @@ fn lending_a_pinned_session_refuses_the_retry_before_another_handler_runs() {
     });
 }
 
+fn open_blank_tab(browser: &mut LoopbackWs, id: u64) -> String {
+    let opened = browser
+        .cdp_call(
+            id,
+            None,
+            "Target.createTarget",
+            &json!({"url": "about:blank"}),
+        )
+        .unwrap();
+    opened["result"]["targetId"].as_str().unwrap().to_owned()
+}
+
+fn attach_and_navigate(
+    browser: &mut LoopbackWs,
+    id_base: u64,
+    target_id: &str,
+    url: &str,
+) -> (Option<String>, bool) {
+    let attached = browser
+        .cdp_call(
+            id_base,
+            None,
+            "Target.attachToTarget",
+            &json!({ "targetId": target_id, "flatten": true }),
+        )
+        .unwrap();
+    let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+    let nav = browser
+        .cdp_call(
+            id_base + 1,
+            Some(&sid),
+            "Page.navigate",
+            &json!({ "url": url }),
+        )
+        .unwrap();
+    let err = nav["result"]["errorText"].as_str().map(ToOwned::to_owned);
+    let ok = nav["result"]["errorText"].is_null() && nav["error"].is_null();
+    (err, ok)
+}
+
+/// The handler returns with the library still connected. The browser's
+/// owner can open and use other tabs in the same context during the loan,
+/// while tabs created by the loan stay under `Fetch` / `NavigationGate`
+/// (ADR 0089 D3) and close when the loan ends.
+/// Covers: `operation:page.lend`
+#[test]
+fn returning_a_borrowed_browser_closes_only_the_loan_tabs() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let env = TestEnv::new();
+    let cache = browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let profile = tempfile::tempdir().unwrap();
+    let address = &site.description().resolve["access.test"];
+    let policy_address = &site.description().resolve["1.access-policy.test"];
+    let browser = goodfetch_test_support::chrome_for_testing_debugged(
+        &env,
+        &cache,
+        profile.path(),
+        [format!(
+            "--host-resolver-rules=MAP access.test {address}, MAP 1.access-policy.test {policy_address}"
+        )],
+    )
+    .unwrap();
+    let mut owner = LoopbackWs::connect(&browser.url, "").unwrap();
+    let original = open_blank_tab(&mut owner, 1);
+    let source = SessionSource::CdpUrl {
+        url: browser.url.clone(),
+        headers: None,
+        domains: Some(vec!["access.test".to_owned()]),
+        exclusive: None,
+    };
+    let blocked_loan_url = site.url("1.access-policy.test", "/catalog/1");
+    let other_owner_url = site.url("1.access-policy.test", "/catalog/3");
+    let observed = Arc::new(Mutex::new(None));
+    let run_id = real_time_runtime().block_on(async {
+        let settings = Settings::new()
+            .set(fetch::TIER, fetch::Tier::Browser)
+            .set(crawl_settings::retry::MAX, 0_u64)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO));
+        let foxhound = Foxhound::connect(super::options(&env).settings(settings))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let label_settings =
+            Settings::new().set(goodfetch_foxhound::settings::session::SOURCE, Some(source));
+        let page = crawl
+            .label::<()>(LabelDeclaration::new("borrowed").settings(label_settings))
+            .unwrap();
+        let held = Arc::clone(&observed);
+        let owner_url = browser.url.clone();
+        let loan_blocked = blocked_loan_url.clone();
+        let owner_allowed = other_owner_url.clone();
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let held = Arc::clone(&held);
+                let owner_url = owner_url.clone();
+                let loan_blocked = loan_blocked.clone();
+                let owner_allowed = owner_allowed.clone();
+                async move {
+                    let loan = ctx.page()?.lend().await?;
+                    let loan_url = loan.url.clone();
+                    let loan_auth = loan.headers["Authorization"].clone();
+                    let tabs = TaskTracker::new()
+                        .spawn_blocking(move || {
+                            let mut library = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
+                            let child = open_blank_tab(&mut library, 1);
+                            let (child_nav_err, _) =
+                                attach_and_navigate(&mut library, 2, &child, &loan_blocked);
+                            let mut other = LoopbackWs::connect(&owner_url, "").unwrap();
+                            let sibling = open_blank_tab(&mut other, 1);
+                            let (sibling_nav_err, sibling_nav_ok) =
+                                attach_and_navigate(&mut other, 2, &sibling, &owner_allowed);
+                            (
+                                library,
+                                child,
+                                child_nav_err,
+                                sibling,
+                                sibling_nav_err,
+                                sibling_nav_ok,
+                                loan_url,
+                                loan_auth,
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    *held.lock().unwrap() = Some(tabs);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let url = site.url("access.test", "/corpus/article");
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(url, &page, ())])
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let outcome = run.outcomes().next().await.unwrap().unwrap();
+        assert!(
+            matches!(outcome.ending, Ending::Succeeded { .. }),
+            "{outcome:?}"
+        );
+        foxhound.close().await.unwrap();
+        report.report.run_id
+    });
+
+    let (
+        mut library,
+        child,
+        child_nav_err,
+        sibling,
+        sibling_nav_err,
+        sibling_nav_ok,
+        loan_url,
+        loan_auth,
+    ) = observed.lock().unwrap().take().unwrap();
+    let targets = owner
+        .cdp_call(2, None, "Target.getTargets", &json!({}))
+        .unwrap();
+    let activated = owner
+        .cdp_call(
+            3,
+            None,
+            "Target.activateTarget",
+            &json!({"targetId": original}),
+        )
+        .unwrap();
+    let activated_sibling = owner
+        .cdp_call(
+            4,
+            None,
+            "Target.activateTarget",
+            &json!({"targetId": sibling}),
+        )
+        .unwrap();
+    let revoked = library.cdp_call(10, None, "Target.getTargets", &json!({}));
+    let reconnect = LoopbackWs::connect(&loan_url, &loan_auth);
+    let requests = site.received_requests().unwrap();
+    let loan_off_scope_hits = requests
+        .of_the_case()
+        .filter(|req| req.host == "1.access-policy.test" && req.target == "/catalog/1")
+        .count();
+    let other_owner_hits = requests
+        .of_the_case()
+        .filter(|req| req.host == "1.access-policy.test" && req.target == "/catalog/3")
+        .count();
+    browser.process.stop().unwrap();
+    let tabs = targets["result"]["targetInfos"].as_array().unwrap();
+    assert_eq!(
+        child_nav_err.as_deref(),
+        Some("net::ERR_BLOCKED_BY_CLIENT"),
+        "ADR 0089 D3: loan-created tab must remain gated by Fetch/NavigationGate"
+    );
+    assert_eq!(
+        loan_off_scope_hits, 0,
+        "ADR 0089 D3: gated navigation on loan-created tab must never reach the site"
+    );
+    assert!(
+        sibling_nav_ok && sibling_nav_err.is_none(),
+        "concurrent other-owner tab must never be gated or paused by Goodfetch: err={sibling_nav_err:?}"
+    );
+    assert!(
+        other_owner_hits >= 1,
+        "concurrent other-owner tab navigation must reach its target site uninterrupted"
+    );
+    assert!(
+        !tabs.iter().any(|tab| tab["targetId"] == child),
+        "loan tab {child} still open: {tabs:?}"
+    );
+    assert!(
+        tabs.iter().any(|tab| tab["targetId"] == original),
+        "owner preexisting tab {original} missing: {tabs:?}"
+    );
+    assert!(
+        tabs.iter().any(|tab| tab["targetId"] == sibling),
+        "other owner tab {sibling} missing: {tabs:?}"
+    );
+    assert_eq!(activated["result"], json!({}), "{activated}");
+    assert_eq!(
+        activated_sibling["result"],
+        json!({}),
+        "other owner tab {sibling} must remain usable: {activated_sibling}"
+    );
+    assert!(revoked.is_err(), "{revoked:?}");
+    assert!(
+        reconnect.is_err(),
+        "revoked loan token must reject reconnect"
+    );
+    let ended = crate::fetch_tiers::provenance(&env, run_id.as_str(), "lent_page_ended");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let cleanup_failures =
+        crate::fetch_tiers::provenance(&env, run_id.as_str(), "lent_cleanup_failed");
+    assert!(
+        cleanup_failures.is_empty(),
+        "clean loan tab teardown must record no cleanup failures: {cleanup_failures:?}"
+    );
+    let live_hiding = crate::fetch_tiers::provenance(&env, run_id.as_str(), "live_hiding");
+    assert_eq!(
+        live_hiding.len(),
+        2,
+        "only the lent page and loan-created tab (never another owner's tab) may be adopted: {live_hiding:?}"
+    );
+}
+
+/// Closing a loan tab that fails via CDP error or `success: false` must be
+/// recorded in Provenance rather than swallowed, while remaining loan tabs
+/// still close and the borrowed browser and owner tabs stay intact (ADR 0089).
+/// Covers: `operation:page.lend`
+#[test]
+fn loan_tab_close_failures_are_recorded_without_skipping_remaining_loan_tabs() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs};
+
+    let env = TestEnv::new();
+    let failing_targets: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let hook_targets = Arc::clone(&failing_targets);
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, fake| {
+            if cmd.method == "Storage.getCookies" {
+                return CdpPipeAction::Respond {
+                    messages: vec![json!({ "id": cmd.id, "result": { "cookies": [] } })],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Target.createTarget"
+                && cmd
+                    .params
+                    .get("browserContextId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ctx| ctx.is_empty() || ctx == "DEFAULT-CONTEXT-1")
+            {
+                let mut clean_params = cmd.params.clone();
+                if let Some(obj) = clean_params.as_object_mut() {
+                    obj.remove("browserContextId");
+                }
+                let raw = serde_json::to_string(&json!({
+                    "id": cmd.id,
+                    "method": cmd.method,
+                    "params": clean_params,
+                }))
+                .unwrap();
+                let exchange = fake.handle_raw(&raw);
+                return CdpPipeAction::Respond {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                };
+            }
+            if cmd.method == "Target.closeTarget"
+                && let Some(tid) = cmd.params.get("targetId").and_then(Value::as_str)
+                && let Some((error_tab, false_tab)) = hook_targets.lock().unwrap().as_ref()
+            {
+                if tid == error_tab {
+                    return CdpPipeAction::Respond {
+                        messages: vec![json!({
+                            "id": cmd.id,
+                            "error": { "code": -32000, "message": "injected closeTarget error" }
+                        })],
+                        close_transport: false,
+                    };
+                }
+                if tid == false_tab {
+                    return CdpPipeAction::Respond {
+                        messages: vec![json!({
+                            "id": cmd.id,
+                            "result": { "success": false }
+                        })],
+                        close_transport: false,
+                    };
+                }
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .unwrap();
+
+    let owner_tab = {
+        let mut owner = LoopbackWs::connect(fake.url(), "").unwrap();
+        open_blank_tab(&mut owner, 1)
+    };
+
+    let source = SessionSource::CdpUrl {
+        url: fake.url().to_owned(),
+        headers: None,
+        domains: None,
+        exclusive: Some(false),
+    };
+    let (run_id, error_tab, false_tab, ok_tab, loan_url, loan_auth) =
+        real_time_runtime().block_on(async {
+            let foxhound = Foxhound::connect(super::options(&env)).await.unwrap();
+            let run = foxhound.start().await.unwrap();
+            let run_id = run.id().clone();
+            let session = run.new_session().source(Some(source)).await.unwrap();
+            let page = session.new_page().await.unwrap();
+            let loan = page.lend().await.unwrap();
+            let loan_url = loan.url.clone();
+            let loan_auth = loan.headers["Authorization"].clone();
+
+            let fail_slot = Arc::clone(&failing_targets);
+            let url_for_client = loan_url.clone();
+            let auth_for_client = loan_auth.clone();
+            let (error_tab, false_tab, ok_tab) = TaskTracker::new()
+                .spawn_blocking(move || {
+                    let mut library =
+                        LoopbackWs::connect(&url_for_client, &auth_for_client).unwrap();
+                    let error_tab = open_blank_tab(&mut library, 1);
+                    let false_tab = open_blank_tab(&mut library, 2);
+                    let ok_tab = open_blank_tab(&mut library, 3);
+                    *fail_slot.lock().unwrap() = Some((error_tab.clone(), false_tab.clone()));
+                    let closed = library
+                        .cdp_call(4, None, "Browser.close", &json!({}))
+                        .unwrap();
+                    assert_eq!(closed["result"], json!({}), "{closed}");
+                    (error_tab, false_tab, ok_tab)
+                })
+                .await
+                .unwrap();
+
+            run.finish().await.unwrap();
+            foxhound.close().await.unwrap();
+            (run_id, error_tab, false_tab, ok_tab, loan_url, loan_auth)
+        });
+
+    let mut owner = LoopbackWs::connect(fake.url(), "").unwrap();
+    let targets = owner
+        .cdp_call(2, None, "Target.getTargets", &json!({}))
+        .unwrap();
+    drop(owner);
+    let tabs = targets["result"]["targetInfos"].as_array().unwrap();
+    let received = fake.received();
+    fake.shutdown();
+
+    assert!(
+        !tabs.iter().any(|tab| tab["targetId"] == ok_tab),
+        "remaining loan tab {ok_tab} must still close after earlier failures: {tabs:?}"
+    );
+    assert!(
+        tabs.iter().any(|tab| tab["targetId"] == owner_tab),
+        "owner tab {owner_tab} must remain untouched: {tabs:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|cmd| cmd.method == "Target.closeTarget" && cmd.params["targetId"] == owner_tab),
+        "owner tab must never receive Target.closeTarget"
+    );
+    assert!(
+        !received.iter().any(|cmd| cmd.method == "Browser.close"),
+        "borrowed browser must never receive Browser.close"
+    );
+    assert!(
+        LoopbackWs::connect(&loan_url, &loan_auth).is_err(),
+        "revoked loan token must reject reconnect"
+    );
+
+    let failures = crate::fetch_tiers::provenance(&env, run_id.as_str(), "lent_cleanup_failed");
+    assert_eq!(
+        failures.len(),
+        2,
+        "both Target.closeTarget failures must be recorded in Provenance: {failures:?}"
+    );
+    assert!(
+        failures.iter().any(|entry| {
+            entry["method"] == "Target.closeTarget"
+                && entry["target_id"] == error_tab
+                && entry["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("Target.closeTarget") && msg.contains("-32000"))
+        }),
+        "expected CDP error failure for {error_tab} in {failures:?}"
+    );
+    assert!(
+        failures.iter().any(|entry| {
+            entry["method"] == "Target.closeTarget"
+                && entry["target_id"] == false_tab
+                && entry["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("success=false"))
+        }),
+        "expected success=false failure for {false_tab} in {failures:?}"
+    );
+}
+
 /// A permit's wait counts against neither `timeout.navigation` nor
 /// `timeout.handler`, `progress()` names both the wait (`waiting_for_permit` /
 /// `domain_delay`) and the setting behind it (`politeness.domain.delay`), and

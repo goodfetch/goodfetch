@@ -7,12 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::sync::{Mutex, MutexGuard};
-
 use goodfetch_cdp::SessionId as TargetSession;
 use goodfetch_cdp::generated::{browser, target};
+use tokio::sync::watch;
 
 use crate::cdp::TargetId;
+use crate::sync::{Mutex, MutexGuard};
 
 /// The target type of a page.
 pub(super) const PAGE: &str = "page";
@@ -31,7 +31,7 @@ pub(super) enum AttachDisposition<H> {
         context: browser::BrowserContextID,
     },
     /// A tab created by an attached library on a Lent page (`Target.createTarget`
-    /// without an opener while lent, ADR 0089).
+    /// correlated by exact `targetId`, ADR 0089).
     LentTab {
         opener: TargetId,
         handler: H,
@@ -44,13 +44,9 @@ pub(super) enum AttachDisposition<H> {
 pub(super) struct Popups<H> {
     contexts: Mutex<BTreeMap<browser::BrowserContextID, H>>,
     own: Mutex<Own>,
-    /// Active Lent page per browser context: tabs created via
-    /// `Target.createTarget` (with `opener_id == None`) while lent are taken
-    /// into the Session's interception before running (ADR 0089).
-    lent: Arc<Mutex<BTreeMap<browser::BrowserContextID, TargetId>>>,
-    /// Per-context count of in-flight engine-initiated `Target.createTarget`
-    /// calls so engine `new_page` calls are never misclassified as lent tabs.
-    engine_creating: Arc<Mutex<BTreeMap<browser::BrowserContextID, usize>>>,
+    /// Per-target correlation state for library-initiated `Target.createTarget`
+    /// calls on active Lent pages (ADR 0056, ADR 0089).
+    lent: Arc<LentState>,
 }
 
 impl<H> Default for Popups<H> {
@@ -58,40 +54,160 @@ impl<H> Default for Popups<H> {
         Self {
             contexts: Mutex::new(BTreeMap::new()),
             own: Mutex::new(Own::default()),
-            lent: Arc::new(Mutex::new(BTreeMap::new())),
-            engine_creating: Arc::new(Mutex::new(BTreeMap::new())),
+            lent: Arc::new(LentState::new()),
         }
     }
 }
 
-/// Drops an active Lent context registration when the lend ends.
-pub(crate) struct LentTargetsGuard {
-    lent: Arc<Mutex<BTreeMap<browser::BrowserContextID, TargetId>>>,
+struct LentState {
+    inner: Mutex<LentInner>,
+    /// Monotonic generation bumped whenever an in-flight lent creation finishes
+    /// or cancels, waking parked attach classifiers with no missed wakeups.
+    changed: watch::Sender<u64>,
+}
+
+impl LentState {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            inner: Mutex::new(LentInner::default()),
+            changed,
+        }
+    }
+
+    fn notify(&self) {
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
+#[derive(Default)]
+struct LentInner {
+    next_lend_id: u64,
+    /// Per-context count of in-flight `lending.rs` `Target.createTarget` RPCs
+    /// whose returned `targetId` is not yet known.
+    in_flight_creates: BTreeMap<browser::BrowserContextID, usize>,
+    /// Confirmed `targetId`s created by active Lent pages, each claimed once
+    /// by `resolve_attach` and cleared when its lend ends.
+    targets: BTreeMap<target::TargetID, LentTarget>,
+}
+
+struct LentTarget {
+    lend_id: u64,
     context: browser::BrowserContextID,
+    opener: TargetId,
+}
+
+/// Scopes per-target correlation for one active Lent page connection and clears
+/// any unconsumed `targetId` entries when the lend ends.
+pub(crate) struct LentTargetsGuard {
+    lent: Arc<LentState>,
+    lend_id: u64,
+    context: browser::BrowserContextID,
+    opener: TargetId,
+}
+
+impl LentTargetsGuard {
+    /// Marks a library-initiated `Target.createTarget` as in flight until
+    /// [`LentCreateGuard::finish`] records the returned `targetId` or the guard
+    /// drops on error/cancellation.
+    pub(super) fn begin_create(&self) -> LentCreateGuard {
+        *lock(&self.lent.inner)
+            .in_flight_creates
+            .entry(self.context.clone())
+            .or_default() += 1;
+        LentCreateGuard {
+            lent: Arc::clone(&self.lent),
+            lend_id: self.lend_id,
+            context: self.context.clone(),
+            opener: self.opener.clone(),
+            active: true,
+        }
+    }
 }
 
 impl Drop for LentTargetsGuard {
     fn drop(&mut self) {
-        lock(&self.lent).remove(&self.context);
+        if let Some(mut inner) = self.lent.inner.lock_on_drop() {
+            inner
+                .targets
+                .retain(|_, entry| entry.lend_id != self.lend_id);
+        }
     }
 }
 
-/// Guards an engine-initiated `Target.createTarget` so popup attachment knows
-/// the engine itself will attach and prepare the new page.
-pub(super) struct EngineCreatingGuard {
-    engine_creating: Arc<Mutex<BTreeMap<browser::BrowserContextID, usize>>>,
+/// Guards one in-flight library-initiated `Target.createTarget` RPC so browser
+/// auto-attaches arriving before the JSON-RPC reply wait until the exact
+/// `targetId` is known, and concurrent tabs opened by other owners are released.
+pub(super) struct LentCreateGuard {
+    lent: Arc<LentState>,
+    lend_id: u64,
     context: browser::BrowserContextID,
+    opener: TargetId,
+    active: bool,
 }
 
-impl Drop for EngineCreatingGuard {
-    fn drop(&mut self) {
-        let mut map = lock(&self.engine_creating);
-        if let Some(count) = map.get_mut(&self.context) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.context);
-            }
+impl LentCreateGuard {
+    /// Atomically records `target_id` (if creation succeeded), decrements the
+    /// in-flight create count, and wakes parked attach classifiers.
+    pub(super) fn finish(mut self, target_id: Option<target::TargetID>) {
+        if !self.active {
+            return;
         }
+        self.active = false;
+        {
+            let mut inner = lock(&self.lent.inner);
+            if let Some(target_id) = target_id {
+                inner.targets.insert(
+                    target_id,
+                    LentTarget {
+                        lend_id: self.lend_id,
+                        context: self.context.clone(),
+                        opener: self.opener.clone(),
+                    },
+                );
+            }
+            decrement_in_flight(&mut inner, &self.context);
+        }
+        self.lent.notify();
+    }
+}
+
+impl Drop for LentCreateGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(mut inner) = self.lent.inner.lock_on_drop() {
+            decrement_in_flight(&mut inner, &self.context);
+        }
+        self.lent.notify();
+    }
+}
+
+fn decrement_in_flight(inner: &mut LentInner, context: &browser::BrowserContextID) {
+    if let Some(count) = inner.in_flight_creates.get_mut(context) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            inner.in_flight_creates.remove(context);
+        }
+    }
+}
+
+fn take_lent_target(
+    inner: &mut LentInner,
+    target_id: &target::TargetID,
+    context: &browser::BrowserContextID,
+) -> Option<TargetId> {
+    if inner
+        .targets
+        .get(target_id)
+        .is_some_and(|entry| entry.context == *context)
+    {
+        inner.targets.remove(target_id).map(|entry| entry.opener)
+    } else {
+        None
     }
 }
 
@@ -149,40 +265,24 @@ impl<H> Popups<H> {
         lock(&self.own).attaching.values().sum()
     }
 
-    pub(super) fn begin_engine_creating(
-        &self,
-        context: &browser::BrowserContextID,
-    ) -> EngineCreatingGuard {
-        *lock(&self.engine_creating)
-            .entry(context.clone())
-            .or_default() += 1;
-        EngineCreatingGuard {
-            engine_creating: Arc::clone(&self.engine_creating),
-            context: context.clone(),
-        }
-    }
-
+    /// Opens a per-loan correlation scope for library-initiated
+    /// `Target.createTarget` calls in `context` on behalf of `opener`.
     pub(super) fn begin_lent(
         &self,
         context: &browser::BrowserContextID,
         opener: TargetId,
     ) -> LentTargetsGuard {
-        lock(&self.lent).insert(context.clone(), opener);
+        let lend_id = {
+            let mut inner = lock(&self.lent.inner);
+            inner.next_lend_id = inner.next_lend_id.wrapping_add(1);
+            inner.next_lend_id
+        };
         LentTargetsGuard {
             lent: Arc::clone(&self.lent),
+            lend_id,
             context: context.clone(),
+            opener,
         }
-    }
-
-    fn lent_opener(&self, context: &browser::BrowserContextID) -> Option<TargetId> {
-        let engine_creating = lock(&self.engine_creating)
-            .get(context)
-            .copied()
-            .unwrap_or(0)
-            > 0;
-        (!engine_creating)
-            .then(|| lock(&self.lent).get(context).cloned())
-            .flatten()
     }
 }
 
@@ -193,9 +293,9 @@ impl<H: Clone> Popups<H> {
     }
 
     /// Classifies a newly attached page target according to whether the engine
-    /// attached it, whether a followed Session owns its opener, or whether it
-    /// is a Lent-page-created tab.
-    pub(super) fn classify_attach(
+    /// attached it, whether a followed Session owns its opener, or whether its
+    /// exact `targetId` was created by a Lent page's `Target.createTarget`.
+    pub(super) async fn resolve_attach(
         &self,
         info: &target::TargetInfo,
         session: &TargetSession,
@@ -216,16 +316,36 @@ impl<H: Clone> Popups<H> {
                 context: context.clone(),
             },
             (None, Some(handler), Some(context)) => {
-                let Some(opener) = self.lent_opener(context) else {
-                    return AttachDisposition::LetGo;
-                };
-                AttachDisposition::LentTab {
-                    opener,
-                    handler,
-                    context: context.clone(),
-                }
+                self.resolve_lent_attach(&info.target_id, context, handler)
+                    .await
             }
             _ => AttachDisposition::LetGo,
+        }
+    }
+
+    async fn resolve_lent_attach(
+        &self,
+        target_id: &target::TargetID,
+        context: &browser::BrowserContextID,
+        handler: H,
+    ) -> AttachDisposition<H> {
+        let mut rx = self.lent.changed.subscribe();
+        loop {
+            let _ = *rx.borrow_and_update();
+            let pending = {
+                let mut inner = lock(&self.lent.inner);
+                if let Some(opener) = take_lent_target(&mut inner, target_id, context) {
+                    return AttachDisposition::LentTab {
+                        opener,
+                        handler,
+                        context: context.clone(),
+                    };
+                }
+                inner.in_flight_creates.get(context).copied().unwrap_or(0) > 0
+            };
+            if !pending || rx.changed().await.is_err() {
+                return AttachDisposition::LetGo;
+            }
         }
     }
 }
@@ -275,5 +395,215 @@ fn decrement_attaching(own: &mut Own, target_id: &target::TargetID) {
         if *count == 0 {
             own.attaching.remove(target_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+    use goodfetch_cdp::SessionId as TargetSession;
+    use goodfetch_cdp::generated::target;
+    use goodfetch_test_support::runtime;
+
+    use super::{AttachDisposition, PAGE, Popups};
+    use crate::cdp::TargetId;
+
+    fn page_target(target_id: &str, context: &str) -> target::TargetInfo {
+        target::TargetInfo {
+            target_id: target_id.to_owned(),
+            r#type: PAGE.to_owned(),
+            title: String::new(),
+            url: "about:blank".to_owned(),
+            attached: false,
+            opener_id: None,
+            can_access_opener: false,
+            opener_frame_id: None,
+            parent_frame_id: None,
+            parent_id: None,
+            browser_context_id: Some(context.to_owned()),
+            subtype: None,
+            embedder_data: None,
+        }
+    }
+
+    fn followed_popups(context: &str) -> Popups<&'static str> {
+        let popups = Popups::default();
+        popups.follow(&context.to_owned(), "handler");
+        popups
+    }
+
+    #[test]
+    fn other_owner_tab_during_active_lend_is_let_go() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let _scope = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+
+            let info = page_target("other-owner-tab", "default-ctx");
+            let session = TargetSession("sess-other".into());
+            let disposition = popups.resolve_attach(&info, &session, true).await;
+
+            assert!(matches!(disposition, AttachDisposition::LetGo));
+        });
+    }
+
+    #[test]
+    fn concurrent_attach_before_reply_correlates_loan_tab_and_lets_go_other_owner_tab() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let scope = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+            let create = scope.begin_create();
+
+            let loan_info = page_target("loan-tab", "default-ctx");
+            let loan_session = TargetSession("sess-loan".into());
+            let other_info = page_target("other-owner-tab", "default-ctx");
+            let other_session = TargetSession("sess-other".into());
+
+            let loan_fut = popups.resolve_attach(&loan_info, &loan_session, true);
+            let other_fut = popups.resolve_attach(&other_info, &other_session, true);
+            tokio::pin!(loan_fut);
+            tokio::pin!(other_fut);
+
+            assert!(loan_fut.as_mut().now_or_never().is_none());
+            assert!(other_fut.as_mut().now_or_never().is_none());
+
+            create.finish(Some("loan-tab".to_owned()));
+
+            assert!(matches!(
+                loan_fut.await,
+                AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
+            ));
+            assert!(matches!(other_fut.await, AttachDisposition::LetGo));
+        });
+    }
+
+    #[test]
+    fn reply_before_attach_correlates_loan_tab_once_and_lets_go_other_owner_tab() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let scope = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+            let create = scope.begin_create();
+            create.finish(Some("loan-tab".to_owned()));
+
+            let loan_info = page_target("loan-tab", "default-ctx");
+            let first = popups
+                .resolve_attach(&loan_info, &TargetSession("sess-1".into()), true)
+                .await;
+            assert!(matches!(
+                first,
+                AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
+            ));
+
+            let second = popups
+                .resolve_attach(&loan_info, &TargetSession("sess-2".into()), true)
+                .await;
+            assert!(matches!(second, AttachDisposition::LetGo));
+
+            let other_info = page_target("other-owner-tab", "default-ctx");
+            let other = popups
+                .resolve_attach(&other_info, &TargetSession("sess-3".into()), true)
+                .await;
+            assert!(matches!(other, AttachDisposition::LetGo));
+        });
+    }
+
+    #[test]
+    fn dropped_or_failed_create_wakes_parked_other_owner_tab_with_let_go() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let scope = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+
+            let create_drop = scope.begin_create();
+            let info = page_target("other-owner-tab", "default-ctx");
+            let session = TargetSession("sess-drop".into());
+            let fut = popups.resolve_attach(&info, &session, true);
+            tokio::pin!(fut);
+            assert!(fut.as_mut().now_or_never().is_none());
+            drop(create_drop);
+            assert!(matches!(fut.await, AttachDisposition::LetGo));
+
+            let create_none = scope.begin_create();
+            let fut_none = popups.resolve_attach(&info, &session, true);
+            tokio::pin!(fut_none);
+            assert!(fut_none.as_mut().now_or_never().is_none());
+            create_none.finish(None);
+            assert!(matches!(fut_none.await, AttachDisposition::LetGo));
+        });
+    }
+
+    #[test]
+    fn overlapping_creates_wake_confirmed_loan_tab_before_second_create_finishes() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let scope = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+            let create1 = scope.begin_create();
+            let create2 = scope.begin_create();
+
+            let loan1_info = page_target("loan-1", "default-ctx");
+            let loan2_info = page_target("loan-2", "default-ctx");
+            let other_info = page_target("other-owner-tab", "default-ctx");
+            let s1 = TargetSession("s1".into());
+            let s2 = TargetSession("s2".into());
+            let s3 = TargetSession("s3".into());
+
+            let loan1_fut = popups.resolve_attach(&loan1_info, &s1, true);
+            let loan2_fut = popups.resolve_attach(&loan2_info, &s2, true);
+            let other_fut = popups.resolve_attach(&other_info, &s3, true);
+            tokio::pin!(loan1_fut);
+            tokio::pin!(loan2_fut);
+            tokio::pin!(other_fut);
+
+            assert!(loan1_fut.as_mut().now_or_never().is_none());
+            assert!(loan2_fut.as_mut().now_or_never().is_none());
+            assert!(other_fut.as_mut().now_or_never().is_none());
+
+            create1.finish(Some("loan-1".to_owned()));
+            assert!(matches!(
+                loan1_fut.await,
+                AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
+            ));
+            assert!(loan2_fut.as_mut().now_or_never().is_none());
+            assert!(other_fut.as_mut().now_or_never().is_none());
+
+            create2.finish(Some("loan-2".to_owned()));
+            assert!(matches!(
+                loan2_fut.await,
+                AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
+            ));
+            assert!(matches!(other_fut.await, AttachDisposition::LetGo));
+        });
+    }
+
+    #[test]
+    fn dropping_lent_scope_clears_only_its_unconsumed_targets() {
+        runtime().block_on(async {
+            let popups = followed_popups("default-ctx");
+            let scope1 = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-1".into()));
+            let scope2 = popups.begin_lent(&"default-ctx".to_owned(), TargetId("lent-2".into()));
+
+            scope1.begin_create().finish(Some("loan-1".to_owned()));
+            scope2.begin_create().finish(Some("loan-2".to_owned()));
+            drop(scope1);
+
+            let gone = popups
+                .resolve_attach(
+                    &page_target("loan-1", "default-ctx"),
+                    &TargetSession("s1".into()),
+                    true,
+                )
+                .await;
+            assert!(matches!(gone, AttachDisposition::LetGo));
+
+            let kept = popups
+                .resolve_attach(
+                    &page_target("loan-2", "default-ctx"),
+                    &TargetSession("s2".into()),
+                    true,
+                )
+                .await;
+            assert!(matches!(
+                kept,
+                AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-2".into())
+            ));
+        });
     }
 }

@@ -93,7 +93,8 @@ pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
 pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
 use self::page_reader::{ClosedShadowKey, PageReader};
 use self::permit_waits::PermitWaits;
-use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
+use self::popups::AttachDisposition;
+pub(crate) use self::popups::LentTargetsGuard;
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
@@ -1398,12 +1399,6 @@ impl Browser {
         attached.map(|attached| TargetSession(attached.session_id))
     }
 
-    /// Marks `context` as creating a page target initiated by the engine so
-    /// popup attachment lets `SessionDriver::new_page_in` prepare it.
-    fn creating_own_target(&self, context: &browser::BrowserContextID) -> EngineCreatingGuard {
-        self.state.popups.begin_engine_creating(context)
-    }
-
     /// Turns on, once per browser, the browser's own interception of workers'
     /// scripts (`Other` requests at request stage), so a worker's script fetch
     /// can fail when blocked or send its context's identity instead of the
@@ -1506,24 +1501,28 @@ impl Browser {
         let session = TargetSession(attached.session_id);
         let waiting = attached.waiting_for_debugger;
         let info = attached.target_info;
-        let (opener, handler, context, is_lent_created) =
-            match self.state.popups.classify_attach(&info, &session, waiting) {
-                AttachDisposition::OwnTarget => return,
-                AttachDisposition::LetGo => {
-                    self.let_go_target(&session, waiting).await;
-                    return;
-                }
-                AttachDisposition::Popup {
-                    opener,
-                    handler,
-                    context,
-                } => (opener, handler, context, false),
-                AttachDisposition::LentTab {
-                    opener,
-                    handler,
-                    context,
-                } => (opener, handler, context, true),
-            };
+        let (opener, handler, context, is_lent_created) = match self
+            .state
+            .popups
+            .resolve_attach(&info, &session, waiting)
+            .await
+        {
+            AttachDisposition::OwnTarget => return,
+            AttachDisposition::LetGo => {
+                self.let_go_target(&session, waiting).await;
+                return;
+            }
+            AttachDisposition::Popup {
+                opener,
+                handler,
+                context,
+            } => (opener, handler, context, false),
+            AttachDisposition::LentTab {
+                opener,
+                handler,
+                context,
+            } => (opener, handler, context, true),
+        };
         if !is_lent_created && !handler.holds(opener.clone()).await {
             self.let_go_target(&session, waiting).await;
             return;
@@ -2039,23 +2038,25 @@ pub(crate) struct BorrowedBrowser {
 
 impl BorrowedBrowser {
     pub(crate) fn new(run: Arc<BrowserRun>, source: BorrowedSource) -> Self {
+        // Keep the borrowed browser connection's owner outside
+        // `run.identity.owner()`'s cancellation tree (still `OwnerKind::Run`
+        // under the engine's owner), matching `LocalBrowser::close_browser`
+        // (#2181): when the Run stops, `Sessions::leave_with` stops every
+        // Session owner first (waiting for lent-page teardown and
+        // `Target.closeTarget`) before `pool.stop()` calls
+        // `BorrowedBrowser::stop()` to close the CDP WebSocket.
+        let browser_owner = || run.engine.task_starter().child_for(tasks::OwnerKind::Run);
         let (owner, source) = match source {
-            BorrowedSource::CdpUrl(cdp_url) => (
-                run.identity.owner().child(),
-                BorrowedOrigin::CdpUrl(cdp_url),
-            ),
-            BorrowedSource::RunningBrowser(cdp_url) => (
-                run.identity.owner().child(),
-                BorrowedOrigin::RunningBrowser(cdp_url),
-            ),
+            BorrowedSource::CdpUrl(cdp_url) => (browser_owner(), BorrowedOrigin::CdpUrl(cdp_url)),
+            BorrowedSource::RunningBrowser(cdp_url) => {
+                (browser_owner(), BorrowedOrigin::RunningBrowser(cdp_url))
+            }
             BorrowedSource::Relayed {
                 owner,
                 connection,
                 label,
             } => (owner, BorrowedOrigin::Relayed { connection, label }),
-            BorrowedSource::Local(ws_url) => {
-                (run.identity.owner().child(), BorrowedOrigin::Local(ws_url))
-            }
+            BorrowedSource::Local(ws_url) => (browser_owner(), BorrowedOrigin::Local(ws_url)),
         };
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         let provider_permit = SyncMutex::owned(None, owner.state_owner());
@@ -2177,6 +2178,12 @@ impl BorrowedBrowser {
     /// Whether this Borrowed browser's connection has been stopped.
     pub(crate) fn is_stopped(&self) -> bool {
         self.owner.child_token().is_cancelled()
+    }
+}
+
+impl Drop for BorrowedBrowser {
+    fn drop(&mut self) {
+        self.owner.cancel();
     }
 }
 
@@ -2316,7 +2323,7 @@ impl BorrowedBrowser {
                         settings,
                         &cdp_url.url,
                         &cdp_url.headers,
-                        self.owner.child_token(),
+                        self.run.identity.owner().child_token(),
                     )
                     .await
                 {
@@ -3359,7 +3366,6 @@ impl<B: Connect> SessionDriver<B> {
     ) -> Result<PageDriver, CallError> {
         let opening = browser.opening();
         let context = self.context_in(&browser).await?;
-        let _creating_own = browser.creating_own_target(&context);
         let created = browser
             .send(
                 None,
@@ -3793,7 +3799,6 @@ impl PageDriver {
                 OPENING.scope(false, async move {
                     let browser = &self.browser;
                     let opening = browser.opening();
-                    let _creating_own = browser.creating_own_target(&self.context);
                     browser.work.count(Row::RelayAuthPages);
                     let created = browser
                         .send(
@@ -4582,14 +4587,41 @@ impl PageDriver {
         }
     }
 
-    /// Registers this Lent page's context so any tab the library creates via
-    /// `Target.createTarget` is taken under the Session's `Fetch` interception
-    /// and `NavigationGate` before it runs (ADR 0089).
+    /// Opens a per-loan target correlation scope so only tabs created by this
+    /// Lent page via [`Self::create_lent_target`] are taken under the Session's
+    /// `Fetch` interception and `NavigationGate` before running (ADR 0056,
+    /// ADR 0089).
     pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
         self.browser
             .state
             .popups
             .begin_lent(&self.context, TargetId(self.frame.clone()))
+    }
+
+    /// Sends a library-initiated `Target.createTarget` on a Lent page and
+    /// correlates the returned `targetId` with `Popups` so only this loan's
+    /// created tab enters the Session's `Fetch` interception and
+    /// `NavigationGate`, leaving concurrent tabs opened by other owners in a
+    /// Borrowed browser's default context untouched (ADR 0056, ADR 0089).
+    pub(crate) async fn create_lent_target(
+        &self,
+        scope: &LentTargetsGuard,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<serde_json::Value, CallError> {
+        let create = scope.begin_create();
+        let result = self
+            .browser
+            .send_raw(None, "Target.createTarget".to_owned(), params, call)
+            .await;
+        let created_target = result
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.get("targetId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        create.finish(created_target);
+        result
     }
 
     /// Hands the popups of the page's browser context to `handler`, once for

@@ -38,7 +38,6 @@ pub enum ObjectStoreBackend {
 
 /// Errors from [`ObjectStoreDestination`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ObjectStoreError {
     /// Destination URL could not be parsed or is missing required parameters.
     #[error("invalid object-store destination: {0}")]

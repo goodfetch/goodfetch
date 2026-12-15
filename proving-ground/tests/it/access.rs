@@ -474,6 +474,33 @@ fn a_headless_user_agent_is_a_probe_signal_the_server_sees() {
     );
 }
 
+fn assert_build_age(
+    user_agent: &str,
+    engine: &str,
+    stable_major: u32,
+    major: u32,
+    level: &str,
+    behind: u32,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let record = run_probe(&proving_ground, "access/2", user_agent, &[]);
+    let mut submitted = submission("access/2", "success", &[record]);
+    submitted["access"] = json!({
+        "fingerprint_method": "engine",
+        "engine": engine,
+        "access_mode": "stealth",
+        "browser_major": major,
+    });
+
+    let answer = proving_ground.judge(&submitted);
+
+    assert_eq!(
+        answer["build_age"],
+        json!({ "stable_major": stable_major, "versions_behind": behind, "level": level }),
+        "{answer}"
+    );
+}
+
 #[rstest]
 #[case::current(159, "current", 0)]
 #[case::one_behind(158, "info", 1)]
@@ -485,23 +512,7 @@ fn the_build_age_is_reckoned_from_the_browser_major_against_chrome_stable(
     #[case] level: &str,
     #[case] behind: u32,
 ) {
-    let proving_ground = ProvingGround::start(SEED);
-    let record = run_probe(&proving_ground, "access/2", &chrome(major), &[]);
-    let mut submitted = submission("access/2", "success", &[record]);
-    submitted["access"] = json!({
-        "fingerprint_method": "engine",
-        "engine": "chromium",
-        "access_mode": "stealth",
-        "browser_major": major,
-    });
-
-    let answer = proving_ground.judge(&submitted);
-
-    assert_eq!(
-        answer["build_age"],
-        json!({ "stable_major": 159, "versions_behind": behind, "level": level }),
-        "{answer}"
-    );
+    assert_build_age(&chrome(major), "chromium", 159, major, level, behind);
 }
 
 #[rstest]
@@ -515,23 +526,7 @@ fn the_build_age_is_reckoned_from_the_browser_major_against_firefox_stable(
     #[case] level: &str,
     #[case] behind: u32,
 ) {
-    let proving_ground = ProvingGround::start(SEED);
-    let record = run_probe(&proving_ground, "access/2", &firefox(major), &[]);
-    let mut submitted = submission("access/2", "success", &[record]);
-    submitted["access"] = json!({
-        "fingerprint_method": "engine",
-        "engine": "firefox",
-        "access_mode": "stealth",
-        "browser_major": major,
-    });
-
-    let answer = proving_ground.judge(&submitted);
-
-    assert_eq!(
-        answer["build_age"],
-        json!({ "stable_major": 162, "versions_behind": behind, "level": level }),
-        "{answer}"
-    );
+    assert_build_age(&firefox(major), "firefox", 162, major, level, behind);
 }
 
 #[test]

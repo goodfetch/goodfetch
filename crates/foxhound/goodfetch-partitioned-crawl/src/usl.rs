@@ -60,7 +60,6 @@ pub struct UslFit {
 
 /// Validation or numerical error when fitting a USL curve.
 #[derive(Clone, Debug, PartialEq, Error)]
-#[non_exhaustive]
 pub enum UslFitError {
     /// Fewer than three distinct Partition counts were supplied.
     #[error("USL fit requires at least {minimum} distinct partition counts, got {count}")]

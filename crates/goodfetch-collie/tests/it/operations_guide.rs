@@ -4,6 +4,7 @@
 //! setting it names is in Collie's generated settings reference, and each
 //! settings file it shows reads as one.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use goodfetch_engine::home::Home;
@@ -20,30 +21,6 @@ const GUIDE: &str = include_str!("../../../../docs/operations.md");
 /// The guide's spans of code, in order.
 fn code_spans(guide: &str) -> impl Iterator<Item = &str> {
     guide.split('`').skip(1).step_by(2)
-}
-
-/// The rows of the log folder table in the guide's section "Where the logs
-/// are": each row's place and the folders its second cell names in code
-/// spans, a span holding a path separator being a folder.
-fn log_folder_rows(guide: &str) -> Vec<(String, Vec<String>)> {
-    let section = guide
-        .split("\n## ")
-        .find(|section| section.starts_with("Where the logs are"))
-        .expect("the guide has a section \"Where the logs are\"");
-    section
-        .lines()
-        .skip_while(|line| !line.starts_with("| Where"))
-        .skip(2)
-        .take_while(|line| line.starts_with('|'))
-        .map(|line| {
-            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            let folders = code_spans(cells[1])
-                .filter(|span| span.contains(['/', '\\']))
-                .map(str::to_owned)
-                .collect();
-            (cells[0].to_owned(), folders)
-        })
-        .collect()
 }
 
 /// A folder's parts, whichever separator it is written with.
@@ -67,50 +44,69 @@ fn logs_below_home() -> Vec<String> {
         .collect()
 }
 
-/// The guide names a log folder for each OS once, and for no other place.
+/// Every documented log-folder code span in `guide`, matched structurally by
+/// ending with the engine's `logs_below_home()` path components rather than
+/// scraping section headings or Markdown table column headers.
+fn documented_log_folders(guide: &str) -> Vec<&str> {
+    let below_home = logs_below_home();
+    code_spans(guide)
+        .filter(|span| span.contains(['/', '\\']))
+        .filter(|span| parts(span).ends_with(&below_home))
+        .collect()
+}
+
+/// The guide documents the exact set of log-folder paths across every
+/// supported OS and `GOODFETCH_HOME`, independent of Markdown table prose.
 ///
 /// Covers: story:13-47
 #[test]
 fn the_operations_guide_names_the_log_folder_of_each_os_and_of_a_set_goodfetch_home() {
-    let rows = log_folder_rows(GUIDE);
+    let below_home = logs_below_home();
+    let documented: BTreeSet<Vec<String>> = documented_log_folders(GUIDE)
+        .into_iter()
+        .map(parts)
+        .collect();
+    let expected: BTreeSet<Vec<String>> = [
+        "~/.local/share/goodfetch",
+        "$XDG_DATA_HOME/goodfetch",
+        "~/Library/Application Support/goodfetch",
+        "%APPDATA%/goodfetch",
+        "$GOODFETCH_HOME",
+    ]
+    .into_iter()
+    .map(|home| [parts(home), below_home.clone()].concat())
+    .collect();
 
-    let places: Vec<&str> = rows.iter().map(|(place, _)| place.as_str()).collect();
-    assert_eq!(
-        places,
-        ["Linux", "macOS", "Windows", "`GOODFETCH_HOME` is set"]
-    );
+    assert_eq!(documented, expected);
 }
 
-/// Each OS's row names the log folder of the Goodfetch home in that OS's
-/// data folder, as `dirs` documents it (`$XDG_DATA_HOME` or
-/// `~/.local/share`, `~/Library/Application Support`,
-/// `{FOLDERID_RoamingAppData}`), on every host; a set `GOODFETCH_HOME` is
-/// the home itself.
+/// Each OS's documented log folder sits in that OS's data folder, as `dirs`
+/// documents it (`$XDG_DATA_HOME` or `~/.local/share`,
+/// `~/Library/Application Support`, `{FOLDERID_RoamingAppData}`), on every
+/// host; a set `GOODFETCH_HOME` is the home itself.
 ///
 /// Covers: story:13-47
 #[rstest]
-#[case::linux("Linux", &["~/.local/share/goodfetch", "$XDG_DATA_HOME/goodfetch"])]
-#[case::macos("macOS", &["~/Library/Application Support/goodfetch"])]
-#[case::windows("Windows", &["%APPDATA%/goodfetch"])]
-#[case::goodfetch_home("`GOODFETCH_HOME` is set", &["$GOODFETCH_HOME"])]
+#[case::linux(&["~/.local/share/goodfetch", "$XDG_DATA_HOME/goodfetch"])]
+#[case::macos(&["~/Library/Application Support/goodfetch"])]
+#[case::windows(&["%APPDATA%/goodfetch"])]
+#[case::goodfetch_home(&["$GOODFETCH_HOME"])]
 fn the_operations_guide_names_the_log_folder_of_the_goodfetch_home_in_each_places_data_folder(
-    #[case] place: &str,
     #[case] homes: &[&str],
 ) {
-    let rows = log_folder_rows(GUIDE);
     let below_home = logs_below_home();
-
-    let (_, folders) = rows
-        .iter()
-        .find(|(row, _)| row == place)
-        .unwrap_or_else(|| panic!("the guide names no log folder for {place}"));
-
-    let named: Vec<Vec<String>> = folders.iter().map(|folder| parts(folder)).collect();
-    let expected: Vec<Vec<String>> = homes
-        .iter()
-        .map(|home| [parts(home), below_home.clone()].concat())
+    let documented: BTreeSet<Vec<String>> = documented_log_folders(GUIDE)
+        .into_iter()
+        .map(parts)
         .collect();
-    assert_eq!(named, expected);
+
+    for home in homes {
+        let expected = [parts(home), below_home.clone()].concat();
+        assert!(
+            documented.contains(&expected),
+            "the guide is missing log folder {expected:?} (documented: {documented:?})"
+        );
+    }
 }
 
 /// `folder` as a path, its `~` and variables (`$NAME`, `%NAME%`) expanded
@@ -133,9 +129,19 @@ fn expand(folder: &str, variables: &dyn Fn(&str) -> Option<String>) -> Option<Pa
     Some(path)
 }
 
-/// On this host, the guide's row for its OS names the very folder the
-/// Goodfetch home in the OS's data folder logs to: a folder naming a
-/// variable that is set is the one the OS uses then.
+/// Whether a documented log folder path belongs to `os`.
+fn matches_os(os: &str, folder: &str) -> bool {
+    match os {
+        "linux" => folder.starts_with("~/.local/share/") || folder.starts_with("$XDG_DATA_HOME/"),
+        "macos" => folder.starts_with("~/Library/Application Support/"),
+        "windows" => folder.starts_with("%APPDATA%"),
+        other => panic!("the guide names no log folder for {other}"),
+    }
+}
+
+/// On this host, the guide documents the very folder the Goodfetch home in
+/// the OS's data folder logs to: a folder naming a variable that is set is
+/// the one the OS uses then.
 ///
 /// Covers: story:13-47
 #[test]
@@ -144,17 +150,15 @@ fn expand(folder: &str, variables: &dyn Fn(&str) -> Option<String>) -> Option<Pa
     reason = "the guide's folder for this OS depends on the variables the OS's data folder reads"
 )]
 fn the_operations_guide_names_this_hosts_log_folder_as_its_data_folder_resolves() {
-    let this_os = match std::env::consts::OS {
-        "linux" => "Linux",
-        "macos" => "macOS",
-        "windows" => "Windows",
-        other => panic!("the guide names no log folder for {other}"),
-    };
-    let rows = log_folder_rows(GUIDE);
-    let (_, folders) = rows
-        .iter()
-        .find(|(place, _)| place == this_os)
-        .expect("the guide names this OS");
+    let folders: Vec<&str> = documented_log_folders(GUIDE)
+        .into_iter()
+        .filter(|folder| matches_os(std::env::consts::OS, folder))
+        .collect();
+    assert!(
+        !folders.is_empty(),
+        "the guide names a log folder for {}",
+        std::env::consts::OS
+    );
     let environment = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
 
     let named = folders

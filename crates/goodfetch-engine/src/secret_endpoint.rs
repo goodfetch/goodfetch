@@ -41,7 +41,6 @@ pub struct SecretProviderEndpoint {
 
 /// Why a request to a Secret provider's endpoint got no whole answer.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum EndpointFailure {
     /// The egress policy refused the endpoint before any connection.
     #[error("{0}")]

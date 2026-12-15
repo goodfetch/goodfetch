@@ -22,7 +22,6 @@ pub const BROWSER_REDIRECT_CHAIN: u32 = 20;
 
 /// A network error of the browser's.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum NetError {
     /// The browser cancelled the request or navigation: another superseded
     /// it, it was stopped, or its answer has no document.
@@ -79,7 +78,6 @@ pub enum NetError {
 /// certificate and one not valid yet alike, and an unknown issuer and a
 /// self-signed certificate alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CertificateError {
     /// It names another host.
     NameMismatch,

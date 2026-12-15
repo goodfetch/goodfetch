@@ -599,7 +599,6 @@ pub enum Syncing {
 
 /// Why a run file did not open, or a write did not commit.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum RunStateError {
     /// Another install database already serves these run folders in this process.
     #[error("run state at `{path}`: another install database of this process serves `{runs}`")]

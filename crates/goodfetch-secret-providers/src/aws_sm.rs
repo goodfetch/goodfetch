@@ -183,7 +183,7 @@ fn signed_request(
     .map_err(|unsignable| ProviderFailure::Refused {
         fix: match unsignable {
             Unsignable::AccessKeyId => "The access key ID holds characters no HTTP header may carry; give the access key ID AWS issued.",
-            _ => "The access key's session token holds characters no HTTP header may carry; give the session token AWS issued.",
+            Unsignable::SessionToken => "The access key's session token holds characters no HTTP header may carry; give the session token AWS issued.",
         }
         .to_owned(),
     })

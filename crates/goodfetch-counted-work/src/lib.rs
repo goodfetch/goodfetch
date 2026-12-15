@@ -88,7 +88,6 @@ macro_rules! rows {
         /// A row of the Quality register that a counted function counts: one work of
         /// one Shared path.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[non_exhaustive]
         pub enum Row {
             $($(#[doc = $doc])* $row,)*
         }

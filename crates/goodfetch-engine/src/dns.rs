@@ -320,7 +320,6 @@ pub enum Resolution {
 
 /// Why a lookup gave no address.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum LookupError {
     /// The resolver found no address for the name.
     #[error("{resolver:?} resolver found no address for {name}")]

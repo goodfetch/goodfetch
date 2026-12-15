@@ -48,7 +48,6 @@ pub struct Address(String);
 #[error(
     "an email address is `local@domain`, with no space, control character, `<`, `>` or `,`, such as `ops@example.com`"
 )]
-#[non_exhaustive]
 pub struct AddressUnusable;
 
 impl Address {
@@ -88,7 +87,6 @@ impl Address {
 
 /// The provider an `email` channel sends through.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum Provider {
     /// An SMTP server.
     Smtp(Smtp),
@@ -117,12 +115,10 @@ pub struct Email {
 /// Why an `email` channel cannot be made: it has no address to send to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("an `email` channel names at least one address in `email.to`")]
-#[non_exhaustive]
 pub struct NoRecipient;
 
 /// Why a delivery got no success from the provider.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum EmailFailure {
     /// The provider did not take the message within [`SEND_TIMEOUT`].
     TimedOut,

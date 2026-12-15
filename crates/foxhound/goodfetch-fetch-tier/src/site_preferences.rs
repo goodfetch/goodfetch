@@ -126,7 +126,6 @@ pub fn skip_reason(preference: SitePreference) -> SkipReason {
 /// it says of the request.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
-#[non_exhaustive]
 pub struct Refusal {
     /// What refused it.
     pub by: RefusedBy,

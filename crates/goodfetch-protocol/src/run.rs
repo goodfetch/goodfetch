@@ -60,6 +60,7 @@ pub use self::progress::{
     RUN_REPORT, RunInterruptedDetails, RunProgress, RunProgressParams, RunStorage, RunWriter,
 };
 
+pub(crate) use self::report::run_report_struct;
 pub use self::report::{
     AppliedLimit, AxisReason, CrawlRequestRef, EndingError, KindUsage, LimitSetter, ModelAllowance,
     ModelCounts, ModelUsage, NothingDone, Origin, PlanReport, PlanStatus, PluginConfinement,

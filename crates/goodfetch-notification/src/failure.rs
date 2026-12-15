@@ -9,7 +9,6 @@ use goodfetch_engine::secrets::PartyText;
 
 /// Why an attempt did not deliver.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Failure {
     /// No connection, or one that broke: transient.
     Unreachable,

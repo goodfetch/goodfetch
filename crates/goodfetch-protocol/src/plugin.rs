@@ -32,6 +32,51 @@ use crate::jsonrpc::RequestId;
 use crate::run::RunId;
 use crate::security::SandboxEnvironment;
 
+/// Declares a flat `<kind>_handler_failed` details struct sharing the optional
+/// `handler` and exception fields alongside each kind's own keys (ADR 0104).
+macro_rules! handler_failed_details_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$lead_meta:meta])*
+                pub $lead_field:ident: $lead_ty:ty,
+            )+
+        }
+        handler_doc = $handler_doc:literal,
+        exception_type_doc = $type_doc:literal,
+        exception_message_doc = $msg_doc:literal,
+        exception_stack_doc = $stack_doc:literal,
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct $name {
+            $(
+                $(#[$lead_meta])*
+                pub $lead_field: $lead_ty,
+            )+
+            #[doc = $handler_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub handler: Option<String>,
+            #[doc = $type_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub exception_type: Option<String>,
+            #[doc = $msg_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub exception_message: Option<String>,
+            #[doc = $stack_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub exception_stack: Option<String>,
+        }
+    };
+}
+
+pub(crate) use handler_failed_details_struct;
+
 pub mod add;
 pub mod approvals;
 pub mod extractor;

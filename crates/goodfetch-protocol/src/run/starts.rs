@@ -67,64 +67,86 @@ impl Recording {
     }
 }
 
-/// What `recipe.start` takes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RecipeStartParams {
-    /// The Recipe: an installed Recipe's name, or the path to its
-    /// manifest.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recipe: String,
-    /// The Run's ID, as `run.start`'s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
-    pub run_id: Option<String>,
-    /// The Run's opaque tags.
-    #[serde(default, skip_serializing_if = "Tags::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub tags: Tags,
-    /// The Run's settings, nested by key: the run layer (ADR 0083).
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub settings: Map<String, Value>,
-    /// The project configuration the Client found, layer 3 (ADR 0083).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub project: Option<ProjectSettings>,
-    /// The Run's own Limits, as `run.start`'s.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub limits: Vec<RunLimit>,
-    /// The Response recording the Run replays or records (ADR 0105).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording: Option<Recording>,
-    /// The Response recording's bytes in Base64, when the SDK read the file on
-    /// the program's machine for `mode: "replay"` (ADR 0105); empty string for
-    /// a test engine's empty replay recording.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording_bytes: Option<String>,
-    /// How long the Run may last, in milliseconds, at least 1, as
-    /// `timeout.run` for this Run: absent for the setting's value, `null`
-    /// for none.
-    #[serde(
-        default,
-        deserialize_with = "crate::settings::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.run"))]
-    pub timeout: Option<Option<u64>>,
-    /// Whether the Run outlives the program (ADR 0102): closing its value
-    /// then frees only the value, `run.finish` waits for its end and
-    /// `run.stop` stops it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub detached: bool,
-    /// Optional Group member pin in a Daemon group (ADR 0055).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub group_member: Option<String>,
+/// Declares a flat handlerless run-start parameter struct (`recipe.start` or
+/// `catalog_run.start`) sharing the common Run start fields without
+/// `#[serde(flatten)]` so `#[serde(deny_unknown_fields)]` stays intact
+/// (ADR 0038).
+macro_rules! handlerless_start_params {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(#[$first_meta:meta])*
+            pub $first_field:ident: $first_ty:ty,
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(#[$first_meta])*
+            pub $first_field: $first_ty,
+            /// The Run's ID, as `run.start`'s.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
+            pub run_id: Option<String>,
+            /// The Run's opaque tags.
+            #[serde(default, skip_serializing_if = "Tags::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub tags: Tags,
+            /// The Run's settings, nested by key: the run layer (ADR 0083).
+            #[serde(default, skip_serializing_if = "Map::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub settings: Map<String, Value>,
+            /// The project configuration the Client found, layer 3 (ADR 0083).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub project: Option<ProjectSettings>,
+            /// The Run's own Limits, as `run.start`'s.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub limits: Vec<RunLimit>,
+            /// The Response recording the Run replays or records (ADR 0105).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub recording: Option<Recording>,
+            /// The Response recording's bytes in Base64, when the SDK read the file on
+            /// the program's machine for `mode: "replay"` (ADR 0105); empty string for
+            /// a test engine's empty replay recording.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub recording_bytes: Option<String>,
+            /// How long the Run may last, in milliseconds, at least 1, as
+            /// `timeout.run` for this Run: absent for the setting's value, `null`
+            /// for none.
+            #[serde(
+                default,
+                deserialize_with = "crate::settings::present",
+                skip_serializing_if = "Option::is_none"
+            )]
+            #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.run"))]
+            pub timeout: Option<Option<u64>>,
+            /// Whether the Run outlives the program (ADR 0102): closing its value
+            /// then frees only the value, `run.finish` waits for its end and
+            /// `run.stop` stops it.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub detached: bool,
+            /// Optional Group member pin in a Daemon group (ADR 0055).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub group_member: Option<String>,
+        }
+    };
+}
+
+handlerless_start_params! {
+    /// What `recipe.start` takes.
+    pub struct RecipeStartParams {
+        /// The Recipe: an installed Recipe's name, or the path to its
+        /// manifest.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub recipe: String,
+    }
 }
 
 /// What a code-free catalog run does (ADR 0036): its verbs come from the
@@ -187,68 +209,14 @@ impl CatalogTarget {
     }
 }
 
-// Wire parameter structs stay flat because `serde(deny_unknown_fields)` rejects
-// `serde(flatten)` in JSON-RPC contracts (ADR 0038).
-// jscpd:ignore-start
-/// What `catalog_run.start` takes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogRunStartParams {
-    /// What the Run does.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub target: CatalogTarget,
-    /// The Run's ID, as `run.start`'s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
-    pub run_id: Option<String>,
-    /// The Run's opaque tags.
-    #[serde(default, skip_serializing_if = "Tags::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub tags: Tags,
-    /// The Run's settings, nested by key: the run layer (ADR 0083).
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub settings: Map<String, Value>,
-    /// The project configuration the Client found, layer 3 (ADR 0083).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub project: Option<ProjectSettings>,
-    /// The Run's own Limits, as `run.start`'s.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub limits: Vec<RunLimit>,
-    /// The Response recording the Run replays or records (ADR 0105).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording: Option<Recording>,
-    /// The Response recording's bytes in Base64, when the SDK read the file on
-    /// the program's machine for `mode: "replay"` (ADR 0105); empty string for
-    /// a test engine's empty replay recording.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording_bytes: Option<String>,
-    /// How long the Run may last, in milliseconds, at least 1, as
-    /// `timeout.run` for this Run: absent for the setting's value, `null`
-    /// for none.
-    #[serde(
-        default,
-        deserialize_with = "crate::settings::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.run"))]
-    pub timeout: Option<Option<u64>>,
-    /// Whether the Run outlives the program (ADR 0102): closing its value
-    /// then frees only the value, `run.finish` waits for its end and
-    /// `run.stop` stops it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub detached: bool,
-    /// Optional Group member pin in a Daemon group (ADR 0055).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub group_member: Option<String>,
+handlerless_start_params! {
+    /// What `catalog_run.start` takes.
+    pub struct CatalogRunStartParams {
+        /// What the Run does.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub target: CatalogTarget,
+    }
 }
-// jscpd:ignore-end
 
 /// `recipe.start`.
 pub const RECIPE_START: Operation = Operation {

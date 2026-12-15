@@ -339,81 +339,124 @@ pub struct RunSeedsParams {
     pub run_id: RunId,
 }
 
-/// What `crawl_request.enqueue` takes: one request to add, from one attempt
-/// of a crawl request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CrawlRequestEnqueueParams {
-    /// The crawl's Run.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub run_id: RunId,
-    /// The ID of the crawl request whose attempt enqueues.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub crawl_request_id: String,
-    /// The attempt's lease epoch, as `crawl_request.handle` gave it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub lease_epoch: u64,
-    /// The URL to add, absolute or relative to the document's base URL.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// Its Label.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub label: String,
-    /// The data the program attaches for its handler.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub payload: Option<Value>,
-    /// Its priority among the requests of its domain: higher goes first; 0
-    /// by default.
-    #[serde(default)]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub priority: i64,
-    /// Whether it goes ahead of every request its domain holds pending,
-    /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
-    /// such requests, the later goes first. A priority or `forefront` never
-    /// orders requests of different domains (ADR 0004); `false` by default.
-    #[serde(default)]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub forefront: bool,
-    /// The method it is sent with: `GET` by default.
-    #[serde(default, skip_serializing_if = "HttpMethod::is_get")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub method: HttpMethod,
-    /// Extra request headers sent with the request (ADR 0093). Forbidden
-    /// headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
-    /// overrides; ADR 0033) are refused with `header_forbidden`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub headers: BTreeMap<String, String>,
-    /// Extra request headers whose values hold Secret placeholders (ADRs 0092
-    /// and 0104): resolved last at interception step 7, checked against the
-    /// request's URL on every hop that keeps them, and never exposed to Hooks,
-    /// routes, logs or a program's Fetch backend. `Authorization` is allowed
-    /// here only when its whole value is a Secret placeholder, optionally
-    /// after an auth scheme such as `Bearer `, and is dropped on every
-    /// cross-origin hop (ADR 0118).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub secret_headers: BTreeMap<String, SecretHeader>,
-    /// The body it is sent with, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub body: Option<HttpBody>,
-    /// Its identity in the Frontier, declared by the program in place of
-    /// its method, its URL's key and its body's hash: a canonicalization
-    /// of the program's own, which always wins (ADR 0005).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub key: Option<String>,
-    /// The page the attempt was given, whose document's base URL a relative
-    /// `url` resolves against: its `<base href>`, resolved against the URL
-    /// the document was reached at after its redirects, or that URL
-    /// itself. Absent, for an attempt given no page, the crawl request's
-    /// own URL is the base. A page no fetch tier serves fails a relative
-    /// `url` with `closed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub page_id: Option<PageId>,
+/// Declares a flat Frontier request struct (`CrawlRequestEnqueueParams` or
+/// `RequestSeed`) sharing the HTTP request fields (`method`, `headers`,
+/// `secret_headers`, `body`, `key`) without `#[serde(flatten)]` so
+/// `#[serde(deny_unknown_fields)]` and flat JSON Schema definitions stay
+/// intact (ADR 0038).
+macro_rules! frontier_request_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            leading {
+                $(
+                    $(#[$lead_meta:meta])*
+                    pub $lead_field:ident: $lead_ty:ty,
+                )*
+            }
+            trailing {
+                $(
+                    $(#[$trail_meta:meta])*
+                    pub $trail_field:ident: $trail_ty:ty,
+                )*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(
+                $(#[$lead_meta])*
+                pub $lead_field: $lead_ty,
+            )*
+            /// The method it is sent with: `GET` by default.
+            #[serde(default, skip_serializing_if = "HttpMethod::is_get")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub method: HttpMethod,
+            /// Extra request headers sent with the request (ADR 0093). Forbidden
+            /// headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
+            /// overrides; ADR 0033) are refused with `header_forbidden`.
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub headers: BTreeMap<String, String>,
+            /// Extra request headers whose values hold Secret placeholders (ADRs 0092
+            /// and 0104): resolved last at interception step 7, checked against the
+            /// request's URL on every hop that keeps them, and never exposed to Hooks,
+            /// routes, logs or a program's Fetch backend. `Authorization` is allowed
+            /// here only when its whole value is a Secret placeholder, optionally
+            /// after an auth scheme such as `Bearer `, and is dropped on every
+            /// cross-origin hop (ADR 0118).
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub secret_headers: BTreeMap<String, SecretHeader>,
+            /// The body it is sent with, if any.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub body: Option<HttpBody>,
+            /// Its identity in the Frontier, declared by the program in place of
+            /// its method, its URL's key and its body's hash: a canonicalization
+            /// of the program's own, which always wins (ADR 0005).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub key: Option<String>,
+            $(
+                $(#[$trail_meta])*
+                pub $trail_field: $trail_ty,
+            )*
+        }
+    };
+}
+
+frontier_request_struct! {
+    /// What `crawl_request.enqueue` takes: one request to add, from one attempt
+    /// of a crawl request.
+    pub struct CrawlRequestEnqueueParams {
+        leading {
+            /// The crawl's Run.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub run_id: RunId,
+            /// The ID of the crawl request whose attempt enqueues.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub crawl_request_id: String,
+            /// The attempt's lease epoch, as `crawl_request.handle` gave it.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub lease_epoch: u64,
+            /// The URL to add, absolute or relative to the document's base URL.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub url: String,
+            /// Its Label.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub label: String,
+            /// The data the program attaches for its handler.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub payload: Option<Value>,
+            /// Its priority among the requests of its domain: higher goes first; 0
+            /// by default.
+            #[serde(default)]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub priority: i64,
+            /// Whether it goes ahead of every request its domain holds pending,
+            /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
+            /// such requests, the later goes first. A priority or `forefront` never
+            /// orders requests of different domains (ADR 0004); `false` by default.
+            #[serde(default)]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub forefront: bool,
+        }
+        trailing {
+            /// The page the attempt was given, whose document's base URL a relative
+            /// `url` resolves against: its `<base href>`, resolved against the URL
+            /// the document was reached at after its redirects, or that URL
+            /// itself. Absent, for an attempt given no page, the crawl request's
+            /// own URL is the base. A page no fetch tier serves fails a relative
+            /// `url` with `closed`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub page_id: Option<PageId>,
+        }
+    }
 }
 
 /// The notification that carries a batch of the seeds a Client streams to
@@ -674,68 +717,36 @@ pub struct SitemapRule {
     pub label: String,
 }
 
-/// One request a crawl starts from (ADR 0093): a URL, the Label that picks
-/// its handler and its Payload, and how it is sent and identified.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RequestSeed {
-    /// Its URL.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// Its Label.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub label: String,
-    /// The data the program attaches for its handler.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub payload: Option<Value>,
-    /// Its priority among the requests of its domain: higher goes first,
-    /// and a priority never orders requests of different domains (ADR
-    /// 0004); 0 by default.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub priority: i64,
-    // ADR 0038: wire request structs declare their fields inline rather than
-    // flattening a shared helper so `deny_unknown_fields` and flat JSON Schema
-    // definitions stay intact alongside `CrawlRequestEnqueueParams`.
-    // jscpd:ignore-start
-    /// Whether it goes ahead of every request its domain holds pending,
-    /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
-    /// such requests, the later goes first; `false` by default.
-    #[serde(default, skip_serializing_if = "is_false")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub forefront: bool,
-    /// The method it is sent with: `GET` by default.
-    #[serde(default, skip_serializing_if = "HttpMethod::is_get")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub method: HttpMethod,
-    /// Extra request headers sent with the request (ADR 0093). Forbidden
-    /// headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
-    /// overrides; ADR 0033) are refused with `header_forbidden`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub headers: BTreeMap<String, String>,
-    /// Extra request headers whose values hold Secret placeholders (ADRs 0092
-    /// and 0104): resolved last at interception step 7, checked against the
-    /// request's URL on every hop that keeps them, and never exposed to Hooks,
-    /// routes, logs or a program's Fetch backend. `Authorization` is allowed
-    /// here only when its whole value is a Secret placeholder, optionally
-    /// after an auth scheme such as `Bearer `, and is dropped on every
-    /// cross-origin hop (ADR 0118).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub secret_headers: BTreeMap<String, SecretHeader>,
-    /// The body it is sent with, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub body: Option<HttpBody>,
-    /// Its identity in the Frontier, declared by the program in place of
-    /// its method, its URL's key and its body's hash: a canonicalization
-    /// of the program's own, which always wins (ADR 0005).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub key: Option<String>,
-    // jscpd:ignore-end
+frontier_request_struct! {
+    /// One request a crawl starts from (ADR 0093): a URL, the Label that picks
+    /// its handler and its Payload, and how it is sent and identified.
+    pub struct RequestSeed {
+        leading {
+            /// Its URL.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub url: String,
+            /// Its Label.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub label: String,
+            /// The data the program attaches for its handler.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub payload: Option<Value>,
+            /// Its priority among the requests of its domain: higher goes first,
+            /// and a priority never orders requests of different domains (ADR
+            /// 0004); 0 by default.
+            #[serde(default, skip_serializing_if = "is_zero")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub priority: i64,
+            /// Whether it goes ahead of every request its domain holds pending,
+            /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
+            /// such requests, the later goes first; `false` by default.
+            #[serde(default, skip_serializing_if = "is_false")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub forefront: bool,
+        }
+        trailing {}
+    }
 }
 
 #[expect(

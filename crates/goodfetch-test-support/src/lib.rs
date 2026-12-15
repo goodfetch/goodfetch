@@ -130,6 +130,7 @@ mod sql_dump;
 mod sqlite_files;
 mod ssrf;
 mod strict_stdout;
+mod tls;
 mod tmpfs;
 mod tools;
 mod toxiproxy;
@@ -340,6 +341,7 @@ pub use strict_stdout::{
     Line, MESSAGE_DEADLINE, STDERR_GRACE, STDERR_LIMIT, StrictStdout, StrictStdoutError,
     StrictStdoutErrorKind,
 };
+pub use tls::{install_ring_provider, ring_provider};
 pub use tmpfs::{
     allowed_unshare, fill_filesystem, free_filesystem, inside_mount, read_only_mounted,
     tmpfs_mounted, tmpfs_mounted_home,

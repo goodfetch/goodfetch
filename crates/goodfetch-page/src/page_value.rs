@@ -866,7 +866,6 @@ pub struct Navigation {
 
 /// What a request the navigation gate admits is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum NavigationKind {
     /// The first request of a main-frame navigation, whatever started it:
     /// a call, a click, the page's own script, a history step, a reload, or

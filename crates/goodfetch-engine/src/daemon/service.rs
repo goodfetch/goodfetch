@@ -208,7 +208,6 @@ pub struct Unregistering {
 
 /// Why no service can be planned.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ServiceError {
     /// The environment names no home folder, where the service manager
     /// reads its files.

@@ -62,7 +62,6 @@ pub(crate) struct ChargingParts {
 
 /// Why a Run could not charge Usage.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ChargeError {
     /// The Usage ledger refused it: a Limit has too little left, which asks
     /// the Run to stop at its next safe point, or cannot be evaluated, or
@@ -880,7 +879,9 @@ impl RunCharging {
                 (self.0.storage_failed)(folder).await;
                 Refusal::Ledger(LedgerError::Storage { path, message }).into()
             }
-            refusal => refusal.into(),
+            refusal @ Refusal::Ledger(LedgerError::Sqlite { .. } | LedgerError::Format { .. }) => {
+                refusal.into()
+            }
         }
     }
 }

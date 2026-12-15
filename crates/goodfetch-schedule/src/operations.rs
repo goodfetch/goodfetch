@@ -293,6 +293,8 @@ fn store_failed(error: &UserStoreError) -> CallError {
             compatibility,
             ..
         } => goodfetch_engine::run::format_refusal(&store::SCHEDULE_STORE, found, *compatibility),
-        _ => CallError::protocol(ProtocolFailure::InternalError, error.to_string()),
+        UserStoreError::Sqlite { .. } | UserStoreError::NotRunning { .. } => {
+            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+        }
     }
 }

@@ -46,7 +46,6 @@ struct Presenting {
 
 /// Why an export reached no collector, or got no whole answer.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ExportFailure {
     /// The egress policy refused the collector before any connection.
     #[error("{0}")]

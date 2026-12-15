@@ -240,7 +240,6 @@ pub struct Connection {
 
 /// How the connection ended.
 #[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Ended {
     /// The browser closed its end of the pipe.
     Closed,

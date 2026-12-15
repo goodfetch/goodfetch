@@ -54,7 +54,6 @@ impl ProductToken {
 /// A product token with a character RFC 9309 does not allow in one.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0:?} is no robots.txt product token: use only letters, `_` and `-`")]
-#[non_exhaustive]
 pub struct InvalidProductToken(String);
 
 /// One group of a robots.txt file: its `User-agent` lines' values, as

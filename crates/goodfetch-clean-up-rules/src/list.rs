@@ -3,7 +3,6 @@
 
 /// One Filter list (built-in or from `filter_lists.extra`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum List {
     /// EasyList (`filter_lists.ads`).
     Ads,

@@ -41,7 +41,6 @@ impl Default for DecodeLimits {
 }
 
 /// Why an x402 v2 header or JSON payload failed to encode or decode.
-#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
     /// The raw Base64 header exceeded [`DecodeLimits::max_encoded_bytes`].

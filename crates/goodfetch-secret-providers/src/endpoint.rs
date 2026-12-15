@@ -84,7 +84,7 @@ pub(crate) fn unreached(
         EndpointFailure::Network => refused(format!(
             "{service} at `{server}` did not answer; check `{setting}` and the network, then try again."
         )),
-        failure => {
+        failure @ EndpointFailure::TooLong => {
             tracing::warn!(service, "the Secret provider's endpoint failed");
             ProviderFailure::Unrecognized(PartyText::new(failure.to_string()))
         }

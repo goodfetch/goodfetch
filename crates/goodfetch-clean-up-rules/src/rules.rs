@@ -166,7 +166,6 @@ pub struct FilterLists {
 /// compiled them with this binary's `adblock`, so a failure names a broken
 /// build.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum LoadError {
     /// A list's compressed form did not decompress.
     #[error("the embedded `{list}` Filter list did not decompress: {source}")]

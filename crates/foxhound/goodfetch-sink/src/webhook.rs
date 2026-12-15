@@ -74,7 +74,6 @@ impl Default for WebhookConfig {
 
 /// Errors returned by [`WebhookSink`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum WebhookError {
     /// The webhook destination URL is unusable (missing host or unsupported scheme).
     #[error("a webhook Sink destination must be an http or https URL naming a host")]
@@ -499,6 +498,5 @@ fn classify_endpoint_failure(failure: &WholeFailure) -> Failure {
             None,
             format!("webhook receiver answered HTTP {}", status.as_u16()),
         ),
-        _ => Failure::new(FailureKind::Unrecognized, format!("{failure:?}")),
     }
 }

@@ -13,7 +13,6 @@ use crate::settings::Resolved;
 
 /// Why a Run's admission did not open.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum AdmissionError {
     /// Its run file could not be read.
     #[error(transparent)]

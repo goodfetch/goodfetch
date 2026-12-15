@@ -29,7 +29,6 @@ use evaluate::{Context, Value};
 /// nodes, with why.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("`{expression}` is no XPath 1.0 expression that finds nodes: {reason}")]
-#[non_exhaustive]
 pub struct XpathInvalid {
     expression: String,
     reason: String,

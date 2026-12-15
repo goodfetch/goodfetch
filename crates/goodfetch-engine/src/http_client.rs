@@ -509,7 +509,6 @@ pub(crate) struct EndpointSettings {
 
 /// Why an Operator-configured endpoint gave no whole answer.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum WholeFailure {
     /// The egress policy refused it before any connection.
     Refused(Refused),

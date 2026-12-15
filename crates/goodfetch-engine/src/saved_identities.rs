@@ -103,7 +103,6 @@ const COLUMNS: &str = "name, access_mode, identity_seed, browser_family, user_ag
 
 /// Error from the Saved identity store.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum StoreError {
     /// SQLite or store-format failure (including `lowest_minor` refusal).
     #[error(transparent)]

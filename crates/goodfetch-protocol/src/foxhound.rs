@@ -16,6 +16,76 @@
 //! Sinks' settings and Guarantee classes; `error_code` holds
 //! every Foxhound Error code as a value of the shared `ErrorCode`.
 
+/// Declares a flat crawl request-counter wire struct (`RequestProgress` or
+/// `RequestCounts`) sharing the ended-request counters and reason breakdowns
+/// (ADRs 0079, 0102 and 0139).
+macro_rules! request_counts_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            leading {
+                $(
+                    $(#[$lead_meta:meta])*
+                    pub $lead_field:ident: $lead_ty:ty,
+                )*
+            }
+            middle {
+                $(
+                    $(#[$mid_meta:meta])*
+                    pub $mid_field:ident: $mid_ty:ty,
+                )*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct $name {
+            $(
+                $(#[$lead_meta])*
+                pub $lead_field: $lead_ty,
+            )*
+            /// How many succeeded.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub succeeded: u64,
+            /// How many failed.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub failed: u64,
+            /// How many were skipped.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub skipped: u64,
+            /// How many a site blocked.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub blocked: u64,
+            /// How many Continuous crawl revisits ended unchanged (ADR 0139).
+            #[serde(default, skip_serializing_if = "is_zero")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub unchanged: u64,
+            /// How many Continuous crawl URLs ended gone (ADR 0139).
+            #[serde(default, skip_serializing_if = "is_zero")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub gone: u64,
+            $(
+                $(#[$mid_meta])*
+                pub $mid_field: $mid_ty,
+            )*
+            /// The skipped ones, by skip reason.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub by_skip_reason: Vec<CountOf>,
+            /// The failed ones, by Error code.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub by_error_code: Vec<CountOf>,
+            /// The blocked ones, by Block cause.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub by_block_cause: Vec<CountOf>,
+        }
+    };
+}
+
+pub(crate) use request_counts_struct;
+
 pub mod block;
 pub mod continuous;
 pub mod crawl;

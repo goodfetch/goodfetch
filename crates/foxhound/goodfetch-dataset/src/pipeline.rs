@@ -149,7 +149,6 @@ fn sheet_refused(dataset: &str, refused: SheetCapacityExceeded) -> CallError {
 
 /// Why [`write_export`] wrote no Export.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum WriteExportError {
     /// The run file could not be read.
     #[error("the run file could not be read: {0}")]

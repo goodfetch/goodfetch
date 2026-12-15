@@ -81,7 +81,6 @@ impl std::fmt::Debug for UserStoreKind {
 
 /// Why a store could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum UserStoreError {
     /// SQLite failed; a write committed nothing.
     #[error("the store at `{path}`: {message}")]

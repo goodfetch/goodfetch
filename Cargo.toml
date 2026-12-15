@@ -175,6 +175,9 @@ subtle = { version = "2.6.1", default-features = false }
 # The Feature scanner expands an rstest `#[files]` glob as rstest does
 # (xtask).
 glob = { version = "0.3.4", default-features = false }
+# Shared build-script helpers for Product `BuildInfo` metadata, PGO SHA-256
+# hashing, and extracted Rust docs-sample wiring (CH-06, CD-02).
+goodfetch-build-info = { path = "crates/goodfetch-build-info" }
 # The pinned Chromium's CDP bindings and the client's connection (spec #577).
 goodfetch-cdp = { path = "crates/goodfetch-cdp" }
 # The Clean-up rules and their matching (spec #577, ADR 0047).

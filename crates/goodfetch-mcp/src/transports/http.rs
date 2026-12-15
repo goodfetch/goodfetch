@@ -810,16 +810,11 @@ impl HttpOAuthFetcher {
         for cert in extra_roots {
             let _ = roots.add(cert.clone());
         }
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
-        let tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("invariant: ring provider supports safe TLS protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let tls = ClientConfig::builder_with_provider(Arc::new(crate::oauth::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("invariant: ring provider supports safe TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Self { tls: Arc::new(tls) }
     }
 

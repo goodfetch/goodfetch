@@ -17,6 +17,7 @@
 
 pub(crate) mod disallowed_methods;
 pub(crate) mod sqlite_result_drops;
+pub(crate) mod tuple_packing;
 
 use std::path::Path;
 
@@ -66,6 +67,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     }
 
     findings.extend(sqlite_result_drops::check(root)?);
+    findings.extend(tuple_packing::check(root)?);
     Ok(findings)
 }
 

@@ -321,7 +321,8 @@ enum Command {
     },
     /// Fails on any production `.expect("...")` string literal under `crates/`
     /// that does not start with `"invariant: "` (STYLE.md), and also runs the
-    /// production SQLite / `RunState` `Result` drop check (`CD-04`).
+    /// production SQLite / `RunState` `Result` drop check (`CD-04`) and the
+    /// positional tuple-packing check (`OD-03`).
     ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and
@@ -634,6 +635,10 @@ enum Command {
         #[command(subcommand)]
         command: tlc::Command,
     },
+    /// Fails on non-test production functions or methods that pack positional
+    /// tuples in their parameter list outside the shrink-only baseline ratchet
+    /// (`OD-03`).
+    TuplePacking,
     /// The watchlist job (story 61): opens one `watchlist` issue for each
     /// vendor webappanalyzer or Scrapfly's Antibot-Detector lists that no
     /// block-detection rule covers, reading their names only (ADR 0035).
@@ -1024,6 +1029,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
+        Command::TuplePacking => Ok(check::report(&expect_invariant::tuple_packing::check(
+            root,
+        )?)),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),
         Command::Wording => {
             let checked = wording::check(root)?;

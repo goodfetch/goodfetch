@@ -1466,4 +1466,171 @@ mod tests {
             "prod unwrap() must fail split clippy: {fail_summary:?}"
         );
     }
+
+    fn expected_relaxed_clippy_flags() -> String {
+        let mut flags = String::from("-D warnings");
+        for lint in table::CLIPPY_TEST_RELAXED_LINTS {
+            flags.push_str(" -A ");
+            flags.push_str(lint);
+        }
+        flags
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_sh_splits_prod_and_test_clippy_for_workspace_and_package_scopes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask crate sits under repository root");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let copy_rel = |rel: &str| {
+            let dst = root.join(rel);
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::copy(repo_root.join(rel), &dst).unwrap();
+        };
+        copy_rel("ci/windows.sh");
+        copy_rel("ci/container.sh");
+
+        let xwin_env = root.join("ci/windows/xwin-env.sh");
+        fs::create_dir_all(xwin_env.parent().unwrap()).unwrap();
+        fs::write(&xwin_env, "export XWIN_CRT_VERSION=1 XWIN_SDK_VERSION=1\n").unwrap();
+
+        let bin = root.join("stand-in-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let write_exec = |name: &str, body: &str| {
+            let path = bin.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let calls_log = root.join("cargo-calls.log");
+        write_exec(
+            "cargo",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 if [[ $1 == xwin && $2 == env ]]; then\n\
+                   echo 'export XWIN_ENV_READY=1'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [[ $1 == xwin && $2 == --version ]]; then\n\
+                   echo 'cargo-xwin 0.0.0'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [[ $1 == run && $* == *'quarantine exclude'* ]]; then\n\
+                   echo '{{\"nextest\":[]}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 echo \"cargo $*\" >> '{}'\n\
+                 if [[ ${{FAIL_PROD_CLIPPY:-0}} == 1 && $1 == clippy && $* != *--tests* ]]; then\n\
+                   exit 101\n\
+                 fi\n\
+                 exit 0\n",
+                calls_log.display()
+            ),
+        );
+        write_exec("wine", "#!/usr/bin/env bash\necho 'wine 0.0'\n");
+        write_exec("wineserver", "#!/usr/bin/env bash\nexit 0\n");
+        write_exec("sccache", "#!/usr/bin/env bash\nexit 0\n");
+        write_exec("jq", "#!/usr/bin/env bash\nexit 0\n");
+
+        let path_env = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let target_dir = root.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let relaxed_flags = expected_relaxed_clippy_flags();
+
+        let run_in_container = |args: &[&str], fail_prod: bool| -> (Option<i32>, Vec<String>) {
+            let _ = fs::remove_file(&calls_log);
+            let mut cmd = Process::new("bash");
+            cmd.arg(root.join("ci/windows.sh"))
+                .arg("in-container")
+                .args(args)
+                .current_dir(root)
+                .env("PATH", &path_env)
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .env("GOODFETCH_WINE_SKIPS", "");
+            if fail_prod {
+                cmd.env("FAIL_PROD_CLIPPY", "1");
+            }
+            let out = cmd.output().expect("run ci/windows.sh in-container");
+            let clippy_lines: Vec<String> = fs::read_to_string(&calls_log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("cargo clippy "))
+                .map(ToOwned::to_owned)
+                .collect();
+            (out.status.code(), clippy_lines)
+        };
+
+        let (ws_code, ws_clippy) = run_in_container(&[], false);
+        assert_eq!(ws_code, Some(0));
+        assert_eq!(
+            ws_clippy,
+            vec![
+                "cargo clippy --locked --target x86_64-pc-windows-msvc --workspace --lib --bins --all-features -- -D warnings".to_owned(),
+                format!(
+                    "cargo clippy --locked --target x86_64-pc-windows-msvc --workspace --tests --benches --examples --all-features -- {relaxed_flags}"
+                ),
+            ]
+        );
+
+        let (pkg_code, pkg_clippy) = run_in_container(&["xtask"], false);
+        assert_eq!(pkg_code, Some(0));
+        assert_eq!(
+            pkg_clippy,
+            vec![
+                "cargo clippy --locked --target x86_64-pc-windows-msvc -p xtask --all-features -- -D warnings".to_owned(),
+                format!(
+                    "cargo clippy --locked --target x86_64-pc-windows-msvc -p xtask --tests --benches --examples --all-features -- {relaxed_flags}"
+                ),
+            ]
+        );
+
+        let (fail_code, fail_clippy) = run_in_container(&[], true);
+        assert_eq!(
+            fail_code,
+            Some(101),
+            "prod clippy failure must remain non-zero even when test clippy passes"
+        );
+        assert_eq!(fail_clippy.len(), 2);
+    }
+
+    #[test]
+    fn release_just_warm_recipe_splits_prod_and_test_clippy() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask crate sits under repository root");
+        let release_just = fs::read_to_string(repo_root.join("ci/just/release.just")).unwrap();
+        let warm_lines: Vec<&str> = release_just
+            .lines()
+            .skip_while(|line| line.trim() != "warm:")
+            .skip(1)
+            .take_while(|line| line.starts_with(' ') || line.starts_with('\t'))
+            .map(str::trim)
+            .collect();
+        let relaxed_flags = expected_relaxed_clippy_flags();
+        let expected_prod = "cargo clippy --workspace --lib --bins --all-features -- -D warnings";
+        let expected_tests = format!(
+            "cargo clippy --workspace --tests --benches --examples --all-features -- {relaxed_flags}"
+        );
+
+        assert!(
+            warm_lines.contains(&expected_prod),
+            "ci/just/release.just warm recipe must run strict prod clippy: {warm_lines:?}"
+        );
+        assert!(
+            warm_lines.contains(&expected_tests.as_str()),
+            "ci/just/release.just warm recipe must run relaxed test clippy: {warm_lines:?}"
+        );
+        assert!(
+            !warm_lines
+                .iter()
+                .any(|line| line.contains("cargo clippy") && line.contains("--all-targets")),
+            "ci/just/release.just warm recipe must not run unsplit --all-targets clippy: {warm_lines:?}"
+        );
+    }
 }

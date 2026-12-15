@@ -1,0 +1,724 @@
+//! Competitor manifest, `licenses.toml`, and lockfile pin verification plus
+//! canonical competitor configuration digest computation (ADR 0025; #2452, #179).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::git::{GitInspector, normalize_git_rel_path};
+use super::types::{PublishError, is_first_party_arm, sha256_prefixed};
+use crate::competitor::{
+    COMPETITOR_LICENSES_FILE, COMPETITOR_MANIFEST_FILE, competitor_dir_candidates,
+};
+use crate::identity::HostIdentity;
+use crate::stats::StandingComparison;
+use crate::trial_schema::Layer3TrialRecord;
+use crate::views::CellThreePlusOneViews;
+
+/// Computes the canonical configuration digest (`sha256:<hex>`) for a competitor
+/// from its `competitor.toml` text and sorted crawl program files.
+///
+/// Strips `version`, `lockfile`, and `profiles.*.notes` from `competitor.toml`
+/// and strips pinned version numbers from `Cargo.toml`, `package.json`, and
+/// `pyproject.toml` (preserving dependency names, features/extras, and crawl
+/// program sources) so a version bump alone never changes the digest (`#2452`, `#179`).
+///
+/// # Errors
+///
+/// Returns [`PublishError::InvalidRunData`] if `manifest_toml` is not valid TOML.
+pub fn compute_config_digest_from_parts(
+    manifest_toml: &str,
+    program_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, PublishError> {
+    let mut value: toml::Value =
+        toml::from_str(manifest_toml).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing competitor manifest for config digest: {err}"),
+        })?;
+    if let Some(table) = value.as_table_mut() {
+        table.remove("version");
+        table.remove("lockfile");
+        if let Some(profiles) = table
+            .get_mut("profiles")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for (_, profile) in profiles.iter_mut() {
+                if let Some(profile_tbl) = profile.as_table_mut() {
+                    profile_tbl.remove("notes");
+                }
+            }
+        }
+    }
+    let canonical_manifest =
+        toml::to_string(&value).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("serializing canonical competitor manifest: {err}"),
+        })?;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"competitor.toml\0");
+    payload.extend_from_slice(canonical_manifest.as_bytes());
+    payload.push(0);
+    for (rel_path, contents) in program_files {
+        if is_ignored_digest_path(rel_path) {
+            continue;
+        }
+        let normalized = canonicalize_program_file(rel_path, contents);
+        payload.extend_from_slice(rel_path.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&normalized);
+        payload.push(0);
+    }
+    Ok(sha256_prefixed(&payload))
+}
+
+fn is_ignored_digest_path(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "competitor.toml"
+            | "Cargo.lock"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "uv.lock"
+            | "go.sum"
+    )
+}
+
+fn canonicalize_program_file(rel_path: &str, contents: &[u8]) -> Vec<u8> {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    let Ok(text) = std::str::from_utf8(contents) else {
+        return contents.to_vec();
+    };
+    match file_name {
+        "Cargo.toml" => {
+            canonicalize_cargo_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        "package.json" => {
+            canonicalize_package_json(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        "pyproject.toml" => {
+            canonicalize_pyproject_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
+        }
+        _ => contents.to_vec(),
+    }
+}
+
+fn canonicalize_cargo_toml(text: &str) -> Option<String> {
+    let mut val: toml::Value = toml::from_str(text).ok()?;
+    let root = val.as_table_mut()?;
+    if let Some(pkg) = root.get_mut("package").and_then(toml::Value::as_table_mut) {
+        pkg.remove("version");
+    }
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = root.get_mut(section).and_then(toml::Value::as_table_mut) {
+            for (_, dep) in deps.iter_mut() {
+                match dep {
+                    toml::Value::String(ver) => "*".clone_into(ver),
+                    toml::Value::Table(tbl) => {
+                        tbl.remove("version");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    toml::to_string(&val).ok()
+}
+
+fn canonicalize_package_json(text: &str) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let root = val.as_object_mut()?;
+    root.remove("version");
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        if let Some(deps) = root
+            .get_mut(section)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for ver in deps.values_mut() {
+                if ver.is_string() {
+                    *ver = serde_json::Value::String("*".to_owned());
+                }
+            }
+        }
+    }
+    serde_json::to_string(&val).ok()
+}
+
+fn canonicalize_pyproject_toml(text: &str) -> Option<String> {
+    let mut val: toml::Value = toml::from_str(text).ok()?;
+    let root = val.as_table_mut()?;
+    if let Some(project) = root.get_mut("project").and_then(toml::Value::as_table_mut) {
+        project.remove("version");
+        if let Some(deps) = project
+            .get_mut("dependencies")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for dep in deps.iter_mut() {
+                if let toml::Value::String(spec) = dep {
+                    *spec = strip_python_dep_version(spec);
+                }
+            }
+        }
+    }
+    toml::to_string(&val).ok()
+}
+
+fn strip_python_dep_version(spec: &str) -> String {
+    let cut = spec
+        .find(['=', '<', '>', '~', '!', ';'])
+        .unwrap_or(spec.len());
+    spec[..cut].trim().to_owned()
+}
+
+/// Computes the canonical configuration digest for a competitor directory on disk.
+///
+/// Includes `competitor.toml` (excluding `version` and `lockfile`) and all crawl
+/// program source files (excluding lockfiles, `node_modules`, `.venv`, `target`).
+///
+/// # Errors
+///
+/// Returns [`PublishError`] if `competitor.toml` cannot be read or parsed.
+pub fn compute_competitor_config_digest(competitor_dir: &Path) -> Result<String, PublishError> {
+    let manifest_path = competitor_dir.join("competitor.toml");
+    let manifest_toml =
+        std::fs::read_to_string(&manifest_path).map_err(|source| PublishError::Io {
+            path: manifest_path,
+            source,
+        })?;
+    let mut files = BTreeMap::new();
+    collect_program_files(competitor_dir, competitor_dir, &mut files)?;
+    compute_config_digest_from_parts(&manifest_toml, &files)
+}
+
+fn collect_program_files(
+    base_dir: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), PublishError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| PublishError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| PublishError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(
+            name,
+            "competitor.toml"
+                | "Cargo.lock"
+                | "pnpm-lock.yaml"
+                | "package-lock.json"
+                | "uv.lock"
+                | "go.sum"
+                | "node_modules"
+                | ".venv"
+                | "target"
+                | "__pycache__"
+                | ".git"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_program_files(base_dir, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path).map_err(|source| PublishError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            out.insert(rel, bytes);
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct VerifiedArmInfo {
+    pub(super) version: String,
+    pub(super) config_digest: String,
+    pub(super) manifest_path: Option<String>,
+    pub(super) licenses_path: Option<String>,
+}
+
+struct ResolvedCommitArm {
+    competitor_dir: String,
+    manifest_rel: String,
+    manifest_text: String,
+    licenses_rel: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MinimalCompetitorManifest {
+    version: String,
+    #[serde(default)]
+    lockfile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinimalLicensesFile {
+    #[serde(default)]
+    package: Vec<MinimalLicenseException>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinimalLicenseException {
+    ecosystem: String,
+    name: String,
+    version: String,
+    license: String,
+    reason: String,
+}
+
+fn validate_licenses_toml(rel_path: &str, raw: &str) -> Result<(), PublishError> {
+    let parsed: MinimalLicensesFile =
+        toml::from_str(raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{rel_path}`: {err}"),
+        })?;
+    for (idx, pkg) in parsed.package.iter().enumerate() {
+        if pkg.ecosystem.trim().is_empty()
+            || pkg.name.trim().is_empty()
+            || pkg.version.trim().is_empty()
+            || pkg.license.trim().is_empty()
+            || pkg.reason.trim().is_empty()
+        {
+            return Err(PublishError::InvalidRunData {
+                reason: format!(
+                    "`{rel_path}` package entry #{idx} has an empty required field (ecosystem/name/version/license/reason)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resolve_arm_at_commit(
+    repo_root: &Path,
+    commit: &str,
+    arm: &str,
+    git: &dyn GitInspector,
+) -> Result<Option<ResolvedCommitArm>, PublishError> {
+    for slug in competitor_dir_candidates(arm) {
+        let manifest_rel = format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_MANIFEST_FILE}");
+        if let Some(manifest_text) = git.file_at_commit(repo_root, commit, &manifest_rel)? {
+            let licenses_rel_candidate =
+                format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_LICENSES_FILE}");
+            let licenses_rel = if let Some(licenses_text) =
+                git.file_at_commit(repo_root, commit, &licenses_rel_candidate)?
+            {
+                validate_licenses_toml(&licenses_rel_candidate, &licenses_text)?;
+                Some(licenses_rel_candidate)
+            } else {
+                None
+            };
+            return Ok(Some(ResolvedCommitArm {
+                competitor_dir: slug,
+                manifest_rel,
+                manifest_text,
+                licenses_rel,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn verify_competitor_locks_and_digests(
+    repo_root: &Path,
+    commit: &str,
+    host: &HostIdentity,
+    views: &[CellThreePlusOneViews],
+    standings: &[StandingComparison],
+    trials: &[Layer3TrialRecord],
+    git: &dyn GitInspector,
+) -> Result<BTreeMap<String, VerifiedArmInfo>, PublishError> {
+    let mut arms: BTreeSet<String> = BTreeSet::new();
+    for cell in views {
+        arms.insert(cell.arm.clone());
+    }
+    for standing in standings {
+        arms.insert(standing.candidate_arm.clone());
+        arms.insert(standing.rival_arm.clone());
+    }
+
+    let mut trial_versions_by_arm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for trial in trials.iter().filter(|t| t.is_active()) {
+        trial_versions_by_arm
+            .entry(trial.key.arm.clone())
+            .or_default()
+            .insert(trial.key.product_version.clone());
+    }
+
+    let mut result = BTreeMap::new();
+    for arm in arms {
+        let host_version = host.pinned_version(&arm);
+        let trial_versions = trial_versions_by_arm.get(&arm);
+
+        let info = if is_first_party_arm(&arm) {
+            let version = host_version
+                .map(str::to_owned)
+                .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
+                .unwrap_or_else(|| "0.0.0".to_owned());
+            verify_first_party_arm(repo_root, commit, &arm, version, git)?
+        } else {
+            verify_external_competitor_arm(repo_root, commit, &arm, host, trial_versions, git)?
+        };
+        result.insert(arm, info);
+    }
+
+    Ok(result)
+}
+
+fn verify_first_party_arm(
+    repo_root: &Path,
+    commit: &str,
+    arm: &str,
+    run_version: String,
+    git: &dyn GitInspector,
+) -> Result<VerifiedArmInfo, PublishError> {
+    let (config_digest, manifest_path, licenses_path) =
+        if let Some(resolved) = resolve_arm_at_commit(repo_root, commit, arm, git)? {
+            let digest = compute_commit_config_digest(
+                repo_root,
+                commit,
+                &resolved.competitor_dir,
+                &resolved.manifest_text,
+                git,
+            )?;
+            (digest, Some(resolved.manifest_rel), resolved.licenses_rel)
+        } else {
+            (sha256_prefixed(arm.as_bytes()), None, None)
+        };
+    Ok(VerifiedArmInfo {
+        version: if run_version.is_empty() {
+            "0.0.0".to_owned()
+        } else {
+            run_version
+        },
+        config_digest,
+        manifest_path,
+        licenses_path,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "external competitor arm verification checks manifest, host/trial version pins, lockfile pin, licenses.toml, and config digest cohesively"
+)]
+fn verify_external_competitor_arm(
+    repo_root: &Path,
+    commit: &str,
+    arm: &str,
+    host: &HostIdentity,
+    trial_versions: Option<&BTreeSet<String>>,
+    git: &dyn GitInspector,
+) -> Result<VerifiedArmInfo, PublishError> {
+    let primary_candidate = competitor_dir_candidates(arm)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| arm.to_owned());
+    let fallback_manifest_rel =
+        format!("goodfetch-bench/competitors/{primary_candidate}/{COMPETITOR_MANIFEST_FILE}");
+    let display_run_ver = host
+        .pinned_version(arm)
+        .map(str::to_owned)
+        .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
+        .unwrap_or_default();
+
+    let resolved = resolve_arm_at_commit(repo_root, commit, arm, git)?.ok_or_else(|| {
+        PublishError::LockfileVersionMismatch {
+            competitor: arm.to_owned(),
+            run_version: display_run_ver.clone(),
+            locked_version: "<missing manifest>".to_owned(),
+            lockfile: fallback_manifest_rel,
+        }
+    })?;
+    let manifest: MinimalCompetitorManifest =
+        toml::from_str(&resolved.manifest_text).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", resolved.manifest_rel),
+        })?;
+
+    let host_version = host
+        .pinned_version(arm)
+        .or_else(|| host.pinned_version(&resolved.competitor_dir));
+
+    // Read lockfile upfront when declared so separated shared-manifest arms
+    // (such as `stagehand` under `puppeteer-stagehand`) can verify their exact
+    // package version directly against the committed lockfile.
+    let lock_info: Option<(String, String, String)> = if let Some(lockfile_name) =
+        manifest.lockfile.as_deref()
+        && !lockfile_name.trim().is_empty()
+        && lockfile_name != "stdlib"
+        && !lockfile_name.contains("{workspace}")
+    {
+        let raw_lock_rel = format!(
+            "goodfetch-bench/competitors/{}/{lockfile_name}",
+            resolved.competitor_dir
+        );
+        let lock_rel = normalize_git_rel_path(&raw_lock_rel)?;
+        let lock_text = git
+            .file_at_commit(repo_root, commit, &lock_rel)?
+            .ok_or_else(|| PublishError::LockfileVersionMismatch {
+                competitor: arm.to_owned(),
+                run_version: manifest.version.clone(),
+                locked_version: "<missing lockfile>".to_owned(),
+                lockfile: lock_rel.clone(),
+            })?;
+        Some((lockfile_name.to_owned(), lock_rel, lock_text))
+    } else {
+        None
+    };
+
+    let arm_norm = arm.trim().to_ascii_lowercase();
+    let is_shared_stagehand =
+        arm_norm == "stagehand" && resolved.competitor_dir == "puppeteer-stagehand";
+
+    // Validate host pinned_versions (if recorded) AND every active trial's product_version.
+    let mut verified_versions: BTreeSet<String> = BTreeSet::new();
+    let mut check_version = |ver: &str| -> Result<(), PublishError> {
+        if ver == manifest.version {
+            verified_versions.insert(ver.to_owned());
+            return Ok(());
+        }
+        if is_shared_stagehand
+            && let Some((lockfile_name, _, lock_text)) = lock_info.as_ref()
+            && lockfile_pins_packages(
+                &["@browserbasehq/stagehand", "stagehand"],
+                lockfile_name,
+                lock_text,
+                ver,
+            )
+        {
+            verified_versions.insert(ver.to_owned());
+            return Ok(());
+        }
+        Err(PublishError::LockfileVersionMismatch {
+            competitor: arm.to_owned(),
+            run_version: ver.to_owned(),
+            locked_version: manifest.version.clone(),
+            lockfile: resolved.manifest_rel.clone(),
+        })
+    };
+
+    if let Some(ver) = host_version {
+        check_version(ver)?;
+    }
+    if let Some(versions) = trial_versions {
+        for ver in versions {
+            check_version(ver)?;
+        }
+    }
+    if verified_versions.is_empty() {
+        return Err(PublishError::LockfileVersionMismatch {
+            competitor: arm.to_owned(),
+            run_version: "<missing>".to_owned(),
+            locked_version: manifest.version,
+            lockfile: resolved.manifest_rel,
+        });
+    }
+
+    let resolved_version = verified_versions
+        .iter()
+        .find(|v| *v != &manifest.version)
+        .or_else(|| verified_versions.iter().next())
+        .cloned()
+        .unwrap_or_else(|| manifest.version.clone());
+
+    if let Some((lockfile_name, lock_rel, lock_text)) = lock_info.as_ref() {
+        let packages = competitor_lock_packages(arm, &resolved.competitor_dir);
+        if !lockfile_pins_packages(&packages, lockfile_name, lock_text, &resolved_version) {
+            return Err(PublishError::LockfileVersionMismatch {
+                competitor: arm.to_owned(),
+                run_version: resolved_version.clone(),
+                locked_version: format!(
+                    "<package `{arm}` at version `{resolved_version}` absent in lockfile>"
+                ),
+                lockfile: lock_rel.clone(),
+            });
+        }
+    }
+
+    let config_digest = compute_commit_config_digest(
+        repo_root,
+        commit,
+        &resolved.competitor_dir,
+        &resolved.manifest_text,
+        git,
+    )?;
+
+    Ok(VerifiedArmInfo {
+        version: resolved_version,
+        config_digest,
+        manifest_path: Some(resolved.manifest_rel),
+        licenses_path: resolved.licenses_rel,
+    })
+}
+
+fn compute_commit_config_digest(
+    repo_root: &Path,
+    commit: &str,
+    competitor_dir: &str,
+    manifest_text: &str,
+    git: &dyn GitInspector,
+) -> Result<String, PublishError> {
+    let prefix = format!("goodfetch-bench/competitors/{competitor_dir}");
+    let prefix_slash = format!("{prefix}/");
+    let paths = git.list_dir_at_commit(repo_root, commit, &prefix)?;
+    let mut files = BTreeMap::new();
+    for full_rel in paths {
+        let Some(rel) = full_rel.strip_prefix(&prefix_slash) else {
+            continue;
+        };
+        if is_ignored_digest_path(rel) {
+            continue;
+        }
+        if let Some(contents) = git.file_at_commit(repo_root, commit, &full_rel)? {
+            files.insert(rel.to_owned(), contents.into_bytes());
+        }
+    }
+    compute_config_digest_from_parts(manifest_text, &files)
+}
+
+fn competitor_lock_packages<'a>(arm: &'a str, resolved_dir: &'a str) -> Vec<&'a str> {
+    match arm {
+        "playwright" | "playwright-guard-off" => vec!["playwright", "playwright-core"],
+        "puppeteer" | "puppeteer-guard-off" => vec!["puppeteer", "puppeteer-core"],
+        "stagehand" | "stagehand-guard-off" if resolved_dir == "puppeteer-stagehand" => {
+            vec![
+                "@browserbasehq/stagehand",
+                "stagehand",
+                "puppeteer",
+                "puppeteer-core",
+            ]
+        }
+        "stagehand" | "stagehand-guard-off" => vec!["@browserbasehq/stagehand", "stagehand"],
+        _ => match resolved_dir {
+            "spider" => vec!["spider"],
+            "crawlee-js" => vec![
+                "@crawlee/cheerio",
+                "@crawlee/playwright",
+                "@crawlee/core",
+                "crawlee",
+            ],
+            "crawlee-py" => vec!["crawlee"],
+            "scrapy" => vec!["scrapy"],
+            "playwright" => vec!["playwright", "playwright-core"],
+            "puppeteer-stagehand" => {
+                vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"]
+            }
+            "colly" => vec!["github.com/gocolly/colly/v2"],
+            "playwright-mcp" => vec!["@playwright/mcp", "playwright-mcp"],
+            "playwright-cli" => vec!["@playwright/cli", "playwright-cli"],
+            other => vec![other],
+        },
+    }
+}
+
+fn lockfile_pins_packages(
+    packages: &[&str],
+    lockfile_name: &str,
+    lockfile_contents: &str,
+    version: &str,
+) -> bool {
+    let basename = lockfile_name.rsplit('/').next().unwrap_or(lockfile_name);
+    match basename {
+        "Cargo.lock" | "uv.lock" => toml_lock_pins_package(packages, lockfile_contents, version),
+        "pnpm-lock.yaml" => pnpm_lock_pins_package(packages, lockfile_contents, version),
+        "go.sum" | "go.mod" => go_lock_pins_package(packages, lockfile_contents, version),
+        _ => {
+            toml_lock_pins_package(packages, lockfile_contents, version)
+                || pnpm_lock_pins_package(packages, lockfile_contents, version)
+                || go_lock_pins_package(packages, lockfile_contents, version)
+        }
+    }
+}
+
+fn go_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let v_prefixed = if version.starts_with('v') {
+        version.to_owned()
+    } else {
+        format!("v{version}")
+    };
+    lockfile_contents.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(module), Some(ver)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let clean_ver = ver.strip_suffix("/go.mod").unwrap_or(ver);
+        packages.contains(&module) && (clean_ver == version || clean_ver == v_prefixed)
+    })
+}
+
+fn toml_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let Ok(val) = toml::from_str::<toml::Value>(lockfile_contents) else {
+        return false;
+    };
+    let Some(entries) = val.get("package").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        let name = entry.get("name").and_then(toml::Value::as_str);
+        let ver = entry.get("version").and_then(toml::Value::as_str);
+        matches!((name, ver), (Some(n), Some(v)) if packages.contains(&n) && v == version)
+    })
+}
+
+fn pnpm_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let lines: Vec<&str> = lockfile_contents.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        for pkg in packages {
+            // Pattern 1: `'@crawlee/cheerio@3.18.2':` or `@crawlee/cheerio@3.18.2:` or `pkg@3.18.2(...)`
+            let key_with_at = format!("{pkg}@{version}");
+            if let Some(pos) = trimmed.find(&key_with_at) {
+                let before_ok =
+                    pos == 0 || matches!(trimmed.as_bytes()[pos - 1], b'\'' | b'"' | b'/' | b' ');
+                let after_idx = pos + key_with_at.len();
+                let after_ok = after_idx == trimmed.len()
+                    || matches!(
+                        trimmed.as_bytes()[after_idx],
+                        b'\'' | b'"' | b':' | b'(' | b' ' | b'\t'
+                    );
+                if before_ok && after_ok {
+                    return true;
+                }
+            }
+            // Pattern 2: dependency key `pkg:` followed by `version: 3.18.2` (exact boundary).
+            let key_colon = format!("{pkg}:");
+            let quoted_colon = format!("'{pkg}':");
+            if trimmed == key_colon || trimmed == quoted_colon {
+                for next in lines.iter().skip(idx + 1).take(4) {
+                    let next_trimmed = next.trim();
+                    if let Some(rest) = next_trimmed.strip_prefix("version:") {
+                        let candidate = rest.trim().trim_matches(|c| c == '\'' || c == '"');
+                        let base = candidate.split('(').next().unwrap_or(candidate);
+                        if base == version {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

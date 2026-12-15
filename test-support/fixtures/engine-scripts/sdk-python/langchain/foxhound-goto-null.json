@@ -1,0 +1,54 @@
+{
+  "description": "Foxhound LangChain calls page.goto with an explicit null timeout.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "page-1",
+          "url": "https://shop.test/missing",
+          "timeout": null,
+          "_meta": { "raw": true, "form": "tool" }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "response": {
+            "url": "https://shop.test/missing",
+            "status": 404,
+            "status_text": "Not Found",
+            "headers": { "content-type": "text/html; charset=utf-8" },
+            "request_id": "request-1",
+            "from_service_worker": false,
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    }
+  ]
+}

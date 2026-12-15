@@ -1,0 +1,35 @@
+{
+  "description": "Collie LangChain sends the sole string argument as page_id.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.content",
+        "params": { "page_id": "page-1", "_meta": { "raw": true, "form": "tool" } }
+      }
+    },
+    { "reply": { "result": { "content": "<p>Example</p>" } } }
+  ]
+}

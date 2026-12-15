@@ -26,7 +26,7 @@ goodfetch-protocol = { version = "0.0", path = "../../../../../goodfetch-protoco
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(goodfetch_callgrind_names)", "cfg(goodfetch_loom)", "cfg(goodfetch_without_opentelemetry)", "cfg(tokio_unstable)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(goodfetch_callgrind_names)", "cfg(goodfetch_loom)", "cfg(goodfetch_without_opentelemetry)", "cfg(tokio_unstable)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

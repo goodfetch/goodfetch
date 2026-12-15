@@ -24,6 +24,7 @@ import type { SecretHeader, UrlMatcher } from "@goodfetch/collie-client/generate
 import {
   assertJsonObject,
   checkJsonObject,
+  editDistance,
   linkPatternOnWire,
   parse,
   wireSchema,
@@ -1594,25 +1595,6 @@ function closestHookName(asked: string, candidates: readonly string[]): string |
     }
   }
   return best?.name;
-}
-
-function editDistance(left: string, right: string): number {
-  const rightChars = Array.from(right);
-  let previous = Array.from({ length: rightChars.length + 1 }, (_, column) => column);
-  for (const [row, leftChar] of Array.from(left).entries()) {
-    const current = [row + 1];
-    for (const [column, rightChar] of rightChars.entries()) {
-      current.push(
-        Math.min(
-          (previous[column] ?? 0) + (leftChar === rightChar ? 0 : 1),
-          (current[column] ?? 0) + 1,
-          (previous[column + 1] ?? 0) + 1,
-        ),
-      );
-    }
-    previous = current;
-  }
-  return previous[rightChars.length] ?? 0;
 }
 
 /** Whether `label` declares a Payload schema. */

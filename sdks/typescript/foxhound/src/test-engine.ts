@@ -13,13 +13,7 @@ import type {
   TestEngine as ProductTestEngine,
   TestEngineOptions,
 } from "@goodfetch/collie-client/testing";
-import {
-  assertJsonObject,
-  makeHome,
-  partsOf,
-  reconcileRunEffect,
-  removeHome,
-} from "@goodfetch/collie-client/runtime";
+import { assertJsonObject, startProductTestEngine } from "@goodfetch/collie-client/runtime";
 import {
   checkPayload,
   datasetUnknown,
@@ -186,12 +180,10 @@ export interface HookResult {
  * `start()`; `await using` closes it.
  */
 export class TestEngine implements ProductTestEngine<Foxhound> {
-  readonly #connection: Foxhound;
-  readonly #home: string;
+  readonly #engine: ProductTestEngine<Foxhound>;
 
-  private constructor(connection: Foxhound, home: string) {
-    this.#connection = connection;
-    this.#home = home;
+  private constructor(engine: ProductTestEngine<Foxhound>) {
+    this.#engine = engine;
   }
 
   /**
@@ -200,25 +192,17 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
    * project file that is not there, leaving no temporary home behind.
    */
   static async start(options: TestEngineOptions = {}): Promise<TestEngine> {
-    const home = await makeHome();
-    try {
-      const parts = partsOf(options, home, FOXHOUND_ENGINE_PATH_VARIABLE);
-      const connection = await connectTestEngine({
-        env: parts.env,
-        engine: "attached",
-        settings: parts.settings,
-        project: parts.project,
-      });
-      return new TestEngine(connection, home);
-    } catch (error) {
-      await removeHome(home);
-      throw error;
-    }
+    const engine = await startProductTestEngine({
+      options,
+      enginePathVariable: FOXHOUND_ENGINE_PATH_VARIABLE,
+      connect: connectTestEngine,
+    });
+    return new TestEngine(engine);
   }
 
   /** The connection to the engine, on which the code under test runs unchanged. */
   get connection(): Foxhound {
-    return this.#connection;
+    return this.#engine.connection;
   }
 
   /**
@@ -227,7 +211,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
    * the testing kit only.
    */
   async reconcile(runId: string, key: string, answer: ReconciliationAnswer): Promise<void> {
-    await reconcileRunEffect(this.#home, this.#connection.engine().version, runId, key, answer);
+    await this.#engine.reconcile(runId, key, answer);
   }
 
   /**
@@ -252,7 +236,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
     const response =
       input.response === undefined ? undefined : await prepareSavedResponse(input.response);
     const preparedRecording = await prepareRecordingOn(
-      this.#connection,
+      this.#engine.connection,
       input.recording === undefined ? undefined : { mode: "replay", path: input.recording },
     );
     const wireSettings = settingsOnWire(input.settings);
@@ -277,7 +261,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
       ...(wireSettings === undefined ? {} : { settings: wireSettings }),
     };
 
-    const raw = await runHandlerOn(this.#connection, crawl, params);
+    const raw = await runHandlerOn(this.#engine.connection, crawl, params);
     const parsedByDataset = new Map<Dataset<object, unknown>, readonly unknown[]>();
     const rawRecords = raw.records ?? {};
     for (const [name, dataset] of datasetHandles) {
@@ -328,7 +312,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
     const response =
       input.response === undefined ? undefined : await prepareSavedResponse(input.response);
     const preparedRecording = await prepareRecordingOn(
-      this.#connection,
+      this.#engine.connection,
       input.recording === undefined ? undefined : { mode: "replay", path: input.recording },
     );
     const wireSettings = settingsOnWire(input.settings);
@@ -362,7 +346,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
       ...(wireSettings === undefined ? {} : { settings: wireSettings }),
     };
 
-    const raw = await runHookOn(this.#connection, crawl, params);
+    const raw = await runHookOn(this.#engine.connection, crawl, params);
     return {
       ended: raw.ended,
       stage: raw.stage,
@@ -376,11 +360,7 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
    * when closing the connection rejects.
    */
   async close(): Promise<void> {
-    try {
-      await this.#connection.close();
-    } finally {
-      await removeHome(this.#home);
-    }
+    await this.#engine.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

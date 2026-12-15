@@ -21,6 +21,7 @@ export type {
 } from "./client-connection.ts";
 export type { ErrorClasses } from "./errors.ts";
 export { refuseHandlersOnEdge } from "./edge-runtime.ts";
+export { editDistance } from "./edit-distance.ts";
 export { timeoutOf } from "./handle.ts";
 export { limitList } from "./limits.ts";
 export {
@@ -92,12 +93,4 @@ export {
   type StandardWebhookFailureReason,
   type VerifyStandardWebhookSignatureOptions,
 } from "./webhook.ts";
-export {
-  engineEnvironment,
-  isolated,
-  makeHome,
-  partsOf,
-  reconcileRunEffect,
-  removeHome,
-  type TestEngineParts,
-} from "./test-engine.ts";
+export { engineEnvironment, isolated, startProductTestEngine } from "./test-engine.ts";

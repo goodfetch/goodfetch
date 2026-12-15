@@ -5,7 +5,8 @@
 
 use std::net::IpAddr;
 
-use goodfetch_engine::secret_endpoint::EndpointFailure;
+use goodfetch_engine::http_client::WholeFailure;
+use goodfetch_engine::secret_endpoint::ANSWER_LIMIT;
 use goodfetch_engine::secrets::{PartyText, ProviderFailure};
 use url::{Host, Url};
 
@@ -65,30 +66,37 @@ fn url_of(address: &str, plain: &[&str]) -> Result<Url, &'static str> {
 /// What a request to `service`'s server at `server`, which `setting`
 /// names, that reached no answer means.
 pub(crate) fn unreached(
-    failure: EndpointFailure,
+    failure: WholeFailure,
     service: &str,
     server: &Url,
     setting: &str,
 ) -> ProviderFailure {
     let refused = |fix: String| ProviderFailure::Refused { fix };
     match failure {
-        EndpointFailure::Refused(refused_by) => refused(format!(
+        WholeFailure::Refused(refused_by) => refused(format!(
             "{service} at `{server}` is refused by the egress policy: {refused_by}"
         )),
-        EndpointFailure::CertificateInvalid(invalid) => refused(format!(
+        WholeFailure::CertificateInvalid(invalid) => refused(format!(
             "{service} at `{server}` presented a certificate that failed verification ({invalid}); list the authority that signed it under `tls.trusted_cas` for its host. `tls.accept_invalid_certs` makes no exception for a Secret provider."
         )),
-        EndpointFailure::ClientCertificate(failure) => refused(format!(
+        WholeFailure::ClientCertificate(failure) => refused(format!(
             "{service} at `{server}` was not reached because its client certificate cannot be presented ({failure}); fix its entry under `tls.client_certificates`."
         )),
-        EndpointFailure::Network => refused(format!(
+        WholeFailure::Network => refused(format!(
             "{service} at `{server}` did not answer; check `{setting}` and the network, then try again."
         )),
-        failure @ EndpointFailure::TooLong => {
+        WholeFailure::TooLong { .. } => {
             tracing::warn!(service, "the Secret provider's endpoint failed");
-            ProviderFailure::Unrecognized(PartyText::new(failure.to_string()))
+            oversized_reply()
         }
     }
+}
+
+/// Keep only the limit in the diagnostic, never the partial reply.
+pub(crate) fn oversized_reply() -> ProviderFailure {
+    ProviderFailure::Unrecognized(PartyText::new(format!(
+        "the Secret provider's endpoint answered more than {ANSWER_LIMIT} bytes"
+    )))
 }
 
 /// `body` as JSON, or an unrecognized failure of `service`'s.

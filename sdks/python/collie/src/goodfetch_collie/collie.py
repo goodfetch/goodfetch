@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack
 
+from goodfetch_collie_client._lifecycle import Opening, open_sync
 from goodfetch_collie_client._sdk_handlers import (
     declared_handlers,
     serve_async_handlers,
@@ -484,25 +485,23 @@ class Connecting:
 
     def __init__(self, opening: Callable[[], Awaitable[ClientConnection]]) -> None:
         """Takes what opens the Connection, run once it is awaited or entered."""
-        self._opening = opening
-        self._collie: AsyncCollie | None = None
+
+        async def connect() -> AsyncCollie:
+            return AsyncCollie(await opening())
+
+        self._opening = Opening(connect)
 
     def __await__(self) -> Generator[object, None, AsyncCollie]:
         """Opens the Connection."""
-        return self._open().__await__()
+        return self._opening.__await__()
 
     async def __aenter__(self) -> AsyncCollie:
         """Opens the Connection for an `async with` block."""
-        self._collie = await self._open()
-        return self._collie
+        return await self._opening.enter()
 
     async def __aexit__(self, *_: object) -> None:
         """Closes the Connection the block opened."""
-        if self._collie is not None:
-            await self._collie.close()
-
-    async def _open(self) -> AsyncCollie:
-        return AsyncCollie(await self._opening())
+        await self._opening.close()
 
 
 class Collie(Connection):
@@ -607,7 +606,7 @@ class Collie(Connection):
         project file to read, as `AsyncCollie.connect()` reads it.
         """
         serve_handlers = serve_sync_handlers(sdk_handlers)
-        return _open_sync(
+        return open_sync(
             functools.partial(
                 open_engine,
                 _COLLIE,
@@ -625,7 +624,8 @@ class Collie(Connection):
                     if resolve_secret is None
                     else sync_secret_resolver(resolve_secret)
                 ),
-            )
+            ),
+            Collie,
         )
 
     @property
@@ -925,7 +925,7 @@ def connect_over(
     and the Plugin-kind handler maps are `connect()`'s.
     """
     serve_handlers = serve_sync_handlers(sdk_handlers)
-    return _open_sync(
+    return open_sync(
         functools.partial(
             open_over,
             _COLLIE,
@@ -937,16 +937,6 @@ def connect_over(
             resolve_secret=(
                 None if resolve_secret is None else sync_secret_resolver(resolve_secret)
             ),
-        )
+        ),
+        Collie,
     )
-
-
-def _open_sync(opening: Callable[[], Awaitable[ClientConnection]]) -> Collie:
-    """Opens a Connection on a private loop, stopped again when the opening fails."""
-    loop = PrivateLoop()
-    try:
-        connection = loop.call(opening)
-    except BaseException:
-        loop.stop()
-        raise
-    return Collie(loop, connection)

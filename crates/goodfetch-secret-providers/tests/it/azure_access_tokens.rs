@@ -76,6 +76,8 @@ enum Instance {
     WithoutIdentity,
     /// Another server answers, in no shape of Azure's.
     NotAzure,
+    /// The answer contains a credential but lacks `access_token`.
+    MissingToken,
     /// It holds the token request unanswered.
     Silent,
 }
@@ -136,6 +138,10 @@ async fn answer(
                     .to_string(),
             ),
             Instance::NotAzure => (StatusCode::NOT_FOUND, "Not Found".to_owned()),
+            Instance::MissingToken => (
+                StatusCode::OK,
+                json!({ "unexpected": held.access_token }).to_string(),
+            ),
             Instance::Silent => {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 (StatusCode::GATEWAY_TIMEOUT, String::new())
@@ -462,6 +468,24 @@ fn each_ambient_source_gives_the_token_and_no_credential_reaches_an_output(
             Vec::<String>::new()
         )
     );
+}
+
+/// Covers: `story:4-50`, `error:secret_unavailable`
+#[test]
+fn a_missing_access_token_stops_before_reading_key_vault_and_keeps_the_reply_private() {
+    let fixture = fixture(Instance::MissingToken);
+    let secrets = fixture.driver(Ambient::Imds, json!({}));
+
+    let (failure, message) = unavailable(fixture.read(&secrets));
+
+    assert_eq!(failure, SecretFailure::ProviderFailed);
+    assert_eq!(fixture.requests(), [format!("GET {IMDS_TOKEN}")]);
+    let found = leaks(
+        &fixture.canaries,
+        &fixture.env,
+        &[("message", message.as_bytes())],
+    );
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// Each source's failure is `secret_unavailable` naming the source and

@@ -1309,7 +1309,47 @@ fn count_signed_sums_ge(values: &[f64], threshold: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    /// Paired differences few enough to count every sign pattern and subset.
+    /// `goodfetch-bench/src/stats.rs` tests its own sign-flip code on the
+    /// same ones, so the two cannot drift apart.
+    const SHARED_DIFFS: [f64; 8] = [-2.0, 0.0, 1.0, 1.0, 2.0, 3.0, 5.0, 6.0];
+
+    #[test]
+    fn sign_flip_p_is_the_share_of_the_shared_vectors_signs_at_least_as_extreme() {
+        let p = sign_flip_p(&SHARED_DIFFS, 0);
+
+        // 24 of the 256 sign patterns reach the observed absolute sum.
+        assert!((p - 24.0 / 256.0).abs() < f64::EPSILON, "p = {p}");
+    }
+
+    /// The ends are the sixth and the twelfth mean from each end of the 255
+    /// nonempty subsets.
+    #[rstest]
+    #[case::tail_of_a_fortieth(0.025, (-1.0 / 3.0, 13.0 / 3.0))]
+    #[case::tail_of_a_twentieth(0.05, (0.25, 3.75))]
+    fn sign_flip_interval_ends_on_the_shared_vectors_subset_means(
+        #[case] tail: f64,
+        #[case] expected: (f64, f64),
+    ) {
+        let (low, high) = sign_flip_ci(&SHARED_DIFFS, tail, 0).expect("a finite interval");
+
+        assert!(
+            (low - expected.0).abs() < 1e-12 && (high - expected.1).abs() < 1e-12,
+            "interval = {low}..{high}"
+        );
+    }
+
+    #[test]
+    fn sign_flip_interval_of_equal_differences_is_that_difference_past_the_exact_limit() {
+        // Every subset has the same mean, whatever subsets are drawn.
+        let interval = sign_flip_ci(&[2.0; 21], 0.025, 0);
+
+        assert_eq!(interval, Some((2.0, 2.0)));
+    }
 
     #[test]
     fn exact_sign_flip_tost_flags_3pct_regression_and_passes_equivalent_pairs() {

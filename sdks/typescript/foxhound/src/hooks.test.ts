@@ -8,7 +8,7 @@ import { idOfSession } from "@goodfetch/collie-client/generated";
 import { connectOver as connectCollieOver } from "@goodfetch/collie/testing";
 import { protocolCounts, type PlayedMessage } from "@goodfetch/test-support";
 import type { Transport } from "@goodfetch/collie-client/runtime";
-import { crawlDeclaration } from "./crawl.ts";
+import { crawlDeclaration, runHookDeclaration } from "./crawl.ts";
 import {
   Crawl,
   DatasetUnknownError,
@@ -92,6 +92,23 @@ function makeLifecycleFailTransport(): Transport {
 }
 
 describe("Crawl Hooks in code", () => {
+  test.for([
+    { asked: "🌍", candidates: ["ab", "z"], closest: "z" },
+    { asked: "x", candidates: ["b", "a"], closest: "a" },
+    { asked: "unrelated", candidates: ["z"], closest: "z" },
+    { asked: "absent", candidates: [], closest: null },
+  ])(
+    "an unknown Hook $asked names the closest by code point without a threshold",
+    ({ asked, candidates, closest }) => {
+      const crawl = new Crawl();
+      for (const name of candidates) crawl.beforeRequest(() => undefined, { name });
+
+      expect(() => runHookDeclaration(crawl, asked, undefined, undefined)).toThrow(
+        expect.objectContaining({ code: "hook_unknown", details: { hook: asked, closest } }),
+      );
+    },
+  );
+
   test(
     "checks empty scopes, foreign handles, duplicate names and default names immediately with no I/O",
     { tags: ["story:11-1041", "story:11-1045"] },

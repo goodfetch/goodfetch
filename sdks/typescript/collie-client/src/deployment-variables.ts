@@ -5,6 +5,7 @@
 // cannot parse, `setting_invalid`. Python's `_deployment_variables.py` is
 // its twin.
 import { isIPv4, isIPv6 } from "node:net";
+import { editDistance } from "./edit-distance.ts";
 import { CHANNELS, DEPLOYMENT_PREFIX, DEPLOYMENT_VARIABLES } from "./generated/connection.ts";
 import { SettingInvalidError, SettingUnknownError } from "./generated/index.ts";
 
@@ -133,7 +134,7 @@ function nearest(name: string): string | undefined {
   const allowed = Math.max(Math.floor(Array.from(name).length / 3), 2);
   let best: { readonly edits: number; readonly variable: string } | undefined;
   for (const variable of DEPLOYMENT_VARIABLES) {
-    const edits = distance(name, variable);
+    const edits = editDistance(name, variable);
     if (
       edits <= allowed &&
       (best === undefined ||
@@ -144,24 +145,4 @@ function nearest(name: string): string | undefined {
     }
   }
   return best?.variable;
-}
-
-/** Levenshtein's distance between `left` and `right`, by code points. */
-function distance(left: string, right: string): number {
-  const rightPoints = Array.from(right);
-  let previous = Array.from({ length: rightPoints.length + 1 }, (_, column) => column);
-  for (const [row, leftPoint] of Array.from(left).entries()) {
-    const current = [row + 1];
-    for (const [column, rightPoint] of rightPoints.entries()) {
-      current.push(
-        Math.min(
-          (previous[column] ?? 0) + (leftPoint === rightPoint ? 0 : 1),
-          (current[column] ?? 0) + 1,
-          (previous[column + 1] ?? 0) + 1,
-        ),
-      );
-    }
-    previous = current;
-  }
-  return previous[rightPoints.length] ?? 0;
 }

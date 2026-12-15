@@ -14,6 +14,7 @@
 )]
 
 mod collie_actions;
+mod trial_settings;
 mod w8_antibot;
 
 use std::cell::Cell;
@@ -47,6 +48,7 @@ use tokio::io::{
 use tokio::task::JoinSet;
 use url::Url;
 
+use self::trial_settings::{BrowserHomeSettings, TrialSettings};
 use crate::ablation::collie::{
     AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, drive_collie_jsonrpc,
     run_collie_worker_with_site_ip,
@@ -68,12 +70,12 @@ use crate::types::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
     Metric, MissingReason, PageCacheMode, ProcessStartIdentity, RenderedIdentityEffectiveSettings,
     RenderedIdentityProfile, RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition,
-    SessionReuseScope, SessionRotationSettings, ViewportSize,
+    SessionReuseScope,
 };
 use crate::witness::raw_visit::RawOutcomesDrainState;
 use crate::witness::rendered::{
-    DEFAULT_RENDERED_ACCOUNT, DEFAULT_RENDERED_VIEWPORT, build_rendered_identity_settings,
-    read_process_bytes_read, read_process_cpu_seconds, read_process_start_identity,
+    DEFAULT_RENDERED_ACCOUNT, read_process_bytes_read, read_process_cpu_seconds,
+    read_process_start_identity,
 };
 use crate::witness::snapshot::{DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState};
 
@@ -280,30 +282,26 @@ pub struct FoxhoundScenarioSettings {
 fn foxhound_scenario_profile(
     scenario: &str,
     guarantee_axis: GuaranteeAxis,
-) -> (&'static str, &'static str, bool, &'static str, bool, bool) {
+) -> (&'static str, &'static str, &'static str, bool, bool) {
     match (scenario, guarantee_axis) {
         // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
         // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
-        ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
-        ("auto" | "handled", GuaranteeAxis::Default) => {
-            ("auto", "batch", true, "shared", false, false)
-        }
-        // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
-        ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
+        ("auto", GuaranteeAxis::Matched) => ("auto", "off", "run", true, false),
+        ("auto" | "handled", GuaranteeAxis::Default) => ("auto", "batch", "shared", false, false),
         // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
-        ("extraction", GuaranteeAxis::Matched) => ("http", "off", false, "run", false, true),
-        ("extraction", GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, true),
+        ("extraction", GuaranteeAxis::Matched) => ("http", "off", "run", false, true),
+        ("extraction", GuaranteeAxis::Default) => ("http", "batch", "shared", false, true),
         // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
         ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
-            ("browser", "off", false, "run", false, false)
+            ("browser", "off", "run", false, false)
         }
         ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
-            ("browser", "batch", true, "shared", false, false)
+            ("browser", "batch", "shared", false, false)
         }
         // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
-        (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
+        (_, GuaranteeAxis::Matched) => ("http", "off", "run", false, false),
         // General Default: `durability = "batch"` (never `full`) and default switches.
-        (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
+        (_, GuaranteeAxis::Default) => ("http", "batch", "shared", false, false),
     }
 }
 
@@ -318,7 +316,8 @@ pub fn foxhound_settings_for_scenario(
     transport: EngineTransportMode,
 ) -> FoxhoundScenarioSettings {
     let matched = guarantee_axis == GuaranteeAxis::Matched;
-    let (fetch_tier, durability, respect_robots_txt, politeness_sharing, tls_aligned, extraction) =
+    let respect_robots_txt = guarantee_axis.foxhound_respects_robots_txt(scenario);
+    let (fetch_tier, durability, politeness_sharing, tls_aligned, extraction) =
         foxhound_scenario_profile(scenario, guarantee_axis);
 
     let mut resolve_map = serde_json::Map::new();
@@ -724,194 +723,6 @@ fn current_driver_process_identity() -> ProcessStartIdentity {
     })
 }
 
-fn rendered_identity_from_spec(
-    spec: &AdapterTrialSpec,
-    settings_json: &mut Value,
-) -> Result<RenderedIdentityEffectiveSettings, MicroError> {
-    let profile = spec
-        .extra
-        .get("identity_profile")
-        .and_then(Value::as_str)
-        .and_then(RenderedIdentityProfile::parse)
-        .unwrap_or(RenderedIdentityProfile::ActualDefaults);
-    let contexts_per_process = spec
-        .extra
-        .get("contexts_per_process")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-    let browser_cache_verify = spec
-        .extra
-        .get("browser_cache_verify")
-        .and_then(Value::as_str)
-        .and_then(BrowserCacheVerifyMode::parse)
-        .unwrap_or(BrowserCacheVerifyMode::Changed);
-    let page_reuse = spec
-        .extra
-        .get("page_reuse")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let spare_page = spec
-        .extra
-        .get("spare_page")
-        .and_then(Value::as_str)
-        .unwrap_or("live");
-    let require_sandbox = spec
-        .extra
-        .get("require_sandbox")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let rotation = SessionRotationSettings {
-        max_uses: spec
-            .extra
-            .get("session_max_uses")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_uses),
-        max_age_ms: spec
-            .extra
-            .get("session_max_age_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_age_ms),
-        max_error_score: spec
-            .extra
-            .get("session_max_error_score")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_error_score),
-    };
-
-    let effective = build_rendered_identity_settings(
-        profile,
-        spec.concurrency.max(1),
-        contexts_per_process,
-        rotation,
-        page_reuse,
-        spare_page,
-        browser_cache_verify,
-        require_sandbox,
-    )
-    .map_err(MicroError::InvalidArgument)?;
-    let requested_viewport = requested_viewport_from_spec(spec);
-    merge_rendered_identity_settings(settings_json, &effective, requested_viewport);
-    Ok(effective)
-}
-
-fn requested_viewport_from_spec(spec: &AdapterTrialSpec) -> ViewportSize {
-    spec.extra
-        .get("viewport")
-        .and_then(|vp| {
-            let w = u32::try_from(vp.get("width")?.as_u64()?).ok()?;
-            let h = u32::try_from(vp.get("height")?.as_u64()?).ok()?;
-            if w == 0 || h == 0 {
-                return None;
-            }
-            Some(ViewportSize {
-                width: w,
-                height: h,
-            })
-        })
-        .unwrap_or(DEFAULT_RENDERED_VIEWPORT)
-}
-
-fn write_home_browser_sandbox_config(
-    home_dir: &Path,
-    browser_sandbox: bool,
-) -> Result<(), MicroError> {
-    let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
-    let home = Home::new(home_dir.to_owned());
-    let files = goodfetch_engine::settings::SettingsFiles::of(&home, &version);
-    let path = files.user_configuration();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| MicroError::Io {
-            context: format!(
-                "creating Goodfetch user configuration dir `{}`",
-                parent.display()
-            ),
-            source,
-        })?;
-    }
-    let toml = goodfetch_engine::settings::set(
-        "",
-        "settings",
-        goodfetch_protocol::security::SECURITY_BROWSER_SANDBOX.name,
-        &Value::Bool(browser_sandbox),
-        &goodfetch_protocol::formats::USER_CONFIGURATION,
-        &version,
-        goodfetch_protocol::security::SECURITY_BROWSER_SANDBOX.arrived_in,
-    )
-    .map_err(|err| {
-        MicroError::InvalidArgument(format!(
-            "writing `security.browser_sandbox={browser_sandbox}` user configuration failed: {err}"
-        ))
-    })?;
-    std::fs::write(path, toml).map_err(|source| MicroError::Io {
-        context: format!("writing Goodfetch user configuration `{}`", path.display()),
-        source,
-    })
-}
-
-fn merge_rendered_identity_settings(
-    settings_json: &mut Value,
-    effective: &RenderedIdentityEffectiveSettings,
-    requested_viewport: ViewportSize,
-) {
-    let Some(root) = settings_json.as_object_mut() else {
-        return;
-    };
-    let session_concurrency_json = match effective.session_pool_concurrency {
-        Some(n) => json!(n),
-        None => Value::Null,
-    };
-    root.insert(
-        "session".to_owned(),
-        json!({
-            "pool": {
-                "growth": effective.session_pool_growth,
-                "session_concurrency": session_concurrency_json,
-                "affinity": effective.session_pool_affinity,
-                "max_uses": effective.rotation.max_uses,
-                "max_age": effective.rotation.max_age_ms,
-                "max_error_score": effective.rotation.max_error_score,
-            }
-        }),
-    );
-    root.insert(
-        "governor".to_owned(),
-        json!({
-            "browser": {
-                "contexts_per_process": effective.contexts_per_process,
-            }
-        }),
-    );
-    if let Some(crawl_obj) = root.get_mut("crawl").and_then(Value::as_object_mut) {
-        crawl_obj.insert(
-            "handler".to_owned(),
-            json!({ "concurrency": effective.concurrent_pages }),
-        );
-        crawl_obj.insert(
-            "browser".to_owned(),
-            json!({
-                "page_reuse": effective.page_reuse,
-                "spare_page": effective.spare_page,
-            }),
-        );
-    }
-    let browser_entry = root
-        .entry("browser".to_owned())
-        .or_insert_with(|| json!({}));
-    if let Some(browser_obj) = browser_entry.as_object_mut() {
-        browser_obj.insert(
-            "viewport".to_owned(),
-            json!({
-                "width": requested_viewport.width,
-                "height": requested_viewport.height,
-            }),
-        );
-    }
-    root.insert(
-        "browser_cache".to_owned(),
-        json!({ "verify": effective.browser_cache_verify.as_str() }),
-    );
-}
-
 fn configured_rendered_account_from_spec(spec: &AdapterTrialSpec) -> String {
     // Read ONLY the configured runtime `account` input, never `expected_account`,
     // so mismatches against `expected_account` are caught fail-closed by the witness.
@@ -983,7 +794,7 @@ pub struct FoxhoundWarmRunner {
 
 struct PersistentLinkedFoxhound {
     browsers_path: Option<PathBuf>,
-    browser_sandbox: Option<bool>,
+    browser_settings: Option<BrowserHomeSettings>,
     _home: TempDir,
     _vfs: CountingVfs,
     work: CountedWork,
@@ -998,7 +809,7 @@ struct PersistentLinkedFoxhound {
 impl PersistentLinkedFoxhound {
     fn open(
         browsers_path: Option<&Path>,
-        browser_sandbox: Option<bool>,
+        browser_settings: Option<BrowserHomeSettings>,
         label: &str,
     ) -> Result<(Self, f64, Option<f64>), MicroError> {
         let open_start = Instant::now();
@@ -1007,8 +818,8 @@ impl PersistentLinkedFoxhound {
             context: "creating persistent temp home for warm Foxhound engine".to_owned(),
             source,
         })?;
-        if let Some(sandbox) = browser_sandbox {
-            write_home_browser_sandbox_config(home.path(), sandbox)?;
+        if let Some(settings) = browser_settings {
+            settings.write_to(home.path())?;
         }
         let metrics = Metrics::default();
         let work = metrics.counted_work().clone();
@@ -1054,7 +865,7 @@ impl PersistentLinkedFoxhound {
         Ok((
             Self {
                 browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_sandbox,
+                browser_settings,
                 _home: home,
                 _vfs: vfs,
                 work,
@@ -1086,7 +897,7 @@ impl Drop for PersistentLinkedFoxhound {
 struct PersistentAttachedFoxhound {
     bin_path: PathBuf,
     browsers_path: Option<PathBuf>,
-    browser_sandbox: Option<bool>,
+    browser_settings: Option<BrowserHomeSettings>,
     _home: TempDir,
     runtime: tokio::runtime::Runtime,
     child: tokio::process::Child,
@@ -1102,7 +913,7 @@ impl PersistentAttachedFoxhound {
     fn open(
         bin: &Path,
         browsers_path: Option<&Path>,
-        browser_sandbox: Option<bool>,
+        browser_settings: Option<BrowserHomeSettings>,
         label: &str,
     ) -> Result<(Self, f64, Option<f64>), MicroError> {
         let open_start = Instant::now();
@@ -1110,8 +921,8 @@ impl PersistentAttachedFoxhound {
             context: "creating persistent temp home for warm attached Foxhound".to_owned(),
             source,
         })?;
-        if let Some(sandbox) = browser_sandbox {
-            write_home_browser_sandbox_config(home.path(), sandbox)?;
+        if let Some(settings) = browser_settings {
+            settings.write_to(home.path())?;
         }
         let runtime = build_foxhound_runtime(label)?;
         let (child, engine_process, lines, writer, next_rpc_id, stderr_tasks) =
@@ -1144,7 +955,7 @@ impl PersistentAttachedFoxhound {
             Self {
                 bin_path: bin.to_path_buf(),
                 browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_sandbox,
+                browser_settings,
                 _home: home,
                 runtime,
                 child,
@@ -1350,8 +1161,7 @@ impl Default for FoxhoundWarmRunner {
 }
 
 struct PreparedFoxhoundTrial {
-    cfg: FoxhoundScenarioSettings,
-    rendered_identity: Option<RenderedIdentityEffectiveSettings>,
+    settings: TrialSettings,
     label: String,
     browsers_path: Option<PathBuf>,
     shipped_bin: Option<PathBuf>,
@@ -1367,44 +1177,10 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
     let seed_host = parsed_seed.host_str().unwrap_or("realistic.localhost");
     let hosts = collect_scenario_hosts(&spec.scenario, seed_host, spec.expected_pages);
     let site_ip = resolve_scenario_site_ip(spec, seed_host, pg_addr)?;
-    let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-        Some("attached") => EngineTransportMode::Attached,
-        _ => EngineTransportMode::Linked,
-    };
     let requested_format = ExtractionFormat::from_spec(spec)?;
-    let mut cfg = foxhound_settings_for_scenario(
-        &spec.scenario,
-        spec.guarantee_axis,
-        &site_ip,
-        &hosts,
-        spec.concurrency,
-        transport,
-    );
-    if spec.guarantee_axis == GuaranteeAxis::Default {
-        let pacing_override = crate::types::DefaultPacingOverride {
-            declared_delay_ms: Some(0),
-            declared_domain_concurrency: Some(spec.concurrency.max(1)),
-            normal_work_preserved: true,
-            weakened_non_pacing_controls: Vec::new(),
-        };
-        if let Err(violations) = validate_foxhound_default_settings_preserve_normal_work(
-            &cfg.settings_json,
-            &pacing_override,
-        ) {
-            return Err(MicroError::InvalidArgument(format!(
-                "Default Foxhound settings weakened normal work for scenario `{}`: {}",
-                spec.scenario,
-                violations.join("; ")
-            )));
-        }
-    }
-    let rendered_identity = if spec.scenario == "rendered" {
-        Some(rendered_identity_from_spec(spec, &mut cfg.settings_json)?)
-    } else {
-        None
-    };
+    let settings = TrialSettings::from_spec(spec, &site_ip, &hosts)?;
     let label = format!("compare/foxhound/{}", spec.scenario);
-    let browsers_path = if foxhound_tier_needs_browser(cfg.fetch_tier) {
+    let browsers_path = if foxhound_tier_needs_browser(settings.crawl.fetch_tier) {
         Some(resolve_verified_first_party_browsers_path(spec, &label)?)
     } else {
         None
@@ -1412,14 +1188,13 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
     let shipped_bin = spec_shipped_bin(spec, &label)?;
     let drain_mode = if spec.scenario == "rendered" {
         FoxhoundCrawlDrainMode::RenderedMarker
-    } else if cfg.extraction_enabled {
+    } else if settings.crawl.extraction_enabled {
         FoxhoundCrawlDrainMode::Extraction(requested_format)
     } else {
         FoxhoundCrawlDrainMode::RawOutcomes
     };
     Ok(PreparedFoxhoundTrial {
-        cfg,
-        rendered_identity,
+        settings,
         label,
         browsers_path,
         shipped_bin,
@@ -1456,21 +1231,18 @@ impl FoxhoundWarmRunner {
         seed_url: &str,
         started: Instant,
     ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
-        let browser_sandbox = prep
-            .rendered_identity
-            .as_ref()
-            .map(|s| s.security_browser_sandbox);
+        let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.attached.as_ref().is_none_or(|a| {
             a.bin_path != bin
                 || a.browsers_path.as_deref() != prep.browsers_path.as_deref()
-                || a.browser_sandbox != browser_sandbox
+                || a.browser_settings != browser_settings
         });
         let (opening_elapsed_ms, opening_cpu_seconds, opened_fresh) = if needs_reopen {
             self.attached = None;
             let (opened, open_ms, open_cpu) = PersistentAttachedFoxhound::open(
                 bin,
                 prep.browsers_path.as_deref(),
-                browser_sandbox,
+                browser_settings,
                 &prep.label,
             )?;
             self.attached = Some(opened);
@@ -1492,7 +1264,7 @@ impl FoxhoundWarmRunner {
             &mut attached.next_rpc_id,
             run_id,
             seed_url,
-            &prep.cfg.settings_json,
+            &prep.settings.crawl.settings_json,
             prep.drain_mode,
             started,
             &prep.label,
@@ -1506,7 +1278,7 @@ impl FoxhoundWarmRunner {
             }
         };
         out.browser_launched = attached_browser_launched(
-            prep.cfg.fetch_tier,
+            prep.settings.crawl.fetch_tier,
             out.succeeded,
             out.report_browser_time_ms,
         );
@@ -1529,19 +1301,16 @@ impl FoxhoundWarmRunner {
         seed_url: &str,
         started: Instant,
     ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
-        let browser_sandbox = prep
-            .rendered_identity
-            .as_ref()
-            .map(|s| s.security_browser_sandbox);
+        let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.linked.as_ref().is_none_or(|l| {
             l.browsers_path.as_deref() != prep.browsers_path.as_deref()
-                || l.browser_sandbox != browser_sandbox
+                || l.browser_settings != browser_settings
         });
         let (opening_elapsed_ms, opening_cpu_seconds) = if needs_reopen {
             self.linked = None;
             let (opened, open_ms, open_cpu) = PersistentLinkedFoxhound::open(
                 prep.browsers_path.as_deref(),
-                browser_sandbox,
+                browser_settings,
                 &prep.label,
             )?;
             self.linked = Some(opened);
@@ -1559,7 +1328,7 @@ impl FoxhoundWarmRunner {
             &mut linked.next_rpc_id,
             run_id,
             seed_url,
-            &prep.cfg.settings_json,
+            &prep.settings.crawl.settings_json,
             prep.drain_mode,
             started,
             &prep.label,
@@ -1622,7 +1391,7 @@ impl FoxhoundWarmRunner {
         };
         let mut parsed = match handled.run_job(
             &spec.seed_url,
-            &prep.cfg.settings_json,
+            &prep.settings.crawl.settings_json,
             run_id,
             "pages",
             &prep.label,
@@ -1704,7 +1473,7 @@ impl FoxhoundWarmRunner {
             return self.run_warm_handled(spec, &prep, &run_id, started);
         }
 
-        let mut run = match (prep.shipped_bin.as_deref(), prep.cfg.transport) {
+        let mut run = match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
             (Some(bin), _) => {
                 self.run_warm_attached(bin, &prep, &run_id, &spec.seed_url, started)?
             }
@@ -1730,7 +1499,7 @@ impl FoxhoundWarmRunner {
             self.driver_process.clone(),
             run.engine_process,
             run.engine_instance_id,
-            prep.rendered_identity,
+            prep.settings.rendered_identity,
             &run.outcome,
             run.bytes_before,
             run.bytes_after,
@@ -1740,7 +1509,7 @@ impl FoxhoundWarmRunner {
         );
         let mut out = build_foxhound_trial_output(
             spec,
-            prep.cfg.extraction_enabled,
+            prep.settings.crawl.extraction_enabled,
             run.outcome,
             close_completed_ms,
         );
@@ -1783,7 +1552,7 @@ impl FoxhoundWarmRunner {
             let needs_reopen = self.attached.as_ref().is_none_or(|a| {
                 a.bin_path != bin
                     || a.browsers_path.as_deref() != browsers_path.as_deref()
-                    || a.browser_sandbox.is_some()
+                    || a.browser_settings.is_some()
             });
             if needs_reopen {
                 self.attached = None;
@@ -1814,7 +1583,7 @@ impl FoxhoundWarmRunner {
         } else {
             let needs_reopen = self.linked.as_ref().is_none_or(|l| {
                 l.browsers_path.as_deref() != browsers_path.as_deref()
-                    || l.browser_sandbox.is_some()
+                    || l.browser_settings.is_some()
             });
             if needs_reopen {
                 self.linked = None;
@@ -1965,19 +1734,19 @@ fn run_foxhound_cold_transport(
     driver_process: &ProcessStartIdentity,
     started: Instant,
 ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
-    if let Some(identity) = &prep.rendered_identity {
-        write_home_browser_sandbox_config(home_dir, identity.security_browser_sandbox)?;
+    if let Some(settings) = prep.settings.browser_home() {
+        settings.write_to(home_dir)?;
     }
-    match (prep.shipped_bin.as_deref(), prep.cfg.transport) {
+    match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
         (Some(_), _) | (None, EngineTransportMode::Attached) => {
             let explicit_bin = prep.shipped_bin.as_deref();
             let run = run_foxhound_attached_crawl_with_mode(
                 explicit_bin,
                 home_dir,
                 prep.browsers_path.as_deref(),
-                prep.cfg.fetch_tier,
+                prep.settings.crawl.fetch_tier,
                 seed_url,
-                &prep.cfg.settings_json,
+                &prep.settings.crawl.settings_json,
                 prep.drain_mode,
                 started,
                 &prep.label,
@@ -2004,7 +1773,7 @@ fn run_foxhound_cold_transport(
                 &vfs,
                 metrics,
                 seed_url,
-                &prep.cfg.settings_json,
+                &prep.settings.crawl.settings_json,
                 prep.drain_mode,
                 started,
                 &prep.label,
@@ -2046,7 +1815,7 @@ fn execute_foxhound_inner(
             home.path(),
             prep.browsers_path.as_deref(),
             &spec.seed_url,
-            &prep.cfg.settings_json,
+            &prep.settings.crawl.settings_json,
             spec.expected_pages,
             started,
             &prep.label,
@@ -2072,7 +1841,7 @@ fn execute_foxhound_inner(
             driver_process,
             run.engine_process,
             run.engine_instance_id,
-            prep.rendered_identity,
+            prep.settings.rendered_identity,
             &run.outcome,
             run.bytes_before,
             run.bytes_after,
@@ -2083,7 +1852,7 @@ fn execute_foxhound_inner(
     });
     let mut out = build_foxhound_trial_output(
         spec,
-        prep.cfg.extraction_enabled,
+        prep.settings.crawl.extraction_enabled,
         run.outcome,
         close_completed_ms,
     );
@@ -3576,6 +3345,7 @@ pub const fn collie_ad_hosts() -> &'static [&'static str; 6] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ViewportSize;
 
     #[test]
     fn drive_foxhound_crawl_omits_extraction_formats_when_not_reading_dataset() {
@@ -4804,29 +4574,60 @@ mod tests {
     }
 
     #[test]
-    fn foxhound_rendered_settings_and_page_evidence_never_echo_expected_fields() {
-        let spec = rendered_spec_with_mismatched_expectations();
+    fn foxhound_rendered_browser_controls_stay_in_the_trial_home() {
+        let env = goodfetch_test_support::TestEnv::new();
+        let home = env.home().join("trial");
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.extra
+            .insert("require_sandbox".to_owned(), json!(false));
+        spec.extra
+            .insert("browser_cache_verify".to_owned(), json!("every_launch"));
 
-        // `merge_rendered_identity_settings` forwards configured `browser.viewport`
-        // (default 1280x720 here, NOT `expected_viewport`).
-        let mut settings = json!({ "crawl": {} });
-        let _effective =
-            rendered_identity_from_spec(&spec, &mut settings).expect("identity settings");
-        assert_eq!(settings["browser"]["viewport"]["width"], json!(1280));
-        assert_eq!(settings["browser"]["viewport"]["height"], json!(720));
+        let settings =
+            TrialSettings::from_spec(&spec, "127.0.0.1", &["rendered.localhost".to_owned()])
+                .expect("rendered trial settings");
+        settings
+            .browser_home()
+            .expect("rendered trial has a browser policy")
+            .write_to(&home)
+            .expect("write trial configuration");
 
-        // `write_home_browser_sandbox_config` writes valid configuration.toml for `security.browser_sandbox`.
-        let tmp = TempDir::new().expect("tempdir");
-        write_home_browser_sandbox_config(tmp.path(), false).expect("write sandbox config");
+        let crawl = &settings.crawl.settings_json;
+        assert!(crawl.pointer("/browser_cache/verify").is_none());
+        assert!(crawl.pointer("/security/browser_sandbox").is_none());
         let version = ProductVersion::parse("0.0.0").expect("version");
-        let cfg_path = goodfetch_engine::settings::SettingsFiles::of(
-            &Home::new(tmp.path().to_owned()),
+        let files = goodfetch_engine::settings::SettingsFiles::of(&Home::new(home), &version);
+        let cfg_text =
+            std::fs::read_to_string(files.user_configuration()).expect("read configuration.toml");
+        let configured = goodfetch_engine::settings::user_configuration(
+            goodfetch_protocol::settings::SettingsLayer::UserConfiguration,
+            &cfg_text,
+            Product::Foxhound,
             &version,
         )
-        .user_configuration()
-        .to_path_buf();
-        let cfg_text = std::fs::read_to_string(&cfg_path).expect("read configuration.toml");
-        assert!(cfg_text.contains("browser_sandbox = false"));
+        .expect("Foxhound reads the rendered trial's user configuration");
+        assert_eq!(
+            configured.get("security.browser_sandbox"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            configured.get("browser_cache.verify"),
+            Some(&json!("every_launch"))
+        );
+    }
+
+    #[test]
+    fn foxhound_rendered_settings_and_page_evidence_never_echo_expected_fields() {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.extra
+            .insert("browser_cache_verify".to_owned(), json!("every_launch"));
+        let settings =
+            TrialSettings::from_spec(&spec, "127.0.0.1", &["rendered.localhost".to_owned()])
+                .expect("rendered trial settings");
+        let crawl = &settings.crawl.settings_json;
+        assert_eq!(crawl["browser"]["viewport"]["width"], json!(1280));
+        assert_eq!(crawl["browser"]["viewport"]["height"], json!(720));
+        assert!(crawl.pointer("/browser_cache/verify").is_none());
 
         // `sandbox_condition_from_run_report` derives Disabled from `report["weakened"]`.
         let weakened_report = json!({
@@ -4871,9 +4672,10 @@ mod tests {
     #[test]
     fn foxhound_lifetime_evidence_separates_opening_metrics_and_cache_and_sandbox() {
         let spec = rendered_spec_with_mismatched_expectations();
-        let mut settings = json!({ "crawl": {} });
-        let effective =
-            rendered_identity_from_spec(&spec, &mut settings).expect("identity settings");
+        let settings =
+            TrialSettings::from_spec(&spec, "127.0.0.1", &["rendered.localhost".to_owned()])
+                .expect("rendered trial settings");
+        let effective = settings.rendered_identity.expect("identity settings");
         let outcome = FoxhoundCrawlOutcome {
             succeeded: 1,
             items: Vec::new(),

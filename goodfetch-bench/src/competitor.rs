@@ -164,6 +164,15 @@ pub enum GuaranteeAxis {
 }
 
 impl GuaranteeAxis {
+    /// Foxhound keeps site preferences on by default. Matched crawls only
+    /// check robots.txt for the polite workload (ADR 0025).
+    pub(crate) fn foxhound_respects_robots_txt(self, scenario: &str) -> bool {
+        match self {
+            Self::Default => true,
+            Self::Matched => scenario == "polite",
+        }
+    }
+
     /// Stable kebab-case label.
     #[must_use]
     pub const fn label(self) -> &'static str {

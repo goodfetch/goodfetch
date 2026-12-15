@@ -133,35 +133,6 @@ class _StreamTransport:
         return None
 
 
-def collie_binary_path() -> Path:
-    """Resolve `goodfetch-collie` (`GOODFETCH_TEST_TOOLS` first, then target dir)."""
-    manifest_raw = os.environ.get("GOODFETCH_TEST_TOOLS")
-    if manifest_raw:
-        manifest_path = Path(manifest_raw)
-        if manifest_path.is_file():
-            try:
-                manifest = cast(
-                    "dict[str, object]",
-                    json.loads(manifest_path.read_text(encoding="utf-8")),
-                )
-            except (OSError, json.JSONDecodeError) as exc:
-                msg = (
-                    f"failed to read GOODFETCH_TEST_TOOLS manifest "
-                    f"{manifest_path}: {exc}"
-                )
-                raise RuntimeError(msg) from exc
-            collie = manifest.get("collie")
-            if isinstance(collie, str) and collie:
-                return Path(collie)
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
-    suffix = ".exe" if os.name == "nt" else ""
-    profile = "ci-test" if os.environ.get("CI") else "debug"
-    candidate = target_dir / profile / f"goodfetch-collie{suffix}"
-    if candidate.is_file():
-        return candidate
-    return target_dir / "debug" / f"goodfetch-collie{suffix}"
-
-
 def clean_collie_env(home: Path) -> dict[str, str]:
     """Return a child environment stripped of inherited `GOODFETCH_*` variables."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOODFETCH_")}
@@ -596,15 +567,14 @@ async def run_python_matrix_cell(
     cell: MatrixCell,
     proving_ground: ProvingGroundTarget,
     *,
-    binary: Path | None = None,
+    binary: Path,
     base_args: Sequence[str] = ("mcp", "--attached"),
 ) -> MatrixCellResult:
     """Run one Python MCP matrix cell over stdio or Streamable HTTP."""
-    exe = binary or collie_binary_path()
     try:
         if cell.transport == "stdio":
-            return await _run_stdio_cell(cell, exe, base_args, proving_ground)
-        return await _run_http_cell(cell, exe, base_args, proving_ground)
+            return await _run_stdio_cell(cell, binary, base_args, proving_ground)
+        return await _run_http_cell(cell, binary, base_args, proving_ground)
     except MatrixCellError:
         raise
     except Exception as exc:
@@ -738,13 +708,12 @@ def _result_protocol_version(parsed: dict[str, object] | None) -> str:
 
 async def run_http_negotiation_cases(
     *,
-    binary: Path | None = None,
+    binary: Path,
     base_args: Sequence[str] = ("mcp", "--attached"),
 ) -> NegotiationReport:
     """Verify unsupported older, unknown newer, and 2026-07-28 missing/stale `_meta`."""
-    exe = binary or collie_binary_path()
     async with (
-        _start_collie_http(exe, base_args) as (address, token, _stderr_chunks),
+        _start_collie_http(binary, base_args) as (address, token, _stderr_chunks),
         httpx.AsyncClient(
             headers={
                 "Content-Type": "application/json",

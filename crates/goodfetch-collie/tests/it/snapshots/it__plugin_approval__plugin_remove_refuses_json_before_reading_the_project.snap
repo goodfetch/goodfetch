@@ -1,0 +1,17 @@
+---
+source: crates/goodfetch-collie/tests/it/plugin_approval.rs
+expression: output.to_string()
+---
+exit: 4
+----- stdout -----
+{
+  "error": {
+    "code": "person_required",
+    "fix": "Run `plugin remove` in a terminal, without `--json`.",
+    "group": "refused",
+    "message": "`plugin remove` is a person's answer, asked at a terminal",
+    "operation": "plugin.remove",
+    "retryable": false
+  }
+}
+----- stderr -----

@@ -70,7 +70,8 @@ use crate::types::{
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
 use crate::validate::{
-    build_smoke_spec_with_w8_options, matches_scenario_host, matches_scenario_host_name,
+    apply_crawl_robots_policy, build_smoke_spec_with_w8_options, matches_scenario_host,
+    matches_scenario_host_name,
 };
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
@@ -1729,6 +1730,7 @@ fn build_compare_trial_inputs(
         req.trial_timeout,
         req.online_config.is_some(),
     );
+    apply_crawl_robots_policy(&mut spec, &comp.manifest.name);
     spec.concurrency = req.concurrency.max(1);
     if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
         && let Some(verified) = shipped_binaries.for_axis(compile)
@@ -3369,6 +3371,63 @@ mod tests {
                 reproduction_command: "goodfetch-bench compare".to_owned(),
             })
             .expect("build identity")
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw", GuaranteeAxis::Default, true)]
+    #[case::realistic("realistic", GuaranteeAxis::Default, true)]
+    #[case::handled("handled", GuaranteeAxis::Default, true)]
+    #[case::auto("auto", GuaranteeAxis::Default, true)]
+    #[case::polite("polite", GuaranteeAxis::Default, true)]
+    #[case::rendered("rendered", GuaranteeAxis::Default, true)]
+    #[case::extraction("extraction", GuaranteeAxis::Default, true)]
+    #[case::raw_matched("raw", GuaranteeAxis::Matched, false)]
+    #[case::realistic_matched("realistic", GuaranteeAxis::Matched, false)]
+    #[case::handled_matched("handled", GuaranteeAxis::Matched, false)]
+    #[case::auto_matched("auto", GuaranteeAxis::Matched, false)]
+    #[case::polite_matched("polite", GuaranteeAxis::Matched, true)]
+    #[case::rendered_matched("rendered", GuaranteeAxis::Matched, false)]
+    #[case::extraction_matched("extraction", GuaranteeAxis::Matched, false)]
+    fn foxhound_crawl_and_comparison_agree_on_robots_txt(
+        #[case] scenario: &str,
+        #[case] axis: GuaranteeAxis,
+        #[case] expected: bool,
+    ) {
+        use crate::first_party::{EngineTransportMode, foxhound_settings_for_scenario};
+
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let req = test_compare_request(ws, "foxhound", scenario, 5, 42);
+        let pg = ProvingGroundHandle::connect("127.0.0.1:18080".parse().unwrap());
+        comp.manifest
+            .profiles
+            .get(CompileAxis::Peak, axis)
+            .expect("Foxhound comparison profile");
+        let mut spec = build_smoke_spec_with_w8_options(
+            scenario,
+            &pg,
+            req.pages,
+            CompileAxis::Peak,
+            axis,
+            req.trial_timeout,
+            false,
+        );
+        apply_crawl_robots_policy(&mut spec, &comp.manifest.name);
+        let crawl = foxhound_settings_for_scenario(
+            scenario,
+            axis,
+            "127.0.0.1",
+            &[],
+            req.concurrency,
+            EngineTransportMode::Linked,
+        );
+
+        assert_eq!(
+            crawl.settings_json["site_preferences"]["respect_robots_txt"],
+            expected
+        );
+        assert_eq!(spec.respect_robots, expected);
     }
 
     #[test]

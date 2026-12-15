@@ -13,6 +13,7 @@ import ipaddress
 import re
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client._edit_distance import edit_distance
 from goodfetch_collie_client.generated.connection import (
     CHANNELS,
     DEPLOYMENT_PREFIX,
@@ -167,23 +168,6 @@ def _nearest(name: str) -> str | None:
     near = [
         (edits, variable)
         for variable in DEPLOYMENT_VARIABLES
-        if (edits := _distance(name, variable)) <= allowed
+        if (edits := edit_distance(name, variable)) <= allowed
     ]
     return min(near)[1] if near else None
-
-
-def _distance(left: str, right: str) -> int:
-    """Levenshtein's distance between `left` and `right`, by code points."""
-    previous = list(range(len(right) + 1))
-    for row, left_point in enumerate(left):
-        current = [row + 1]
-        for column, right_point in enumerate(right):
-            current.append(
-                min(
-                    previous[column] + (left_point != right_point),
-                    current[column] + 1,
-                    previous[column + 1] + 1,
-                )
-            )
-        previous = current
-    return previous[len(right)]

@@ -1,6 +1,7 @@
 # Which of goodfetch-sql-tab's top-level modules may import which (ADR 0126).
 [modules]
 errors = []
+handlers = ["errors", "sandbox", "search", "tables"]
 sandbox = ["errors", "tables"]
 search = ["errors", "sandbox", "sync", "tables"]
 sync = []

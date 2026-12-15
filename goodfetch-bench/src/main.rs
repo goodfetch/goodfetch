@@ -31,6 +31,7 @@ use goodfetch_bench::calibrate::{
     run_calibrate_aa,
 };
 use goodfetch_bench::calibration::load_builtin_calibration;
+use goodfetch_bench::chrome::discover_browsers_path;
 use goodfetch_bench::compare::{
     CampaignTier, CompareRequest, DEFAULT_COMPARE_REPORT, DEFAULT_COMPARE_SEED,
     DEFAULT_COMPARE_WARMUP_ITERATIONS, run_competitive_campaign,
@@ -39,9 +40,7 @@ use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
-use goodfetch_bench::first_party::{
-    resolve_foxhound_browsers_path, run_collie_competitor_cli, run_foxhound_competitor_cli,
-};
+use goodfetch_bench::first_party::{run_collie_competitor_cli, run_foxhound_competitor_cli};
 use goodfetch_bench::headroom::{
     DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
     DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
@@ -60,7 +59,6 @@ use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMod
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::heap::Counting;
-use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 
 /// Uses Goodfetch's shipped `MiMalloc` allocator wrapped in `Counting` so
 /// wall-time benchmark workers allocate through the production allocator while
@@ -1130,23 +1128,7 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let default_goodfetch_home = resolve_default_goodfetch_home();
-    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let mut fallbacks = Vec::new();
-            for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
-                if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                    fallbacks.push(PathBuf::from(dir).join("goodfetch"));
-                }
-            }
-            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                let home = PathBuf::from(home);
-                fallbacks.push(home.join(".cache").join("goodfetch"));
-                fallbacks.push(home.join(".local").join("share").join("goodfetch"));
-            }
-            resolve_foxhound_browsers_path(None, goodfetch_home.as_deref(), &fallbacks).ok()
-        });
+    let browsers_path = discover_browsers_path(goodfetch_home.as_deref());
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = AblationRequest {
         product: args.product,

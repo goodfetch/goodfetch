@@ -104,6 +104,7 @@ lock = ["types"]
 network = ["schema", "types"]
 open_loop = [
     "backend",
+    "bricks",
     "identity",
     "schema",
     "session",

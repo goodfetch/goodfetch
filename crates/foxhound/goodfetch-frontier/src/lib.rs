@@ -61,7 +61,7 @@ pub use behind::Lesson;
 pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};
 pub use domain_key::{DomainKeys, host_of};
 pub use identity::{
-    Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, VisitedStore,
+    Declared, Hop, HopRequest, PendingVisit, Reached, TABLES as VISITED_TABLES, VisitedStore,
     canonical_identity, declared_key_of, fuzz_url_key, url_key,
 };
 pub use invariants::Invariants;

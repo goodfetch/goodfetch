@@ -977,7 +977,16 @@ pub fn admit_discovered(
     })
 }
 
-/// Admits the entries of `document`, read by work item `id`, as one links
+/// Parsed feed document and entry-admission options for [`read`].
+#[derive(Clone, Copy)]
+pub struct ReadInput<'a> {
+    /// Parsed syndication feed document whose entries are admitted.
+    pub document: &'a FeedDocument,
+    /// Entry-filtering and change-detection options for this read.
+    pub options: ReadOptions,
+}
+
+/// Admits the entries of `input.document`, read by work item `id`, as one links
 /// batch through the Frontier admission within `invariants` and `policy`, with
 /// 0 reads of the Run invariants from the run file and 0 rule compilations
 /// (ADR 0140, F3).
@@ -990,10 +999,11 @@ pub fn read(
     invariants: &Invariants,
     policy: &Policy,
     id: &str,
-    (document, options): (&FeedDocument, ReadOptions),
+    input: ReadInput<'_>,
     work: &CountedWork,
     mut add: impl FnMut(&Url, &str) -> rusqlite::Result<String>,
 ) -> rusqlite::Result<ReadOutcome> {
+    let ReadInput { document, options } = input;
     let Some((url, given_rules)) = connection
         .prepare_cached(READ[0])
         .and_then(|mut cached| {

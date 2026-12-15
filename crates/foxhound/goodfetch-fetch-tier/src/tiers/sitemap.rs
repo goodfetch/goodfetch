@@ -12,7 +12,7 @@ use goodfetch_protocol::foxhound::crawl::{RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE}
 use url::Url;
 
 use super::http_tier::HttpTier;
-use crate::chain::{Gating, HopGate, Skip, Stop, follow};
+use crate::chain::{FollowRuntime, Gating, HopGate, Skip, Stop, follow};
 use crate::driver::{FetchFailure, Hop};
 use crate::gate::{ConditionalRevisit, HandOver};
 
@@ -244,7 +244,11 @@ impl HttpTier {
             hop,
             self.following(),
             &gate,
-            (&clock, run.owner(), run.metrics().counted_work()),
+            FollowRuntime {
+                clock: &clock,
+                owner: run.owner(),
+                work: run.metrics().counted_work(),
+            },
             |hop| async move { self.fetch_hop(&hop, &clock).await },
         )
         .await

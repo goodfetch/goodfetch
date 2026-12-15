@@ -1031,8 +1031,12 @@ fn offset_value(
             return paged_value(
                 connection,
                 parts,
-                (parameter, value),
-                (anchor, step),
+                PagedOffset {
+                    parameter,
+                    value,
+                    anchor,
+                    step,
+                },
                 key,
                 touched,
             );
@@ -1097,17 +1101,31 @@ fn offset_value(
     Ok(())
 }
 
-/// Records `value` of `parameter`, which pages `parts`' path from `anchor`
-/// by `step`: lowers the step when the value is off it, and keeps the
-/// value in place of the highest kept when it is lower.
+/// Parameters describing an observed paged offset value.
+#[derive(Clone, Copy)]
+struct PagedOffset<'a> {
+    parameter: &'a str,
+    value: i64,
+    anchor: i64,
+    step: i64,
+}
+
+/// Records `offset.value` of `offset.parameter`, which pages `parts`' path
+/// from `offset.anchor` by `offset.step`: lowers the step when the value is
+/// off it, and keeps the value in place of the highest kept when it is lower.
 fn paged_value(
     connection: &Connection,
     parts: &Parts<'_>,
-    (parameter, value): (&str, i64),
-    (anchor, step): (i64, i64),
+    offset: PagedOffset<'_>,
     key: &Url,
     touched: &mut Touched,
 ) -> rusqlite::Result<()> {
+    let PagedOffset {
+        parameter,
+        value,
+        anchor,
+        step,
+    } = offset;
     let listing = (parts.host, parts.path, parameter);
     let lowered = greatest_common_divisor(step, value.abs_diff(anchor));
     if lowered != step {
@@ -1222,9 +1240,14 @@ fn cursor(
         );
         learn_rule(
             connection,
-            (CURSOR_PAGINATION, parts.host, parts.path),
-            (offset, ""),
-            &evidence,
+            RuleSpec {
+                kind: CURSOR_PAGINATION,
+                host: parts.host,
+                path: parts.path,
+                parameter: offset,
+                form: "",
+                evidence: &evidence,
+            },
         )?;
     }
     Ok(())
@@ -1323,14 +1346,27 @@ fn cursor_link(
     Ok(Some([(first.1, first.2), (second.1, second.2)]))
 }
 
-/// Adds a rule of `kind` on `host` and `path`, about `parameter` and
-/// `form`, unless it is learned already.
-fn learn_rule(
-    connection: &Connection,
-    (kind, host, path): (&str, &str, &str),
-    (parameter, form): (&str, &str),
-    evidence: &str,
-) -> rusqlite::Result<Option<i64>> {
+/// Columns describing a rule to record in `learned_rules`.
+#[derive(Clone, Copy)]
+struct RuleSpec<'a> {
+    kind: &'a str,
+    host: &'a str,
+    path: &'a str,
+    parameter: &'a str,
+    form: &'a str,
+    evidence: &'a str,
+}
+
+/// Adds `rule` unless it is learned already.
+fn learn_rule(connection: &Connection, rule: RuleSpec<'_>) -> rusqlite::Result<Option<i64>> {
+    let RuleSpec {
+        kind,
+        host,
+        path,
+        parameter,
+        form,
+        evidence,
+    } = rule;
     let added = connection
         .prepare_cached(
             "INSERT INTO learned_rules (kind, host, path, parameter, form, evidence)
@@ -1595,14 +1631,23 @@ impl Evidence<'_> {
         if self.differs(host, &parameter, form)? {
             return Ok(None);
         }
-        Ok(
-            learn_rule(connection, (kind, host, ""), (&parameter, form), evidence)?.map(|rule| {
-                Change::Learned(Merging {
-                    rule,
-                    hosts: subject.hosts(host),
-                })
-            }),
-        )
+        Ok(learn_rule(
+            connection,
+            RuleSpec {
+                kind,
+                host,
+                path: "",
+                parameter: &parameter,
+                form,
+                evidence,
+            },
+        )?
+        .map(|rule| {
+            Change::Learned(Merging {
+                rule,
+                hosts: subject.hosts(host),
+            })
+        }))
     }
 
     /// Whether a pair of pages differing only by `parameter` or `form` on
@@ -1724,9 +1769,14 @@ fn trap(
         );
         learn_rule(
             connection,
-            (TRAP_PATH, parts.host, pattern.as_ref()),
-            ("", ""),
-            &evidence,
+            RuleSpec {
+                kind: TRAP_PATH,
+                host: parts.host,
+                path: pattern.as_ref(),
+                parameter: "",
+                form: "",
+                evidence: &evidence,
+            },
         )?;
     }
     Ok(())

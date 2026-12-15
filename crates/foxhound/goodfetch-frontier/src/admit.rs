@@ -56,7 +56,7 @@ use url::Url;
 
 use crate::bounds::count_admitted;
 use crate::identity::{Declared, Fixed, Seen, seen, visit_all};
-use crate::invariants::Invariants;
+use crate::invariants::{BoundsCheck, Invariants};
 use crate::rules;
 use crate::scope::{Asked, Narrowing};
 use crate::staged::Admitting;
@@ -425,24 +425,38 @@ fn not_added(
     }
 }
 
-/// Records each learned rule that merged `url` and returns its `duplicate` answer.
+/// Inputs for recording learned-rule merges and returning a `duplicate` answer.
+#[derive(Clone, Copy)]
+struct MergedRecord<'a> {
+    rules: &'a [i64],
+    given: &'a str,
+    url: &'a Url,
+    identity: Option<&'a str>,
+    merged_kept: Option<usize>,
+    crawl_request: Option<&'a str>,
+}
+
+/// Records each learned rule that merged `merged.url` and returns its `duplicate` answer.
 fn record_merged(
     connection: &Connection,
-    rules: &[i64],
-    url: &str,
-    identity: Option<&str>,
-    merged_kept: Option<usize>,
-    (admitting, answered, crawl_request): (&mut Admitting, (&str, &Url), Option<&str>),
+    admitting: &mut Admitting,
+    merged: MergedRecord<'_>,
 ) -> rusqlite::Result<Enqueued> {
-    for &rule in rules {
-        rules::merged(connection, rule, url, identity, merged_kept)?;
+    for &rule in merged.rules {
+        rules::merged(
+            connection,
+            rule,
+            merged.url.as_str(),
+            merged.identity,
+            merged.merged_kept,
+        )?;
     }
     admitting.leaves();
     Ok(not_added(
         admitting,
-        answered,
+        (merged.given, merged.url),
         NotAddedReason::Duplicate,
-        crawl_request,
+        merged.crawl_request,
     ))
 }
 
@@ -492,11 +506,15 @@ fn admit_measured(
         } => {
             return record_merged(
                 connection,
-                &rules,
-                url.as_str(),
-                Some(fixed.plain()),
-                invariants.merged_kept(),
-                (admitting, answered, Some(&crawl_request)),
+                admitting,
+                MergedRecord {
+                    rules: &rules,
+                    given,
+                    url,
+                    identity: Some(fixed.plain()),
+                    merged_kept: invariants.merged_kept(),
+                    crawl_request: Some(&crawl_request),
+                },
             );
         }
     }
@@ -508,7 +526,11 @@ fn admit_measured(
     }
     let budget = match invariants.check_bounds(
         connection,
-        (entering.depth.into(), *budget, shape.as_ref()),
+        BoundsCheck {
+            depth: entering.depth.into(),
+            budget_at: *budget,
+            shape: shape.as_ref(),
+        },
         admitting,
         holding.as_mut(),
     )? {

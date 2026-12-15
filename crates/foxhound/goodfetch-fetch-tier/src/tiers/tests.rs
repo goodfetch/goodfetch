@@ -1180,7 +1180,7 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
     use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
     use goodfetch_protocol::governor::WorkKind;
 
-    use crate::chain::{Following, HopRead, Reading, follow_reading};
+    use crate::chain::{Following, HopRead, Reading, ReadingRuntime, follow_reading};
     use crate::driver::{FetchFailure, Fetched, Hop};
     use crate::gate::{ChainGate, FetchAdmission};
     use crate::headers::Headers;
@@ -1293,7 +1293,16 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
     let clock = live.parts.identity.clock();
     let owner = live.parts.identity.owner();
 
-    let followed = follow_reading(first, &following, &gate, (&clock, owner, &reading), |hop| {
+    let followed = follow_reading(
+        first,
+        &following,
+        &gate,
+        ReadingRuntime {
+            clock: &clock,
+            owner,
+            reading: &reading,
+        },
+        |hop| {
         let usage_fetch_ref = Arc::clone(&usage_fetch_ref);
         let governor_ref = governor_ref.clone();
         async move {
@@ -2007,7 +2016,7 @@ impl crate::chain::Reading for MetaRefreshReader {
 fn all_bodies_refresh_hop_keeps_reservation_until_final_document() {
     use goodfetch_counted_work::CountedWork;
 
-    use crate::chain::{Following, follow_reading};
+    use crate::chain::{Following, ReadingRuntime, follow_reading};
     use crate::driver::{FetchFailure, Fetched, Hop};
     use crate::gate::ChainGate;
     use crate::headers::Headers;
@@ -2063,11 +2072,11 @@ fn all_bodies_refresh_hop_keeps_reservation_until_final_document() {
             first,
             &following,
             &gate,
-            (
-                &live.browser.identity.clock(),
-                live.browser.identity.owner(),
-                &reading,
-            ),
+            ReadingRuntime {
+                clock: &live.browser.identity.clock(),
+                owner: live.browser.identity.owner(),
+                reading: &reading,
+            },
             |hop| async move {
                 let body: &'static [u8] = if hop.url.path() == "/stub" {
                     br#"<html><head><meta http-equiv="refresh" content="0;url=/final"></head></html>"#

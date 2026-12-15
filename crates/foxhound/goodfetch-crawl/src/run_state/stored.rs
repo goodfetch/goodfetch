@@ -578,12 +578,17 @@ impl Stored {
         hop: &ChainHop,
         asks: HopAsk,
     ) -> rusqlite::Result<goodfetch_frontier::Hop> {
+        let request = goodfetch_frontier::HopRequest {
+            url: &hop.url,
+            method: &hop.method,
+            body: hop.body.as_deref(),
+        };
         match asks {
             HopAsk::Check => self.invariants.frontier().admit_hop(
                 connection,
                 &self.egress,
                 &hop.crawl_request,
-                (&hop.url, &hop.method, hop.body.as_deref()),
+                request,
             ),
             HopAsk::Rewrite => match self.invariants.frontier().admit_rewrite(
                 connection,
@@ -598,10 +603,7 @@ impl Stored {
             },
             HopAsk::Reached => goodfetch_frontier::VisitedStore::new(connection)
                 .with_unwritten(self.invariants.frontier().unwritten())
-                .admit_reached(
-                    &hop.crawl_request,
-                    (&hop.url, &hop.method, hop.body.as_deref()),
-                ),
+                .admit_reached(&hop.crawl_request, request),
         }
     }
 
@@ -653,7 +655,11 @@ impl Stored {
                             goodfetch_frontier::VisitedStore::new(connection).hold_reached(
                                 unwritten,
                                 &hop.crawl_request,
-                                (&hop.url, &hop.method, hop.body.as_deref()),
+                                goodfetch_frontier::HopRequest {
+                                    url: &hop.url,
+                                    method: &hop.method,
+                                    body: hop.body.as_deref(),
+                                },
                             )
                         })
                         .await?;

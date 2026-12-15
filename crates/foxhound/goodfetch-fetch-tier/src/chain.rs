@@ -247,10 +247,21 @@ pub trait HopGate: Send + Sync {
     }
 }
 
+/// Runtime handles a redirect chain uses while following hops.
+#[derive(Clone, Copy)]
+pub struct FollowRuntime<'a> {
+    /// Clock measuring hop latency and retry-after delays.
+    pub clock: &'a Clock,
+    /// Task starter running markup refresh reads on the CPU pool.
+    pub owner: &'a TaskStarter,
+    /// Counted-work ledger recording markup reads.
+    pub work: &'a CountedWork,
+}
+
 /// Follows the chain from `first` under `following`, each hop fetched with
-/// `fetch` and each after the first admitted by `gate`, on `clock`, each
-/// told to `gate` as it is sent and once its answer arrived, a document's
-/// markup read on `owner`'s CPU pool; answers the document the chain
+/// `fetch` and each after the first admitted by `gate`, on `runtime.clock`,
+/// each told to `gate` as it is sent and once its answer arrived, a document's
+/// markup read on `runtime.owner`'s CPU pool; answers the document the chain
 /// ends on.
 ///
 /// # Errors
@@ -268,7 +279,7 @@ pub async fn follow<F, Fut, E>(
     first: Hop,
     following: &Following,
     gate: &dyn HopGate,
-    (clock, owner, work): (&Clock, &TaskStarter, &CountedWork),
+    runtime: FollowRuntime<'_>,
     fetch: F,
 ) -> Result<Fetched, Stop>
 where
@@ -276,11 +287,21 @@ where
     Fut: Future<Output = Result<Fetched, E>>,
     E: Into<FetchFailure>,
 {
-    let reading = Arc::new(MarkupRefresh(work.clone()));
-    follow_reading(first, following, gate, (clock, owner, &reading), fetch)
-        .await
-        .map(|followed| followed.fetched)
-        .map_err(|unfollowed| unfollowed.stop)
+    let reading = Arc::new(MarkupRefresh(runtime.work.clone()));
+    follow_reading(
+        first,
+        following,
+        gate,
+        ReadingRuntime {
+            clock: runtime.clock,
+            owner: runtime.owner,
+            reading: &reading,
+        },
+        fetch,
+    )
+    .await
+    .map(|followed| followed.fetched)
+    .map_err(|unfollowed| unfollowed.stop)
 }
 
 /// A redirect hop a chain followed, which the Frontier learns an
@@ -420,6 +441,21 @@ fn is_http_redirect(hop: &Hop, fetched: &Fetched, following: &Following) -> bool
         )
 }
 
+/// Runtime handles and markup reader used by [`follow_reading`].
+pub(crate) struct ReadingRuntime<'a, R> {
+    pub(crate) clock: &'a Clock,
+    pub(crate) owner: &'a TaskStarter,
+    pub(crate) reading: &'a Arc<R>,
+}
+
+impl<R> Clone for ReadingRuntime<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for ReadingRuntime<'_, R> {}
+
 /// # Cancel safety
 ///
 /// Those of [`follow`].
@@ -427,7 +463,11 @@ pub(crate) async fn follow_reading<F, Fut, E, R>(
     first: Hop,
     following: &Following,
     gate: &dyn HopGate,
-    (clock, owner, reading): (&Clock, &TaskStarter, &Arc<R>),
+    ReadingRuntime {
+        clock,
+        owner,
+        reading,
+    }: ReadingRuntime<'_, R>,
     mut fetch: F,
 ) -> Result<Followed<R::Read>, Unfollowed>
 where

@@ -198,12 +198,17 @@ fn seed(connection: &Connection, invariants: &Invariants, url: &str, id: &str) -
 
 fn hop(connection: &Connection, invariants: &Invariants, crawl_request: &str, url: &str) -> Hop {
     let get = HttpMethod::get();
+    let parsed = Url::parse(url).unwrap();
     invariants
         .admit_hop(
             connection,
             &every_host(),
             crawl_request,
-            (&Url::parse(url).unwrap(), &get, None),
+            identity::HopRequest {
+                url: &parsed,
+                method: &get,
+                body: None,
+            },
         )
         .unwrap()
 }
@@ -215,11 +220,16 @@ fn reached(
     url: &str,
 ) -> Reached {
     let get = HttpMethod::get();
+    let parsed = Url::parse(url).unwrap();
     VisitedStore::new(connection)
         .hold_reached(
             invariants.unwritten().unwrap(),
             crawl_request,
-            (&Url::parse(url).unwrap(), &get, None),
+            identity::HopRequest {
+                url: &parsed,
+                method: &get,
+                body: None,
+            },
         )
         .unwrap()
 }
@@ -236,12 +246,18 @@ fn a_visit_in_an_uncommitted_batch_makes_a_readers_hop_a_duplicate() {
 
     file.writer.execute_batch("BEGIN").unwrap();
     seed(&file.writer, &invariants, "http://shop.test/a", "1");
+    let hop_url = Url::parse("http://shop.test/a").unwrap();
     let from_the_file_alone = identity::admit_hop(
         &file.reader,
-        (&Scope::default(), None),
+        &Scope::default(),
+        None,
         &every_host(),
         "2",
-        (&Url::parse("http://shop.test/a").unwrap(), &get, None),
+        identity::HopRequest {
+            url: &hop_url,
+            method: &get,
+            body: None,
+        },
     )
     .unwrap();
     let beside_memory = hop(&file.reader, &invariants, "2", "http://shop.test/a");
@@ -321,10 +337,15 @@ fn a_visited_chain_end_is_held_until_its_batch_commits() {
     file.writer.execute_batch("BEGIN").unwrap();
     let store = VisitedStore::new(&file.writer).with_unwritten(invariants.unwritten());
     store.visit_pending(pending).unwrap();
+    let reached_url = Url::parse("http://shop.test/d").unwrap();
     let on_the_writer = store
         .admit_reached(
             "2",
-            (&Url::parse("http://shop.test/d").unwrap(), &get, None),
+            identity::HopRequest {
+                url: &reached_url,
+                method: &get,
+                body: None,
+            },
         )
         .unwrap();
     let before_the_commit = (

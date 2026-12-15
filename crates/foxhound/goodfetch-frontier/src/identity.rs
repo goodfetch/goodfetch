@@ -60,6 +60,17 @@ pub const TABLES: RunStateTables = RunStateTables {
     ],
 };
 
+/// A redirect hop's target URL, HTTP method, and optional request body.
+#[derive(Clone, Copy, Debug)]
+pub struct HopRequest<'a> {
+    /// Target URL of the hop.
+    pub url: &'a Url,
+    /// HTTP method used for the hop.
+    pub method: &'a HttpMethod,
+    /// Optional request body bytes sent with the hop.
+    pub body: Option<&'a [u8]>,
+}
+
 /// Where a redirect hop leads a crawl request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hop {
@@ -502,9 +513,9 @@ impl<'a> VisitedStore<'a> {
         scope: &Scope,
         policy: &Policy,
         crawl_request: &str,
-        hop: (&Url, &HttpMethod, Option<&[u8]>),
+        hop: HopRequest<'_>,
     ) -> rusqlite::Result<Hop> {
-        let (url, method, body) = hop;
+        let HopRequest { url, method, body } = hop;
         let holding = self.unwritten.map(UnwrittenVisits::lock);
         match self.rewrite(scope, policy, url)? {
             Some(SkipReason::OutOfScope) => return Ok(Hop::OutOfScope),
@@ -554,12 +565,8 @@ impl<'a> VisitedStore<'a> {
     /// # Errors
     ///
     /// When the run file cannot be written.
-    pub fn admit_reached(
-        &self,
-        crawl_request: &str,
-        hop: (&Url, &HttpMethod, Option<&[u8]>),
-    ) -> rusqlite::Result<Hop> {
-        let (url, method, body) = hop;
+    pub fn admit_reached(&self, crawl_request: &str, hop: HopRequest<'_>) -> rusqlite::Result<Hop> {
+        let HopRequest { url, method, body } = hop;
         let mut holding = self.unwritten.map(UnwrittenVisits::lock);
         let reached = reached_identities(self.connection, url, method, body)?;
         let found = seen(self.connection, &reached, None, holding.as_ref())?;
@@ -586,9 +593,9 @@ impl<'a> VisitedStore<'a> {
         &self,
         unwritten: &UnwrittenVisits,
         crawl_request: &str,
-        hop: (&Url, &HttpMethod, Option<&[u8]>),
+        hop: HopRequest<'_>,
     ) -> rusqlite::Result<Reached> {
-        let (url, method, body) = hop;
+        let HopRequest { url, method, body } = hop;
         let mut holding = unwritten.lock();
         let reached = reached_identities(self.connection, url, method, body)?;
         if duplicate(
@@ -640,10 +647,11 @@ impl<'a> VisitedStore<'a> {
 #[inline(never)]
 pub(crate) fn admit_hop(
     connection: &Connection,
-    (scope, unwritten): (&Scope, Option<&UnwrittenVisits>),
+    scope: &Scope,
+    unwritten: Option<&UnwrittenVisits>,
     policy: &Policy,
     crawl_request: &str,
-    hop: (&Url, &HttpMethod, Option<&[u8]>),
+    hop: HopRequest<'_>,
 ) -> rusqlite::Result<Hop> {
     VisitedStore::new(connection)
         .with_unwritten(unwritten)

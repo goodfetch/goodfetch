@@ -1481,6 +1481,12 @@ mod tests {
     fn windows_sh_splits_prod_and_test_clippy_for_workspace_and_package_scopes() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        enum ClippyFailure {
+            None,
+            Prod,
+            Tests,
+        }
+
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("xtask crate sits under repository root");
@@ -1526,6 +1532,9 @@ mod tests {
                  if [[ ${{FAIL_PROD_CLIPPY:-0}} == 1 && $1 == clippy && $* != *--tests* ]]; then\n\
                    exit 101\n\
                  fi\n\
+                 if [[ ${{FAIL_TEST_CLIPPY:-0}} == 1 && $1 == clippy && $* == *--tests* ]]; then\n\
+                   exit 102\n\
+                 fi\n\
                  exit 0\n",
                 calls_log.display()
             ),
@@ -1543,30 +1552,37 @@ mod tests {
         fs::create_dir_all(&target_dir).unwrap();
         let relaxed_flags = expected_relaxed_clippy_flags();
 
-        let run_in_container = |args: &[&str], fail_prod: bool| -> (Option<i32>, Vec<String>) {
-            let _ = fs::remove_file(&calls_log);
-            let mut cmd = Process::new("bash");
-            cmd.arg(root.join("ci/windows.sh"))
-                .arg("in-container")
-                .args(args)
-                .current_dir(root)
-                .env("PATH", &path_env)
-                .env("CARGO_TARGET_DIR", &target_dir)
-                .env("GOODFETCH_WINE_SKIPS", "");
-            if fail_prod {
-                cmd.env("FAIL_PROD_CLIPPY", "1");
-            }
-            let out = cmd.output().expect("run ci/windows.sh in-container");
-            let clippy_lines: Vec<String> = fs::read_to_string(&calls_log)
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.starts_with("cargo clippy "))
-                .map(ToOwned::to_owned)
-                .collect();
-            (out.status.code(), clippy_lines)
-        };
+        let run_in_container =
+            |args: &[&str], failure: ClippyFailure| -> (Option<i32>, Vec<String>) {
+                let _ = fs::remove_file(&calls_log);
+                let mut cmd = Process::new("bash");
+                cmd.arg(root.join("ci/windows.sh"))
+                    .arg("in-container")
+                    .args(args)
+                    .current_dir(root)
+                    .env("PATH", &path_env)
+                    .env("CARGO_TARGET_DIR", &target_dir)
+                    .env("GOODFETCH_WINE_SKIPS", "");
+                match failure {
+                    ClippyFailure::None => {}
+                    ClippyFailure::Prod => {
+                        cmd.env("FAIL_PROD_CLIPPY", "1");
+                    }
+                    ClippyFailure::Tests => {
+                        cmd.env("FAIL_TEST_CLIPPY", "1");
+                    }
+                }
+                let out = cmd.output().expect("run ci/windows.sh in-container");
+                let clippy_lines: Vec<String> = fs::read_to_string(&calls_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| line.starts_with("cargo clippy "))
+                    .map(ToOwned::to_owned)
+                    .collect();
+                (out.status.code(), clippy_lines)
+            };
 
-        let (ws_code, ws_clippy) = run_in_container(&[], false);
+        let (ws_code, ws_clippy) = run_in_container(&[], ClippyFailure::None);
         assert_eq!(ws_code, Some(0));
         assert_eq!(
             ws_clippy,
@@ -1578,7 +1594,7 @@ mod tests {
             ]
         );
 
-        let (pkg_code, pkg_clippy) = run_in_container(&["xtask"], false);
+        let (pkg_code, pkg_clippy) = run_in_container(&["xtask"], ClippyFailure::None);
         assert_eq!(pkg_code, Some(0));
         assert_eq!(
             pkg_clippy,
@@ -1590,13 +1606,21 @@ mod tests {
             ]
         );
 
-        let (fail_code, fail_clippy) = run_in_container(&[], true);
+        let (fail_prod_code, fail_prod_clippy) = run_in_container(&[], ClippyFailure::Prod);
         assert_eq!(
-            fail_code,
+            fail_prod_code,
             Some(101),
             "prod clippy failure must remain non-zero even when test clippy passes"
         );
-        assert_eq!(fail_clippy.len(), 2);
+        assert_eq!(fail_prod_clippy.len(), 2);
+
+        let (fail_test_code, fail_test_clippy) = run_in_container(&[], ClippyFailure::Tests);
+        assert_eq!(
+            fail_test_code,
+            Some(102),
+            "test clippy failure must remain non-zero even when prod clippy and nextest pass"
+        );
+        assert_eq!(fail_test_clippy.len(), 2);
     }
 
     #[test]

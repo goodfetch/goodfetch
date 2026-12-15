@@ -5,12 +5,14 @@
 //! Scans non-test production Rust source files under `crates/`,
 //! `goodfetch-bench/`, `proving-ground/`, and `xtask/` (reusing
 //! `crate::rust_source`'s production-path filter, `#[cfg(test)]` skip rules,
-//! and out-of-line test module collector) and flags any function or method
-//! signature whose non-receiver parameter list contains:
+//! and out-of-line test module collector) and flags any free function, inherent
+//! method, or trait method definition (skipping trait `impl` blocks and
+//! `extern` ABI signatures) whose parameter list contains:
 //! - a `>= 3`-element tuple parameter (direct or behind `&`/`&mut`/parens),
 //! - a nested tuple parameter (a tuple parameter containing another non-empty
 //!   tuple), or
-//! - `<= 7` declared parameters whose flattened tuple arity exceeds `7`.
+//! - `<= 7` declared parameters (counting `self` receivers to match
+//!   `clippy::too_many_arguments`) whose flattened tuple arity exceeds `7`.
 //!
 //! Pre-existing offenders on the live tree are tracked in the shrink-only
 //! [`BASELINE_OFFENDERS`] ratchet: any unlisted file, any count increase, or
@@ -51,7 +53,7 @@ const MIN_WIDE_TUPLE_ARITY: usize = 3;
 /// - Any listed file whose finding count decreases (`actual < expected`,
 ///   including `0` or deleted files) emits `tuple-packing-stale-ratchet` so the
 ///   entry must be lowered or removed in the same change.
-const BASELINE_OFFENDERS: [(&str, usize); 70] = [
+const BASELINE_OFFENDERS: [(&str, usize); 73] = [
     ("crates/foxhound/goodfetch-crawl/src/attempt_outcome.rs", 2),
     ("crates/foxhound/goodfetch-crawl/src/crawl_run.rs", 1),
     (
@@ -72,6 +74,7 @@ const BASELINE_OFFENDERS: [(&str, usize); 70] = [
     ),
     ("crates/foxhound/goodfetch-fetch-tier/src/chain.rs", 2),
     ("crates/foxhound/goodfetch-fetch-tier/src/choice.rs", 1),
+    ("crates/foxhound/goodfetch-fetch-tier/src/redundant.rs", 1),
     ("crates/foxhound/goodfetch-fetch-tier/src/tiers.rs", 1),
     (
         "crates/foxhound/goodfetch-fetch-tier/src/tiers/decoding.rs",
@@ -99,6 +102,7 @@ const BASELINE_OFFENDERS: [(&str, usize); 70] = [
     ("crates/goodfetch-engine/src/plugin_kinds.rs", 1),
     ("crates/goodfetch-engine/src/plugin_kinds/run_plugins.rs", 2),
     ("crates/goodfetch-engine/src/plugin_update.rs", 1),
+    ("crates/goodfetch-engine/src/response_cache.rs", 2),
     ("crates/goodfetch-extractor/src/main_content.rs", 1),
     ("crates/goodfetch-page/src/access_mode.rs", 1),
     ("crates/goodfetch-page/src/browser_fetch.rs", 2),
@@ -112,20 +116,24 @@ const BASELINE_OFFENDERS: [(&str, usize); 70] = [
     ("crates/goodfetch-page/src/guard/human.rs", 1),
     ("crates/goodfetch-page/src/hiding.rs", 1),
     ("crates/goodfetch-page/src/input.rs", 1),
-    ("crates/goodfetch-page/src/interception.rs", 4),
+    ("crates/goodfetch-page/src/interception.rs", 5),
+    (
+        "crates/goodfetch-page/src/interception/pipeline/cached.rs",
+        1,
+    ),
     ("crates/goodfetch-page/src/page_children.rs", 1),
     ("crates/goodfetch-page/src/page_value.rs", 1),
-    ("crates/goodfetch-page/src/pages.rs", 4),
+    ("crates/goodfetch-page/src/pages.rs", 5),
     ("crates/goodfetch-page/src/pages/aria_snapshot.rs", 1),
-    ("crates/goodfetch-page/src/pages/challenge_ladder.rs", 3),
+    ("crates/goodfetch-page/src/pages/blocking_off.rs", 1),
+    ("crates/goodfetch-page/src/pages/challenge_ladder.rs", 4),
     ("crates/goodfetch-page/src/pages/clean_up.rs", 1),
-    ("crates/goodfetch-page/src/pages/pause.rs", 2),
-    ("crates/goodfetch-page/src/pages/served_formats.rs", 1),
+    ("crates/goodfetch-page/src/pages/pause.rs", 1),
     ("crates/goodfetch-page/src/placeholders.rs", 1),
     ("crates/goodfetch-page/src/pool.rs", 3),
     ("crates/goodfetch-page/src/pool/rules.rs", 1),
     ("crates/goodfetch-page/src/recovery.rs", 1),
-    ("crates/goodfetch-page/src/sessions.rs", 7),
+    ("crates/goodfetch-page/src/sessions.rs", 8),
     ("crates/goodfetch-page/src/sessions/session_pages.rs", 2),
     ("proving-ground/src/forward_proxy.rs", 1),
     ("proving-ground/src/main.rs", 1),
@@ -296,6 +304,13 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         visit::visit_expr(self, expr);
     }
 
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if item.trait_.is_some() {
+            return;
+        }
+        visit::visit_item_impl(self, item);
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         self.check_signature(&item.sig);
         visit::visit_item_fn(self, item);
@@ -341,6 +356,9 @@ impl ParamTupleAnalysis {
 
 impl Checker<'_> {
     fn check_signature(&mut self, sig: &syn::Signature) {
+        if sig.abi.is_some() {
+            return;
+        }
         let analysis = analyze_signature(sig);
         let reasons = analysis.reasons();
         if reasons.is_empty() {
@@ -362,17 +380,22 @@ impl Checker<'_> {
 fn analyze_signature(sig: &syn::Signature) -> ParamTupleAnalysis {
     let mut analysis = ParamTupleAnalysis::default();
     for input in &sig.inputs {
-        let syn::FnArg::Typed(pat_type) = input else {
-            continue;
-        };
-        analysis.declared_params += 1;
-        analysis.flattened_params += flattened_arity(&pat_type.ty);
-        if let syn::Type::Tuple(tuple) = peel_wrappers(&pat_type.ty) {
-            if tuple.elems.len() >= MIN_WIDE_TUPLE_ARITY {
-                analysis.max_wide_tuple = analysis.max_wide_tuple.max(tuple.elems.len());
+        match input {
+            syn::FnArg::Receiver(_) => {
+                analysis.declared_params += 1;
+                analysis.flattened_params += 1;
             }
-            if tuple_contains_nested_tuple(tuple) {
-                analysis.has_nested_tuple = true;
+            syn::FnArg::Typed(pat_type) => {
+                analysis.declared_params += 1;
+                analysis.flattened_params += flattened_arity(&pat_type.ty);
+                if let syn::Type::Tuple(tuple) = peel_wrappers(&pat_type.ty) {
+                    if tuple.elems.len() >= MIN_WIDE_TUPLE_ARITY {
+                        analysis.max_wide_tuple = analysis.max_wide_tuple.max(tuple.elems.len());
+                    }
+                    if tuple_contains_nested_tuple(tuple) {
+                        analysis.has_nested_tuple = true;
+                    }
+                }
             }
         }
     }
@@ -526,6 +549,133 @@ impl Runner {
             ]
         );
         assert!(findings.iter().all(|f| f.kind == CHECK_KIND));
+    }
+
+    #[test]
+    fn trait_impls_and_extern_abi_fns_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/example/src/lib.rs",
+            r#"
+pub struct S;
+
+impl From<(u32, u32, u32)> for S {
+    fn from(_value: (u32, u32, u32)) -> Self {
+        Self
+    }
+}
+
+pub trait LocalTrait {
+    fn trait_def(&self, packed: (u8, u16, u32));
+}
+
+impl LocalTrait for S {
+    fn trait_def(&self, _packed: (u8, u16, u32)) {}
+}
+
+impl S {
+    pub fn inherent_flagged(&self, packed: (u8, u16, u32)) -> u8 {
+        packed.0
+    }
+
+    pub extern "C" fn extern_method(_packed: (u8, u16, u32)) {}
+}
+
+pub extern "C" fn extern_free(_packed: (u8, u16, u32)) {}
+"#,
+        );
+
+        let findings = check_with_ratchet(dir.path(), &[]).expect("run check");
+        let subjects: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            vec![
+                "crates/example/src/lib.rs:11",
+                "crates/example/src/lib.rs:19",
+            ]
+        );
+        assert!(findings.iter().all(|f| f.kind == CHECK_KIND));
+    }
+
+    #[test]
+    fn self_receiver_counts_toward_declared_and_flattened_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/example/src/lib.rs",
+            r"
+pub struct S;
+impl S {
+    pub fn seven_to_eight(
+        &self,
+        a: (u32, u32),
+        b: u32,
+        c: u32,
+        d: u32,
+        e: u32,
+        f: u32,
+    ) -> u32 {
+        a.0 + b + c + d + e + f
+    }
+
+    pub fn six_to_eight(
+        &mut self,
+        a: (u32, u32),
+        b: (u32, u32),
+        c: u32,
+        d: u32,
+        e: u32,
+    ) -> u32 {
+        a.0 + b.0 + c + d + e
+    }
+
+    pub fn six_to_seven_passes(
+        &self,
+        a: (u32, u32),
+        b: u32,
+        c: u32,
+        d: u32,
+        e: u32,
+    ) -> u32 {
+        a.0 + b + c + d + e
+    }
+
+    pub fn eight_declared_already_caught_by_clippy(
+        &self,
+        a: (u32, u32),
+        b: u32,
+        c: u32,
+        d: u32,
+        e: u32,
+        f: u32,
+        g: u32,
+    ) -> u32 {
+        a.0 + b + c + d + e + f + g
+    }
+}
+",
+        );
+
+        let findings = check_with_ratchet(dir.path(), &[]).expect("run check");
+        let subjects: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            vec![
+                "crates/example/src/lib.rs:4",
+                "crates/example/src/lib.rs:16",
+            ]
+        );
+        assert!(
+            findings[0]
+                .message
+                .contains("7 declared params flatten to 8 (> 7)")
+        );
+        assert!(
+            findings[1]
+                .message
+                .contains("6 declared params flatten to 8 (> 7)")
+        );
     }
 
     #[test]

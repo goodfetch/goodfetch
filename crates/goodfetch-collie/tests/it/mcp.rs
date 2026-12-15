@@ -1700,12 +1700,15 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
 /// Covers: `story:6-13`
 #[test]
 fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
+    use std::collections::BTreeSet;
+
     use goodfetch_protocol::page::{MainContent, PageFormats};
     use goodfetch_test_support::{ProvingGround, browser_cache_in_home};
 
     const SEED: u64 = 613;
 
     let env = TestEnv::new();
+    env.fail_on_processes_from_home();
     browser_cache_in_home(&env).unwrap();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     env.user_configuration(&proving_ground.description().reaching());
@@ -1722,9 +1725,11 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
     rt.block_on(async {
         let mut command = tokio::process::Command::new(COLLIE);
         command
+            .current_dir(env.folder())
             .env_clear()
             .envs(env.env_os())
-            .args(["mcp", "--attached"]);
+            .args(["mcp", "--attached"])
+            .kill_on_drop(true);
 
         let transport = TokioChildProcess::new(command).expect("spawn goodfetch-collie mcp");
         let client = ().serve(transport).await.expect("rmcp initialized");
@@ -1748,6 +1753,27 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
             .expect("page_formats input schema must declare properties");
         assert!(props.contains_key("page_id"), "{props:?}");
         assert!(props.contains_key("formats"), "{props:?}");
+        let formats_props = props
+            .get("formats")
+            .and_then(|schema| schema.get("properties"))
+            .or_else(|| {
+                formats_tool
+                    .input_schema
+                    .get("$defs")
+                    .and_then(|defs| defs.get("FormatsRequest"))
+                    .and_then(|schema| schema.get("properties"))
+            })
+            .and_then(Value::as_object)
+            .expect("page_formats schema must declare FormatsRequest properties");
+        let schema_formats: BTreeSet<&str> = formats_props.keys().map(String::as_str).collect();
+        assert_eq!(
+            schema_formats,
+            BTreeSet::from([
+                "markdown", "html", "text", "links", "images", "media", "tables", "metadata",
+                "contacts",
+            ]),
+            "page_formats schema must expose all nine FormatsRequest formats: {formats_props:?}"
+        );
 
         let call_ok = |result: rmcp::model::CallToolResult, label: &str| -> Value {
             assert_ne!(result.is_error, Some(true), "{label} failed: {result:?}");
@@ -1850,12 +1876,22 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
             "page_formats multi",
         );
         let multi_obj = multi_raw.as_object().expect("PageFormats JSON object");
-        for omitted in ["images", "media", "contacts"] {
-            assert!(
-                !multi_obj.contains_key(omitted),
-                "unrequested format `{omitted}` must be omitted: {multi_raw}"
-            );
-        }
+        let multi_keys: BTreeSet<&str> = multi_obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            multi_keys,
+            BTreeSet::from([
+                "url",
+                "base_url",
+                "main_content",
+                "markdown",
+                "text",
+                "links",
+                "tables",
+                "metadata",
+                "html",
+            ]),
+            "page_formats multi must return only requested formats and omit images/media/contacts: {multi_raw}"
+        );
 
         let multi: PageFormats = serde_json::from_value(multi_raw.clone())
             .expect("page_formats result must deserialize as PageFormats");
@@ -1933,22 +1969,13 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
         let markdown_only_obj = markdown_only_raw
             .as_object()
             .expect("markdown-only JSON object");
-        for omitted in [
-            "main_content",
-            "html",
-            "text",
-            "links",
-            "images",
-            "media",
-            "tables",
-            "metadata",
-            "contacts",
-        ] {
-            assert!(
-                !markdown_only_obj.contains_key(omitted),
-                "unexpected key `{omitted}` in markdown-only response: {markdown_only_raw}"
-            );
-        }
+        let markdown_only_keys: BTreeSet<&str> =
+            markdown_only_obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            markdown_only_keys,
+            BTreeSet::from(["url", "base_url", "markdown"]),
+            "page_formats markdown-only must omit main_content and unrequested formats: {markdown_only_raw}"
+        );
         let markdown_only: PageFormats =
             serde_json::from_value(markdown_only_raw).expect("PageFormats");
         assert!(
@@ -2005,23 +2032,29 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
         let _ = client.cancel().await;
     });
 
-    // Confirm the real Proving ground served both pages.
-    let observations = proving_ground
-        .observations()
-        .expect("proving ground observations");
-    let requests = observations["requests"]
-        .as_array()
-        .expect("requests array in observations");
-    assert!(
-        requests
+    // Confirm the real Proving ground served each page exactly once (zero
+    // re-fetches across repeated `page_formats` calls on the held page).
+    let received = proving_ground
+        .received_requests()
+        .expect("proving ground received requests");
+    let case_targets: Vec<&str> = received
+        .of_the_case()
+        .map(|req| req.target.as_str())
+        .collect();
+    assert_eq!(
+        case_targets
             .iter()
-            .any(|req| req["target"].as_str() == Some("/markdown/mixed/article")),
-        "Proving ground must record /markdown/mixed/article request: {observations}"
+            .filter(|&&target| target == "/markdown/mixed/article")
+            .count(),
+        1,
+        "Proving ground must record /markdown/mixed/article exactly once: {case_targets:?}"
     );
-    assert!(
-        requests
+    assert_eq!(
+        case_targets
             .iter()
-            .any(|req| req["target"].as_str() == Some("/markdown/none/navigation-only")),
-        "Proving ground must record /markdown/none/navigation-only request: {observations}"
+            .filter(|&&target| target == "/markdown/none/navigation-only")
+            .count(),
+        1,
+        "Proving ground must record /markdown/none/navigation-only exactly once: {case_targets:?}"
     );
 }

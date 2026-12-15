@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::sync::{AtomicUsize, Ordering};
 
@@ -132,24 +133,52 @@ impl WriteQueue {
     }
 }
 
-/// Drains [`WriterRx`] to `write_half` in FIFO order until all senders drop or
-/// an I/O error occurs.
-pub(super) async fn run_writer<W: AsyncWrite + Unpin>(mut rx: WriterRx, mut write_half: W) {
-    while let Some(item) = rx.receiver.recv().await {
+/// Drains [`WriterRx`] to `write_half` in FIFO order until `shutdown` fires,
+/// all senders drop, or an I/O error occurs.
+pub(super) async fn run_writer<W: AsyncWrite + Unpin>(
+    mut rx: WriterRx,
+    mut write_half: W,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let item = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            maybe = rx.receiver.recv() => match maybe {
+                Some(item) => item,
+                None => break,
+            },
+        };
         let bytes = match &item {
             WriteItem::Call(frame) => frame.as_bytes(),
             WriteItem::Control(bytes) => bytes.as_slice(),
         };
-        if let Err(error) = write_half.write_all(bytes).await {
-            tracing::debug!(%error, "engine write failed");
-            return;
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = write_half.write_all(bytes) => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "engine write failed");
+                    return;
+                }
+            }
         }
-        if let Err(error) = write_half.flush().await {
-            tracing::debug!(%error, "engine flush failed");
-            return;
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = write_half.flush() => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "engine flush failed");
+                    return;
+                }
+            }
         }
         // `item` drops here, releasing `Frame` bytes from `Unwritten`.
         drop(item);
     }
-    let _ = write_half.shutdown().await;
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        _ = write_half.shutdown() => {}
+    }
 }

@@ -21,6 +21,7 @@ use goodfetch_protocol::settings::SettingLimit;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::time::{DelayQueue, delay_queue};
 
@@ -69,6 +70,7 @@ pub(super) struct Actor {
     admission: Arc<Admission>,
     wake_rx: mpsc::Receiver<()>,
     tasks: TaskTracker,
+    shutdown: CancellationToken,
     in_flight: InFlightCap,
     timeouts: BTreeMap<String, SettingLimit>,
     queued: BTreeMap<i64, QueuedCall>,
@@ -84,12 +86,14 @@ impl Actor {
         admission: Arc<Admission>,
         wake_rx: mpsc::Receiver<()>,
         tasks: TaskTracker,
+        shutdown: CancellationToken,
     ) -> Self {
         Self {
             config,
             admission,
             wake_rx,
             tasks,
+            shutdown,
             in_flight: InFlightCap::Uncapped,
             timeouts: BTreeMap::new(),
             queued: BTreeMap::new(),
@@ -147,8 +151,11 @@ impl Actor {
             .collect();
 
         let (writes, writer_rx) = write_queue::channel();
-        self.tasks
-            .spawn(write_queue::run_writer(writer_rx, write_half));
+        self.tasks.spawn(write_queue::run_writer(
+            writer_rx,
+            write_half,
+            self.shutdown.clone(),
+        ));
 
         let _ = hello_tx.send(Ok(hello));
 
@@ -177,7 +184,11 @@ impl Actor {
                                 continue;
                             }
                             match serde_json::from_str::<Message>(&text) {
-                                Ok(message) => self.handle_message(message, &writes),
+                                Ok(message) => {
+                                    if !self.handle_message(message, &writes) {
+                                        break;
+                                    }
+                                }
                                 Err(error) => {
                                     tracing::warn!(%error, "ignoring non-JSON-RPC line from engine");
                                 }
@@ -198,6 +209,7 @@ impl Actor {
         }
 
         self.fail_all_remaining("The engine connection closed.");
+        self.shutdown.cancel();
         drop(writes);
     }
 
@@ -235,6 +247,9 @@ impl Actor {
                         && queued.delay_key.is_none()
                         && let Some(active_deadline) = queued.deadline.as_ref()
                     {
+                        if self.deadlines.is_empty() {
+                            self.deadlines = DelayQueue::new();
+                        }
                         let key = self.deadlines.insert_at(id, active_deadline.expires_at);
                         queued.delay_key = Some(key);
                     }
@@ -295,6 +310,16 @@ impl Actor {
             let Some((&id, front)) = self.queued.first_key_value() else {
                 return true;
             };
+            if front.reply.is_closed() {
+                if let Some((_, mut cancelled)) = self.queued.pop_first() {
+                    if let Some(key) = cancelled.delay_key.take() {
+                        let _ = self.deadlines.try_remove(&key);
+                    }
+                    // Withdraw unsent: drop Frame + Permit + progress, send NO $/cancel.
+                    drop(cancelled);
+                }
+                continue;
+            }
             let current = now();
             let expired_limit = front
                 .deadline
@@ -340,57 +365,70 @@ impl Actor {
             if let Some(key) = queued.delay_key.take() {
                 let _ = self.deadlines.try_remove(&key);
             }
-            if let Some(deadline) = queued.deadline.as_ref()
-                && let Err(err) = deadline.prepare_first_dispatch(&mut queued.frame, current)
-            {
-                let reply = queued.reply;
-                drop(queued.frame);
-                drop(queued.permit);
-                drop(queued.progress);
-                let _ = reply.send(Err(err));
-                continue;
-            }
-            if writes.send_frame(queued.frame).is_err() {
-                let reply = queued.reply;
-                drop(queued.permit);
-                drop(queued.progress);
-                let _ = reply.send(Err(connection_closed_error(
-                    "The engine connection closed before dispatching the call.",
-                )));
+            if !self.dispatch_queued(id, queued, current, writes) {
                 return false;
             }
-            self.in_flight.occupy(id);
-            let sequence_state = if let Some(spec) = queued.sequence {
-                let credit = serde_json::to_value(CreditParams {
-                    id: RequestId::Number(id),
-                    credits: SEQUENCE_CREDITS,
-                })
-                .expect("invariant: CreditParams serializes");
-                if let Ok(line) = encode_notification(CREDIT, credit) {
-                    let _ = writes.send_control(line);
-                }
-                Some(SequenceState {
-                    item_method: spec.item_method,
-                    max_items: spec.max_items,
-                    items: Vec::new(),
-                    truncated: false,
-                })
-            } else {
-                None
-            };
-            self.active.insert(
-                id,
-                ActiveCall {
-                    reply: queued.reply,
-                    run_id: queued.run_id,
-                    progress: queued.progress,
-                    sequence: sequence_state,
-                    seq: 0,
-                    cancellable: queued.cancellable,
-                    permit: queued.permit,
-                },
-            );
         }
+    }
+
+    fn dispatch_queued(
+        &mut self,
+        id: i64,
+        mut queued: QueuedCall,
+        current: tokio::time::Instant,
+        writes: &WriteQueue,
+    ) -> bool {
+        if let Some(deadline) = queued.deadline.as_ref()
+            && let Err(err) = deadline.prepare_first_dispatch(&mut queued.frame, current)
+        {
+            let reply = queued.reply;
+            drop(queued.frame);
+            drop(queued.permit);
+            drop(queued.progress);
+            let _ = reply.send(Err(err));
+            return true;
+        }
+        if writes.send_frame(queued.frame).is_err() {
+            let reply = queued.reply;
+            drop(queued.permit);
+            drop(queued.progress);
+            let _ = reply.send(Err(connection_closed_error(
+                "The engine connection closed before dispatching the call.",
+            )));
+            return false;
+        }
+        self.in_flight.occupy(id);
+        let sequence_state = if let Some(spec) = queued.sequence {
+            let credit = serde_json::to_value(CreditParams {
+                id: RequestId::Number(id),
+                credits: SEQUENCE_CREDITS,
+            })
+            .expect("invariant: CreditParams serializes");
+            if let Ok(line) = encode_notification(CREDIT, credit) {
+                let _ = writes.send_control(line);
+            }
+            Some(SequenceState {
+                item_method: spec.item_method,
+                max_items: spec.max_items,
+                items: Vec::new(),
+                truncated: false,
+            })
+        } else {
+            None
+        };
+        self.active.insert(
+            id,
+            ActiveCall {
+                reply: queued.reply,
+                run_id: queued.run_id,
+                progress: queued.progress,
+                sequence: sequence_state,
+                seq: 0,
+                cancellable: queued.cancellable,
+                permit: queued.permit,
+            },
+        );
+        true
     }
 
     fn open_subscription(&mut self, writes: &WriteQueue) -> bool {
@@ -440,15 +478,14 @@ impl Actor {
         }
     }
 
-    fn handle_message(&mut self, message: Message, writes: &WriteQueue) {
+    fn handle_message(&mut self, message: Message, writes: &WriteQueue) -> bool {
         match message {
             Message::Response(response) => {
                 if let RequestId::Number(id) = response.id {
                     if self.subscription_id == Some(id) {
                         self.subscription_id = None;
                         self.in_flight.release(id);
-                        let _ = self.drain_queue(writes);
-                        return;
+                        return self.drain_queue(writes);
                     }
                     let released = self.in_flight.release(id);
                     if let Some(active) = self.active.remove(&id) {
@@ -466,7 +503,7 @@ impl Actor {
                         }));
                     }
                     if released || !self.queued.is_empty() {
-                        let _ = self.drain_queue(writes);
+                        return self.drain_queue(writes);
                     }
                 }
             }
@@ -476,8 +513,7 @@ impl Actor {
                         self.subscription_id = None;
                         self.in_flight.release(id);
                         tracing::debug!(code = %failure.error.data.code, "events.subscribe ended");
-                        let _ = self.drain_queue(writes);
-                        return;
+                        return self.drain_queue(writes);
                     }
                     let released = self.in_flight.release(id);
                     if let Some(active) = self.active.remove(&id) {
@@ -487,7 +523,7 @@ impl Actor {
                         let _ = reply.send(Err(failure.error));
                     }
                     if released || !self.queued.is_empty() {
-                        let _ = self.drain_queue(writes);
+                        return self.drain_queue(writes);
                     }
                 }
             }
@@ -498,6 +534,7 @@ impl Actor {
                 tracing::debug!("ignoring unexpected server-initiated request from engine");
             }
         }
+        true
     }
 
     fn handle_notification(&mut self, notification: Notification, writes: &WriteQueue) {

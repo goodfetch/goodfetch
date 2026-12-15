@@ -1750,3 +1750,430 @@ fn reconnect_observes_new_connection_cap() {
         tasks.wait().await;
     });
 }
+
+#[test]
+fn large_queued_timeouts_skip_local_delay_queue_and_pass_through_untouched() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            vec![json!({
+                "key": "timeout.navigation",
+                "value": 100_000_000_000_u64,
+                "layer": "project_configuration"
+            })],
+        )
+        .await;
+
+        let mut holder = harness.spawn_tool("run_report", &json!({ "run_id": "hold-large" }));
+        let holder_req = harness.engine.read_request().await;
+
+        // Enqueue `u64::MAX`, `100_000_000_000` (above DelayQueue's 2^36-1 ms wheel),
+        // and an omitted timeout resolving to `100_000_000_000` from `hello.timeouts`.
+        let mut max_call = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/max", Some(json!(u64::MAX))),
+        );
+        pump(8).await;
+        let mut wheel_over_call = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args(
+                "p1",
+                "https://example.com/100b",
+                Some(json!(100_000_000_000_u64)),
+            ),
+        );
+        pump(8).await;
+        let mut hello_large_call = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/hello-100b", None),
+        );
+        pump(16).await;
+
+        // Advancing the paused clock must neither panic DelayQueue nor expire them locally.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        pump(16).await;
+        assert!(!max_call.is_finished());
+        assert!(!wheel_over_call.is_finished());
+        assert!(!hello_large_call.is_finished());
+        harness
+            .engine
+            .assert_no_message("queued large-timeout calls wait behind holder")
+            .await;
+
+        harness.engine.reply_ok(&holder_req.id, json!({})).await;
+        let _ = await_handle(&mut holder, "holder").await;
+
+        let max_req = harness.engine.read_request().await;
+        assert_eq!(max_req.method, "page.goto");
+        assert_eq!(max_req.params.unwrap()["timeout"], json!(u64::MAX));
+        harness.engine.reply_ok(&max_req.id, json!({})).await;
+        let max_out = await_handle(&mut max_call, "u64::MAX timeout call").await;
+        assert_ne!(max_out.is_error, Some(true));
+
+        let wheel_req = harness.engine.read_request().await;
+        assert_eq!(wheel_req.method, "page.goto");
+        assert_eq!(
+            wheel_req.params.unwrap()["timeout"],
+            json!(100_000_000_000_u64)
+        );
+        harness.engine.reply_ok(&wheel_req.id, json!({})).await;
+        let wheel_out = await_handle(&mut wheel_over_call, "100_000_000_000 timeout call").await;
+        assert_ne!(wheel_out.is_error, Some(true));
+
+        let hello_req = harness.engine.read_request().await;
+        assert_eq!(hello_req.method, "page.goto");
+        assert!(hello_req.params.unwrap().get("timeout").is_none());
+        harness.engine.reply_ok(&hello_req.id, json!({})).await;
+        let hello_out = await_handle(&mut hello_large_call, "hello large timeout call").await;
+        assert_ne!(hello_out.is_error, Some(true));
+
+        harness.shutdown().await;
+    });
+}
+
+async fn connect_direct_link(
+    tasks: &TaskTracker,
+    buf_size: usize,
+    bounds: EngineLinkBounds,
+    max_calls_in_flight: Option<u64>,
+) -> (EngineLink, FakeEngine) {
+    let (mcp_io, engine_io) = tokio::io::duplex(buf_size);
+    let mut engine = FakeEngine::new(engine_io);
+    let config = EngineLinkConfig {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.1.0").expect("valid version"),
+        token: None,
+        live_view_base_url: None,
+    };
+    let mut conn = tasks.spawn(EngineLink::connect_with_bounds(mcp_io, config, bounds));
+    let hello = engine.read_request().await;
+    engine
+        .reply_hello(&hello.id, Product::Collie, max_calls_in_flight, Vec::new())
+        .await;
+    let (link, _) = await_handle(&mut conn, "direct link connect")
+        .await
+        .expect("connected");
+    (link, engine)
+}
+
+fn spawn_direct_call(
+    tasks: &TaskTracker,
+    link: &EngineLink,
+    method: &'static str,
+    args: &Value,
+    meta: CallMeta,
+) -> JoinHandle<Result<Value, goodfetch_protocol::jsonrpc::ErrorObject>> {
+    let link = link.clone();
+    let map = args.as_object().cloned().expect("args must be JSON object");
+    tasks.spawn(async move {
+        link.call(
+            method,
+            map,
+            TraceContext::default(),
+            None,
+            meta,
+            CancellationToken::new(),
+        )
+        .await
+    })
+}
+
+async fn assert_queued_bytes_overloaded(link: &EngineLink, run_id: &str, expected_bound: u64) {
+    let err = link
+        .call(
+            "run.report",
+            json!({ "run_id": run_id })
+                .as_object()
+                .cloned()
+                .expect("JSON object"),
+            TraceContext::default(),
+            None,
+            CallMeta::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("must immediately reject with connection_overloaded while writer stalled");
+    assert_eq!(err.data.code, "connection_overloaded");
+    assert_eq!(err.data.details["bound"], "queued_write_bytes");
+    assert_eq!(err.data.details["value"], expected_bound);
+}
+
+#[test]
+fn stalled_small_pipe_enforces_overload_unblocks_actor_and_closes_cleanly() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let bounds = EngineLinkBounds {
+            max_pending_calls: None,
+            max_queued_write_bytes: Some(500),
+        };
+        let nav_meta = CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        };
+        // Small 256-byte pipe so a >256-byte frame stalls `run_writer` in `write_all`.
+        let (link, mut engine) = connect_direct_link(&tasks, 256, bounds, Some(2)).await;
+
+        // Part A: oversized-when-empty (> 500-byte bound AND > 256-byte pipe) is admitted
+        // while `unwritten == 0`, stalls the writer, and immediately overloads follow-ups.
+        let oversized_url = format!("https://example.com/{}", "a".repeat(520));
+        let mut oversized = spawn_direct_call(
+            &tasks,
+            &link,
+            "page.goto",
+            &page_goto_args("p1", &oversized_url, None),
+            nav_meta,
+        );
+        pump(16).await;
+        assert_queued_bytes_overloaded(&link, "over-while-stalled", 500).await;
+
+        let oversized_req = engine.read_request().await;
+        engine
+            .reply_ok(&oversized_req.id, json!({ "oversized": true }))
+            .await;
+        let out = await_handle(&mut oversized, "oversized-when-empty")
+            .await
+            .expect("oversized call succeeded");
+        assert_eq!(out["oversized"], true);
+
+        // Part B: call0 in-flight + call1 (~330 B > 256 B pipe, < 500 B bound) stalls writer.
+        let mut call0 = spawn_direct_call(
+            &tasks,
+            &link,
+            "run.report",
+            &json!({ "run_id": "r0" }),
+            CallMeta::default(),
+        );
+        let req0 = engine.read_request().await;
+
+        let stall_url = format!("https://example.com/{}", "s".repeat(260));
+        let mut call1 = spawn_direct_call(
+            &tasks,
+            &link,
+            "page.goto",
+            &page_goto_args("p1", &stall_url, None),
+            nav_meta,
+        );
+        pump(16).await;
+
+        // Call 2 (~115 B -> ~445 <= 500) queues behind cap 2 with a 500 ms timer.
+        let mut call2 = spawn_direct_call(
+            &tasks,
+            &link,
+            "page.goto",
+            &page_goto_args("p1", "https://x.test", Some(json!(500))),
+            nav_meta,
+        );
+        pump(16).await;
+
+        // Call 3 pushes unwritten bytes past 500 -> immediate `connection_overloaded`.
+        assert_queued_bytes_overloaded(
+            &link,
+            "overflow-payload-past-500-bytes-xxxxxxxxxxxxxxxxxxxx",
+            500,
+        )
+        .await;
+
+        // While writer stays stalled, actor timer expires call2 and inbound reply completes call0.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let call2_err = await_handle(&mut call2, "queued timer while writer stalled")
+            .await
+            .expect_err("call2 must expire while writer is stalled");
+        assert_eq!(call2_err.data.code, "deadline_exceeded");
+        assert_eq!(call2_err.data.details["waited_for"], "calls_in_flight");
+
+        engine.reply_ok(&req0.id, json!({ "alive": true })).await;
+        let call0_out = await_handle(&mut call0, "actor read while writer stalled")
+            .await
+            .expect("call0 reply must not be blocked by stalled writer");
+        assert_eq!(call0_out["alive"], true);
+
+        // Engine never drains call1: `EngineLink::close()` must cancel writer and return cleanly.
+        let link_close = link.clone();
+        let mut close_handle = tasks.spawn(async move { link_close.close().await });
+        await_handle(&mut close_handle, "EngineLink::close on stalled pipe").await;
+        let call1_err = await_handle(&mut call1, "stalled call1 after close")
+            .await
+            .expect_err("stalled call1 fails with connection_lost on close");
+        assert_eq!(call1_err.data.code, "connection_lost");
+
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn queued_cancel_race_skips_closed_reply_before_dispatch() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let nav_meta = CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        };
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 64 * 1024, EngineLinkBounds::default(), Some(1)).await;
+
+        // Exercise both future-drop and token-cancel in the same synchronous turn as the
+        // prior reply so `lines.next_line()` can win `select!` ahead of `wake_rx.recv()`.
+        for round in 0..32_u32 {
+            let mut holder = spawn_direct_call(
+                &tasks,
+                &link,
+                "run.report",
+                &json!({ "run_id": format!("hold-{round}") }),
+                CallMeta::default(),
+            );
+            let holder_req = engine.read_request().await;
+
+            let cancel2 = CancellationToken::new();
+            let mut cancelled_fut = Box::pin(
+                link.call(
+                    "page.goto",
+                    page_goto_args("p1", "https://example.com/race", Some(json!(5000)))
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    cancel2.clone(),
+                ),
+            );
+            assert!(poll_once(&mut cancelled_fut).await.is_none());
+            pump(16).await;
+
+            let mut survivor = spawn_direct_call(
+                &tasks,
+                &link,
+                "run.report",
+                &json!({ "run_id": format!("survivor-{round}") }),
+                CallMeta::default(),
+            );
+            pump(16).await;
+
+            if round % 2 == 0 {
+                drop(cancelled_fut);
+            } else {
+                cancel2.cancel();
+                let err = poll_once(&mut cancelled_fut)
+                    .await
+                    .expect("cancelled call2 resolves immediately")
+                    .expect_err("cancelled call2 returns Err");
+                assert_eq!(err.data.code, "call_cancelled");
+                drop(cancelled_fut);
+            }
+            engine
+                .reply_ok(&holder_req.id, json!({ "round": round }))
+                .await;
+
+            let next_req = engine.read_request().await;
+            assert_eq!(
+                next_req.method, "run.report",
+                "round {round}: cancelled queued call must be skipped before dispatch"
+            );
+            assert_eq!(
+                next_req.params.unwrap()["run_id"],
+                format!("survivor-{round}")
+            );
+
+            engine
+                .reply_ok(&next_req.id, json!({ "survivor": round }))
+                .await;
+            let _ = await_handle(&mut holder, "holder")
+                .await
+                .expect("holder ok");
+            let surv_out = await_handle(&mut survivor, "survivor")
+                .await
+                .expect("survivor ok");
+            assert_eq!(surv_out["survivor"], round);
+        }
+
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn queued_cancel_race_skips_progress_call_before_events_subscribe() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 64 * 1024, EngineLinkBounds::default(), Some(2)).await;
+
+        let mut h1 = spawn_direct_call(
+            &tasks,
+            &link,
+            "run.report",
+            &json!({ "run_id": "h1" }),
+            CallMeta::default(),
+        );
+        let h1_req = engine.read_request().await;
+        let mut h2 = spawn_direct_call(
+            &tasks,
+            &link,
+            "run.report",
+            &json!({ "run_id": "h2" }),
+            CallMeta::default(),
+        );
+        let h2_req = engine.read_request().await;
+
+        let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(4);
+        let mut cancelled_prog_fut = Box::pin(
+            link.call(
+                "page.goto",
+                page_goto_args("p1", "https://example.com/prog-cancel", None)
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                TraceContext::default(),
+                Some(prog_tx),
+                CallMeta {
+                    cancellable: true,
+                    timeout_setting: Some("timeout.navigation"),
+                },
+                CancellationToken::new(),
+            ),
+        );
+        assert!(poll_once(&mut cancelled_prog_fut).await.is_none());
+        pump(16).await;
+
+        let mut next_call = spawn_direct_call(
+            &tasks,
+            &link,
+            "run.report",
+            &json!({ "run_id": "after-prog-cancel" }),
+            CallMeta::default(),
+        );
+        pump(16).await;
+
+        drop(cancelled_prog_fut);
+        engine.reply_ok(&h1_req.id, json!({})).await;
+
+        let dispatched = engine.read_request().await;
+        assert_eq!(
+            dispatched.method, "run.report",
+            "cancelled queued call must not trigger events.subscribe or dispatch"
+        );
+        engine.reply_ok(&dispatched.id, json!({})).await;
+        engine.reply_ok(&h2_req.id, json!({})).await;
+        let _ = await_handle(&mut h1, "h1").await.expect("h1 ok");
+        let _ = await_handle(&mut h2, "h2").await.expect("h2 ok");
+        let _ = await_handle(&mut next_call, "next_call")
+            .await
+            .expect("next_call ok");
+
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}

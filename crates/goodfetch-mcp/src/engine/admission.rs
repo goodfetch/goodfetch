@@ -181,6 +181,23 @@ impl ExplicitTimeout {
     }
 }
 
+/// Upper bound on local queue-wait timers in milliseconds.
+///
+/// Stays well below `tokio_util::time::DelayQueue`'s maximum wheel horizon
+/// (`(1 << 36) - 1` ms, ~2.17 years) so huge caller or `hello.timeouts` values
+/// never overflow `Instant` or panic the timer wheel; larger timeouts stay
+/// untimed locally and pass through untouched to the engine.
+const MAX_LOCAL_DEADLINE_MS: u64 = 1 << 35;
+
+/// Computes a bounded local queue-wait expiry instant, returning `None` when
+/// `ms` exceeds [`MAX_LOCAL_DEADLINE_MS`] or overflows [`Instant`].
+fn resolve_expires_at(started_at: Instant, ms: u64) -> Option<Instant> {
+    if ms > MAX_LOCAL_DEADLINE_MS {
+        return None;
+    }
+    started_at.checked_add(Duration::from_millis(ms))
+}
+
 /// Active queue-wait deadline for one queued call.
 #[derive(Clone, Debug)]
 pub(super) struct ActiveDeadline {
@@ -202,7 +219,9 @@ impl ActiveDeadline {
     /// parsed explicit timeout argument, and the engine's `hello.timeouts`.
     ///
     /// Run-lifetime openers (`meta.timeout_setting == None`) never receive a
-    /// queue deadline or wire-timeout rewrite (ADR 0080).
+    /// queue deadline or wire-timeout rewrite (ADR 0080). Timeouts beyond
+    /// [`MAX_LOCAL_DEADLINE_MS`] or overflowing [`Instant`] are also treated as
+    /// untimed locally so `DelayQueue` never panics.
     pub(super) fn resolve(
         meta: CallMeta,
         explicit: ExplicitTimeout,
@@ -212,7 +231,7 @@ impl ActiveDeadline {
         let setting_key = meta.timeout_setting?;
         match explicit {
             ExplicitTimeout::Positive(ms) => {
-                let after = Duration::from_millis(ms);
+                let expires_at = resolve_expires_at(started_at, ms)?;
                 Some(Self {
                     limit: SettingLimit {
                         key: setting_key.to_owned(),
@@ -223,20 +242,20 @@ impl ActiveDeadline {
                     orig_ms: ms,
                     own: true,
                     started_at,
-                    expires_at: started_at + after,
+                    expires_at,
                 })
             }
             ExplicitTimeout::PassThrough => None,
             ExplicitTimeout::Missing => {
                 let setting = hello_timeouts.get(setting_key)?;
                 let ms = setting.value.as_u64().filter(|&v| v >= 1)?;
-                let after = Duration::from_millis(ms);
+                let expires_at = resolve_expires_at(started_at, ms)?;
                 Some(Self {
                     limit: setting.clone(),
                     orig_ms: ms,
                     own: false,
                     started_at,
-                    expires_at: started_at + after,
+                    expires_at,
                 })
             }
         }
@@ -540,11 +559,19 @@ impl Admission {
 
     /// Signals the actor to close and refuses further submissions.
     pub(super) fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        state.inbox.push_back(ActorEvent::Close);
-        drop(state);
-        let _ = self.wake.try_send(());
+        let should_wake = {
+            let mut state = self.state.lock();
+            if state.closed {
+                false
+            } else {
+                state.closed = true;
+                state.inbox.push_back(ActorEvent::Close);
+                true
+            }
+        };
+        if should_wake {
+            let _ = self.wake.try_send(());
+        }
     }
 
     /// Moves all pending events out of the shared inbox into `out`.

@@ -52,9 +52,9 @@ use crate::delivery::{
     validate_before_request_headers,
 };
 use crate::run_handler::{
-    EphemeralHandOver, EphemeralSetup, PageGuard, SYNTHETIC_LEASE_EPOCH, StartedEphemeral,
-    build_ephemeral_hand_over, decode_saved_response, handle_ask, open_handler_replay,
-    prepare_ephemeral_setup, start_ephemeral_run,
+    EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, SYNTHETIC_LEASE_EPOCH,
+    StartedEphemeral, build_ephemeral_hand_over, decode_saved_response, handle_ask,
+    open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -182,22 +182,23 @@ async fn run_hook(
         run,
         run_guard,
         mut opened,
-    } = start_ephemeral_run(
-        &context,
-        &crawls,
-        &settings,
-        &params.labels,
-        &datasets,
-        &invariants,
-        &request_id,
-        &params.url,
-        &parsed_url,
-        &params.label,
-        (attempt_num, depth),
-        &empty_effects,
+    } = start_ephemeral_run(EphemeralRunArgs {
+        context: &context,
+        crawls: &crawls,
+        settings: &settings,
+        labels: &params.labels,
+        datasets: &datasets,
+        invariants: &invariants,
+        request_id: &request_id,
+        url: &params.url,
+        parsed_url: &parsed_url,
+        label: &params.label,
+        attempt_num,
+        depth,
+        effects: &empty_effects,
         attached_replay,
-        "crawl.run_hook",
-    )
+        operation: "crawl.run_hook",
+    })
     .await?;
 
     let hook_deadline = hook_deadline_for(&params.label, &label_settings, settings.resolved());

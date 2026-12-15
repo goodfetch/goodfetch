@@ -879,7 +879,8 @@ impl Engine {
             SettingsFiles::of(&dependencies.home, &self.identity().product_version),
             self.identity().product,
             owner,
-            (dependencies.keychain.clone(), sandbox_probe.clone()),
+            dependencies.keychain.clone(),
+            sandbox_probe.clone(),
             self.metrics.counted_work().clone(),
         );
         let governor = self.governor(&settings, dependencies.clock, owner, &events);
@@ -1500,7 +1501,8 @@ fn host_settings(
     files: SettingsFiles,
     product: goodfetch_protocol::catalog::Product,
     owner: &TaskOwner,
-    (keychain, probe): (Keychain, SandboxProbe),
+    keychain: Keychain,
+    probe: SandboxProbe,
     work: CountedWork,
 ) -> Settings {
     let probing = Arc::new(owner.part("sandbox probe"));

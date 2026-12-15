@@ -239,11 +239,7 @@ pub(crate) struct StartedEphemeral {
     pub(crate) opened: Opened,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "initializes synthetic ephemeral Run database state"
-)]
-fn build_ephemeral_initializer(
+struct EphemeralInitializerArgs {
     labels: BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
     datasets: Datasets,
     invariants: Invariants,
@@ -251,10 +247,28 @@ fn build_ephemeral_initializer(
     url: String,
     parsed_url: Url,
     label: String,
-    (attempt_num, depth): (u32, u32),
+    attempt_num: u32,
+    depth: u32,
     effects: BTreeMap<String, PriorEffectAnswer>,
     now: SystemTime,
+}
+
+fn build_ephemeral_initializer(
+    args: EphemeralInitializerArgs,
 ) -> goodfetch_engine::runs::Initialize {
+    let EphemeralInitializerArgs {
+        labels,
+        datasets,
+        invariants,
+        request_id,
+        url,
+        parsed_url,
+        label,
+        attempt_num,
+        depth,
+        effects,
+        now,
+    } = args;
     Box::new(move |connection| {
         invariants.record(connection)?;
         Scope::widen(connection, &parsed_url)?;
@@ -276,44 +290,63 @@ fn build_ephemeral_initializer(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared ephemeral Run launcher for crawl.run_handler and crawl.run_hook"
-)]
+pub(crate) struct EphemeralRunArgs<'a> {
+    pub(crate) context: &'a CallContext,
+    pub(crate) crawls: &'a Crawls,
+    pub(crate) settings: &'a RunSettings,
+    pub(crate) labels: &'a BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    pub(crate) datasets: &'a Datasets,
+    pub(crate) invariants: &'a Invariants,
+    pub(crate) request_id: &'a str,
+    pub(crate) url: &'a str,
+    pub(crate) parsed_url: &'a Url,
+    pub(crate) label: &'a str,
+    pub(crate) attempt_num: u32,
+    pub(crate) depth: u32,
+    pub(crate) effects: &'a BTreeMap<String, PriorEffectAnswer>,
+    pub(crate) attached_replay: Replayed,
+    pub(crate) operation: &'a str,
+}
+
 pub(crate) async fn start_ephemeral_run(
-    context: &CallContext,
-    crawls: &Crawls,
-    settings: &RunSettings,
-    labels: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
-    datasets: &Datasets,
-    invariants: &Invariants,
-    request_id: &str,
-    url: &str,
-    parsed_url: &Url,
-    label: &str,
-    (attempt_num, depth): (u32, u32),
-    effects: &BTreeMap<String, PriorEffectAnswer>,
-    attached_replay: Replayed,
-    operation: &str,
+    args: EphemeralRunArgs<'_>,
 ) -> Result<StartedEphemeral, CallError> {
+    let EphemeralRunArgs {
+        context,
+        crawls,
+        settings,
+        labels,
+        datasets,
+        invariants,
+        request_id,
+        url,
+        parsed_url,
+        label,
+        attempt_num,
+        depth,
+        effects,
+        attached_replay,
+        operation,
+    } = args;
     let request_ref = CrawlRequestRef {
         id: request_id.to_owned(),
         url: url.to_owned(),
         label: label.to_owned(),
     };
     let egress = crawl_domain_policy(settings.resolved(), true)?;
-    let initialize = build_ephemeral_initializer(
-        labels.clone(),
-        datasets.clone(),
-        invariants.clone(),
-        request_id.to_owned(),
-        url.to_owned(),
-        parsed_url.clone(),
-        label.to_owned(),
-        (attempt_num, depth),
-        effects.clone(),
-        context.engine().clock().wall(),
-    );
+    let initialize = build_ephemeral_initializer(EphemeralInitializerArgs {
+        labels: labels.clone(),
+        datasets: datasets.clone(),
+        invariants: invariants.clone(),
+        request_id: request_id.to_owned(),
+        url: url.to_owned(),
+        parsed_url: parsed_url.clone(),
+        label: label.to_owned(),
+        attempt_num,
+        depth,
+        effects: effects.clone(),
+        now: context.engine().clock().wall(),
+    });
 
     let started = context
         .runs()
@@ -418,7 +451,8 @@ pub(crate) async fn build_ephemeral_hand_over(
         run,
         settings.resolved(),
         Some(&http_tier),
-        (&opened.egress, Arc::new(opened.asking.clone())),
+        &opened.egress,
+        Arc::new(opened.asking.clone()),
     )
     .await;
     let run_encoding = settings.resolved().get::<Option<&str>>(&FETCH_ENCODING);
@@ -603,22 +637,23 @@ async fn run_handler(
         run,
         run_guard,
         mut opened,
-    } = start_ephemeral_run(
-        &context,
-        &crawls,
-        &settings,
-        &params.labels,
-        &datasets,
-        &invariants,
-        &request_id,
-        &params.url,
-        &parsed_url,
-        &params.label,
-        (attempt_num, depth),
-        &params.effects,
+    } = start_ephemeral_run(EphemeralRunArgs {
+        context: &context,
+        crawls: &crawls,
+        settings: &settings,
+        labels: &params.labels,
+        datasets: &datasets,
+        invariants: &invariants,
+        request_id: &request_id,
+        url: &params.url,
+        parsed_url: &parsed_url,
+        label: &params.label,
+        attempt_num,
+        depth,
+        effects: &params.effects,
         attached_replay,
-        "crawl.run_handler",
-    )
+        operation: "crawl.run_handler",
+    })
     .await?;
     send_window.record_effects().await;
 

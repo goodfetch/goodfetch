@@ -211,16 +211,17 @@ impl CrawlRuntime {
     ) -> Result<RunStarted, CallError> {
         let future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<CrawlStarted, CallError>> + Send>,
-        > = Box::pin(start_with_options(
+        > = Box::pin(start_with_options(StartArgs {
             params,
-            Some(initial_seeds),
-            Some(options),
+            override_seeds: Some(initial_seeds),
+            partition_options: Some(options),
             context,
-            self.crawls.clone(),
-            (self.tiers.clone(), self.sinks),
-            self.redeclared.clone(),
-            self.pages.clone(),
-        ));
+            crawls: self.crawls.clone(),
+            tiers: self.tiers.clone(),
+            sinks: self.sinks,
+            redeclared: self.redeclared.clone(),
+            pages: self.pages.clone(),
+        }));
         future.await.map(|started| started.started)
     }
 
@@ -937,7 +938,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
                     params,
                     context,
                     crawls.clone(),
-                    (starting.clone(), sinks),
+                    starting.clone(),
+                    sinks,
                     redeclared.clone(),
                     pages.clone(),
                 )
@@ -1089,20 +1091,22 @@ async fn start(
     params: CrawlStartParams,
     context: CallContext,
     crawls: Crawls,
-    tiers_and_sinks: (FetchTiers, Sinks),
+    tiers: FetchTiers,
+    sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
-    Box::pin(start_with_options(
+    Box::pin(start_with_options(StartArgs {
         params,
-        None,
-        None,
+        override_seeds: None,
+        partition_options: None,
         context,
         crawls,
-        tiers_and_sinks,
+        tiers,
+        sinks,
         redeclared,
         pages,
-    ))
+    }))
     .await
 }
 
@@ -1198,43 +1202,43 @@ async fn validate_crawl_config(
     Ok((fragments, avoid_trap_links, labels, datasets))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
-)]
-async fn start_with_options(
-    mut params: CrawlStartParams,
+struct StartArgs {
+    params: CrawlStartParams,
     override_seeds: Option<Vec<Seed>>,
     partition_options: Option<PartitionStartOptions>,
     context: CallContext,
     crawls: Crawls,
-    (tiers, sinks): (FetchTiers, Sinks),
+    tiers: FetchTiers,
+    sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
-) -> Result<CrawlStarted, CallError> {
+}
+
+async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
+    let mut params = args.params;
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     client_start_preflight(&params.tags, params.detached, in_program(&params))?;
     let given_timeout = parse_given_timeout(&params)?;
     let limits = StartLimits::checked(
         std::mem::take(&mut params.limits),
         run_id.as_ref(),
-        &context,
+        &args.context,
     )
     .await?;
-    let work = context.runs().counted_work();
-    let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
+    let work = args.context.runs().counted_work();
+    let pages = code_free::declare(&mut params, &args.pages, &work, &args.context).await?;
     let own_sinks = run_own_sinks(&params.settings);
-    let budget = open_start_budget(&mut params, given_timeout, limits, &context).await?;
+    let budget = open_start_budget(&mut params, given_timeout, limits, &args.context).await?;
     let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
         &params,
         &budget.settings,
         pages,
-        sinks,
+        args.sinks,
         &own_sinks,
-        &context,
+        &args.context,
     )
     .await?;
-    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
+    let unpacked = UnpackedPartitionOptions::from_option(args.partition_options);
     let invariants = Invariants::of_settings(
         budget.settings.resolved(),
         &params.labels,
@@ -1243,17 +1247,19 @@ async fn start_with_options(
     )?
     .with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
-        &context,
+        &args.context,
         run_id.as_ref(),
         checkpoint.as_deref(),
         &invariants,
         &datasets,
     )
     .await?;
-    let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
+    let seeds: Vec<Seed> = args
+        .override_seeds
+        .unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let (recording, egress) =
-        prepare_recording_and_egress(&params, budget.settings.resolved(), &context).await?;
+        prepare_recording_and_egress(&params, budget.settings.resolved(), &args.context).await?;
     let declarations = StartDeclarations {
         opening: datasets.clone(),
         declared: params.labels,
@@ -1264,28 +1270,25 @@ async fn start_with_options(
     };
     if let Some(checkpoint) = checkpoint {
         let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
-        let (kept, hooks) = declarations.into_kept();
-        return resume_from_start(ResumeFromStartArgs {
-            target: ResumeTarget::new(&context, run_id, Some(checkpoint), params.detached),
+        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), params.detached);
+        return resume_from_checkpoint(
+            target,
             recording,
-            software: software_label(&context),
             budget,
-            redeclared,
-            crawls: &crawls,
-            kept,
-            hooks,
-            seeds: existing_seeds.unwrap_or_default(),
-        })
+            args.redeclared,
+            &args.crawls,
+            declarations,
+            existing_seeds,
+        )
         .await;
     }
-    let admitted = if existing_seeds.is_some() {
-        Vec::new()
-    } else {
-        code_free::admitted(
-            params.extraction.as_ref(),
-            work_items::check_seeds(&invariants, seeds, &work)?,
-        )
-    };
+    let admitted = admitted_seeds(
+        existing_seeds.is_some(),
+        params.extraction.as_ref(),
+        &invariants,
+        seeds,
+        &work,
+    )?;
     open_and_finish_start(OpenAndFinishStartArgs {
         run_id,
         tags: params.tags,
@@ -1297,18 +1300,59 @@ async fn start_with_options(
         admitted,
         unpacked,
         recording,
-        context,
-        crawls,
-        tiers,
-        sinks,
+        context: args.context,
+        crawls: args.crawls,
+        tiers: args.tiers,
+        sinks: args.sinks,
         own_sinks,
-        redeclared,
+        redeclared: args.redeclared,
         budget,
         egress,
         declarations,
         existing_seeds,
     })
     .await
+}
+
+async fn resume_from_checkpoint(
+    target: ResumeTarget<'_>,
+    recording: RecordingSetup,
+    budget: StartBudget,
+    redeclared: Redeclared,
+    crawls: &Crawls,
+    declarations: StartDeclarations,
+    existing_seeds: Option<Vec<Enqueued>>,
+) -> Result<CrawlStarted, CallError> {
+    let software = software_label(target.context);
+    let (kept, hooks) = declarations.into_kept();
+    resume_from_start(ResumeFromStartArgs {
+        target,
+        recording,
+        software,
+        budget,
+        redeclared,
+        crawls,
+        kept,
+        hooks,
+        seeds: existing_seeds.unwrap_or_default(),
+    })
+    .await
+}
+
+fn admitted_seeds(
+    has_existing: bool,
+    extraction: Option<&goodfetch_protocol::foxhound::crawl::CrawlExtraction>,
+    invariants: &Invariants,
+    seeds: Vec<Seed>,
+    work: &goodfetch_counted_work::CountedWork,
+) -> Result<Vec<work_items::CheckedSeed>, CallError> {
+    if has_existing {
+        return Ok(Vec::new());
+    }
+    Ok(code_free::admitted(
+        extraction,
+        work_items::check_seeds(invariants, seeds, work)?,
+    ))
 }
 
 struct OpenAndFinishStartArgs {

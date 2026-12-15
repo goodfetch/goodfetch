@@ -551,19 +551,8 @@ fn check_outcome(
     outcome: &Outcome,
     allow_waived: bool,
 ) {
-    let VerdictRun {
-        head,
-        tree,
-        form,
-        now,
-        ..
-    } = run;
-    let UnitIdentity {
-        step,
-        name,
-        label,
-        checked_key,
-    } = target;
+    let VerdictRun { head, tree, .. } = run;
+    let UnitIdentity { name, label, .. } = target;
     match outcome.status {
         Status::Fail => {
             problems.push(format!(
@@ -595,14 +584,7 @@ fn check_outcome(
                 ));
             }
         }
-        Status::Pass => check_pass_outcome(
-            problems,
-            origins,
-            earlier,
-            (head, tree, form, now),
-            (step, name, label, checked_key),
-            outcome,
-        ),
+        Status::Pass => check_pass_outcome(problems, origins, earlier, run, target, outcome),
     }
 }
 
@@ -610,10 +592,23 @@ fn check_pass_outcome(
     problems: &mut Vec<String>,
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
-    (head, tree, form, now): (&str, &str, Form, u64),
-    (step, name, label, checked_key): (Step, &str, &str, &str),
+    run: VerdictRun<'_>,
+    target: UnitIdentity<'_>,
     outcome: &Outcome,
 ) {
+    let VerdictRun {
+        head,
+        tree,
+        form,
+        now,
+        ..
+    } = run;
+    let UnitIdentity {
+        step,
+        name,
+        label,
+        checked_key,
+    } = target;
     if let Some(ancestor) = &outcome.scoped_from {
         if !matches!(step, Step::CrossCompile | Step::Lint) {
             problems.push(format!(

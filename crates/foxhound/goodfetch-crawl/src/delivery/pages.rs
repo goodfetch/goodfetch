@@ -105,7 +105,8 @@ impl Pages {
         }
         self.tasks.spawn(page(
             Arc::clone(&self.run),
-            (Arc::clone(&self.in_flight), self.lessons.clone()),
+            Arc::clone(&self.in_flight),
+            self.lessons.clone(),
             self.mailbox.clone(),
             start,
         ));
@@ -169,7 +170,8 @@ impl Pages {
 /// the loop has none for it.
 async fn page(
     run: Arc<CrawlRun>,
-    (in_flight, lessons): (SharedInFlight, Lessons),
+    in_flight: SharedInFlight,
+    lessons: Lessons,
     mailbox: mpsc::Sender<Box<Ended>>,
     mut start: Box<Start>,
 ) {

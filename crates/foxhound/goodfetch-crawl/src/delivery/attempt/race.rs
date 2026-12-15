@@ -29,8 +29,9 @@ use goodfetch_session_pool::SendsFrom;
 use tokio::sync::oneshot;
 
 use super::{
-    Answer, AttemptFailure, BLOCKED, BROWSER, FETCHED, Found, On, PAGE_CHECK_FAILED, Served,
-    Tiering, failed, judged, reached_through_trap, read_by_browser, record_tier, refused_type,
+    Answer, AttemptFailure, BLOCKED, BROWSER, FETCHED, Found, On, PAGE_CHECK_FAILED,
+    RecordTierArgs, Served, Tiering, failed, judged, reached_through_trap, read_by_browser,
+    record_tier, refused_type,
 };
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
@@ -198,15 +199,16 @@ impl On<'_> {
                     Some(response) => tiers.browser_exception(&page_id, &response.url).await,
                     None => None,
                 };
-                record_tier(
-                    run.trace(),
+                record_tier(RecordTierArgs {
+                    trace: run.trace(),
                     leased,
-                    self.lease,
-                    (tier_provenance(&BROWSER, Chosen::Raced), false),
+                    lease: self.lease,
+                    tier: tier_provenance(&BROWSER, Chosen::Raced),
+                    no_wall_test: false,
                     encoding,
                     certificate_exception,
-                    None,
-                )
+                    origin: None,
+                })
                 .await;
                 let forwarded = match &response {
                     Some(response) => tiers.browser_forwarded(&page_id, response).await,
@@ -267,24 +269,22 @@ impl On<'_> {
                 .read(tiers, page_id, &leased.crawl_request)
                 .await
         };
-        record_tier(
-            run.trace(),
+        record_tier(RecordTierArgs {
+            trace: run.trace(),
             leased,
-            self.lease,
-            (
-                tier_provenance(
-                    &TierChoice {
-                        tier: sent_on,
-                        forced: None,
-                    },
-                    Chosen::Raced,
-                ),
-                false,
+            lease: self.lease,
+            tier: tier_provenance(
+                &TierChoice {
+                    tier: sent_on,
+                    forced: None,
+                },
+                Chosen::Raced,
             ),
-            facts.encoding,
-            facts.certificate_exception,
-            facts.origin,
-        )
+            no_wall_test: false,
+            encoding: facts.encoding,
+            certificate_exception: facts.certificate_exception,
+            origin: facts.origin,
+        })
         .await;
         let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
         let escalated = self.escalated(served.close());

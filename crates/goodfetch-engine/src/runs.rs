@@ -1588,10 +1588,26 @@ struct StartRequest {
     link: Link,
 }
 
+/// Client connection context attached to a Run start or resume command.
+#[derive(Clone, Copy)]
+struct ClientConnection {
+    connection: Option<ConnectionId>,
+    behind_gateway: bool,
+}
+
+/// Payload carried by [`Command::Resume`] from [`Runs::resume_staged`] to
+/// [`Registry::resume`].
+struct ResumeRequest {
+    resume: Resume,
+    link: Link,
+    unlocked: Unlocked,
+    stored: Option<StoredKey>,
+}
+
 enum Command {
     Start(
         Box<StartRequest>,
-        (Option<ConnectionId>, bool),
+        ClientConnection,
         oneshot::Sender<Result<Started, StartError>>,
     ),
     Finish(
@@ -1642,8 +1658,8 @@ enum Command {
         oneshot::Sender<Result<watch::Receiver<Option<Ended>>, RunError>>,
     ),
     Resume(
-        Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
-        (Option<ConnectionId>, bool),
+        Box<ResumeRequest>,
+        ClientConnection,
         oneshot::Sender<Result<Resumed, RunError>>,
     ),
     StoredKey(
@@ -1714,7 +1730,35 @@ struct PrepareResumedLive {
 }
 
 /// What a [`Decision::PrepareStarted`] or [`Decision::PrepareResumedLive`] returns.
-type PreparedLive = (Live, RunIndexRow, RunIndex, Events);
+struct PreparedLive {
+    live: Live,
+    row: RunIndexRow,
+    index: RunIndex,
+    events: Events,
+}
+
+#[derive(Clone, Copy)]
+struct LiveTimers {
+    timeout: Option<Duration>,
+    interval: Option<Duration>,
+}
+
+struct ResumeHostCheck {
+    machine: Option<String>,
+    critical: Option<(PathBuf, Filesystem)>,
+}
+
+struct RunPluginsArgs<'a> {
+    secrets: &'a RunSecrets,
+    identity: &'a RunIdentity,
+    owner: &'a Arc<TaskOwner>,
+    charging: &'a RunCharging,
+    warnings: &'a ReportWarnings,
+    trace: &'a run_trace::RunTrace,
+    state: &'a RunState,
+    sdk_handlers: Option<SdkHandlers>,
+    behind_gateway: bool,
+}
 
 /// A typed decision that work beside the registry hands the loop, always
 /// handled with [`Reach::Never`] so the busy Run never waits behind itself.
@@ -1802,7 +1846,7 @@ impl Command {
                 Some(run_id) => Reach::Run(run_id.clone()),
                 None => Reach::InOrder,
             },
-            Self::Resume(resume, ..) => Reach::Run(resume.0.run_id.clone()),
+            Self::Resume(request, ..) => Reach::Run(request.resume.run_id.clone()),
             Self::Finish(run_id, ..)
             | Self::ProgressMessage(run_id, ..)
             | Self::Abort(run_id, ..)
@@ -2936,10 +2980,10 @@ impl Runs {
                     secrets,
                     link: Link::to_current(),
                 }),
-                (
-                    self.connection,
-                    self.behind_gateway.load(crate::sync::Ordering::Acquire),
-                ),
+                ClientConnection {
+                    connection: self.connection,
+                    behind_gateway: self.behind_gateway.load(crate::sync::Ordering::Acquire),
+                },
                 answer,
             ))
             .await
@@ -3391,16 +3435,16 @@ impl Runs {
         let (answer, answered) = oneshot::channel();
         self.commands
             .send(Command::Resume(
-                Box::new((
+                Box::new(ResumeRequest {
                     resume,
-                    Link::to_current(),
-                    Unlocked { secrets, key },
+                    link: Link::to_current(),
+                    unlocked: Unlocked { secrets, key },
                     stored,
-                )),
-                (
-                    self.connection,
-                    self.behind_gateway.load(crate::sync::Ordering::Acquire),
-                ),
+                }),
+                ClientConnection {
+                    connection: self.connection,
+                    behind_gateway: self.behind_gateway.load(crate::sync::Ordering::Acquire),
+                },
                 answer,
             ))
             .await
@@ -5179,13 +5223,12 @@ impl Registry {
                     run_id: request.start.run_id,
                 }));
             }
-            Command::Resume(resume, _, answer) if self.draining => {
-                let (resume, _, _, _) = *resume;
-                let _ = answer.send(Err(RunError::Draining(resume.run_id)));
+            Command::Resume(request, _, answer) if self.draining => {
+                let _ = answer.send(Err(RunError::Draining(request.resume.run_id)));
             }
             Command::Drain(cause, answer) => _ = answer.send(self.drain(cause).await),
-            Command::Start(start, (connection, behind_gateway), answer) => {
-                self.start(start, (connection, behind_gateway), answer);
+            Command::Start(start, client, answer) => {
+                self.start(start, client, answer);
             }
             Command::Finish(run_id, letting, _, answer) => {
                 let finished = self.finish(&run_id, letting).await;
@@ -5244,8 +5287,8 @@ impl Registry {
             Command::StoredKey(run_id, checkpoint, answer) => {
                 self.stored_key(run_id, checkpoint, answer);
             }
-            Command::Resume(resume, (connection, behind_gateway), answer) => {
-                self.resume(resume, (connection, behind_gateway), answer);
+            Command::Resume(request, client, answer) => {
+                self.resume(request, client, answer);
             }
             Command::Machine(answer) => self.machine(answer),
             Command::SafeStop(run_id, by, timeout, raw, answer) => {
@@ -6090,7 +6133,7 @@ impl Registry {
     fn unless_discarding(&self, command: Command) -> Option<Command> {
         let run_id = match &command {
             Command::Start(request, _, _) => request.start.run_id.as_ref(),
-            Command::Resume(resume, _, _) => Some(&resume.0.run_id),
+            Command::Resume(request, _, _) => Some(&request.resume.run_id),
             Command::Finish(run_id, ..)
             | Command::Abort(run_id, ..)
             | Command::SafeStop(run_id, ..)
@@ -6471,19 +6514,17 @@ impl Registry {
                     finish,
                     send_window.clone(),
                 ),
-                plugins: self.plugins(
-                    keys.secrets(),
-                    &identity,
-                    &owner,
-                    &charging,
-                    &warnings,
-                    &trace,
-                    &args.state,
-                    (
-                        self.sdk_handlers.get(&args.connection).cloned(),
-                        args.behind_gateway,
-                    ),
-                ),
+                plugins: self.plugins(RunPluginsArgs {
+                    secrets: keys.secrets(),
+                    identity: &identity,
+                    owner: &owner,
+                    charging: &charging,
+                    warnings: &warnings,
+                    trace: &trace,
+                    state: &args.state,
+                    sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
+                    behind_gateway: args.behind_gateway,
+                }),
                 charging,
                 keys,
                 warnings,
@@ -6633,21 +6674,18 @@ impl Registry {
     /// The process Plugins of the Run `identity` names, started as tasks of
     /// its `owner` (ADR 0145), wired with its spend accountant and attached as
     /// its process-Plugin Secret provider.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "wires one live Run's Plugin powers (audit, spend, effects journal and secret provider)"
-    )]
-    fn plugins(
-        &self,
-        secrets: &RunSecrets,
-        identity: &RunIdentity,
-        owner: &Arc<TaskOwner>,
-        charging: &RunCharging,
-        warnings: &ReportWarnings,
-        trace: &run_trace::RunTrace,
-        state: &RunState,
-        (sdk_handlers, behind_gateway): (Option<SdkHandlers>, bool),
-    ) -> Arc<RunPlugins> {
+    fn plugins(&self, args: RunPluginsArgs<'_>) -> Arc<RunPlugins> {
+        let RunPluginsArgs {
+            secrets,
+            identity,
+            owner,
+            charging,
+            warnings,
+            trace,
+            state,
+            sdk_handlers,
+            behind_gateway,
+        } = args;
         let clock = self.setup.engine.clock();
         let effective_product = identity
             .recipe()
@@ -7376,7 +7414,7 @@ impl Registry {
     fn opening(
         &mut self,
         run_id: &RunId,
-        (connection, behind_gateway): (Option<ConnectionId>, bool),
+        client: ClientConnection,
         essential: Vec<PathBuf>,
         settings: Option<&RunSettings>,
     ) -> opening::Opening {
@@ -7386,8 +7424,8 @@ impl Registry {
             disk: self.disk_of(run_id),
             entropy: self.setup.entropy.fork(),
             host: Arc::new(self.decisions()),
-            connection,
-            behind_gateway,
+            connection: client.connection,
+            behind_gateway: client.behind_gateway,
             limits: Arc::clone(&self.limits),
             governor: self.setup.governor.clone(),
             essential,
@@ -7407,7 +7445,7 @@ impl Registry {
     fn start(
         &mut self,
         request: Box<StartRequest>,
-        connection: (Option<ConnectionId>, bool),
+        client: ClientConnection,
         answer: oneshot::Sender<Result<Started, StartError>>,
     ) {
         let StartRequest {
@@ -7457,7 +7495,7 @@ impl Registry {
         let row = self.run_row(&run_id, &start, clean_up_published_at, inputs, self.now());
         let syncing = self.start_syncing(start.kind);
         let essential = self.engine_folders().essential();
-        let opening = self.opening(&run_id, connection, essential, start.settings.as_ref());
+        let opening = self.opening(&run_id, client, essential, start.settings.as_ref());
         self.beside(Some(run_id), async move {
             let started = opening
                 .start(declared, start, extra_limit_scopes, secrets, (row, syncing))
@@ -7474,11 +7512,16 @@ impl Registry {
     /// answers `answer` once the Run went on or was refused.
     fn resume(
         &mut self,
-        resume: Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
-        connection: (Option<ConnectionId>, bool),
+        request: Box<ResumeRequest>,
+        client: ClientConnection,
         answer: oneshot::Sender<Result<Resumed, RunError>>,
     ) {
-        let (resume, link, unlocked, stored) = *resume;
+        let ResumeRequest {
+            resume,
+            link,
+            unlocked,
+            stored,
+        } = *request;
         // Fixed keys the resume gives keep their values, in any state (ADR 0102).
         let fixed = FixedSettings::of(resume.settings.as_ref(), &self.setup.masks);
         if let Some(live) = self.resumed_live(&resume.run_id, &fixed) {
@@ -7490,7 +7533,7 @@ impl Registry {
             self.run_state_of(&self.folder(&run_id)),
             self.setup.engine.home().root().to_owned(),
         ];
-        let opening = self.opening(&run_id, connection, essential, resume.settings.as_ref());
+        let opening = self.opening(&run_id, client, essential, resume.settings.as_ref());
         self.beside(Some(run_id), async move {
             let resumed = opening.resume(resume, fixed, unlocked, stored).await;
             if let Ok(Resumed::New { run, .. }) = &resumed {
@@ -7580,10 +7623,11 @@ impl Registry {
         &self,
         run_id: &RunId,
         held: &checkpoint::Held,
-        (machine, critical): (Option<String>, Option<(PathBuf, Filesystem)>),
+        host: ResumeHostCheck,
         fixed: &FixedSettings,
         event: RunEvent,
     ) -> Result<Option<Lifecycle>, RunError> {
+        let ResumeHostCheck { machine, critical } = host;
         if let Some(RunBinding::Machine { machine: bound }) = &held.binding
             && Some(bound) != machine.as_ref()
         {
@@ -7720,7 +7764,12 @@ impl Registry {
         let row = self.index_row(&live, Lifecycle::Running, None);
         let index = self.setup.engine.run_index().clone();
         let events = self.setup.events.clone();
-        (live, row, index, events)
+        PreparedLive {
+            live,
+            row,
+            index,
+            events,
+        }
     }
 
     /// Builds a resumed Run's [`Live`] entry and Run index row before it goes live.
@@ -7775,7 +7824,12 @@ impl Registry {
         let row = self.index_row(&live, lifecycle, None);
         let index = self.setup.engine.run_index().clone();
         let events = self.setup.events.clone();
-        (live, row, index, events)
+        PreparedLive {
+            live,
+            row,
+            index,
+            events,
+        }
     }
 
     /// Handles a typed [`Decision`] from work running beside the loop.
@@ -7826,7 +7880,13 @@ impl Registry {
                     fixed,
                     event,
                 } = *request;
-                let decided = self.may_resume(&run_id, &held, (machine, critical), &fixed, event);
+                let decided = self.may_resume(
+                    &run_id,
+                    &held,
+                    ResumeHostCheck { machine, critical },
+                    &fixed,
+                    event,
+                );
                 let _ = answer.send((decided, held));
             }
             Decision::SdkHandlers { connection, answer } => {
@@ -7999,10 +8059,17 @@ impl Decisions {
     /// publishes its axes.
     async fn finish_go_live(
         &self,
-        (live, row, index, events): PreparedLive,
+        prepared: PreparedLive,
         lifecycle: Lifecycle,
-        (timeout, interval): (Option<Duration>, Option<Duration>),
+        timers: LiveTimers,
     ) -> Result<LiveRun, Gone> {
+        let PreparedLive {
+            live,
+            row,
+            index,
+            events,
+        } = prepared;
+        let LiveTimers { timeout, interval } = timers;
         opening::write_index(&index, row).await;
         let run_id = live.id.clone();
         let run = self
@@ -8124,7 +8191,10 @@ impl opening::OpeningHost for Decisions {
         activation: opening::StartedActivation,
     ) -> opening::OpeningFuture<'_, Result<RunParts, Gone>> {
         Box::pin(async move {
-            let times = (activation.timeout, activation.checkpoint_interval);
+            let timers = LiveTimers {
+                timeout: activation.timeout,
+                interval: activation.checkpoint_interval,
+            };
             let prepared = self
                 .ask(|answer| Decision::PrepareStarted {
                     activation: Box::new(activation),
@@ -8132,7 +8202,7 @@ impl opening::OpeningHost for Decisions {
                 })
                 .await?;
             let run = self
-                .finish_go_live(prepared, Lifecycle::Running, times)
+                .finish_go_live(prepared, Lifecycle::Running, timers)
                 .await?;
             Ok(parts(&run))
         })
@@ -8214,7 +8284,14 @@ impl opening::OpeningHost for Decisions {
                 })
                 .await?;
             let run = self
-                .finish_go_live(prepared, lifecycle, (timeout, checkpoint_interval))
+                .finish_go_live(
+                    prepared,
+                    lifecycle,
+                    LiveTimers {
+                        timeout,
+                        interval: checkpoint_interval,
+                    },
+                )
                 .await?;
             Ok(parts(&run))
         })

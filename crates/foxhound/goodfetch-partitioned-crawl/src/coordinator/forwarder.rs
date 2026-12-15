@@ -48,7 +48,7 @@ use crate::handoff::{
 };
 use crate::rendezvous::PartitionMap;
 use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, ForwardingSettlement};
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{AtomicU64, Mutex, Ordering, RwLock};
 
 /// Retry backoff when forwarding links to a peer fails transiently.
 pub(super) const FORWARD_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -423,6 +423,7 @@ struct LateReporter {
 /// (#4478).
 pub(super) struct ForwarderHandle {
     state: Mutex<ForwarderHandleState>,
+    attached_seq: AtomicU64,
     stop_tx: watch::Sender<ForwarderStop>,
     exit_tx: watch::Sender<bool>,
     overflow_notify: Notify,
@@ -535,13 +536,30 @@ impl ForwarderHandle {
         }
     }
 
-    pub(super) fn cancel_start_on_drop(&self, ticket: &StartTicket) {
+    pub(super) fn attached_seq(&self) -> u64 {
+        self.attached_seq.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_attached_seq(&self, seq: u64) {
+        self.attached_seq.store(seq, Ordering::Release);
+    }
+
+    pub(super) fn has_start_ticket_on_drop(&self, ticket: &StartTicket) -> bool {
+        self.state.lock_on_drop().is_some_and(|guard| {
+            guard
+                .admission
+                .as_ref()
+                .is_some_and(|s| s.ticket == *ticket)
+        })
+    }
+
+    pub(super) fn cancel_on_drop(&self) {
         if let Some(guard) = self.state.lock_on_drop()
             && let Some(start) = guard.admission.as_ref()
-            && start.ticket == *ticket
         {
             start.decide(AdmissionDecision::Cancelled);
         }
+        self.stop_forwarding();
     }
 
     pub(super) fn cancel_start(&self, ticket: &StartTicket) -> bool {
@@ -586,6 +604,7 @@ impl ForwarderHandle {
         (
             Arc::new(Self {
                 state: Mutex::new(ForwarderHandleState::default()),
+                attached_seq: AtomicU64::new(0),
                 stop_tx,
                 exit_tx,
                 overflow_notify: Notify::new(),

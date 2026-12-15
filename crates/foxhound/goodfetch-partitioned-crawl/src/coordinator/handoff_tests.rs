@@ -66,8 +66,10 @@ type Answer = Arc<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync
 
 pub(super) struct ScriptedPeer {
     member: String,
+    is_lead: bool,
     eligible: Vec<MemberRoute>,
     workers: BTreeMap<String, tokio::sync::mpsc::Sender<MemberCall>>,
+    lead_channel: Option<tokio::sync::mpsc::Sender<MemberCall>>,
     on_extension: Answer,
     on_lead_extension: Answer,
     on_rpc: Answer,
@@ -95,8 +97,10 @@ impl ScriptedPeer {
     ) -> Self {
         Self {
             member: member.to_owned(),
+            is_lead: true,
             eligible: Vec::new(),
             workers: BTreeMap::new(),
+            lead_channel: None,
             on_extension: Arc::new(on_extension),
             on_lead_extension: Arc::new(on_lead_extension),
             on_rpc: Arc::new(on_rpc),
@@ -146,7 +150,8 @@ impl GroupPeer for ScriptedPeer {
     }
 
     fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
-        Box::pin(async { Ok(true) })
+        let is_lead = self.is_lead;
+        Box::pin(async move { Ok(is_lead) })
     }
 
     fn member_route(
@@ -174,6 +179,19 @@ impl GroupPeer for ScriptedPeer {
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        if let Some(lead) = self.lead_channel.clone() {
+            return Box::pin(async move {
+                let (answer, response) = tokio::sync::oneshot::channel();
+                lead.send(MemberCall {
+                    method: extension_method,
+                    params: payload,
+                    answer,
+                })
+                .await
+                .unwrap();
+                response.await.unwrap()
+            });
+        }
         let answer = Arc::clone(&self.on_lead_extension);
         Box::pin(async move { answer(&extension_method, &payload) })
     }
@@ -831,13 +849,17 @@ enum StartReply {
     Replaced,
 }
 
-async fn has_binding(env: &TestEnv) -> bool {
+async fn has_crawl(env: &TestEnv, crawl_id: &str) -> bool {
     let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
-    let record = crate::store::load_record(&store, &RunId::parse("binding").unwrap())
+    let record = crate::store::load_record(&store, &RunId::parse(crawl_id).unwrap())
         .await
         .unwrap();
     owner.stop().await;
     record.is_some()
+}
+
+async fn has_binding(env: &TestEnv) -> bool {
+    has_crawl(env, "binding").await
 }
 
 async fn member_answer(
@@ -980,23 +1002,47 @@ async fn serve_admission_member(
     (has_binding(&env).await, report, ledger)
 }
 
-async fn read_binding(lead: &TestEnv, peer: Arc<dyn GroupPeer>, start: bool) -> (Value, Value) {
+async fn read_crawl_report(lead: &TestEnv, peer: Arc<dyn GroupPeer>, crawl_id: &str) -> Value {
     let (engine, mut dependencies, _) =
         build_test_engine(lead, &CrawlRuntime::default(), peer, 779);
     dependencies.clock = Clock::paused(lead.start_time());
     let (network, dialer) = transport::in_memory();
     let driver = async {
         let (mut writer, mut lines) = connect_and_hello(dialer).await;
-        let mut started = Value::Null;
-        if start {
-            let mut params = admission_params(&RunId::parse("binding").unwrap(), "unused");
-            params["settings"]
-                .as_object_mut()
-                .unwrap()
-                .remove(super::PARTITION_MEMBER_START_MARKER);
-            params["partitions"] = json!(2);
-            started = send_rpc(&mut writer, &mut lines, "start", "crawl.start", params).await;
-        }
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "report",
+            "run.report",
+            json!({ "run_id": crawl_id }),
+        )
+        .await
+    };
+    let (served, report) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+    report
+}
+
+async fn read_binding(lead: &TestEnv, peer: Arc<dyn GroupPeer>, start: bool) -> (Value, Value) {
+    if !start {
+        return (Value::Null, read_crawl_report(lead, peer, "binding").await);
+    }
+    let (engine, mut dependencies, _) =
+        build_test_engine(lead, &CrawlRuntime::default(), peer, 779);
+    dependencies.clock = Clock::paused(lead.start_time());
+    let (network, dialer) = transport::in_memory();
+    let driver = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let mut params = admission_params(&RunId::parse("binding").unwrap(), "unused");
+        params["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove(super::PARTITION_MEMBER_START_MARKER);
+        params["partitions"] = json!(2);
+        let started = send_rpc(&mut writer, &mut lines, "start", "crawl.start", params).await;
         let report = send_rpc(
             &mut writer,
             &mut lines,
@@ -1254,17 +1300,17 @@ fn two_worker_topology() -> (
     (Arc::new(topology), a_rx, b_rx)
 }
 
-async fn run_member_engine<R, F, Fut>(
+async fn run_member_engine_in<R, F, Fut>(
+    env: &TestEnv,
     member: &str,
     seed: u64,
     first_fetched: Option<Arc<tokio::sync::Notify>>,
     drive: F,
-) -> (bool, R)
+) -> R
 where
     F: FnOnce(AdmissionClient) -> Fut,
     Fut: Future<Output = R>,
 {
-    let env = TestEnv::new();
     let fetched = Arc::new(tokio::sync::Notify::new());
     let observed = Arc::clone(&fetched);
     let fetch_count = Arc::new(Mutex::new(0_usize));
@@ -1281,7 +1327,7 @@ where
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let (engine, mut dependencies, extensions) =
-        build_test_engine(&env, &runtime, Arc::new(ScriptedPeer::ok(member)), seed);
+        build_test_engine(env, &runtime, Arc::new(ScriptedPeer::ok(member)), seed);
     dependencies.clock = Clock::paused(env.start_time());
     let (network, dialer) = transport::in_memory();
     let driver = async {
@@ -1299,7 +1345,37 @@ where
         driver
     );
     served.unwrap();
+    outcome
+}
+
+async fn run_member_engine<R, F, Fut>(
+    member: &str,
+    seed: u64,
+    first_fetched: Option<Arc<tokio::sync::Notify>>,
+    drive: F,
+) -> (bool, R)
+where
+    F: FnOnce(AdmissionClient) -> Fut,
+    Fut: Future<Output = R>,
+{
+    let env = TestEnv::new();
+    let outcome = run_member_engine_in(&env, member, seed, first_fetched, drive).await;
     (has_binding(&env).await, outcome)
+}
+
+async fn serve_member_calls(
+    client: &mut AdmissionClient,
+    rx: &mut tokio::sync::mpsc::Receiver<MemberCall>,
+) {
+    while let Some(MemberCall {
+        method,
+        params,
+        answer,
+    }) = rx.recv().await
+    {
+        let resp = member_answer(client, &method, params).await;
+        answer.send(resp).unwrap();
+    }
 }
 
 #[rstest::rstest]
@@ -1620,8 +1696,14 @@ async fn failed_start_unregister_refuses_active_replacement_and_live_forwarder()
     assert!(saved, "SQLite registration must survive stale unregister");
 }
 
-async fn with_state_admission_client<F: Future<Output = ()>>(
-    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap) -> F,
+async fn with_state_admission_client_ctx<F: Future<Output = ()>>(
+    blocking: BlockingPolicy,
+    scenario: impl FnOnce(
+        AdmissionClient,
+        Arc<State>,
+        PartitionMap,
+        Arc<Mutex<Option<goodfetch_engine::CallContext>>>,
+    ) -> F,
 ) {
     let env = TestEnv::new();
     let fetched = Arc::new(tokio::sync::Notify::new());
@@ -1632,13 +1714,29 @@ async fn with_state_admission_client<F: Future<Output = ()>>(
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
+    let captured_ctx: Arc<Mutex<Option<goodfetch_engine::CallContext>>> =
+        Arc::new(Mutex::new(None));
+    let capture_slot = Arc::clone(&captured_ctx);
+    let capture_contrib = goodfetch_engine::Contribution::new("test-context-capture")
+        .with_operation_guard(
+            &["usage.list"],
+            Arc::new(move |_op, _params, _typed, context| {
+                let mut slot = capture_slot.lock();
+                if slot.is_none() {
+                    *slot = Some(context.clone());
+                }
+                None
+            }),
+            || None::<std::future::Ready<Result<(), CallError>>>,
+        );
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
         .with(goodfetch_crawl::contribution_with(&runtime))
-        .with(super::contribution_for_state(&state));
+        .with(super::contribution_for_state(&state))
+        .with(capture_contrib);
     let extensions = composition.peer_extensions();
     let identity = Identity {
         product: Product::Foxhound,
@@ -1648,11 +1746,17 @@ async fn with_state_admission_client<F: Future<Output = ()>>(
     let engine = Engine::new(identity, &composition)
         .unwrap()
         .with_group_peer(Arc::new(ScriptedPeer::ok("lead")));
+    let clock = match blocking {
+        BlockingPolicy::Inline => {
+            Clock::paused(std::time::UNIX_EPOCH + Duration::from_secs(1_730_000_000))
+        }
+        BlockingPolicy::Threads => Clock::system(),
+    };
     let dependencies = Dependencies {
         home: Home::new(env.home().to_path_buf()),
-        clock: Clock::paused(std::time::UNIX_EPOCH + Duration::from_secs(1_730_000_000)),
+        clock,
         entropy: Entropy::seeded(8_854_029_161_722_229),
-        blocking: BlockingPolicy::Inline,
+        blocking,
         run_state_location: RunStateLocation::default(),
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
@@ -1673,23 +1777,39 @@ async fn with_state_admission_client<F: Future<Output = ()>>(
             )
             .await
             .unwrap();
-        scenario(
-            AdmissionClient {
-                writer,
-                lines,
-                extensions,
-                fetched,
-            },
-            state,
-            map,
-        )
-        .await;
+        let mut client = AdmissionClient {
+            writer,
+            lines,
+            extensions,
+            fetched,
+        };
+        let _ = client.call("usage.list", json!({})).await;
+        scenario(client, state, map, Arc::clone(&captured_ctx)).await;
+        // Release the captured CallContext (which holds EngineContext) before
+        // `engine.run_attached` drains and exits.
+        *captured_ctx.lock() = None;
     };
     let (served, ()) = tokio::join!(
         engine.run_attached(Network::InMemory(network), dependencies),
         driver
     );
     served.unwrap();
+}
+
+async fn with_state_admission_client_policy<F: Future<Output = ()>>(
+    blocking: BlockingPolicy,
+    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap) -> F,
+) {
+    with_state_admission_client_ctx(blocking, |client, state, map, _ctx| {
+        scenario(client, state, map)
+    })
+    .await;
+}
+
+async fn with_state_admission_client<F: Future<Output = ()>>(
+    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap) -> F,
+) {
+    with_state_admission_client_policy(BlockingPolicy::Inline, scenario).await;
 }
 
 async fn pause_after_first_request(client: &mut AdmissionClient, map: &PartitionMap, token: &str) {
@@ -1731,6 +1851,16 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             !previous.release_start(&ticket, state.monotonic_now()),
             "OpeningPartition::drop must cancel its ticket's StartAdmission"
         );
+        assert!(
+            !state.active_forwarders.lock().contains_key(id),
+            "OpeningPartition::drop must remove its cancellable forwarder from active_forwarders"
+        );
+        assert!(
+            !state
+                .active_protected_crawls()
+                .contains(&RunId::parse("binding").unwrap()),
+            "OpeningPartition::drop must release active_protected_crawls protection"
+        );
 
         // Part B: Even if an orphaned Waiting StartAdmission remains on active_forwarders
         // while prepared is NOT in Opening (e.g. a resumed driver exited early before
@@ -1745,6 +1875,10 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
                 },
                 clock,
             );
+            state
+                .active_forwarders
+                .lock()
+                .insert(id.clone(), Arc::clone(&previous));
         }
         let resumed = client.call("run.resume", json!({"run_id": id})).await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
@@ -1968,71 +2102,103 @@ async fn older_peer_with_lost_phase2_start_reply_is_aborted_on_fresh_rollback() 
     let (peer, mut a_rx, mut b_rx) = two_worker_topology();
     let b_first_fetched = Arc::new(tokio::sync::Notify::new());
 
-    let worker_a = run_member_engine("worker-a", 931, None, |mut client| async move {
-        while let Some(MemberCall {
-            method,
-            params,
-            answer,
-        }) = a_rx.recv().await
-        {
-            let resp = member_answer(&mut client, &method, params).await;
-            answer.send(resp).unwrap();
+    let worker_a = {
+        let env_a = TestEnv::new();
+        async move {
+            let (crawl_id, report_a) =
+                run_member_engine_in(&env_a, "worker-a", 931, None, |mut client| async move {
+                    let mut crawl_id = String::new();
+                    while let Some(MemberCall {
+                        method,
+                        params,
+                        answer,
+                    }) = a_rx.recv().await
+                    {
+                        if method == super::PEER_REGISTER
+                            && let Some(id) = params["crawl_id"].as_str()
+                        {
+                            crawl_id = id.to_owned();
+                        }
+                        let resp = member_answer(&mut client, &method, params).await;
+                        answer.send(resp).unwrap();
+                    }
+                    let report = client
+                        .call("run.report", json!({ "run_id": format!("{crawl_id}-p0") }))
+                        .await;
+                    (crawl_id, report)
+                })
+                .await;
+            (has_crawl(&env_a, &crawl_id).await, report_a)
         }
-        client
-            .call("run.report", json!({"run_id": "binding-p0"}))
-            .await
-    });
+    };
 
     let worker_b = {
+        let env_b = TestEnv::new();
         let b_first_fetched = Arc::clone(&b_first_fetched);
-        run_member_engine(
-            "worker-b",
-            932,
-            Some(Arc::clone(&b_first_fetched)),
-            move |mut client| async move {
-                let limit = client
-                    .call(
-                        "usage.set",
-                        json!({
-                            "scope":"partitioned_crawl", "scope_id":"binding",
-                            "usage_kind":"requests", "amount":2
-                        }),
-                    )
-                    .await;
-                assert!(limit.get("result").is_some(), "{limit}");
-                let mut saw_abort = false;
-                while let Some(MemberCall {
-                    method,
-                    mut params,
-                    answer,
-                }) = b_rx.recv().await
-                {
-                    if method == super::PEER_PREPARE_MEMBER {
-                        // Simulate older minor member ignoring admission offer.
-                        params.as_object_mut().unwrap().remove("admission");
+        async move {
+            let (crawl_id, saw_abort, report_b, ledger_b) = run_member_engine_in(
+                &env_b,
+                "worker-b",
+                932,
+                Some(Arc::clone(&b_first_fetched)),
+                move |mut client| async move {
+                    let mut crawl_id = String::new();
+                    let mut saw_abort = false;
+                    while let Some(MemberCall {
+                        method,
+                        mut params,
+                        answer,
+                    }) = b_rx.recv().await
+                    {
+                        if method == super::PEER_REGISTER
+                            && let Some(id) = params["crawl_id"].as_str()
+                        {
+                            crawl_id = id.to_owned();
+                            let limit = client
+                                .call(
+                                    "usage.set",
+                                    json!({
+                                        "scope": "partitioned_crawl",
+                                        "scope_id": crawl_id,
+                                        "usage_kind": "requests",
+                                        "amount": 2
+                                    }),
+                                )
+                                .await;
+                            assert!(limit.get("result").is_some(), "{limit}");
+                        }
+                        if method == super::PEER_PREPARE_MEMBER {
+                            // Simulate older minor member ignoring admission offer.
+                            params.as_object_mut().unwrap().remove("admission");
+                        }
+                        if method == goodfetch_protocol::run::RUN_ABORT.name {
+                            saw_abort = true;
+                        }
+                        let mut resp = member_answer(&mut client, &method, params).await;
+                        if method == CRAWL_START.name {
+                            assert!(resp.is_ok(), "{resp:?}");
+                            b_first_fetched.notified().await;
+                            resp = Err(CallError::new(
+                                &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                                "link dropped after older peer started",
+                                &(),
+                            ));
+                        }
+                        answer.send(resp).unwrap();
                     }
-                    if method == goodfetch_protocol::run::RUN_ABORT.name {
-                        saw_abort = true;
-                    }
-                    let mut resp = member_answer(&mut client, &method, params).await;
-                    if method == CRAWL_START.name {
-                        assert!(resp.is_ok(), "{resp:?}");
-                        b_first_fetched.notified().await;
-                        resp = Err(CallError::new(
-                            &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
-                            "link dropped after older peer started",
-                            &(),
-                        ));
-                    }
-                    answer.send(resp).unwrap();
-                }
-                let report = client
-                    .call("run.report", json!({"run_id": "binding-p1"}))
-                    .await;
-                let ledger = client.call("usage.list", json!({})).await;
-                (saw_abort, report, ledger)
-            },
-        )
+                    let report = client
+                        .call("run.report", json!({ "run_id": format!("{crawl_id}-p1") }))
+                        .await;
+                    let ledger = client.call("usage.list", json!({})).await;
+                    (crawl_id, saw_abort, report, ledger)
+                },
+            )
+            .await;
+            (
+                has_crawl(&env_b, &crawl_id).await,
+                (saw_abort, report_b, ledger_b),
+            )
+        }
     };
 
     let coordinator = async {
@@ -2042,45 +2208,50 @@ async fn older_peer_with_lost_phase2_start_reply_is_aborted_on_fresh_rollback() 
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let (mut writer, mut lines) = connect_and_hello(dialer).await;
-            let start = send_rpc(
-                &mut writer,
-                &mut lines,
-                "start",
-                "crawl.start",
-                partitioned_start_params(10_000),
-            )
-            .await;
+            // Auto-generated crawl ID (omits `run_id`) allows safe uncertain
+            // older-peer abort on `ErrorGroup::Unavailable` (ADR 0055).
+            let mut params = partitioned_start_params(10_000);
+            params.as_object_mut().unwrap().remove("run_id");
+            let start = send_rpc(&mut writer, &mut lines, "start", "crawl.start", params).await;
+            let generated_id = start["error"]["data"]["run_id"]
+                .as_str()
+                .expect("Unconfirmed error must report auto-generated crawl_id")
+                .to_owned();
             let report = send_rpc(
                 &mut writer,
                 &mut lines,
                 "report",
                 "run.report",
-                json!({"run_id": "binding"}),
+                json!({ "run_id": generated_id }),
             )
             .await;
-            (start, report)
+            (generated_id, start, report)
         };
-        let (served, (start, report)) = tokio::join!(
+        let (served, (generated_id, start, report)) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
             driver
         );
         served.unwrap();
-        let saved_lead = has_binding(&lead).await;
-        let (_, reopened) = read_binding(&lead, peer, false).await;
-        (start, saved_lead, report, reopened)
+        let saved_lead = has_crawl(&lead, &generated_id).await;
+        let reopened = read_crawl_report(&lead, peer, &generated_id).await;
+        (generated_id, start, saved_lead, report, reopened)
     };
 
     let (
-        (start, saved_lead, report, reopened),
+        (generated_id, start, saved_lead, report, reopened),
         (saved_a, report_a),
         (saved_b, (saw_abort_b, report_b, ledger_b)),
     ) = tokio::join!(coordinator, worker_a, worker_b);
 
+    assert!(
+        generated_id.starts_with("pc-"),
+        "expected generated pc-... crawl ID, got `{generated_id}`"
+    );
     assert_eq!(
         start["error"]["data"]["code"], "group_member_unreachable",
         "{start}"
     );
-    assert_eq!(start["error"]["data"]["run_id"], "binding", "{start}");
+    assert_eq!(start["error"]["data"]["run_id"], generated_id, "{start}");
     assert_eq!(start["error"]["data"]["retryable"], false, "{start}");
     assert_eq!(report_a["result"]["usage"]["requests"], 0, "{report_a}");
     assert_eq!(
@@ -2090,7 +2261,7 @@ async fn older_peer_with_lost_phase2_start_reply_is_aborted_on_fresh_rollback() 
     );
     assert!(
         saw_abort_b,
-        "fresh rollback must abort older peer whose Phase 2 crawl.start reply was lost"
+        "auto-generated fresh rollback must abort older peer whose Phase 2 crawl.start reply was lost"
     );
     assert_eq!(
         report_b["result"]["usage"]["requests"], 1,
@@ -9892,4 +10063,1184 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
         }
     }
     owner.stop().await;
+}
+
+/// Regression for R4 Case 1 (B1): `State::unregister` checks live admission
+/// state atomically on the `UserStore` writer before executing SQLite `DELETE`,
+/// so a concurrent `PEER_PREPARE_MEMBER` arriving after `PEER_UNREGISTER`
+/// queues never diverges SQLite and in-memory state.
+#[tokio::test(start_paused = true)]
+async fn unregister_toctou_with_concurrent_prepare_never_diverges_sqlite_and_memory() {
+    use std::task::{Context, Poll, Waker};
+
+    let env = TestEnv::new();
+    let map = admission_map();
+    let slot = &map.slots[0];
+    let id = &slot.run_id;
+
+    let (unreg_res, member_report, ledger) =
+        run_member_engine_in(&env, "lead", 1010, None, |mut client| {
+            let map = map.clone();
+            let slot = slot.clone();
+            let id = id.clone();
+            async move {
+                let limit = client
+                    .call(
+                        "usage.set",
+                        json!({
+                            "scope": "partitioned_crawl",
+                            "scope_id": "binding",
+                            "usage_kind": "requests",
+                            "amount": 2
+                        }),
+                    )
+                    .await;
+                assert!(limit.get("result").is_some(), "{limit}");
+
+                let mut initial = PartitionedCrawlRecord::from_map(
+                    RunId::parse("binding").unwrap(),
+                    map.clone(),
+                    42,
+                );
+                initial.start_token = Some("attempt-1".to_owned());
+                client.extensions[super::PEER_REGISTER]
+                    .handle(
+                        "lead".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(&initial).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                let mut unreg_fut = client.extensions[super::PEER_UNREGISTER].handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({
+                        "crawl_id": "binding",
+                        "expected_created_at": 42,
+                        "expected_start_token": "attempt-1"
+                    }),
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(
+                    matches!(unreg_fut.as_mut().poll(&mut cx), Poll::Pending),
+                    "PEER_UNREGISTER must yield on the UserStore writer"
+                );
+
+                // Replacement attempt prepares while PEER_UNREGISTER is queued.
+                client.prepare(&slot, &map, "attempt-2").await;
+
+                let unreg_res = unreg_fut.await.unwrap();
+                let started = client
+                    .call("crawl.start", admission_params(&id, "attempt-2"))
+                    .await;
+                assert_eq!(started["result"]["started_as"], "new", "{started}");
+                client.release(&id, "attempt-2").await.unwrap();
+                let report = client.call("run.report", json!({ "run_id": id })).await;
+                let ledger = client.call("usage.list", json!({})).await;
+                (unreg_res, report, ledger)
+            }
+        })
+        .await;
+
+    assert_eq!(unreg_res["removed"], false, "{unreg_res}");
+    assert_eq!(
+        member_report["result"]["usage"]["requests"], 2,
+        "{member_report}"
+    );
+    assert_eq!(ledger["result"]["limits"][0]["charged"], 2, "{ledger}");
+    assert!(
+        has_binding(&env).await,
+        "SQLite must retain `binding` when PEER_UNREGISTER returned removed=false"
+    );
+    let reopened_report =
+        read_crawl_report(&env, Arc::new(ScriptedPeer::ok("lead")), id.as_str()).await;
+    assert_eq!(
+        reopened_report["result"]["usage"]["requests"], 2,
+        "cold reopen run.report must preserve charged replacement usage: {reopened_report}"
+    );
+
+    // Verify `registry.unregistering` fence directly blocks concurrent
+    // `insert_prepared` (retryable RUN_BUSY) and `take_prepared` (None).
+    let fence_state = State::new(CrawlRuntime::default());
+    let crawl_id = RunId::parse("binding").unwrap();
+    let prep = PreparedPartition {
+        crawl_id: crawl_id.clone(),
+        partition: 0,
+        run_id: id.clone(),
+        map: map.clone(),
+        initial_seeds: Vec::new(),
+        initial_held_domains: Vec::new(),
+    };
+    fence_state
+        .insert_prepared(prep.clone(), None, None)
+        .expect("prepare before unregistering succeeds");
+    fence_state.registry.write().unregistering = Some(crawl_id);
+    let busy = fence_state
+        .insert_prepared(prep, None, None)
+        .expect_err("insert_prepared must fail with RUN_BUSY while unregistering");
+    assert_eq!(busy.code(), goodfetch_protocol::run::RUN_BUSY.name);
+    assert!(busy.retryable());
+    assert!(
+        fence_state.take_prepared(id, None).is_none(),
+        "take_prepared must return None while crawl is unregistering"
+    );
+}
+
+/// Regression for R4 Case 2 (Ghost leak + A2): retiring individual attempts in
+/// `RegistrationAttempts::Multiple` reclaims a double failed start with delayed
+/// worker unregister cleanly without leaking a ghost record, while still
+/// protecting a committed Start 2 and unconditionally rejecting forged
+/// `expected_start_token: "superseded"` guards.
+#[tokio::test(start_paused = true)]
+async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_rejects_superseded_guard()
+ {
+    let lead = TestEnv::new();
+    let (peer, mut a_rx, mut b_rx) = two_worker_topology();
+    let b_unreg1_held = Arc::new(tokio::sync::Notify::new());
+    let release_b_unreg1 = Arc::new(tokio::sync::Notify::new());
+
+    let worker_a = run_member_engine("worker-a", 1021, None, |mut client| async move {
+        serve_member_calls(&mut client, &mut a_rx).await;
+    });
+
+    let worker_b = {
+        let b_unreg1_held = Arc::clone(&b_unreg1_held);
+        let release_b_unreg1 = Arc::clone(&release_b_unreg1);
+        run_member_engine("worker-b", 1022, None, move |mut client| async move {
+            let mut failed_first_prepare = false;
+            let mut held_unreg1: Option<MemberCall> = None;
+            let mut held_once = false;
+            let mut delayed_removed = None;
+            loop {
+                tokio::select! {
+                    call = b_rx.recv() => {
+                        let Some(call) = call else { break; };
+                        if !failed_first_prepare && call.method == super::PEER_PREPARE_MEMBER {
+                            failed_first_prepare = true;
+                            let limit = client
+                                .call(
+                                    "usage.set",
+                                    json!({
+                                        "scope": "partitioned_crawl",
+                                        "scope_id": "binding",
+                                        "usage_kind": "requests",
+                                        "amount": 0
+                                    }),
+                                )
+                                .await;
+                            assert!(limit.get("result").is_some(), "{limit}");
+                            call.answer
+                                .send(Err(CallError::new(
+                                    &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                                    "transient link drop on Start 1 prepare",
+                                    &(),
+                                )))
+                                .unwrap();
+                            continue;
+                        }
+                        if !held_once && call.method == super::PEER_UNREGISTER {
+                            held_once = true;
+                            held_unreg1 = Some(call);
+                            b_unreg1_held.notify_one();
+                            continue;
+                        }
+                        let resp = member_answer(&mut client, &call.method, call.params).await;
+                        call.answer.send(resp).unwrap();
+                    }
+                    () = release_b_unreg1.notified(), if held_unreg1.is_some() => {
+                        let held = held_unreg1.take().unwrap();
+                        let resp = member_answer(&mut client, &held.method, held.params).await;
+                        delayed_removed = resp.as_ref().ok().and_then(|v| v["removed"].as_bool());
+                        held.answer.send(resp).unwrap();
+                    }
+                }
+            }
+            delayed_removed
+        })
+    };
+
+    let coordinator = async move {
+        let (engine, mut dependencies, _) =
+            build_test_engine(&lead, &CrawlRuntime::default(), peer, 1023);
+        dependencies.clock = Clock::paused(lead.start_time());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let params = partitioned_start_params(0);
+            write_rpc(&mut writer, "start1", "crawl.start", params.clone()).await;
+            b_unreg1_held.notified().await;
+
+            write_rpc(&mut writer, "start2", "crawl.start", params).await;
+            let start2 = read_rpc_id(&mut lines, "start2").await;
+            assert_eq!(start2["error"]["data"]["code"], "limit_reached", "{start2}");
+
+            release_b_unreg1.notify_one();
+            let start1 = read_rpc_id(&mut lines, "start1").await;
+            assert_eq!(
+                start1["error"]["data"]["code"], "group_member_unreachable",
+                "{start1}"
+            );
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+        has_binding(&lead).await
+    };
+
+    let (saved_lead, (saved_a, ()), (saved_b, delayed_removed)) =
+        tokio::join!(coordinator, worker_a, worker_b);
+    assert_eq!(
+        delayed_removed,
+        Some(true),
+        "retiring the final failed attempt on worker-b must delete and return removed=true"
+    );
+    assert!(
+        !saved_lead && !saved_a && !saved_b,
+        "double failed start with 0 usage must leave no ghost record: lead={saved_lead} a={saved_a} b={saved_b}"
+    );
+
+    // Part B (A2 + positive control): forged `expected_start_token: "superseded"`
+    // is rejected on both Single("superseded") and Multiple records, and when
+    // Start 2 commits, Start 1's delayed unregister leaves Start 2 intact across
+    // cold SQLite reload.
+    let guard_env = TestEnv::new();
+    let map = admission_map();
+    let binding_id = RunId::parse("binding").unwrap();
+    run_member_engine_in(&guard_env, "lead", 1024, None, |client| {
+        let map = map.clone();
+        let binding_id = binding_id.clone();
+        async move {
+            let mut forged_single = PartitionedCrawlRecord::from_map(
+                RunId::parse("forged-single").unwrap(),
+                map.clone(),
+                10,
+            );
+            forged_single.start_token = Some("superseded".to_owned());
+            client.extensions[super::PEER_REGISTER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&forged_single).unwrap(),
+                )
+                .await
+                .unwrap();
+            let forged_single_res = client.extensions[super::PEER_UNREGISTER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({
+                        "crawl_id": "forged-single",
+                        "expected_created_at": 10,
+                        "expected_start_token": "superseded"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                forged_single_res["removed"], false,
+                "forged superseded guard must be rejected on Single record: {forged_single_res}"
+            );
+
+            // Two attempts on `binding`; Start 2 commits (never unregisters).
+            let mut r1 = PartitionedCrawlRecord::from_map(binding_id.clone(), map.clone(), 42);
+            r1.start_token = Some("t1".to_owned());
+            client.extensions[super::PEER_REGISTER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&r1).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut r2 = PartitionedCrawlRecord::from_map(binding_id, map, 43);
+            r2.start_token = Some("t2".to_owned());
+            client.extensions[super::PEER_REGISTER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&r2).unwrap(),
+                )
+                .await
+                .unwrap();
+            let forged_multi_res = client.extensions[super::PEER_UNREGISTER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({
+                        "crawl_id": "binding",
+                        "expected_created_at": 42,
+                        "expected_start_token": "superseded"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                forged_multi_res["removed"], false,
+                "forged superseded guard must be rejected on Multiple record: {forged_multi_res}"
+            );
+            // Keep the attached RPC connection alive for all peer-extension
+            // calls above (Edition 2024 disjoint capture would otherwise drop
+            // `client.writer` early and stop the engine before the final call).
+            drop(client);
+        }
+    })
+    .await;
+
+    // Cold reload: delayed Start 1 unregister retires only t1 (`removed: false`),
+    // preserving committed Start 2 in SQLite.
+    run_member_engine_in(&guard_env, "lead", 1025, None, |client| async move {
+        let stale = client.extensions[super::PEER_UNREGISTER]
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                json!({
+                    "crawl_id": "binding",
+                    "expected_created_at": 42,
+                    "expected_start_token": "t1"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale["removed"], false,
+            "delayed Start 1 unregister must preserve committed Start 2 after cold reload: {stale}"
+        );
+        drop(client);
+    })
+    .await;
+    assert!(has_crawl(&guard_env, "forged-single").await);
+    assert!(has_crawl(&guard_env, "binding").await);
+}
+
+/// Regression for R4 Case 3 (B2 Dir A + Dir B): standalone `run.resume` racing
+/// `StartPhase::Opening` never inherits `StartTicket` (task-local provenance),
+/// survives failed-start cleanup, and finishes cleanly; `ForwarderFor::Start`
+/// refuses to displace a newer `StandaloneResume` forwarder.
+#[tokio::test]
+async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_by_start() {
+    with_state_admission_client_ctx(
+        BlockingPolicy::Threads,
+        |mut client, state, map, captured_ctx| async move {
+            let slot = &map.slots[0];
+            let id = &slot.run_id;
+
+            // Pause after request #1 completes on real clock with short politeness delay.
+            client.prepare(slot, &map, "init").await;
+            let mut init_params = admission_params(id, "init");
+            init_params["settings"]["fetch"] = json!({ "tier": "http" });
+            init_params["settings"]["politeness"]["domain"]["delay"] = json!(1_500);
+            let started = client.call("crawl.start", init_params).await;
+            assert_eq!(started["result"]["started_as"], "new", "{started}");
+            client.release(id, "init").await.unwrap();
+            client.fetched.notified().await;
+            let mut progress_params = json!({ "run_id": id });
+            let mut first_completed = false;
+            for _ in 0..32 {
+                let progress = client.call("run.progress", progress_params.clone()).await;
+                let done = progress["result"]["requests"]["succeeded"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    + progress["result"]["requests"]["failed"]
+                        .as_u64()
+                        .unwrap_or(0);
+                if done == 1 {
+                    first_completed = true;
+                    break;
+                }
+                assert_eq!(
+                    progress["result"]["last"], false,
+                    "crawl ended before request #1 completed: {progress}"
+                );
+                progress_params["after"] = progress["result"]["position"].clone();
+            }
+            assert!(first_completed, "request #1 must complete before run.pause");
+            let paused = client.call("run.pause", json!({ "run_id": id })).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
+            assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
+
+            let seq_before_resume = state.forwarder_seq();
+            client.prepare(slot, &map, "t1").await;
+            write_rpc(
+                &mut client.writer,
+                "raced_resume",
+                "run.resume",
+                json!({
+                    "run_id": id,
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                        "crawl": { "domain_keys": { "b2.test": "cleared-guard" } },
+                        "network": { "resolve": goodfetch_memory_site::resolve(["moving.test"]) },
+                        "politeness": { "sharing": "run", "domain": { "concurrency": 1, "delay": 0 } }
+                    }
+                }),
+            )
+            .await;
+
+            let mut cleared_guard = false;
+            for _ in 0..50_000 {
+                if state
+                    .registry
+                    .read()
+                    .domain_keys
+                    .get(id)
+                    .is_some_and(|dk| dk.key("b2.test") == "cleared-guard")
+                {
+                    cleared_guard = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(cleared_guard, "run.resume never cleared build_run_ops_guard");
+            assert!(
+                state.live_folder(id).await.is_none(),
+                "test must catch run.resume before runs().resume opens the Run"
+            );
+
+            let (_, ticket, mut opening) = state
+                .take_prepared(id, Some("t1"))
+                .expect("t1 still prepared when run.resume cleared guard");
+            let ticket = ticket.expect("ticketed start");
+            let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+            let ctx = captured_ctx.lock().clone().expect("CallContext captured");
+            let (_router, h_start) = state
+                .attach_forwarder(
+                    super::forwarder::ForwarderTarget {
+                        crawl_id: RunId::parse("binding").unwrap(),
+                        local_partition: 0,
+                        local_run_id: id.clone(),
+                        map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                        domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                        run_folder: None,
+                        durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                        delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    Arc::clone(&peer),
+                    &ctx,
+                    &super::ForwarderFor::Start {
+                        ticket: Some(ticket.clone()),
+                        max_replaceable_seq: state.forwarder_seq(),
+                    },
+                )
+                .expect("ticketed Opening attaches H_start");
+            opening.record_attached(&h_start);
+
+            let resume_reply = read_rpc_id(&mut client.lines, "raced_resume").await;
+            assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");
+
+            let h_resume = state
+                .active_forwarders
+                .lock()
+                .get(id)
+                .cloned()
+                .expect("run.resume must attach H_resume");
+            assert!(
+                !Arc::ptr_eq(&h_resume, &h_start),
+                "StandaloneResume must replace H_start with its own handle"
+            );
+            assert!(
+                !h_resume.has_start_ticket(&ticket),
+                "standalone run.resume must NEVER steal crawl.start's StartTicket"
+            );
+            assert!(
+                h_resume.attached_seq() > seq_before_resume,
+                "StandaloneResume must advance forwarder_seq past seq_before_resume"
+            );
+
+            state.cleanup_failed_partition_start(id, &h_start, Some(&ticket));
+            drop(opening);
+
+            // Direction B: ForwarderFor::Start carrying max_replaceable_seq < H_resume.attached_seq()
+            // must refuse (return None) and leave H_resume intact and running.
+            let dir_b_ticket = super::StartTicket {
+                sender: "lead".to_owned(),
+                epoch: LeadEpoch::new(1),
+                token: "dir-b".to_owned(),
+            };
+            state
+                .insert_prepared(
+                    PreparedPartition {
+                        crawl_id: RunId::parse("binding").unwrap(),
+                        partition: 0,
+                        run_id: id.clone(),
+                        map: map.clone(),
+                        initial_seeds: Vec::new(),
+                        initial_held_domains: Vec::new(),
+                    },
+                    Some(dir_b_ticket.clone()),
+                    None,
+                )
+                .unwrap();
+            let (_, _, dir_b_opening) = state.take_prepared(id, Some("dir-b")).unwrap();
+            let displaced = state.attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 0,
+                    local_run_id: id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                peer,
+                &ctx,
+                &super::ForwarderFor::Start {
+                    ticket: Some(dir_b_ticket),
+                    max_replaceable_seq: seq_before_resume,
+                },
+            );
+            assert!(
+                displaced.is_none(),
+                "ForwarderFor::Start must refuse to displace newer StandaloneResume forwarder"
+            );
+            drop(dir_b_opening);
+            assert!(
+                state
+                    .active_forwarders
+                    .lock()
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &h_resume)),
+                "H_resume must remain active after refused ForwarderFor::Start and drop"
+            );
+
+            let fwd = client.extensions[super::PEER_FORWARD_STATUS]
+                .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                .await;
+            assert!(fwd.is_ok(), "failed start cleanup must preserve H_resume: {fwd:?}");
+            let report = client.call("run.report", json!({ "run_id": id })).await;
+            assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+            assert_eq!(report["result"]["usage"]["requests"], 2, "{report}");
+        },
+    )
+    .await;
+}
+
+/// Regression for R4 Case 4 (B3): a non-slot Group member starting a
+/// pre-existing named crawl learns `existed: true` from Lead's
+/// `RegisterHandler` and never sends `run.abort` to an older unticketed peer on
+/// `GROUP_MEMBER_UNREACHABLE`.
+#[tokio::test(start_paused = true)]
+async fn non_slot_member_start_on_preexisting_crawl_never_aborts_older_peer_and_learns_existed_from_lead()
+ {
+    let lead_env = TestEnv::new();
+    let worker_c_env = TestEnv::new();
+    let (a_tx, mut a_rx) = tokio::sync::mpsc::channel(16);
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::channel(16);
+    let (lead_ext_tx, mut lead_ext_rx) = tokio::sync::mpsc::channel::<MemberCall>(16);
+
+    let routes = vec![
+        MemberRoute {
+            member: "worker-a".to_owned(),
+            peer_address: "worker-a:9671".to_owned(),
+            advertise_url: None,
+        },
+        MemberRoute {
+            member: "worker-b".to_owned(),
+            peer_address: "worker-b:9671".to_owned(),
+            advertise_url: None,
+        },
+    ];
+    let mut lead_peer_inner = ScriptedPeer::ok("lead").with_eligible(routes.clone());
+    lead_peer_inner.workers = BTreeMap::from([
+        ("worker-a".to_owned(), a_tx.clone()),
+        ("worker-b".to_owned(), b_tx.clone()),
+    ]);
+    let lead_peer: Arc<dyn GroupPeer> = Arc::new(lead_peer_inner);
+
+    let mut worker_c_peer_inner = ScriptedPeer::ok("worker-c").with_eligible(routes);
+    worker_c_peer_inner.is_lead = false;
+    worker_c_peer_inner.lead_channel = Some(lead_ext_tx);
+    worker_c_peer_inner.workers =
+        BTreeMap::from([("worker-a".to_owned(), a_tx), ("worker-b".to_owned(), b_tx)]);
+    let worker_c_peer: Arc<dyn GroupPeer> = Arc::new(worker_c_peer_inner);
+
+    let b_first_fetched = Arc::new(tokio::sync::Notify::new());
+    let pre_existing_live = Arc::new(tokio::sync::Notify::new());
+    let worker_c_done = Arc::new(tokio::sync::Notify::new());
+    let lead_register_reply = Arc::new(Mutex::new(None::<Value>));
+
+    let worker_a = run_member_engine("worker-a", 1051, None, |mut client| async move {
+        serve_member_calls(&mut client, &mut a_rx).await;
+    });
+
+    let worker_b = {
+        let b_first_fetched = Arc::clone(&b_first_fetched);
+        run_member_engine(
+            "worker-b",
+            1052,
+            Some(Arc::clone(&b_first_fetched)),
+            move |mut client| async move {
+                let mut start_count = 0_usize;
+                let mut saw_abort = false;
+                while let Some(MemberCall {
+                    method,
+                    mut params,
+                    answer,
+                }) = b_rx.recv().await
+                {
+                    if method == super::PEER_PREPARE_MEMBER {
+                        params.as_object_mut().unwrap().remove("admission");
+                        if start_count >= 1 {
+                            answer
+                                .send(Ok(json!({ "ok": true, "prepared_marker": true })))
+                                .unwrap();
+                            continue;
+                        }
+                    }
+                    if method == goodfetch_protocol::run::RUN_ABORT.name {
+                        saw_abort = true;
+                    }
+                    if method == CRAWL_START.name {
+                        start_count += 1;
+                        if start_count == 2 {
+                            answer
+                                .send(Err(CallError::new(
+                                    &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                                    "link dropped on non-slot start to pre-existing older peer",
+                                    &(),
+                                )))
+                                .unwrap();
+                            continue;
+                        }
+                    }
+                    let resp = member_answer(&mut client, &method, params).await;
+                    answer.send(resp).unwrap();
+                }
+                let report = client
+                    .call("run.report", json!({ "run_id": "binding-p1" }))
+                    .await;
+                (saw_abort, report)
+            },
+        )
+    };
+
+    let lead_node = {
+        let b_first_fetched = Arc::clone(&b_first_fetched);
+        let pre_existing_live = Arc::clone(&pre_existing_live);
+        let worker_c_done = Arc::clone(&worker_c_done);
+        let lead_register_reply = Arc::clone(&lead_register_reply);
+        async move {
+            let (engine, mut dependencies, extensions) =
+                build_test_engine(&lead_env, &CrawlRuntime::default(), lead_peer, 1053);
+            dependencies.clock = Clock::paused(lead_env.start_time());
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let (mut writer, mut lines) = connect_and_hello(dialer).await;
+                let start1 = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    "start1",
+                    "crawl.start",
+                    partitioned_start_params(10_000),
+                )
+                .await;
+                assert_eq!(start1["result"]["run_id"], "binding", "{start1}");
+                b_first_fetched.notified().await;
+                pre_existing_live.notify_one();
+
+                loop {
+                    tokio::select! {
+                        call = lead_ext_rx.recv() => {
+                            let Some(call) = call else { break; };
+                            let resp = extensions[call.method.as_str()]
+                                .handle("worker-c".to_owned(), LeadEpoch::new(1), call.params)
+                                .await;
+                            if call.method == super::PEER_REGISTER {
+                                *lead_register_reply.lock() = resp.as_ref().ok().cloned();
+                            }
+                            call.answer.send(resp).unwrap();
+                        }
+                        () = worker_c_done.notified() => break,
+                    }
+                }
+            };
+            let (served, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver
+            );
+            served.unwrap();
+        }
+    };
+
+    let worker_c_node = {
+        let pre_existing_live = Arc::clone(&pre_existing_live);
+        let worker_c_done = Arc::clone(&worker_c_done);
+        async move {
+            pre_existing_live.notified().await;
+            let (engine, mut dependencies, _) =
+                build_test_engine(&worker_c_env, &CrawlRuntime::default(), worker_c_peer, 1054);
+            dependencies.clock = Clock::paused(worker_c_env.start_time());
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let (mut writer, mut lines) = connect_and_hello(dialer).await;
+                let start_c = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    "start_c",
+                    "crawl.start",
+                    partitioned_start_params(10_000),
+                )
+                .await;
+                worker_c_done.notify_one();
+                start_c
+            };
+            let (served, start_c) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver
+            );
+            served.unwrap();
+            start_c
+        }
+    };
+
+    let ((), start_c, (_, ()), (_, (saw_abort_b, report_b))) =
+        tokio::join!(lead_node, worker_c_node, worker_a, worker_b);
+
+    let lead_reply = lead_register_reply.lock().clone();
+    assert_eq!(
+        lead_reply.as_ref().and_then(|v| v["existed"].as_bool()),
+        Some(true),
+        "Lead RegisterHandler must report existed=true to non-slot member: {lead_reply:?}"
+    );
+    assert_eq!(
+        start_c["error"]["data"]["code"], "group_member_unreachable",
+        "{start_c}"
+    );
+    assert_eq!(start_c["error"]["data"]["run_id"], "binding", "{start_c}");
+    assert_eq!(start_c["error"]["data"]["retryable"], false, "{start_c}");
+    assert!(
+        !saw_abort_b,
+        "non-slot member start on pre-existing crawl must never abort older peer: {start_c}"
+    );
+    assert_eq!(
+        report_b["result"]["usage"]["requests"], 2,
+        "pre-existing crawl on older peer must complete both requests: {report_b}"
+    );
+
+    // Older Lead compatibility (ADR 0055): a non-Lead receiving `{"ok": true}`
+    // without `"existed"` on a caller-supplied `run_id` fails closed to
+    // `existed = true` and sends zero `PEER_UNREGISTER` calls on rollback.
+    let older_lead_env = TestEnv::new();
+    let unregisters = Arc::new(Mutex::new(Vec::<String>::new()));
+    let unreg_lead = Arc::clone(&unregisters);
+    let unreg_member = Arc::clone(&unregisters);
+    let mut older_lead_peer = ScriptedPeer::with_lead(
+        "worker-c",
+        move |method, payload| {
+            if method == super::PEER_PREPARE_MEMBER {
+                return Err(super::start_conflict(
+                    RunId::parse(payload["run_id"].as_str().unwrap()).unwrap(),
+                    "busy on older-lead check",
+                ));
+            }
+            if method == super::PEER_UNREGISTER {
+                unreg_member
+                    .lock()
+                    .push(payload["crawl_id"].as_str().unwrap_or_default().to_owned());
+            }
+            Ok(json!({ "ok": true }))
+        },
+        move |method, payload| {
+            if method == super::PEER_UNREGISTER {
+                unreg_lead
+                    .lock()
+                    .push(payload["crawl_id"].as_str().unwrap_or_default().to_owned());
+            }
+            // Older Lead replies without `"existed"`.
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    )
+    .with_eligible(vec![
+        MemberRoute {
+            member: "worker-a".to_owned(),
+            peer_address: "worker-a:9671".to_owned(),
+            advertise_url: None,
+        },
+        MemberRoute {
+            member: "worker-b".to_owned(),
+            peer_address: "worker-b:9671".to_owned(),
+            advertise_url: None,
+        },
+    ]);
+    older_lead_peer.is_lead = false;
+    let (engine, mut dependencies, _) = build_test_engine(
+        &older_lead_env,
+        &CrawlRuntime::default(),
+        Arc::new(older_lead_peer),
+        1055,
+    );
+    dependencies.clock = Clock::paused(older_lead_env.start_time());
+    let (network, dialer) = transport::in_memory();
+    let driver = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "older_lead_start",
+            "crawl.start",
+            partitioned_start_params(0),
+        )
+        .await
+    };
+    let (served, older_reply) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+    assert_eq!(
+        older_reply["error"]["data"]["code"], "run_busy",
+        "{older_reply}"
+    );
+    assert!(
+        unregisters.lock().is_empty(),
+        "older Lead omitting `existed` must fail closed and send zero PEER_UNREGISTER calls: {:?}",
+        *unregisters.lock()
+    );
+}
+
+/// Regression for R4 Case 5 (B3b): a superseded fresh start with a
+/// caller-supplied `run_id` never sends `run.abort` on `Unavailable` to an
+/// older peer that may already be running a winning replacement start.
+#[tokio::test(start_paused = true)]
+async fn superseded_named_start_never_aborts_winning_replacement_on_older_peer() {
+    let lead = TestEnv::new();
+    let (peer, mut a_rx, mut b_rx) = two_worker_topology();
+    let b_start1_held = Arc::new(tokio::sync::Notify::new());
+    let b_start2_fetched = Arc::new(tokio::sync::Notify::new());
+    let release_b_start1_err = Arc::new(tokio::sync::Notify::new());
+
+    let worker_a = run_member_engine("worker-a", 1061, None, |mut client| async move {
+        let mut saw_first_start = false;
+        while let Some(MemberCall {
+            method,
+            params,
+            answer,
+        }) = a_rx.recv().await
+        {
+            let resp = member_answer(&mut client, &method, params).await;
+            if method == CRAWL_START.name && !saw_first_start {
+                saw_first_start = true;
+                let _ = client
+                    .call("run.pause", json!({ "run_id": "binding-p0" }))
+                    .await;
+            }
+            answer.send(resp).unwrap();
+        }
+    });
+
+    let worker_b = {
+        let b_start1_held = Arc::clone(&b_start1_held);
+        let b_start2_fetched = Arc::clone(&b_start2_fetched);
+        let release_b_start1_err = Arc::clone(&release_b_start1_err);
+        run_member_engine(
+            "worker-b",
+            1062,
+            Some(Arc::clone(&b_start2_fetched)),
+            move |mut client| async move {
+                let mut held_start1: Option<MemberCall> = None;
+                let mut held_once = false;
+                let mut saw_abort = false;
+                loop {
+                    tokio::select! {
+                        call = b_rx.recv() => {
+                            let Some(call) = call else { break; };
+                            if call.method == super::PEER_PREPARE_MEMBER {
+                                let mut params = call.params;
+                                params.as_object_mut().unwrap().remove("admission");
+                                let resp = member_answer(&mut client, &call.method, params).await;
+                                call.answer.send(resp).unwrap();
+                                continue;
+                            }
+                            if !held_once && call.method == CRAWL_START.name {
+                                held_once = true;
+                                held_start1 = Some(call);
+                                b_start1_held.notify_one();
+                                continue;
+                            }
+                            if call.method == goodfetch_protocol::run::RUN_ABORT.name {
+                                saw_abort = true;
+                            }
+                            let resp = member_answer(&mut client, &call.method, call.params).await;
+                            call.answer.send(resp).unwrap();
+                        }
+                        () = release_b_start1_err.notified(), if held_start1.is_some() => {
+                            let held = held_start1.take().unwrap();
+                            held.answer
+                                .send(Err(CallError::new(
+                                    &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                                    "Start 1 crawl.start dropped before delivery and timed out",
+                                    &(),
+                                )))
+                                .unwrap();
+                        }
+                    }
+                }
+                let report = client
+                    .call("run.report", json!({ "run_id": "binding-p1" }))
+                    .await;
+                (saw_abort, report)
+            },
+        )
+    };
+
+    let coordinator = async move {
+        let (engine, mut dependencies, _) =
+            build_test_engine(&lead, &CrawlRuntime::default(), peer, 1063);
+        dependencies.clock = Clock::paused(lead.start_time());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let params = partitioned_start_params(10_000);
+            write_rpc(&mut writer, "start1", "crawl.start", params.clone()).await;
+            b_start1_held.notified().await;
+
+            write_rpc(&mut writer, "start2", "crawl.start", params).await;
+            let start2 = read_rpc_id(&mut lines, "start2").await;
+            assert_eq!(start2["result"]["run_id"], "binding", "{start2}");
+            b_start2_fetched.notified().await;
+
+            release_b_start1_err.notify_one();
+            let start1 = read_rpc_id(&mut lines, "start1").await;
+            assert_eq!(
+                start1["error"]["data"]["code"], "group_member_unreachable",
+                "{start1}"
+            );
+            assert_eq!(start1["error"]["data"]["retryable"], false, "{start1}");
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    };
+
+    let ((), (_, ()), (_, (saw_abort_b, report_b))) = tokio::join!(coordinator, worker_a, worker_b);
+    assert!(
+        !saw_abort_b,
+        "superseded named Start 1 must never send run.abort to winning Start 2 on older peer"
+    );
+    assert_eq!(
+        report_b["result"]["usage"]["requests"], 2,
+        "winning Start 2 must finish both requests: {report_b}"
+    );
+}
+
+/// Regression for R4 Case 6 (B4 + A3): unticketed `StartPhase::Opening`
+/// transitions to `UnheldLaunched` on `attach_forwarder` so post-attach
+/// `unprepare_member(None)` returns `removed: false` and `crawl.start` returns
+/// `Ok(new)` instead of misclassifying a live Run as `RUN_BUSY`; unsettled
+/// `OpeningPartition::drop` reclaims its cancellable forwarder from
+/// `active_forwarders` and `active_protected_crawls`.
+#[tokio::test]
+async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclaims_cancellable_forwarder()
+ {
+    with_state_admission_client_ctx(
+        BlockingPolicy::Threads,
+        |mut client, state, map, captured_ctx| async move {
+            let slot = &map.slots[0];
+            let id = &slot.run_id;
+            let limit = client
+                .call(
+                    "usage.set",
+                    json!({
+                        "scope": "partitioned_crawl",
+                        "scope_id": "binding",
+                        "usage_kind": "requests",
+                        "amount": 2
+                    }),
+                )
+                .await;
+            assert!(limit.get("result").is_some(), "{limit}");
+
+            // Part A (B4 post-attach): unticketed prepare -> crawl.start attaches
+            // forwarder (transitions to UnheldLaunched) -> unprepare(None) arrives
+            // while start_partition is opening on the blocking pool.
+            let prepared = PreparedPartition {
+                crawl_id: RunId::parse("binding").unwrap(),
+                partition: slot.partition,
+                run_id: id.clone(),
+                map: map.clone(),
+                initial_seeds: vec![
+                    seed("https://moving.test/first"),
+                    seed("https://moving.test/second"),
+                ],
+                initial_held_domains: Vec::new(),
+            };
+            client.extensions[super::PEER_PREPARE_MEMBER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(super::PrepareMemberRequest {
+                        prepared,
+                        admission: None,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let mut params = admission_params(id, "unused");
+            params["settings"][super::PARTITION_MEMBER_START_MARKER] = json!(true);
+            params["settings"]["politeness"]["domain"]["delay"] = json!(0);
+            write_rpc(&mut client.writer, "unticketed_start", "crawl.start", params).await;
+
+            let mut saw_attached = false;
+            for _ in 0..10_000 {
+                if client.extensions[super::PEER_FORWARD_STATUS]
+                    .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                    .await
+                    .is_ok()
+                {
+                    saw_attached = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(saw_attached, "unticketed start never attached its forwarder");
+
+            let unprep = client.extensions[super::PEER_UNPREPARE_MEMBER]
+                .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                .await
+                .unwrap();
+            let start_reply = read_rpc_id(&mut client.lines, "unticketed_start").await;
+            let report = client.call("run.report", json!({ "run_id": id })).await;
+            let ledger = client.call("usage.list", json!({})).await;
+
+            assert_eq!(
+                unprep["removed"], false,
+                "post-attach unticketed unprepare must return removed=false: {unprep}"
+            );
+            assert_eq!(
+                start_reply["result"]["started_as"], "new",
+                "live unticketed Run must return Ok(new), never RUN_BUSY: {start_reply}"
+            );
+            assert_eq!(report["result"]["usage"]["requests"], 2, "{report}");
+            assert_eq!(ledger["result"]["limits"][0]["charged"], 2, "{ledger}");
+
+            // Part B (B4 pre-attach): unticketed unprepare arriving BEFORE
+            // `attach_forwarder` cancels cleanly (removed=true), blocks
+            // `attach_forwarder`, and leaves 0 requests / 0 extra charges.
+            let pre_id = &map.slots[1].run_id;
+            let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+            let ctx = captured_ctx.lock().clone().expect("CallContext captured");
+            let pre_prepared = PreparedPartition {
+                crawl_id: RunId::parse("binding").unwrap(),
+                partition: map.slots[1].partition,
+                run_id: pre_id.clone(),
+                map: map.clone(),
+                initial_seeds: vec![seed("https://moving.test/first")],
+                initial_held_domains: Vec::new(),
+            };
+            client.extensions[super::PEER_PREPARE_MEMBER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(super::PrepareMemberRequest {
+                        prepared: pre_prepared,
+                        admission: None,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (_, pre_ticket, pre_opening) = state.take_prepared(pre_id, None).unwrap();
+            assert!(pre_ticket.is_none());
+            let pre_unprep = client.extensions[super::PEER_UNPREPARE_MEMBER]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({ "run_id": pre_id }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                pre_unprep["removed"], true,
+                "pre-attach unticketed unprepare must cancel and return removed=true: {pre_unprep}"
+            );
+            let pre_attach = state.attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 1,
+                    local_run_id: pre_id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                Arc::clone(&peer),
+                &ctx,
+                &super::ForwarderFor::Start {
+                    ticket: None,
+                    max_replaceable_seq: state.forwarder_seq(),
+                },
+            );
+            assert!(
+                pre_attach.is_none(),
+                "attach_forwarder must refuse cancelled pre-attach unticketed Opening"
+            );
+            assert!(!pre_opening.admitted(state.monotonic_now()));
+            assert!(!state.registry.read().prepared.contains_key(pre_id));
+
+            // Part C (A3): dropping an unsettled ticketed OpeningPartition after
+            // `attach_forwarder` removes its forwarder from `active_forwarders`,
+            // stops the forwarder task (`is_finished()`), releases
+            // `active_protected_crawls`, and allows immediate `t + 0ms` retry.
+            state.active_forwarders.lock().clear();
+            client.prepare(&map.slots[1], &map, "a3-drop").await;
+            let (_, ticket, mut opening) = state.take_prepared(pre_id, Some("a3-drop")).unwrap();
+            let ticket = ticket.expect("ticketed start");
+            let (_router, handle) = state
+                .attach_forwarder(
+                    super::forwarder::ForwarderTarget {
+                        crawl_id: RunId::parse("binding").unwrap(),
+                        local_partition: 1,
+                        local_run_id: pre_id.clone(),
+                        map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                        domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                        run_folder: None,
+                        durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                        delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    peer,
+                    &ctx,
+                    &super::ForwarderFor::Start {
+                        ticket: Some(ticket.clone()),
+                        max_replaceable_seq: state.forwarder_seq(),
+                    },
+                )
+                .expect("ticketed Opening attaches forwarder");
+            opening.record_attached(&handle);
+            drop(opening);
+
+            assert!(
+                !state.active_forwarders.lock().contains_key(pre_id),
+                "unsettled OpeningPartition::drop must remove cancellable handle from active_forwarders"
+            );
+            assert!(
+                !state
+                    .active_protected_crawls()
+                    .contains(&RunId::parse("binding").unwrap()),
+                "unsettled OpeningPartition::drop must release active_protected_crawls protection"
+            );
+            assert!(!state.registry.read().prepared.contains_key(pre_id));
+            assert!(!handle.release_start(&ticket, state.monotonic_now()));
+            for _ in 0..1_000 {
+                if handle.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                handle.is_finished(),
+                "unsettled OpeningPartition::drop must stop the spawned forwarder task"
+            );
+            client.prepare(&map.slots[1], &map, "a3-retry").await;
+        },
+    )
+    .await;
 }

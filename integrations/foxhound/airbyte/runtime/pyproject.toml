@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "Isolated Airbyte CDK runtime for validating and testing source-goodfetch-foxhound's Connector Builder manifest (ADRs 0018, 0027 and 0070; #1526); never built or published."
 requires-python = ">=3.11"
 dependencies = [
-  "airbyte-cdk==7.49.0",
+  "airbyte-cdk==7.51.2",
   "jsonschema>=4.23.0",
   "pytest>=8.0.0",
   "pyyaml>=6.0.2",
@@ -12,6 +12,8 @@ dependencies = [
 
 [tool.uv]
 package = false
+# `airbyte-cdk==7.51.2` pins `wcmatch==10.0` (GHSA-53pm-wgxf-c6qf, fixed in >=11.2).
+override-dependencies = ["wcmatch>=11.2"]
 
 [tool.pyright]
 typeCheckingMode = "strict"

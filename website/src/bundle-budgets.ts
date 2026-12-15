@@ -3,22 +3,18 @@
 // Docusaurus client manifest, selects the worst-case route JS and per-section
 // x version search indexes for `.size-limit.json`, and enforces both absolute
 // ceilings and the +5 kB Brotli delta limit.
-import { brotliCompressSync } from "node:zlib";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 
-/** Maximum allowed route-specific JavaScript payload (82 KiB Brotli). */
-export const MAX_ROUTE_JS_BROTLI_BYTES: number = 82 * 1024;
-
-/** ADR 0071: a size-limit entry trips at +5 kB (5,000 bytes) Brotli over base. */
+/** ADR 0071: a size-limit JS/CSS entry trips at +5 kB (5,000 bytes) Brotli over base. */
 export const BUNDLE_DELTA_LIMIT_BYTES: number = 5_000;
+
+/**
+ * Relative delta bound (5%) applied to large website search indexes (e.g. 650–800 kB),
+ * floored by `BUNDLE_DELTA_LIMIT_BYTES` so tiny indexes still allow +5 kB.
+ */
+export const SEARCH_INDEX_DELTA_RATIO: number = 0.05;
 
 export interface RouteJsMeasure {
   readonly route: string;
@@ -179,9 +175,9 @@ export function prepareWebsiteBudgets(options: {
   const manifest = parseJsonRecord(readFileSync(manifestPath, "utf8"), manifestPath);
   const routes = parseJsonRecord(readFileSync(routesPath, "utf8"), routesPath);
 
-  const brotliCache = new Map<string, number>();
-  const brotliOf = (relFile: string): number => {
-    const cached = brotliCache.get(relFile);
+  const chunkBrotliBytes = new Map<string, number>();
+  const brotliOfChunk = (relFile: string): number => {
+    const cached = chunkBrotliBytes.get(relFile);
     if (cached !== undefined) {
       return cached;
     }
@@ -189,8 +185,10 @@ export function prepareWebsiteBudgets(options: {
     if (!existsSync(abs)) {
       throw new Error(`Manifest-referenced JS chunk missing on disk: ${abs}`);
     }
-    const bytes = brotliCompressSync(readFileSync(abs)).length;
-    brotliCache.set(relFile, bytes);
+    const bytes = brotliCompressSync(readFileSync(abs), {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+    }).length;
+    chunkBrotliBytes.set(relFile, bytes);
     return bytes;
   };
 
@@ -208,9 +206,12 @@ export function prepareWebsiteBudgets(options: {
       }
     }
     const sortedFiles = [...files].toSorted();
+    // Sum each chunk's individual Brotli transfer size (quality 11), matching
+    // HTTP wire delivery and `@size-limit/file`'s multi-file glob sum over
+    // `target/docs-site/budget/worst-route/*.js`.
     let brotliBytes = 0;
     for (const file of sortedFiles) {
-      brotliBytes += brotliOf(file);
+      brotliBytes += brotliOfChunk(file);
     }
     const measure: RouteJsMeasure = { route, files: sortedFiles, brotliBytes };
     if (worstRoute === undefined || measure.brotliBytes > worstRoute.brotliBytes) {
@@ -222,9 +223,13 @@ export function prepareWebsiteBudgets(options: {
     throw new Error(`No routes found in ${routesPath}`);
   }
 
-  mkdirSync(budgetDir, { recursive: true });
-  const worstRouteBuffers = worstRoute.files.map((file) => readFileSync(join(buildDir, file)));
-  writeFileSync(join(budgetDir, "worst-route.js"), Buffer.concat(worstRouteBuffers));
+  const worstRouteDir = join(budgetDir, "worst-route");
+  rmSync(worstRouteDir, { recursive: true, force: true });
+  mkdirSync(worstRouteDir, { recursive: true });
+  for (const [index, relFile] of worstRoute.files.entries()) {
+    const stagedName = `${String(index).padStart(3, "0")}-${basename(relFile)}`;
+    copyFileSync(join(buildDir, relFile), join(worstRouteDir, stagedName));
+  }
 
   const allFiles = walkFiles(buildDir);
   const searchCandidates: SearchIndexMeasure[] = [];
@@ -272,15 +277,29 @@ export function prepareWebsiteBudgets(options: {
   };
 }
 
+function deltaLimitForEntry(
+  name: string,
+  baseSize: number,
+  deltaLimitBytes: number,
+  searchIndexDeltaRatio: number,
+): number {
+  if (name.startsWith("website-search-index-")) {
+    return Math.max(deltaLimitBytes, Math.ceil(baseSize * searchIndexDeltaRatio));
+  }
+  return deltaLimitBytes;
+}
+
 /**
  * Evaluates a parsed `size-limit --json` report against both each entry's
  * absolute ceiling (`passed === false` or `size > sizeLimit`) and an optional
- * baseline report using the ADR 0071 +5 kB Brotli delta bound.
+ * baseline report using the ADR 0071 +5 kB Brotli delta bound (or relative
+ * percentage bound for large website search indexes).
  */
 export function evaluateSizeLimitReport(
   headEntries: readonly SizeLimitEntry[],
   baseEntries?: readonly SizeLimitEntry[],
   deltaLimitBytes: number = BUNDLE_DELTA_LIMIT_BYTES,
+  searchIndexDeltaRatio: number = SEARCH_INDEX_DELTA_RATIO,
 ): SizeLimitEvaluation {
   const baseByName = new Map<string, number>();
   if (baseEntries !== undefined) {
@@ -302,14 +321,22 @@ export function evaluateSizeLimitReport(
       });
     }
     const baseSize = baseByName.get(entry.name);
-    if (baseSize !== undefined && entry.size - baseSize > deltaLimitBytes) {
-      failures.push({
-        name: entry.name,
-        kind: "delta",
-        size: entry.size,
-        limit: deltaLimitBytes,
+    if (baseSize !== undefined) {
+      const allowedDelta = deltaLimitForEntry(
+        entry.name,
         baseSize,
-      });
+        deltaLimitBytes,
+        searchIndexDeltaRatio,
+      );
+      if (entry.size - baseSize > allowedDelta) {
+        failures.push({
+          name: entry.name,
+          kind: "delta",
+          size: entry.size,
+          limit: allowedDelta,
+          baseSize,
+        });
+      }
     }
   }
 

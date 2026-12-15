@@ -140,6 +140,11 @@ pub(crate) fn run(command: &Command, root: &Path, cargo: &OsStr) -> Result<Vec<F
     Ok(findings)
 }
 
+/// Returns true when `chromium/patches/` contains at least one `.patch` file.
+pub(crate) fn has_patches(root: &Path) -> Result<bool> {
+    Ok(!patch_files(&root.join(PATCHES))?.is_empty())
+}
+
 /// Every `.patch` file under `folder`, by its `/`-separated path from it;
 /// none when it is absent.
 fn patch_files(folder: &Path) -> Result<BTreeSet<String>> {

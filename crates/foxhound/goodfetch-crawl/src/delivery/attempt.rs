@@ -1658,7 +1658,10 @@ impl On<'_> {
                 &[CrawlHookStage::PageReady],
                 hook_call::StageContext {
                     tier: Some(&params.tier),
-                    page_id: Some(&params.page_id),
+                    page: Some(hook_call::CallingPage::new(
+                        &params.page_id,
+                        &params.session.id,
+                    )),
                     settings_hooks_already_ran: browser_navigated,
                     ..hook_call::StageContext::default()
                 },
@@ -2459,7 +2462,7 @@ impl On<'_> {
         let after_ctx = hook_call::StageContext::after_fetch(
             &choice.tier,
             facts.response.as_ref(),
-            &page_id,
+            hook_call::CallingPage::new(&page_id, &self.session.id),
             false,
         );
         if let Some(updated) = Box::pin(self.ended_in_after(tiers, after, after_ctx)).await? {
@@ -2574,7 +2577,7 @@ impl On<'_> {
         let after_ctx = hook_call::StageContext::after_fetch(
             &choice.tier,
             navigated.response.as_ref(),
-            &light_page_id,
+            hook_call::CallingPage::new(&light_page_id, &self.session.id),
             true,
         );
         if let Err(ended) = self.ended_in_after(tiers, after, after_ctx).await {
@@ -3259,7 +3262,7 @@ impl On<'_> {
                 let before = self.before_request.lock().await.clone();
                 let ctx = hook_call::StageContext {
                     tier: Some(&FetchTier::Browser),
-                    page_id: Some(&page_id),
+                    page: Some(hook_call::CallingPage::new(&page_id, &self.session.id)),
                     settings_hooks_already_ran: true,
                     ..hook_call::StageContext::default()
                 };
@@ -3404,7 +3407,7 @@ impl On<'_> {
                 hook_call::StageContext {
                     tier: Some(&FetchTier::Browser),
                     response: navigated.response.as_ref(),
-                    page_id: Some(&page_id),
+                    page: Some(hook_call::CallingPage::new(&page_id, &self.session.id)),
                     settings_hooks_already_ran: true,
                     ..hook_call::StageContext::default()
                 },

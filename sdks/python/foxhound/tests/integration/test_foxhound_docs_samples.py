@@ -42,15 +42,16 @@ RUN_SAMPLES: list[DocsSample] = filter_samples(
     select_samples(ALL_SAMPLES, runner="pytest", product="foxhound", check="run"),
     SAMPLES_FILTER,
 )
-if SAMPLES_FILTER is not None and not RUN_SAMPLES:
+STATIC_SAMPLES: list[DocsSample] = filter_samples(
+    select_samples(ALL_SAMPLES, runner="pytest", product="foxhound", check="static"),
+    SAMPLES_FILTER,
+)
+if SAMPLES_FILTER is not None and not RUN_SAMPLES and not STATIC_SAMPLES:
     msg = (
         "GOODFETCH_DOCS_SAMPLES_FILTER matched 0 Foxhound Python docs samples "
         f"(manifest={MANIFEST_PATH})"
     )
     raise RuntimeError(msg)
-STATIC_SAMPLES: list[DocsSample] = select_samples(
-    ALL_SAMPLES, runner="pytest", product="foxhound", check="static"
-)
 
 
 @pytest.fixture
@@ -113,10 +114,33 @@ def test_foxhound_python_docs_sample(
     executed_samples.add(f"{sample.page}:{sample.line}")
 
 
-def test_foxhound_static_python_docs_samples() -> None:
-    """Lints and type-checks Foxhound static renderings."""
+def test_foxhound_static_python_docs_samples(
+    executed_samples: set[str],
+) -> None:
+    """Syntax-checks, lints, and type-checks Foxhound static renderings."""
     static_paths = [
         MANIFEST_DIR / entry.file for entry in STATIC_SAMPLES if entry.file is not None
     ]
+    for path in static_paths:
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
     lint_python_samples(static_paths, cwd=REPO_ROOT)
     typecheck_foxhound_samples(static_paths, cwd=REPO_ROOT)
+    for entry in STATIC_SAMPLES:
+        executed_samples.add(f"{entry.page}:{entry.line}")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    STATIC_SAMPLES,
+    ids=[f"{entry.page}:{entry.line}" for entry in STATIC_SAMPLES],
+)
+def test_foxhound_python_docs_sample_static(
+    sample: DocsSample,
+    executed_samples: set[str],
+) -> None:
+    """Syntax-checks and lints one Foxhound Python `no_run` / static docs sample."""
+    assert sample.file is not None
+    source_path = MANIFEST_DIR / sample.file
+    compile(source_path.read_text(encoding="utf-8"), str(source_path), "exec")
+    lint_python_samples([source_path], cwd=REPO_ROOT)
+    executed_samples.add(f"{sample.page}:{sample.line}")

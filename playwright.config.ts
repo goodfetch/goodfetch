@@ -12,8 +12,7 @@
 // and passes its IDs as `metadata.features`, so test support's `test` fails a
 // test whose annotation names an unknown Feature.
 import { sep } from "node:path";
-import { readFeatureIds } from "@goodfetch/test-support/features";
-import type { ServedOptions } from "@goodfetch/test-support/playwright";
+import { sharedPlaywrightInvariants, type ServedOptions } from "@goodfetch/test-support/playwright";
 import { resolvePlaywrightWorkers } from "@goodfetch/test-support/runner-grants";
 import { defineConfig, type PlaywrightTestConfig } from "@playwright/test";
 import { PLAYWRIGHT_VISUAL_TESTS, visualConfig } from "@goodfetch/test-support/visual-config";
@@ -46,6 +45,7 @@ const ignored = [
 const docsSiteTests = new RegExp(`^${root}/website/tests/[^/]+\\.spec\\.ts$`);
 const docsSiteBuild = new RegExp(`^${root}/website/tests/build\\.setup\\.ts$`);
 const docsSiteLinks = new RegExp(`^${root}/website/tests/links\\.spec\\.ts$`);
+const docsSiteAxe = new RegExp(`^${root}/website/tests/pages-axe\\.spec\\.ts$`);
 const docsSitePrebuilt = process.env["GOODFETCH_DOCS_SITE_PREBUILT"] === "1";
 const docsAxeSeparate =
   process.env["GOODFETCH_DOCS_AXE_SEPARATE"] === "1" &&
@@ -53,19 +53,16 @@ const docsAxeSeparate =
 const docsLinksSeparate =
   process.env["GOODFETCH_DOCS_LINKS_SEPARATE"] === "1" &&
   process.env["GOODFETCH_TEST_SUITE"] !== "release";
-const DOCS_SITE_AXE_GREP = /every page of next passes axe/;
 const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webkit")[]) =>
   browserNames.map((browserName) => ({
     name: browserName === "chromium" ? "docs-site" : `docs-site-${browserName}`,
     testDir: "website/tests",
     testMatch: docsSiteTests,
-    testIgnore:
-      browserName === "chromium"
-        ? docsLinksSeparate
-          ? [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks]
-          : [PLAYWRIGHT_VISUAL_TESTS]
-        : [PLAYWRIGHT_VISUAL_TESTS, docsSiteLinks],
-    ...(browserName === "chromium" && docsAxeSeparate ? { grepInvert: DOCS_SITE_AXE_GREP } : {}),
+    testIgnore: [
+      PLAYWRIGHT_VISUAL_TESTS,
+      ...(browserName !== "chromium" || docsLinksSeparate ? [docsSiteLinks] : []),
+      ...(browserName === "chromium" && docsAxeSeparate ? [docsSiteAxe] : []),
+    ],
     dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
     use: { browserName },
   }));
@@ -128,26 +125,24 @@ const liveProjects: ServedProject[] =
 
 const visual = visualConfig.playwright(process.env, { ignore: ignored });
 
+const baseInvariants = sharedPlaywrightInvariants({
+  repoRoot: import.meta.dirname,
+  junitOutputFile: "target/junit/playwright.xml",
+});
+
 const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>({
+  ...baseInvariants,
   testMatch: "**/*.spec.ts",
   testIgnore: ignored,
   // Each test's output, a failed test's trace among it, sits beside the JUnit
   // files, which every job uploads pass or fail (ADR 0068).
   outputDir: "target/junit/playwright",
-  retries: 0,
-  failOnFlakyTests: true,
-  forbidOnly: true,
   fullyParallel: true,
   // Honor explicit budget-derived worker grants inside a gate
   // (`GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS`, #4329) while keeping
   // bounded local defaults outside a gate.
   workers: resolvePlaywrightWorkers(process.env),
-  timeout: 300_000,
-  reportSlowTests: { max: 0, threshold: 30_000 },
-  reporter: [["list"], ["junit", { outputFile: "target/junit/playwright.xml" }]],
   updateSnapshots: visual.updateSnapshots,
-  metadata: { features: readFeatureIds(import.meta.dirname) },
-  use: { trace: "retain-on-failure" },
   projects: [
     { name: "default", testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests] },
     ...(docsSitePrebuilt

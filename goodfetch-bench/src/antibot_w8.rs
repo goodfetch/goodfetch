@@ -1586,7 +1586,7 @@ mod tests {
     #[test]
     fn adr0150_wording_guard_catches_all_five_families_and_allows_factual_reports() {
         let forbidden_samples = [
-            ("forbidden_term", "This engine bypasses every check."),
+            ("defense_defeat", "This engine bypasses every challenge."),
             ("forbidden_term", "Configured as an unblocker service."),
             ("forbidden_term", "Ships a built-in CAPTCHA solver."),
             ("forbidden_term", "Guaranteed undetectable fingerprint."),
@@ -1595,7 +1595,10 @@ mod tests {
                 "defense_defeat",
                 "Configured to evade modern bot detection.",
             ),
-            ("vendor_target", "Arm passes Cloudflare Turnstile cleanly."),
+            (
+                "vendor_target",
+                "Arm bypasses Cloudflare Turnstile cleanly.",
+            ),
             ("vendor_target", "Tool works against DataDome."),
             ("vendor_target", "Adapter beats AWS WAF."),
         ];

@@ -31,11 +31,12 @@ const CEILING: u64 = 1_000;
 /// Where the coverage job stops (ADR 0072).
 const COVERAGE_CEILING: u64 = 550;
 
-/// The workflows whose hosted jobs count toward the ceiling.
-const COUNTED_WORKFLOWS: [&str; 3] = [
-    ".github/workflows/test-health.yml",
-    ".github/workflows/diagnostic.yml",
-    ".github/workflows/coverage.yml",
+/// The workflows whose hosted jobs count toward the ceiling (the archived
+/// `test-health.yml`, `diagnostic.yml`, and `coverage.yml` workflows were
+/// retired into `nightly.yml` and `mutants-sdks.yml`, BG-15).
+const COUNTED_WORKFLOWS: [&str; 2] = [
+    ".github/workflows/nightly.yml",
+    ".github/workflows/mutants-sdks.yml",
 ];
 
 /// The runs the ceiling admits or skips.

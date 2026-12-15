@@ -424,6 +424,21 @@ impl Masks {
         }
     }
 
+    /// As [`Masks::apply_bytes`], returning `None` without panicking if an
+    /// earlier panic interrupted the masks (ADR 0148).
+    pub fn apply_bytes_if_live<'t>(&self, bytes: &'t [u8], scope: Scope) -> Option<Cow<'t, [u8]>> {
+        let state = self.0.state.read_if_live()?;
+        Some(
+            match state
+                .automaton(scope)
+                .map(|automaton| automaton.replace(bytes))
+            {
+                None | Some(Cow::Borrowed(_)) => Cow::Borrowed(bytes),
+                Some(Cow::Owned(masked)) => Cow::Owned(masked),
+            },
+        )
+    }
+
     /// Appends `bytes` to `out` with every value `scope` masks replaced by
     /// its `%name%`, as [`Masks::apply_bytes`] masks them: a writer that
     /// masks line after line reuses `out` rather than taking a new buffer

@@ -201,6 +201,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            echo \"no-resume $GOODFETCH_GATE_NO_RESUME\" >>\"{calls}\"\n\
          fi\n\
          if [ \"$1\" = pre-merge ]; then\n\
+           [ ! -f \"{write_skipped}\" ] || (mkdir -p target && printf 'gitleaks: skipped, missing\\n' >target/skipped.txt)\n\
            if [ -f \"{record_incremental_env}\" ]; then\n\
              pre_inc=absent\n\
              [ ! -d target/debug/incremental ] || pre_inc=present\n\
@@ -279,6 +280,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         fd8_state = folder.join("fd8-state").display(),
         record_no_resume = folder.join("record-no-resume").display(),
         record_incremental_env = folder.join("record-incremental-env").display(),
+        write_skipped = folder.join("write-skipped").display(),
     )
 }
 
@@ -1003,8 +1005,8 @@ fn a_quick_merge_of_a_change_a_test_reads_says_what_it_did_not_run() {
 )]
 #[case::the_owners_quick_gate(
     "full",
-    &["--quick"],
-    "`just pre-merge quick` (the owner asked for it with `--quick`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
+    &["--quick=owner-approved hotfix"],
+    "`just pre-merge quick` (the owner asked for it with `--quick`, reason: owner-approved hotfix; running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)"
 )]
 fn a_gate_says_which_gate_ran_and_why(
     #[case] affected: &str,
@@ -1095,16 +1097,19 @@ fn forms(run: &Run) -> Vec<&str> {
 #[case::past_cap(&["--past-cap"], Some(0), "t2")]
 #[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
 #[case::no_resume(&["--no-resume"], Some(0), "t2")]
-#[case::quick(&["--quick"], Some(0), "quick")]
-#[case::quick_after_past_cap(&["--past-cap", "--quick"], Some(0), "quick")]
-#[case::past_cap_after_quick(&["--quick", "--past-cap"], Some(0), "quick")]
+#[case::quick(&["--quick=urgent-doc-fix"], Some(0), "quick")]
+#[case::quick_after_past_cap(&["--past-cap", "--quick=urgent-doc-fix"], Some(0), "quick")]
+#[case::past_cap_after_quick(&["--quick=urgent-doc-fix", "--past-cap"], Some(0), "quick")]
+#[case::quick_missing_reason(&["--quick"], Some(2), "")]
+#[case::quick_empty_reason(&["--quick="], Some(2), "")]
+#[case::quick_whitespace_reason(&["--quick=   "], Some(2), "")]
 #[case::full(&["--full"], Some(0), "all")]
 #[case::full_after_past_cap(&["--past-cap", "--full"], Some(0), "all")]
 #[case::past_cap_after_full(&["--full", "--past-cap"], Some(0), "all")]
-#[case::full_and_quick(&["--full", "--quick"], Some(2), "")]
-#[case::quick_and_full(&["--quick", "--full"], Some(2), "")]
-#[case::quick_and_observe_t2(&["--quick", "--observe-t2"], Some(2), "")]
-#[case::observe_t2_and_quick(&["--observe-t2", "--quick"], Some(2), "")]
+#[case::full_and_quick(&["--full", "--quick=urgent-doc-fix"], Some(2), "")]
+#[case::quick_and_full(&["--quick=urgent-doc-fix", "--full"], Some(2), "")]
+#[case::quick_and_observe_t2(&["--quick=urgent-doc-fix", "--observe-t2"], Some(2), "")]
+#[case::observe_t2_and_quick(&["--observe-t2", "--quick=urgent-doc-fix"], Some(2), "")]
 #[case::unknown(&["--fast"], Some(2), "")]
 #[case::unknown_after_a_known_one(&["--past-cap", "--fast"], Some(2), "")]
 #[case::unknown_after_full(&["--full", "--fast"], Some(2), "")]
@@ -1473,7 +1478,7 @@ fn stress_listings_honors_cargo_target_dir_and_copies_atomically_with_pruning() 
         let run = merge_with(
             &workspace,
             &stand_in,
-            &["--quick"],
+            &["--quick=custom-target-test"],
             &[
                 ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
                 ("CARGO_TARGET_DIR", target_str),
@@ -2823,6 +2828,77 @@ fn pre_lock_filter_defers_floor_guard_when_pr_modifies_floor_guard_source() {
     );
 }
 
+/// CH-18: pre-lock deferral covers every floor-guard and ratchet checker source
+/// file (`floor_guard.rs`, `register.rs`, `register/`, `known_failures.rs`,
+/// `quarantine.rs`), not only `xtask/src/floor_guard/`.
+#[rstest]
+#[case::floor_guard_root("xtask/src/floor_guard.rs")]
+#[case::register_root("xtask/src/register.rs")]
+#[case::register_sub("xtask/src/register/manifest.rs")]
+#[case::known_failures("xtask/src/known_failures.rs")]
+#[case::quarantine("xtask/src/quarantine.rs")]
+fn pre_lock_filter_defers_floor_guard_for_all_ratchet_checker_sources(#[case] path: &str) {
+    let (workspace, _) = pull_request();
+    workspace.write(path, b"// updated checker\n");
+    commit_all(&workspace, "Update ratchet checker");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("prefilter-fails"), "floor-guard\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("deferring `floor-guard` to the merged gate worktree"),
+        "expected floor-guard deferral for `{path}`:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just floor-guard ")),
+        "pre-lock filter must defer `floor-guard` for `{path}`: {:?}",
+        run.calls
+    );
+}
+
+/// BUG-11: `just merge` refuses to merge when the gate leaves a non-empty
+/// `target/skipped.txt`, even if `just pre-merge` exited 0.
+#[test]
+fn merge_refuses_non_empty_skipped_txt() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("write-skipped"), b"1\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("target/skipped.txt is non-empty")
+            || run.stderr.contains("target/skipped.txt is non-empty"),
+        "expected non-empty target/skipped.txt refusal:\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("gh pr merge ")),
+        "must not merge PR when target/skipped.txt is non-empty: {:?}",
+        run.calls
+    );
+}
+
 /// On any non-zero gate exit, `ci/merge-pr.sh` writes a compact
 /// `<run>.summary.txt` alongside `<run>.log` and `<run>.status` with failed
 /// step names, failing test names, and the last 40 lines of the log.
@@ -3794,7 +3870,7 @@ fn quick_override_forces_quick_gate_on_full_affected_records_mode_verifies_and_d
     let run = merge_with(
         &workspace,
         &stand_in,
-        &["--quick"],
+        &["--quick=owner-approved hotfix"],
         &[
             ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
             ("GOODFETCH_GATE_TIMINGS", &timings_arg),
@@ -3824,7 +3900,7 @@ fn quick_override_forces_quick_gate_on_full_affected_records_mode_verifies_and_d
         "--quick must not invoke stress listings: {:?}",
         run.calls
     );
-    let expected_reason = "`just pre-merge quick` (the owner asked for it with `--quick`, running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)";
+    let expected_reason = "`just pre-merge quick` (the owner asked for it with `--quick`, reason: owner-approved hotfix; running T1 quick checks without T2 integration suites, 20x stress or smoke journeys)";
     let merged = run
         .calls
         .iter()
@@ -3888,10 +3964,10 @@ fn quick_override_forces_quick_gate_on_full_affected_records_mode_verifies_and_d
 /// `--observe-t2`) fail immediately with exit code 2 and a clear stderr
 /// message before starting any gate process or taking locks.
 #[rstest]
-#[case::full_and_quick(&["--full", "--quick"], "--full and --quick")]
-#[case::quick_and_full(&["--quick", "--full"], "--full and --quick")]
-#[case::quick_and_observe_t2(&["--quick", "--observe-t2"], "--quick and --observe-t2")]
-#[case::observe_t2_and_quick(&["--observe-t2", "--quick"], "--quick and --observe-t2")]
+#[case::full_and_quick(&["--full", "--quick=hotfix"], "--full and --quick")]
+#[case::quick_and_full(&["--quick=hotfix", "--full"], "--full and --quick")]
+#[case::quick_and_observe_t2(&["--quick=hotfix", "--observe-t2"], "--quick and --observe-t2")]
+#[case::observe_t2_and_quick(&["--observe-t2", "--quick=hotfix"], "--quick and --observe-t2")]
 fn quick_override_rejects_mutually_exclusive_flags_with_exit_2(
     #[case] options: &[&str],
     #[case] expected_pair: &str,

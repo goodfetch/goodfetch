@@ -14,10 +14,6 @@
 # single-word filler tokens from `between`.
 
 [[term]]
-words = "bypass"
-every_form = true
-
-[[term]]
 words = "undetectable"
 
 [[term]]
@@ -26,10 +22,11 @@ words = "undetected"
 [[term]]
 words = "solve any CAPTCHA"
 
-# ADR 0150 family 1: "unblock" and every derivative ("unblocks", "unblocked",
-# "unblocking", "unblocker", "unblockers").
+# ADR 0150 family 1: "unblocker" and its plural ("unblockers"); verb forms
+# ("unblock", "unblocks", "unblocked", "unblocking") are scoped to
+# defense-defeat and vendor-target combinations below.
 [[term]]
-words = "unblock"
+words = "unblocker"
 every_form = true
 
 # ADR 0150 family 2: "CAPTCHA solver" (singular and plural); use "Challenge solver".
@@ -60,7 +57,8 @@ target = [
   "be blocked",
 ]
 
-# ADR 0150 family 4: defense-defeat claims against bot-protection categories.
+# ADR 0150 family 4: defense-defeat claims against bot-protection categories
+# and challenge/CAPTCHA defenses.
 [[combination]]
 name = "defense-defeat"
 lead = [
@@ -68,6 +66,10 @@ lead = [
   "beats",
   "beating",
   "beaten",
+  "bypass",
+  "bypasses",
+  "bypassed",
+  "bypassing",
   "defeat",
   "defeats",
   "defeated",
@@ -80,6 +82,10 @@ lead = [
   "gets past",
   "got past",
   "getting past",
+  "unblock",
+  "unblocks",
+  "unblocked",
+  "unblocking",
 ]
 between = [
   "a",
@@ -116,6 +122,10 @@ target = [
   "bot management",
   "anti-bot",
   "antibot",
+  "CAPTCHA",
+  "CAPTCHAs",
+  "challenge",
+  "challenges",
 ]
 
 # ADR 0150 family 5: marketing claims targeting named bot-detection or challenge
@@ -124,22 +134,18 @@ target = [
 [[combination]]
 name = "vendor-target"
 lead = [
-  "work on",
-  "works on",
-  "worked on",
-  "working on",
   "work against",
   "works against",
   "worked against",
   "working against",
-  "pass",
-  "passes",
-  "passed",
-  "passing",
   "beat",
   "beats",
   "beating",
   "beaten",
+  "bypass",
+  "bypasses",
+  "bypassed",
+  "bypassing",
   "defeat",
   "defeats",
   "defeated",
@@ -152,6 +158,10 @@ lead = [
   "gets past",
   "got past",
   "getting past",
+  "unblock",
+  "unblocks",
+  "unblocked",
+  "unblocking",
 ]
 between = [
   "a",

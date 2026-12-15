@@ -20,7 +20,12 @@ from goodfetch_collie_client.generated.errors import (
     NavigationFailedError,
     SettingInvalidError,
 )
-from goodfetch_collie_client.generated.models import SecretHeader, SecretHeader1
+from goodfetch_collie_client.generated.models import (
+    SecretHeader,
+    SecretHeader1,
+    SessionId,
+)
+from goodfetch_collie_client.raw_call import carried_id
 from goodfetch_foxhound import (
     AsyncAfterResponseContext,
     AsyncBeforeRecordCommitContext,
@@ -179,6 +184,8 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
 
         # 2. Scoped + mixed + unscoped Hooks run in declaration order after settings
         events: list[str] = []
+        hook_session_id: SessionId | None = None
+        handler_session_id: SessionId | None = None
         crawl = AsyncCrawl()
         book = crawl.label("book", payload=BookPayload)
         author = crawl.label("author", payload=AuthorPayload)
@@ -206,6 +213,10 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
 
         @crawl.page_ready(labels=[book], name="ready_book")
         async def ready_book(ctx: AsyncPageHookContext[BookPayload]) -> None:
+            nonlocal hook_session_id
+            sid = carried_id(ctx.page.session)
+            assert isinstance(sid, SessionId)
+            hook_session_id = sid
             events.append(f"page_ready:{ctx.request.payload.shelf}")
 
         @crawl.before_record_commit(
@@ -218,6 +229,10 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
 
         @crawl.handle(book)
         async def handle_book(ctx: AsyncCrawlContext[BookPayload]) -> None:
+            nonlocal handler_session_id
+            sid = carried_id(ctx.page.session)
+            assert isinstance(sid, SessionId)
+            handler_session_id = sid
             await ctx.push(
                 titles, BookRecord(title=f"shelf-{ctx.request.payload.shelf}")
             )
@@ -258,6 +273,9 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
         assert "before:both:author" in events
         assert "after:author:200" in events
         assert sum(1 for e in events if e.startswith("before:first_book")) == 1
+        assert hook_session_id is not None
+        assert hook_session_id.root != ""
+        assert hook_session_id == handler_session_id
 
 
 class ItemRecord(BaseModel):

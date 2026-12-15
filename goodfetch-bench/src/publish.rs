@@ -5456,10 +5456,10 @@ mod tests {
             let task = &mut bad_field.antibot_w8.as_mut().unwrap().task_outcomes[0];
             match field_case {
                 "vendor" => task.vendor = Some("undetectable-vendor".to_owned()),
-                "detector" => task.detector = Some("bypass-detector".to_owned()),
+                "detector" => task.detector = Some("bypass-antibot-detector".to_owned()),
                 "oracle_outcome" => task.oracle_outcome = Some("evade bot detection".to_owned()),
                 "vendor_verdict_outcome" => {
-                    task.vendor_verdict_outcome = Some("passed cloudflare".to_owned());
+                    task.vendor_verdict_outcome = Some("bypassed cloudflare".to_owned());
                 }
                 _ => unreachable!(),
             }

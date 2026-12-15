@@ -229,7 +229,8 @@ class Schedules:
         zone is the Daemon host's when the definition names none. One store
         transaction: a cancel stops it only before it commits.
 
-        As `AsyncSchedules.create` does.
+        Left out, `timeout` takes `timeout.wait`, by default
+        `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -247,7 +248,8 @@ class Schedules:
     ) -> list[ScheduleInfo]:
         """Lists every Schedule of the Schedule store, by ID.
 
-        As `AsyncSchedules.list` does.
+        Left out, `timeout` takes `timeout.wait`, by default
+        `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -258,10 +260,11 @@ class Schedules:
     def get(
         self, id: str, *, timeout: timedelta | NotGiven | None = not_given
     ) -> Schedule:
-        """Answers the `Schedule` of `id`, as `AsyncSchedules.get` does.
+        """Answers the `Schedule` of `id` once the store said it holds one.
 
         Reads the Schedule of an ID. An ID the store does not hold fails with
-        `schedule_not_found`.
+        `schedule_not_found`. The handle's `info()` reads it again. Left out,
+        `timeout` takes `timeout.wait`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -286,9 +289,8 @@ class Schedules:
         Describes a Schedule's trigger in plain words and lists its next
         Occurrences in a time zone strictly after `after` (now when absent; 5
         by default, at most 100), including DST transitions. A trigger that
-        does not parse fails with `schedule_trigger_invalid`.
-
-        As `AsyncSchedules.preview` does.
+        does not parse fails with `schedule_trigger_invalid`. Left out,
+        `timeout` takes `timeout.wait`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

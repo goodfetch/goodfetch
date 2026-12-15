@@ -4,7 +4,6 @@ ablation = [
     "backend",
     "bricks",
     "identity",
-    "lock",
     "platform",
     "proving_ground",
     "schema",
@@ -14,7 +13,7 @@ ablation = [
     "valgrind",
 ]
 adapter = ["backend", "collie_actions", "competitor", "container_pod", "platform", "types"]
-antibot_w8 = ["competitor", "types"]
+antibot_w8 = ["competitor"]
 backend = ["chrome", "identity", "types"]
 baseline = [
     "ablation",
@@ -62,7 +61,6 @@ compare = [
     "collie_actions",
     "competitor",
     "container_pod",
-    "extraction",
     "gate",
     "identity",
     "network",
@@ -82,7 +80,6 @@ container_pod = ["competitor", "types"]
 extraction = [
     "backend",
     "identity",
-    "lock",
     "platform",
     "proving_ground",
     "schema",
@@ -107,12 +104,9 @@ lock = ["types"]
 network = ["schema", "types"]
 open_loop = [
     "backend",
-    "bricks",
     "identity",
-    "lock",
     "schema",
     "session",
-    "telemetry",
     "types",
 ]
 pgo = ["competitor", "types", "workloads"]

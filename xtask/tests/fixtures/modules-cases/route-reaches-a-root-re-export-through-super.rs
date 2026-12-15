@@ -2,5 +2,5 @@
 
 pub(crate) fn route() -> u64 {
     let _beat = super::super::Tick;
-    0
+    super::super::retry::retry()
 }

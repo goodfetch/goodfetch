@@ -27,6 +27,14 @@
 #    is fixed in the same pull request, as STYLE.md's "no open security
 #    advisory" asks.
 
+# Snapshot metadata used by `xtask advisories check` to report snapshot age on
+# normal runs and fail closed on T3/release runs once the snapshot exceeds
+# `max_age_days` (OD-11; manual `just audit-live` remains the live check per
+# ADR 0135).
+[snapshot]
+date = "2026-11-01"
+max_age_days = 30
+
 # RustSec's advisory database, read by cargo-deny and cargo-audit: a commit
 # of its Git repository, fetched alone.
 [rustsec]

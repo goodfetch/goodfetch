@@ -13,12 +13,14 @@ pub const EVENT_UNINSTALL_FILTER_REMOVED: u32 = 1004;
 pub const EVENT_ENGINE_EXIT_CLEANUP: u32 = 1005;
 pub const EVENT_SERVICE_STOP_DRAIN: u32 = 1006;
 pub const EVENT_CALLER_REJECTED: u32 = 2001;
+pub const EVENT_SERVICE_FAILED: u32 = 2002;
 
 /// Severity level mapped to Windows Event Log `EVENTLOG_*_TYPE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventSeverity {
     Information,
     Warning,
+    Error,
 }
 
 /// One structured filter-broker audit event written to the Windows Event Log.
@@ -65,6 +67,8 @@ pub enum BrokerEvent {
     },
     /// A named-pipe caller failed Goodfetch release-attestation verification.
     CallerRejected { caller_pid: u32, reason: String },
+    /// The Windows service's main named-pipe server loop failed fatally.
+    ServiceFailed { error: String },
 }
 
 /// Why an instance's persistent WFP filter was removed.
@@ -88,6 +92,7 @@ impl BrokerEvent {
             Self::EngineExitCleanup { .. } => EVENT_ENGINE_EXIT_CLEANUP,
             Self::ServiceStopDrain { .. } => EVENT_SERVICE_STOP_DRAIN,
             Self::CallerRejected { .. } => EVENT_CALLER_REJECTED,
+            Self::ServiceFailed { .. } => EVENT_SERVICE_FAILED,
         }
     }
 
@@ -96,6 +101,7 @@ impl BrokerEvent {
     pub const fn severity(&self) -> EventSeverity {
         match self {
             Self::CallerRejected { .. } => EventSeverity::Warning,
+            Self::ServiceFailed { .. } => EventSeverity::Error,
             _ => EventSeverity::Information,
         }
     }
@@ -155,6 +161,9 @@ impl fmt::Display for BrokerEvent {
                 formatter,
                 "Broker caller rejected: pid={caller_pid} reason={reason}"
             ),
+            Self::ServiceFailed { error } => {
+                write!(formatter, "Broker service loop failed: {error}")
+            }
         }
     }
 }

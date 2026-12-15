@@ -9,6 +9,11 @@
 )]
 
 use std::sync::MutexGuard;
+pub(crate) use std::sync::atomic::Ordering;
+
+pub(crate) type AtomicBool = std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+pub(crate) type AtomicUsize = std::sync::atomic::AtomicUsize;
 
 /// A lock carrying the interrupted-state rule.
 pub(crate) struct Mutex<T>(std::sync::Mutex<T>);

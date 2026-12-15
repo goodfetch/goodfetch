@@ -58,6 +58,7 @@ export type FoxhoundWireType =
   | "HandlerFailedDetails"
   | "HeldDomain"
   | "HookEnd"
+  | "HookPageRef"
   | "InFlightRequest"
   | "LastmodTrustHost"
   | "LearnedRule"
@@ -124,7 +125,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlConcurrency": { fields: { "allowance_set_by": "allowanceSetBy", "handler_concurrency": "handlerConcurrency", "handler_concurrency_layer": "handlerConcurrencyLayer", "open_pages": "openPages", "page_allowance": "pageAllowance" } },
     "CrawlDeclaration": { fields: { "labels": ["labels", { items: { type: "DeclaredLabel" } }], "seeds": ["seeds", { items: { type: "Seed" } }] } },
     "CrawlExtraction": { fields: { "fields": ["fields", { values: { type: "PageField" } }] } },
-    "CrawlHookHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page_id": "pageId", "previous_error": "previousError", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "secret_headers": "secretHeaders" } },
+    "CrawlHookHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page": ["page", { type: "HookPageRef" }], "previous_error": "previousError", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "secret_headers": "secretHeaders" } },
     "CrawlHookHandled": { fields: { "secret_headers": "secretHeaders" } },
     "CrawlRequestEnqueueLinksByClickingElementsParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueLinksParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
@@ -169,6 +170,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "HandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "HeldDomain": { fields: { "next_admitted_at": ["nextAdmittedAt", "time"] } },
     "HookEnd": { union: { tag: "kind", known: ["answered", "skipped", "retry_requested", "dropped", "rejected", "blocked", "failed"], path: { fields: { "secret_headers": "secretHeaders" } } } },
+    "HookPageRef": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "InFlightRequest": { fields: { "request_id": "requestId", "started_at": ["startedAt", "time"] } },
     "LastmodTrustHost": { fields: { "claims_judged": "claimsJudged", "false_claims": "falseClaims" } },
     "LearnedRule": { fields: { "merged_total": "mergedTotal" } },

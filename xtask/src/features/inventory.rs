@@ -9,6 +9,7 @@ use anyhow::Result;
 use goodfetch_protocol::catalog::Product;
 use serde_json::Value;
 
+use super::areas::AreaResolver;
 use super::command::CommandLines;
 use super::entry::{Carriers, unreadable};
 use super::files::{self, AreasFile, Feature, Inventory};
@@ -39,6 +40,7 @@ pub(crate) struct Sources<'a> {
 pub(crate) fn generate(sources: &Sources<'_>) -> Result<Inventory> {
     let areas: AreasFile = files::read_optional_toml(sources.root, files::AREAS)
         .map_err(|error| unreadable(error, files::AREAS))?;
+    let resolver = AreaResolver::load(sources.root, &areas)?;
     let mut entries = story::entries(sources.root)?;
     entries.extend(row::entries(sources.root)?);
     entries.extend(contract::entries(sources.catalog));
@@ -55,7 +57,7 @@ pub(crate) fn generate(sources: &Sources<'_>) -> Result<Inventory> {
         .map(|entry| {
             let area = entry
                 .area
-                .or_else(|| match areas.owners(entry.kind, &entry.name)[..] {
+                .or_else(|| match resolver.owners(entry.kind, &entry.name)[..] {
                     [area] => Some(area),
                     _ => None,
                 });

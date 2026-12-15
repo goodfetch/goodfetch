@@ -10,6 +10,7 @@
 )]
 
 mod adapter;
+mod areas;
 mod audit;
 mod check;
 mod client_scan;

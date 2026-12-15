@@ -14,7 +14,6 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -28,7 +27,7 @@ use url::{Origin, Url};
 
 use crate::call_error::CallError;
 use crate::plugin_gate::PluginFetch;
-use crate::sync::StateOwner;
+use crate::sync::{AtomicUsize, Ordering, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
 
 /// Maximum bytes read for an HTTP proxy request header block.

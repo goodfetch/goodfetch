@@ -6,7 +6,14 @@
 import * as fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { encodeMessage, parseLine } from "./framing.ts";
-import { nonJSON, type JSONObject, type JSONValue } from "./json.ts";
+import {
+  assertJsonObject,
+  assertJsonValue,
+  checkJsonObject,
+  nonJSON,
+  type JSONObject,
+  type JSONValue,
+} from "./json.ts";
 import { KeyValueStore, type KeyValueStoreHost, type StoredValue } from "./key-value-store.ts";
 
 /** Any JSON value, whose object keys include `__proto__` and pointer escapes. */
@@ -182,6 +189,81 @@ describe("nonJSON", () => {
       expect(nonJSON(JSON.parse('{"__proto__": {"polluted": true}}'))).toBeUndefined();
     },
   );
+});
+
+describe("assertJsonObject / checkJsonObject / assertJsonValue", () => {
+  test("assertJsonObject narrows plain JSON objects and rejects primitives, null, arrays, and non-JSON members", () => {
+    const valid: unknown = { title: "Dune", pages: 412, nested: [1, null, { ok: true }] };
+    assertJsonObject(valid);
+    const typed: JSONObject = valid;
+    expect(typed).toEqual({ title: "Dune", pages: 412, nested: [1, null, { ok: true }] });
+
+    const bare: unknown = { __proto__: null, a: 1 };
+    assertJsonObject(bare);
+    expect(bare["a"]).toBe(1);
+
+    for (const [value, expected] of [
+      [null, /null/],
+      [[1, 2], /an array/],
+      ["text", /a string/],
+      [42, /a number/],
+      [true, /a boolean/],
+      [undefined, /undefined/],
+      [{ bad: Number.NaN }, /NaN.*\/bad/],
+      [new Map(), /a Map/],
+    ] as const) {
+      expect(() => {
+        assertJsonObject(value);
+      }).toThrow(TypeError);
+      expect(() => {
+        assertJsonObject(value);
+      }).toThrow(expected);
+    }
+  });
+
+  test("assertJsonObject invokes custom onInvalid callback with the NonJSON refusal", () => {
+    class CustomRefusal extends Error {
+      readonly path: string;
+      readonly found: string;
+      constructor(path: string, found: string) {
+        super(`${found} at ${path}`);
+        this.path = path;
+        this.found = found;
+      }
+    }
+
+    expect(() => {
+      assertJsonObject({ items: [1, 2n] }, (refusal) => {
+        throw new CustomRefusal(refusal.path, refusal.found);
+      });
+    }).toThrow(expect.objectContaining({ path: "/items/1", found: "a bigint" }));
+  });
+
+  test("checkJsonObject returns a narrowed result without throwing", () => {
+    const ok = checkJsonObject({ id: "1", ok: true });
+    expect(ok).toEqual({ ok: true, value: { id: "1", ok: true } });
+
+    expect(checkJsonObject([1, 2])).toEqual({
+      ok: false,
+      refusal: { path: "", found: "an array" },
+    });
+    expect(checkJsonObject({ price: Number.POSITIVE_INFINITY })).toEqual({
+      ok: false,
+      refusal: { path: "/price", found: "Infinity" },
+    });
+  });
+
+  test("assertJsonValue narrows any JSON value including primitives, null, and arrays", () => {
+    for (const input of [null, true, 42, "ok", [1, "a"], { k: null }] as unknown[]) {
+      assertJsonValue(input);
+      const typed: JSONValue = input;
+      expect(typed).toEqual(input);
+    }
+
+    expect(() => {
+      assertJsonValue({ a: new Set() });
+    }).toThrow(TypeError);
+  });
 });
 
 describe("a value through the Key-value store", () => {

@@ -23,7 +23,7 @@ import {
   type KeyValueStoreAttempt,
   type KeyValueStoreSetParams,
 } from "./generated/index.ts";
-import { nonJSON, type JSONValue } from "./json.ts";
+import { assertJsonValue, type JSONValue } from "./json.ts";
 import { warnEntry } from "./markers.ts";
 import type { ChannelOpenOptions } from "./rpc.ts";
 import {
@@ -73,7 +73,7 @@ export interface KeyValueStoreHost {
   /** The committed value of `key` in the Run's store, or `null` when it is absent. */
   get(runId: string, key: string): Promise<JSONValue>;
   /** Commits `value` for `key`. */
-  set(runId: string, key: string, value: StoredValue): Promise<void>;
+  set(runId: string, key: string, value: JSONValue): Promise<void>;
   /** The committed bytes of `key` in the Run's store, or `null` when it is absent. */
   getBytes(runId: string, key: string): Promise<StoredBytes | null>;
   /** Commits `content` of `contentType` for `key`. */
@@ -218,8 +218,7 @@ export class KeyValueStore {
   ): Promise<void>;
   async set(key: string, value: unknown, schema?: Schema): Promise<void> {
     this.#ensureOpen("key_value_store.set");
-    const refusal = nonJSON(value);
-    if (refusal) {
+    assertJsonValue(value, (refusal) => {
       throw new ValueInvalidError(
         `The Key-value store refused the value of ${JSON.stringify(key)}: ${refusal.found} at ${refusal.path || "its root"} is not JSON.`,
         {
@@ -227,16 +226,14 @@ export class KeyValueStore {
           details: { key, refused: "value", reason: "value_not_json", path: refusal.path },
         },
       );
-    }
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `nonJSON` found nothing that is not JSON.
-    const json = value as StoredValue;
+    });
     if (schema !== undefined) {
-      const parsed = await parse(schema, json);
+      const parsed = await parse(schema, value);
       if ("issues" in parsed) {
         throw schemaRefusal(key, "given", parsed.issues);
       }
     }
-    await this.#host.set(this.#runId, key, json);
+    await this.#host.set(this.#runId, key, value);
   }
 
   /**

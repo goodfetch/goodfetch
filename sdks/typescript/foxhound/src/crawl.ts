@@ -22,8 +22,9 @@ import {
 } from "@goodfetch/collie-client";
 import type { SecretHeader, UrlMatcher } from "@goodfetch/collie-client/generated";
 import {
+  assertJsonObject,
+  checkJsonObject,
   linkPatternOnWire,
-  nonJSON,
   parse,
   wireSchema,
   type SchemaIssue,
@@ -210,17 +211,16 @@ export async function checkRecords(
   const held: { position: number; record: WireObject }[] = [];
   const refused: InvalidRecord[] = [];
   for (const [position, record] of records.entries()) {
-    const found = nonJSON(record);
-    if (found !== undefined) {
+    const checked = checkJsonObject(record);
+    if (!checked.ok) {
       refused.push({
         position,
-        issues: [{ path: found.path, message: `${found.found} is not JSON` }],
+        issues: [{ path: checked.refusal.path, message: `${checked.refusal.found} is not JSON` }],
       });
       continue;
     }
     if (schema !== undefined) {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `nonJSON` found nothing that is not JSON.
-      const parsed = await parse(schema, record as JSONObject);
+      const parsed = await parse(schema, checked.value);
       if ("issues" in parsed) {
         refused.push({
           position,
@@ -229,8 +229,7 @@ export async function checkRecords(
         continue;
       }
     }
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `push` types each Record as an object, and `nonJSON` found nothing that is not JSON.
-    held.push({ position, record: wireObject(record as object) });
+    held.push({ position, record: wireObject(checked.value) });
   }
   return { held, refused };
 }
@@ -1765,14 +1764,12 @@ export function payloadOf(
   payload: unknown,
 ): { readonly payload?: WireObject } {
   if (!payloadSchemas.has(label)) return {};
-  const refusal = nonJSON(payload);
-  if (refusal !== undefined) {
+  assertJsonObject(payload, (refusal) => {
     throw payloadRefused(label.name, [
       { path: refusal.path, message: `${refusal.found} is not JSON` },
     ]);
-  }
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `nonJSON` found nothing that is not JSON, and `PayloadThen` types a Payload as an object.
-  return { payload: payload as WireObject };
+  });
+  return { payload };
 }
 
 /**

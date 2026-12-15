@@ -34,6 +34,84 @@ export function nonJSON(value: unknown): NonJSON | undefined {
   return firstNonJSON(value, "", new Set());
 }
 
+/** Where a value is not a plain JSON object, or holds a non-JSON member. */
+function nonJSONObject(value: unknown): NonJSON | undefined {
+  const refusal = nonJSON(value);
+  if (refusal !== undefined) {
+    return refusal;
+  }
+  if (value === null) {
+    return { path: "", found: "null" };
+  }
+  if (Array.isArray(value)) {
+    return { path: "", found: "an array" };
+  }
+  if (typeof value !== "object") {
+    return { path: "", found: `a ${typeof value}` };
+  }
+  return undefined;
+}
+
+/** Whether `value` is a plain JSON object whose nested members are all JSON. */
+function isJSONObject(value: unknown): value is JSONObject {
+  return nonJSONObject(value) === undefined;
+}
+
+/** Result of checking that a value is a JSON value of type `T`. */
+export type JsonCheck<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly refusal: NonJSON };
+
+/**
+ * Checks whether `value` is a plain JSON object without throwing, returning
+ * either the narrowed `JSONObject` or the first `NonJSON` refusal.
+ */
+export function checkJsonObject(value: unknown): JsonCheck<JSONObject> {
+  if (isJSONObject(value)) {
+    return { ok: true, value };
+  }
+  return {
+    ok: false,
+    refusal: nonJSONObject(value) ?? { path: "", found: "not a JSON object" },
+  };
+}
+
+/**
+ * Asserts that `value` is a plain JSON object (every nested member is JSON),
+ * narrowing it to `JSONObject`. When invalid, invokes `onInvalid` if given,
+ * or throws a `TypeError` naming the offending value and its JSON Pointer.
+ */
+export function assertJsonObject(
+  value: unknown,
+  onInvalid?: (refusal: NonJSON) => never,
+): asserts value is JSONObject {
+  const refusal = nonJSONObject(value);
+  if (refusal !== undefined) {
+    if (onInvalid !== undefined) {
+      onInvalid(refusal);
+    }
+    throw new TypeError(`${refusal.found} at ${refusal.path || "its root"} is not a JSON object`);
+  }
+}
+
+/**
+ * Asserts that `value` is a JSON value, narrowing it to `JSONValue`. When
+ * invalid, invokes `onInvalid` if given, or throws a `TypeError` naming the
+ * offending value and its JSON Pointer.
+ */
+export function assertJsonValue(
+  value: unknown,
+  onInvalid?: (refusal: NonJSON) => never,
+): asserts value is JSONValue {
+  const refusal = nonJSON(value);
+  if (refusal !== undefined) {
+    if (onInvalid !== undefined) {
+      onInvalid(refusal);
+    }
+    throw new TypeError(`${refusal.found} at ${refusal.path || "its root"} is not JSON`);
+  }
+}
+
 function firstNonJSON(value: unknown, path: string, open: Set<object>): NonJSON | undefined {
   switch (typeof value) {
     case "string":

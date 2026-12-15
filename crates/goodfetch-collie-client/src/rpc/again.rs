@@ -154,21 +154,14 @@ impl Calls {
             let ticket = waiting.permit.ticket;
             let resent = again.and_then(|again| again.resent(id, instance.as_ref()));
             let Some(retry) = resent else {
-                self.stop_timer(waiting.timer_key());
+                self.deadlines.stop(waiting.timer_key());
                 lost.push(waiting);
                 continue;
             };
             if waiting.deadline.is_none()
-                && let Some(mut kept) = engine_keeps
+                && let Some(kept) = engine_keeps
             {
-                if !kept.own {
-                    // Resolved setting defaults get a fresh reconnect hold wait
-                    // while preserving the SettingLimit's layer and origin.
-                    kept.started_at = held_at;
-                    kept.expires_at = held_at.checked_add(kept.after).unwrap_or(kept.expires_at);
-                }
-                let key = self.deadlines.insert_at(ticket, kept.expires_at);
-                waiting.deadline = Some((key, kept));
+                waiting.deadline = Some(self.deadlines.rearm_for_hold(ticket, kept, held_at));
             }
             retries.push(retry);
             self.queued.insert(
@@ -200,7 +193,7 @@ impl Calls {
     pub(super) fn relinked(&mut self, writes: WriteQueue, said: HelloResult) {
         self.writes = writes;
         self.instance = Some(said.engine_instance);
-        self.set_timeouts(said.timeouts);
+        self.deadlines.set_timeouts(said.timeouts);
         self.expire_late_held();
         self.cap(said.max_calls_in_flight);
     }
@@ -220,7 +213,7 @@ async fn meanwhile<T>(
             command = commands.recv() => if !calls.command(command) {
                 return None;
             },
-            Some(id) = calls.next_expired() => {
+            Some(id) = calls.deadlines.next_expired() => {
                 calls.expire(id);
             }
         }

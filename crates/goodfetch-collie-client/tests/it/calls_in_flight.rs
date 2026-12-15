@@ -1779,6 +1779,8 @@ fn queued_deadlines_work_from_a_pure_std_non_tokio_executor() {
         "value": 30,
         "layer": "default",
     }]);
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
     let peer_tasks = tokio_util::task::TaskTracker::new();
     let peer_handle = peer_tasks.spawn_on(
         async move {
@@ -1789,8 +1791,9 @@ fn queued_deadlines_work_from_a_pure_std_non_tokio_executor() {
                 .await
                 .unwrap();
             let first = lines.next_line().await.unwrap().unwrap();
-            // Hold the sole place longer than 30 ms so the queued call expires unsent.
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            first_seen_tx.send(()).unwrap();
+            // Hold the sole place until the queued call expires unsent.
+            release_first_rx.await.unwrap();
             writer.write_all(&reply(&first, &json!({}))).await.unwrap();
             serve_answered(lines, writer).await
         },
@@ -1808,15 +1811,23 @@ fn queued_deadlines_work_from_a_pure_std_non_tokio_executor() {
         )
         .await
         .unwrap();
-        let blocker = numbered(&connection, 0);
+        let mut blocker = numbered(&connection, 0);
+        // Poll `blocker` once so it is submitted and holds the sole place.
+        std::future::poll_fn(|context| {
+            assert!(blocker.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        first_seen_rx.await.unwrap();
         let timed = connection
             .call::<Value>(PAGE_GOTO.name, &json!({ "index": 1 }))
             .wire_timeout("timeout.navigation")
             .into_future();
-        let outcomes = all(vec![blocker, timed]).await;
+        let err = timed.await.unwrap_err().clone_for_assert();
+        release_first_tx.send(()).unwrap();
+        assert!(blocker.await.is_ok());
         connection.close().await.unwrap();
-        assert!(outcomes[0].is_ok());
-        outcomes[1].as_ref().unwrap_err().clone_for_assert()
+        err
     });
 
     let remaining = peer_rt.block_on(peer_handle).unwrap();

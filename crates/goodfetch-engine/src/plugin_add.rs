@@ -17,10 +17,6 @@
 //! digest and approves each permission, recorded in the Audit log as
 //! `plugin_approved`; a policy managed elsewhere is left as it is and the
 //! answer carries the entry to add there.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the lockfile is read and written on the engine's blocking policy, never on an async worker"
-)]
 
 use std::io;
 use std::path::Path;
@@ -29,7 +25,6 @@ use goodfetch_protocol::browser_cache::{
     ARTIFACT_DOWNLOAD_FAILED, ARTIFACT_UNAVAILABLE_OFFLINE, ArtifactDownloadFailedDetails,
     ArtifactId, ArtifactKind, ArtifactUnavailableOfflineDetails,
 };
-use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -41,7 +36,7 @@ use goodfetch_protocol::plugin::approvals::{
     Approvals, Origin, PLUGIN_APPROVED, Permission, stated,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::lockfile::{LOCKFILE_NAME, LockedPlugin, PluginLockfile};
+use goodfetch_protocol::plugin::lockfile::LockedPlugin;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_saved_file::{os_code, reason_of};
@@ -51,7 +46,6 @@ use crate::browser_cache::{BrowserCache, CacheLocation, VerifyMode};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::config;
-use crate::durable;
 use crate::pinned_download::Fetching;
 use crate::plugin_index::PluginIndexStore;
 use crate::plugin_install::{self, AttestationFetchError, InstallError, PullFailure};
@@ -61,11 +55,11 @@ use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict, R
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::run::settings_error;
-use crate::settings::{Layers, Opening, Policy, Resolved, Values, resolve, rewrite};
+use crate::settings::{Opening, Resolved, rewrite};
 use crate::settings_editor::{self, Change, SettingsEditor};
 use crate::tasks::BlockingThreads;
 
-/// Provenance and index inputs used by [`add_checked`] to enforce look-alike
+/// Provenance and index inputs used by `plugin.add` and `plugin.update` for look-alike
 /// name protection and provenance attestation verification (ADR 0033,
 /// issue 916).
 pub struct ProvenancePolicy<'a> {
@@ -102,14 +96,10 @@ pub(crate) async fn open_install_context(
     context: &CallContext,
 ) -> Result<InstallContext, CallError> {
     let engine = context.engine();
-    let beside = match &project {
-        Some(project) => Path::new(&project.path),
-        None => engine.settings().files().user_configuration(),
-    };
-    let lockfile = beside
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(LOCKFILE_NAME);
+    let lockfile = plugin_lockfile::path(
+        project.as_ref(),
+        engine.settings().files().user_configuration(),
+    );
     let (settings, _) = engine
         .settings()
         .open(Opening {
@@ -275,95 +265,6 @@ pub(crate) async fn approve_permissions(
         .map_err(|refused| config::edit_error(refused, context))
 }
 
-/// Installs the Plugin `reference` pins into `store` and pins it in the
-/// lockfile at `lockfile`, through `fetching`, its files read and written
-/// on `blocking`; answers what it pinned.
-///
-/// # Errors
-///
-/// `plugin_lockfile_invalid` or `format_version_unsupported` for a
-/// lockfile the engine does not read, `plugin_digest_mismatch` when it
-/// pins the Plugin's name to another digest, `plugin_installed` when the
-/// store holds the Plugin and the lockfile does not pin it,
-/// `artifact_unavailable_offline` and `artifact_download_failed` for a
-/// pull that did not happen or failed, `plugin_artifact_refused` for an
-/// artifact the engine refuses, and `file_write_failed` when the store or
-/// the lockfile cannot be written; the lockfile is then left as it was.
-///
-/// # Cancel safety
-///
-/// Dropping the future before the bundle's unpack leaves the store and
-/// the lockfile as they were; past it, the Plugin may be in the store and
-/// not pinned, which a later `plugin.add` refuses with `plugin_installed`.
-pub async fn add(
-    reference: &Reference,
-    fetching: &Fetching,
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-    lockfile: &Path,
-) -> Result<PluginAdded, CallError> {
-    let home = store.folder().parent().unwrap_or_else(|| store.folder());
-    let cache = BrowserCache::new(&CacheLocation::new(home, None), blocking.clone());
-    let catalog = RuntimeCatalog::built_in();
-    add_with_runtime(
-        reference,
-        fetching,
-        blocking,
-        store,
-        lockfile,
-        &cache,
-        &catalog,
-        fetching.now(),
-    )
-    .await
-}
-
-/// Installs the Plugin `reference` pins into `store`, fetches and verifies
-/// its declared language runtime into `cache` through `catalog` before
-/// committing the Plugin to `store`, and pins it in `lockfile`, treating the
-/// caller-supplied exact digest as allowed by Operator policy.
-///
-/// # Errors
-///
-/// As [`add`], plus `artifact_unavailable_offline`,
-/// `artifact_download_failed` and `plugin_artifact_refused` for the
-/// Plugin's declared language runtime; on any failure neither the store
-/// nor the lockfile is modified.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each dependency (registry, runtime cache, catalog, lockfile, clock timestamp) is injected explicitly for testing (ADR 0059)"
-)]
-pub async fn add_with_runtime(
-    reference: &Reference,
-    fetching: &Fetching,
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-    lockfile: &Path,
-    cache: &BrowserCache,
-    catalog: &RuntimeCatalog,
-    now: jiff::Timestamp,
-) -> Result<PluginAdded, CallError> {
-    let resolved = allow_exact_digest_policy(reference.plugin(), &reference.index().to_string());
-    let trust = AttestationTrustRoot::bundled();
-    let provenance = ProvenancePolicy {
-        index: None,
-        settings: Some(&resolved),
-        trust: &trust,
-    };
-    add_checked(
-        &reference.to_string(),
-        &provenance,
-        fetching,
-        blocking,
-        store,
-        lockfile,
-        cache,
-        catalog,
-        now,
-    )
-    .await
-}
-
 /// Resolves `raw_reference` against `provenance.index` (refusing look-alike
 /// names without an exact digest with `plugin_name_ambiguous`), verifies the
 /// artifact's provenance attestation against the index-recorded signer
@@ -377,7 +278,22 @@ pub async fn add_with_runtime(
 /// `plugin_name_ambiguous` (`ProgramError`) for a look-alike or ambiguous
 /// name without an exact digest, `plugin_attestation_invalid` for a missing
 /// or mismatching provenance attestation without an Operator policy
-/// exact-digest allowance, plus all errors of [`add_with_runtime`].
+/// exact-digest allowance.
+///
+/// `plugin_lockfile_invalid` or `format_version_unsupported` for a
+/// lockfile the engine does not read, `plugin_digest_mismatch` when it
+/// pins the Plugin's name to another digest, `plugin_installed` when the
+/// store holds the Plugin and the lockfile does not pin it,
+/// `artifact_unavailable_offline` and `artifact_download_failed` for a
+/// pull that did not happen or failed, `plugin_artifact_refused` for an
+/// artifact the engine refuses, and `file_write_failed` when the store or
+/// the lockfile cannot be written. The lockfile is then left as it was.
+///
+/// # Cancel safety
+///
+/// Dropping the future before the bundle's unpack leaves the store and
+/// the lockfile as they were. Past it, the Plugin may be in the store and
+/// not pinned, which a later `plugin.add` refuses with `plugin_installed`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each dependency (provenance policy, registry, runtime cache, catalog, lockfile, clock timestamp) is injected explicitly for testing (ADR 0059)"
@@ -393,21 +309,13 @@ pub async fn add_checked(
     catalog: &RuntimeCatalog,
     now: jiff::Timestamp,
 ) -> Result<PluginAdded, CallError> {
-    let resolved_ref = plugin_provenance::resolve_reference(raw_reference, provenance.index)
-        .map_err(|error| match error {
-            ResolveError::Ambiguous { name, similar } => {
-                plugin_provenance::name_ambiguous_error(&name, similar)
-            }
-            ResolveError::Malformed(err) => {
-                CallError::protocol(ProtocolFailure::InvalidParams, format!("{err}"))
-            }
-        })?;
+    let resolved_ref = provenance.resolve(raw_reference)?;
     let reference = resolved_ref.reference();
     let name = reference.plugin().to_owned();
     let digest = reference.index().to_string();
     let mut pins = {
         let path = lockfile.to_owned();
-        blocking.run(move || read_lockfile(&path)).await?
+        blocking.run(move || plugin_lockfile::load(&path)).await?
     };
     let pinned_signer = match pins.locked(&name) {
         Some(locked) if locked.digest != digest => {
@@ -427,19 +335,9 @@ pub async fn add_checked(
     {
         return Ok(existing);
     }
-    let verified_signer =
-        check_provenance(reference, &name, &digest, provenance, fetching, store).await?;
-    let staged = plugin_install::stage(reference, fetching, blocking, store)
-        .await
-        .map_err(|error| refusal(error, reference, store))?;
-    {
-        let (store_clone, check_name, manifest) =
-            (store.clone(), name.clone(), staged.manifest().clone());
-        blocking
-            .run(move || store_clone.check_scheme_conflict(&check_name, &manifest))
-            .await
-            .map_err(|error| refusal(InstallError::Store(error), reference, store))?;
-    }
+    let (staged, verified_signer) = provenance
+        .stage_checked(reference, fetching, blocking, store)
+        .await?;
     let runtime = staged.manifest().runtime.clone();
     let version = staged.manifest().version.clone();
     let _held_runtime = plugin_runtime::ensure_installed(
@@ -476,9 +374,9 @@ pub async fn add_checked(
             approvals: None,
         })
         .map_err(|found| mismatch(&name, &found.locked, &digest, lockfile))?;
-        let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(&pins));
+        let path = lockfile.to_owned();
         blocking
-            .run(move || write_lockfile(&path, &text))
+            .run(move || plugin_lockfile::save(&path, &pins))
             .await
             .map_err(|error| unwritten(&error, lockfile, &name))?;
     }
@@ -538,7 +436,7 @@ pub(crate) async fn persist_verified_signer(
 /// Fetches provenance attestations for `reference`, translating transport and
 /// parse errors into `CallError` (or returning `Ok(None)` when Operator policy
 /// allows the exact digest and no attestation could be fetched).
-pub(crate) async fn fetch_attestations_or_allow(
+async fn fetch_attestations_or_allow(
     reference: &Reference,
     name: &str,
     digest: &str,
@@ -578,120 +476,112 @@ pub(crate) async fn fetch_attestations_or_allow(
     }
 }
 
-/// Checks provenance attestation for `reference` against `provenance`,
-/// returning the verified [`SignerIdentity`] when attested and matching,
-/// `None` when allowed without a matching attestation (exact digest allowed
-/// in Operator policy, or first-party without attestation), or
-/// `plugin_attestation_invalid` when refused.
-async fn check_provenance(
-    reference: &Reference,
-    name: &str,
-    digest: &str,
-    provenance: &ProvenancePolicy<'_>,
-    fetching: &Fetching,
-    store: &PluginStore,
-) -> Result<Option<SignerIdentity>, CallError> {
-    let policy_allows = provenance.settings.is_some_and(|settings| {
-        plugin_provenance::policy_allows_exact_digest(settings, name, digest)
-    });
-    if policy_allows && provenance.index.is_none() {
-        return Ok(None);
+impl ProvenancePolicy<'_> {
+    pub(crate) fn allows_exact_digest(&self, name: &str, digest: &str) -> bool {
+        self.settings.is_some_and(|settings| {
+            plugin_provenance::policy_allows_exact_digest(settings, name, digest)
+        })
     }
-    let expected_signer = provenance
-        .index
-        .and_then(|idx| idx.entry(name))
-        .map(|entry| &entry.signer);
-    let origin = provenance
-        .index
-        .map_or(Origin::ThirdParty, |idx| idx.origin_of(name, Some(digest)));
-    let Some(attestations) = fetch_attestations_or_allow(
-        reference,
-        name,
-        digest,
-        policy_allows,
-        expected_signer,
-        fetching,
-        store,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    match plugin_provenance::verify_attestations(
-        &attestations,
-        digest,
-        expected_signer,
-        provenance.trust,
-    ) {
-        AttestationVerdict::Verified(signer) => Ok(Some(signer)),
-        AttestationVerdict::Refused {
-            reason,
-            expected_signer,
-            found_signer,
-        } => {
-            if policy_allows
-                || (origin == Origin::FirstParty && reason == AttestationFailureReason::Missing)
-            {
-                return Ok(None);
+
+    /// Resolves an exact reference or a name listed in the Plugin index.
+    pub(crate) fn resolve(
+        &self,
+        raw: &str,
+    ) -> Result<plugin_provenance::ResolvedReference, CallError> {
+        plugin_provenance::resolve_reference(raw, self.index).map_err(|error| match error {
+            ResolveError::Ambiguous { name, similar } => {
+                plugin_provenance::name_ambiguous_error(&name, similar)
             }
-            Err(plugin_provenance::attestation_invalid_error(
-                name,
-                digest,
+            ResolveError::Malformed(err) => {
+                CallError::protocol(ProtocolFailure::InvalidParams, format!("{err}"))
+            }
+        })
+    }
+
+    /// Both install paths check provenance before staging and
+    /// check the manifest against the store before requesting a runtime.
+    pub(crate) async fn stage_checked(
+        &self,
+        reference: &Reference,
+        fetching: &Fetching,
+        blocking: &BlockingThreads,
+        store: &PluginStore,
+    ) -> Result<(plugin_install::StagedPlugin, Option<SignerIdentity>), CallError> {
+        let signer = self.verified_signer(reference, fetching, store).await?;
+        let staged = plugin_install::stage(reference, fetching, blocking, store)
+            .await
+            .map_err(|error| refusal(error, reference, store))?;
+        let plugin_store = store.clone();
+        let name = reference.plugin().to_owned();
+        let manifest = staged.manifest().clone();
+        blocking
+            .run(move || plugin_store.check_scheme_conflict(&name, &manifest))
+            .await
+            .map_err(|error| refusal(InstallError::Store(error), reference, store))?;
+        Ok((staged, signer))
+    }
+
+    /// Only a match against the index authenticates a signer. An exact
+    /// digest allowance can admit the artifact, never identify its signer.
+    async fn verified_signer(
+        &self,
+        reference: &Reference,
+        fetching: &Fetching,
+        store: &PluginStore,
+    ) -> Result<Option<SignerIdentity>, CallError> {
+        let name = reference.plugin();
+        let digest = &reference.index().to_string();
+        let policy_allows = self.allows_exact_digest(name, digest);
+        if policy_allows && self.index.is_none() {
+            return Ok(None);
+        }
+        let expected_signer = self
+            .index
+            .and_then(|idx| idx.entry(name))
+            .map(|entry| &entry.signer);
+        let origin = self
+            .index
+            .map_or(Origin::ThirdParty, |idx| idx.origin_of(name, Some(digest)));
+        let Some(attestations) = fetch_attestations_or_allow(
+            reference,
+            name,
+            digest,
+            policy_allows,
+            expected_signer,
+            fetching,
+            store,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        match plugin_provenance::verify_attestations(
+            &attestations,
+            digest,
+            expected_signer,
+            self.trust,
+        ) {
+            AttestationVerdict::Verified(signer) => Ok(Some(signer)),
+            AttestationVerdict::Refused {
                 reason,
                 expected_signer,
                 found_signer,
-            ))
+            } => {
+                if policy_allows
+                    || (origin == Origin::FirstParty && reason == AttestationFailureReason::Missing)
+                {
+                    return Ok(None);
+                }
+                Err(plugin_provenance::attestation_invalid_error(
+                    name,
+                    digest,
+                    reason,
+                    expected_signer,
+                    found_signer,
+                ))
+            }
         }
     }
-}
-
-/// Constructs a resolved Operator policy allowing the exact `(name, digest)`
-/// pair for callers that explicitly pass a digest-pinned [`Reference`]
-/// without a separate Operator policy.
-fn allow_exact_digest_policy(name: &str, digest: &str) -> Resolved {
-    let mut map = Map::new();
-    map.insert(
-        PLUGINS.name.to_owned(),
-        json!({
-            name: {
-                "allow": true,
-                "digest": digest,
-            }
-        }),
-    );
-    let layers = Layers {
-        operator_policy: Policy {
-            settings: Values::read(SettingsLayer::OperatorPolicy, &map, Product::Collie)
-                .expect("invariant: valid exact-digest Operator policy entry"),
-            ..Policy::default()
-        },
-        ..Layers::default()
-    };
-    resolve(&layers, Product::Collie, Product::Collie)
-        .expect("invariant: single-layer exact-digest policy resolves")
-}
-
-/// The lockfile at `path`, an empty one when there is none.
-pub(crate) fn read_lockfile(path: &Path) -> Result<PluginLockfile, CallError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => plugin_lockfile::read(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PluginLockfile::empty()),
-        Err(error) => Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!(
-                "the Plugin lockfile {} cannot be read: {error}",
-                path.display()
-            ),
-        )),
-    }
-}
-
-/// Writes `text` as the lockfile at `path`, its folder made when missing.
-pub(crate) fn write_lockfile(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        durable::create_folder(folder)?;
-    }
-    durable::replace(path, text.as_bytes())
 }
 
 /// What `plugin.add` answers for the Plugin `held`, pinned to `digest` in

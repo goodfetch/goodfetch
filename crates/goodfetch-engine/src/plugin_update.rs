@@ -15,13 +15,12 @@
 use std::path::Path;
 
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::plugin::add::AttestationFailureReason;
 use goodfetch_protocol::plugin::approvals::{
-    Origin, PLUGIN_PERMISSION_DENIED, Permission, PluginPermissionDeniedDetails, StatedPermission,
-    fix, stated,
+    PLUGIN_PERMISSION_DENIED, Permission, PluginPermissionDeniedDetails, StatedPermission, fix,
+    stated,
 };
-use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::lockfile::LockedPlugin;
+use goodfetch_protocol::plugin::index::SignerIdentity;
+use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::update::{
     PLUGIN_SIGNER_CHANGED, PLUGIN_UPDATE, PermissionDiff, PluginSignerChangedDetails,
     PluginUpdateParams, PluginUpdated,
@@ -35,7 +34,6 @@ use crate::plugin_add::{self, ProvenancePolicy};
 use crate::plugin_install;
 use crate::plugin_lockfile;
 use crate::plugin_oci::Reference;
-use crate::plugin_provenance::{self, AttestationVerdict, ResolveError};
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::tasks::BlockingThreads;
@@ -85,7 +83,11 @@ async fn update_operation(
         ctx.now,
     )
     .await?;
-    if updated.applied {
+    // An allowance for an unattested digest does not approve any of
+    // the manifest's permissions, including previously withheld ones.
+    let by_digest =
+        updated.signer.is_none() && provenance.allows_exact_digest(&updated.name, &updated.digest);
+    if updated.applied && (params.approve || !by_digest) {
         updated.approval = Some(
             plugin_add::approve_permissions(
                 updated.name.clone(),
@@ -113,7 +115,7 @@ async fn update_operation(
 /// - `plugin_name_ambiguous` for a look-alike or ambiguous name without a
 ///   digest,
 /// - `plugin_attestation_invalid` for a missing, malformed, bad-signature or
-///   wrong-digest provenance attestation without an exact-digest policy
+///   wrong-digest or wrong-signer attestation without an exact-digest policy
 ///   allowance,
 /// - `plugin_signer_changed` when the verified signer differs from the
 ///   previously recorded signer and `options.approve_signer_change` is false,
@@ -138,46 +140,28 @@ pub async fn update_checked(
     catalog: &RuntimeCatalog,
     now: jiff::Timestamp,
 ) -> Result<(PluginUpdated, Vec<StatedPermission>), CallError> {
-    let resolved_ref = resolve_update_reference(raw_reference, provenance.index)?;
+    let resolved_ref = provenance.resolve(raw_reference)?;
     let reference = resolved_ref.reference();
     let name = reference.plugin().to_owned();
     let digest = reference.index().to_string();
 
     let installed = read_installed(store, &name, blocking).await?;
     let path = lockfile.to_owned();
-    let mut pins = blocking
-        .run(move || plugin_add::read_lockfile(&path))
-        .await?;
+    let pins = blocking.run(move || plugin_lockfile::load(&path)).await?;
     let previous_signer = pins.locked(&name).and_then(|locked| locked.signer.clone());
     let previous_digest = installed
         .digest
         .clone()
         .or_else(|| pins.locked(&name).map(|locked| locked.digest.clone()));
 
-    let (verified_signer, signer_changed) = check_update_provenance(
-        reference,
-        &name,
-        &digest,
-        previous_signer.as_deref(),
-        provenance,
-        fetching,
-        store,
-    )
-    .await?;
-
-    let staged = plugin_install::stage(reference, fetching, blocking, store)
-        .await
-        .map_err(|error| plugin_add::refusal(error, reference, store))?;
-    {
-        let (store_clone, check_name, manifest) =
-            (store.clone(), name.clone(), staged.manifest().clone());
-        blocking
-            .run(move || store_clone.check_scheme_conflict(&check_name, &manifest))
-            .await
-            .map_err(|error| {
-                plugin_add::refusal(plugin_install::InstallError::Store(error), reference, store)
-            })?;
-    }
+    let (staged, verified_signer) = provenance
+        .stage_checked(reference, fetching, blocking, store)
+        .await?;
+    let rotation = previous_signer
+        .as_deref()
+        .zip(verified_signer.as_ref())
+        .filter(|(previous, signer)| *previous != signer.to_string());
+    let signer_changed = rotation.is_some();
 
     let new_manifest = staged.manifest().clone();
     let diff = PermissionDiff::between(&installed.manifest, &new_manifest);
@@ -190,22 +174,14 @@ pub async fn update_checked(
         drop(staged);
         (new_manifest.version, false)
     } else {
-        check_update_approvals(
-            &name,
-            &digest,
-            options,
-            signer_changed,
-            previous_signer.as_deref(),
-            verified_signer.as_ref(),
-            &diff,
-        )?;
+        check_update_approvals(&name, &digest, options, rotation, &diff)?;
         let held = commit_staged_update(
             staged,
             reference,
             &name,
             &digest,
             verified_signer.as_ref(),
-            &mut pins,
+            pins,
             store,
             lockfile,
             (cache, catalog, now),
@@ -232,38 +208,17 @@ pub async fn update_checked(
     ))
 }
 
-fn resolve_update_reference(
-    raw_reference: &str,
-    index: Option<&PluginIndex>,
-) -> Result<plugin_provenance::ResolvedReference, CallError> {
-    plugin_provenance::resolve_reference(raw_reference, index).map_err(|error| match error {
-        ResolveError::Ambiguous { name, similar } => {
-            plugin_provenance::name_ambiguous_error(&name, similar)
-        }
-        ResolveError::Malformed(err) => {
-            CallError::protocol(ProtocolFailure::InvalidParams, format!("{err}"))
-        }
-    })
-}
-
 fn check_update_approvals(
     name: &str,
     digest: &str,
     options: UpdateOptions,
-    signer_changed: bool,
-    previous_signer: Option<&str>,
-    verified_signer: Option<&SignerIdentity>,
+    rotation: Option<(&str, &SignerIdentity)>,
     diff: &PermissionDiff,
 ) -> Result<(), CallError> {
-    if signer_changed && !options.approve_signer_change {
-        let found = verified_signer
-            .expect("invariant: signer_changed is only true when a verified signer was found");
-        return Err(signer_changed_error(
-            name,
-            previous_signer.unwrap_or_default(),
-            found,
-            digest,
-        ));
+    if let Some((previous, found)) = rotation
+        && !options.approve_signer_change
+    {
+        return Err(signer_changed_error(name, previous, found, digest));
     }
     if diff.requires_approval && !options.approve {
         return Err(permission_approval_required(name, diff));
@@ -281,7 +236,7 @@ async fn commit_staged_update(
     name: &str,
     digest: &str,
     verified_signer: Option<&SignerIdentity>,
-    pins: &mut goodfetch_protocol::plugin::lockfile::PluginLockfile,
+    mut pins: PluginLockfile,
     store: &PluginStore,
     lockfile: &Path,
     (cache, catalog, now): (&BrowserCache, &RuntimeCatalog, jiff::Timestamp),
@@ -314,9 +269,9 @@ async fn commit_staged_update(
         signer: verified_signer.map(ToString::to_string),
         approvals: None,
     });
-    let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(pins));
+    let path = lockfile.to_owned();
     blocking
-        .run(move || plugin_add::write_lockfile(&path, &text))
+        .run(move || plugin_lockfile::save(&path, &pins))
         .await
         .map_err(|error| plugin_add::unwritten(&error, lockfile, name))?;
     Ok(held)
@@ -378,94 +333,6 @@ async fn read_installed(
                 format!("the Plugin store cannot be read: {other}"),
             ),
         })
-}
-
-/// Verifies the target release's provenance attestation and detects whether
-/// its verified signer identity changed from `previous_signer`.
-async fn check_update_provenance(
-    reference: &Reference,
-    name: &str,
-    digest: &str,
-    previous_signer: Option<&str>,
-    provenance: &ProvenancePolicy<'_>,
-    fetching: &Fetching,
-    store: &PluginStore,
-) -> Result<(Option<SignerIdentity>, bool), CallError> {
-    let policy_allows = provenance.settings.is_some_and(|settings| {
-        plugin_provenance::policy_allows_exact_digest(settings, name, digest)
-    });
-    if policy_allows && provenance.index.is_none() && previous_signer.is_none() {
-        return Ok((None, false));
-    }
-    let expected_signer = provenance
-        .index
-        .and_then(|idx| idx.entry(name))
-        .map(|entry| &entry.signer);
-    let origin = provenance
-        .index
-        .map_or(Origin::ThirdParty, |idx| idx.origin_of(name, Some(digest)));
-    let Some(attestations) = plugin_add::fetch_attestations_or_allow(
-        reference,
-        name,
-        digest,
-        policy_allows,
-        expected_signer,
-        fetching,
-        store,
-    )
-    .await?
-    else {
-        return Ok((None, false));
-    };
-    match plugin_provenance::verify_attestations(
-        &attestations,
-        digest,
-        expected_signer,
-        provenance.trust,
-    ) {
-        AttestationVerdict::Verified(signer) => {
-            let changed = previous_signer.is_some_and(|prev| prev != signer.to_string());
-            Ok((Some(signer), changed))
-        }
-        AttestationVerdict::Refused {
-            reason: AttestationFailureReason::SignerMismatch,
-            found_signer: Some(found),
-            expected_signer: expected,
-        } => {
-            if let Some(prev) = previous_signer {
-                let changed = prev != found.to_string();
-                return Ok((Some(found), changed));
-            }
-            if policy_allows {
-                return Ok((Some(found), false));
-            }
-            Err(plugin_provenance::attestation_invalid_error(
-                name,
-                digest,
-                AttestationFailureReason::SignerMismatch,
-                expected,
-                Some(found),
-            ))
-        }
-        AttestationVerdict::Refused {
-            reason,
-            expected_signer: expected,
-            found_signer,
-        } => {
-            if policy_allows
-                || (origin == Origin::FirstParty && reason == AttestationFailureReason::Missing)
-            {
-                return Ok((None, false));
-            }
-            Err(plugin_provenance::attestation_invalid_error(
-                name,
-                digest,
-                reason,
-                expected,
-                found_signer,
-            ))
-        }
-    }
 }
 
 fn signer_changed_error(

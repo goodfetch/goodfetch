@@ -54,6 +54,7 @@ mod tests;
 pub(crate) mod world;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -588,6 +589,56 @@ struct BrowserState {
     /// drop (such as closing a cancelled target or context); `None` only on
     /// an in-process test [`Browser::played`].
     tasks: Option<TaskStarter>,
+    /// Sessions currently guarded by pre-adopt `Fetch.enable` during `noopener`
+    /// popup adoption (`handle_popup_attach`). When Session interception takes
+    /// over `Fetch` via `Fetch.enable` on the session, its token is cancelled
+    /// so the pre-adopt aborter hands off cleanly with zero unintercepted gap
+    /// (ADR 0089 D3).
+    pre_adopt_fetch: SyncMutex<BTreeMap<String, CancellationToken>>,
+}
+
+/// Active pre-adopt `Fetch` guard for a `noopener` popup (`waitingForDebugger:
+/// true`, `canAccessOpener: false`). Keeps pre-adopt `Fetch.enable` active and
+/// aborts every `Fetch.requestPaused` across `Runtime.runIfWaitingForDebugger`,
+/// `prepare_page`, and `handler.take_in` until either Session interception
+/// installs its own `Fetch.enable` (cancelling `handed_off` with zero
+/// unintercepted gap) or the guard disables pre-adopt `Fetch` / closes the
+/// rejected target (ADR 0089 D3).
+struct PreAdoptFetch {
+    state: Arc<BrowserState>,
+    session_id: String,
+    events: Subscription,
+    handed_off: CancellationToken,
+    deferred: Option<(String, Option<String>)>,
+}
+
+impl PreAdoptFetch {
+    fn new(state: Arc<BrowserState>, session: &TargetSession, events: Subscription) -> Self {
+        let handed_off = CancellationToken::new();
+        state
+            .pre_adopt_fetch
+            .lock()
+            .insert(session.0.clone(), handed_off.clone());
+        Self {
+            state,
+            session_id: session.0.clone(),
+            events,
+            handed_off,
+            deferred: None,
+        }
+    }
+
+    fn was_handed_off(&self) -> bool {
+        self.handed_off.is_cancelled()
+    }
+}
+
+impl Drop for PreAdoptFetch {
+    fn drop(&mut self) {
+        if let Some(mut map) = self.state.pre_adopt_fetch.lock_on_drop() {
+            map.remove(&self.session_id);
+        }
+    }
 }
 
 impl BrowserState {
@@ -1581,41 +1632,51 @@ impl Browser {
         // `prepare_page` deadlock until `Runtime.runIfWaitingForDebugger`
         // unpauses the navigation throttle. Enable browser-process `Fetch`
         // first so the initial navigation pauses before any byte leaves,
-        // unpause, abort and capture its URL so the renderer activates, run
-        // `prepare_page` + `take_in`, and replay `Page.navigate` under the
-        // adopted interception (ADR 0089 D3).
+        // unpause, abort and capture its URL so the renderer activates, keep
+        // pre-adopt `Fetch` active across `prepare_page` and `handler.take_in`
+        // until Session interception installs its own `Fetch.enable` (or, on a
+        // clean relayed Session, disable pre-adopt `Fetch` after `take_in`
+        // succeeds), and replay `Page.navigate` under the adopted interception
+        // (ADR 0089 D3).
+        let mut pre_adopt: Option<PreAdoptFetch> = None;
         let prepared = if adopted.is_none() && waiting && !info.can_access_opener {
-            let res = self.prepare_noopener_popup(&session, &emulation).await;
-            waiting = false;
+            let res = self
+                .prepare_noopener_popup(&session, &emulation, &mut pre_adopt)
+                .await;
+            if pre_adopt.is_some() {
+                waiting = false;
+            }
             res
         } else {
-            self.prepare_page(&session, &emulation).await.map(|()| None)
+            self.prepare_page(&session, &emulation).await
         };
-        let (taken, deferred_navigation) = match prepared {
-            Ok(deferred) => {
+        let taken = match prepared {
+            Ok(()) => {
                 let attached_target =
                     AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
-                let ok = if adopted.is_some() {
+                if adopted.is_some() {
                     handler.take_in_lent(attached_target, opener).await
+                } else if let Some(guard) = pre_adopt.as_mut() {
+                    self.run_aborting_pre_adopt_fetch(
+                        &session,
+                        &mut guard.events,
+                        &mut guard.deferred,
+                        Some(&guard.handed_off),
+                        handler.take_in(attached_target, opener),
+                    )
+                    .await
                 } else {
                     handler.take_in(attached_target, opener).await
-                };
-                (ok, deferred)
+                }
             }
             Err(error) => {
                 tracing::debug!(%error, "a popup went before it was prepared");
-                (false, None)
+                false
             }
         };
         if taken {
-            self.resume_target(&session, waiting).await;
-            if let Some(adopted) = adopted {
-                let _ = adopted.send(Some(session.clone()));
-            }
-            if let Some((url, referrer)) = deferred_navigation {
-                self.replay_deferred_navigation(&session, url, referrer)
-                    .await;
-            }
+            self.finish_taken_popup(target, &session, waiting, adopted, pre_adopt)
+                .await;
             return;
         }
         if let Some(adopted) = adopted {
@@ -1624,11 +1685,99 @@ impl Browser {
         tracing::warn!(
             "a popup of a Session's page was not taken in, so it is closed before it runs"
         );
-        if let Err(failure) = self
-            .try_send(None, &target::CloseTargetParams { target_id: target })
-            .await
-        {
+        self.close_rejected_popup(target, pre_adopt.as_mut().map(|g| (&session, g)))
+            .await;
+    }
+
+    /// Completes adoption of a popup or lent tab after `take_in` /
+    /// `take_in_lent` succeeded: disables temporary pre-adopt `Fetch` on clean
+    /// relayed Sessions (`!was_handed_off()`), failing closed on error, then
+    /// resumes, notifies any lent waiter, and replays any deferred navigation.
+    async fn finish_taken_popup(
+        &self,
+        target: target::TargetID,
+        session: &TargetSession,
+        waiting: bool,
+        adopted: Option<tokio::sync::oneshot::Sender<Option<TargetSession>>>,
+        pre_adopt: Option<PreAdoptFetch>,
+    ) {
+        let deferred_navigation = if let Some(mut guard) = pre_adopt {
+            if !guard.was_handed_off() {
+                // Clean relayed Session (`needs_fetch == false`) skipped
+                // `Fetch.enable` and primed relay auth instead: disable
+                // temporary pre-adopt `Fetch` while still aborting paused
+                // requests, and fail closed on error so no popup is left
+                // with stalled pre-adopt `Fetch`.
+                let disabled = self
+                    .run_aborting_pre_adopt_fetch(
+                        session,
+                        &mut guard.events,
+                        &mut guard.deferred,
+                        None,
+                        self.try_send(Some(session), &fetch::DisableParams {}),
+                    )
+                    .await;
+                self.drain_pre_adopt_fetch(session, &mut guard.events, &mut guard.deferred)
+                    .await;
+                if let Err(error) = disabled {
+                    tracing::warn!(
+                        %error,
+                        "could not disable pre-adopt Fetch on a noopener popup, so it is closed"
+                    );
+                    self.close_rejected_popup(target, Some((session, &mut guard)))
+                        .await;
+                    return;
+                }
+            }
+            guard.deferred.take()
+        } else {
+            None
+        };
+        self.resume_target(session, waiting).await;
+        if let Some(adopted) = adopted {
+            let _ = adopted.send(Some(session.clone()));
+        }
+        if let Some((url, referrer)) = deferred_navigation {
+            self.replay_deferred_navigation(session, url, referrer)
+                .await;
+        }
+    }
+
+    /// Closes a popup target that was not taken in (or whose clean-relayed
+    /// pre-adopt `Fetch.disable` failed), keeping any active pre-adopt `Fetch`
+    /// aborter running across `Target.closeTarget` so no request can escape.
+    async fn close_rejected_popup(
+        &self,
+        target: target::TargetID,
+        pre_adopt: Option<(&TargetSession, &mut PreAdoptFetch)>,
+    ) {
+        let close_params = target::CloseTargetParams { target_id: target };
+        let close = self.try_send(None, &close_params);
+        let result = match pre_adopt {
+            Some((session, guard)) => {
+                self.drain_pre_adopt_fetch(session, &mut guard.events, &mut guard.deferred)
+                    .await;
+                self.run_aborting_pre_adopt_fetch(
+                    session,
+                    &mut guard.events,
+                    &mut guard.deferred,
+                    None,
+                    close,
+                )
+                .await
+            }
+            None => close.await,
+        };
+        if let Err(failure) = result {
             tracing::debug!(%failure, "a popup not taken in went before it was closed");
+        }
+    }
+
+    /// Signals any active pre-adopt `Fetch` guard on `session` that Session
+    /// interception has taken over `Fetch` via `Fetch.enable`.
+    fn handoff_pre_adopt_fetch(&self, session: &TargetSession) {
+        if let Some(handed_off) = self.state.pre_adopt_fetch.lock().remove(&session.0) {
+            handed_off.cancel();
         }
     }
 
@@ -1658,16 +1807,19 @@ impl Browser {
     /// Prepares a `noopener` popup (`waitingForDebugger: true`,
     /// `canAccessOpener: false`) without deadlocking Chromium's renderer-less
     /// initial throttle: enables browser-process `Fetch` before unpausing,
-    /// aborts and captures the initial document navigation so the renderer
-    /// activates and `prepare_page` completes, and returns `(url, referrer)`
-    /// for replay once the Session's real `Fetch`/`NavigationGate` is installed.
+    /// stores the active [`PreAdoptFetch`] guard into `pre_adopt` so pre-adopt
+    /// `Fetch` remains active through `handler.take_in` (and through
+    /// `Target.closeTarget` on failure) with zero unintercepted gap, and
+    /// aborts/captures the initial document navigation so the renderer
+    /// activates and `prepare_page` completes (ADR 0089 D3).
     async fn prepare_noopener_popup(
         &self,
         session: &TargetSession,
         emulation: &SessionEmulation,
-    ) -> Result<Option<(String, Option<String>)>, CallError> {
+        pre_adopt: &mut Option<PreAdoptFetch>,
+    ) -> Result<(), CallError> {
         let opening = self.opening();
-        let mut events = self.connection.subscribe(Some(session));
+        let events = self.connection.subscribe(Some(session));
         let fetch_params = fetch::EnableParams {
             patterns: Some(vec![fetch::RequestPattern {
                 url_pattern: Some("*".to_owned()),
@@ -1678,11 +1830,12 @@ impl Browser {
         };
         self.send_browser_setup(Some(session), &fetch_params, &opening)
             .await?;
-        let mut deferred: Option<(String, Option<String>)> = None;
+        let guard = pre_adopt.insert(PreAdoptFetch::new(Arc::clone(&self.state), session, events));
         self.run_aborting_pre_adopt_fetch(
             session,
-            &mut events,
-            &mut deferred,
+            &mut guard.events,
+            &mut guard.deferred,
+            None,
             self.send(
                 Some(session),
                 &runtime::RunIfWaitingForDebuggerParams {},
@@ -1690,38 +1843,40 @@ impl Browser {
             ),
         )
         .await?;
-        let prepared = self
-            .run_aborting_pre_adopt_fetch(
-                session,
-                &mut events,
-                &mut deferred,
-                self.prepare_page(session, emulation),
-            )
-            .await;
-        while let Some(Some(event)) = events.next().now_or_never() {
-            self.abort_pre_adopt_fetch(session, &event, &mut deferred)
-                .await;
-        }
-        if prepared.is_ok() {
-            let _ = self.try_send(Some(session), &fetch::DisableParams {}).await;
-        }
-        prepared.map(|()| deferred)
+        self.run_aborting_pre_adopt_fetch(
+            session,
+            &mut guard.events,
+            &mut guard.deferred,
+            None,
+            self.prepare_page(session, emulation),
+        )
+        .await
     }
 
     /// Drives `future` while aborting any `Fetch.requestPaused` emitted on
-    /// `session`, so neither `Runtime.runIfWaitingForDebugger` nor
-    /// `prepare_page` can deadlock waiting on an unserviced initial navigation.
+    /// `session`, stopping the pre-adopt abort loop as soon as `handed_off`
+    /// cancels (when Session interception takes over `Fetch.enable`).
     async fn run_aborting_pre_adopt_fetch<T>(
         &self,
         session: &TargetSession,
         events: &mut Subscription,
         deferred: &mut Option<(String, Option<String>)>,
+        handed_off: Option<&CancellationToken>,
         future: impl Future<Output = T>,
     ) -> T {
         let mut future = std::pin::pin!(future);
         loop {
+            if handed_off.is_some_and(CancellationToken::is_cancelled) {
+                return future.await;
+            }
             tokio::select! {
                 biased;
+                () = async {
+                    match handed_off {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => return future.await,
                 event = events.next() => {
                     let Some(event) = event else {
                         return future.await;
@@ -1730,6 +1885,19 @@ impl Browser {
                 }
                 result = &mut future => return result,
             }
+        }
+    }
+
+    /// Aborts any already-buffered `Fetch.requestPaused` events queued on
+    /// `events` without waiting.
+    async fn drain_pre_adopt_fetch(
+        &self,
+        session: &TargetSession,
+        events: &mut Subscription,
+        deferred: &mut Option<(String, Option<String>)>,
+    ) {
+        while let Some(Some(event)) = events.next().now_or_never() {
+            self.abort_pre_adopt_fetch(session, &event, deferred).await;
         }
     }
 
@@ -4634,9 +4802,14 @@ impl PageDriver {
         &self,
         params: &C,
     ) -> Result<C::Returns, CallError> {
-        self.browser
+        let result = self
+            .browser
             .send(Some(&self.session), params, &self.browser.opening())
-            .await
+            .await;
+        if result.is_ok() && C::METHOD == fetch::EnableParams::METHOD {
+            self.browser.handoff_pre_adopt_fetch(&self.session);
+        }
+        result
     }
 
     /// Queues `params` on the page's target in strict wire order as one of the
@@ -4773,7 +4946,11 @@ impl PageDriver {
     /// answering the failure itself: the interception's commands, whose
     /// request may be gone.
     pub(crate) async fn command<C: Command>(&self, params: &C) -> Result<C::Returns, Failure> {
-        self.browser.try_send(Some(&self.session), params).await
+        let result = self.browser.try_send(Some(&self.session), params).await;
+        if result.is_ok() && C::METHOD == fetch::EnableParams::METHOD {
+            self.browser.handoff_pre_adopt_fetch(&self.session);
+        }
+        result
     }
 
     /// The cookies of the page's browser context, as the browser holds them
@@ -4891,11 +5068,15 @@ impl PageDriver {
     /// `NavigationGate`, leaving concurrent tabs opened by other owners in a
     /// Borrowed browser's default context untouched (ADR 0056, ADR 0089).
     ///
-    /// When `navigate_url` is `Some` (a non-blank URL requested by the
-    /// borrower), `params` creates the target at `"about:blank"`, waits until
-    /// `handle_popup_attach` has installed `Fetch`/`NavigationGate` on the new
-    /// target, and only then issues `Page.navigate` on the adopted session so
-    /// Chrome never fires an ungated browser-process navigation (ADR 0089 D3).
+    /// Whenever `!self.is_local_cdp()`, unconditionally awaits adoption
+    /// (`handle_popup_attach` installing `Fetch`/`NavigationGate` on the new
+    /// target) before returning `Ok(answer)` — including for `"about:blank"`
+    /// or `{}` creations — so an immediate `Target.attachToTarget` +
+    /// `Runtime.evaluate("fetch(...)")` cannot outrace interception
+    /// (ADR 0089 D3). When `navigate_url` is `Some`, `params` creates the
+    /// target at `"about:blank"` and issues `Page.navigate` on the adopted
+    /// session afterwards, closing the created target and propagating any
+    /// `Page.navigate` error.
     pub(crate) async fn create_lent_target(
         &self,
         scope: &LentTargetsGuard,
@@ -4916,7 +5097,7 @@ impl PageDriver {
             .map(str::to_owned);
         let adopted_rx = create.finish(created_target.clone());
         let answer = result?;
-        if let Some(url) = navigate_url {
+        if !self.is_local_cdp() {
             let adopted_session = if let Some(rx) = adopted_rx {
                 let limit = self.browser.deadlines.command_limit(call);
                 tokio::select! {
@@ -4936,23 +5117,33 @@ impl PageDriver {
                 }
                 return Err(CallError::protocol(
                     goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    "lent target was not adopted before navigation",
+                    "lent target was not adopted before returning to caller",
                 ));
             };
-            let _ = self
-                .browser
-                .send(
-                    Some(&adopted_session),
-                    &page::NavigateParams {
-                        url: url.to_owned(),
-                        referrer: None,
-                        transition_type: None,
-                        frame_id: None,
-                        referrer_policy: None,
-                    },
-                    call,
-                )
-                .await;
+            if let Some(url) = navigate_url
+                && let Err(error) = self
+                    .browser
+                    .send(
+                        Some(&adopted_session),
+                        &page::NavigateParams {
+                            url: url.to_owned(),
+                            referrer: None,
+                            transition_type: None,
+                            frame_id: None,
+                            referrer_policy: None,
+                        },
+                        call,
+                    )
+                    .await
+            {
+                if let Some(target_id) = created_target {
+                    let _ = self
+                        .browser
+                        .send_unleased(None, &target::CloseTargetParams { target_id })
+                        .await;
+                }
+                return Err(error);
+            }
         }
         Ok(answer)
     }
@@ -5094,4 +5285,647 @@ impl PageDriver {
 /// the call.
 pub(crate) fn detached(events: &mut Subscription) -> bool {
     events.ended() == Some(SubscriptionEnd::Detached)
+}
+
+#[cfg(test)]
+mod lent_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_cdp::SessionId as TargetSession;
+    use goodfetch_cdp::generated::{fetch, target};
+    use goodfetch_test_support::runtime;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use super::popups::SessionKey;
+    use super::{AttachedTarget, Browser, OnPopup, PageDriver, PopupHandler, replay};
+    use crate::cdp::TargetId;
+    use crate::errors::Call;
+    use crate::sync::{AtomicBool, Ordering};
+
+    fn browser_answer(cmd: &Value, result: &Value) -> Value {
+        json!({ "id": cmd["id"], "result": result })
+    }
+
+    fn session_answer(cmd: &Value, result: &Value) -> Value {
+        json!({ "id": cmd["id"], "sessionId": cmd["sessionId"], "result": result })
+    }
+
+    fn session_error(cmd: &Value, message: &str) -> Value {
+        json!({
+            "id": cmd["id"],
+            "sessionId": cmd["sessionId"],
+            "error": { "code": -32000, "message": message },
+        })
+    }
+
+    fn noopener_attached_event(target_id: &str, session_id: &str) -> target::AttachedToTargetEvent {
+        target::AttachedToTargetEvent {
+            session_id: session_id.to_owned(),
+            target_info: target::TargetInfo {
+                target_id: target_id.to_owned(),
+                r#type: "page".to_owned(),
+                title: String::new(),
+                url: "about:blank".to_owned(),
+                attached: true,
+                opener_id: Some(replay::FRAME.to_owned()),
+                can_access_opener: false,
+                opener_frame_id: None,
+                parent_frame_id: None,
+                parent_id: None,
+                browser_context_id: Some("context".to_owned()),
+                subtype: None,
+                embedder_data: None,
+            },
+            waiting_for_debugger: true,
+        }
+    }
+
+    struct TestPopupHandler {
+        opener_page: PageDriver,
+        enable_real_fetch: bool,
+        take_in_result: bool,
+        hold_before_fetch: Option<Arc<Notify>>,
+        entered_take_in: Arc<Notify>,
+        fetch_enabled: Arc<AtomicBool>,
+    }
+
+    impl PopupHandler for TestPopupHandler {
+        fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            let matches = opener.0 == replay::FRAME;
+            Box::pin(async move { matches })
+        }
+
+        fn take_in(
+            &self,
+            target: AttachedTarget,
+            _opener: TargetId,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            let page = self.opener_page.attach_popup(target);
+            let enable_real_fetch = self.enable_real_fetch;
+            let take_in_result = self.take_in_result;
+            let hold_before_fetch = self.hold_before_fetch.clone();
+            let entered_take_in = Arc::clone(&self.entered_take_in);
+            let fetch_enabled = Arc::clone(&self.fetch_enabled);
+            Box::pin(async move {
+                entered_take_in.notify_one();
+                if let Some(gate) = hold_before_fetch {
+                    gate.notified().await;
+                }
+                if enable_real_fetch {
+                    let params = fetch::EnableParams {
+                        patterns: Some(vec![fetch::RequestPattern {
+                            url_pattern: Some("*".to_owned()),
+                            resource_type: None,
+                            request_stage: Some(fetch::RequestStage::Request),
+                        }]),
+                        handle_auth_requests: None,
+                    };
+                    if page.opening_command(&params).await.is_ok() {
+                        fetch_enabled.store(true, Ordering::Release);
+                    }
+                }
+                take_in_result
+            })
+        }
+
+        fn take_in_lent(
+            &self,
+            _target: AttachedTarget,
+            _lent_page: TargetId,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            let ok = self.take_in_result;
+            Box::pin(async move { ok })
+        }
+    }
+
+    /// `create_lent_target` with `about:blank` (`navigate_url: None`) must
+    /// wait for `adopted_rx` before returning `Ok(answer)`, and on adoption
+    /// rejection (`None`) must close `created_target` and return `Err`.
+    #[test]
+    fn create_lent_target_about_blank_awaits_adoption_and_closes_on_rejection() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let scope = page.begin_lent_targets();
+            let browser = page.browser.clone();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+
+            let (_, res, commands) = tokio::join!(
+                driver.run(),
+                async {
+                    let res = page
+                        .create_lent_target(&scope, json!({ "url": "about:blank" }), None, &call)
+                        .await;
+                    drop(scope);
+                    drop(page);
+                    res
+                },
+                async {
+                    let create_cmd = played.command().await;
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+                    played
+                        .send(&[browser_answer(
+                            &create_cmd,
+                            &json!({ "targetId": "T-BLANK" }),
+                        )])
+                        .await;
+
+                    // Simulate handle_popup_attach rejecting adoption after Target.createTarget returned.
+                    let info = target::TargetInfo {
+                        target_id: "T-BLANK".to_owned(),
+                        r#type: "page".to_owned(),
+                        title: String::new(),
+                        url: "about:blank".to_owned(),
+                        attached: true,
+                        opener_id: None,
+                        can_access_opener: false,
+                        opener_frame_id: None,
+                        parent_frame_id: None,
+                        parent_id: None,
+                        browser_context_id: Some("context".to_owned()),
+                        subtype: None,
+                        embedder_data: None,
+                    };
+                    // Resolve attach and send None (adoption rejected).
+                    let disp = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        browser.state.popups.resolve_attach(
+                            &info,
+                            &TargetSession("S-BLANK".to_owned()),
+                            true,
+                        ),
+                    )
+                    .await
+                    .expect("resolve_attach completes");
+                    if let super::popups::AttachDisposition::LentTab { adopted, .. } = disp {
+                        let _ = adopted.send(None);
+                    }
+
+                    // Because adoption failed, create_lent_target must close T-BLANK before returning Err.
+                    let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("create_lent_target must close rejected blank target");
+                    played
+                        .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
+                        .await;
+                    drop(played);
+                    vec![create_cmd, close_cmd]
+                }
+            );
+
+            assert!(
+                res.is_err(),
+                "about:blank create_lent_target must fail closed when adoption is rejected, got {res:?}"
+            );
+            assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
+            assert_eq!(commands[1]["params"]["targetId"], json!("T-BLANK"));
+        });
+    }
+
+    /// `create_lent_target` with a non-blank `navigate_url` must propagate
+    /// `Page.navigate` CDP errors (not discard them with `let _ =`) and close
+    /// `created_target` before returning `Err`.
+    #[test]
+    fn create_lent_target_propagates_navigate_error_and_closes_target() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let scope = page.begin_lent_targets();
+            let browser = page.browser.clone();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+            // Register a dummy popup handler so `resolve_attach` yields `LentTab`.
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: page.clone(),
+                enable_real_fetch: false,
+                take_in_result: true,
+                hold_before_fetch: None,
+                entered_take_in: Arc::new(Notify::new()),
+                fetch_enabled: Arc::new(AtomicBool::new(false)),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let (_, res, commands) = tokio::join!(
+                driver.run(),
+                async {
+                    let res = page
+                        .create_lent_target(
+                            &scope,
+                            json!({ "url": "about:blank" }),
+                            Some("http://access.test/corpus/article"),
+                            &call,
+                        )
+                        .await;
+                    drop(scope);
+                    drop(page);
+                    res
+                },
+                async {
+                    let create_cmd = played.command().await;
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+                    played
+                        .send(&[browser_answer(&create_cmd, &json!({ "targetId": "T-NAV" }))])
+                        .await;
+
+                    let info = target::TargetInfo {
+                        target_id: "T-NAV".to_owned(),
+                        r#type: "page".to_owned(),
+                        title: String::new(),
+                        url: "about:blank".to_owned(),
+                        attached: true,
+                        opener_id: None,
+                        can_access_opener: false,
+                        opener_frame_id: None,
+                        parent_frame_id: None,
+                        parent_id: None,
+                        browser_context_id: Some("context".to_owned()),
+                        subtype: None,
+                        embedder_data: None,
+                    };
+                    let disp = browser
+                        .state
+                        .popups
+                        .resolve_attach(&info, &TargetSession("S-NAV".to_owned()), true)
+                        .await;
+                    match disp {
+                        super::popups::AttachDisposition::LentTab { adopted, .. } => {
+                            let _ = adopted.send(Some(TargetSession("S-NAV".to_owned())));
+                        }
+                        _ => panic!("expected LentTab disposition"),
+                    }
+
+                    let nav_cmd = played.command().await;
+                    assert_eq!(nav_cmd["method"], json!("Page.navigate"));
+                    assert_eq!(nav_cmd["sessionId"], json!("S-NAV"));
+                    played
+                        .send(&[session_error(&nav_cmd, "Cannot navigate to invalid URL")])
+                        .await;
+
+                    // Must close T-NAV after Page.navigate returns Err!
+                    let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("create_lent_target must close target when Page.navigate errors");
+                    played
+                        .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
+                        .await;
+                    drop(played);
+                    vec![create_cmd, nav_cmd, close_cmd]
+                }
+            );
+
+            assert!(
+                res.is_err(),
+                "create_lent_target must propagate Page.navigate Err, got {res:?}"
+            );
+            assert_eq!(commands[2]["method"], json!("Target.closeTarget"));
+            assert_eq!(commands[2]["params"]["targetId"], json!("T-NAV"));
+        });
+    }
+
+    /// On a `noopener` popup whose Session installs real `Fetch.enable`,
+    /// pre-adopt `Fetch` must stay active across `prepare_page` and into
+    /// `handler.take_in` (never calling `Fetch.disable` before handoff),
+    /// aborting any `Fetch.requestPaused` arriving during that window.
+    #[test]
+    fn prepare_noopener_popup_keeps_fetch_until_interception_handoff_with_zero_gap() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let opener_page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&opener_page.browser.shared));
+            let hold_before_fetch = Arc::new(Notify::new());
+            let entered_take_in = Arc::new(Notify::new());
+            let fetch_enabled = Arc::new(AtomicBool::new(false));
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: opener_page.clone(),
+                enable_real_fetch: true,
+                take_in_result: true,
+                hold_before_fetch: Some(Arc::clone(&hold_before_fetch)),
+                entered_take_in: Arc::clone(&entered_take_in),
+                fetch_enabled: Arc::clone(&fetch_enabled),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let (_, (), methods) = tokio::join!(
+                driver.run(),
+                async {
+                    browser
+                        .clone()
+                        .handle_popup_attach(noopener_attached_event("P-NOOP", "S-NOOP"))
+                        .await;
+                    drop(browser);
+                    drop(opener_page);
+                },
+                async {
+                    let mut methods = Vec::new();
+                    let mut released_take_in = false;
+                    let mut sent_late_pause = false;
+                    let mut late_pause_aborted = false;
+                    loop {
+                        let cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                            .await
+                            .expect("expected next CDP command");
+                        let method = cmd["method"].as_str().unwrap_or("").to_owned();
+                        methods.push(method.clone());
+
+                        if method == "Fetch.failRequest"
+                            && cmd["params"]["requestId"] == json!("req-late-gap")
+                        {
+                            late_pause_aborted = true;
+                            played.send(&[session_answer(&cmd, &json!({}))]).await;
+                            // Now let take_in proceed to install real Fetch.enable.
+                            if !released_take_in {
+                                released_take_in = true;
+                                hold_before_fetch.notify_one();
+                            }
+                            continue;
+                        }
+
+                        played.send(&[session_answer(&cmd, &json!({}))]).await;
+
+                        if method == "Runtime.runIfWaitingForDebugger" {
+                            // Emit initial document navigation pause right after unpause.
+                            played
+                                .send(&[json!({
+                                    "method": "Fetch.requestPaused",
+                                    "sessionId": "S-NOOP",
+                                    "params": {
+                                        "requestId": "req-init",
+                                        "request": {
+                                            "url": "http://access.test/popup",
+                                            "method": "GET",
+                                            "headers": {},
+                                            "initialPriority": "VeryHigh",
+                                            "referrerPolicy": "strict-origin-when-cross-origin"
+                                        },
+                                        "frameId": "P-NOOP",
+                                        "resourceType": "Document"
+                                    }
+                                })])
+                                .await;
+                        }
+
+                        // Once take_in has started (after prepare_page), inject a late Fetch.requestPaused
+                        // BEFORE real Fetch.enable runs: pre-adopt Fetch must still abort it!
+                        if !sent_late_pause && method == "Emulation.setDeviceMetricsOverride" {
+                            // Wait until handler.take_in has actually been entered (post-prepare_page).
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                entered_take_in.notified(),
+                            )
+                            .await
+                            .expect("handler.take_in must be entered after prepare_page");
+                            sent_late_pause = true;
+                            played
+                                .send(&[json!({
+                                    "method": "Fetch.requestPaused",
+                                    "sessionId": "S-NOOP",
+                                    "params": {
+                                        "requestId": "req-late-gap",
+                                        "request": {
+                                            "url": "http://1.access-policy.test/late-race",
+                                            "method": "GET",
+                                            "headers": {},
+                                            "initialPriority": "High",
+                                            "referrerPolicy": "strict-origin-when-cross-origin"
+                                        },
+                                        "frameId": "P-NOOP",
+                                        "resourceType": "Fetch"
+                                    }
+                                })])
+                                .await;
+                        }
+
+                        if method == "Page.navigate" {
+                            assert_eq!(cmd["params"]["url"], json!("http://access.test/popup"));
+                            break;
+                        }
+                    }
+                    assert!(
+                        late_pause_aborted,
+                        "late Fetch.requestPaused during take_in before real Fetch.enable must be aborted"
+                    );
+                    drop(played);
+                    methods
+                }
+            );
+
+            assert!(
+                fetch_enabled.load(Ordering::Acquire),
+                "handler.take_in must have installed real Fetch.enable"
+            );
+            assert!(
+                !methods.iter().any(|m| m == "Fetch.disable"),
+                "Fetch.disable must NEVER be called when Session interception takes over Fetch.enable (zero gap): {methods:?}"
+            );
+        });
+    }
+
+    /// On a clean relayed `noopener` popup (`needs_fetch == false`, no real
+    /// `Fetch.enable` during `take_in`), `Fetch.disable` must run under
+    /// `run_aborting_pre_adopt_fetch` and fail closed on error (closing the
+    /// popup target and never replaying `Page.navigate`).
+    #[test]
+    fn prepare_noopener_popup_fails_closed_when_clean_relayed_fetch_disable_errors() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let opener_page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&opener_page.browser.shared));
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: opener_page.clone(),
+                enable_real_fetch: false,
+                take_in_result: true,
+                hold_before_fetch: None,
+                entered_take_in: Arc::new(Notify::new()),
+                fetch_enabled: Arc::new(AtomicBool::new(false)),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let (_, (), methods) = tokio::join!(
+                driver.run(),
+                async {
+                    browser
+                        .clone()
+                        .handle_popup_attach(noopener_attached_event("P-FAIL-DIS", "S-FAIL-DIS"))
+                        .await;
+                    drop(browser);
+                    drop(opener_page);
+                },
+                async {
+                    let mut methods = Vec::new();
+                    let mut saw_close = false;
+                    let mut paused_during_disable_aborted = false;
+                    loop {
+                        let Ok(cmd) =
+                            tokio::time::timeout(Duration::from_secs(2), played.command()).await
+                        else {
+                            break;
+                        };
+                        let method = cmd["method"].as_str().unwrap_or("").to_owned();
+                        methods.push(method.clone());
+
+                        if method == "Fetch.disable" {
+                            // Emit a Fetch.requestPaused while Fetch.disable is in flight, then fail Fetch.disable.
+                            played
+                                .send(&[
+                                    json!({
+                                        "method": "Fetch.requestPaused",
+                                        "sessionId": "S-FAIL-DIS",
+                                        "params": {
+                                            "requestId": "req-during-disable",
+                                            "request": {
+                                                "url": "http://1.access-policy.test/during-disable",
+                                                "method": "GET",
+                                                "headers": {},
+                                                "initialPriority": "High",
+                                                "referrerPolicy": "strict-origin-when-cross-origin"
+                                            },
+                                            "frameId": "P-FAIL-DIS",
+                                            "resourceType": "Fetch"
+                                        }
+                                    }),
+                                    session_error(&cmd, "Fetch.disable failed"),
+                                ])
+                                .await;
+                            continue;
+                        }
+
+                        if method == "Fetch.failRequest"
+                            && cmd["params"]["requestId"] == json!("req-during-disable")
+                        {
+                            paused_during_disable_aborted = true;
+                            played.send(&[session_answer(&cmd, &json!({}))]).await;
+                            continue;
+                        }
+
+                        if method == "Target.closeTarget" {
+                            assert_eq!(cmd["params"]["targetId"], json!("P-FAIL-DIS"));
+                            saw_close = true;
+                            played
+                                .send(&[browser_answer(&cmd, &json!({ "success": true }))])
+                                .await;
+                            break;
+                        }
+
+                        played.send(&[session_answer(&cmd, &json!({}))]).await;
+
+                        if method == "Runtime.runIfWaitingForDebugger" {
+                            played
+                                .send(&[json!({
+                                    "method": "Fetch.requestPaused",
+                                    "sessionId": "S-FAIL-DIS",
+                                    "params": {
+                                        "requestId": "req-init-2",
+                                        "request": {
+                                            "url": "http://access.test/popup-2",
+                                            "method": "GET",
+                                            "headers": {},
+                                            "initialPriority": "VeryHigh",
+                                            "referrerPolicy": "strict-origin-when-cross-origin"
+                                        },
+                                        "frameId": "P-FAIL-DIS",
+                                        "resourceType": "Document"
+                                    }
+                                })])
+                                .await;
+                        }
+                    }
+                    assert!(
+                        paused_during_disable_aborted,
+                        "Fetch.requestPaused during Fetch.disable must be aborted: {methods:?}"
+                    );
+                    assert!(
+                        saw_close,
+                        "Fetch.disable failure must fail closed and close popup target: {methods:?}"
+                    );
+                    drop(played);
+                    methods
+                }
+            );
+
+            assert!(
+                !methods.iter().any(|m| m == "Page.navigate"),
+                "must NOT replay Page.navigate after Fetch.disable error: {methods:?}"
+            );
+        });
+    }
+
+    /// When `handler.take_in` rejects a `noopener` popup (`false`), pre-adopt
+    /// `Fetch` must never be disabled before `Target.closeTarget` closes it.
+    #[test]
+    fn prepare_noopener_popup_never_disables_fetch_before_closing_rejected_popup() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let opener_page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&opener_page.browser.shared));
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: opener_page.clone(),
+                enable_real_fetch: false,
+                take_in_result: false,
+                hold_before_fetch: None,
+                entered_take_in: Arc::new(Notify::new()),
+                fetch_enabled: Arc::new(AtomicBool::new(false)),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let (_, (), methods) = tokio::join!(
+                driver.run(),
+                async {
+                    browser
+                        .clone()
+                        .handle_popup_attach(noopener_attached_event("P-REJ", "S-REJ"))
+                        .await;
+                    drop(browser);
+                    drop(opener_page);
+                },
+                async {
+                    let mut methods = Vec::new();
+                    loop {
+                        let cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                            .await
+                            .expect("expected next CDP command");
+                        let method = cmd["method"].as_str().unwrap_or("").to_owned();
+                        methods.push(method.clone());
+                        if method == "Target.closeTarget" {
+                            assert_eq!(cmd["params"]["targetId"], json!("P-REJ"));
+                            played
+                                .send(&[browser_answer(&cmd, &json!({ "success": true }))])
+                                .await;
+                            break;
+                        }
+                        played.send(&[session_answer(&cmd, &json!({}))]).await;
+                    }
+                    drop(played);
+                    methods
+                }
+            );
+
+            assert!(
+                !methods.iter().any(|m| m == "Fetch.disable"),
+                "Fetch.disable must never run before closing a rejected noopener popup: {methods:?}"
+            );
+            assert!(
+                methods.iter().any(|m| m == "Target.closeTarget"),
+                "rejected noopener popup must be closed via Target.closeTarget: {methods:?}"
+            );
+        });
+    }
 }

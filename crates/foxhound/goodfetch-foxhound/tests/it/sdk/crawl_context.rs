@@ -3213,7 +3213,29 @@ fn loan_tab_close_failures_are_recorded_without_skipping_remaining_loan_tabs() {
                     "params": clean_params,
                 }))
                 .unwrap();
-                let exchange = fake.handle_raw(&raw);
+                let mut exchange = fake.handle_raw(&raw);
+                if let Some(tid) = exchange
+                    .messages
+                    .iter()
+                    .find_map(|m| m["result"]["targetId"].as_str())
+                    .map(str::to_owned)
+                {
+                    let attach = fake.handle_raw(
+                        &json!({
+                            "method": "Target.attachToTarget",
+                            "params": { "targetId": tid, "flatten": true },
+                        })
+                        .to_string(),
+                    );
+                    if let Some(mut evt) = attach
+                        .messages
+                        .into_iter()
+                        .find(|m| m["method"] == "Target.attachedToTarget")
+                    {
+                        evt["params"]["waitingForDebugger"] = json!(true);
+                        exchange.messages.insert(0, evt);
+                    }
+                }
                 return CdpPipeAction::Respond {
                     messages: exchange.messages,
                     close_transport: exchange.close_transport,
@@ -3565,43 +3587,227 @@ fn eval_user_gesture(ws: &mut LoopbackWs, id: u64, sid: &str, expression: &str) 
     .unwrap()
 }
 
-fn wait_for_target(
+fn cdp_call_collect(
     ws: &mut LoopbackWs,
-    id_base: &mut u64,
-    timeout: Duration,
-    predicate: impl Fn(&[Value]) -> Option<Value>,
-) -> Option<Value> {
-    let start = std::time::Instant::now();
+    id: u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: &Value,
+    events: &mut Vec<Value>,
+) -> std::io::Result<Value> {
+    let mut frame = json!({ "id": id, "method": method, "params": params });
+    if let Some(sid) = session_id {
+        frame["sessionId"] = Value::String(sid.to_owned());
+    }
+    ws.send_text(&frame.to_string())?;
     loop {
-        *id_base += 1;
-        let targets = page_target_infos(ws, *id_base);
-        if let Some(found) = predicate(&targets) {
-            return Some(found);
+        let text = ws.read_text()?;
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+            return Ok(parsed);
         }
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
+        events.push(parsed);
     }
 }
 
-fn wait_for_body(ws: &mut LoopbackWs, id_base: &mut u64, sid: &str, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
+fn wait_for_ws_event<T>(
+    ws: &mut LoopbackWs,
+    events: &mut Vec<Value>,
+    timeout: Duration,
+    mut check: impl FnMut(&[Value]) -> Option<T>,
+) -> Option<T> {
+    if let Some(found) = check(events) {
+        return Some(found);
+    }
+    let deadline = std::time::Instant::now() + timeout;
     loop {
-        *id_base += 1;
-        let reply = eval_user_gesture(
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let _ = ws.stream.set_read_timeout(Some(Duration::from_secs(10)));
+            return None;
+        };
+        if remaining.is_zero() {
+            let _ = ws.stream.set_read_timeout(Some(Duration::from_secs(10)));
+            return None;
+        }
+        let _ = ws.stream.set_read_timeout(Some(remaining));
+        let Ok(text) = ws.read_text() else {
+            let _ = ws.stream.set_read_timeout(Some(Duration::from_secs(10)));
+            return None;
+        };
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            events.push(parsed);
+            if let Some(found) = check(events) {
+                let _ = ws.stream.set_read_timeout(Some(Duration::from_secs(10)));
+                return Some(found);
+            }
+        }
+    }
+}
+
+fn enable_page_and_navigate_wait_load(
+    ws: &mut LoopbackWs,
+    id: &mut u64,
+    sid: &str,
+    url: &str,
+    events: &mut Vec<Value>,
+) -> Value {
+    *id += 1;
+    let _ = cdp_call_collect(ws, *id, Some(sid), "Page.enable", &json!({}), events).unwrap();
+    let before = events.len();
+    *id += 1;
+    let nav = cdp_call_collect(
+        ws,
+        *id,
+        Some(sid),
+        "Page.navigate",
+        &json!({ "url": url }),
+        events,
+    )
+    .unwrap();
+    if nav["result"]["errorText"].is_null() && nav["error"].is_null() {
+        let _ = wait_for_ws_event(ws, events, Duration::from_secs(5), |evts| {
+            evts[before..].iter().find_map(|e| {
+                (e.get("sessionId").and_then(Value::as_str) == Some(sid)
+                    && e.get("method").and_then(Value::as_str) == Some("Page.loadEventFired"))
+                .then_some(())
+            })
+        });
+    }
+    nav
+}
+
+fn enable_discover_targets(ws: &mut LoopbackWs, id: &mut u64, events: &mut Vec<Value>) {
+    *id += 1;
+    let resp = cdp_call_collect(
+        ws,
+        *id,
+        None,
+        "Target.setDiscoverTargets",
+        &json!({ "discover": true }),
+        events,
+    )
+    .unwrap();
+    assert!(resp.get("result").is_some(), "setDiscoverTargets: {resp}");
+}
+
+fn wait_for_created_popup(
+    ws: &mut LoopbackWs,
+    events: &mut Vec<Value>,
+    start_idx: usize,
+    opener: &str,
+    timeout: Duration,
+) -> Option<String> {
+    wait_for_ws_event(ws, events, timeout, |evts| {
+        evts[start_idx..].iter().find_map(|e| {
+            if e.get("method").and_then(Value::as_str) != Some("Target.targetCreated") {
+                return None;
+            }
+            let info = e.get("params")?.get("targetInfo")?;
+            (info.get("openerId").and_then(Value::as_str) == Some(opener))
+                .then(|| {
+                    info.get("targetId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .flatten()
+        })
+    })
+}
+
+fn wait_for_session_document_loaded(
+    ws: &mut LoopbackWs,
+    id: &mut u64,
+    sid: &str,
+    url_fragment: &str,
+    require_title: bool,
+    events: &mut Vec<Value>,
+    timeout: Duration,
+) -> bool {
+    *id += 1;
+    let _ = cdp_call_collect(ws, *id, Some(sid), "Page.enable", &json!({}), events).unwrap();
+    let check_expr = format!(
+        "(() => location.href.includes({url_fragment:?}) && document.readyState === 'complete' && (!{require_title} || document.title.length > 0))()"
+    );
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let before = events.len();
+        *id += 1;
+        let eval = cdp_call_collect(
             ws,
-            *id_base,
-            sid,
-            "document.readyState !== 'loading' && Boolean(document.body)",
-        );
-        if reply["result"]["result"]["value"] == json!(true) {
+            *id,
+            Some(sid),
+            "Runtime.evaluate",
+            &json!({ "expression": check_expr, "returnByValue": true }),
+            events,
+        )
+        .unwrap();
+        if eval["result"]["result"]["value"] == json!(true) {
             return true;
         }
-        if start.elapsed() >= timeout {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let fired = wait_for_ws_event(ws, events, remaining, |evts| {
+            evts[before..].iter().find_map(|e| {
+                (e.get("sessionId").and_then(Value::as_str) == Some(sid)
+                    && matches!(
+                        e.get("method").and_then(Value::as_str),
+                        Some("Page.loadEventFired" | "Page.frameNavigated")
+                    ))
+                .then_some(())
+            })
+        });
+        if fired.is_none() {
+            return false;
+        }
+    }
+}
+
+fn wait_for_targets_destroyed(
+    ws: &mut LoopbackWs,
+    id: &mut u64,
+    target_ids: &[&str],
+    events: &mut Vec<Value>,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let before = events.len();
+        *id += 1;
+        let reply =
+            cdp_call_collect(ws, *id, None, "Target.getTargets", &json!({}), events).unwrap();
+        let still_live: Vec<&str> = reply["result"]["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["targetId"].as_str())
+            .filter(|tid| target_ids.contains(tid))
+            .collect();
+        if still_live.is_empty() {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let destroyed = wait_for_ws_event(ws, events, remaining, |evts| {
+            evts[before..].iter().find_map(|e| {
+                (e.get("method").and_then(Value::as_str) == Some("Target.targetDestroyed")
+                    && e["params"]["targetId"]
+                        .as_str()
+                        .is_some_and(|tid| still_live.contains(&tid)))
+                .then_some(())
+            })
+        });
+        if destroyed.is_none() {
+            return false;
+        }
     }
 }
 
@@ -3705,101 +3911,198 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
-                            let child = open_blank_tab(&mut lib, 1);
-                            let (nav_err, nav_ok) =
-                                attach_and_navigate(&mut lib, 2, &child, &seed_for_nav);
-                            assert!(nav_ok && nav_err.is_none(), "loan_child nav: {nav_err:?}");
+                            let mut events = Vec::new();
                             let mut id = 20_u64;
-                            let child_ready =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["targetId"] == child
-                                                && t["title"]
-                                                    .as_str()
-                                                    .is_some_and(|title| !title.is_empty())
-                                        })
-                                        .cloned()
-                                });
-                            assert!(
-                                child_ready.is_some(),
-                                "loan_child must commit before opening popups"
-                            );
+                            enable_discover_targets(&mut lib, &mut id, &mut events);
+
+                            let child = open_blank_tab(&mut lib, 1);
                             let child_sid = attach_session(&mut lib, 10, &child).unwrap();
-                            let _ = eval_user_gesture(
+                            let nav = enable_page_and_navigate_wait_load(
                                 &mut lib,
-                                11,
+                                &mut id,
                                 &child_sid,
-                                &format!("Boolean(window.open({off1:?}, '_blank'))"),
+                                &seed_for_nav,
+                                &mut events,
                             );
-                            let _ = eval_user_gesture(
+                            assert!(
+                                nav["result"]["errorText"].is_null() && nav["error"].is_null(),
+                                "loan_child nav: {nav}"
+                            );
+
+                            let before_off1 = events.len();
+                            id += 1;
+                            let _ = cdp_call_collect(
                                 &mut lib,
-                                12,
-                                &child_sid,
-                                &format!("Boolean(window.open({pop1:?}, '_blank'))"),
+                                id,
+                                Some(&child_sid),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!("Boolean(window.open({off1:?}, '_blank'))"),
+                                    "userGesture": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut events,
+                            )
+                            .unwrap();
+                            let _ = wait_for_created_popup(
+                                &mut lib,
+                                &mut events,
+                                before_off1,
+                                &child,
+                                Duration::from_secs(4),
                             );
-                            let popup1 =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["openerId"] == child
-                                                && t["url"]
-                                                    .as_str()
-                                                    .is_some_and(|u| u.contains("?p=1"))
-                                                && t["title"]
-                                                    .as_str()
-                                                    .is_some_and(|title| !title.is_empty())
-                                        })
-                                        .cloned()
-                                });
-                            let popup1_tid = popup1
-                                .as_ref()
-                                .and_then(|t| t["targetId"].as_str())
-                                .map(ToOwned::to_owned);
-                            let (popup1_attach_ok, popup2_tid) = if let Some(ref p1_tid) =
-                                popup1_tid
-                            {
-                                match attach_session(&mut lib, 100, p1_tid) {
-                                    Ok(p1_sid) => {
-                                        let _ = eval_user_gesture(
-                                            &mut lib,
-                                            101,
-                                            &p1_sid,
-                                            &format!("Boolean(window.open({off2:?}, '_blank'))"),
-                                        );
-                                        let _ = eval_user_gesture(
-                                            &mut lib,
-                                            102,
-                                            &p1_sid,
-                                            &format!("Boolean(window.open({pop2:?}, '_blank'))"),
-                                        );
-                                        let p2 = wait_for_target(
+
+                            let before_pop1 = events.len();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                Some(&child_sid),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!("Boolean(window.open({pop1:?}, '_blank'))"),
+                                    "userGesture": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut events,
+                            )
+                            .unwrap();
+                            let popup1_tid = wait_for_created_popup(
+                                &mut lib,
+                                &mut events,
+                                before_pop1,
+                                &child,
+                                Duration::from_secs(4),
+                            );
+                            let (popup1_attach_ok, popup2_tid) =
+                                if let Some(ref p1_tid) = popup1_tid {
+                                    id += 1;
+                                    let attached = cdp_call_collect(
+                                        &mut lib,
+                                        id,
+                                        None,
+                                        "Target.attachToTarget",
+                                        &json!({ "targetId": p1_tid, "flatten": true }),
+                                        &mut events,
+                                    )
+                                    .unwrap();
+                                    if let Some(p1_sid) = attached["result"]["sessionId"].as_str() {
+                                        let p1_sid = p1_sid.to_owned();
+                                        let p1_loaded = wait_for_session_document_loaded(
                                             &mut lib,
                                             &mut id,
-                                            Duration::from_secs(4),
-                                            |ts| {
-                                                ts.iter()
-                                                    .find(|t| {
-                                                        t["openerId"] == *p1_tid
-                                                            && t["url"]
-                                                                .as_str()
-                                                                .is_some_and(|u| u.contains("?p=2"))
-                                                    })
-                                                    .cloned()
-                                            },
-                                        );
-                                        (
+                                            &p1_sid,
+                                            "?p=1",
                                             true,
-                                            p2.and_then(|t| {
-                                                t["targetId"].as_str().map(ToOwned::to_owned)
+                                            &mut events,
+                                            Duration::from_secs(4),
+                                        );
+                                        assert!(p1_loaded, "popup1 must load ?p=1");
+
+                                        let before_off2 = events.len();
+                                        id += 1;
+                                        let _ = cdp_call_collect(
+                                            &mut lib,
+                                            id,
+                                            Some(&p1_sid),
+                                            "Runtime.evaluate",
+                                            &json!({
+                                                "expression": format!("Boolean(window.open({off2:?}, '_blank'))"),
+                                                "userGesture": true,
+                                                "returnByValue": true,
                                             }),
+                                            &mut events,
                                         )
+                                        .unwrap();
+                                        let _ = wait_for_created_popup(
+                                            &mut lib,
+                                            &mut events,
+                                            before_off2,
+                                            p1_tid,
+                                            Duration::from_secs(4),
+                                        );
+
+                                        let before_pop2 = events.len();
+                                        id += 1;
+                                        let _ = cdp_call_collect(
+                                            &mut lib,
+                                            id,
+                                            Some(&p1_sid),
+                                            "Runtime.evaluate",
+                                            &json!({
+                                                "expression": format!("Boolean(window.open({pop2:?}, '_blank'))"),
+                                                "userGesture": true,
+                                                "returnByValue": true,
+                                            }),
+                                            &mut events,
+                                        )
+                                        .unwrap();
+                                        let nested_popup_target = wait_for_created_popup(
+                                            &mut lib,
+                                            &mut events,
+                                            before_pop2,
+                                            p1_tid,
+                                            Duration::from_secs(4),
+                                        );
+                                        if let Some(ref p2) = nested_popup_target {
+                                            id += 1;
+                                            let p2_attached = cdp_call_collect(
+                                                &mut lib,
+                                                id,
+                                                None,
+                                                "Target.attachToTarget",
+                                                &json!({ "targetId": p2, "flatten": true }),
+                                                &mut events,
+                                            )
+                                            .unwrap();
+                                            if let Some(nested_popup_session) =
+                                                p2_attached["result"]["sessionId"].as_str()
+                                            {
+                                                let _ = wait_for_session_document_loaded(
+                                                    &mut lib,
+                                                    &mut id,
+                                                    nested_popup_session,
+                                                    "?p=2",
+                                                    false,
+                                                    &mut events,
+                                                    Duration::from_secs(4),
+                                                );
+                                            }
+                                        }
+                                        // Confirm both popups are visible in Target.getTargets.
+                                        id += 1;
+                                        let gt = cdp_call_collect(
+                                            &mut lib,
+                                            id,
+                                            None,
+                                            "Target.getTargets",
+                                            &json!({}),
+                                            &mut events,
+                                        )
+                                        .unwrap();
+                                        let visible_ids: Vec<&str> = gt["result"]["targetInfos"]
+                                            .as_array()
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(|t| t["targetId"].as_str())
+                                            .collect();
+                                        assert!(
+                                            visible_ids.contains(&p1_tid.as_str()),
+                                            "popup1 must appear in Target.getTargets: {visible_ids:?}"
+                                        );
+                                        if let Some(ref p2) = nested_popup_target {
+                                            assert!(
+                                                visible_ids.contains(&p2.as_str()),
+                                                "popup2 must appear in Target.getTargets: {visible_ids:?}"
+                                            );
+                                        }
+                                        (true, nested_popup_target)
+                                    } else {
+                                        (false, None)
                                     }
-                                    Err(_) => (false, None),
-                                }
-                            } else {
-                                (false, None)
-                            };
+                                } else {
+                                    (false, None)
+                                };
                             (child, popup1_tid, popup1_attach_ok, popup2_tid)
                         })
                         .await
@@ -3842,51 +4145,69 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
-                            let child = open_blank_tab(&mut lib, 1);
-                            let (nav_err, nav_ok) =
-                                attach_and_navigate(&mut lib, 2, &child, &seed_for_nav);
-                            assert!(
-                                nav_ok && nav_err.is_none(),
-                                "err loan_child nav: {nav_err:?}"
-                            );
+                            let mut events = Vec::new();
                             let mut id = 20_u64;
-                            let child_ready =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["targetId"] == child
-                                                && t["title"]
-                                                    .as_str()
-                                                    .is_some_and(|title| !title.is_empty())
-                                        })
-                                        .cloned()
-                                });
-                            assert!(
-                                child_ready.is_some(),
-                                "err loan_child must commit before opening popup"
-                            );
+                            enable_discover_targets(&mut lib, &mut id, &mut events);
+
+                            let child = open_blank_tab(&mut lib, 1);
                             let child_sid = attach_session(&mut lib, 10, &child).unwrap();
-                            let _ = eval_user_gesture(
+                            let nav = enable_page_and_navigate_wait_load(
                                 &mut lib,
-                                11,
+                                &mut id,
                                 &child_sid,
-                                &format!("Boolean(window.open({err_pop:?}, '_blank'))"),
+                                &seed_for_nav,
+                                &mut events,
                             );
-                            let popup =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["openerId"] == child
-                                                && t["url"]
-                                                    .as_str()
-                                                    .is_some_and(|u| u.contains("?err=1"))
-                                        })
-                                        .cloned()
-                                });
-                            (
-                                child,
-                                popup.and_then(|t| t["targetId"].as_str().map(ToOwned::to_owned)),
+                            assert!(
+                                nav["result"]["errorText"].is_null() && nav["error"].is_null(),
+                                "err loan_child nav: {nav}"
+                            );
+                            let before_err_pop = events.len();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                Some(&child_sid),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!("Boolean(window.open({err_pop:?}, '_blank'))"),
+                                    "userGesture": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut events,
                             )
+                            .unwrap();
+                            let abort_popup_target = wait_for_created_popup(
+                                &mut lib,
+                                &mut events,
+                                before_err_pop,
+                                &child,
+                                Duration::from_secs(4),
+                            );
+                            if let Some(ref tid) = abort_popup_target {
+                                id += 1;
+                                let attached = cdp_call_collect(
+                                    &mut lib,
+                                    id,
+                                    None,
+                                    "Target.attachToTarget",
+                                    &json!({ "targetId": tid, "flatten": true }),
+                                    &mut events,
+                                )
+                                .unwrap();
+                                if let Some(psid) = attached["result"]["sessionId"].as_str() {
+                                    let _ = wait_for_session_document_loaded(
+                                        &mut lib,
+                                        &mut id,
+                                        psid,
+                                        "?err=1",
+                                        false,
+                                        &mut events,
+                                        Duration::from_secs(4),
+                                    );
+                                }
+                            }
+                            (child, abort_popup_target)
                         })
                         .await
                         .unwrap();
@@ -4003,6 +4324,10 @@ fn loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teard
                     let result = TaskTracker::new()
                     .spawn_blocking(move || {
                         let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
+                        let mut events = Vec::new();
+                        let mut id = 30_u64;
+                        enable_discover_targets(&mut lib, &mut id, &mut events);
+
                         let lent_targets = page_target_infos(&mut lib, 1);
                         let lent_tid = lent_targets[0]["targetId"].as_str().unwrap().to_owned();
                         let lent_session = attach_session(&mut lib, 2, &lent_tid).unwrap();
@@ -4017,65 +4342,124 @@ fn loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teard
                         );
                         assert_eq!(lent_click["result"]["result"]["value"], json!(true), "{lent_click}");
 
-                        // Create a loan tab, wait for its in-scope document to commit,
+                        // Create a loan tab, wait for its in-scope document to load via Page.loadEventFired,
                         // and open implicit + explicit noopener tabs under separate user gestures.
                         let child = open_blank_tab(&mut lib, 10);
-                        let (nav_err, nav_ok) = attach_and_navigate(&mut lib, 11, &child, &seed_for_nav);
-                        assert!(nav_ok && nav_err.is_none(), "loan_child nav: {nav_err:?}");
-                        let mut id = 30_u64;
-                        let child_ready = wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                            ts.iter()
-                                .find(|t| {
-                                    t["targetId"] == child
-                                        && t["title"].as_str().is_some_and(|title| !title.is_empty())
-                                })
-                                .cloned()
-                        });
-                        assert!(child_ready.is_some(), "loan_child must commit before opening popups");
                         let child_sid = attach_session(&mut lib, 20, &child).unwrap();
+                        let nav = enable_page_and_navigate_wait_load(
+                            &mut lib,
+                            &mut id,
+                            &child_sid,
+                            &seed_for_nav,
+                            &mut events,
+                        );
                         assert!(
-                            wait_for_body(&mut lib, &mut id, &child_sid, Duration::from_secs(4)),
-                            "loan_child document.body must be ready before opening popups"
+                            nav["result"]["errorText"].is_null() && nav["error"].is_null(),
+                            "loan_child nav: {nav}"
                         );
-                        let click1 = eval_user_gesture(
+
+                        let before_click1 = events.len();
+                        id += 1;
+                        let click1 = cdp_call_collect(
                             &mut lib,
-                            21,
-                            &child_sid,
-                            &format!(
-                                "(() => {{ const a = document.createElement('a'); a.href = {blank_off:?}; a.target = '_blank'; document.body.appendChild(a); a.click(); return true; }})()"
-                            ),
-                        );
+                            id,
+                            Some(&child_sid),
+                            "Runtime.evaluate",
+                            &json!({
+                                "expression": format!(
+                                    "(() => {{ const a = document.createElement('a'); a.href = {blank_off:?}; a.target = '_blank'; document.body.appendChild(a); a.click(); return true; }})()"
+                                ),
+                                "userGesture": true,
+                                "returnByValue": true,
+                            }),
+                            &mut events,
+                        )
+                        .unwrap();
                         assert_eq!(click1["result"]["result"]["value"], json!(true), "{click1}");
-                        let open2 = eval_user_gesture(
+                        let _ = wait_for_created_popup(
                             &mut lib,
-                            22,
-                            &child_sid,
-                            &format!("(() => {{ window.open({noopener_off:?}, '_blank', 'noopener'); return true; }})()"),
+                            &mut events,
+                            before_click1,
+                            &child,
+                            Duration::from_secs(4),
                         );
+
+                        let before_open2 = events.len();
+                        id += 1;
+                        let open2 = cdp_call_collect(
+                            &mut lib,
+                            id,
+                            Some(&child_sid),
+                            "Runtime.evaluate",
+                            &json!({
+                                "expression": format!("(() => {{ window.open({noopener_off:?}, '_blank', 'noopener'); return true; }})()"),
+                                "userGesture": true,
+                                "returnByValue": true,
+                            }),
+                            &mut events,
+                        )
+                        .unwrap();
                         assert_eq!(open2["result"]["result"]["value"], json!(true), "{open2}");
-                        let click3 = eval_user_gesture(
+                        let _ = wait_for_created_popup(
                             &mut lib,
-                            23,
-                            &child_sid,
-                            &format!(
-                                "(() => {{ const a = document.createElement('a'); a.href = {blank_in:?}; a.target = '_blank'; document.body.appendChild(a); a.click(); return true; }})()"
-                            ),
+                            &mut events,
+                            before_open2,
+                            &child,
+                            Duration::from_secs(4),
                         );
+
+                        let before_click3 = events.len();
+                        id += 1;
+                        let click3 = cdp_call_collect(
+                            &mut lib,
+                            id,
+                            Some(&child_sid),
+                            "Runtime.evaluate",
+                            &json!({
+                                "expression": format!(
+                                    "(() => {{ const a = document.createElement('a'); a.href = {blank_in:?}; a.target = '_blank'; document.body.appendChild(a); a.click(); return true; }})()"
+                                ),
+                                "userGesture": true,
+                                "returnByValue": true,
+                            }),
+                            &mut events,
+                        )
+                        .unwrap();
                         assert_eq!(click3["result"]["result"]["value"], json!(true), "{click3}");
-                        let loaded_blank_in = wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                            let child_popup_count =
-                                ts.iter().filter(|t| t["openerId"] == child).count();
-                            if child_popup_count < 3 {
-                                return None;
-                            }
-                            ts.iter()
-                                .find(|t| {
-                                    t["openerId"] == child
-                                        && t["url"].as_str().is_some_and(|u| u.contains("?blank=1"))
-                                        && t["title"].as_str().is_some_and(|title| !title.is_empty())
+                        let blank_in_tid = wait_for_created_popup(
+                            &mut lib,
+                            &mut events,
+                            before_click3,
+                            &child,
+                            Duration::from_secs(4),
+                        );
+                        let loaded_blank_in = if let Some(ref tid) = blank_in_tid {
+                            id += 1;
+                            let attached = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                None,
+                                "Target.attachToTarget",
+                                &json!({ "targetId": tid, "flatten": true }),
+                                &mut events,
+                            )
+                            .unwrap();
+                            attached["result"]["sessionId"]
+                                .as_str()
+                                .is_some_and(|sid| {
+                                    wait_for_session_document_loaded(
+                                        &mut lib,
+                                        &mut id,
+                                        sid,
+                                        "?blank=1",
+                                        true,
+                                        &mut events,
+                                        Duration::from_secs(4),
+                                    )
                                 })
-                                .cloned()
-                        });
+                        } else {
+                            false
+                        };
                         let child_popups: Vec<String> = page_target_infos(&mut lib, 500)
                             .into_iter()
                             .filter(|t| t["openerId"] == child)
@@ -4086,7 +4470,7 @@ fn loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teard
                             .filter(|t| t["openerId"] == lent_tid)
                             .filter_map(|t| t["targetId"].as_str().map(ToOwned::to_owned))
                             .collect();
-                        (child, loaded_blank_in.is_some(), child_popups, lent_popups)
+                        (child, loaded_blank_in, child_popups, lent_popups)
                     })
                     .await
                     .unwrap();
@@ -4100,7 +4484,6 @@ fn loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teard
     assert!(matches!(ending, Ending::Succeeded { .. }), "{ending:?}");
     let (child, blank_in_loaded_during_loan, child_popups, lent_popups) = obs.unwrap();
 
-    // Give Chrome a brief moment after disconnect to confirm paused tabs cannot resume ungated.
     let after_targets = fixture.page_targets(50);
     let lent_off_hits = fixture.hits("1.access-policy.test", "/catalog/5");
     let blank_off_hits = fixture.hits("1.access-policy.test", "/catalog/6");
@@ -4219,22 +4602,18 @@ fn direct_create_target_url_enforces_d3_for_off_scope_and_loads_in_scope() {
                                 .as_str()
                                 .unwrap()
                                 .to_owned();
+                            let mut events = Vec::new();
                             let mut id = 10_u64;
-                            let in_loaded =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["targetId"] == in_tid
-                                                && t["url"]
-                                                    .as_str()
-                                                    .is_some_and(|u| u.contains("?direct=1"))
-                                                && t["title"]
-                                                    .as_str()
-                                                    .is_some_and(|title| !title.is_empty())
-                                        })
-                                        .cloned()
-                                })
-                                .is_some();
+                            let in_session = attach_session(&mut lib, 3, &in_tid).unwrap();
+                            let in_loaded = wait_for_session_document_loaded(
+                                &mut lib,
+                                &mut id,
+                                &in_session,
+                                "?direct=1",
+                                true,
+                                &mut events,
+                                Duration::from_secs(4),
+                            );
 
                             let mut rapid_errs = Vec::new();
                             for idx in 0..5_u64 {
@@ -4340,69 +4719,100 @@ fn early_closed_loan_tabs_produce_no_spurious_cleanup_failure() {
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
                             let mut ext = LoopbackWs::connect(&owner_ws_url, "").unwrap();
+                            let mut lib_events = Vec::new();
+                            let mut ext_events = Vec::new();
+                            let mut id = 30_u64;
+                            let mut ext_id = 30_u64;
+                            enable_discover_targets(&mut lib, &mut id, &mut lib_events);
+                            enable_discover_targets(&mut ext, &mut ext_id, &mut ext_events);
 
                             // Tab 1: closed externally with Runtime.enable active.
                             let ext_tab = open_blank_tab(&mut lib, 1);
-                            let ext_sid = attach_session(&mut lib, 2, &ext_tab).unwrap();
+                            let ext_session = attach_session(&mut lib, 2, &ext_tab).unwrap();
                             let _ = lib
-                                .cdp_call(3, Some(&ext_sid), "Runtime.enable", &json!({}))
+                                .cdp_call(3, Some(&ext_session), "Runtime.enable", &json!({}))
                                 .unwrap();
-                            let close_res = ext
-                                .cdp_call(
-                                    10,
-                                    None,
-                                    "Target.closeTarget",
-                                    &json!({ "targetId": ext_tab }),
-                                )
-                                .unwrap();
+                            let close_res = cdp_call_collect(
+                                &mut ext,
+                                10,
+                                None,
+                                "Target.closeTarget",
+                                &json!({ "targetId": ext_tab }),
+                                &mut ext_events,
+                            )
+                            .unwrap();
                             assert_eq!(close_res["result"]["success"], json!(true), "{close_res}");
 
                             // Tab 2: stays open, opens a popup that closes itself with window.close().
                             let stay_tab = open_blank_tab(&mut lib, 20);
-                            let (nav_err, nav_ok) =
-                                attach_and_navigate(&mut lib, 21, &stay_tab, &seed_for_nav);
-                            assert!(nav_ok && nav_err.is_none(), "stay_tab nav: {nav_err:?}");
                             let stay_sid = attach_session(&mut lib, 25, &stay_tab).unwrap();
-                            let _ = eval_user_gesture(
+                            let nav = enable_page_and_navigate_wait_load(
                                 &mut lib,
-                                26,
+                                &mut id,
                                 &stay_sid,
-                                &format!("window.open({self_close:?}, '_blank'); true"),
-                            );
-                            let mut id = 30_u64;
-                            let popup =
-                                wait_for_target(&mut lib, &mut id, Duration::from_secs(4), |ts| {
-                                    ts.iter()
-                                        .find(|t| {
-                                            t["openerId"] == stay_tab
-                                                && t["url"]
-                                                    .as_str()
-                                                    .is_some_and(|u| u.contains("?selfclose=1"))
-                                        })
-                                        .cloned()
-                                })
-                                .expect(
-                                    "self-closing popup must become visible before closing itself",
-                                );
-                            let self_tab = popup["targetId"].as_str().unwrap().to_owned();
-                            let self_sid = attach_session(&mut lib, 100, &self_tab).unwrap();
-                            let _ =
-                                eval_user_gesture(&mut lib, 101, &self_sid, "window.close(); true");
-
-                            // Wait until Chrome confirms both early-closed tabs are gone.
-                            let mut poll_id = 200_u64;
-                            let gone = wait_for_target(
-                                &mut ext,
-                                &mut poll_id,
-                                Duration::from_secs(4),
-                                |ts| {
-                                    let has_ext = ts.iter().any(|t| t["targetId"] == ext_tab);
-                                    let has_self = ts.iter().any(|t| t["targetId"] == self_tab);
-                                    (!has_ext && !has_self).then_some(Value::Bool(true))
-                                },
+                                &seed_for_nav,
+                                &mut lib_events,
                             );
                             assert!(
-                                gone.is_some(),
+                                nav["result"]["errorText"].is_null() && nav["error"].is_null(),
+                                "stay_tab nav: {nav}"
+                            );
+                            let before_self = lib_events.len();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                Some(&stay_sid),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!("window.open({self_close:?}, '_blank'); true"),
+                                    "userGesture": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut lib_events,
+                            )
+                            .unwrap();
+                            let self_tab = wait_for_created_popup(
+                                &mut lib,
+                                &mut lib_events,
+                                before_self,
+                                &stay_tab,
+                                Duration::from_secs(4),
+                            )
+                            .expect(
+                                "self-closing popup must become visible before closing itself",
+                            );
+                            let self_sid = attach_session(&mut lib, 100, &self_tab).unwrap();
+                            assert!(
+                                wait_for_session_document_loaded(
+                                    &mut lib,
+                                    &mut id,
+                                    &self_sid,
+                                    "?selfclose=1",
+                                    false,
+                                    &mut lib_events,
+                                    Duration::from_secs(4),
+                                ),
+                                "self-closing popup must load ?selfclose=1 before closing itself"
+                            );
+                            let _ = eval_user_gesture(
+                                &mut lib,
+                                101,
+                                &self_sid,
+                                "window.close(); true",
+                            );
+
+                            // Wait via event-driven Target.targetDestroyed until Chrome confirms both tabs are gone.
+                            let mut poll_id = 200_u64;
+                            let gone = wait_for_targets_destroyed(
+                                &mut ext,
+                                &mut poll_id,
+                                &[ext_tab.as_str(), self_tab.as_str()],
+                                &mut ext_events,
+                                Duration::from_secs(4),
+                            );
+                            assert!(
+                                gone,
                                 "early-closed tabs must disappear before teardown"
                             );
                             (ext_tab, self_tab, stay_tab)
@@ -4613,5 +5023,458 @@ fn running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_
     assert!(
         after.iter().any(|t| t["targetId"] == fixture.original_tab),
         "owner preexisting tab must survive"
+    );
+}
+
+fn run_borrowed_crawl_with_egress<T, F, Fut>(
+    env: &TestEnv,
+    source: goodfetch_protocol::settings::session_source::SessionSource,
+    allowed_domains: Option<Vec<String>>,
+    seed_url: &str,
+    handler: F,
+) -> (RunId, Lifecycle, Ending, Option<T>)
+where
+    T: Send + 'static,
+    F: Fn(CrawlContext<()>, Arc<Mutex<Option<T>>>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>
+        + Send
+        + 'static,
+{
+    let observed: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let (run_id, lifecycle, ending) = real_time_runtime().block_on(async {
+        let mut settings = Settings::new()
+            .set(fetch::TIER, fetch::Tier::Browser)
+            .set(crawl_settings::retry::MAX, 0_u64)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO));
+        if let Some(domains) = allowed_domains {
+            settings = settings.set(
+                goodfetch_foxhound::settings::egress::ALLOWED_DOMAINS,
+                domains,
+            );
+        }
+        let foxhound = Foxhound::connect(super::options(env).settings(settings))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let label_settings =
+            Settings::new().set(goodfetch_foxhound::settings::session::SOURCE, Some(source));
+        let label = crawl
+            .label::<()>(LabelDeclaration::new("borrowed").settings(label_settings))
+            .unwrap();
+        let slot = Arc::clone(&observed);
+        let handler = Arc::new(handler);
+        crawl
+            .handle(&label, move |ctx: CrawlContext<()>| {
+                let slot = Arc::clone(&slot);
+                let handler = Arc::clone(&handler);
+                async move { handler(ctx, slot).await }
+            })
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(seed_url, &label, ())])
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let outcome = run.outcomes().next().await.unwrap().unwrap();
+        foxhound.close().await.unwrap();
+        (
+            report.report.run_id,
+            report.report.lifecycle,
+            outcome.ending,
+        )
+    });
+    let value = observed.lock().unwrap().take();
+    (run_id, lifecycle, ending, value)
+}
+
+/// `Target.createTarget({ url: "about:blank" })` and `Target.createTarget({ url: "" })`
+/// on a lent page must await full Session `Fetch`/`NavigationGate` adoption
+/// before returning `targetId` to the borrower, so an immediate
+/// `Target.attachToTarget` + `Runtime.evaluate("fetch('http://offscope/...')")`
+/// hits 0 off-scope requests under `egress.allowed_domains` (ADR 0089 D3).
+/// Covers: `operation:page.lend`
+#[test]
+fn about_blank_create_target_enforces_egress_before_returning_to_borrower() {
+    let env = TestEnv::new();
+    let mut fixture = DebuggedProvingBrowser::start(&env);
+    let seed_url = fixture.site.url("access.test", "/corpus/article");
+    let off_fetch = fixture.site.url("1.access-policy.test", "/catalog/201");
+    let off_empty_fetch = fixture.site.url("1.access-policy.test", "/catalog/202");
+    let in_scope_ctrl = fixture
+        .site
+        .url("access.test", "/corpus/article?blankctrl=1");
+
+    let initial_ids: std::collections::BTreeSet<String> = fixture
+        .page_targets(2)
+        .into_iter()
+        .filter_map(|t| t["targetId"].as_str().map(ToOwned::to_owned))
+        .collect();
+
+    let allowed = vec!["access.test".to_owned()];
+    let (run_id, lifecycle, ending, ctrl_ok) = {
+        let off_fetch = off_fetch.clone();
+        let off_empty_fetch = off_empty_fetch.clone();
+        let in_scope_ctrl = in_scope_ctrl.clone();
+        run_borrowed_crawl_with_egress(
+            &env,
+            fixture.cdp_url_source(),
+            Some(allowed),
+            &seed_url,
+            move |ctx, slot| {
+                let off_fetch = off_fetch.clone();
+                let off_empty_fetch = off_empty_fetch.clone();
+                let in_scope_ctrl = in_scope_ctrl.clone();
+                async move {
+                    let loan = ctx.page()?.lend().await?;
+                    let loan_url = loan.url.clone();
+                    let loan_auth = loan.headers["Authorization"].clone();
+                    let ok = TaskTracker::new()
+                        .spawn_blocking(move || {
+                            let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
+                            let mut events = Vec::new();
+                            let mut id = 10_u64;
+
+                            for i in 0..5_u64 {
+                                id += 1;
+                                let created = cdp_call_collect(
+                                    &mut lib,
+                                    id,
+                                    None,
+                                    "Target.createTarget",
+                                    &json!({ "url": "about:blank" }),
+                                    &mut events,
+                                )
+                                .unwrap();
+                                let tid = created["result"]["targetId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                id += 1;
+                                let attached = cdp_call_collect(
+                                    &mut lib,
+                                    id,
+                                    None,
+                                    "Target.attachToTarget",
+                                    &json!({ "targetId": tid, "flatten": true }),
+                                    &mut events,
+                                )
+                                .unwrap();
+                                let sid = attached["result"]["sessionId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                id += 1;
+                                let _ = cdp_call_collect(
+                                    &mut lib,
+                                    id,
+                                    Some(&sid),
+                                    "Runtime.evaluate",
+                                    &json!({
+                                        "expression": format!(
+                                            "fetch({:?}).then(r => 'ok:' + r.status).catch(e => 'err:' + e.message)",
+                                            format!("{off_fetch}?i={i}")
+                                        ),
+                                        "awaitPromise": true,
+                                        "returnByValue": true,
+                                    }),
+                                    &mut events,
+                                )
+                                .unwrap();
+                                id += 1;
+                                let _ = cdp_call_collect(
+                                    &mut lib,
+                                    id,
+                                    None,
+                                    "Target.closeTarget",
+                                    &json!({ "targetId": tid }),
+                                    &mut events,
+                                )
+                                .unwrap();
+                            }
+
+                            // Also verify `Target.createTarget({ url: "" })` (empty URL -> blank).
+                            id += 1;
+                            let empty_created = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                None,
+                                "Target.createTarget",
+                                &json!({ "url": "" }),
+                                &mut events,
+                            )
+                            .unwrap();
+                            let empty_tid = empty_created["result"]["targetId"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned();
+                            id += 1;
+                            let empty_attached = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                None,
+                                "Target.attachToTarget",
+                                &json!({ "targetId": empty_tid, "flatten": true }),
+                                &mut events,
+                            )
+                            .unwrap();
+                            let empty_session = empty_attached["result"]["sessionId"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                Some(&empty_session),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!(
+                                        "fetch({off_empty_fetch:?}).then(r => 'ok:' + r.status).catch(e => 'err:' + e.message)"
+                                    ),
+                                    "awaitPromise": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut events,
+                            )
+                            .unwrap();
+
+                            // Control: in-scope navigation on a blank-created tab still works cleanly.
+                            let nav = enable_page_and_navigate_wait_load(
+                                &mut lib,
+                                &mut id,
+                                &empty_session,
+                                &in_scope_ctrl,
+                                &mut events,
+                            );
+                            nav["result"]["errorText"].is_null() && nav["error"].is_null()
+                        })
+                        .await
+                        .unwrap();
+                    *slot.lock().unwrap() = Some(ok);
+                    Ok(())
+                }
+            },
+        )
+    };
+    assert_eq!(lifecycle, Lifecycle::Finished);
+    assert!(matches!(ending, Ending::Succeeded { .. }), "{ending:?}");
+    assert_eq!(
+        ctrl_ok,
+        Some(true),
+        "in-scope control navigation must succeed"
+    );
+
+    let after_targets = fixture.page_targets(50);
+    let leaked: Vec<String> = after_targets
+        .iter()
+        .filter_map(|t| t["targetId"].as_str())
+        .filter(|tid| !initial_ids.contains(*tid))
+        .map(ToOwned::to_owned)
+        .collect();
+    let policy_hits: Vec<String> = fixture
+        .site
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|req| req.host == "1.access-policy.test")
+        .map(|req| format!("{} {}", req.method, req.target))
+        .collect();
+    let ctrl_hits = fixture.hits("access.test", "/corpus/article?blankctrl=1");
+    let cleanup_failures =
+        crate::fetch_tiers::provenance(&env, run_id.as_str(), "lent_cleanup_failed");
+    fixture.browser.process.stop().unwrap();
+
+    assert!(
+        policy_hits.is_empty(),
+        "ADR 0089 D3: about:blank Target.createTarget must await Fetch adoption before returning targetId (hits={policy_hits:?})"
+    );
+    assert!(
+        ctrl_hits >= 1,
+        "in-scope control on blank-created tab must reach site"
+    );
+    assert!(
+        leaked.is_empty(),
+        "all blank-created tabs must close on teardown: leaked={leaked:?}"
+    );
+    assert!(
+        cleanup_failures.is_empty(),
+        "teardown must record no cleanup failures: {cleanup_failures:?}"
+    );
+}
+
+/// If a loan-created launcher tab opens a popup and closes itself before loan
+/// teardown, `created_ancestors` lineage must ensure the live orphan popup is
+/// still closed at teardown with 0 leaked tabs and 0 `lent_cleanup_failed`.
+/// Covers: `operation:page.lend`
+#[test]
+fn closed_loan_launcher_still_closes_orphan_popup_on_teardown() {
+    let env = TestEnv::new();
+    let mut fixture = DebuggedProvingBrowser::start(&env);
+    let seed_url = fixture.site.url("access.test", "/corpus/article");
+    let orphan_url = fixture.site.url("access.test", "/corpus/article?orphan=1");
+
+    let initial_ids: std::collections::BTreeSet<String> = fixture
+        .page_targets(2)
+        .into_iter()
+        .filter_map(|t| t["targetId"].as_str().map(ToOwned::to_owned))
+        .collect();
+
+    let (run_id, lifecycle, ending, launcher_and_orphan) = {
+        let seed_for_nav = seed_url.clone();
+        let orphan_for_open = orphan_url.clone();
+        let owner_ws_url = fixture.browser.url.clone();
+        run_borrowed_crawl(
+            &env,
+            fixture.cdp_url_source(),
+            &seed_url,
+            move |ctx, slot| {
+                let seed_for_nav = seed_for_nav.clone();
+                let orphan_for_open = orphan_for_open.clone();
+                let owner_ws_url = owner_ws_url.clone();
+                async move {
+                    let loan = ctx.page()?.lend().await?;
+                    let loan_url = loan.url.clone();
+                    let loan_auth = loan.headers["Authorization"].clone();
+                    let obs = TaskTracker::new()
+                        .spawn_blocking(move || {
+                            let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
+                            let mut ext = LoopbackWs::connect(&owner_ws_url, "").unwrap();
+                            let mut lib_events = Vec::new();
+                            let mut ext_events = Vec::new();
+                            let mut id = 10_u64;
+                            let mut ext_id = 10_u64;
+
+                            ext_id += 1;
+                            let _ = cdp_call_collect(
+                                &mut ext,
+                                ext_id,
+                                None,
+                                "Target.setDiscoverTargets",
+                                &json!({ "discover": true }),
+                                &mut ext_events,
+                            )
+                            .unwrap();
+
+                            let launcher = open_blank_tab(&mut lib, {
+                                id += 1;
+                                id
+                            });
+                            let launcher_sid = attach_session(
+                                &mut lib,
+                                {
+                                    id += 1;
+                                    id
+                                },
+                                &launcher,
+                            )
+                            .unwrap();
+                            let nav = enable_page_and_navigate_wait_load(
+                                &mut lib,
+                                &mut id,
+                                &launcher_sid,
+                                &seed_for_nav,
+                                &mut lib_events,
+                            );
+                            assert!(nav["result"]["errorText"].is_null(), "launcher nav: {nav}");
+
+                            let before_ext = ext_events.len();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                Some(&launcher_sid),
+                                "Runtime.evaluate",
+                                &json!({
+                                    "expression": format!("window.open({orphan_for_open:?}, '_blank'); true"),
+                                    "userGesture": true,
+                                    "returnByValue": true,
+                                }),
+                                &mut lib_events,
+                            )
+                            .unwrap();
+                            id += 1;
+                            let _ = cdp_call_collect(
+                                &mut lib,
+                                id,
+                                None,
+                                "Target.closeTarget",
+                                &json!({ "targetId": launcher }),
+                                &mut lib_events,
+                            )
+                            .unwrap();
+
+                            let orphan_tid = wait_for_ws_event(
+                                &mut ext,
+                                &mut ext_events,
+                                Duration::from_secs(5),
+                                |evts| {
+                                    evts[before_ext..].iter().find_map(|e| {
+                                        if e.get("method").and_then(Value::as_str)
+                                            != Some("Target.targetCreated")
+                                        {
+                                            return None;
+                                        }
+                                        let info = e.get("params")?.get("targetInfo")?;
+                                        (info.get("openerId").and_then(Value::as_str)
+                                            == Some(launcher.as_str()))
+                                        .then(|| {
+                                            info.get("targetId")
+                                                .and_then(Value::as_str)
+                                                .map(ToOwned::to_owned)
+                                        })
+                                        .flatten()
+                                    })
+                                },
+                            );
+                            let _ = wait_for_ws_event(
+                                &mut ext,
+                                &mut ext_events,
+                                Duration::from_secs(5),
+                                |evts| {
+                                    evts[before_ext..].iter().find_map(|e| {
+                                        (e.get("method").and_then(Value::as_str)
+                                            == Some("Target.targetDestroyed")
+                                            && e["params"]["targetId"].as_str()
+                                                == Some(launcher.as_str()))
+                                        .then_some(())
+                                    })
+                                },
+                            );
+                            (launcher, orphan_tid)
+                        })
+                        .await
+                        .unwrap();
+                    *slot.lock().unwrap() = Some(obs);
+                    Ok(())
+                }
+            },
+        )
+    };
+    assert_eq!(lifecycle, Lifecycle::Finished);
+    assert!(matches!(ending, Ending::Succeeded { .. }), "{ending:?}");
+    let (launcher, orphan_tid) = launcher_and_orphan.unwrap();
+
+    let after = fixture.page_targets(50);
+    let leaked: Vec<String> = after
+        .iter()
+        .filter_map(|t| t["targetId"].as_str())
+        .filter(|tid| !initial_ids.contains(*tid))
+        .map(ToOwned::to_owned)
+        .collect();
+    let cleanup_failures =
+        crate::fetch_tiers::provenance(&env, run_id.as_str(), "lent_cleanup_failed");
+    fixture.browser.process.stop().unwrap();
+
+    assert!(
+        orphan_tid.is_some(),
+        "launcher {launcher} must have opened orphan popup before closing"
+    );
+    assert!(
+        leaked.is_empty(),
+        "teardown must close orphan popup {orphan_tid:?} even after launcher {launcher} closed early: leaked={leaked:?}"
+    );
+    assert!(
+        cleanup_failures.is_empty(),
+        "orphan popup teardown must record 0 lent_cleanup_failed: {cleanup_failures:?}"
     );
 }

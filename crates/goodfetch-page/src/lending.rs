@@ -606,6 +606,8 @@ where
     let mut visible_targets: BTreeSet<String> = BTreeSet::new();
     visible_targets.insert(lent_target_id.clone());
     let mut created_targets: BTreeSet<String> = BTreeSet::new();
+    let mut created_ancestors: BTreeSet<String> = BTreeSet::new();
+    let mut announced_targets: BTreeSet<String> = BTreeSet::new();
     let mut visible_windows: BTreeSet<i64> = BTreeSet::new();
     let mut client_sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut runtime_enabled: BTreeSet<String> = BTreeSet::new();
@@ -639,6 +641,7 @@ where
                     &msg,
                     &mut visible_targets,
                     &mut created_targets,
+                    &mut created_ancestors,
                     &mut client_sessions,
                     &mut runtime_enabled,
                 ) {
@@ -670,6 +673,8 @@ where
                     &ctx_id,
                     &mut visible_targets,
                     &mut created_targets,
+                    &mut created_ancestors,
+                    &mut announced_targets,
                     &mut client_sessions,
                     &mut runtime_enabled,
                     discover_targets,
@@ -792,6 +797,8 @@ where
                                     lent_targets: &lent_targets_guard,
                                     visible_targets: &mut visible_targets,
                                     created_targets: &mut created_targets,
+                                    created_ancestors: &mut created_ancestors,
+                                    announced_targets: &mut announced_targets,
                                     visible_windows: &mut visible_windows,
                                     client_sessions: &mut client_sessions,
                                     runtime_enabled: &mut runtime_enabled,
@@ -898,6 +905,7 @@ where
                 &msg,
                 &mut visible_targets,
                 &mut created_targets,
+                &mut created_ancestors,
                 &mut client_sessions,
                 &mut runtime_enabled,
             );
@@ -910,6 +918,7 @@ where
             &ctx_id,
             &mut visible_targets,
             &mut created_targets,
+            &mut created_ancestors,
             &mut client_sessions,
             &mut runtime_enabled,
         );
@@ -925,6 +934,7 @@ where
             runtime_enabled: &runtime_enabled,
             client_sessions: &client_sessions,
             created_targets: &created_targets,
+            created_ancestors: &created_ancestors,
         },
     )
     .await;
@@ -945,6 +955,7 @@ struct CleanupState<'a> {
     runtime_enabled: &'a BTreeSet<String>,
     client_sessions: &'a BTreeMap<String, String>,
     created_targets: &'a BTreeSet<String>,
+    created_ancestors: &'a BTreeSet<String>,
 }
 
 /// Disables `Runtime`, detaches client CDP sessions, and closes only still-live
@@ -1033,6 +1044,7 @@ async fn cleanup_lent_connection(
         state.ctx_id,
         state.lent_target_id,
         state.created_targets,
+        state.created_ancestors,
         live_infos,
         &cleanup_call,
     )
@@ -1123,10 +1135,17 @@ async fn close_created_targets(
     ctx_id: &str,
     lent_target_id: &str,
     created_targets: &BTreeSet<String>,
+    created_ancestors: &BTreeSet<String>,
     live_infos: Option<&[Value]>,
     cleanup_call: &Call,
 ) {
-    let to_close = reconcile_targets_to_close(created_targets, lent_target_id, ctx_id, live_infos);
+    let to_close = reconcile_targets_to_close(
+        created_targets,
+        created_ancestors,
+        lent_target_id,
+        ctx_id,
+        live_infos,
+    );
     for tid in &to_close {
         let error = match page
             .driver
@@ -1195,50 +1214,71 @@ fn non_blank_create_target_url(params: &Value) -> Option<String> {
 
 /// Records a target discovered from a browser-level `Target.targetCreated`,
 /// `Target.attachedToTarget`, or `Target.getTargets` info entry when its
-/// `openerId` is already visible in this loan. Returns `Some(target_id)` when
+/// `openerId` is already visible in this loan or belongs to a (possibly
+/// already closed) library-created ancestor. Returns `Some(target_id)` when
 /// the target newly entered `visible_targets`.
 ///
 /// Popups opened from the original lent page become visible to the library and
 /// stay Pages of the Session after teardown; popups (and nested popups) opened
-/// from library-created tabs also enter `created_targets` so teardown closes
-/// them (ADR 0089).
+/// from library-created tabs also enter `created_targets` and
+/// `created_ancestors` so teardown closes them even if the parent launcher
+/// closed early (ADR 0089).
 fn track_discovered_target(
     info: &Value,
     ctx_id: &str,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
+    created_ancestors: &mut BTreeSet<String>,
 ) -> Option<String> {
     let tid = info.get("targetId").and_then(Value::as_str)?;
     if !same_target_context(info, ctx_id) {
         return None;
     }
     let opener = info.get("openerId").and_then(Value::as_str)?;
-    if !visible_targets.contains(opener) {
+    let opener_created = created_targets.contains(opener) || created_ancestors.contains(opener);
+    if !visible_targets.contains(opener) && !opener_created {
         return None;
     }
-    if created_targets.contains(opener) && target_is_closable_page(info) {
+    if opener_created && target_is_closable_page(info) {
         created_targets.insert(tid.to_owned());
+        created_ancestors.insert(tid.to_owned());
     }
     visible_targets
         .insert(tid.to_owned())
         .then(|| tid.to_owned())
 }
 
-/// Transitively folds `infos` (from `Target.getTargets`) into `visible_targets`
-/// and `created_targets` so popup chains whose attach events arrived out of
-/// order or late are tracked.
+/// Transitively folds `infos` (from `Target.getTargets`) into `visible_targets`,
+/// `created_targets`, and `created_ancestors` so popup chains whose attach
+/// events arrived out of order, late, or after their launcher closed are
+/// tracked. Returns the `targetInfo` entries that newly entered
+/// `visible_targets`, in discovery order.
 fn reconcile_target_descendants(
     infos: &[Value],
     ctx_id: &str,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
-) {
+    created_ancestors: &mut BTreeSet<String>,
+) -> Vec<Value> {
+    let mut newly_visible = Vec::new();
     loop {
         let mut changed = false;
         for info in infos {
             let prev_created = created_targets.len();
-            if track_discovered_target(info, ctx_id, visible_targets, created_targets).is_some()
-                || created_targets.len() != prev_created
+            let prev_ancestors = created_ancestors.len();
+            if track_discovered_target(
+                info,
+                ctx_id,
+                visible_targets,
+                created_targets,
+                created_ancestors,
+            )
+            .is_some()
+            {
+                newly_visible.push(info.clone());
+                changed = true;
+            } else if created_targets.len() != prev_created
+                || created_ancestors.len() != prev_ancestors
             {
                 changed = true;
             }
@@ -1247,18 +1287,22 @@ fn reconcile_target_descendants(
             break;
         }
     }
+    newly_visible
 }
 
 /// Computes the exact set of still-live library-created targets (and their
-/// transitive `openerId` descendants) to close during teardown:
+/// transitive `openerId` descendants, including descendants of closed
+/// `created_ancestors`) to close during teardown:
 /// - When `live_infos` is `Some` (from `Target.getTargets`), adds any late
-///   still-live descendants opened from `created_targets` in `ctx_id`, then
-///   prunes targets that are already gone (e.g. `window.close()` or externally
-///   closed) so teardown does not emit spurious `lent_cleanup_failed` records.
+///   still-live descendants opened from `created_targets` or
+///   `created_ancestors` in `ctx_id`, then prunes targets that are already
+///   gone (e.g. `window.close()` or externally closed) so teardown does not
+///   emit spurious `lent_cleanup_failed` records.
 /// - When `live_infos` is `None` (`Target.getTargets` failed), falls back to
-///   `created_targets` minus `lent_target_id`.
+///   `created_targets` minus `lent_target_id` (excluding already-closed tabs).
 fn reconcile_targets_to_close(
     created_targets: &BTreeSet<String>,
+    created_ancestors: &BTreeSet<String>,
     lent_target_id: &str,
     ctx_id: &str,
     live_infos: Option<&[Value]>,
@@ -1266,8 +1310,12 @@ fn reconcile_targets_to_close(
     let mut targets = created_targets.clone();
     targets.remove(lent_target_id);
     if let Some(infos) = live_infos {
-        let mut visible = targets.clone();
-        reconcile_target_descendants(infos, ctx_id, &mut visible, &mut targets);
+        let mut ancestors = created_ancestors.clone();
+        ancestors.extend(targets.iter().cloned());
+        ancestors.remove(lent_target_id);
+        let mut visible = ancestors.clone();
+        let _ =
+            reconcile_target_descendants(infos, ctx_id, &mut visible, &mut targets, &mut ancestors);
         let live_ids: BTreeSet<&str> = infos
             .iter()
             .filter_map(|info| info.get("targetId").and_then(Value::as_str))
@@ -1277,10 +1325,15 @@ fn reconcile_targets_to_close(
     targets
 }
 
+fn target_has_client_session(client_sessions: &BTreeMap<String, String>, target_id: &str) -> bool {
+    client_sessions.values().any(|tid| tid == target_id)
+}
+
 fn track_session_event(
     msg: &SessionEventMsg,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
+    created_ancestors: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
 ) -> Option<String> {
@@ -1291,10 +1344,13 @@ fn track_session_event(
     {
         let parent_is_created = client_sessions
             .get(&msg.session_id)
-            .is_some_and(|parent_tid| created_targets.contains(parent_tid));
+            .is_some_and(|parent_tid| {
+                created_targets.contains(parent_tid) || created_ancestors.contains(parent_tid)
+            });
         visible_targets.insert(child_tid.to_owned());
         if parent_is_created && target_is_closable_page(info) {
             created_targets.insert(child_tid.to_owned());
+            created_ancestors.insert(child_tid.to_owned());
         }
         if !client_sessions.contains_key(child_sid) {
             client_sessions.insert(child_sid.to_owned(), child_tid.to_owned());
@@ -1324,19 +1380,30 @@ fn drop_target_sessions(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "updates target visibility, created lineage, and active session cleanup state"
+)]
 fn track_browser_event_for_cleanup(
     method: &str,
     params: &Value,
     ctx_id: &str,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
+    created_ancestors: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
 ) {
     match method {
         "Target.targetCreated" | "Target.attachedToTarget" => {
             if let Some(info) = params.get("targetInfo") {
-                let _ = track_discovered_target(info, ctx_id, visible_targets, created_targets);
+                let _ = track_discovered_target(
+                    info,
+                    ctx_id,
+                    visible_targets,
+                    created_targets,
+                    created_ancestors,
+                );
             }
         }
         "Target.targetDestroyed" => {
@@ -1364,6 +1431,8 @@ struct TargetHandlerState<'a> {
     lent_targets: &'a LentTargetsGuard,
     visible_targets: &'a mut BTreeSet<String>,
     created_targets: &'a mut BTreeSet<String>,
+    created_ancestors: &'a mut BTreeSet<String>,
+    announced_targets: &'a mut BTreeSet<String>,
     visible_windows: &'a mut BTreeSet<i64>,
     client_sessions: &'a mut BTreeMap<String, String>,
     runtime_enabled: &'a mut BTreeSet<String>,
@@ -1418,20 +1487,26 @@ where
                 .await
             {
                 Ok(mut answer) => {
-                    if let Some(infos) = answer.get_mut("targetInfos").and_then(Value::as_array_mut)
+                    let newly_visible = if let Some(infos) =
+                        answer.get_mut("targetInfos").and_then(Value::as_array_mut)
                     {
-                        reconcile_target_descendants(
+                        let added = reconcile_target_descendants(
                             infos,
                             state.ctx_id,
                             state.visible_targets,
                             state.created_targets,
+                            state.created_ancestors,
                         );
                         infos.retain(|info| {
                             info.get("targetId")
                                 .and_then(Value::as_str)
                                 .is_some_and(|tid| state.visible_targets.contains(tid))
                         });
-                    }
+                        added
+                    } else {
+                        Vec::new()
+                    };
+                    notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
                     send_ws_result(ws_tx, id, session_id, answer).await
                 }
                 Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
@@ -1519,6 +1594,7 @@ where
                     if let Some(tid) = answer.get("targetId").and_then(Value::as_str) {
                         state.visible_targets.insert(tid.to_owned());
                         state.created_targets.insert(tid.to_owned());
+                        state.created_ancestors.insert(tid.to_owned());
                         if *state.auto_attach_browser {
                             attach_visible_target(
                                 driver,
@@ -1682,6 +1758,7 @@ where
                     if closing_target && target_close_succeeded(&result) {
                         state.visible_targets.remove(&tid);
                         state.created_targets.remove(&tid);
+                        state.announced_targets.remove(&tid);
                         drop_target_sessions(&tid, state.client_sessions, state.runtime_enabled);
                         if closing_lent {
                             (state.on_lent_target_closed)().await;
@@ -1697,29 +1774,34 @@ where
                 .get("discover")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let turning_on = discover && !*state.discover_targets;
             *state.discover_targets = discover;
-            if discover
-                && let Ok(answer) = driver
-                    .send_raw_cdp(
-                        RawCdpTarget::Browser,
-                        "Target.getTargets".to_owned(),
-                        json!({}),
-                        &call,
-                    )
-                    .await
+            if !discover {
+                state.announced_targets.clear();
+            } else if let Ok(answer) = driver
+                .send_raw_cdp(
+                    RawCdpTarget::Browser,
+                    "Target.getTargets".to_owned(),
+                    json!({}),
+                    &call,
+                )
+                .await
                 && let Some(infos) = answer.get("targetInfos").and_then(Value::as_array)
             {
-                reconcile_target_descendants(
+                if turning_on {
+                    state.announced_targets.clear();
+                }
+                let newly_visible = reconcile_target_descendants(
                     infos,
                     state.ctx_id,
                     state.visible_targets,
                     state.created_targets,
+                    state.created_ancestors,
                 );
                 for info in infos {
-                    if info
-                        .get("targetId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|tid| state.visible_targets.contains(tid))
+                    if let Some(tid) = info.get("targetId").and_then(Value::as_str)
+                        && state.visible_targets.contains(tid)
+                        && state.announced_targets.insert(tid.to_owned())
                     {
                         let evt = json!({
                             "method": "Target.targetCreated",
@@ -1728,6 +1810,7 @@ where
                         send_ws_json(ws_tx, &evt).await?;
                     }
                 }
+                notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
             }
             send_ws_result(ws_tx, id, session_id, json!({})).await
         }
@@ -1922,6 +2005,46 @@ where
     send_ws_json(ws_tx, &evt).await
 }
 
+/// Announces and auto-attaches targets that newly entered `visible_targets` via
+/// `Target.getTargets` / `Target.setDiscoverTargets` reconciliation when
+/// `discover_targets` or `auto_attach_browser` is enabled.
+async fn notify_reconciled_targets<S>(
+    driver: &PageDriver,
+    page: &OpenPage,
+    newly_visible: &[Value],
+    state: &mut TargetHandlerState<'_>,
+    ws_tx: &mut S,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    for info in newly_visible {
+        let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        if *state.discover_targets && state.announced_targets.insert(tid.to_owned()) {
+            let evt = json!({
+                "method": "Target.targetCreated",
+                "params": { "targetInfo": info },
+            });
+            send_ws_json(ws_tx, &evt).await?;
+        }
+        if *state.auto_attach_browser && !target_has_client_session(state.client_sessions, tid) {
+            attach_visible_target(
+                driver,
+                page,
+                tid,
+                state.client_sessions,
+                state.event_tx,
+                state.connection_stop,
+                ws_tx,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Filters browser-level `Target.*` events to the endpoint's visible target tree.
 #[expect(
     clippy::too_many_arguments,
@@ -1933,6 +2056,8 @@ async fn handle_browser_event<S>(
     ctx_id: &str,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
+    created_ancestors: &mut BTreeSet<String>,
+    announced_targets: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
     discover_targets: bool,
@@ -1954,8 +2079,16 @@ where
             let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
                 return Ok(());
             };
-            if track_discovered_target(info, ctx_id, visible_targets, created_targets).is_some() {
-                if discover_targets {
+            if track_discovered_target(
+                info,
+                ctx_id,
+                visible_targets,
+                created_targets,
+                created_ancestors,
+            )
+            .is_some()
+            {
+                if discover_targets && announced_targets.insert(tid.to_owned()) {
                     // Browser-level `Target.attachedToTarget` carries the
                     // engine's own internal `sessionId`, so synthesize
                     // `Target.targetCreated` for the library rather than
@@ -1966,7 +2099,7 @@ where
                     });
                     send_ws_json(ws_tx, &evt).await?;
                 }
-                if auto_attach_browser {
+                if auto_attach_browser && !target_has_client_session(client_sessions, tid) {
                     attach_visible_target(
                         driver,
                         page,
@@ -1978,11 +2111,15 @@ where
                     )
                     .await?;
                 }
-            } else if method == "Target.targetCreated"
-                && visible_targets.contains(tid)
+            } else if visible_targets.contains(tid)
                 && discover_targets
+                && announced_targets.insert(tid.to_owned())
             {
-                send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
+                let evt = json!({
+                    "method": "Target.targetCreated",
+                    "params": { "targetInfo": info },
+                });
+                send_ws_json(ws_tx, &evt).await?;
             }
         }
         "Target.targetInfoChanged" => {
@@ -2001,6 +2138,7 @@ where
             };
             if visible_targets.remove(tid) {
                 created_targets.remove(tid);
+                announced_targets.remove(tid);
                 drop_target_sessions(tid, client_sessions, runtime_enabled);
                 if discover_targets {
                     send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
@@ -2206,6 +2344,7 @@ mod cleanup_tests {
     fn browser_attached_to_target_tracks_popup_chains_without_marking_lent_popup_created() {
         let mut visible = BTreeSet::from(["lent-1".to_owned(), "loan-child".to_owned()]);
         let mut created = BTreeSet::from(["loan-child".to_owned()]);
+        let mut ancestors = created.clone();
         let mut sessions = BTreeMap::new();
         let mut runtime = BTreeSet::new();
 
@@ -2219,6 +2358,7 @@ mod cleanup_tests {
             "ctx-1",
             &mut visible,
             &mut created,
+            &mut ancestors,
             &mut sessions,
             &mut runtime,
         );
@@ -2232,6 +2372,7 @@ mod cleanup_tests {
             "ctx-1",
             &mut visible,
             &mut created,
+            &mut ancestors,
             &mut sessions,
             &mut runtime,
         );
@@ -2244,6 +2385,7 @@ mod cleanup_tests {
             "ctx-1",
             &mut visible,
             &mut created,
+            &mut ancestors,
             &mut sessions,
             &mut runtime,
         );
@@ -2257,16 +2399,20 @@ mod cleanup_tests {
             "ctx-1",
             &mut visible,
             &mut created,
+            &mut ancestors,
             &mut sessions,
             &mut runtime,
         );
 
         assert!(visible.contains("lent-popup"));
         assert!(!created.contains("lent-popup"));
+        assert!(!ancestors.contains("lent-popup"));
         assert!(visible.contains("child-popup"));
         assert!(created.contains("child-popup"));
+        assert!(ancestors.contains("child-popup"));
         assert!(visible.contains("grandchild-popup"));
         assert!(created.contains("grandchild-popup"));
+        assert!(ancestors.contains("grandchild-popup"));
         assert!(!visible.contains("other-owner-popup"));
         assert!(!created.contains("other-owner-popup"));
     }
@@ -2274,6 +2420,7 @@ mod cleanup_tests {
     #[test]
     fn reconcile_targets_to_close_discovers_late_descendants_and_prunes_closed_tabs() {
         let created = BTreeSet::from(["loan-child".to_owned(), "self-closed".to_owned()]);
+        let ancestors = created.clone();
         // Out-of-order targetInfos: grandchild appears before child; self-closed is absent;
         // lent-popup and other-owner must never be closed.
         let live_infos = vec![
@@ -2286,7 +2433,8 @@ mod cleanup_tests {
             target_info("other-owner", None, "ctx-1"),
         ];
 
-        let to_close = reconcile_targets_to_close(&created, "lent-1", "ctx-1", Some(&live_infos));
+        let to_close =
+            reconcile_targets_to_close(&created, &ancestors, "lent-1", "ctx-1", Some(&live_infos));
         assert_eq!(
             to_close,
             BTreeSet::from([
@@ -2298,7 +2446,7 @@ mod cleanup_tests {
         );
 
         // When Target.getTargets fails (None), fall back to tracked created_targets minus lent_target_id.
-        let fallback = reconcile_targets_to_close(&created, "lent-1", "ctx-1", None);
+        let fallback = reconcile_targets_to_close(&created, &ancestors, "lent-1", "ctx-1", None);
         assert_eq!(fallback, created);
     }
 
@@ -2318,5 +2466,98 @@ mod cleanup_tests {
             non_blank_create_target_url(&json!({ "url": "http://1.access-policy.test/catalog/8" })),
             Some("http://1.access-policy.test/catalog/8".to_owned())
         );
+    }
+
+    #[test]
+    fn closed_created_parent_retains_lineage_for_orphan_descendants() {
+        let mut visible = BTreeSet::from(["lent-1".to_owned(), "loan-launcher".to_owned()]);
+        let mut created = BTreeSet::from(["loan-launcher".to_owned()]);
+        let mut ancestors = BTreeSet::from(["loan-launcher".to_owned()]);
+        let mut sessions = BTreeMap::new();
+        let mut runtime = BTreeSet::new();
+
+        // Launcher tab closes before its popup is observed by browser_events.
+        track_browser_event_for_cleanup(
+            "Target.targetDestroyed",
+            &json!({ "targetId": "loan-launcher" }),
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut ancestors,
+            &mut sessions,
+            &mut runtime,
+        );
+        assert!(
+            !created.contains("loan-launcher"),
+            "closed launcher must be pruned from created_targets for live_infos == None fallback"
+        );
+        assert!(
+            ancestors.contains("loan-launcher"),
+            "closed launcher must remain in created_ancestors for descendant reconciliation"
+        );
+
+        // Popup arrives in Target.getTargets at teardown with openerId == loan-launcher.
+        let live_infos = vec![
+            target_info("lent-1", None, "ctx-1"),
+            target_info("orphan-popup-c", Some("loan-launcher"), "ctx-1"),
+            target_info("orphan-grandchild-d", Some("orphan-popup-c"), "ctx-1"),
+        ];
+        let to_close =
+            reconcile_targets_to_close(&created, &ancestors, "lent-1", "ctx-1", Some(&live_infos));
+        assert_eq!(
+            to_close,
+            BTreeSet::from([
+                "orphan-popup-c".to_owned(),
+                "orphan-grandchild-d".to_owned(),
+            ]),
+            "closed loan-launcher must retain lineage so live orphan descendants close on teardown"
+        );
+
+        // When Target.getTargets fails (None), fallback stays clean of the closed launcher.
+        let fallback = reconcile_targets_to_close(&created, &ancestors, "lent-1", "ctx-1", None);
+        assert!(
+            fallback.is_empty(),
+            "live_infos == None fallback must not re-attempt closing already-closed launcher"
+        );
+    }
+
+    #[test]
+    fn reconcile_target_descendants_returns_newly_visible_in_discovery_order() {
+        let mut visible = BTreeSet::from(["lent-1".to_owned()]);
+        let mut created = BTreeSet::new();
+        let mut ancestors = BTreeSet::from(["closed-launcher".to_owned()]);
+        let infos = vec![
+            target_info("lent-1", None, "ctx-1"),
+            target_info("grandchild", Some("child"), "ctx-1"),
+            target_info("child", Some("closed-launcher"), "ctx-1"),
+            target_info("lent-popup", Some("lent-1"), "ctx-1"),
+            target_info("other-owner", None, "ctx-1"),
+        ];
+
+        let newly = reconcile_target_descendants(
+            &infos,
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut ancestors,
+        );
+        let ids: Vec<&str> = newly
+            .iter()
+            .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["child", "lent-popup", "grandchild"]);
+        assert!(created.contains("child"));
+        assert!(created.contains("grandchild"));
+        assert!(!created.contains("lent-popup"));
+
+        // Re-running with the same infos reports zero newly visible targets.
+        let again = reconcile_target_descendants(
+            &infos,
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut ancestors,
+        );
+        assert_eq!(again, Vec::<Value>::new());
     }
 }

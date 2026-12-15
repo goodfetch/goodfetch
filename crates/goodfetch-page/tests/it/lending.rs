@@ -97,29 +97,112 @@ fn start_lending_fake(cdp: CertifiedFakeCdp) -> CertifiedFakeCdpWs {
     start_lending_fake_with_hook(cdp, Box::new(|_, _| CdpPipeAction::Forward))
 }
 
+fn auto_attach_created_target(
+    cmd: &RecordedCdpCommand,
+    fake: &mut CertifiedFakeCdp,
+    messages: &mut Vec<Value>,
+) {
+    let Some(reply_pos) = messages.iter().position(|m| {
+        m.get("id").and_then(Value::as_u64) == cmd.id
+            && m.get("result")
+                .and_then(|r| r.get("targetId"))
+                .and_then(Value::as_str)
+                .is_some()
+    }) else {
+        return;
+    };
+    let Some(created_tid) = messages[reply_pos]["result"]["targetId"]
+        .as_str()
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let attach_req = serde_json::to_string(&json!({
+        "method": "Target.attachToTarget",
+        "params": { "targetId": created_tid, "flatten": true },
+    }))
+    .unwrap();
+    let attached = fake.handle_raw(&attach_req);
+    if let Some(mut evt) = attached
+        .messages
+        .into_iter()
+        .find(|m| m.get("method").and_then(Value::as_str) == Some("Target.attachedToTarget"))
+    {
+        if let Some(params) = evt.get_mut("params").and_then(Value::as_object_mut) {
+            params.insert("waitingForDebugger".to_owned(), json!(true));
+        }
+        messages.insert(reply_pos, evt);
+    }
+}
+
 fn start_lending_fake_with_hook(
     cdp: CertifiedFakeCdp,
     mut custom: CdpPipeHook,
 ) -> CertifiedFakeCdpWs {
+    let auto_attach_waiting = AtomicBool::new(false);
     CertifiedFakeCdpWs::start_with_hook(
         cdp,
-        Box::new(move |cmd, fake| match custom(cmd, fake) {
-            CdpPipeAction::Forward => {
-                if cmd.method == "Storage.getCookies" {
-                    CdpPipeAction::Respond {
-                        messages: vec![cdp_ok_reply(cmd, &json!({ "cookies": [] }))],
-                        close_transport: false,
-                    }
-                } else if is_chromium_restore_noop(&cmd.method) {
-                    CdpPipeAction::Respond {
-                        messages: vec![cdp_ok_reply(cmd, &json!({}))],
-                        close_transport: false,
-                    }
-                } else {
-                    CdpPipeAction::Forward
-                }
+        Box::new(move |cmd, fake| {
+            if cmd.method == "Target.setAutoAttach" && cmd.session_id.is_none() {
+                let enabled = cmd
+                    .params
+                    .get("autoAttach")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && cmd
+                        .params
+                        .get("waitForDebuggerOnStart")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                auto_attach_waiting.store(enabled, Ordering::Release);
             }
-            other => other,
+            match custom(cmd, fake) {
+                CdpPipeAction::Forward => {
+                    if cmd.method == "Storage.getCookies" {
+                        CdpPipeAction::Respond {
+                            messages: vec![cdp_ok_reply(cmd, &json!({ "cookies": [] }))],
+                            close_transport: false,
+                        }
+                    } else if is_chromium_restore_noop(&cmd.method) {
+                        CdpPipeAction::Respond {
+                            messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                            close_transport: false,
+                        }
+                    } else if cmd.method == "Target.createTarget"
+                        && auto_attach_waiting.load(Ordering::Acquire)
+                    {
+                        let raw = serde_json::to_string(&json!({
+                            "id": cmd.id,
+                            "method": cmd.method,
+                            "params": cmd.params,
+                        }))
+                        .unwrap();
+                        let mut exchange = fake.handle_raw(&raw);
+                        auto_attach_created_target(cmd, fake, &mut exchange.messages);
+                        CdpPipeAction::Respond {
+                            messages: exchange.messages,
+                            close_transport: exchange.close_transport,
+                        }
+                    } else {
+                        CdpPipeAction::Forward
+                    }
+                }
+                CdpPipeAction::Respond {
+                    mut messages,
+                    close_transport,
+                } => {
+                    if cmd.method == "Target.createTarget"
+                        && auto_attach_waiting.load(Ordering::Acquire)
+                    {
+                        auto_attach_created_target(cmd, fake, &mut messages);
+                    }
+                    CdpPipeAction::Respond {
+                        messages,
+                        close_transport,
+                    }
+                }
+                other => other,
+            }
         }),
     )
     .expect("CertifiedFakeCdp WebSocket starts")
@@ -1989,5 +2072,264 @@ fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_libra
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
     borrowed_fake.shutdown();
+    fake.shutdown();
+}
+
+/// When `Target.getTargets` or `Target.setDiscoverTargets` reconciles a newly
+/// discovered popup descendant into `visible_targets` ahead of browser-level
+/// `Target.attachedToTarget` / `Target.targetCreated`, the endpoint must
+/// immediately auto-attach it (when `auto_attach_browser` is enabled) and emit
+/// `Target.targetCreated` once (when `discover_targets` is enabled) without
+/// duplicating `Target.targetCreated` or double-attaching when the browser
+/// event arrives afterwards.
+/// Covers: `operation:page.lend`
+#[test]
+fn reconciled_get_targets_popup_auto_attaches_and_announces_once_without_duplicates() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let injected_popup: Arc<std::sync::Mutex<Option<Value>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let emit_late_browser_events = Arc::new(AtomicBool::new(false));
+    let hook_popup = Arc::clone(&injected_popup);
+    let hook_late = Arc::clone(&emit_late_browser_events);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, fake| {
+            if cmd.method == "Target.getTargets"
+                && let Some(popup_info) = hook_popup.lock().unwrap().clone()
+            {
+                let raw = serde_json::to_string(&json!({
+                    "id": cmd.id,
+                    "method": cmd.method,
+                    "params": cmd.params,
+                }))
+                .unwrap();
+                let mut exchange = fake.handle_raw(&raw);
+                if let Some(infos) = exchange
+                    .messages
+                    .first_mut()
+                    .and_then(|m| m.get_mut("result"))
+                    .and_then(|r| r.get_mut("targetInfos"))
+                    .and_then(Value::as_array_mut)
+                {
+                    infos.push(popup_info.clone());
+                }
+                // On the second call (when hook_late is true), also deliver the late
+                // browser-level Target.attachedToTarget + Target.targetCreated events
+                // that raced behind the first Target.getTargets reconciliation.
+                if hook_late.swap(false, Ordering::AcqRel) {
+                    exchange.messages.push(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "engine-late-sid",
+                            "targetInfo": popup_info,
+                            "waitingForDebugger": false,
+                        },
+                    }));
+                    exchange.messages.push(json!({
+                        "method": "Target.targetCreated",
+                        "params": { "targetInfo": popup_info },
+                    }));
+                }
+                return CdpPipeAction::Respond {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                };
+            }
+            if cmd.method == "Target.attachToTarget"
+                && cmd.params.get("targetId").and_then(Value::as_str)
+                    == Some("late-reconciled-popup")
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(
+                        cmd,
+                        &json!({ "sessionId": "CLIENT-LATE-SID" }),
+                    )],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Target.getTargetInfo"
+                && cmd.params.get("targetId").and_then(Value::as_str)
+                    == Some("late-reconciled-popup")
+                && let Some(popup_info) = hook_popup.lock().unwrap().clone()
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({ "targetInfo": popup_info }))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Target.detachFromTarget"
+                && cmd.params.get("sessionId").and_then(Value::as_str) == Some("CLIENT-LATE-SID")
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Target.closeTarget"
+                && cmd.params.get("targetId").and_then(Value::as_str)
+                    == Some("late-reconciled-popup")
+            {
+                *hook_popup.lock().unwrap() = None;
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({ "success": true }))],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("ws connects");
+
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let ctx_id = targets["result"]["targetInfos"][0]["browserContextId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Enable both browser-level auto-attach and discoverTargets (Playwright/Puppeteer defaults).
+            let (disc_resp, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.setDiscoverTargets",
+                None,
+                json!({ "discover": true }),
+            )
+            .await;
+            assert!(disc_resp.get("result").is_some());
+            let (auto_resp, _) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Target.setAutoAttach",
+                None,
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+            )
+            .await;
+            assert!(auto_resp.get("result").is_some());
+
+            // Inject a popup opened by lent_tid into Target.getTargets BEFORE any browser event arrives.
+            *injected_popup.lock().unwrap() = Some(json!({
+                "targetId": "late-reconciled-popup",
+                "type": "page",
+                "title": "",
+                "url": "about:blank",
+                "attached": false,
+                "openerId": lent_tid,
+                "browserContextId": ctx_id,
+            }));
+
+            let (gt_resp, gt_events) =
+                ws_send_and_recv(&mut ws, 4, "Target.getTargets", None, json!({})).await;
+            let gt_ids: Vec<&str> = gt_resp["result"]["targetInfos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["targetId"].as_str())
+                .collect();
+            assert!(
+                gt_ids.contains(&"late-reconciled-popup"),
+                "reconciled popup must appear in Target.getTargets: {gt_ids:?}"
+            );
+
+            let created_count = gt_events
+                .iter()
+                .filter(|e| {
+                    e["method"] == "Target.targetCreated"
+                        && e["params"]["targetInfo"]["targetId"] == "late-reconciled-popup"
+                })
+                .count();
+            let attached_count = gt_events
+                .iter()
+                .filter(|e| {
+                    e["method"] == "Target.attachedToTarget"
+                        && e["params"]["targetInfo"]["targetId"] == "late-reconciled-popup"
+                })
+                .count();
+            assert_eq!(
+                created_count, 1,
+                "Target.getTargets reconciliation must announce Target.targetCreated once when discover_targets is true: {gt_events:?}"
+            );
+            assert_eq!(
+                attached_count, 1,
+                "Target.getTargets reconciliation must auto-attach newly visible popup when auto_attach_browser is true: {gt_events:?}"
+            );
+
+            // Now deliver the late browser-level Target.attachedToTarget + Target.targetCreated events
+            // and verify neither event is duplicated nor triggers a second attach.
+            emit_late_browser_events.store(true, Ordering::Release);
+            let (_, late_events) =
+                ws_send_and_recv(&mut ws, 5, "Target.getTargets", None, json!({})).await;
+            // Send one more round-trip so any browser events queued after id=5 flush through the select loop.
+            let (_, flush_events) =
+                ws_send_and_recv(&mut ws, 6, "Target.getBrowserContexts", None, json!({})).await;
+            let all_late: Vec<&Value> = late_events.iter().chain(flush_events.iter()).collect();
+            let dup_created = all_late
+                .iter()
+                .filter(|e| {
+                    e["method"] == "Target.targetCreated"
+                        && e["params"]["targetInfo"]["targetId"] == "late-reconciled-popup"
+                })
+                .count();
+            let dup_attached = all_late
+                .iter()
+                .filter(|e| {
+                    e["method"] == "Target.attachedToTarget"
+                        && e["params"]["targetInfo"]["targetId"] == "late-reconciled-popup"
+                })
+                .count();
+            assert_eq!(
+                dup_created, 0,
+                "late browser events must not emit duplicate Target.targetCreated: {all_late:?}"
+            );
+            assert_eq!(
+                dup_attached, 0,
+                "late browser events must not double-attach already-attached popup: {all_late:?}"
+            );
+
+            let (close_resp, _) =
+                ws_send_and_recv(&mut ws, 7, "Browser.close", None, json!({})).await;
+            assert!(close_resp.get("result").is_some());
+            drop(ws);
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
     fake.shutdown();
 }

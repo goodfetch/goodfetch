@@ -1938,11 +1938,7 @@ async fn perform_pointer(
                     let held = human::press_and_hold(
                         turn,
                         Some(input),
-                        human::HoldTarget {
-                            target,
-                            viewport,
-                            hold: opts.delay,
-                        },
+                        (target, viewport, opts.delay),
                         (timing.clock, timing.end),
                     );
                     Box::pin(watch.during(held)).await?;
@@ -2018,11 +2014,7 @@ async fn perform_pointer(
             let action = human::press_and_hold(
                 turn,
                 request.human_input.as_ref(),
-                human::HoldTarget {
-                    target,
-                    viewport,
-                    hold: *hold,
-                },
+                (target, viewport, *hold),
                 (timing.clock, timing.end),
             );
             Box::pin(watch.during(action)).await?;
@@ -2382,26 +2374,6 @@ pub(crate) struct Wait<'a> {
     pub(crate) test_id_attribute: &'a str,
 }
 
-impl Wait<'_> {
-    fn argument(
-        &self,
-        step: Step,
-        bounds: (Option<u64>, Option<u64>),
-        slice: Duration,
-    ) -> check::WaitArgument<'_> {
-        check::wait_argument(check::WaitArgs {
-            selector: self.locator.selector,
-            by: self.locator.by,
-            steps: self.locator.steps,
-            state: step.as_str(),
-            min: bounds.0,
-            max: bounds.1,
-            slice,
-            test_id_attribute: self.test_id_attribute,
-        })
-    }
-}
-
 /// Waits on `page` until the matches of `wait`'s locator are as it waits
 /// for, checking them in the guard's world once a frame, outside any
 /// gesture's turn, timed by `clock`; answers what it reached, for a count
@@ -2451,7 +2423,13 @@ pub(crate) async fn wait(
         if window_left.is_some_and(|left| left.is_zero()) {
             return Err(wait_deadline_error(&wait, last));
         }
-        let argument = wait.argument(step, bounds, slice);
+        let argument = check::wait_argument(
+            (wait.locator.selector, wait.locator.by, wait.locator.steps),
+            step.as_str(),
+            bounds,
+            slice,
+            wait.test_id_attribute,
+        );
         // Each wait check invokes the guard bundle kept once per document in
         // the guard's isolated world, sending no script source (ADR 0140's C3,
         // #1893, C3-2).
@@ -2564,16 +2542,13 @@ pub(crate) async fn ask(
     question: Question,
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
-    let argument = check::wait_argument(check::WaitArgs {
-        selector: locator.selector,
-        by: locator.by,
-        steps: locator.steps,
-        state: question.action_name(),
-        min: None,
-        max: None,
-        slice: Duration::ZERO,
+    let argument = check::wait_argument(
+        (locator.selector, locator.by, locator.steps),
+        question.action_name(),
+        (None, None),
+        Duration::ZERO,
         test_id_attribute,
-    });
+    );
     let reads = owner.reads(CdpPage::of(page)).await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
@@ -2611,16 +2586,13 @@ pub(crate) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
-    let argument = check::wait_argument(check::WaitArgs {
-        selector: locator.selector,
-        by: locator.by,
-        steps: locator.steps,
-        state: "count_now",
-        min: None,
-        max: None,
-        slice: Duration::ZERO,
+    let argument = check::wait_argument(
+        (locator.selector, locator.by, locator.steps),
+        "count_now",
+        (None, None),
+        Duration::ZERO,
         test_id_attribute,
-    });
+    );
     let reads = owner.reads(CdpPage::of(page)).await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
@@ -3014,16 +2986,13 @@ async fn probe_isolated_wait(
     let cdp = CdpPage::of(page);
 
     if step == Step::Count {
-        let count_arg = check::wait_argument(check::WaitArgs {
-            selector: wait.locator.selector,
-            by: wait.locator.by,
-            steps: wait.locator.steps,
-            state: Step::Count.as_str(),
-            min: None,
-            max: None,
-            slice: Duration::ZERO,
-            test_id_attribute: wait.test_id_attribute,
-        });
+        let count_arg = check::wait_argument(
+            (wait.locator.selector, wait.locator.by, wait.locator.steps),
+            Step::Count.as_str(),
+            (None, None),
+            Duration::ZERO,
+            wait.test_id_attribute,
+        );
         let main_synced = if let Ok(main_ctx) = cdp.main_guard_world().await {
             cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         } else {
@@ -3076,16 +3045,13 @@ async fn probe_isolated_wait(
         });
     }
 
-    let probe_arg = check::wait_argument(check::WaitArgs {
-        selector: wait.locator.selector,
-        by: wait.locator.by,
-        steps: wait.locator.steps,
-        state: step.as_str(),
-        min: bounds.0,
-        max: bounds.1,
-        slice: Duration::ZERO,
-        test_id_attribute: wait.test_id_attribute,
-    });
+    let probe_arg = check::wait_argument(
+        (wait.locator.selector, wait.locator.by, wait.locator.steps),
+        step.as_str(),
+        bounds,
+        Duration::ZERO,
+        wait.test_id_attribute,
+    );
 
     if matches!(step, Step::Hidden | Step::Detached) {
         if let Ok(main_ctx) = cdp.main_guard_world().await

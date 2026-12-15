@@ -820,7 +820,7 @@ mod tests {
     use crate::locator::LocatorRef;
     use crate::page_reads::Turn;
 
-    use super::{Hiding, PageHiding, SessionHiding, Sheets};
+    use super::{Hiding, PageHiding, SessionHiding, Sheets, StartHiding};
 
     fn answer_cdp(command: &Value, sheet_writes: &mut usize) -> Value {
         match command["method"].as_str().unwrap_or_default() {
@@ -914,14 +914,16 @@ mod tests {
         let live_hiding = drive(
             played,
             sheet_writes,
-            PageHiding::start(
-                (page_id_rx, &session_id),
+            PageHiding::start(StartHiding {
+                page_id: page_id_rx,
+                session_id: &session_id,
                 driver,
-                (&live.run.identity, &live.run.trace),
-                &clean_up,
-                &sheets,
-                &session,
-            ),
+                identity: &live.run.identity,
+                trace: &live.run.trace,
+                clean_up: &clean_up,
+                sheets: &sheets,
+                session: &session,
+            }),
         )
         .await
         .expect("PageHiding::start succeeds");

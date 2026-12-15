@@ -1473,7 +1473,7 @@ pub struct ServedDocument {
 }
 
 /// Borrowed served document text and URLs passed to [`ServedFormatsAhead::read`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ServedDocumentSlice<'a> {
     /// Decoded HTML document bytes.
     pub html: &'a ByteString,

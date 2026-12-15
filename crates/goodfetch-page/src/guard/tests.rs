@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::check::compact::compact_bundle_into;
 use super::check::{
-    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, WaitArgs, argument, wait_argument,
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
 };
 use super::{Acted, Action, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
@@ -130,11 +130,7 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<(), String>, Vec<(String
         let action = human::press_and_hold(
             &mut turn,
             Some(&input),
-            human::HoldTarget {
-                target,
-                viewport,
-                hold: Duration::from_millis(350),
-            },
+            (target, viewport, Duration::from_millis(350)),
             (&clock, end),
         );
         tokio::pin!(action);
@@ -317,11 +313,7 @@ fn press_and_hold_releases_pointer_best_effort_when_lease_ends_mid_hold() {
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                human::HoldTarget {
-                    target,
-                    viewport,
-                    hold: Duration::from_secs(2),
-                },
+                (target, viewport, Duration::from_secs(2)),
                 (&clock, end),
             );
             tokio::pin!(action);
@@ -998,16 +990,13 @@ fn check_argument_serializes_exact_wire_json() {
 /// `check.js`, omitting default/absent optional fields.
 #[test]
 fn wait_argument_serializes_exact_wire_json() {
-    let wait_minimal = wait_argument(WaitArgs {
-        selector: ".row",
-        by: None,
-        steps: &[],
-        state: "visible",
-        min: None,
-        max: None,
-        slice: Duration::from_millis(1_000),
-        test_id_attribute: goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
-    });
+    let wait_minimal = wait_argument(
+        (".row", None, &[]),
+        "visible",
+        (None, None),
+        Duration::from_millis(1_000),
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+    );
     assert_eq!(
         serde_json::to_value(&wait_minimal).expect("minimal wait argument serializes"),
         json!({
@@ -1021,16 +1010,13 @@ fn wait_argument_serializes_exact_wire_json() {
         test_id: goodfetch_protocol::page::LocatorText::Text("cta".to_owned()),
     };
     let steps = [LocatorStep::First];
-    let wait_full = wait_argument(WaitArgs {
-        selector: "",
-        by: Some(&by),
-        steps: &steps,
-        state: "count",
-        min: Some(1),
-        max: Some(5),
-        slice: Duration::from_millis(750),
-        test_id_attribute: "data-qa",
-    });
+    let wait_full = wait_argument(
+        ("", Some(&by), &steps),
+        "count",
+        (Some(1), Some(5)),
+        Duration::from_millis(750),
+        "data-qa",
+    );
     assert_eq!(
         serde_json::to_value(&wait_full).expect("full wait argument serializes"),
         json!({
@@ -1432,11 +1418,7 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                human::HoldTarget {
-                    target,
-                    viewport,
-                    hold: Duration::from_secs(2),
-                },
+                (target, viewport, Duration::from_secs(2)),
                 (&clock, end),
             );
             tokio::pin!(action);
@@ -1690,11 +1672,7 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                human::HoldTarget {
-                    target,
-                    viewport,
-                    hold: opts.delay,
-                },
+                (target, viewport, opts.delay),
                 (&clock, end),
             );
             tokio::pin!(action);

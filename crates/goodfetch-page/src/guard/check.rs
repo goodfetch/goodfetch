@@ -244,34 +244,17 @@ pub(crate) fn argument<'a>(
     }
 }
 
-/// Parameters for building a [`WaitArgument`].
-#[derive(Clone, Copy)]
-pub(crate) struct WaitArgs<'a> {
-    pub(crate) selector: &'a str,
-    pub(crate) by: Option<&'a LocatorBy>,
-    pub(crate) steps: &'a [LocatorStep],
-    pub(crate) state: &'a str,
-    pub(crate) min: Option<u64>,
-    pub(crate) max: Option<u64>,
-    pub(crate) slice: Duration,
-    pub(crate) test_id_attribute: &'a str,
-}
-
 /// A locator wait's check's argument: the locator, the state its matches are
 /// waited for in (`attached`, `detached`, `visible`, `hidden` or `count`
 /// within `min` and `max`), how long it may wait in the page before it
 /// answers, and the page's configured `locator.test_id_attribute`.
-pub(crate) fn wait_argument(args: WaitArgs<'_>) -> WaitArgument<'_> {
-    let WaitArgs {
-        selector,
-        by,
-        steps,
-        state,
-        min,
-        max,
-        slice,
-        test_id_attribute,
-    } = args;
+pub(crate) fn wait_argument<'a>(
+    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    state: &'a str,
+    (min, max): (Option<u64>, Option<u64>),
+    slice: Duration,
+    test_id_attribute: &'a str,
+) -> WaitArgument<'a> {
     WaitArgument {
         selector,
         action: state,

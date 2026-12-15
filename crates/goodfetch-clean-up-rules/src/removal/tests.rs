@@ -350,14 +350,14 @@ impl Corpus {
 
 /// The corpus: the removal tests' own pages and the Proving ground's
 /// `clean-up` pages, whose markup the fixtures carry, the extractor's format
-/// fixtures and the lab's HTML fixtures. On each page, with the embedded
-/// lists and with rules of every kind of key, the index removes what the
-/// reference removes, in no more rule tests.
+/// fixtures and 30 hand-curated HTML structure cases from 504c8439e1.
+/// On each page, with the embedded lists and with rules of every kind of
+/// key, the index removes what the reference removes, in no more rule tests.
 #[rstest]
 fn the_index_removes_what_the_reference_removes_from_the_corpus(
     #[files("src/removal/tests/fixtures/*.html")]
     #[files("../goodfetch-extractor/src/formats/fixtures/*.html")]
-    #[files("../../rnd/lab/fixtures/markdown-structure/test/html/*.html")]
+    #[files("src/removal/tests/fixtures/structure/*.html")]
     page: PathBuf,
     #[values(Corpus::Embedded, Corpus::Broad)] corpus: Corpus,
 ) {

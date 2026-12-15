@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
-use goodfetch_engine::run_state::{RunState, RunStateError};
+use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::secrets::RunSecrets;
 use goodfetch_engine::settings::Resolved;
@@ -196,8 +196,8 @@ pub(crate) fn channel_entries(
 
 /// Runtime dependencies for delivering a Notification to configured channels.
 pub struct DeliveryContext<'a> {
-    /// The Run's state holding the delivery ledger.
-    pub run_state: &'a RunState,
+    /// The Run's delivery ledger.
+    pub ledger: &'a Ledger,
     /// Optional Run trace for counting failed delivery attempts.
     pub trace: Option<&'a RunTrace>,
     /// Secrets resolver for channel URLs and signing secrets.
@@ -210,50 +210,76 @@ pub struct DeliveryContext<'a> {
     pub clock: &'a Clock,
 }
 
-/// Delivers `message` to every configured `webhook` channel in `channels` that
-/// subscribes to `message.event` (or uses the default attention set) and
-/// matches `run_tags`, recording each attempt in `context.run_state`'s
-/// delivery ledger.
+fn matches_webhook(cfg: &ChannelSettings, message: &Message, run_tags: &[String]) -> bool {
+    cfg.channel_type.as_deref() == Some(WEBHOOK)
+        && cfg.receives_for(message.event, message.product)
+        && matches_runs(cfg.runs.as_deref(), run_tags)
+}
+
+/// Queue the original set of eligible webhooks in the event's transaction.
+/// Only channel names are stored, never URLs, signing keys or message text.
 ///
 /// # Errors
 ///
-/// Returns a run-state error if the delivery ledger cannot be read or written.
-pub async fn deliver_webhook_channels(
+/// Returns SQLite's error when a waiting attempt could not be recorded.
+pub fn queue_webhook_channels(
+    connection: &rusqlite::Connection,
+    epoch: u64,
     channels: &[(String, ChannelSettings)],
     message: &Message,
     run_tags: &[String],
-    context: &DeliveryContext<'_>,
-) -> Result<Vec<(String, Entry)>, RunStateError> {
-    let matching: Vec<&(String, ChannelSettings)> = channels
-        .iter()
-        .filter(|(_, cfg)| {
-            cfg.channel_type.as_deref() == Some(WEBHOOK)
-                && cfg.receives_for(message.event, message.product)
-                && matches_runs(cfg.runs.as_deref(), run_tags)
-        })
-        .collect();
-    if matching.is_empty() {
-        return Ok(Vec::new());
+) -> rusqlite::Result<bool> {
+    let mut queued = false;
+    for (name, cfg) in channels {
+        if matches_webhook(cfg, message, run_tags) {
+            Ledger::enqueue(connection, &message.event_id, name, epoch)?;
+            queued = true;
+        }
     }
-    let ledger = Ledger::new(context.run_state.clone());
-    let driver = Driver::new(ledger, Arc::clone(context.rate_limit), *context.clock)
-        .with_trace_opt(context.trace.cloned());
-    let overrides = ProviderEndpoints::default();
+    Ok(queued)
+}
+
+/// Deliver a queued first attempt only if the channel is still eligible.
+/// A channel added after the event has no waiting row.
+///
+/// # Errors
+///
+/// Returns a run-state error if the ledger cannot be read or written.
+///
+/// # Cancel safety
+///
+/// While waiting for a turn the attempt remains queued. As with
+/// [`Driver::deliver_now`], a cancelled send leaves its durable claim.
+pub async fn deliver_queued_webhook(
+    (name, cfg): &(String, ChannelSettings),
+    message: &Message,
+    run_tags: &[String],
+    context: &DeliveryContext<'_>,
+) -> Result<(), RunStateError> {
+    if !matches_webhook(cfg, message, run_tags)
+        || !matches!(
+            context.ledger.entry(&message.event_id, name).await?,
+            Some(Entry::Waiting { attempt: 0, .. })
+        )
+    {
+        return Ok(());
+    }
     let inputs = BuildInputs {
         run_id: message.run_id.as_ref(),
         secrets: context.secrets,
         endpoint: context.endpoint,
         clock: *context.clock,
-        overrides: &overrides,
+        overrides: &ProviderEndpoints::default(),
         plugin: None,
     };
-    let mut outcomes = Vec::with_capacity(matching.len());
-    for (name, cfg) in matching {
-        let BuildOutcome::Built(channel) = build_channel(name, cfg, &inputs).await else {
-            continue;
-        };
-        let entry = channel.deliver_now(&driver, message).await?;
-        outcomes.push((name.clone(), entry));
+    if let BuildOutcome::Built(channel) = build_channel(name, cfg, &inputs).await {
+        let driver = Driver::new(
+            context.ledger.clone(),
+            Arc::clone(context.rate_limit),
+            *context.clock,
+        )
+        .with_trace_opt(context.trace.cloned());
+        channel.deliver_now(&driver, message).await?;
     }
-    Ok(outcomes)
+    Ok(())
 }

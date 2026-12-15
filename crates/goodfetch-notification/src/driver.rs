@@ -202,12 +202,13 @@ impl Driver {
                 Some(settled) => return Ok(settled),
             };
             self.rate_limit.wait_turn(channel.destination()).await;
-            if let Claim::Held(entry) = self.ledger.claim(event, name, attempt).await? {
-                return Ok(entry);
-            }
+            let claim = match self.ledger.claim(event, name, attempt).await? {
+                Claim::Held(entry) => return Ok(entry),
+                Claim::Claimed(claim) => claim,
+            };
             let failure = match channel.send(message).await {
                 Ok(()) => {
-                    self.ledger.settle(event, name, Settled::Delivered).await?;
+                    self.ledger.settle(claim, Settled::Delivered).await?;
                     return Ok(Entry::Delivered { attempt });
                 }
                 Err(failure) => channel.map_failure(failure),
@@ -220,7 +221,7 @@ impl Driver {
                     failure = failure.name(),
                     "a Notification attempt was abandoned and is uncertain"
                 );
-                self.ledger.settle(event, name, Settled::Uncertain).await?;
+                self.ledger.settle(claim, Settled::Uncertain).await?;
                 return Ok(Entry::Uncertain { attempt });
             }
             tracing::warn!(
@@ -240,7 +241,7 @@ impl Driver {
                     let delay = (*wait).max(asked.min(RETRY_AFTER_CAP));
                     let at = self.clock.point_in_time_after(delay);
                     let retry = Settled::RetryAt { attempt: next, at };
-                    self.ledger.settle(event, name, retry).await?;
+                    self.ledger.settle(claim, retry).await?;
                     self.record_failure(name, message, attempt, &failure).await;
                     if !wait_for_retries && !delay.is_zero() {
                         return Ok(Entry::Waiting { attempt: next, at });
@@ -248,7 +249,7 @@ impl Driver {
                 }
                 _ => {
                     let failed = Settled::Failed(failure.name());
-                    self.ledger.settle(event, name, failed).await?;
+                    self.ledger.settle(claim, failed).await?;
                     self.record_failure(name, message, attempt, &failure).await;
                     return Ok(Entry::Failed {
                         attempt,

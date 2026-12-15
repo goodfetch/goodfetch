@@ -22,7 +22,7 @@ use goodfetch_engine::notification::NotificationTurns;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_state::{RunState, run_row};
+use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskOwner;
@@ -178,6 +178,7 @@ impl Sinks {
         );
         let notification_channels = Arc::new(configured_channels(settings));
         let notification_rate_limit = NotificationRateLimit::shared(notification_turns, settings);
+        let notification_reader = Arc::new(OnceCell::new());
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
             identity: run.identity.clone(),
@@ -238,7 +239,9 @@ impl Sinks {
                         channels: Arc::clone(&notification_channels),
                         rate_limit: Arc::clone(&notification_rate_limit),
                         daemon: daemon.clone(),
-                        pending: Arc::new(watch::Sender::new(0)),
+                        runs: runs.clone(),
+                        reader: Arc::clone(&notification_reader),
+                        pending: Arc::new(watch::Sender::new(None)),
                     },
                 })
             })
@@ -304,6 +307,7 @@ impl Delivery {
     /// its blocking thread runs to its end.
     pub async fn start(&self) -> Result<(), CallError> {
         for sink in &self.sinks {
+            sink.notifier.start().await;
             if let Err(error) = self.probe_and_record(sink).await {
                 for sink in &self.sinks {
                     sink.stopped.send_replace(true);
@@ -366,7 +370,7 @@ impl Delivery {
         let probed_cause = probed.as_ref().copied().map_err(|(cause, _)| cause.clone());
         if let Err(error) = guarantee::require(self.minimum, &sink.name, probed_cause) {
             if let Some(note) = probe_notification {
-                let (persisted, run_tags) = sink
+                let persisted = sink
                     .persist_state(
                         SinkStateRow {
                             sink: sink.name.clone(),
@@ -382,7 +386,7 @@ impl Delivery {
                         false,
                     )
                     .await;
-                sink.notifier.spawn(persisted, run_tags);
+                sink.notifier.spawn(persisted);
                 sink.notifier.wait_pending().await;
             }
             return Err(error);
@@ -412,10 +416,10 @@ impl Delivery {
             ),
         };
         let notifications: Vec<SinkNotification> = probe_notification.into_iter().collect();
-        let (persisted, run_tags) = sink
+        let persisted = sink
             .persist_state(initial, Vec::new(), notifications, BTreeMap::new(), true)
             .await;
-        sink.notifier.spawn(persisted, run_tags);
+        sink.notifier.spawn(persisted);
         if let Some(cause) = failed_cause {
             sink.stopped.send_replace(true);
             sink.note_failure(&cause);
@@ -705,7 +709,7 @@ impl Sink {
                         .await;
                     self.stopped.send_replace(true);
                     drop(turn);
-                    self.notifier.spawn(persisted.0, persisted.1);
+                    self.notifier.spawn(persisted);
                     self.note_failure(&cause);
                     return Next::Stop;
                 }
@@ -749,7 +753,7 @@ impl Sink {
                 }
                 Err(error) => {
                     tracing::warn!(sink = %self.name, %error, "a Sink's delivery could not read the run file: it stops");
-                    (Next::Stop, None, (Vec::new(), Vec::new()))
+                    (Next::Stop, None, None)
                 }
             };
             if matches!(next, Next::Stop) {
@@ -757,7 +761,7 @@ impl Sink {
             }
             (next, failure_cause, pending_notes)
         };
-        self.notifier.spawn(pending_notes.0, pending_notes.1);
+        self.notifier.spawn(pending_notes);
         if let Some(cause) = failure_cause {
             self.note_failure(&cause);
         }
@@ -766,9 +770,8 @@ impl Sink {
 
     /// Persists `state_row` into `sink_state`, plus any new `rejected` dead
     /// letters, `notifications`, and `sink_acknowledgements`, in a single
-    /// run-state write, returning each persisted Notification paired with its
-    /// `sink_notifications.id` rowid and the Run's tags so delivery runs
-    /// outside `self.delivering`.
+    /// run-state write. The first queued row wakes delivery outside
+    /// `self.delivering`.
     async fn persist_state(
         &self,
         state_row: SinkStateRow,
@@ -776,7 +779,7 @@ impl Sink {
         notifications: Vec<SinkNotification>,
         acknowledged: BTreeMap<String, u64>,
         register_datasets: bool,
-    ) -> (Vec<(i64, SinkNotification)>, Vec<String>) {
+    ) -> Option<i64> {
         let has_new_ack = {
             let last = self.last_acknowledged.lock();
             acknowledged
@@ -789,10 +792,11 @@ impl Sink {
             && notifications.is_empty()
             && self.last_persisted.lock().as_ref() == Some(&state_row)
         {
-            return (Vec::new(), Vec::new());
+            return None;
         }
         let masks = self.keys.secrets().mask().masks().clone();
-        let has_notifications = !notifications.is_empty();
+        let notifier = (!notifications.is_empty() && !self.notifier.channels.is_empty())
+            .then(|| self.notifier.clone());
         let persisted_row = state_row.clone();
         let ack_for_cache = acknowledged.clone();
         let sink_name = self.name.clone();
@@ -826,18 +830,17 @@ impl Sink {
                 for entry in &rejected {
                     dead_letters::record(connection, entry, &masks)?;
                 }
-                let mut persisted = Vec::with_capacity(notifications.len());
+                let mut first = None;
                 for notification in notifications {
                     let row_id = report::record_notification(connection, &notification, &masks)?;
-                    persisted.push((row_id, notification));
+                    if let Some(notifier) = &notifier
+                        && notifier.queue(connection, row_id, &notification)?
+                    {
+                        first.get_or_insert(row_id);
+                    }
                 }
-                let run_tags = if has_notifications {
-                    run_row::tags(connection).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 report::record_state(connection, &state_row)?;
-                Ok((persisted, run_tags))
+                Ok(first)
             })
             .await
         {
@@ -853,7 +856,7 @@ impl Sink {
             }
             Err(error) => {
                 tracing::warn!(sink = %self.name, %error, "Sink state could not be recorded in the run file");
-                (Vec::new(), Vec::new())
+                None
             }
         }
     }

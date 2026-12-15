@@ -16,7 +16,7 @@ use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use tokio::runtime::Runtime;
 
-use super::{Claim, Entry, Ledger, Settled, TABLES};
+use super::{Attempt, Claim, Entry, Ledger, Settled, TABLES};
 use crate::message::EventId;
 
 /// An event and a channel, each one of two.
@@ -105,7 +105,13 @@ impl ReferenceStateMachine for Reference {
                 state.claim = Some(match claim {
                     Some(entry) => {
                         state.entries.insert(*key, entry);
-                        Claim::Claimed
+                        let (event, channel) = named(*key);
+                        Claim::Claimed(Attempt {
+                            event,
+                            channel,
+                            number: attempt,
+                            run_epoch: state.epoch,
+                        })
                     }
                     None => Claim::Held(state.entries[key].clone()),
                 });
@@ -142,6 +148,7 @@ struct Subject {
     owner: TaskOwner,
     ledger: Option<Ledger>,
     claimed: BTreeSet<(Key, u32)>,
+    attempts: BTreeMap<Key, Attempt>,
 }
 
 impl Subject {
@@ -179,6 +186,55 @@ fn named(key: Key) -> (EventId, String) {
     )
 }
 
+/// Covers: `story:11-268`
+#[test]
+fn a_late_settlement_cannot_finish_another_attempt_or_a_resumed_run() {
+    let mut run = Subject::init_test(&Reference {
+        epoch: 1,
+        entries: BTreeMap::new(),
+        claim: None,
+    });
+    let (event, name) = named((0, 0));
+    let late = run.runtime.block_on(async {
+        let ledger = run.ledger();
+        let Claim::Claimed(first) = ledger.claim(&event, &name, 0).await.unwrap() else {
+            panic!("first attempt held")
+        };
+        ledger
+            .settle(
+                first.clone(),
+                Settled::RetryAt {
+                    attempt: 1,
+                    at: UNIX_EPOCH,
+                },
+            )
+            .await
+            .unwrap();
+        let Claim::Claimed(second) = ledger.claim(&event, &name, 1).await.unwrap() else {
+            panic!("second attempt held")
+        };
+        ledger.settle(first, Settled::Delivered).await.unwrap();
+        assert_eq!(
+            ledger.entry(&event, &name).await.unwrap(),
+            Some(Entry::Sending {
+                attempt: 1,
+                run_epoch: 1
+            })
+        );
+        second
+    });
+    run.stop();
+    run.open(2);
+    run.runtime.block_on(async {
+        run.ledger().settle(late, Settled::Delivered).await.unwrap();
+        assert_eq!(
+            run.ledger().claim(&event, &name, 1).await.unwrap(),
+            Claim::Held(Entry::Uncertain { attempt: 1 })
+        );
+    });
+    run.stop();
+}
+
 impl StateMachineTest for Subject {
     type SystemUnderTest = Self;
     type Reference = Reference;
@@ -190,6 +246,7 @@ impl StateMachineTest for Subject {
             owner: TaskOwner::root(BlockingPolicy::Inline),
             ledger: None,
             claimed: BTreeSet::new(),
+            attempts: BTreeMap::new(),
         };
         subject.open(reference.epoch);
         subject
@@ -203,7 +260,8 @@ impl StateMachineTest for Subject {
                     .runtime
                     .block_on(subject.ledger().claim(&event, &channel, attempt))
                     .unwrap();
-                if claim == Claim::Claimed {
+                if let Claim::Claimed(ticket) = &claim {
+                    subject.attempts.insert(key, ticket.clone());
                     assert!(
                         subject.claimed.insert((key, attempt)),
                         "attempt {attempt} of {key:?} was claimed twice"
@@ -226,9 +284,15 @@ impl StateMachineTest for Subject {
                     },
                     How::Failed => Settled::Failed("gone"),
                 };
+                let claim = subject.attempts.get(&key).cloned().unwrap_or(Attempt {
+                    event,
+                    channel,
+                    number: 0,
+                    run_epoch: reference.epoch,
+                });
                 subject
                     .runtime
-                    .block_on(subject.ledger().settle(&event, &channel, settled))
+                    .block_on(subject.ledger().settle(claim, settled))
                     .unwrap();
             }
             Transition::Resume => {

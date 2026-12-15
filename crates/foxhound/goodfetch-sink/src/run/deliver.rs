@@ -160,6 +160,11 @@ async fn deliver_backlog(sink: Arc<Sink>, engine_owner: Arc<TaskOwner>, mut wait
         let sink_name = sink.name.clone();
         let sink_name_for_write = sink_name.clone();
         let masks_for_write = masks.clone();
+        // Share the ended writer only for bookkeeping, never for a send.
+        let _edit = match sink.notifier.reader.get() {
+            Some(reader) => Some(reader.lock().await),
+            None => None,
+        };
         if let Err(error) = sink
             .runs
             .update_ended(run_id.clone(), move |connection| {

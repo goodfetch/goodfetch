@@ -21,24 +21,37 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::FutureExt as _;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::home::Home;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
+use goodfetch_engine::runs::Ending;
 use goodfetch_engine::settings::{Layers, Policy, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::webhook_signing::{
     EndpointId, ID_HEADER, Received, SIGNATURE_HEADER, Signer, SigningKey, TIMESTAMP_HEADER,
     Verifier, VerifyingKey,
 };
-use goodfetch_protocol::catalog::Product;
+use goodfetch_engine::{
+    CallContext, CallError, Composition, Contribution, Dependencies, Engine, Handler, Identity,
+    transport,
+};
+use goodfetch_notification::ledger::{Entry, Ledger};
+use goodfetch_notification::rate_limit::{BURST, INTERVAL, RateLimit};
+use goodfetch_protocol::catalog::{Operation, Product, schema_of};
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
-use goodfetch_protocol::foxhound::sink::WebhookPayload;
+use goodfetch_protocol::foxhound::sink::{SINK_PROBE, WebhookPayload};
+use goodfetch_protocol::run::{RunId, StopReason};
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_sink::{
     Batch, DEFAULT_MAX_BATCH_BYTES, Delivered, DeliveryId, Driver, PauseReason, Primitives as _,
     RunCopy, Sinks, SmtpError, SmtpSink, Status, WebhookConfig, WebhookError, WebhookSink,
 };
-use goodfetch_test_support::{HeaderSource, HostileTables, webhook_signatures};
+use goodfetch_test_support::{
+    HeaderSource, HostileTables, TestEnv, webhook_signatures, with_the_blocking_pool_held,
+};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -46,7 +59,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use secrecy::SecretString;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -170,6 +184,344 @@ fn test_signer_and_verifier() -> (Signer, Verifier) {
         Signer::new(vec![signing], None).unwrap(),
         Verifier::new(vec![verifying], None).unwrap(),
     )
+}
+
+const END_WITH_FAILED_SINK: Operation = Operation {
+    name: "test.end_with_failed_sink",
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    ..SINK_PROBE
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+enum AlertRun {
+    Quiet,
+    Booked,
+    Shutdown,
+    Resume,
+    Refused,
+    Missing,
+    Discard,
+}
+
+impl AlertRun {
+    async fn book_turns(self, limiter: &RateLimit) -> bool {
+        let destinations: &[&str] = match self {
+            Self::Booked | Self::Missing => &["127.0.0.1"],
+            Self::Shutdown | Self::Discard => &["127.0.0.1", "localhost"],
+            Self::Quiet | Self::Resume | Self::Refused => &[],
+        };
+        for &host in destinations {
+            for _ in 0..BURST {
+                limiter.wait_turn(host).await;
+            }
+            for _ in 0..3 {
+                assert!(limiter.wait_turn(host).now_or_never().is_none());
+            }
+        }
+        !destinations.is_empty()
+    }
+}
+
+async fn end_with_failed_sink(case: AlertRun, context: CallContext) -> Result<Value, CallError> {
+    let id = RunId::parse("orders-run").unwrap();
+    let run = context.runs().live(id.clone()).await.unwrap();
+    let snapshot = context.engine().settings().snapshot().await;
+    let settings = snapshot.resolved().unwrap();
+    assert!(settings.value(&goodfetch_protocol::foxhound::sink::SINKS)["orders"].is_object());
+    let clock = run.identity.clock();
+    let turns = context.engine().notification_turns();
+    let booked = case
+        .book_turns(&RateLimit::shared(Arc::clone(&turns), settings))
+        .await;
+    let daemon = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let host = goodfetch_sink::DeliveryHost {
+        notification_turns: turns,
+        daemon: Some(Arc::clone(&daemon)),
+        http_listener_origin: None,
+        home_root: None,
+    };
+    let delivery =
+        Sinks::new().deliver(&run, settings, context.runs(), host, None, &BTreeSet::new());
+    let event = goodfetch_notification::dispatch::deterministic_event_id(
+        "sink",
+        &[id.as_str(), "orders", "1"],
+        "sink_failed",
+    );
+    let ledger = Ledger::new(run.state.clone());
+    let start = clock.now();
+    if case == AlertRun::Refused {
+        let error = delivery.start().await.unwrap_err();
+        assert_eq!(error.code(), "sink_guarantee_unmet");
+        run.end
+            .end(Ending::Failed(goodfetch_protocol::run::EndingError {
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+                details: error.details().cloned().unwrap_or_default(),
+            }))
+            .await;
+        context.runs().ended(id).await.unwrap();
+        daemon.wait().await;
+        return Ok(json!({"refused":true}));
+    }
+    delivery.start().await.unwrap();
+    let mut finish = std::pin::pin!(delivery.finish(true));
+    if booked {
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        // Let the writer complete finish's seal before advancing the grace.
+        run.state.seal().await.unwrap();
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        // The real two-second Sink grace expires before the fourth refill.
+        tokio::time::advance(Duration::from_secs(2)).await;
+    }
+    finish.await;
+    let before_end = ledger.entry(&event, "ops").await.unwrap();
+    if case == AlertRun::Shutdown {
+        context
+            .runs()
+            .stop(id.clone(), StopReason::Pause, None)
+            .await
+            .unwrap();
+        daemon.stop().await;
+    } else {
+        run.end.end(Ending::Finished(Vec::new())).await;
+        context.runs().ended(id.clone()).await.unwrap();
+        if case == AlertRun::Discard {
+            context.runs().discard(id).await.unwrap();
+            tokio::time::advance(start + INTERVAL * 4 - clock.now()).await;
+            daemon.wait().await;
+            return Ok(json!({"discarded":true}));
+        }
+    }
+    if case == AlertRun::Missing {
+        context
+            .runs()
+            .update_ended(id, |db| {
+                db.execute(
+                    "DELETE FROM notification_deliveries WHERE channel = 'ops'",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
+    }
+    if matches!(case, AlertRun::Booked | AlertRun::Missing) {
+        assert_eq!(clock.now() - start, Duration::from_secs(2));
+        tokio::time::advance(start + INTERVAL * 4 - clock.now()).await;
+    }
+    daemon.wait().await;
+    let delivered = Some(Entry::Delivered { attempt: 0 });
+    Ok(json!({
+        "waiting": matches!(before_end, Some(Entry::Waiting { attempt: 0, .. })),
+        "ops": ledger.entry(&event, "ops").await.unwrap() == delivered,
+        "spare": ledger.entry(&event, "spare").await.unwrap() == delivered,
+    }))
+}
+
+async fn drive_sink_end(connection: transport::Connection, case: AlertRun) -> Value {
+    let (read, mut write) = connection.split();
+    let mut lines = BufReader::new(read).lines();
+    let calls = [
+        (
+            "hello",
+            json!({"protocol_version":"0.1","surface":"rust","needs":"foxhound","product_version":env!("CARGO_PKG_VERSION")}),
+        ),
+        (
+            if case == AlertRun::Resume {
+                "run.resume"
+            } else {
+                "run.start"
+            },
+            json!({"run_id":"orders-run"}),
+        ),
+        (END_WITH_FAILED_SINK.name, json!(case)),
+    ];
+    let mut result = Value::Null;
+    for (id, (method, params)) in (1..).zip(calls) {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if reply["id"] == id {
+                assert!(reply.get("result").is_some(), "{reply}");
+                result = reply["result"].clone();
+                break;
+            }
+        }
+    }
+    result
+}
+
+const ALERT_CONFIG: &str = r#"
+[settings.sinks.orders]
+type = "sqlite"
+datasets = ["default"]
+destination = "env:ORDERS"
+
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:OPS"
+events = ["sink_failed"]
+webhook.secret = "env:SIGNING_KEY"
+
+[settings.notifications.channels.spare]
+type = "webhook"
+url = "env:SPARE"
+events = ["sink_failed"]
+webhook.secret = "env:SIGNING_KEY"
+"#;
+
+async fn deliver_alert(
+    env: &TestEnv,
+    clock: Clock,
+    ops: &Receiver,
+    spare: &Receiver,
+    case: AlertRun,
+) -> Value {
+    let destination = if case == AlertRun::Resume {
+        env.folder().join("orders.sqlite")
+    } else {
+        env.folder().to_path_buf()
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_notification::contribution())
+        .with(goodfetch_sink::contribution())
+        .with(
+            Contribution::new("sink-alert")
+                .with_run_state_tables(goodfetch_dataset::TABLES)
+                .with_handler(Handler::new(&END_WITH_FAILED_SINK, end_with_failed_sink)),
+        );
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        channel: goodfetch_engine::Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition).unwrap();
+    let deps = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        environment: [
+            // Opening a directory as a SQLite file fails the Sink's probe.
+            ("ORDERS".into(), destination.into_os_string()),
+            ("OPS".into(), ops.url().as_str().into()),
+            (
+                "SPARE".into(),
+                spare
+                    .url()
+                    .as_str()
+                    .replace("127.0.0.1", "localhost")
+                    .into(),
+            ),
+            ("SIGNING_KEY".into(), TEST_SIGNING_SECRET.into()),
+        ]
+        .into(),
+        clock,
+        entropy: goodfetch_engine::entropy::Entropy::from_os().unwrap(),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: goodfetch_engine::home::RunStateLocation::default(),
+        run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let (ledger, held) = with_the_blocking_pool_held(async {
+        let server = engine.run_attached(transport::Network::InMemory(network), deps);
+        let client = async { drive_sink_end(dialer.connect().await.unwrap(), case).await };
+        let (result, ledger) = tokio::join!(server, client);
+        result.unwrap();
+        ledger
+    })
+    .await;
+    assert!(held);
+    ledger
+}
+
+/// Covers: `story:11-270`
+#[rstest::rstest]
+#[case::quiet(AlertRun::Quiet)]
+#[case::booked(AlertRun::Booked)]
+#[case::shutdown_and_resume(AlertRun::Shutdown)]
+#[case::failed_start(AlertRun::Refused)]
+#[case::deleted_while_waiting(AlertRun::Missing)]
+#[case::discarded(AlertRun::Discard)]
+fn first_sink_alert_survives_run_end(#[case] case: AlertRun) {
+    let env = TestEnv::new();
+    if case == AlertRun::Refused {
+        env.user_configuration(&format!(
+            "crawl.min_sink_guarantee = \"fenced\"\n{ALERT_CONFIG}"
+        ));
+    } else {
+        env.user_configuration(ALERT_CONFIG);
+    }
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let mut ledger = deliver_alert(&env, clock, &ops, &spare, case).await;
+        if case == AlertRun::Discard {
+            assert_eq!(ledger, json!({"discarded":true}));
+            assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+            return;
+        }
+        if case == AlertRun::Missing {
+            assert_eq!(ledger, json!({"waiting":true, "ops":false, "spare":true}));
+            assert!(ops.deliveries().is_empty());
+            assert_eq!(spare.deliveries().len(), 1);
+            return;
+        }
+        if case == AlertRun::Shutdown {
+            assert_eq!(ledger, json!({"waiting":true, "ops":false, "spare":false}));
+            assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+            env.user_configuration(&format!(
+                r#"{ALERT_CONFIG}
+[settings.notifications.channels.late]
+type = "webhook"
+url = "env:OPS"
+events = ["sink_failed"]
+webhook.secret = "env:SIGNING_KEY"
+"#
+            ));
+            ledger = deliver_alert(&env, clock, &ops, &spare, AlertRun::Resume).await;
+        }
+        assert_eq!(
+            [ops.deliveries().len(), spare.deliveries().len()],
+            [1, 1],
+            "ledger {ledger}"
+        );
+        if case == AlertRun::Refused {
+            assert_eq!(ledger, json!({"refused":true}));
+        } else {
+            assert_eq!(
+                ledger,
+                json!({"waiting":case == AlertRun::Booked, "ops":true, "spare":true})
+            );
+        }
+        let (_, verifier) = test_signer_and_verifier();
+        let now =
+            i64::try_from(clock.wall().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+        for receiver in [ops, spare] {
+            let deliveries = receiver.deliveries();
+            let alert = &deliveries[0];
+            verifier
+                .verify_signature(
+                    &Received {
+                        id: alert.id.as_deref(),
+                        timestamp: alert.timestamp.as_deref(),
+                        signature: alert.signature.as_deref(),
+                        body: &alert.body,
+                    },
+                    now,
+                )
+                .unwrap();
+            let payload: Value = serde_json::from_slice(&alert.body).unwrap();
+            assert_eq!(payload["type"], "notification.sink_failed");
+            assert_eq!(payload["data"]["run_id"], "orders-run");
+        }
+    });
 }
 
 fn local_endpoint(clock: Clock) -> NotificationEndpoint {

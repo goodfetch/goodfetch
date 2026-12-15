@@ -600,10 +600,6 @@ pub fn parse_proc_stat_ppid_and_state(text: &str) -> Option<(u32, char)> {
 
 /// Collects `root_pid` and all live non-zombie descendant PIDs in its process tree.
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support process-tree telemetry reads `/proc` synchronously outside async workers"
-)]
 #[must_use]
 pub fn process_tree_pids(root_pid: u32) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -698,10 +694,6 @@ pub fn process_tree_sum_pss_bytes(root_pid: u32) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support process-tree telemetry reads `/proc` synchronously outside async workers"
-)]
 fn read_pid_pss_bytes(pid: u32) -> io::Result<u64> {
     if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
         && let Some(bytes) = parse_smaps_pss_bytes(&rollup)
@@ -732,10 +724,6 @@ pub fn process_tree_sum_pss_bytes(root_pid: u32) -> io::Result<u64> {
 ///
 /// Returns an I/O error if `root_pid`'s descriptor directory cannot be read.
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support process-tree telemetry reads `/proc` synchronously outside async workers"
-)]
 pub fn process_tree_open_fds(root_pid: u32) -> io::Result<u64> {
     let pids = process_tree_pids(root_pid);
     if !pids.contains(&root_pid) {
@@ -779,10 +767,6 @@ pub fn process_tree_open_fds(_root_pid: u32) -> io::Result<u64> {
 /// `exe`, `cwd`, or `cmdline` references `home` (catching detached Chromium
 /// renderers or helper processes).
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support teardown check reads `/proc` synchronously outside async workers"
-)]
 #[must_use]
 pub fn surviving_descendants(root_pid: u32, home: Option<&Path>) -> Vec<SurvivingProcess> {
     let mut found = std::collections::BTreeMap::new();
@@ -840,10 +824,6 @@ pub fn surviving_descendants(root_pid: u32, home: Option<&Path>) -> Vec<Survivin
 }
 
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support reads `/proc/<pid>/comm` synchronously outside async workers"
-)]
 fn proc_name(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .map_or_else(|_| "unknown".to_owned(), |s| s.trim().to_owned())
@@ -857,10 +837,6 @@ pub fn surviving_descendants(_root_pid: u32, _home: Option<&Path>) -> Vec<Surviv
 }
 
 /// Sums the sizes in bytes of all SQLite WAL files (`*-wal`) recursively under `root`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-support inspects WAL sizes synchronously outside async workers"
-)]
 #[must_use]
 pub fn sqlite_wal_bytes(root: &Path) -> u64 {
     let mut total = 0_u64;

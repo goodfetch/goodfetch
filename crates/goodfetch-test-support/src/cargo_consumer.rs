@@ -15,10 +15,6 @@
 //! to judge; only a step before it that fails is an error. `cargo_install`
 //! installs packaged crates into one root, as `cargo install --root` does,
 //! so a test holds both Products' executables in one environment.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support runs Cargo and reads and writes files outside any async worker (ADR 0062)"
-)]
 
 use std::fs::File;
 use std::io;

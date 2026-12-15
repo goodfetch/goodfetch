@@ -3,10 +3,6 @@
 //! values only, keeps security values redacted, and is written as NDJSON in
 //! the test's folder when the test fails, apart from `tracing` output and
 //! TLA+ traces.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support writes a failed test's log outside any async worker (ADR 0062)"
-)]
 
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};

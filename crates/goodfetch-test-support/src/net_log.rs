@@ -10,10 +10,6 @@
 //! file must be whole, as the browser writes it when it exits on its own or
 //! on an interrupt; one cut short, as a killed browser leaves it, is
 //! refused, since its last sockets would be missing.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads the browser's NetLog file in the test's thread, never on an async worker"
-)]
 
 use std::collections::BTreeMap;
 use std::fs::File;

@@ -346,10 +346,6 @@ fn sample_host_calm() -> Option<HostCalmProbe> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "short-window CPU tick deltas fit cleanly in f64"
-)]
 fn compute_cpu_idle_percent(before: (u64, u64), after: (u64, u64)) -> Option<f64> {
     let total_delta = after.1.saturating_sub(before.1);
     if total_delta == 0 {
@@ -388,10 +384,6 @@ fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "memory KiB values stay well below 2^52"
-)]
 fn parse_meminfo_available_percent(raw: &str) -> Option<f64> {
     let mut total_kib = None;
     let mut avail_kib = None;
@@ -434,10 +426,6 @@ fn read_disk_io_ms() -> Option<std::collections::BTreeMap<String, u64>> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "short-window per-device disk I/O millisecond deltas fit cleanly in f64"
-)]
 fn compute_disk_busy_percent(
     before: &std::collections::BTreeMap<String, u64>,
     after: &std::collections::BTreeMap<String, u64>,

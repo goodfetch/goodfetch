@@ -1,10 +1,6 @@
 //! Crash dumps (ADR 0074): the folder in a test's Goodfetch home where a
 //! browser it launches writes its crash dumps, and the files a crash left
 //! there, which fail the test at teardown.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support lists a folder at teardown, outside any async worker (ADR 0062)"
-)]
 
 use std::fmt;
 use std::io;

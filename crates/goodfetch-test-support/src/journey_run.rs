@@ -32,10 +32,6 @@
 //! Size: one concern, a variant's run: the home, Proving ground and
 //! Browser cache it starts on, the outcomes it records by the rules above,
 //! and the document it writes from them.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads the Journey file, runs the executable and writes the document outside any async worker (ADR 0062)"
-)]
 
 use std::any::Any;
 use std::collections::BTreeMap;

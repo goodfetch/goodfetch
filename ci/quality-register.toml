@@ -10,8 +10,12 @@ version = 1
 [[enforced_check]]
 dimension = "Rust lints and types"
 rule = "0 warnings"
-checked_by = ["cargo clippy --workspace --all-targets --all-features -- -D warnings", "just lint"]
-checked_by_display = "`cargo clippy --workspace --all-targets --all-features -- -D warnings` (`just lint`)"
+checked_by = [
+  "cargo clippy --workspace … --lib --bins … --all-features -- -D warnings",
+  "cargo clippy --workspace … --tests --benches --examples --all-features --",
+  "just lint",
+]
+checked_by_display = "`cargo clippy --workspace --lib --bins --all-features -- -D warnings` and `--tests --benches --examples` (`just lint`)"
 runs_at = "merge gate"
 
 [[enforced_check]]

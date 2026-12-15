@@ -11,10 +11,6 @@ use serde_json::Value;
 /// # Panics
 ///
 /// When a line is not a JSON object that says when its call arrived.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test reads the Run trace the engine wrote, from outside it and on no async worker"
-)]
 pub fn raw_call_lines(file: &Path) -> Vec<Value> {
     let log = std::fs::read_to_string(file).unwrap_or_default();
     log.lines()

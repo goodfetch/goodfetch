@@ -893,6 +893,12 @@ mod tests {
             .expect("missing check xtask-child-cargo");
         assert_eq!(child_cargo.resource_class, ResourceClass::ReadOnly);
         assert_eq!(child_cargo.token_scope, TokenScope::Scrubbed);
+        let disallowed_methods = all
+            .iter()
+            .find(|c| c.name == "xtask-disallowed-methods")
+            .expect("missing check xtask-disallowed-methods");
+        assert_eq!(disallowed_methods.resource_class, ResourceClass::ReadOnly);
+        assert_eq!(disallowed_methods.token_scope, TokenScope::Scrubbed);
 
         // Verify quarantine alone has QuarantineOnly token scope; zizmor is Scrubbed.
         let quarantine_scoped: Vec<&str> = all
@@ -1188,7 +1194,7 @@ mod tests {
         assert_eq!(
             clippy.target,
             CheckTarget::Shell(
-                "cargo clippy -p goodfetch-crawl -p goodfetch-foxhound --features goodfetch-collie/test-util --all-targets --all-features -- -D warnings".to_owned()
+                "cargo clippy -p goodfetch-crawl -p goodfetch-foxhound --features goodfetch-collie/test-util --all-features -- -D warnings && cargo clippy -p goodfetch-crawl -p goodfetch-foxhound --features goodfetch-collie/test-util --tests --benches --examples --all-features -- -D warnings -A clippy::unwrap_used -A clippy::too_many_lines -A clippy::print_stdout -A clippy::print_stderr".to_owned()
             )
         );
         for skipped in ["clippy-excluded", "xtask-codegen", "xtask-compat"] {
@@ -1350,5 +1356,114 @@ mod tests {
         );
         assert_eq!(fail_summary.failed.len(), 1);
         assert_eq!(fail_summary.failed[0].0, "clippy");
+    }
+
+    #[test]
+    fn clippy_check_splits_strict_prod_and_relaxed_test_targets() {
+        let all = table::checks_for_profile(Profile::All, "test");
+        let clippy = all
+            .iter()
+            .find(|c| c.name == "clippy")
+            .expect("clippy check present");
+        assert_eq!(
+            clippy.target,
+            CheckTarget::Shell(
+                "cargo clippy --workspace --lib --bins --all-features -- -D warnings && cargo clippy --workspace --tests --benches --examples --all-features -- -D warnings -A clippy::unwrap_used -A clippy::too_many_lines -A clippy::print_stdout -A clippy::print_stderr".to_owned()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clippy_split_relaxes_unwrap_in_tests_while_denying_unwrap_in_prod() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n\n[workspace.lints.clippy]\nunwrap_used = \"deny\"\nprint_stdout = \"deny\"\nprint_stderr = \"deny\"\n",
+        );
+        write(
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        );
+        write(
+            "beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        );
+        // Binary-only crate must pass crate-scoped split clippy (no `--lib` error).
+        write(
+            "beta/src/main.rs",
+            "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn bin_test_unwrap() {\n        assert_eq!(std::hint::black_box(Some(2u32)).unwrap(), 2);\n    }\n}\n",
+        );
+        // Test-only unwrap/print must pass the split clippy check.
+        write(
+            "alpha/src/lib.rs",
+            "pub fn ok() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn allows_test_lints() {\n        let value = std::hint::black_box(Some(1u32));\n        println!(\"out\");\n        eprintln!(\"err\");\n        assert_eq!(value.unwrap(), 1);\n    }\n}\n",
+        );
+
+        let bin_scope = LintScope {
+            clippy: table::ClippyScope::Crates {
+                crates: vec!["beta".to_owned()],
+                features: Vec::new(),
+            },
+            ..LintScope::default()
+        };
+        let bin_clippy_only: Vec<CheckSpec> =
+            table::checks_for_profile_scoped(Profile::All, "test", &bin_scope, false)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.name == "clippy")
+                .map(|mut c| {
+                    c.after.clear();
+                    c
+                })
+                .collect();
+
+        let cfg = test_config(root, 1);
+        let bin_pass_summary = run_table(&bin_clippy_only, &cfg).unwrap();
+        assert!(
+            bin_pass_summary.is_green(),
+            "binary-only crate must pass scoped split clippy: {bin_pass_summary:?}"
+        );
+
+        let scope = LintScope {
+            clippy: table::ClippyScope::Crates {
+                crates: vec!["alpha".to_owned()],
+                features: Vec::new(),
+            },
+            ..LintScope::default()
+        };
+        let clippy_only: Vec<CheckSpec> =
+            table::checks_for_profile_scoped(Profile::All, "test", &scope, false)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.name == "clippy")
+                .map(|mut c| {
+                    c.after.clear();
+                    c
+                })
+                .collect();
+
+        let pass_summary = run_table(&clippy_only, &cfg).unwrap();
+        assert!(
+            pass_summary.is_green(),
+            "test-only unwrap() must pass split clippy: {pass_summary:?}"
+        );
+
+        // Production unwrap() must still fail the strict prod pass.
+        write(
+            "alpha/src/lib.rs",
+            "pub fn bad(v: Option<u32>) -> u32 { v.unwrap() }\n",
+        );
+        let fail_summary = run_table(&clippy_only, &cfg).unwrap();
+        assert!(
+            !fail_summary.is_green(),
+            "prod unwrap() must fail split clippy: {fail_summary:?}"
+        );
     }
 }

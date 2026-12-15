@@ -95,10 +95,6 @@ pub(crate) fn stop_running_from(_home: &Path) -> Vec<String> {
 /// Each live process whose executable or working folder lies in `home`,
 /// with its executable's file name, the test's own process aside.
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test helper lists `/proc` outside any async worker (ADR 0062)"
-)]
 fn running_from(home: &Path) -> Vec<(u32, String)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();

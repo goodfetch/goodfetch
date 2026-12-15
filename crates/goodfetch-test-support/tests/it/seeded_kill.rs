@@ -53,10 +53,6 @@ fn a_process_is_killed_at_the_seeded_moment() {
 /// an implementation that read the whole output before killing would show
 /// the later events in the probe's own record.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test reads the probe's record of what it sent"
-)]
 fn no_event_after_the_moment_is_sent() {
     let env = TestEnv::new();
     let process = env

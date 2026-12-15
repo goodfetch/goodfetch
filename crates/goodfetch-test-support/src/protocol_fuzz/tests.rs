@@ -375,10 +375,6 @@ impl ProtocolTransport for OpenEnumServer {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous test writes fixture schema files into a temporary directory (ADR 0062)"
-)]
 fn open_enum_schema() -> ProtocolSchema {
     let dir = tempfile::tempdir().unwrap();
     let mut bundle: Value = serde_json::from_str(include_str!("fixtures/bundle.json")).unwrap();
@@ -466,10 +462,6 @@ fn an_open_string_enum_accepts_unknown_snake_case_values_and_refuses_empty_or_ma
     );
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous test filters the committed catalog to the 4 exercised operations so unit tests stay well under nextest quick timeout"
-)]
 fn committed_schema() -> &'static ProtocolSchema {
     static SCHEMA: OnceLock<ProtocolSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
@@ -628,10 +620,6 @@ fn committed_bundle_accepts_arbitrary_unknown_verdict_on_output() {
     );
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous test writes fixture schema files into a temporary directory (ADR 0062)"
-)]
 #[test]
 fn relaxing_an_open_string_enum_preserves_sibling_keywords() {
     let dir = tempfile::tempdir().unwrap();

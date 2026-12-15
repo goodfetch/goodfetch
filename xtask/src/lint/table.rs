@@ -98,10 +98,19 @@ fn validate_feature_name(feature: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lints relaxed only on test, benchmark, and example targets while remaining
+/// strictly denied on production `--lib --bins` targets (`OD-02` / `OD-03`).
+const CLIPPY_TEST_RELAXED_LINTS: [&str; 4] = [
+    "clippy::unwrap_used",
+    "clippy::too_many_lines",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+];
+
 fn clippy_command(scope: &LintScope) -> Result<String> {
-    match &scope.clippy {
+    let (prefix, prod_targets) = match &scope.clippy {
         ClippyScope::Workspace | ClippyScope::Skip => {
-            Ok("cargo clippy --workspace --all-targets --all-features -- -D warnings".to_owned())
+            ("cargo clippy --workspace".to_owned(), " --lib --bins")
         }
         ClippyScope::Crates { crates, features } => {
             if crates.is_empty() {
@@ -122,14 +131,20 @@ fn clippy_command(scope: &LintScope) -> Result<String> {
                 parts.push("--features".to_owned());
                 parts.push(features.join(","));
             }
-            parts.extend(
-                ["--all-targets", "--all-features", "--", "-D", "warnings"]
-                    .into_iter()
-                    .map(str::to_owned),
-            );
-            Ok(parts.join(" "))
+            // Omit `--lib --bins` on crate-scoped runs: Cargo's default target
+            // selection compiles only lib + bin targets (never tests/benches/
+            // examples), whereas `--lib` fails on binary-only crates like `xtask`.
+            (parts.join(" "), "")
         }
+    };
+    let prod = format!("{prefix}{prod_targets} --all-features -- -D warnings");
+    let mut test_flags = String::from("-D warnings");
+    for lint in CLIPPY_TEST_RELAXED_LINTS {
+        test_flags.push_str(" -A ");
+        test_flags.push_str(lint);
     }
+    let tests = format!("{prefix} --tests --benches --examples --all-features -- {test_flags}");
+    Ok(format!("{prod} && {tests}"))
 }
 
 /// Lint profile selectable via `xtask lint --profile <profile>`.
@@ -861,6 +876,14 @@ pub(crate) fn checks_for_profile_scoped(
             ReadOnly,
             Scrubbed,
             &["expect-invariant"],
+        ),
+        xtask(
+            "xtask-disallowed-methods",
+            &[All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["disallowed-methods"],
         ),
         xtask(
             "xtask-quarantine",

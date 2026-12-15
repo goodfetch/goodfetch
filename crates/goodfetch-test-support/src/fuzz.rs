@@ -2,10 +2,6 @@
 //! committed seed and every past crasher, as an ordinary `#[test]` that
 //! `fuzz_replay!` writes, so the replay runs on every OS, Windows included,
 //! where cargo-fuzz does not build.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the replay reads its folders inside a test, outside any async worker (ADR 0062)"
-)]
 
 use std::fmt;
 use std::io;

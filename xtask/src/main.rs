@@ -11,6 +11,11 @@
 //! Size: single CLI entry point listing every `xtask` subcommand and delegating
 //! all behavior to dedicated per-command modules.
 
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "xtask counters, timings, and byte sizes are small telemetry integers well below 2^52"
+)]
+
 mod acceptance;
 mod advisories;
 mod affected;
@@ -279,6 +284,10 @@ enum Command {
         #[command(subcommand)]
         command: deploy_templates::Command,
     },
+    /// Fails on any production file carrying an unratcheted blanket
+    /// `#![allow|expect(clippy::disallowed_methods)]` waiver or any stale
+    /// ratchet entry (`OD-02` / `OD-03` / `OD-11`).
+    DisallowedMethods,
     /// The docs code samples (ADRs 0068 and 0097): `extract` writes each
     /// sample of each Product's rendering of the docs pages, and of each
     /// package's README, under `target/docs-samples/`, with a manifest, and
@@ -921,6 +930,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
             Ok(check::report(&dependency_direction::check(cargo, root)?))
         }
         Command::DeployTemplates { command } => deploy_templates::run(command, root),
+        Command::DisallowedMethods => Ok(check::report(
+            &expect_invariant::disallowed_methods::check(root)?,
+        )),
         Command::DocsSamples { command } => docs_samples::run(&command, environment),
         Command::DocsSite { command } => docs_site::run(&command, environment),
         Command::Egress { command } => egress::run(command, environment),

@@ -5,10 +5,6 @@
 //! every player plays them, and a Quick-suite check validates each message
 //! step against the committed JSON Schema bundle. `xtask codegen` commits
 //! the format's own schema there, as `script.schema.json`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads a script file outside any async worker (ADR 0062)"
-)]
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -2441,9 +2441,13 @@ impl PageContext {
                 }
                 RedirectAction::Handle => {
                     if let Some(reader) = self.driver.reader() {
-                        self.read_document(&reader, paused, status, true).await;
+                        self.read_document(&reader, paused, status, true, storing)
+                            .await;
                     } else {
                         let read = self.read_paused_body(paused.id()).await;
+                        if let Some(storing) = storing {
+                            self.record_live_read_body(paused, storing, &read).await;
+                        }
                         self.stage_read_paused(paused, &read);
                         let entries = paused.response_headers_without(&[
                             "location",
@@ -2481,7 +2485,8 @@ impl PageContext {
             && !cdp_response::redirects(status)
             && let Some(reader) = self.driver.reader()
         {
-            self.read_document(&reader, paused, status, false).await;
+            self.read_document(&reader, paused, status, false, storing)
+                .await;
             return;
         }
         // A response that never came (an error-stage pause) has no document
@@ -2513,6 +2518,7 @@ impl PageContext {
         paused: &PausedRequest,
         status: u16,
         strip_location: bool,
+        storing: Option<cached::Storing>,
     ) {
         let Some(page_id) = self.sender.page_id() else {
             return;
@@ -2539,6 +2545,11 @@ impl PageContext {
         }
         match reading {
             Reading::Redirect(target) => {
+                if let Some(storing) = storing
+                    && let Some(read) = body.as_ref()
+                {
+                    self.record_live_read_body(paused, storing, read).await;
+                }
                 reader.expect_own();
                 self.fulfill(
                     paused.id(),
@@ -2576,9 +2587,10 @@ impl PageContext {
             status,
             &headers,
             request_id,
-            body.as_ref(),
+            body,
             reading,
             strip_location,
+            storing,
         )
         .await;
     }
@@ -2594,17 +2606,22 @@ impl PageContext {
         status: u16,
         headers: &[(String, String)],
         request_id: &str,
-        body: Option<&ReadBody>,
+        body: Option<ReadBody>,
         reading: Reading,
         strip_location: bool,
+        storing: Option<cached::Storing>,
     ) {
-        let judged = body.map_or(&[][..], ReadBody::as_slice);
         let site = |stopped| SiteResponse {
             headers: headers.iter().cloned().collect(),
             stopped,
         };
         match reading {
             Reading::Stop => {
+                if let Some(storing) = storing
+                    && let Some(read) = body.as_ref()
+                {
+                    self.record_live_read_body(paused, storing, read).await;
+                }
                 reader.keep(request_id, site(true));
                 tracing::debug!(
                     url.origin = goodfetch_engine::log::origin(paused.url()),
@@ -2624,51 +2641,29 @@ impl PageContext {
                 .await;
             }
             Reading::Charset(charset) => {
-                if !self
-                    .verify_charset_body(paused, status, headers, judged.len())
-                    .await
-                {
-                    return;
-                }
-                reader.keep(request_id, site(false));
-                if let Some(read) = body {
-                    self.stage_read_paused(paused, read);
-                }
-                let essence = headers
-                    .iter()
-                    .find(|(name, _)| name == "content-type")
-                    .and_then(|(_, value)| value.split(';').next())
-                    .map(str::trim)
-                    .filter(|essence| !essence.is_empty())
-                    .unwrap_or("text/html");
-                let drop_headers: &[&str] = if strip_location {
-                    &[
-                        "content-type",
-                        "content-encoding",
-                        "content-length",
-                        "location",
-                    ]
-                } else {
-                    &["content-type", "content-encoding", "content-length"]
-                };
-                let mut entries = paused.response_headers_without(drop_headers);
-                entries.push(Header {
-                    name: "Content-Type".to_owned(),
-                    value: format!("{essence}; charset={charset}"),
-                });
-                self.fulfill_whole(paused.id(), status, entries, judged)
-                    .await;
+                self.fulfill_charset_reading(
+                    reader,
+                    paused,
+                    status,
+                    headers,
+                    request_id,
+                    body.as_ref(),
+                    &charset,
+                    strip_location,
+                    storing,
+                )
+                .await;
             }
             Reading::AsItCame | Reading::Body => {
                 if strip_location {
-                    let fetched;
-                    let read = if let Some(read) = body {
-                        read
-                    } else {
-                        fetched = self.read_paused_body(paused.id()).await;
-                        &fetched
+                    let read = match body {
+                        Some(read) => read,
+                        None => self.read_paused_body(paused.id()).await,
                     };
-                    self.stage_read_paused(paused, read);
+                    if let Some(storing) = storing {
+                        self.record_live_read_body(paused, storing, &read).await;
+                    }
+                    self.stage_read_paused(paused, &read);
                     reader.keep(request_id, site(false));
                     let entries = paused.response_headers_without(&[
                         "location",
@@ -2677,8 +2672,10 @@ impl PageContext {
                     ]);
                     self.fulfill_whole(paused.id(), status, entries, read.as_slice())
                         .await;
+                } else if let Some(storing) = storing {
+                    self.stored_or_sent_on(paused, Some(storing), body).await;
                 } else {
-                    if let Some(read) = body {
+                    if let Some(read) = body.as_ref() {
                         self.stage_read_paused(paused, read);
                     } else {
                         self.stage_response_body(paused).await;
@@ -2690,47 +2687,125 @@ impl PageContext {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finishes the `Reading::Charset` branch with the parts extracted by `apply_reading`"
+    )]
+    async fn fulfill_charset_reading(
+        &self,
+        reader: &Reader,
+        paused: &PausedRequest,
+        status: u16,
+        headers: &[(String, String)],
+        request_id: &str,
+        body: Option<&ReadBody>,
+        charset: &str,
+        strip_location: bool,
+        storing: Option<cached::Storing>,
+    ) {
+        let judged = body.map_or(&[][..], ReadBody::as_slice);
+        match self
+            .verify_charset_body(paused, status, headers, judged.len())
+            .await
+        {
+            CharsetBodyCheck::Whole => {
+                if let Some(storing) = storing {
+                    self.record_live_document(paused, storing, judged, false)
+                        .await;
+                }
+            }
+            CharsetBodyCheck::Cut => {
+                if let Some(storing) = storing {
+                    self.record_live_document(paused, storing, judged, true)
+                        .await;
+                }
+                return;
+            }
+            CharsetBodyCheck::Failed => return,
+        }
+        reader.keep(
+            request_id,
+            SiteResponse {
+                headers: headers.iter().cloned().collect(),
+                stopped: false,
+            },
+        );
+        if let Some(read) = body {
+            self.stage_read_paused(paused, read);
+        }
+        let essence = headers
+            .iter()
+            .find(|(name, _)| name == "content-type")
+            .and_then(|(_, value)| value.split(';').next())
+            .map(str::trim)
+            .filter(|essence| !essence.is_empty())
+            .unwrap_or("text/html");
+        let drop_headers: &[&str] = if strip_location {
+            &[
+                "content-type",
+                "content-encoding",
+                "content-length",
+                "location",
+            ]
+        } else {
+            &["content-type", "content-encoding", "content-length"]
+        };
+        let mut entries = paused.response_headers_without(drop_headers);
+        entries.push(Header {
+            name: "Content-Type".to_owned(),
+            value: format!("{essence}; charset={charset}"),
+        });
+        self.fulfill_whole(paused.id(), status, entries, judged)
+            .await;
+    }
+
     /// Ensures a document about to be answered via `Fetch.fulfillRequest` on
     /// the charset path was not cut by the network (ADR 0118, D13, #1783).
-    /// Returns `true` when safe to fulfill, or `false` after failing the
-    /// navigation with `response_truncated` (or the verification error).
+    /// Returns [`CharsetBodyCheck::Whole`] when safe to fulfill, or
+    /// [`CharsetBodyCheck::Cut`] / [`CharsetBodyCheck::Failed`] after failing
+    /// the navigation with `response_truncated` (or the verification error).
+    /// During Response recording replay, never issues a live verification GET
+    /// (`C5.charset_refetches == 0`, #4915).
     async fn verify_charset_body(
         &self,
         paused: &PausedRequest,
         status: u16,
         headers: &[(String, String)],
         received: usize,
-    ) -> bool {
+    ) -> CharsetBodyCheck {
         match charset_completeness(paused.method(), status, headers, received) {
-            CharsetCompleteness::Whole => true,
+            CharsetCompleteness::Whole => CharsetBodyCheck::Whole,
             CharsetCompleteness::Cut { received, expected } => {
                 self.fail_navigation(
                     paused,
                     crate::errors::truncated(paused.url(), received, Some(expected)),
                 )
                 .await;
-                false
+                CharsetBodyCheck::Cut
             }
             CharsetCompleteness::VerifyWithRefetch => {
+                if self.replays_url(paused.url()) {
+                    return CharsetBodyCheck::Whole;
+                }
                 let Some(refetch) = &self.state.charset_refetch else {
-                    return true;
+                    return CharsetBodyCheck::Whole;
                 };
                 match refetch
                     .verify(paused.url(), &self.state.engine_requests)
                     .await
                 {
-                    CharsetVerification::Whole => true,
+                    CharsetVerification::Whole => CharsetBodyCheck::Whole,
                     CharsetVerification::Cut { received, expected } => {
                         self.fail_navigation(
                             paused,
                             crate::errors::truncated(paused.url(), received, expected),
                         )
                         .await;
-                        false
+                        CharsetBodyCheck::Cut
                     }
                     CharsetVerification::Failed(error) => {
                         self.fail_navigation(paused, error).await;
-                        false
+                        CharsetBodyCheck::Failed
                     }
                 }
             }
@@ -3262,6 +3337,17 @@ fn handler_failed(url: &str, message: &str) -> CallError {
             failure: message.to_owned(),
         },
     )
+}
+
+/// Outcome of [`PageContext::verify_charset_body`] on the charset fulfillment path.
+#[derive(Debug, PartialEq, Eq)]
+enum CharsetBodyCheck {
+    /// Body is complete (or answered from a Response recording replay) and safe to fulfill.
+    Whole,
+    /// Body was cut (either short of `Content-Length` or cut on verification GET).
+    Cut,
+    /// Verification failed for another reason (navigation already failed).
+    Failed,
 }
 
 /// How the charset path tells whether a document paused before

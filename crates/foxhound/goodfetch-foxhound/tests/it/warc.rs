@@ -1945,3 +1945,322 @@ fn browser_page_request_is_archived_under_warc_content_all_and_replays_offline()
         "replayed browser page.request must commit identical Records without response_not_recorded"
     );
 }
+
+/// Records a live short-`Content-Length` cut, valid empty body, and complete
+/// page via `Response recording` (`mode: "record"`), confirms
+/// `WARC-Truncated: disconnect`, then replays both the recorded WARC and a
+/// revisit/cut-then-complete archive while asserting `origin_hits == 0` (#4915).
+#[test]
+fn response_recording_preserves_live_cut_revisits_empty_and_order_with_zero_origin_hits() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::clone(&stop);
+    let hits_ref = Arc::clone(&origin_hits);
+    let server = thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            hits_ref.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let raw: Vec<u8> = match path {
+                "/robots.txt" => b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nUser-agent: *\nAllow: /\n\n".to_vec(),
+                "/cut" => b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\nConnection: close\r\n\r\n<html>partial".to_vec(),
+                "/empty" => b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                "/whole" => {
+                    let body = b"<html><body><h1>Whole</h1></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        std::str::from_utf8(body).unwrap()
+                    )
+                    .into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            };
+            let _ = stream.write_all(&raw);
+            let _ = stream.flush();
+        }
+    });
+
+    let url = |path: &str| format!("http://warc.test:{port}{path}");
+    let resolve = LocalHttpSite::resolve_map();
+
+    let env = TestEnv::new();
+    let recorded_warc = env.folder().join("recorded-cut.warc.gz");
+    let mut engine = attached(&env);
+
+    // 1. Live record Run: captures /cut (short Content-Length), /empty, and /whole.
+    let record_settings = crawl_settings(&resolve, &json!({ "crawl": { "retry": { "max": 0 } } }));
+    let (_record_report, record_pages) = run_code_free(
+        &mut engine,
+        "rec-cut-live",
+        &[
+            seed(&url("/cut")),
+            seed(&url("/empty")),
+            seed(&url("/whole")),
+        ],
+        &record_settings,
+        Some(&json!({ "mode": "record", "path": recorded_warc.display().to_string() })),
+    );
+    assert!(
+        origin_hits.load(Ordering::SeqCst) > 0,
+        "live record run must reach the origin"
+    );
+    assert!(
+        !record_pages
+            .iter()
+            .any(|rec| rec["url"].as_str() == Some(url("/cut").as_str())),
+        "live cut must never commit a dataset record: {record_pages:?}"
+    );
+
+    // Verify WARC-Truncated: disconnect on /cut and absence on /empty and /whole.
+    let warc_bytes = Bytes::from(std::fs::read(&recorded_warc).expect("recorded WARC must exist"));
+    let parsed = warc::read(&warc_bytes, 100).expect("recorded WARC parses as WARC 1.1");
+    let cut_record = parsed
+        .iter()
+        .find(|r| {
+            r.record_type() == RecordType::Response && r.target_uri() == Some(url("/cut").as_str())
+        })
+        .expect("recorded WARC must contain /cut response");
+    assert_eq!(
+        cut_record.header("WARC-Truncated"),
+        Some("disconnect"),
+        "live cut must be recorded with WARC-Truncated: disconnect"
+    );
+    let empty_record = parsed
+        .iter()
+        .find(|r| {
+            r.record_type() == RecordType::Response
+                && r.target_uri() == Some(url("/empty").as_str())
+        })
+        .expect("recorded WARC must contain /empty response");
+    assert_eq!(
+        empty_record.header("WARC-Truncated"),
+        None,
+        "valid empty response must not be marked truncated"
+    );
+
+    // 2. Replay the recorded WARC with origin still running: assert origin_hits == 0,
+    // /cut fails with response_truncated, /missing fails with response_not_recorded,
+    // and /empty + /whole succeed.
+    origin_hits.store(0, Ordering::SeqCst);
+    let replay_settings = json!({
+        "fetch": { "tier": "http" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+    });
+    let (_replay_report, replay_pages) = run_code_free(
+        &mut engine,
+        "rec-cut-replay",
+        &[
+            seed(&url("/cut")),
+            seed(&url("/empty")),
+            seed(&url("/whole")),
+            seed(&url("/missing")),
+        ],
+        &replay_settings,
+        Some(&json!({ "mode": "replay", "path": recorded_warc.display().to_string() })),
+    );
+    assert_eq!(
+        origin_hits.load(Ordering::SeqCst),
+        0,
+        "replay must never contact the origin"
+    );
+    let replay_outcomes = engine.call(
+        "outcomes-1",
+        "run.outcomes",
+        &json!({ "run_id": "rec-cut-replay" }),
+        &mut |_| None,
+    );
+    let outcomes_by_url: BTreeMap<String, Value> = replay_outcomes["result"]["outcomes"]
+        .as_array()
+        .expect("outcomes array")
+        .iter()
+        .map(|o| (o["request"]["url"].as_str().unwrap().to_owned(), o.clone()))
+        .collect();
+    assert_eq!(outcomes_by_url[&url("/cut")]["kind"], "failed");
+    assert_eq!(
+        outcomes_by_url[&url("/cut")]["error"]["code"],
+        "response_truncated"
+    );
+    assert_eq!(
+        outcomes_by_url[&url("/cut")]["error"]["details"]["expected"],
+        500
+    );
+    assert_eq!(outcomes_by_url[&url("/missing")]["kind"], "failed");
+    assert_eq!(
+        outcomes_by_url[&url("/missing")]["error"]["code"],
+        "response_not_recorded"
+    );
+    assert_eq!(outcomes_by_url[&url("/empty")]["kind"], "succeeded");
+    assert_eq!(outcomes_by_url[&url("/whole")]["kind"], "succeeded");
+    assert!(
+        !replay_pages
+            .iter()
+            .any(|rec| rec["url"].as_str() == Some(url("/cut").as_str())),
+        "replayed cut must never deliver partial content to dataset"
+    );
+
+    // 3. Replay crafted WARC with cut revisits (both profiles) + cut-then-complete order.
+    let warc_record = |headers: &[(&str, &str)], payload: &[u8]| -> Vec<u8> {
+        let mut out = String::from("WARC/1.1\r\n");
+        for (name, value) in headers {
+            let _ = write!(out, "{name}: {value}\r\n");
+        }
+        let _ = write!(out, "Content-Length: {}\r\n\r\n", payload.len());
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(b"\r\n\r\n");
+        bytes
+    };
+    let mut crafted = Vec::new();
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", "<urn:uuid:robots>"),
+            ("WARC-Target-URI", &url("/robots.txt")),
+            ("WARC-Date", "2026-12-15T12:00:00Z"),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 23\r\n\r\nUser-agent: *\nAllow: /\n",
+    ));
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", "<urn:uuid:cut-orig>"),
+            ("WARC-Target-URI", &url("/cut-orig")),
+            ("WARC-Date", "2026-12-15T12:00:01Z"),
+            ("WARC-Truncated", "disconnect"),
+            ("WARC-Payload-Digest", "sha1:CUTPAYLOAD"),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\nETag: \"e1\"\r\n\r\n<html>half",
+    ));
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "revisit"),
+            ("WARC-Record-ID", "<urn:uuid:rev-digest>"),
+            ("WARC-Target-URI", &url("/revisit-digest")),
+            ("WARC-Date", "2026-12-15T12:00:02Z"),
+            ("WARC-Payload-Digest", "sha1:CUTPAYLOAD"),
+            (
+                "WARC-Profile",
+                "http://netpreserve.org/warc/1.1/revisit/identical-payload-digest",
+            ),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+    ));
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "revisit"),
+            ("WARC-Record-ID", "<urn:uuid:rev-304>"),
+            ("WARC-Target-URI", &url("/revisit-304")),
+            ("WARC-Date", "2026-12-15T12:00:03Z"),
+            ("WARC-Refers-To", "<urn:uuid:cut-orig>"),
+            (
+                "WARC-Profile",
+                "http://netpreserve.org/warc/1.1/revisit/server-not-modified",
+            ),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 304 Not Modified\r\nETag: \"e2\"\r\n\r\n",
+    ));
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", "<urn:uuid:seq-1>"),
+            ("WARC-Target-URI", &url("/cut-then-ok")),
+            ("WARC-Date", "2026-12-15T12:00:04Z"),
+            ("WARC-Truncated", "disconnect"),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\n<html>half",
+    ));
+    let recovered_body = b"<html><body><h1>Recovered</h1></body></html>";
+    let recovered_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+        recovered_body.len(),
+        std::str::from_utf8(recovered_body).unwrap()
+    );
+    crafted.extend(warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", "<urn:uuid:seq-2>"),
+            ("WARC-Target-URI", &url("/cut-then-ok")),
+            ("WARC-Date", "2026-12-15T12:00:05Z"),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        recovered_http.as_bytes(),
+    ));
+    let crafted_warc = env.folder().join("crafted-revisits.warc");
+    std::fs::write(&crafted_warc, &crafted).unwrap();
+
+    let retry_replay_settings = json!({
+        "fetch": { "tier": "http" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 1 } },
+    });
+    let (_crafted_report, _crafted_pages) = run_code_free(
+        &mut engine,
+        "rec-revisit-replay",
+        &[
+            seed(&url("/revisit-digest")),
+            seed(&url("/revisit-304")),
+            seed(&url("/cut-then-ok")),
+        ],
+        &retry_replay_settings,
+        Some(&json!({ "mode": "replay", "path": crafted_warc.display().to_string() })),
+    );
+    assert_eq!(
+        origin_hits.load(Ordering::SeqCst),
+        0,
+        "revisit & cut-then-complete replay must send zero origin requests"
+    );
+    let crafted_outcomes = engine.call(
+        "outcomes-2",
+        "run.outcomes",
+        &json!({ "run_id": "rec-revisit-replay" }),
+        &mut |_| None,
+    );
+    let by_url: BTreeMap<String, Value> = crafted_outcomes["result"]["outcomes"]
+        .as_array()
+        .expect("outcomes array")
+        .iter()
+        .map(|o| (o["request"]["url"].as_str().unwrap().to_owned(), o.clone()))
+        .collect();
+    let assert_cut_revisit = |rev: &str| {
+        assert_eq!(by_url[rev]["kind"], "failed", "{rev}: {}", by_url[rev]);
+        assert_eq!(by_url[rev]["error"]["code"], "response_truncated");
+        assert_eq!(by_url[rev]["error"]["details"]["received"], 10);
+        assert_eq!(by_url[rev]["error"]["details"]["expected"], 500);
+    };
+    assert_cut_revisit(&url("/revisit-digest"));
+    assert_cut_revisit(&url("/revisit-304"));
+    let ordered = &by_url[&url("/cut-then-ok")];
+    assert_eq!(ordered["kind"], "succeeded", "{ordered}");
+    let prior_errors = ordered["errors"].as_array().expect("errors array");
+    assert_eq!(
+        prior_errors.len(),
+        1,
+        "attempt 1 must fail with response_truncated before attempt 2 succeeds: {ordered}"
+    );
+    assert_eq!(prior_errors[0]["code"], "response_truncated");
+
+    let _ = engine.finish();
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+    let _ = server.join();
+}

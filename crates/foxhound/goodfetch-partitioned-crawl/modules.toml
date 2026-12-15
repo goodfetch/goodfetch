@@ -8,3 +8,13 @@ rendezvous = []
 store = ["rendezvous"]
 sync = []
 validation = []
+
+[submodules.coordinator]
+forwarder = []
+handoff = []
+peer_handlers = []
+registry = ["forwarder"]
+
+[submodules."coordinator::handoff"]
+handlers = ["membership"]
+membership = []

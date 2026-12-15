@@ -265,7 +265,7 @@ async fn read_file(
     let max_bytes = u64::try_from(FILE_LIMIT).unwrap_or(u64::MAX);
     let read = sources
         .blocking(move || {
-            goodfetch_engine::saved_identities::read_file_capped_blocking(&owned, max_bytes)
+            goodfetch_engine::hostile_input::read_file_capped_blocking(&owned, max_bytes)
         })
         .await;
     let bytes = read.map_err(|error| invalid_entry(layer, path, &error))?;

@@ -35,6 +35,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sha2::Sha256;
 use tokio::sync::watch;
 
+use crate::hostile_input::read_file_capped_blocking;
 use crate::lowest_minor::{self, Opener};
 use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
@@ -1440,46 +1441,6 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         expires_at: p.max_unused_age.and_then(|age| p.now.checked_add(age)),
         warnings: Vec::new(),
     })
-}
-
-/// Reads at most `max_bytes` from `path` without a TOCTOU `metadata().len()`
-/// race (safe on FIFOs, `/dev/zero`, and growing files). Callers must run this
-/// on a blocking thread pool.
-///
-/// # Errors
-///
-/// Returns an error string if the file cannot be opened/read or exceeds
-/// `max_bytes`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "bounded blocking file reader intended exclusively for `TaskOwner::blocking` / `TaskStarter::blocking`"
-)]
-pub fn read_file_capped_blocking(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let display = path.display();
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("could not read `{display}`: {error}"))?;
-    let mut bytes = Vec::new();
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read `{display}`: {error}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "`{display}` exceeds the {} limit",
-            format_byte_limit(max_bytes)
-        ));
-    }
-    Ok(bytes)
-}
-
-fn format_byte_limit(max_bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
-    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
-        format!("{} MiB", max_bytes / MIB)
-    } else {
-        format!("{max_bytes} bytes")
-    }
 }
 
 #[cfg(test)]

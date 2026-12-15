@@ -7478,7 +7478,7 @@ async fn open_installed_browser(
 /// Reads a `state_file` on the Run's blocking pool, enforcing the 32 MiB cap
 /// without a TOCTOU `metadata().len()` race.
 fn read_state_file_blocking(path: &str) -> Result<Vec<u8>, String> {
-    goodfetch_engine::saved_identities::read_file_capped_blocking(
+    goodfetch_engine::hostile_input::read_file_capped_blocking(
         std::path::Path::new(path),
         crate::state_import::MAX_STATE_FILE_BYTES as u64,
     )

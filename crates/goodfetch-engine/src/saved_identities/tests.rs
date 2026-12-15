@@ -14,6 +14,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::page::proxy::ProxyKind;
 use goodfetch_protocol::session_export::SavedProxyBinding;
+use rstest::rstest;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
@@ -769,6 +770,40 @@ async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails
         cache.lookup(&part, &request, now).await,
         Lookup::Miss
     ));
+}
+
+#[rstest]
+#[case::empty(b"", 0, true)]
+#[case::zero_limit(b"x", 0, false)]
+#[case::exact_limit(b"abc", 3, true)]
+#[case::one_byte_over(b"abcd", 3, false)]
+#[case::largest_limit(b"abc", u64::MAX, true)]
+#[tokio::test]
+async fn import_reads_the_whole_file_or_refuses_it_at_the_byte_limit(
+    #[case] bytes: &[u8],
+    #[case] limit: u64,
+    #[case] fits: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("import");
+    std::fs::write(&path, bytes).unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let read = store
+        .read_file_capped(path.display().to_string(), limit)
+        .await;
+    if fits {
+        assert_eq!(read.unwrap(), bytes);
+    } else {
+        assert!(read.is_err());
+    }
 }
 
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {

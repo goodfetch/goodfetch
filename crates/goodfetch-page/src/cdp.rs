@@ -188,6 +188,7 @@ pub(crate) use self::paused::{
 pub(crate) use self::reads::{CurrentDocument, SerializedDocument};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
 use crate::errors::Call;
+pub(crate) use crate::gesture_order::Devices;
 
 /// One page of a browser as the page's logic sees the protocol: the
 /// primitives it calls on that page.

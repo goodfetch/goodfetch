@@ -15,9 +15,8 @@ use goodfetch_protocol::page::input::MouseButton;
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::keys::{self, Key};
-use crate::cdp::{CdpPage, MouseButtonAction, MouseClick, MouseMove, Press};
+use crate::cdp::{CdpPage, Devices, MouseButtonAction, MouseClick, MouseMove, Press};
 use crate::errors::Call;
-use crate::gesture_order::Devices;
 use crate::guard::SentMark;
 use crate::page_owner::PageOwner;
 
@@ -57,12 +56,6 @@ pub(crate) enum Input {
     Tap((f64, f64)),
 }
 
-/// Sends `input`, the input of the call `operation`, to the page `page`
-/// drives, in its turn of the Gesture order `owner` keeps, after `sent`
-/// marks the page's send window; a delay waits on `clock`.
-///
-/// # Errors
-///
 /// Arguments for dispatching an unguarded page input gesture via [`send`].
 pub(crate) struct SendInputArgs<'a> {
     pub(crate) page: &'a PageDriver,

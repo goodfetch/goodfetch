@@ -173,10 +173,6 @@ enum Figure {
 }
 
 /// `bytes` in MiB, one decimal.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a resident set stays far below 2^52 bytes, where a float is exact"
-)]
 fn mebibytes(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / MIB as f64)
 }

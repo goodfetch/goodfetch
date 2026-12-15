@@ -439,10 +439,6 @@ pub(crate) fn read_gate_timings_as_checkpoints(
         let gate = rec.gate.trim().to_ascii_lowercase();
         let outcome = rec.outcome.trim().to_ascii_lowercase();
         let mut metrics = BTreeMap::new();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "gate timing durations in seconds fit exactly in f64"
-        )]
         {
             metrics.insert(
                 format!("gate/{gate}/request_to_verdict_seconds"),
@@ -624,10 +620,6 @@ pub(crate) fn summarize_cost_per_merge(
         return None;
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "merge counts are small integers well below 2^52"
-    )]
     let wall_seconds_per_merge =
         (passed_merges > 0).then(|| total_wall_seconds / passed_merges as f64);
     let retry_overhead_ratio =
@@ -640,10 +632,6 @@ pub(crate) fn summarize_cost_per_merge(
         .into_iter()
         .map(|(gate, (durations, passed, failed))| {
             let total: f64 = durations.iter().sum();
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "merge counts are small integers well below 2^52"
-            )]
             let per_merge = (passed > 0).then(|| total / passed as f64);
             GateCostBreakdown {
                 gate,
@@ -1244,10 +1232,6 @@ fn apply_fdr_control(
         return;
     }
     let m = total_tests.max(indexed.len());
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "hypothesis count m is well below 2^52"
-    )]
     let harmonic = match method {
         FdrMethod::Bh => 1.0_f64,
         FdrMethod::By => (1..=m).map(|k| 1.0 / k as f64).sum::<f64>(),
@@ -1258,7 +1242,6 @@ fn apply_fdr_control(
     let mut q_values = vec![1.0_f64; k];
     let mut running_min = 1.0_f64;
     for rank_rev in (0..k).rev() {
-        #[expect(clippy::cast_precision_loss, reason = "rank and m are well below 2^52")]
         let adjusted = (indexed[rank_rev].2 * (m as f64) * harmonic) / ((rank_rev + 1) as f64);
         running_min = running_min.min(adjusted.min(1.0));
         q_values[rank_rev] = running_min;
@@ -1435,10 +1418,6 @@ fn edivisive_detect_counted(
                 greater_or_equal += 1;
             }
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "permutation counts are small integers well below 2^52"
-        )]
         let p_value = (1 + greater_or_equal) as f64 / (1 + permutations) as f64;
         if p_value <= alpha {
             accepted.push((best_global_index, obs_stat, p_value));
@@ -1544,18 +1523,10 @@ fn best_split(segment: &[f64], prefix_buf: &mut Vec<f64>) -> Option<(usize, f64)
     let mut best_tau = MIN_SEGMENT_LEN;
     let mut best_stat = f64::NEG_INFINITY;
     for tau in MIN_SEGMENT_LEN..=(n - MIN_SEGMENT_LEN) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "segment lengths are far below 2^52"
-        )]
         let left_len = tau as f64;
         let left_sum = box_sum(0, tau, 0, tau);
         let left_mean = left_sum / (left_len * (left_len - 1.0));
         for kappa in (tau + MIN_SEGMENT_LEN)..=n {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "segment lengths are far below 2^52"
-            )]
             let right_len = (kappa - tau) as f64;
             let cross_sum = box_sum(0, tau, tau, kappa);
             let right_sum = box_sum(tau, kappa, tau, kappa);
@@ -1591,7 +1562,6 @@ fn percentile_f64(values: &[f64], p: f64) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "percentile index on small non-empty slice fits in usize"

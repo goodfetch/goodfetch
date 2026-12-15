@@ -22,10 +22,6 @@
 //! character ends with `"\+/=&`, which JSON escaping and URL encoding both
 //! change, so every encoding is its own search. A canary's `Debug` form and
 //! every hit name it by ID, never by value.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads outputs and calls the Proving ground outside any async worker (ADR 0062)"
-)]
 
 use std::fmt::{self, Write as _};
 use std::io;

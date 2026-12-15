@@ -8,10 +8,6 @@
 //! which the CLI helper writes, and those of its answer record, the calls a
 //! Client read answered from an engine it then killed ([`AnsweredCalls`]).
 //! A test run by hand, or by any runner but nextest, has none.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support writes the record outside any async worker (ADR 0062)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs::File;

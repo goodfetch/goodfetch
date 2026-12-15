@@ -114,17 +114,11 @@ fn suite_runs_replay_committed_proptest_regressions_without_writing_files(
     let src_file = src_dir.join("sample.rs");
     let reg_file = reg_dir.join("sample.txt");
     let committed_line = "cc 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "synchronous unit test fixture filesystem setup"
-    )]
-    {
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::create_dir_all(&reg_dir).unwrap();
-        std::fs::write(src_dir.join("lib.rs"), "").unwrap();
-        std::fs::write(&src_file, "").unwrap();
-        std::fs::write(&reg_file, committed_line).unwrap();
-    }
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::write(src_dir.join("lib.rs"), "").unwrap();
+    std::fs::write(&src_file, "").unwrap();
+    std::fs::write(&reg_file, committed_line).unwrap();
 
     let src_static: &'static str =
         Box::leak(src_file.to_str().unwrap().to_owned().into_boxed_str());
@@ -145,10 +139,6 @@ fn suite_runs_replay_committed_proptest_regressions_without_writing_files(
     .expect("valid persisted seed");
     persistence.save_persisted_failure2(Some(src_static), new_seed, &"boom");
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "synchronous unit test reads fixture file to assert no writes occurred"
-    )]
     let after = std::fs::read_to_string(&reg_file).unwrap();
     assert_eq!(
         after, committed_line,

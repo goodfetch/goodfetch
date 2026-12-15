@@ -1,7 +1,10 @@
 # Every production Rust module in the Products' crates that holds a writer,
 # listed with how it meets the `Mask` (spec #564): each file whose non-test code
 # opens a file (`OpenOptions::new`, `File::options`, `File::create`,
-# `File::create_new`), writes one whole (`fs::write`), gives the `tracing`
+# `File::create_new`), writes or copies one whole (`fs::write`, `fs::copy`,
+# `durable::replace`), creates a temporary file (`NamedTempFile::new`,
+# `NamedTempFile::new_in`, or `tempfile::Builder`
+# `.tempfile`/`.tempfile_in`/`.make`/`.make_in`), gives the `tracing`
 # subscriber a writer (`.with_writer`), takes stdout or stderr (`io::stdout`,
 # `io::stderr`), creates a SQLite table (`CREATE TABLE`), or writes a
 # Connection's lines (`fn write_lines`), and whether what it writes is masked,
@@ -32,6 +35,10 @@ how = "holds no value: each WARC file's sequence number, filename and committed 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/work_items.rs"
 how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery receives it, a refused Record's `record_invalid` and a Hook's dropped-Record reason (`record_drop_counts`, in `record_stage.rs`) too; work items and outcomes hold URLs and the program's own data, and the reserved positions only a number; the request and Record counts hold an outcome's kind, its skip reason, Error code or Block cause (a code, never its message) and numbers"
+
+[[writer]]
+path = "crates/foxhound/goodfetch-dataset/src/erase.rs"
+how = "holds no value: `scrub_dir_recursive` rewrites existing UTF-8 export/dataset files in place via `durable::replace` only to scrub matching personal data (`scrub_utf8_document`), never introducing a resolved Secret value"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-dataset/src/lib.rs"
@@ -123,7 +130,7 @@ how = "masked: `sink_state` holds only Sink name, status enum, guarantee class a
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sink_process.rs"
-how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `#[cfg(test)]` unit tests write synthetic cache/tamper fixtures; child stderr lines are bounded to 64 KiB and masked through `Masks` at `Scope::Kept` before logging"
+how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`); child stderr lines are bounded to 64 KiB and masked through `Masks` at `Scope::Kept` before logging"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
@@ -136,6 +143,26 @@ how = "masked: stdout carries only ADR 0033 JSON-RPC 2.0 protocol responses (err
 [[writer]]
 path = "crates/goodfetch-build-info/src/emit.rs"
 how = "holds no value: build-time helper writing `OUT_DIR/build_info.json` and `OUT_DIR/docs_samples.rs` during Cargo compilation, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-collie-client/src/file_saving.rs"
+how = "masked: saves bytes streamed from the Daemon over RPC (already masked at `Scope::Returned` by the engine's RPC layer) into a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/browser_host.rs"
+how = "holds no value: copies optional machine `configuration.toml` and `operator-policy.toml` (settings and Secret references, never resolved values) into the Browser host ephemeral home via `fs::copy`"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/daemon.rs"
+how = "holds no value: `cache` probes directory writability with an empty `.write-check` temporary file via `tempfile::Builder::tempfile_in` and writes no bytes"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/doctor.rs"
+how = "holds no value: `home` probes Goodfetch home writability with an empty `.write-check` temporary file via `tempfile::Builder::tempfile_in` and writes no bytes"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/doctor/bug_report.rs"
+how = "masked: writes a reduced JSON bug report via `tempfile::Builder::tempfile_in` containing only version/environment diagnostics, URL-reduced strings, and already-masked log/crash excerpts (never a Run's resolved Secret values)"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/init.rs"
@@ -152,6 +179,14 @@ how = "masked: every log writer is `Masked`, `Scope::KeptOutput`"
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/output.rs"
 how = "masked: the CLI prints what the engine's replies hold, masked by the RPC layer as `Scope::Returned`, and its own messages"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/plugin_test.rs"
+how = "holds no value: `write_result_file` writes the Plugin conformance test `ResultDocument` JSON via `durable::replace` (capability verdicts and check counts), and `RunningProvingGround::start_with_timeout` allocates an unnamed `tempfile::tempfile()` solely to capture the local Proving ground child's stderr, never a Run's resolved value"
+
+[[writer]]
+path = "crates/goodfetch-collie/src/executable/saved_identities.rs"
+how = "holds no value: `write_private_file` writes the user-requested Saved identity export bundle or storage state (mode `0600`) via `tempfile::Builder::tempfile_in` directly to `--out` as returned by the engine, never a Run's resolved Secret value"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/service.rs"
@@ -198,6 +233,18 @@ path = "crates/goodfetch-engine/src/audit.rs"
 how = "holds no value: `entries` names each entry's Secret reference and placeholder (never a value, ADR 0016), and `member_progress` holds only Group member names and integer sequence numbers for peer-link deduplication (ADR 0055)"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/body.rs"
+how = "masked: stores page response bodies under `bodies/` via `durable::replace`; `RunFiles::store_body` masks response bytes through `Masks` at `Scope::Returned` before writing to disk"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/browser_cache/copy.rs"
+how = "holds no value: copies a pinned browser executable into the Browser cache via `fs::copy`, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/browser_cache/record.rs"
+how = "holds no value: writes the Browser cache's `.digest-record` JSON (file stats and SHA-256 digest) via `tempfile::Builder::tempfile_in`, never a Run's value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/browser_cache/store.rs"
 how = "holds no value: pinned browser builds and their markers"
 
@@ -206,12 +253,24 @@ path = "crates/goodfetch-engine/src/checkpoint.rs"
 how = "masked: a copy of the run file, whose texts were masked as `Scope::Kept` when written"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/checkpoint_storage.rs"
+how = "masked: `write_atomic` writes downloaded Checkpoint SQLite bytes via `durable::replace`; every Checkpoint's text columns were masked at `Scope::Kept` when the Run wrote them"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/crash_report.rs"
 how = "masked: OpenOptions::create_new and write_all write one report masked as `Scope::Kept` (or withheld when masks are interrupted)"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/daemon/files.rs"
 how = "holds no value: the Daemon's serving and start locks, opened empty and only locked; its runtime file, tokens and service record, written through `durable::replace`, hold no Run's value either"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/daemon/setup.rs"
+how = "holds no value: `write_marker` writes the Daemon setup completion timestamp JSON via `durable::replace`, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/durable.rs"
+how = "holds no value: low-level atomic file-replacement primitive (`durable::replace` via `NamedTempFile::new_in`); every production caller is itself registered in this manifest with how its bytes meet the `Mask`"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/effect/journal.rs"
@@ -242,8 +301,28 @@ path = "crates/goodfetch-engine/src/lowest_minor.rs"
 how = "holds no value: the lowest-minor marker"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/ops.rs"
+how = "holds no value: `writable` probes run-folder writability with an empty `NamedTempFile::new_in` and writes no bytes"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/pinned_download.rs"
 how = "holds no value: a pinned download's bytes"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_add.rs"
+how = "holds no value: `write_lockfile` writes the Plugin lockfile pins (names, origins, digests) via `durable::replace`, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_index.rs"
+how = "holds no value: `persist` writes the signed Plugin index bundle and last-seen version marker via `durable::replace`, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_manage.rs"
+how = "holds no value: updates the Plugin lockfile via `durable::replace` after removing a Plugin pin, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_setup.rs"
+how = "holds no value: `write_atomic` writes verified first-party Plugin release artifacts via `NamedTempFile::new_in`, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/politeness.rs"
@@ -264,6 +343,18 @@ how = "holds no value: the robots.txt files sites published, read for a Run's ow
 [[writer]]
 path = "crates/goodfetch-engine/src/run_files.rs"
 how = "holds no value: the program's own files, content-addressed"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_files/carry.rs"
+how = "holds no value: unpacks content-addressed kept files from Checkpoint `run_file_chunks` via `tempfile::Builder::tempfile_in` (the program's own kept files, verified by SHA-256)"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_files/save.rs"
+how = "holds no value: saves a Run's own kept file or already-masked trace/export bytes to a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_files/store.rs"
+how = "holds no value: `stage_in` stages a Run's own kept files, exports, and already-masked trace ZIP snapshots via `tempfile::Builder::tempfile_in` before content-addressed rename"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_index.rs"
@@ -314,6 +405,14 @@ path = "crates/goodfetch-engine/src/secrets.rs"
 how = "holds no value: the empty lock file an engine holds while it makes its own key"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/secrets/secretfile.rs"
+how = "holds no value: `publish` writes only `age`-encrypted X25519 ciphertext (`name.age`, mode `0600`) via `NamedTempFile::new_in`, never plaintext Secret values"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/settings.rs"
+how = "holds no value: writes `operator-policy.toml` and `configuration.toml` via `durable::replace`, holding settings and Secret references, never resolved Secret values"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/settings_editor.rs"
 how = "holds no value: the Operator policy's lock file, opened empty and only locked; the settings files themselves are written through `durable::replace`, holding a person's values and Secret references, never a Secret's value"
 
@@ -324,6 +423,10 @@ how = "holds no value: each store's `format` table, its format's name and versio
 [[writer]]
 path = "crates/goodfetch-engine/src/transport.rs"
 how = "masked: the Attached engine's stdout carries only the lines `rpc` masked"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/upgrade.rs"
+how = "masked: `copy` copies existing per-major data files into the new major's folder via `fs::copy`; every copied run file or store was masked when originally written"
 
 [[writer]]
 path = "crates/goodfetch-notification/src/ledger.rs"
@@ -368,6 +471,10 @@ how = "holds no value: the store's identity and each Schedule's target, trigger,
 [[writer]]
 path = "crates/goodfetch-engine/src/group/peering/handoff.rs"
 how = "holds no value: Checkpoint file bytes already masked and written by the Run's own checkpoint writer, streamed verbatim over mTLS for handoff"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/group/peering/limits.rs"
+how = "holds no value: `write_token_file` writes the Group member's local redirect bearer token (mode `0600`) via `durable::replace`, never a Run's resolved Secret value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/store.rs"

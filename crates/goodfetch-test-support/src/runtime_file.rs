@@ -7,10 +7,6 @@
 //! `goodfetch-test-client`'s tests read a Daemon's own runtime file
 //! (`goodfetch-protocol`'s `DaemonRuntimeFile`) as this one, and its lock's
 //! and socket's names as the Daemon's, to keep the two from drifting.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support writes and reads the runtime file outside any async worker (ADR 0062)"
-)]
 
 use std::fmt;
 use std::fs::OpenOptions;

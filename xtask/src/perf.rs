@@ -506,10 +506,6 @@ fn record_checkpoint(
         let bytes = std::fs::read(environment.path(&path))?;
         let parsed = figures::parse(&bytes)?;
         for recorded in parsed.figures {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "benchmark metric values fit comfortably within f64 precision for drift scanning"
-            )]
             metrics.insert(recorded.id(), recorded.value as f64);
         }
     }

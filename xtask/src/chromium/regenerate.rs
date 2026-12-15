@@ -123,10 +123,6 @@ impl Counts {
     }
 
     /// The failed and flaky verdicts, in percent of the meaningful ones.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "verdict counts stay far below 2^52"
-    )]
     fn rate(self) -> f64 {
         (self.failed + self.flaky) as f64 * 100.0 / self.meaningful() as f64
     }

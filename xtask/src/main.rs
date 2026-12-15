@@ -11,6 +11,11 @@
 //! Size: single CLI entry point listing every `xtask` subcommand and delegating
 //! all behavior to dedicated per-command modules.
 
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "xtask counters, timings, and byte sizes are small telemetry integers well below 2^52"
+)]
+
 mod acceptance;
 mod advisories;
 mod affected;
@@ -279,6 +284,10 @@ enum Command {
         #[command(subcommand)]
         command: deploy_templates::Command,
     },
+    /// Fails on any production file carrying an unratcheted blanket
+    /// `#![allow|expect(clippy::disallowed_methods)]` waiver or any stale
+    /// ratchet entry (`OD-02` / `OD-03` / `OD-11`).
+    DisallowedMethods,
     /// The docs code samples (ADRs 0068 and 0097): `extract` writes each
     /// sample of each Product's rendering of the docs pages, and of each
     /// package's README, under `target/docs-samples/`, with a manifest, and
@@ -311,7 +320,8 @@ enum Command {
         command: existing_code::Command,
     },
     /// Fails on any production `.expect("...")` string literal under `crates/`
-    /// that does not start with `"invariant: "` (STYLE.md).
+    /// that does not start with `"invariant: "` (STYLE.md), and also runs the
+    /// production SQLite / `RunState` `Result` drop check (`CD-04`).
     ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and
@@ -543,6 +553,10 @@ enum Command {
         #[command(subcommand)]
         command: soak::Command,
     },
+    /// Fails on bare `let _ =` discarding the `Result` of `rusqlite`
+    /// `execute`/`execute_batch`/`commit`/`transaction` or `run.state().write`
+    /// calls in production Rust code (CD-04).
+    SqliteResultDrops,
     /// Fails on a Product's executable built for a static musl target that is
     /// no static-PIE with packed relative relocations (ADR 0024).
     StaticPie {
@@ -921,6 +935,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
             Ok(check::report(&dependency_direction::check(cargo, root)?))
         }
         Command::DeployTemplates { command } => deploy_templates::run(command, root),
+        Command::DisallowedMethods => Ok(check::report(
+            &expect_invariant::disallowed_methods::check(root)?,
+        )),
         Command::DocsSamples { command } => docs_samples::run(&command, environment),
         Command::DocsSite { command } => docs_site::run(&command, environment),
         Command::Egress { command } => egress::run(command, environment),
@@ -979,6 +996,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Runtimes { command } => runtimes::run(command.as_ref(), root),
         Command::Size { mode } => size::run(&mode, environment),
         Command::Soak { command } => soak::run(&command, environment),
+        Command::SqliteResultDrops => Ok(check::report(
+            &expect_invariant::sqlite_result_drops::check(root)?,
+        )),
         Command::StaticPie { target, files } => {
             Ok(check::report(&static_pie::check(root, &files, &target)?))
         }

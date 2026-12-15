@@ -4,10 +4,6 @@
 //! refuses a `console.*` setting as any key it does not know, and the
 //! Daemon it starts publishes a runtime file that names its endpoint and no
 //! second listener.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads the runtime file outside any async worker (ADR 0062)"
-)]
 
 use std::collections::BTreeSet;
 use std::path::Path;

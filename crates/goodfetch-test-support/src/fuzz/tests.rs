@@ -1,8 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "these tests build their target folders outside any async worker"
-)]
-
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;

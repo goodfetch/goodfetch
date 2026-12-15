@@ -61,6 +61,7 @@ web-bot-auth.workspace = true
 webpki-roots.workspace = true
 # Builds its runtimes (ADR 0081).
 goodfetch-runtime.workspace = true
+goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]

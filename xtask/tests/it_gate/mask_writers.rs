@@ -194,6 +194,90 @@ async fn run(path: &std::path::Path) {
 }
 
 #[test]
+fn a_durable_replace_fs_copy_or_tempfile_writer_fails_when_unlisted() {
+    let cases = [
+        (
+            "crates/goodfetch-engine/src/body_case.rs",
+            "fn save(p: &Path, b: &[u8]) { crate::durable::replace(p, b).unwrap(); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/copy_case.rs",
+            "fn dup(a: &Path, b: &Path) { std::fs::copy(a, b).unwrap(); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/named_temp_case.rs",
+            "fn stage(d: &Path) { let _ = tempfile::NamedTempFile::new_in(d); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/builder_file_case.rs",
+            "fn stage(d: &Path) { let _ = tempfile::Builder::new().prefix(\".p\").tempfile_in(d); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/create_hidden_case.rs",
+            "fn save(d: &Path) { let _ = tempfile::Builder::new().make_in(d, create_hidden); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/aliased_copy_case.rs",
+            "use std::fs::copy as c;\nfn dup(a: &Path, b: &Path) { let _ = c(a, b); }\n",
+        ),
+        (
+            "crates/goodfetch-engine/src/tempfile_free_case.rs",
+            "fn tmp() { let _ = tempfile::tempfile(); }\n",
+        ),
+    ];
+    let workspace = workspace("writer = []\n", &cases);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/aliased_copy_case.rs",
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/body_case.rs"
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/builder_file_case.rs",
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/copy_case.rs"
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/create_hidden_case.rs",
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/named_temp_case.rs",
+            ),
+            finding(
+                "mask-writer-unlisted",
+                "crates/goodfetch-engine/src/tempfile_free_case.rs",
+            ),
+        ]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_tempfile_builder_tempdir_is_ignored() {
+    let source =
+        "fn mk(d: &Path) { let _ = tempfile::Builder::new().prefix(\"tmp-\").tempdir_in(d); }\n";
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
 fn a_writer_name_as_string_literal_inside_macro_is_ignored() {
     let source = "fn msg() -> String {\n    format!(\"use std::fs::write or File::options\")\n}\n";
     let workspace = workspace("writer = []\n", &[(WRITER, source)]);

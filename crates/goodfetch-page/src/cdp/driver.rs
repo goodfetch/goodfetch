@@ -74,7 +74,6 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
-use goodfetch_engine::sync::{AtomicU64, Ordering};
 use goodfetch_engine::tasks::{self, TaskOwner, TaskStarter};
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::BrowserExit;
@@ -84,7 +83,7 @@ use goodfetch_protocol::settings::{
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex};
+use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex, Ordering, StaticAtomicU64};
 
 pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
@@ -117,7 +116,7 @@ use identity::{Emulated, Identity};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BrowserId(u64);
 
-static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BROWSER_ID: StaticAtomicU64 = StaticAtomicU64::new(1);
 
 impl BrowserId {
     fn next() -> Self {

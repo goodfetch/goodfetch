@@ -2,10 +2,6 @@
 //! (ADRs 0081, 0095 and 0099): the paths a file re-exports, the Rust files
 //! of a folder, the public types with a lifetime parameter and the public
 //! methods of a type. Collie's and Foxhound's crates each check their own.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the checks read the crates' sources on the test's own thread, never an async worker"
-)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

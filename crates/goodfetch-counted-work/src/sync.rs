@@ -1,18 +1,13 @@
-//! The one atomic of this crate (ADR 0060), the one place `disallowed-types`
-//! lets it be named. Under `goodfetch_loom` this module would map it to loom;
-//! a count is a relaxed `fetch_add` nothing synchronizes on, which orders
-//! nothing for loom to explore, so no loom test reaches it and the crate takes
-//! no dependency on loom (agent decision of #1840, ADR 0140's notes).
-#![expect(
-    clippy::disallowed_types,
-    reason = "the crate's sync module, the one place its atomic is named (ADR 0060)"
-)]
+//! The one atomic of this crate (ADR 0060), delegated to [`goodfetch_sync`].
+//! A count is a relaxed `fetch_add` nothing synchronizes on, so it stays a
+//! `StaticAtomicU64` even under `goodfetch_loom` (agent decision of #1840,
+//! ADR 0140's notes).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use goodfetch_sync::{Ordering, StaticAtomicU64};
 
 /// A count one thread may add to while another reads.
 #[derive(Debug, Default)]
-pub(crate) struct Count(AtomicU64);
+pub(crate) struct Count(StaticAtomicU64);
 
 impl Count {
     /// Adds one.

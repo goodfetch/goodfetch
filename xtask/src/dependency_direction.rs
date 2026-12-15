@@ -31,6 +31,9 @@
 //! - `goodfetch-runtime` depends on no Goodfetch crate: every crate that
 //!   builds a Tokio runtime takes it, the test helpers and the Proving ground
 //!   included (ADR 0081).
+//! - `goodfetch-sync` depends on no Goodfetch crate: every crate that needs
+//!   interrupted-state locks or atomics takes it, the confinement helpers, the
+//!   test helpers and the Proving ground included (ADRs 0060 and 0148).
 //!
 //! Beside them, a rule the manifests cannot hold: outside `crates/foxhound/`,
 //! only `goodfetch-protocol`, `xtask`, and `goodfetch-bench` name the
@@ -40,7 +43,8 @@
 //! `goodfetch-workspace-hack` (build side, in `[dependencies]`) and
 //! `goodfetch-dev-workspace-hack` (code side, in `[dev-dependencies]` only,
 //! never in `goodfetch-protocol`), which every non-excluded member takes
-//! (ADR 0094), hold no code, and `goodfetch-runtime` builds a runtime and
+//! (ADR 0094), hold no code, `goodfetch-runtime` builds a runtime and nothing
+//! else, and `goodfetch-sync` provides interrupted-state locks and atomics and
 //! nothing else, so no other rule counts any of them as a Goodfetch crate.
 //!
 //! The workspace-wide direction of ADR 0087 is cargo-deny's (`deny.toml`).
@@ -81,6 +85,7 @@ const WORKSPACE_HACK: &str = "goodfetch-workspace-hack";
 const DEV_WORKSPACE_HACK: &str = "goodfetch-dev-workspace-hack";
 const MCP_FIXTURE_SERVER: &str = "goodfetch-mcp-fixture-server";
 const RUNTIME: &str = "goodfetch-runtime";
+const SYNC: &str = "goodfetch-sync";
 const XTASK: &str = "xtask";
 /// The standalone cross-platform benchmarking harness crate (ADR 0087 amendment, 2026-11-30).
 const BENCH: &str = "goodfetch-bench";
@@ -315,11 +320,13 @@ fn names_any(stream: TokenStream, names: &BTreeSet<String>) -> bool {
     })
 }
 
-/// The crates that take no Goodfetch crate, `goodfetch-runtime` and
-/// `goodfetch-test-support`: `member` is the first one `package` takes.
+/// The crates that take no Goodfetch crate, `goodfetch-runtime`,
+/// `goodfetch-sync` and `goodfetch-test-support`: `member` is the first one
+/// `package` takes.
 fn takes_none(package: &Package, member: Option<&Dependency>, findings: &mut Vec<Finding>) {
     let code = match package.name.as_str() {
         RUNTIME => "runtime-depends-on-goodfetch",
+        SYNC => "sync-depends-on-goodfetch",
         TEST_SUPPORT => "test-support-depends-on-goodfetch",
         _ => return,
     };
@@ -413,11 +420,12 @@ fn is_proving_ground(package: &Package, root: &Path) -> bool {
 }
 
 /// Whether `dependency` names a workspace member counted by dependency-direction
-/// rules: neither workspace-hack crate nor `goodfetch-runtime` counts.
+/// rules: neither workspace-hack crate, `goodfetch-runtime`, nor
+/// `goodfetch-sync` counts.
 fn is_counted_member(dependency: &Dependency, packages: &[Package]) -> bool {
     !matches!(
         dependency.name.as_str(),
-        WORKSPACE_HACK | DEV_WORKSPACE_HACK | RUNTIME
+        WORKSPACE_HACK | DEV_WORKSPACE_HACK | RUNTIME | SYNC
     ) && packages
         .iter()
         .any(|package| package.name == dependency.name)

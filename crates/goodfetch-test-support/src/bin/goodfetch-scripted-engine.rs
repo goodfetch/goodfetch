@@ -283,10 +283,6 @@ struct Daemon {
 impl Daemon {
     /// Listens, writes the runtime file and prints the line saying a Client
     /// can find it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ADR 0140: a file opened on no counted row yet; the Shared paths audit moves it onto its counted function"
-    )]
     fn publish(home: &Path, arguments: &Arguments, ready: Ready) -> Result<Self, Failure> {
         let runtime_file = RuntimeFile::path(home, &arguments.product_version);
         let folder = runtime_file
@@ -981,12 +977,7 @@ fn record_environment(path: &Path) -> Result<(), Failure> {
 }
 
 fn create(path: &Path) -> Result<File, Failure> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the Scripted engine is synchronous and starts no async worker to block (ADR 0069)"
-    )]
-    let file = File::create(path);
-    file.map_err(|error| {
+    File::create(path).map_err(|error| {
         format!(
             "record_failed: {} cannot be written: {error}",
             path.display()
@@ -996,21 +987,12 @@ fn create(path: &Path) -> Result<File, Failure> {
 }
 
 fn create_folder(folder: &Path) -> Result<(), Failure> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the Scripted engine is synchronous and starts no async worker to block (ADR 0069)"
-    )]
-    let made = std::fs::create_dir_all(folder);
-    Ok(made?)
+    std::fs::create_dir_all(folder)?;
+    Ok(())
 }
 
 fn remove(path: &Path) -> Result<(), Failure> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the Scripted engine is synchronous and starts no async worker to block (ADR 0069)"
-    )]
-    let removed = std::fs::remove_file(path);
-    match removed {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }

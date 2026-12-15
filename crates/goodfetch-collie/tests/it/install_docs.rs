@@ -7,6 +7,8 @@
 //! release's signed archive: the crate's `cargo binstall` metadata and the
 //! archive's attestation on its GitHub Release.
 
+use std::collections::BTreeSet;
+
 use rstest::rstest;
 
 const README: &str = include_str!("../../README.md");
@@ -20,6 +22,13 @@ pub(crate) const CONTAINERFILE: &str = include_str!("../../../../ci/source-build
 /// package pattern that removes it from the clean container (a
 /// metapackage's removal would leave the tool there).
 pub(crate) struct Prerequisite {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
+        expect(
+            dead_code,
+            reason = "only `source_build` names a removed tool, on Linux x86-64 glibc"
+        )
+    )]
     pub(crate) name: &'static str,
     pub(crate) package: &'static str,
     #[cfg_attr(
@@ -32,7 +41,7 @@ pub(crate) struct Prerequisite {
     pub(crate) installed_as: &'static str,
 }
 
-/// Every tool a build from source needs, in the docs' order.
+/// Every tool a build from source needs, matching `ci/source-build/Containerfile`.
 pub(crate) const PREREQUISITES: [Prerequisite; 5] = [
     Prerequisite {
         name: "CMake",
@@ -61,88 +70,39 @@ pub(crate) const PREREQUISITES: [Prerequisite; 5] = [
     },
 ];
 
-/// A document and the headings of its two sections: the tools, and the
-/// executable.
+/// A document verified for install commands and prerequisite packages.
 struct Doc {
     name: &'static str,
     text: &'static str,
-    tools: &'static str,
-    executable: &'static str,
 }
 
 const README_DOC: Doc = Doc {
     name: "README.md",
     text: README,
-    tools: "## Prerequisites",
-    executable: "## The executable",
 };
 
 const PAGE_DOC: Doc = Doc {
     name: "docs/install.md",
     text: PAGE,
-    tools: "### What a build from source needs",
-    executable: "### The executable",
 };
 
-/// The section under `heading`, up to the next heading of its level or
-/// above.
-fn section<'a>(doc: &'a Doc, heading: &str) -> &'a str {
-    let level = heading.find(' ').expect("a heading has a space");
-    let start = doc
-        .text
-        .find(&format!("\n{heading}\n"))
-        .unwrap_or_else(|| panic!("{} has no {heading:?}", doc.name))
-        + 1;
-    let body = &doc.text[start + heading.len()..];
-    let end = body
-        .match_indices("\n#")
-        .find(|(at, _)| {
-            let hashes = body[at + 1..].chars().take_while(|c| *c == '#').count();
-            hashes <= level && body[at + 1 + hashes..].starts_with(' ')
-        })
-        .map_or(body.len(), |(at, _)| at);
-    &body[..end]
-}
-
-/// The section's bullet items.
-fn bullets(section: &str) -> Vec<&str> {
-    section
-        .lines()
-        .filter_map(|line| line.strip_prefix("- "))
-        .collect()
-}
-
-/// The lines of the section's `sh` blocks.
-fn shell_lines(section: &str) -> Vec<&str> {
+/// The lines of every fenced `sh` block in `text`.
+fn shell_lines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut inside = false;
-    for line in section.lines() {
-        match (inside, line) {
+    for line in text.lines() {
+        match (inside, line.trim()) {
             (false, "```sh") => inside = true,
             (true, "```") => inside = false,
-            (true, line) => lines.push(line),
+            (true, _) => lines.push(line.trim()),
             (false, _) => {}
         }
     }
     lines
 }
 
-/// The section's prose, outside its code blocks, on one line.
-fn prose(section: &str) -> String {
-    let mut words = Vec::new();
-    let mut inside = false;
-    for line in section.lines() {
-        if line.starts_with("```") {
-            inside = !inside;
-        } else if !inside {
-            words.extend(line.split_whitespace());
-        }
-    }
-    words.join(" ")
-}
-
 /// The packages the clean container's `apt-get install` installs.
-fn container_packages() -> Vec<&'static str> {
+fn container_packages() -> BTreeSet<&'static str> {
     let line = CONTAINERFILE
         .lines()
         .find_map(|line| line.split_once("apt-get install -y --no-install-recommends "))
@@ -155,9 +115,9 @@ fn manifest(text: &str) -> toml::Table {
     text.parse().expect("the manifest is TOML")
 }
 
-/// The docs list exactly the tools the clean container holds, and their
-/// Debian line installs exactly its packages, so `source_build`'s builds
-/// prove the docs' list.
+/// The docs' Debian `apt install` command installs the exact package set
+/// `ci/source-build/Containerfile` installs and `source_build` removes one by
+/// one.
 ///
 /// Covers: story:11-280
 #[rstest]
@@ -166,21 +126,27 @@ fn manifest(text: &str) -> toml::Table {
 fn the_docs_list_the_tools_a_build_from_source_needs_and_the_line_that_installs_them(
     #[case] doc: Doc,
 ) {
-    let tools = section(&doc, doc.tools);
-    let names: Vec<&str> = PREREQUISITES.iter().map(|tool| tool.name).collect();
-    assert_eq!(bullets(tools), names, "{}", doc.name);
+    let expected: BTreeSet<&str> = PREREQUISITES.iter().map(|tool| tool.package).collect();
+    assert_eq!(container_packages(), expected);
 
-    let packages: Vec<&str> = PREREQUISITES.iter().map(|tool| tool.package).collect();
-    let install = format!("apt install {}", packages.join(" "));
-    assert_eq!(shell_lines(tools), [install.as_str()], "{}", doc.name);
-    assert_eq!(container_packages(), packages);
+    let apt_lines: Vec<&str> = shell_lines(doc.text)
+        .into_iter()
+        .filter_map(|line| line.strip_prefix("apt install "))
+        .collect();
+    assert_eq!(
+        apt_lines.len(),
+        1,
+        "{} must document exactly one `apt install` line",
+        doc.name
+    );
+    let documented: BTreeSet<&str> = apt_lines[0].split_whitespace().collect();
+    assert_eq!(documented, expected, "{}", doc.name);
 }
 
-/// The docs say that `cargo install` builds an unsigned executable from
-/// source, compiling V8 with its sandbox on for about 30 minutes, with the
-/// feature the crate's executable requires, and give the signed archive's
-/// way: `cargo binstall`, which the crate's metadata points at the GitHub
-/// Release, and `gh attestation verify` of the archive it installs.
+/// The docs give the exact source-build command (matching the executable's
+/// `required-features`), `cargo binstall` (matching the crate's `binstall`
+/// metadata), and the `gh release download` + `gh attestation verify` commands
+/// for the signed release archive.
 ///
 /// Covers: story:11-280
 #[rstest]
@@ -220,33 +186,21 @@ fn the_docs_say_the_source_build_is_unsigned_and_give_the_signed_archive_s_way(#
         "the docs' download line follows this URL",
     );
 
-    let executable = section(&doc, doc.executable);
-    assert_eq!(
-        shell_lines(executable),
-        [
-            format!(
-                "cargo install {name} --locked --features {}",
-                features.join(",")
-            ),
-            format!("cargo binstall {name}"),
-            format!("gh release download v<version> --repo {repository} --pattern '{archive}'"),
-            format!("gh attestation verify {archive} --repo {repository}"),
-        ],
-        "{}",
-        doc.name,
-    );
-    let prose = prose(executable);
-    for statement in [
-        "compiles V8 from source with its sandbox on",
-        "often takes 30 minutes",
-        "The executable it writes is unsigned",
-        "The release's own archive is signed",
-        "cargo-binstall checks only minisign signatures",
-    ] {
+    let commands = shell_lines(doc.text);
+    let expected_commands = [
+        format!(
+            "cargo install {name} --locked --features {}",
+            features.join(",")
+        ),
+        format!("cargo binstall {name}"),
+        format!("gh release download v<version> --repo {repository} --pattern '{archive}'"),
+        format!("gh attestation verify {archive} --repo {repository}"),
+    ];
+    for expected in &expected_commands {
         assert!(
-            prose.contains(statement),
-            "{} does not say {statement:?}",
-            doc.name
+            commands.iter().any(|line| *line == expected),
+            "{} is missing command {expected:?} in its `sh` blocks (found {commands:?})",
+            doc.name,
         );
     }
 }

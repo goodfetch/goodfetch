@@ -8,8 +8,11 @@ imported with the plugin: a test of a LangChain tool imports it.
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any, override
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from typing import Any, Literal, Protocol, TypeVar, override
 
+import anyio
+from anyio.abc import ByteStream
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -19,6 +22,44 @@ from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
+
+from .play_script import Finished, play_script
+
+Dispatch = Literal["invoke", "ainvoke", "offload"]
+_Client = TypeVar("_Client")
+_Input = TypeVar("_Input", contravariant=True)
+_Output = TypeVar("_Output", covariant=True)
+
+
+def invoke_scripted(
+    script: str,
+    dispatch: Dispatch,
+    connect: Callable[[ByteStream], AbstractContextManager[_Client]],
+    async_connect: Callable[[ByteStream], AbstractAsyncContextManager[_Client]],
+    build: Callable[[_Client], Runnable[_Input, _Output]],
+    inputs: _Input,
+) -> _Output:
+    """Run a LangChain agent or string-input tool over a complete SDK script.
+
+    LangGraph needs asyncio. Its asynchronous invocation can use either an
+    async SDK connection or a synchronous one offloaded by the adapter.
+    """
+    played = play_script(script)
+
+    async def invoke_async() -> _Output:
+        async with async_connect(played.transport) as client:
+            return await build(client).ainvoke(inputs)
+
+    try:
+        if dispatch == "ainvoke":
+            return anyio.run(invoke_async)
+        with connect(played.transport) as client:
+            runnable = build(client)
+            if dispatch == "offload":
+                return anyio.run(runnable.ainvoke, inputs)
+            return runnable.invoke(inputs)
+    finally:
+        assert played.done() == Finished()
 
 
 class UnboundToolCalled(Exception):
@@ -48,6 +89,15 @@ class BindToolsChatModel(GenericFakeChatModel):
     """
 
     _bound_tools: tuple[str, ...] = PrivateAttr(default=())
+
+    @classmethod
+    def for_tool_call(cls, name: str, args: dict[str, Any]) -> "BindToolsChatModel":
+        """Script one call followed by the turn that ends the agent loop."""
+        call = AIMessage(
+            content="",
+            tool_calls=[{"id": name, "name": name, "args": args}],
+        )
+        return cls(messages=iter([call, AIMessage(content="done")]))
 
     @override
     def bind_tools(
@@ -92,3 +142,14 @@ class BindToolsChatModel(GenericFakeChatModel):
             if unbound:
                 raise UnboundToolCalled(unbound, self._bound_tools)
         return result
+
+
+class AgentFactory(Protocol[_Input, _Output]):
+    """The one LangChain overload used here, without its optional checkpointer."""
+
+    @staticmethod
+    def create_agent(
+        model: BindToolsChatModel, tools: list[BaseTool], *, context_schema: type[None]
+    ) -> Runnable[_Input, _Output]:
+        """Bind the model's tool into the framework's own loop."""
+        ...

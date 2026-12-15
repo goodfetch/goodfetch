@@ -71,8 +71,7 @@ pub(super) fn read<'a>(
         return refuse(&format!("its result's `{property}` is required"));
     }
     let mut opened = layer
-        .operations
-        .iter()
+        .operations()
         .filter(|held| {
             held.kind == Kind::Opener
                 && held

@@ -21,9 +21,12 @@
 #   typescript  Vitest and Playwright, `--shard <k>/<n>`, on each Node line
 #               host-tools recorded; the Bun and Deno 2 of the cell's set of
 #               ci/runtimes.toml are on PATH for the SDK smoke scripts Vitest
-#               spawns (ADR 0069);
+#               spawns on the primary Node line only
+#               (`GOODFETCH_SMOKE_PRIMARY_NODE=1` on the first line, `0` on
+#               secondary lines so Bun and Deno run once per cell, ADR 0069);
 #   python      pytest on each CPython host-tools recorded, split across
-#               processes by pytest-xdist;
+#               processes by pytest-xdist, with `PYTHON_GIL=0` on free-threaded
+#               (`*t`) builds (ADR 0069);
 #   lazyfs      on linux-x64-gnu, the LazyFS power cuts (ADR 0060): the
 #               archive's `lazyfs::` tests, which nextest's profiles leave
 #               out of `rust`, on the LazyFS ci/host/lazyfs.sh built;
@@ -292,16 +295,21 @@ case "$part" in
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed)"
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
+    primary_node=1
     for entry in ${GOODFETCH_NODE_LINES:?host-tools sets GOODFETCH_NODE_LINES}; do
       line=${entry%%=*}
       folder=${entry#*=}
       echo "Node $line ($folder)"
-      PATH="$folder:$PATH" pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
+      # Run Bun and Deno smoke scripts on the primary Node line only so each
+      # Release cell executes them once instead of once per Node line (ADR 0069).
+      PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
+        pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
         --outputFile.junit="target/junit/vitest-node$line.xml" \
         ${skip_vitest[@]+"${skip_vitest[@]}"} || status=$?
       PATH="$folder:$PATH" PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
         pnpm exec playwright test --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
         ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+      primary_node=0
     done
     exit "$status"
     ;;
@@ -315,11 +323,13 @@ case "$part" in
       echo "CPython $python"
       # pytest exits 5 when it collects no test, as before any Python test exists.
       code=0
-      # A free-threaded line leaves out LangChain, as ci/host/fetch.sh
-      # installed it (issue 3738).
-      groups=()
-      case "$python" in *t) groups=(--no-group langchain) ;; esac
-      uv run --frozen --python "$python" ${groups[@]+"${groups[@]}"} pytest -n auto "${pytest_order[@]}" \
+      # A free-threaded line runs with PYTHON_GIL=0 (ADR 0069) and leaves out
+      # LangChain, as ci/host/fetch.sh installed it (issue 3738).
+      run_cmd=(uv run --frozen --python "$python")
+      case "$python" in
+        *t) run_cmd=(env PYTHON_GIL=0 "${run_cmd[@]}" --no-group langchain) ;;
+      esac
+      "${run_cmd[@]}" pytest -n auto "${pytest_order[@]}" \
         --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done

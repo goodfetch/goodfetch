@@ -339,6 +339,99 @@ pub(crate) fn foxhound_hello() -> goodfetch_protocol::connection::HelloParams {
     }
 }
 
+fn dropped_handler_details(
+    kind: &'static str,
+    method: &str,
+    params: &Value,
+    expected_code: &str,
+) -> Value {
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use goodfetch_protocol::jsonrpc::{ErrorResponse, RequestId};
+
+    let (network, mut lines, mut writer) = scripted_network();
+    goodfetch_test_support::runtime().block_on(async {
+        let mut hello = foxhound_hello();
+        hello
+            .handlers
+            .insert(kind.to_owned(), ["mine".to_owned()].into());
+        let open = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &network,
+            &Endpoint::InMemory,
+            hello,
+        );
+        let greet = async {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            write_result(
+                &mut writer,
+                &request["id"],
+                &json!({
+                    "protocol_version": "0.1", "product": "foxhound",
+                    "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                }),
+            )
+            .await;
+        };
+        let (opened, ()) = tokio::join!(open, greet);
+        let (connection, _) = opened.unwrap();
+        crate::foxhound::register_handler_kinds(&connection);
+        let mut stream = connection.named_handler_requests(kind, "mine").unwrap();
+        write_json(
+            &mut writer,
+            &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
+        )
+        .await;
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            drop(stream.next().await.unwrap().unwrap());
+            lines.next_line().await.unwrap().unwrap()
+        })
+        .await
+        .expect("the SDK answers a dropped call");
+        let reply: ErrorResponse = serde_json::from_str(&line).unwrap();
+        drop(writer);
+        drop(lines);
+        connection.close().await.unwrap();
+        assert_eq!(reply.id, Some(RequestId::Number(7)));
+        assert_eq!(reply.error.code, -32006);
+        assert_eq!(reply.error.data.code, expected_code);
+        assert!(reply.error.data.retryable);
+        Value::Object(reply.error.data.details)
+    })
+}
+
+/// Covers: `error:fetch_backend_unavailable`
+#[test]
+fn a_dropped_fetch_request_names_the_backend() {
+    use goodfetch_protocol::foxhound::fetch::FetchBackendUnavailableDetails;
+
+    let details = dropped_handler_details(
+        "fetch",
+        "fetch.request",
+        &json!({ "handler": "mine", "method": "GET", "url": "https://shop.test/" }),
+        "fetch_backend_unavailable",
+    );
+    let details: FetchBackendUnavailableDetails = serde_json::from_value(details).unwrap();
+    assert_eq!(details.backend, "mine");
+}
+
+/// Covers: `error:sink_unavailable`
+#[test]
+fn a_dropped_sink_call_names_the_sink() {
+    use goodfetch_protocol::foxhound::sink::SinkUnavailableDetails;
+
+    let details = dropped_handler_details(
+        "sink",
+        "sink.finish",
+        &json!({ "handler": "mine", "run_id": "run-a", "run_epoch": 1 }),
+        "sink_unavailable",
+    );
+    let details: SinkUnavailableDetails = serde_json::from_value(details).unwrap();
+    assert_eq!(details.sink, "mine");
+}
+
 pub(crate) fn assert_attempt_new_pages(seen: &[(String, Value)], expected: &[(&str, u64)]) {
     let mut session_attempts: Vec<(String, u64)> = Vec::new();
     let mut run_new_pages = 0_usize;

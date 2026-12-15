@@ -30,6 +30,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result};
 
+use super::super::Method;
 use super::super::handles::{Handle, Listened, Listener, Opens};
 use super::super::layer::Stability;
 use super::super::naming;
@@ -45,6 +46,8 @@ const PUBLISHED_ERRORS: &str = "# Errors\n\nIts stream hands `closed` when its h
 
 /// A handle's listener, resolved against the protocol crate.
 pub(super) struct ListenerModel {
+    /// The handle whose inherent listener lives alongside its markers.
+    handle: String,
     /// The trait of its events' markers, such as `PageEvent`.
     trait_name: String,
     /// The operation, such as `page.on`.
@@ -63,12 +66,10 @@ pub(super) struct ListenerModel {
     stability: Stability,
     warning: Option<String>,
     markers: Vec<Marker>,
-    /// The handle's type, such as `Session`, when the engine publishes its
-    /// events on its event stream.
-    published: Option<String>,
-    /// The handle's type, such as `Page`, when one of its events opens a
-    /// value whose own events its call carries.
-    opening: Option<String>,
+    /// Whether the engine publishes events on its event stream.
+    published: bool,
+    /// Whether an event opens a value with its own events.
+    opening: bool,
 }
 
 /// The marker of one event.
@@ -140,15 +141,15 @@ impl ListenerModel {
     /// `handle`'s listener, if it has one.
     pub(super) fn new(index: &Index, handle: &Handle<'_>) -> Result<Option<Self>> {
         let (listener, published) = match (&handle.listener, &handle.published_listener) {
-            (Some(listener), _) => (listener, None),
-            (None, Some(listener)) => (listener, Some(type_name(handle.namespace)?)),
+            (Some(listener), _) => (listener, false),
+            (None, Some(listener)) => (listener, true),
             (None, None) => return Ok(None),
         };
         let operation = listener.operation;
         let owner = format!("operation `{}`", operation.name);
         let fields = index.fields(&operation.params.0)?;
         let markers = markers(index, handle.namespace, listener)?;
-        let (reads, errors) = if published.is_some() {
+        let (reads, errors) = if published {
             (
                 "In Rust, the marker type of `event`, from [`crate::events`], names the event read, and the stream answered, its call already sent, hands its events in order. It reads them from the Connection's own Subscription, which the first such stream sends before its call and the last one dropped cancels; an event it has not read holds one of the Subscription's credits. Dropping the stream cancels its call without blocking and without a warning.",
                 PUBLISHED_ERRORS,
@@ -165,8 +166,10 @@ impl ListenerModel {
             ""
         };
         let description = format!("{}\n\n{reads}{opened}", operation.description.trim());
+        let handle_type = type_name(handle.namespace)?;
         Ok(Some(Self {
-            trait_name: format!("{}Event", type_name(handle.namespace)?),
+            trait_name: format!("{handle_type}Event"),
+            handle: handle_type,
             method: operation.name.clone(),
             params: index.type_path(&operation.params.0)?,
             id_field: field(&fields, &handle.id.param, &owner)?.ident.clone(),
@@ -187,11 +190,7 @@ impl ListenerModel {
             ),
             markers,
             published,
-            opening: if listener.opens() {
-                Some(type_name(handle.namespace)?)
-            } else {
-                None
-            },
+            opening: listener.opens(),
         }))
     }
 
@@ -210,10 +209,14 @@ impl ListenerModel {
         text
     }
 
+    pub(super) fn declaration(&self) -> (&str, String) {
+        (&self.method, self.member(Twin::Async).declaration)
+    }
+
     /// The handle's `events` member in `twin`, which warns of the markers
     /// of the listener and of the event read, once per process (ADR 0030);
     /// the blocking twin calls the async one.
-    pub(super) fn member(&self, twin: Twin) -> String {
+    pub(super) fn member(&self, twin: Twin) -> Method {
         let trait_name = &self.trait_name;
         let sealed = format!("<E as crate::events::sealed::{trait_name}>");
         let blocking_sealed = format!("<E as crate::blocking::events::sealed::{trait_name}>");
@@ -229,12 +232,12 @@ impl ListenerModel {
                     "{} {{ {}: self.host.id().clone(), {}: {sealed}::EVENT }}",
                     self.params, self.id_field, self.event_field
                 );
-                let body = if self.published.is_some() {
+                let body = if self.published {
                     format!(
                         "{warning}let host = self.host.clone();\n        self.host.listen_published({:?}, {params}, {sealed}::NAME, {:?}, move |data| {sealed}::build(&host, data))",
                         self.method, self.id_field
                     )
-                } else if self.opening.is_some() {
+                } else if self.opening {
                     format!("{warning}{sealed}::listen(&self.host, {params})")
                 } else {
                     format!(
@@ -248,14 +251,14 @@ impl ListenerModel {
                     body,
                 )
             }
-            Twin::Blocking if self.published.is_some() => (
+            Twin::Blocking if self.published => (
                 format!("crate::blocking::events::{trait_name}"),
                 "crate::blocking::EventIter<E::BlockingData>".to_owned(),
                 format!(
                     "crate::blocking::EventIter::new(self.inner.events(event).map({blocking_sealed}::blocking), self.inner.host.runtime())"
                 ),
             ),
-            Twin::Blocking if self.opening.is_some() => (
+            Twin::Blocking if self.opening => (
                 format!("crate::blocking::events::{trait_name}"),
                 "crate::blocking::EventIter<E::BlockingData>".to_owned(),
                 format!(
@@ -272,10 +275,15 @@ impl ListenerModel {
             Twin::Async => "_event",
             Twin::Blocking => "event",
         };
-        format!(
-            "\n{}    pub fn events<E: {bound}>(&self, {event}: E) -> {returns} {{\n        {body}\n    }}\n",
+        let declaration = format!("pub fn events<E: {bound}>(&self, {event}: E) -> {returns}");
+        let source = format!(
+            "\n{}    {declaration} {{\n        {body}\n    }}\n",
             indent(&self.doc)
-        )
+        );
+        Method {
+            declaration,
+            source,
+        }
     }
 }
 
@@ -496,6 +504,12 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
     text.push_str("}\n");
     for listener in listeners {
         listener.write_public_trait(&mut text);
+        let _ = write!(
+            text,
+            "\nimpl super::handles::{} {{\n{}}}\n",
+            listener.handle,
+            listener.member(Twin::Async).source
+        );
     }
     text
 }
@@ -531,7 +545,7 @@ pub(super) fn blocking_module(listeners: &[ListenerModel]) -> String {
 
 impl ListenerModel {
     fn needs_blocking_wrapper(&self) -> bool {
-        self.published.is_some() || self.opening.is_some()
+        self.published || self.opening
     }
 
     fn write_sealed_trait(&self, text: &mut String) {
@@ -541,14 +555,14 @@ impl ListenerModel {
             "    /// What a `{trait_name}` names its event by.\n    pub trait {trait_name} {{\n        /// The value the call names it by.\n        const EVENT: {};\n        /// Its name in the engine's batches.\n        const NAME: &'static str;\n\n        /// Warns of its markers, once per process (ADR 0030).\n        fn warn() {{}}\n",
             self.event_type
         );
-        if self.published.is_some() {
+        if self.published {
             let _ = write!(
                 text,
                 "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// What a stream of `host`'s events hands of the event's\n        /// `data`.\n        ///\n        /// # Errors\n        ///\n        /// `internal` when `data` does not fit the event's payload.\n        fn build(\n            host: &crate::host::Host<{}>,\n            data: ::serde_json::Value,\n        ) -> Result<Self::Built, crate::Error>;\n",
                 self.id_type
             );
         }
-        if self.opening.is_some() {
+        if self.opening {
             let _ = write!(
                 text,
                 "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// The stream of what `host`'s call with `params`, sent now,\n        /// hands of the event.\n        fn listen(\n            host: &crate::host::Host<{}>,\n            params: {},\n        ) -> crate::EventStream<Self::Built>;\n",
@@ -560,12 +574,12 @@ impl ListenerModel {
 
     fn write_public_trait(&self, text: &mut String) {
         let trait_name = &self.trait_name;
-        let (sealed_bound, carries) = if self.published.is_some() {
+        let (sealed_bound, carries) = if self.published {
             (
                 format!("sealed::{trait_name}<Built = Self::Data>"),
                 "    /// What a stream hands of the event: the handle it tells of, or\n    /// its payload.\n    type Data: Send + 'static;\n",
             )
-        } else if self.opening.is_some() {
+        } else if self.opening {
             (
                 format!("sealed::{trait_name}<Built = Self::Data>"),
                 "    /// What a stream hands of the event: the value it opens, or its\n    /// payload.\n    type Data: Send + 'static;\n",
@@ -598,7 +612,7 @@ impl ListenerModel {
 
     fn write_blocking_sealed_trait(&self, text: &mut String) {
         let trait_name = &self.trait_name;
-        if self.published.is_some() {
+        if self.published {
             let _ = write!(
                 text,
                 "        /// Blocking twin conversion for a `{trait_name}`.\n        pub trait {trait_name}: crate::events::{trait_name} {{\n            /// What a blocking iterator hands of it.\n            type BlockingBuilt: Send + 'static;\n\n            /// The blocking twin of what a stream hands.\n            fn blocking(data: Self::Data) -> Self::BlockingBuilt;\n        }}\n"
@@ -628,7 +642,7 @@ impl ListenerModel {
         for marker in &self.markers {
             let name = &marker.name;
             let payload = &marker.payload;
-            if self.published.is_some() {
+            if self.published {
                 let (data, blocking_data, blocking) = match &marker.builds {
                     Some(built) => (
                         format!("crate::{}", built.type_name),
@@ -678,18 +692,19 @@ impl ListenerModel {
             "    const EVENT: {} = {}::{};\n    const NAME: &'static str = {:?};\n{warn}",
             self.event_type, self.event_type, marker.variant, marker.event
         );
-        if self.opening.is_some() {
+        if self.opening {
             text.push_str(&self.opening_impls(marker, &constants));
             return text;
         }
-        let Some(handle) = &self.published else {
+        if !self.published {
             let _ = write!(
                 text,
                 "\nimpl {trait_name} for {name} {{\n    type Data = {};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}}}\n",
                 marker.payload
             );
             return text;
-        };
+        }
+        let handle = &self.handle;
         let payload = &marker.payload;
         let id_type = &self.id_type;
         let (data, build) = match &marker.builds {

@@ -1,8 +1,8 @@
 //! Framing and correlation: one JSON-RPC message per line each way, each
 //! reply matched to its call by id (ADR 0038). One task on the Connection's
 //! runtime owns the calls, their deadlines and the input; a second writes
-//! the output, so a slow reader never holds the input up. Callers only
-//! exchange messages with them, so a call's future runs on any executor
+//! the output, so a slow reader never holds the input up. Callers reserve
+//! capacity and hand over encoded requests from any executor
 //! (ADR 0081). A streaming call, such as one whose engine sends a file in
 //! `$/chunk` notifications, is told its id once it is sent and hears the
 //! notifications that name that id, until its reply comes; the Connection
@@ -21,17 +21,18 @@
 //! Connection, it reaches the engine again by itself when the link drops,
 //! within `timeout.connect` (spec 606): it holds every call meanwhile,
 //! greets the new link with `hello` ahead of them, then sends again, by the
-//! same id, each call in flight that [`relink::again`] lets it, a stream
+//! same id, each call in flight that [`crate::relink::resend`] lets it, a stream
 //! after the last item read with the credits it still had; every other one
 //! fails with `connection_lost`, never sent again (ADR 0079).
-//!
-//! Size: JSON-RPC request correlation, call bounds, and reconnect state
-//! share one `Sender`/`correlate` loop.
 
+mod admission;
 mod again;
+mod in_flight;
 mod notification;
+#[cfg(test)]
+mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::io;
 use std::num::NonZeroU64;
@@ -50,23 +51,25 @@ use tokio::io::{
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tokio_util::time::DelayQueue;
 use tokio_util::time::delay_queue::Key;
 
 use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
-use crate::line;
 use crate::logging;
 use crate::opening_process::OpeningProcess;
 use crate::relink::Relinking;
 use crate::trace_context::{self, TraceContext, TraceContextSource};
 use crate::transport::{Exit, Link};
-use crate::write_queue::{self, QueuedLines, WriteQueue};
+use crate::write_queue::{self, Frame, QueuedLines, WriteQueue};
 
+use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
 use self::again::Again;
+use self::in_flight::InFlight;
 use self::notification::{cancelled, credited, encoded};
 
 /// How long a Connection whose engine ended it waits to hear how, before
@@ -126,6 +129,13 @@ pub(crate) struct Outgoing {
     pub(crate) streams_itself: bool,
 }
 
+impl Outgoing {
+    fn refuse(self, error: Error) -> CallId {
+        let _gone = self.reply.send(Err(error.in_call(&self.method)));
+        CallId::default()
+    }
+}
+
 /// How long a call may wait, from when the Connection takes it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Deadline {
@@ -163,41 +173,28 @@ pub(crate) enum Heard {
     },
 }
 
-/// A call's id, which the Connection notes as it takes the call, before
-/// sending it or queuing it, so that one who cannot wait to hear it can
-/// still cancel the call in order.
+/// A call can be cancelled as soon as it is admitted. A refused call
+/// has no id, and only explicit cancellation stops a call.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CallId(Arc<OnceLock<i64>>);
+pub(crate) struct CallId(Option<Ticket>);
 
 impl CallId {
-    /// Its id, once the Connection took the call.
     pub(crate) fn get(&self) -> Option<i64> {
-        self.0.get().copied()
+        self.0.map(|ticket| ticket.id)
     }
-}
-
-/// Where a call's id is noted once taken, the credits a streaming call is
-/// granted once sent, if any, and whether the engine cancels it once sent.
-struct Noted {
-    id: CallId,
-    credits: Option<u32>,
-    engine_cancels: bool,
 }
 
 /// What the Connection's correlating task acts on.
 enum Command {
-    /// Takes a call, notes its id where named, and sends it or queues it;
-    /// once sent, grants it the credits named, if any, with `$/credit`,
-    /// before anything sent after it.
-    Call(Outgoing, Option<Noted>),
-    /// Sends a notification, after its call when that call is queued.
-    Notify(Notification),
-    /// Cancels a call taken before it, once its id is noted: one queued is
-    /// never sent, and one sent and waiting for its reply gets `$/cancel`.
-    Cancel(CallId),
+    /// An admitted call and the deadline to arm when taken.
+    Call(Held, Option<Deadline>),
+    /// A notification, its call's id and the credits it grants, if any.
+    Notify(Frame, Option<i64>, Option<u32>),
+    /// A caller left after the correlator took its call.
+    Cancel(Ticket, Option<Frame>),
     /// Sends at most this many calls at once, as the engine's `hello`
     /// answered.
-    Cap(usize),
+    Cap(NonZeroU64),
     /// Reaches the engine again as the [`Relinking`] says whenever the
     /// link drops from now on, the engine instance `hello` answered
     /// publishing the events read until then.
@@ -253,9 +250,7 @@ impl Ended {
 /// The handle every call goes through: cheap to clone, `Send + Sync`.
 #[derive(Clone, Debug)]
 pub(crate) struct Sender {
-    commands: mpsc::UnboundedSender<Command>,
-    /// How the Connection ended, set before it takes no more calls.
-    ended: Arc<OnceLock<Ended>>,
+    commands: Arc<Commands>,
     opener: OpeningProcess,
     /// What reads the Trace context each call carries, when the SDK has
     /// one (ADR 0132).
@@ -283,7 +278,12 @@ impl Sender {
 
     /// Sends `call`; its reply fails as the Connection ended once it has.
     pub(crate) fn call(&self, call: Outgoing) {
-        self.send_call(call, None);
+        self.send_call(call, None, false);
+    }
+
+    /// A stream or a save can be dropped before it hears its sent id.
+    pub(crate) fn stream(&self, call: Outgoing) -> CallId {
+        self.send_call(call, None, true)
     }
 
     /// Sends the streaming call `call` and grants it `credits` with
@@ -292,7 +292,7 @@ impl Sender {
     /// with [`Sender::cancel_call`], even when it stopped listening before
     /// it was sent.
     pub(crate) fn call_granting(&self, call: Outgoing, credits: u32) -> CallId {
-        self.call_noting(call, Some(credits), true)
+        self.send_call(call, Some(credits), true)
     }
 
     /// Sends `call` and notes its id, so that its caller, who cannot wait
@@ -301,53 +301,47 @@ impl Sender {
     /// `$/cancel` when `engine_cancels`, as the catalog says of its
     /// operation (ADR 0080).
     pub(crate) fn call_noted(&self, call: Outgoing, engine_cancels: bool) -> CallId {
-        self.call_noting(call, None, engine_cancels)
+        self.send_call(call, None, engine_cancels)
     }
 
-    fn call_noting(&self, call: Outgoing, credits: Option<u32>, engine_cancels: bool) -> CallId {
-        let id = CallId::default();
-        self.send_call(
-            call,
-            Some(Noted {
-                id: id.clone(),
-                credits,
-                engine_cancels,
-            }),
-        );
-        id
-    }
-
-    fn send_call(&self, call: Outgoing, noted: Option<Noted>) {
+    fn send_call(&self, call: Outgoing, credits: Option<u32>, engine_cancels: bool) -> CallId {
         if let Err(forked) = self.ensure_opener() {
-            let _gone = call.reply.send(Err(forked.in_call(&call.method)));
-            return;
+            return call.refuse(forked);
         }
-        if let Err(mpsc::error::SendError(Command::Call(call, _))) =
-            self.commands.send(Command::Call(call, noted))
-        {
-            let ended = self.ended.get().map_or_else(Error::closed, Ended::error);
-            let _closed = call.reply.send(Err(ended.in_call(&call.method)));
-        }
+        self.commands.submit(call, credits, engine_cancels)
     }
 
     /// Grants the streaming call `id` `credits` more items with
     /// `$/credit`.
     pub(crate) fn credit(&self, id: i64, credits: u32) {
-        self.hand(Command::Notify(credited(id, credits)));
+        self.notification(&credited(id, credits));
     }
 
     /// Sends a JSON-RPC notification of `method` with `params`.
     pub(crate) fn notify(&self, method: &str, params: Value) {
-        self.hand(Command::Notify(Notification {
+        self.notification(&Notification {
             jsonrpc: Version,
             method: method.to_owned(),
             params: Some(params),
-        }));
+        });
     }
 
-    /// Cancels the streaming call `id` with `$/cancel`.
-    pub(crate) fn cancel(&self, id: i64) {
-        self.hand(Command::Notify(cancelled(id)));
+    fn notification(&self, notification: &Notification) {
+        if !self.in_opener() {
+            return;
+        }
+        let Some(line) = encoded(notification) else {
+            return;
+        };
+        let params = notification.params.as_ref();
+        let credits = if notification.method == CREDIT {
+            params
+                .and_then(|params| CreditParams::deserialize(params).ok())
+                .map(|credit| credit.credits)
+        } else {
+            None
+        };
+        self.commands.notify(line, named(params), credits);
     }
 
     /// Cancels the call `call`, made before this, whether or not its id
@@ -356,20 +350,22 @@ impl Sender {
     /// sent after this; one no longer waiting for its reply (answered, or
     /// failed by the Connection) is not cancelled.
     pub(crate) fn cancel_call(&self, call: &CallId) {
-        self.hand(Command::Cancel(call.clone()));
+        if self.in_opener()
+            && let Some(ticket) = call.0
+        {
+            self.commands.cancel(ticket);
+        }
     }
 
     /// Sends at most `cap` calls at once from now on, as the engine's
     /// `hello` answered, before any call but `hello` is made.
     pub(crate) fn cap_calls_in_flight(&self, cap: NonZeroU64) {
-        // A cap past what the machine addresses caps nothing.
-        let cap = usize::try_from(cap.get()).unwrap_or(usize::MAX);
         self.hand(Command::Cap(cap));
     }
 
     /// Reaches the engine again as `relinking` says whenever the link
     /// drops from now on, sending again the calls made from now on that
-    /// [`relink::again`] lets it, before any call but `hello` is made;
+    /// [`crate::relink::resend`] lets it, before any call but `hello` is made;
     /// `instance` is the one `hello` answered.
     pub(crate) fn relink_with(&self, relinking: Relinking, instance: EngineInstance) {
         self.hand(Command::Relink(Arc::new(relinking), instance));
@@ -384,7 +380,7 @@ impl Sender {
     /// calling process is not the opener, where they never run.
     fn hand(&self, command: Command) {
         if self.in_opener() {
-            let _closed = self.commands.send(command);
+            self.commands.hand(command);
         }
     }
 }
@@ -402,19 +398,17 @@ pub(crate) fn start(
     trace_context_source: Option<Arc<dyn TraceContextSource>>,
 ) -> Sender {
     let (reader, writer, exit) = link.split();
-    let (commands, commands_in) = mpsc::unbounded_channel();
     let (queue, queued_lines) = write_queue::write_queue();
-    tracker.spawn_on(write(writer, queued_lines), runtime);
+    let writing = tracker.spawn_on(write(writer, queued_lines), runtime);
     let ended = Arc::new(OnceLock::new());
-    let ending = Ending {
-        exit,
-        ended: Arc::clone(&ended),
-    };
+    let admission = Admission::new(bounds, &queue);
+    let (commands, commands_in) = admission.mailbox(Arc::clone(&ended));
+    let ending = Ending { exit, ended };
     logging::spawn_under_opener(
         correlate(
-            reader,
+            Input::new(reader, writing),
             commands_in,
-            Calls::new(queue, bounds),
+            Calls::new(queue, admission),
             streams,
             ending,
         ),
@@ -422,8 +416,7 @@ pub(crate) fn start(
         tracker,
     );
     Sender {
-        commands,
-        ended,
+        commands: Arc::new(commands),
         opener: OpeningProcess::current(),
         trace_context_source,
     }
@@ -441,8 +434,8 @@ struct Ending {
 /// Writes each line until every sender is gone, then closes the output,
 /// which tells the engine the Connection is over.
 async fn write(mut writer: Box<dyn AsyncWrite + Send + Unpin>, mut lines: QueuedLines) {
-    while let Some(line) = lines.next().await {
-        if let Err(error) = writer.write_all(&line).await {
+    while let Some(frame) = lines.next().await {
+        if let Err(error) = writer.write_all(frame.line()).await {
             tracing::debug!(target: logging::CLIENT, %error, "the Connection's output closed");
             return;
         }
@@ -450,117 +443,90 @@ async fn write(mut writer: Box<dyn AsyncWrite + Send + Unpin>, mut lines: Queued
             tracing::debug!(target: logging::CLIENT, %error, "the Connection's output closed");
             return;
         }
-        lines.wrote(&line);
     }
     if let Err(error) = writer.shutdown().await {
         tracing::debug!(target: logging::CLIENT, %error, "the Connection's output was already closed");
     }
 }
 
-/// A call sent and waiting for its reply.
-struct Pending {
+/// The caller waiting for the result, shared by both stages of a call.
+/// Its permit must be released before its reply wakes the caller.
+struct Waiting {
+    permit: Permit,
     method: Arc<str>,
     reply: oneshot::Sender<Result<Value, Error>>,
-    /// Its timer of the Client's, if any, and the deadline it keeps.
+    /// Its timer on the Client, if any, and the deadline it keeps.
     deadline: Option<(Key, Deadline)>,
-    /// The deadline its engine keeps and when it passes, timed while held.
-    engine_keeps: Option<(Instant, Deadline)>,
     notified: Option<mpsc::Sender<Heard>>,
-    /// Whether the catalog says the engine cancels it, so its deadline
-    /// passing, or its caller cancelling it, sends its `$/cancel` (ADR
-    /// 0080).
-    cancellable: bool,
-    again: Option<Again>,
 }
 
-impl Pending {
-    /// Fails the call with `error`, which the runtime raised, as the call
-    /// reads it: headed by its operation (ADR 0079).
+impl Waiting {
+    fn resolve(self, outcome: Result<Value, Error>) {
+        drop(self.permit);
+        let _gone = self.reply.send(outcome);
+    }
+
     fn fail(self, error: Error) {
-        let _gone = self.reply.send(Err(error.in_call(&self.method)));
+        let error = error.in_call(&self.method);
+        self.resolve(Err(error));
     }
 }
 
-/// A call taken, encoded and not sent yet: queued behind the engine's cap,
-/// or about to be sent.
+/// A call sent and waiting for its reply.
+struct Pending {
+    waiting: Waiting,
+    /// The deadline its engine keeps and when it passes, timed while held.
+    engine_keeps: Option<(Instant, Deadline)>,
+    again: Option<Again>,
+}
+
+/// A call queued behind the engine's cap or about to be sent.
 struct Held {
-    method: Arc<str>,
-    line: Vec<u8>,
-    reply: oneshot::Sender<Result<Value, Error>>,
-    /// Its deadline and when it passes.
-    deadline: Option<(Key, Deadline)>,
-    notified: Option<mpsc::Sender<Heard>>,
+    waiting: Waiting,
     on_sent: Option<oneshot::Sender<()>>,
     /// The credits it is granted once sent, if any.
     credits: Option<u32>,
-    cancellable: bool,
-    /// The notifications naming it, sent after it.
-    notes: Vec<Vec<u8>>,
-    /// Its bytes and its notes'.
-    bytes: usize,
-    again: Option<Again>,
-    /// Whether its caller heard its id, sent on a link that dropped.
-    id_heard: bool,
-}
-
-impl Held {
-    /// Fails the call with `error`, headed by its operation (ADR 0079).
-    fn fail(self, error: Error) {
-        let _gone = self.reply.send(Err(error.in_call(&self.method)));
-    }
+    streams_itself: bool,
 }
 
 /// The Connection's calls, sent and queued, their deadlines and the
 /// write queue they are written through.
 struct Calls {
     writes: WriteQueue,
-    bounds: CallBounds,
-    /// The most calls sent at once, once the engine's `hello` told it.
-    cap: Option<usize>,
-    next_id: i64,
+    admission: Admission,
+    in_flight: InFlight,
     /// The calls sent and waiting for their reply.
     pending: BTreeMap<i64, Pending>,
-    /// The calls queued behind the cap, by id, which is the order made.
-    queued: BTreeMap<i64, Held>,
-    /// The queued calls' bytes and their notes'.
-    queued_bytes: usize,
-    /// The calls sent and not answered yet, which hold the cap's places:
-    /// one cancelled or past its timeout too, until the engine answers it.
-    in_flight: BTreeSet<i64>,
-    deadlines: DelayQueue<i64>,
+    /// The calls queued behind the cap, in order of admission.
+    queued: BTreeMap<Ticket, Held>,
+    deadlines: DelayQueue<Ticket>,
     /// How it reaches the engine again once the link drops, if it does.
     relinking: Option<Arc<Relinking>>,
     /// The engine instance the last `hello` answered.
     instance: Option<EngineInstance>,
-    /// Whether it holds every call until a new link is greeted.
-    holding: bool,
 }
 
 impl Calls {
-    fn new(writes: WriteQueue, bounds: CallBounds) -> Self {
+    fn new(writes: WriteQueue, admission: Admission) -> Self {
         Self {
             writes,
-            bounds,
-            cap: None,
-            next_id: 0,
+            admission,
+            in_flight: InFlight::on_link(None),
             pending: BTreeMap::new(),
             queued: BTreeMap::new(),
-            queued_bytes: 0,
-            in_flight: BTreeSet::new(),
             deadlines: DelayQueue::new(),
             relinking: None,
             instance: None,
-            holding: false,
         }
     }
 
     /// Acts on `command`: false once the Connection is to end.
     fn command(&mut self, command: Option<Command>) -> bool {
         match command {
-            Some(Command::Call(call, noted)) => self.take(call, noted.as_ref()),
-            Some(Command::Notify(notification)) => self.notify(&notification),
-            Some(Command::Cancel(call)) => self.cancel_call(&call),
-            Some(Command::Cap(cap)) => self.cap(cap),
+            Some(Command::Call(call, timeout)) => self.take(call, timeout),
+            Some(Command::Notify(frame, id, credits)) => self.notify(frame, id, credits),
+            Some(Command::Cancel(ticket, frame)) => self.cancel_call(ticket, frame),
+            Some(Command::Cap(cap)) => self.cap(Some(cap)),
             Some(Command::Relink(relinking, instance)) => {
                 self.relinking = Some(relinking);
                 self.instance = Some(instance);
@@ -570,144 +536,85 @@ impl Calls {
         true
     }
 
-    /// The id of the next request sent on the link, a call's or a
-    /// reconnect's `hello`: one more than the last.
-    fn next_id(&mut self) -> i64 {
-        self.next_id += 1;
-        self.next_id
-    }
-
-    /// Takes `call`: refuses it past the Connection's bounds, then sends
-    /// it while the cap has a free place and nothing is queued, or queues
-    /// it.
-    fn take(&mut self, call: Outgoing, noted: Option<&Noted>) {
-        if let Some(refused) = self
-            .bounds
-            .refuses_pending(self.pending.len().saturating_add(self.queued.len()))
-        {
-            let _gone = call.reply.send(Err(refused.in_call(&call.method)));
-            return;
-        }
-        let id = self.next_id();
-        let encoded = line::encode(&BorrowedRequest {
-            jsonrpc: Version,
-            id: RequestId::Number(id),
-            method: &call.method,
-            params: &call.params,
-        });
-        let method = call.method;
-        let line = match encoded {
-            Ok(line) => line,
-            Err(error) => {
-                let _gone = call.reply.send(Err(Error::shape(error).in_call(&method)));
-                return;
-            }
-        };
-        let waiting = self.writes.unwritten().saturating_add(self.queued_bytes);
-        if let Some(refused) = self.bounds.refuses_bytes(waiting, line.len()) {
-            let _gone = call.reply.send(Err(refused.in_call(&method)));
-            return;
-        }
-        if let Some(noted) = noted {
-            // Its caller cancels it with `Cancel`, queued or sent.
-            let _noted = noted.id.0.set(id);
-        }
-        let again = self
-            .relinking
-            .as_ref()
-            .and_then(|_| Again::of(&method, &line, call.streams_itself));
-        let held = Held {
-            method,
-            bytes: line.len(),
-            line,
-            reply: call.reply,
-            deadline: call
-                .timeout
-                .map(|deadline| (self.deadlines.insert(id, deadline.after), deadline)),
-            notified: call.notified,
-            on_sent: call.on_sent,
-            credits: noted.and_then(|noted| noted.credits),
-            cancellable: noted.is_some_and(|noted| noted.engine_cancels),
-            notes: Vec::new(),
-            again,
-            id_heard: false,
-        };
-        if self.queued.is_empty() && self.has_place() {
-            self.dispatch(id, held);
+    /// The Connection's runtime owns timers even for callers running
+    /// outside Tokio.
+    fn take(&mut self, mut held: Held, timeout: Option<Deadline>) {
+        let ticket = held.waiting.permit.ticket;
+        held.waiting.deadline =
+            timeout.map(|deadline| (self.deadlines.insert(ticket, deadline.after), deadline));
+        if self.queued.is_empty() && self.in_flight.has_place() {
+            self.dispatch(held);
         } else {
-            self.queued_bytes = self.queued_bytes.saturating_add(held.bytes);
-            self.queued.insert(id, held);
+            self.queued.insert(ticket, held);
         }
     }
 
-    /// Whether the cap leaves a place for one more call sent, which none
-    /// does while the calls are held for a new link.
-    fn has_place(&self) -> bool {
-        !self.holding && self.cap.is_none_or(|cap| self.in_flight.len() < cap)
-    }
-
-    /// Sends the held call `id`, then its credits and notes; one whose
-    /// caller stopped listening before it was sent, and so never learnt
-    /// its id, is never sent, nor is one sent again whose caller stopped
-    /// listening.
-    fn dispatch(&mut self, id: i64, held: Held) {
-        let Held {
-            method,
+    /// Transfer the call to the writer unless its caller already left.
+    fn dispatch(&mut self, held: Held) {
+        let id = held.waiting.permit.ticket.id;
+        if held
+            .waiting
+            .notified
+            .as_ref()
+            .is_some_and(mpsc::Sender::is_closed)
+        {
+            self.stop_timer(held.waiting.deadline.map(|(key, _)| key));
+            return;
+        }
+        let Some(Frames {
             line,
-            reply,
-            deadline,
-            notified,
-            on_sent,
-            credits,
-            cancellable,
             notes,
             mut again,
-            id_heard,
+        }) = self.admission.dispatch(id)
+        else {
+            self.stop_timer(held.waiting.deadline.map(|(key, _)| key));
+            return;
+        };
+        let id_heard = again.is_some();
+        if !id_heard && self.relinking.is_some() {
+            again = Again::of(&held.waiting.method, line.line(), held.streams_itself);
+        }
+        if self.writes.send_frame(line).is_err() {
+            self.stop_timer(held.waiting.deadline.map(|(key, _)| key));
+            drop(notes);
+            held.waiting.fail(Error::closed());
+            return;
+        }
+        let Held {
+            mut waiting,
+            on_sent,
+            credits,
             ..
         } = held;
-        if notified.as_ref().is_some_and(mpsc::Sender::is_closed) {
-            self.stop_timer(deadline.map(|(key, _)| key));
-            return;
-        }
-        if self.writes.send(line).is_err() {
-            self.stop_timer(deadline.map(|(key, _)| key));
-            let _gone = reply.send(Err(Error::closed().in_call(&method)));
-            return;
-        }
-        self.in_flight.insert(id);
+        self.in_flight.sent(id);
         let mut engine_keeps = None;
-        let deadline = deadline.and_then(|(key, deadline)| match deadline.kept_by {
-            KeptBy::Client => Some((key, deadline)),
-            KeptBy::Engine => {
-                engine_keeps = Some((self.deadlines.deadline(&key), deadline));
-                self.deadlines.remove(&key);
-                None
-            }
-        });
-        if let Some(notified) = notified.as_ref().filter(|_| !id_heard) {
+        waiting.deadline = waiting
+            .deadline
+            .and_then(|(key, deadline)| match deadline.kept_by {
+                KeptBy::Client => Some((key, deadline)),
+                KeptBy::Engine => {
+                    engine_keeps = Some((self.deadlines.deadline(&key), deadline));
+                    self.deadlines.remove(&key);
+                    None
+                }
+            });
+        if let Some(notified) = waiting.notified.as_ref().filter(|_| !id_heard) {
             let _unheard = notified.try_send(Heard::Sent(id));
         }
         if let Some(on_sent) = on_sent {
             let _unheard = on_sent.send(());
         }
-        if let Some(credits) = credits {
-            if let Some(again) = &mut again {
-                again.granted(u64::from(credits));
-            }
-            self.send(&credited(id, credits));
+        if let (Some(credits), Some(again)) = (credits, &mut again) {
+            again.granted(u64::from(credits));
         }
         for note in notes {
-            let _closed = self.writes.send(note);
+            let _closed = self.writes.send_frame(note);
         }
         self.pending.insert(
             id,
             Pending {
-                method,
-                reply,
-                deadline,
+                waiting,
                 engine_keeps,
-                notified,
-                cancellable,
                 again,
             },
         );
@@ -716,26 +623,18 @@ impl Calls {
     /// Sends the queued calls, in the order they were made, while the cap
     /// has places.
     fn drain(&mut self) {
-        while self.has_place() {
-            let Some((id, held)) = self.queued.pop_first() else {
+        while self.in_flight.has_place() {
+            let Some((_, held)) = self.queued.pop_first() else {
                 return;
             };
-            self.queued_bytes = self.queued_bytes.saturating_sub(held.bytes);
-            self.dispatch(id, held);
+            self.dispatch(held);
         }
     }
 
-    /// Sends at most `cap` calls at once from now on.
-    fn cap(&mut self, cap: usize) {
-        self.cap = Some(cap);
+    /// A newly greeted link has no calls in flight yet.
+    fn cap(&mut self, cap: Option<NonZeroU64>) {
+        self.in_flight = InFlight::on_link(cap);
         self.drain();
-    }
-
-    /// Takes the call `id` out of the queue, if it is queued.
-    fn unqueue(&mut self, id: i64) -> Option<Held> {
-        let held = self.queued.remove(&id)?;
-        self.queued_bytes = self.queued_bytes.saturating_sub(held.bytes);
-        Some(held)
     }
 
     /// Stops the timer `key` of a call no longer waiting on it, if any.
@@ -747,24 +646,26 @@ impl Calls {
 
     /// Waits for the next call whose deadline passed, or answers `None` when
     /// no call currently has a deadline.
-    async fn next_expired(&mut self) -> Option<i64> {
+    async fn next_expired(&mut self) -> Option<Ticket> {
         poll_fn(|context| self.deadlines.poll_expired(context))
             .await
             .map(tokio_util::time::delay_queue::Expired::into_inner)
     }
 
-    /// Fails the call `id`, whose deadline passed: one queued with that
+    /// Fails the call whose deadline passed: one queued with that
     /// deadline, never sent on the link it waits for, and one sent with the
     /// Client's timeout, cancelled when the engine cancels it.
-    fn expire(&mut self, id: i64) {
-        if let Some(held) = self.unqueue(id) {
+    fn expire(&mut self, ticket: Ticket) {
+        let id = ticket.id;
+        if let Some(held) = self.queued.remove(&ticket) {
             tracing::debug!(target: logging::CLIENT, id, "a queued call timed out");
             let (_, deadline) = held
+                .waiting
                 .deadline
                 .expect("invariant: a queued call expires only by its own deadline");
             // Its timer started as it was taken, so it waited `after`.
             let (setting, after) = (deadline.setting, deadline.after);
-            held.fail(if self.holding {
+            held.waiting.fail(if self.in_flight.holding() {
                 Error::relink_timed_out(setting, after)
             } else {
                 Error::queue_timed_out(setting, after)
@@ -773,32 +674,35 @@ impl Calls {
         }
         if let Some(call) = self.pending.remove(&id) {
             tracing::debug!(target: logging::CLIENT, id, "a call timed out");
-            // The engine's work for it ends too, as for a dropped call; its
-            // late answer then changes nothing.
-            if call.cancellable {
-                self.send(&cancelled(id));
-            }
-            call.fail(Error::timed_out());
+            self.fail_sent(call.waiting, Error::timed_out());
         }
     }
 
-    /// Cancels the call `call`: one queued leaves the queue unsent, and
+    /// A locally failed call still holds its place in flight until the
+    /// engine answers. Stop its work even if the reader never polls again.
+    fn fail_sent(&self, waiting: Waiting, error: Error) {
+        let ticket = waiting.permit.ticket;
+        if ticket.cancellable {
+            self.send(&cancelled(ticket.id));
+        }
+        waiting.fail(error);
+    }
+
+    /// Cancels a call. One queued leaves the queue unsent, and
     /// one sent and waiting for its reply waits no more and gets
     /// `$/cancel` when the engine cancels it. A sent one keeps its place in
     /// flight until the engine answers it, but no longer counts against
     /// the pending calls' bound, as no one waits for its reply.
-    fn cancel_call(&mut self, call: &CallId) {
-        let Some(id) = call.get() else {
-            return;
-        };
-        if let Some(held) = self.unqueue(id) {
-            self.stop_timer(held.deadline.map(|(key, _)| key));
+    fn cancel_call(&mut self, ticket: Ticket, frame: Option<Frame>) {
+        let id = ticket.id;
+        if let Some(held) = self.queued.remove(&ticket) {
+            self.stop_timer(held.waiting.deadline.map(|(key, _)| key));
             return;
         }
         if let Some(sent) = self.pending.remove(&id) {
-            self.stop_timer(sent.deadline.map(|(key, _)| key));
-            if sent.cancellable {
-                self.send(&cancelled(id));
+            self.stop_timer(sent.waiting.deadline.map(|(key, _)| key));
+            if let Some(frame) = frame {
+                self.notify(frame, Some(id), None);
             }
         }
     }
@@ -807,34 +711,17 @@ impl Calls {
     /// sent; while the calls are held for a new link, one naming no call
     /// queued is not sent. A stream that resumes counts the credits it
     /// grants.
-    fn notify(&mut self, notification: &Notification) {
-        let Some(line) = encoded(notification) else {
-            return;
-        };
-        let id = named(notification.params.as_ref());
-        if notification.method == CREDIT
-            && let Some(CreditParams {
-                id: RequestId::Number(id),
-                credits,
-            }) = notification
-                .params
-                .as_ref()
-                .and_then(|params| CreditParams::deserialize(params).ok())
-            && let Some(again) = self.again_of(id)
+    fn notify(&mut self, frame: Frame, id: Option<i64>, credits: Option<u32>) {
+        if let Some(credits) = credits
+            && let Some(again) = id.and_then(|id| self.pending.get_mut(&id)?.again.as_mut())
         {
             again.granted(u64::from(credits));
         }
-        if let Some(held) = id.and_then(|id| self.queued.get_mut(&id)) {
-            held.bytes = held.bytes.saturating_add(line.len());
-            self.queued_bytes = self.queued_bytes.saturating_add(line.len());
-            held.notes.push(line);
-            return;
+        if let Some(frame) = self.admission.note(id, frame, credits)
+            && !self.in_flight.holding()
+        {
+            let _closed = self.writes.send_frame(frame);
         }
-        if self.holding {
-            tracing::trace!(target: logging::CLIENT, method = %notification.method, "a notification of a call the dropped link lost");
-            return;
-        }
-        let _closed = self.writes.send(line);
     }
 
     /// Sends `notification`, about a call already sent.
@@ -880,12 +767,12 @@ impl Calls {
             return;
         };
         if let Some(call) = self.pending.remove(&id) {
-            self.stop_timer(call.deadline.map(|(key, _)| key));
-            let _gone = call.reply.send(outcome);
+            self.stop_timer(call.waiting.deadline.map(|(key, _)| key));
+            call.waiting.resolve(outcome);
         } else {
             tracing::debug!(target: logging::CLIENT, id, "a reply to a call no longer waiting for it");
         }
-        if self.in_flight.remove(&id) {
+        if self.in_flight.answered(id) {
             self.drain();
         }
     }
@@ -898,13 +785,13 @@ impl Calls {
     fn hand_over(&mut self, notification: Notification) {
         let Notification { method, params, .. } = notification;
         if let Some((again, params)) = named(params.as_ref())
-            .and_then(|id| self.again_of(id))
+            .and_then(|id| self.pending.get_mut(&id)?.again.as_mut())
             .zip(params.as_ref())
         {
             again.read(&method, params);
         }
         let call = named(params.as_ref())
-            .and_then(|id| Some((id, self.pending.get(&id)?.notified.as_ref()?)));
+            .and_then(|id| Some((id, self.pending.get(&id)?.waiting.notified.as_ref()?)));
         let Some((id, notified)) = call else {
             tracing::trace!(target: logging::CLIENT, %method, "a notification no one awaits");
             return;
@@ -917,27 +804,43 @@ impl Calls {
             let Some(call) = self.pending.remove(&id) else {
                 return;
             };
-            self.stop_timer(call.deadline.map(|(key, _)| key));
+            self.stop_timer(call.waiting.deadline.map(|(key, _)| key));
             tracing::debug!(target: logging::CLIENT, id, "a streaming call's engine sent past its credits");
-            call.fail(Error::shape(serde::de::Error::custom(
-                "the engine streamed past the credits the call granted",
-            )));
+            self.fail_sent(
+                call.waiting,
+                Error::shape(serde::de::Error::custom(
+                    "the engine streamed past the credits the call granted",
+                )),
+            );
         }
     }
 
     /// Fails every call sent or queued as `ended` fails them.
     fn end(&mut self, ended: &Ended) {
         for call in std::mem::take(&mut self.queued).into_values() {
-            call.fail(ended.in_flight_error());
+            call.waiting.fail(ended.in_flight_error());
         }
         for call in std::mem::take(&mut self.pending).into_values() {
-            call.fail(ended.in_flight_error());
+            call.waiting.fail(ended.in_flight_error());
         }
     }
 }
 
-/// The lines a link's input reads.
-type Input = Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
+/// Losing the input retires the same link's writer, even during a
+/// greeting. Dropping its queue alone cannot interrupt a blocked write.
+struct Input {
+    lines: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    writer: AbortOnDropHandle<()>,
+}
+
+impl Input {
+    fn new(reader: Box<dyn AsyncRead + Send + Unpin>, writer: JoinHandle<()>) -> Self {
+        Self {
+            lines: BufReader::new(reader).lines(),
+            writer: AbortOnDropHandle::new(writer),
+        }
+    }
+}
 
 /// How serving a link ended.
 enum Served {
@@ -957,18 +860,22 @@ enum Served {
 /// call made after fails as one made behind the close. Once told how, it
 /// reaches the engine again instead when the link drops.
 async fn correlate(
-    reader: Box<dyn AsyncRead + Send + Unpin>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut input: Input,
+    mut commands: Inbox,
     mut calls: Calls,
     streams: Streams,
     ending: Ending,
 ) {
-    let mut input = BufReader::new(reader).lines();
     let ended = loop {
         let cause = match serve(&mut input, &mut commands, &mut calls, &streams).await {
-            Served::Closed => break Ended::Closed,
+            Served::Closed => {
+                // A local close lets the tracked writer drain and shut down.
+                drop(input.writer.detach());
+                break Ended::Closed;
+            }
             Served::Dropped(cause) => cause,
         };
+        drop(input);
         let Some(relinking) = calls.relinking.clone() else {
             break Ended::Dropped;
         };
@@ -989,10 +896,9 @@ async fn correlate(
         (ended, _) => ended,
     };
     let ended = ending.ended.get_or_init(|| ended);
-    commands.close();
-    while let Ok(command) = commands.try_recv() {
+    for command in commands.close().into_values() {
         if let Command::Call(call, _) = command {
-            let _gone = call.reply.send(Err(ended.error().in_call(&call.method)));
+            call.waiting.fail(ended.error());
         }
     }
     calls.end(ended);
@@ -1002,19 +908,23 @@ async fn correlate(
 /// or the engine's side ends the link.
 async fn serve(
     input: &mut Input,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    commands: &mut Inbox,
     calls: &mut Calls,
     streams: &Streams,
 ) -> Served {
+    let writes = calls.writes.clone();
+    let closed = writes.closed();
+    tokio::pin!(closed);
     loop {
         tokio::select! {
+            () = &mut closed => return Served::Dropped("the Connection's output closed".to_owned()),
             command = commands.recv() => if !calls.command(command) {
                 return Served::Closed;
             },
             Some(id) = calls.next_expired() => {
                 calls.expire(id);
             }
-            line = input.next_line() => match line {
+            line = input.lines.next_line() => match line {
                 Ok(Some(line)) => calls.answer(&line, streams),
                 Ok(None) => {
                     tracing::debug!(target: logging::CLIENT, "the engine closed the Connection");

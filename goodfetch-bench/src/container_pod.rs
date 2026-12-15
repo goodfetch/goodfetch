@@ -28,6 +28,7 @@ use crate::competitor::{
     ContainerScaffoldManifest, ContainerServiceRole, ContainerServiceSpec,
     resolve_executable_on_path,
 };
+pub use crate::platform::linux::proc_metrics::parse_proc_stat_cpu_and_starttime;
 use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
 /// Label key stamped on every benchmark container pod so the harness can
@@ -447,36 +448,6 @@ pub fn parse_cgroup_cpu_stat(text: &str) -> Option<(f64, f64, f64)> {
     let sys = system_usec? as f64 / 1_000_000.0;
     let total = usage_usec.map_or(user + sys, |u| u as f64 / 1_000_000.0);
     Some((user, sys, total))
-}
-
-/// Parses Linux `/proc/<pid>/stat` into `(user_seconds, system_seconds, start_time_ticks)`,
-/// including reaped children (`cutime` / `cstime`) for monotonic accounting.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "clock tick counts convert cleanly to seconds in f64"
-)]
-pub fn parse_proc_stat_cpu_and_starttime(
-    text: &str,
-    ticks_per_sec: f64,
-) -> Option<(f64, f64, u64)> {
-    if !ticks_per_sec.is_finite() || ticks_per_sec <= 0.0 {
-        return None;
-    }
-    let rparen = text.rfind(')')?;
-    let fields: Vec<&str> = text[rparen + 1..].split_whitespace().collect();
-    // Fields after `comm)`: 0=state, ..., 11=utime, 12=stime, 13=cutime, 14=cstime, ..., 19=starttime.
-    if fields.len() <= 19 {
-        return None;
-    }
-    let utime: u64 = fields[11].parse().ok()?;
-    let stime: u64 = fields[12].parse().ok()?;
-    let child_user_ticks: u64 = fields[13].parse::<i64>().ok()?.max(0).cast_unsigned();
-    let child_sys_ticks: u64 = fields[14].parse::<i64>().ok()?.max(0).cast_unsigned();
-    let starttime: u64 = fields[19].parse().ok()?;
-    let user_s = utime.saturating_add(child_user_ticks) as f64 / ticks_per_sec;
-    let sys_s = stime.saturating_add(child_sys_ticks) as f64 / ticks_per_sec;
-    Some((user_s, sys_s, starttime))
 }
 
 /// Inspects all containers currently belonging to `pod_name` using `runtime`.
@@ -957,12 +928,6 @@ fn teardown_pod_with_binary(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_ticks_per_sec() -> f64 {
-    // Standard Linux USER_HZ is 100 ticks/sec across x86_64 and aarch64.
-    100.0
-}
-
-#[cfg(target_os = "linux")]
 fn self_cgroup_v2_path() -> Option<String> {
     let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     for line in raw.lines() {
@@ -1067,7 +1032,7 @@ fn sample_container_linux(
     let mut unique_set_bytes: u64 = 0;
     let mut rss_bytes: u64 = 0;
     let mut proc_cpu_by_key: ProcCpuMap = BTreeMap::new();
-    let ticks = linux_ticks_per_sec();
+    let ticks = crate::platform::linux::proc_metrics::accounting_ticks_per_second();
 
     for &pid in &pids {
         if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
@@ -1593,6 +1558,28 @@ pub(crate) mod tests {
                 effective_options: BTreeMap::new(),
             },
         ]
+    }
+
+    #[test]
+    fn pod_cpu_keeps_the_process_identity_and_clamps_negative_child_ticks() {
+        let stat = "42 (worker (1)) S 1 1 1 0 -1 0 0 0 0 0 125 250 -7 125 20 0 1 0 789";
+        let (user, system, started) =
+            parse_proc_stat_cpu_and_starttime(stat, 250.0).expect("CPU sample");
+
+        assert!((user - 0.5).abs() < f64::EPSILON);
+        assert!((system - 1.5).abs() < f64::EPSILON);
+        assert_eq!(started, 789);
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0.0)]
+    #[case::negative(-1.0)]
+    #[case::infinite(f64::INFINITY)]
+    #[case::undefined(f64::NAN)]
+    fn pod_cpu_rejects_an_invalid_tick_frequency(#[case] hz: f64) {
+        let stat = "42 (worker) S 1 1 1 0 -1 0 0 0 0 0 125 250 0 125 20 0 1 0 789";
+
+        assert!(parse_proc_stat_cpu_and_starttime(stat, hz).is_none());
     }
 
     #[test]

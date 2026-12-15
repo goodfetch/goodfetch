@@ -147,6 +147,7 @@ details! {
     crate::connection::EnginePanickedDetails => ErrorCode::ENGINE_PANICKED,
     crate::connection::EngineExitedDetails => ErrorCode::ENGINE_EXITED,
     crate::daemon::DaemonDrainingDetails => ErrorCode::DAEMON_DRAINING,
+    crate::daemon::DaemonStopUnconfirmedDetails => ErrorCode::DAEMON_STOP_UNCONFIRMED,
     crate::daemon::DaemonUnreachableDetails => ErrorCode::DAEMON_UNREACHABLE,
     crate::daemon::NotADaemonDetails => ErrorCode::NOT_A_DAEMON,
     crate::daemon::SetupRequiredDetails => ErrorCode::SETUP_REQUIRED,

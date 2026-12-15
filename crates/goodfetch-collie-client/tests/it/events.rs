@@ -85,12 +85,13 @@ fn console(text: &str) -> Value {
 /// Covers: story:11-61, story:11-62, story:11-63
 #[test]
 fn page_events_subscribes_on_call_hands_events_in_order_and_its_drop_cancels_without_a_warning() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (armed, armed_in) = tokio::sync::oneshot::channel();
     let ((texts, heard), log) = logged(|| {
         runtime.block_on(async {
             let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
                 let mut armed = Some(armed);
                 let mut heard = Vec::new();
                 while let Some(line) = lines.next_line().await.unwrap() {
@@ -197,15 +198,15 @@ fn line(message: &Value) -> Vec<u8> {
     line
 }
 
-/// Plays an engine over `lines` and `writer` that answers each call but
+/// Plays an engine on the incoming Connection that answers each call but
 /// `page.on` with [`answered`], answers `$/cancel` by ending its call, and
 /// first writes what `streamed` returns for each message; returns every
 /// message it heard.
-async fn engine(
-    mut lines: tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-    mut writer: impl tokio::io::AsyncWrite + Unpin,
+pub(crate) async fn engine(
+    incoming: crate::connection::Incoming,
     mut streamed: impl FnMut(&Value) -> Vec<Vec<u8>>,
 ) -> Vec<Value> {
+    let (mut lines, mut writer) = incoming.accept().await;
     let mut heard = Vec::new();
     while let Some(text) = lines.next_line().await.unwrap() {
         let message: Value = serde_json::from_str(&text).unwrap();
@@ -275,10 +276,10 @@ async fn on_a_page<T, F: Future<Output = T>>(
 /// answers.
 #[test]
 fn a_stream_hands_its_own_event_regrants_credits_as_it_reads_and_ends_with_its_calls_reply() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (texts, heard) = runtime.block_on(async {
-        let engine = engine(lines, writer, |message| {
+        let engine = engine(incoming, |message| {
             if message["method"] != "$/credit" || message["params"]["credits"] != 16 {
                 return Vec::new();
             }
@@ -316,10 +317,10 @@ fn a_stream_hands_its_own_event_regrants_credits_as_it_reads_and_ends_with_its_c
 /// A stream whose call fails hands the call's error once, then `None`.
 #[test]
 fn a_failed_calls_stream_hands_its_error_once_then_ends() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (items, _heard) = runtime.block_on(async {
-        let engine = engine(lines, writer, |message| {
+        let engine = engine(incoming, |message| {
             if message["method"] != "$/credit" {
                 return Vec::new();
             }
@@ -347,10 +348,10 @@ fn a_failed_calls_stream_hands_its_error_once_then_ends() {
 /// credits nor a `$/cancel` reaches the engine.
 #[test]
 fn a_stream_dropped_before_its_call_is_sent_never_sends_it() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let ((), heard) = runtime.block_on(async {
-        let engine = engine(lines, writer, |_| Vec::new());
+        let engine = engine(incoming, |_| Vec::new());
         // No await between the call and the drop: the Connection's task
         // has not sent the call yet.
         let client = on_a_page(&network, |page| async move {
@@ -368,11 +369,11 @@ fn a_stream_dropped_before_its_call_is_sent_never_sends_it() {
 /// TypeScript and Python listeners do (ADR 0030).
 #[test]
 fn a_streams_experimental_event_warns_once_per_process() {
-    let (network, lines, writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (((), _heard), log) = logged(|| {
         runtime.block_on(async {
-            let engine = engine(lines, writer, |_| Vec::new());
+            let engine = engine(incoming, |_| Vec::new());
             let client = on_a_page(&network, |page| async move {
                 drop(page.events(events::Console));
                 drop(page.events(events::Console));
@@ -396,10 +397,11 @@ fn a_streams_experimental_event_warns_once_per_process() {
 /// `closed` once, then `None`.
 #[test]
 fn a_closed_pages_events_hand_closed_once_and_send_nothing() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (items, methods) = runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let mut methods = Vec::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let message: Value = serde_json::from_str(&line).unwrap();

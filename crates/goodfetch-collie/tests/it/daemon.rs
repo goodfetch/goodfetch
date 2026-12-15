@@ -120,6 +120,27 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// A runtime file that cannot be read prevents the Client from calling
+/// the Daemon, so the failure carries no operation.
+///
+/// Covers: `command:daemon.stop`, `error:daemon_unreachable`
+#[test]
+fn a_stop_blocked_by_an_unreadable_runtime_file_names_no_operation() {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(runtime_file(&env)).unwrap();
+
+    let stopped = cli(&env, COLLIE)
+        .args(["daemon", "stop", "--json"])
+        .json("CommandFailed")
+        .unwrap();
+
+    let error = &stopped.documents[0]["error"];
+    assert_eq!(stopped.output.exit, Some(8));
+    assert_eq!(error["code"], "daemon_unreachable");
+    assert_eq!(error["retryable"], true);
+    assert!(error.get("operation").is_none());
+}
+
 /// Covers: `story:3-11`, `story:3-12`, `story:3-20`, `story:3-22`, `story:3-139`, `command:daemon.start`, `command:daemon.status`, `command:daemon.stop`, `operation:daemon.status`, `operation:daemon.stop`
 #[test]
 fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home() {
@@ -130,12 +151,51 @@ fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home
     let started = json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
     let status = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
     let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
-    let stopped = json_of(COLLIE.as_ref(), &env, &["daemon", "stop", "--json"]);
+    env.log_level("info,goodfetch::cli::wire=trace");
+    let stop = cli(&env, COLLIE)
+        .args(["daemon", "stop", "--json"])
+        .json("DaemonStatus")
+        .unwrap();
+    assert_eq!(stop.output.exit, Some(0), "{}", stop.output.stderr);
+    let exchange: Vec<_> = stop
+        .output
+        .stderr
+        .lines()
+        .filter_map(|line| line.split_once("goodfetch::cli::wire: message "))
+        .map(|(_, record)| {
+            let field = |key| {
+                record
+                    .split_whitespace()
+                    .find_map(|pair| pair.strip_prefix(key))
+                    .unwrap()
+                    .trim_matches('"')
+            };
+            (field("direction="), field("kind="), field("method="))
+        })
+        .collect();
+    assert_eq!(
+        exchange,
+        [
+            ("sent", "request", "hello"),
+            ("received", "response", ""),
+            ("sent", "request", "daemon.stop"),
+            ("received", "response", ""),
+        ]
+    );
+    let stopped = &stop.documents[0];
+    assert!(
+        !serving_lock_held(&env),
+        "stop returned with the serving lock held"
+    );
+    assert!(
+        !runtime_file(&env).exists(),
+        "stop left the Daemon published"
+    );
     let after = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
 
     validate(&started, "DaemonStatus");
     validate(&status, "DaemonStatus");
-    validate(&stopped, "DaemonStatus");
+    validate(stopped, "DaemonStatus");
     let copy = &installed_copy(&env);
     let installed: Value = serde_json::from_slice(
         &std::fs::read(env.home().join("installed-executables.json")).unwrap(),

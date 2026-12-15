@@ -24,6 +24,7 @@ import {
   type CallCancelledDetails,
   type ErrorGroup,
   type HookFailedDetails,
+  type ModelUsage,
   type PageNavigatedDuringCallDetails,
 } from "./generated/index.ts";
 
@@ -54,6 +55,81 @@ const foxhoundOnlyCodes = catalogOf("foxhound").error_codes.filter(
   ({ name }) => !collieCodes.has(name),
 );
 
+/**
+ * The usage of a call's model calls as the engine sends it (ADR 0101), in the
+ * shape of `goodfetch-protocol`'s `ModelUsage`: no whole price, since one
+ * model has none, and each Model reference's own counts and price.
+ */
+const usageSent = {
+  calls: 3,
+  tokens: 4500,
+  input_tokens: 3600,
+  cache_read_tokens: 3000,
+  cache_write_tokens: 0,
+  output_tokens: 900,
+  reasoning_tokens: 300,
+  price: null,
+  by_model: {
+    "anthropic/claude-sonnet-4-5": {
+      calls: 1,
+      tokens: 1500,
+      input_tokens: 1200,
+      cache_read_tokens: 1000,
+      cache_write_tokens: 0,
+      output_tokens: 300,
+      reasoning_tokens: 100,
+      price: { currency: "USD", amount: 4200 },
+    },
+    "local/qwen3_coder": {
+      calls: 2,
+      tokens: 3000,
+      input_tokens: 2400,
+      cache_read_tokens: 2000,
+      cache_write_tokens: 0,
+      output_tokens: 600,
+      reasoning_tokens: 200,
+      price: null,
+    },
+  },
+};
+
+/**
+ * `usageSent` as a program reads and writes it (ADR 0099): each declared
+ * field in camelCase, each Model reference spelled as sent, since it is data.
+ */
+const usageRead: ModelUsage = {
+  calls: 3,
+  tokens: 4500,
+  inputTokens: 3600,
+  cacheReadTokens: 3000,
+  cacheWriteTokens: 0,
+  outputTokens: 900,
+  reasoningTokens: 300,
+  price: null,
+  byModel: {
+    "anthropic/claude-sonnet-4-5": {
+      calls: 1,
+      tokens: 1500,
+      inputTokens: 1200,
+      cacheReadTokens: 1000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+      reasoningTokens: 100,
+      price: { currency: "USD", amount: 4200 },
+    },
+    "local/qwen3_coder": {
+      calls: 2,
+      tokens: 3000,
+      inputTokens: 2400,
+      cacheReadTokens: 2000,
+      cacheWriteTokens: 0,
+      outputTokens: 600,
+      reasoningTokens: 200,
+      price: null,
+    },
+  },
+};
+
 /** The JSON-RPC error of a `setting_invalid` refusal carrying every common field. */
 const refusal = {
   code: -32001,
@@ -70,19 +146,24 @@ const refusal = {
     observed: "a button that is disabled",
     limit: { key: "timeout", value: 0, layer: "run", origin: "argument" },
     call_log: ["waiting for getByRole('button')", "  locator resolved to <button>"],
-    usage: {
-      calls: 1,
-      input_tokens: 10,
-      output_tokens: 2,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-    },
+    usage: usageSent,
     agent_task: { steps: [] },
     reason: "below_least",
   },
 };
 
 describe("errorOfReply", () => {
+  test("keeps a new code that is also an inherited property of the class table", () => {
+    const error = errorOfReply(
+      { code: -32003, message: "failed", data: { code: "constructor", retryable: false } },
+      collieErrorClasses,
+    );
+
+    expect(error).toBeInstanceOf(PageError);
+    expect(error.code).toBe("constructor");
+    expect(isCollieError(error)).toBe(false);
+  });
+
   // ADR 0079: the codes JSON-RPC 2.0 predefines map to groups, invalid
   // params and method not found to `program`, the others to `internal`.
   test.for([
@@ -208,12 +289,57 @@ describe("errorOfReply", () => {
         observed: refusal.data.observed,
         limit: refusal.data.limit,
         callLog: refusal.data.call_log,
-        usage: refusal.data.usage,
+        usage: usageRead,
         agentTask: refusal.data.agent_task,
         details: { reason: "below_least" },
       });
     },
   );
+
+  // ADRs 0099 and 0101: a program reads the usage as it reads every
+  // `ModelUsage`, by the names its type declares.
+  test("reads the usage's counts in camelCase, under each Model reference as sent", () => {
+    const { usage } = errorOfReply(refusal, collieErrorClasses);
+
+    expect({
+      inputTokens: usage?.inputTokens,
+      outputTokens: usage?.outputTokens,
+      models: Object.keys(usage?.byModel ?? {}),
+      cacheReadTokens: usage?.byModel?.["local/qwen3_coder"]?.cacheReadTokens,
+    }).toEqual({
+      inputTokens: 3600,
+      outputTokens: 900,
+      models: ["anthropic/claude-sonnet-4-5", "local/qwen3_coder"],
+      cacheReadTokens: 2000,
+    });
+  });
+
+  const counts = usageSent.by_model["local/qwen3_coder"];
+  test.for([
+    {
+      order: "before",
+      total: { inputTokens: 99, ...usageSent },
+      model: { outputTokens: 99, ...counts },
+    },
+    {
+      order: "after",
+      total: { ...usageSent, inputTokens: 99 },
+      model: { ...counts, outputTokens: 99 },
+    },
+  ])("reads the wire counts when extensions come $order them", ({ total, model }) => {
+    const usage = {
+      ...total,
+      by_model: { ...usageSent.by_model, "local/qwen3_coder": model },
+      provider_data: { inputTokens: 42 },
+    };
+
+    const error = errorOfReply(
+      { ...refusal, data: { ...refusal.data, usage } },
+      collieErrorClasses,
+    );
+
+    expect(error.usage).toEqual({ ...usageRead, provider_data: { inputTokens: 42 } });
+  });
 
   // A code's own details may use a common field's name for something else,
   // such as `response_limit_exceeded`'s byte count or a redirect cap's
@@ -442,6 +568,58 @@ describe("errorOfReply", () => {
     expect(error.url).toBe("https://example.com/cart");
   });
 
+  // A `usage` that is no `ModelUsage` is not the error's: like a `limit` of
+  // another shape, it stays in the code's details, as sent.
+  test.for([
+    { flaw: "that holds no counts", value: { kind: "proxy_bytes", amount: 12 } },
+    { flaw: "with only camelCase counts", value: usageRead },
+    {
+      flaw: "with only camelCase counts for a model",
+      value: { ...usageSent, by_model: usageRead.byModel },
+    },
+    {
+      flaw: "lacking a count",
+      value: Object.fromEntries(
+        Object.entries(usageSent).filter(([name]) => name !== "reasoning_tokens"),
+      ),
+    },
+    { flaw: "whose count is no number", value: { ...usageSent, input_tokens: "3600" } },
+    { flaw: "with a negative count", value: { ...usageSent, input_tokens: -1 } },
+    {
+      flaw: "with a fractional count for a model",
+      value: { ...usageSent, by_model: { "local/qwen3_coder": { ...counts, calls: 1.5 } } },
+    },
+    { flaw: "whose price is no amount", value: { ...usageSent, price: "free" } },
+    {
+      flaw: "whose price is a fraction of a millionth",
+      value: { ...usageSent, price: { currency: "USD", amount: 0.5 } },
+    },
+    { flaw: "whose price lacks its amount", value: { ...usageSent, price: { currency: "USD" } } },
+    {
+      flaw: "whose price's currency is no text",
+      value: { ...usageSent, price: { currency: 978, amount: 4200 } },
+    },
+    { flaw: "whose models are no map", value: { ...usageSent, by_model: ["local/qwen3_coder"] } },
+    {
+      flaw: "whose model holds no counts",
+      value: { ...usageSent, by_model: { "local/qwen3_coder": 7 } },
+    },
+  ])("leaves a usage $flaw in the code's details", ({ value }) => {
+    const error = errorOfReply(
+      {
+        code: -32006,
+        message: "model_unavailable",
+        data: { code: "model_unavailable", retryable: true, reason: "rate_limited", usage: value },
+      },
+      collieErrorClasses,
+    );
+
+    expect({ usage: error.usage, sent: error.details["usage"] }).toEqual({
+      usage: undefined,
+      sent: value,
+    });
+  });
+
   test("gives an error with no call log an empty one", () => {
     const error = errorOfReply(
       { code: -32003, message: "blocked", data: { code: "blocked", retryable: false } },
@@ -457,6 +635,14 @@ describe("replyOfError", () => {
     const error = errorOfReply(refusal, collieErrorClasses);
 
     expect(replyOfError(error)).toEqual(refusal);
+  });
+
+  // ADRs 0099 and 0101: the usage an error a program raised carries, such as
+  // a handler's own, is sent as the engine names every `ModelUsage`.
+  test("answers with a program's own usage in the engine's names", () => {
+    const error = new ModelUnavailableError("the provider is rate limited", { usage: usageRead });
+
+    expect(replyOfError(error).data["usage"]).toEqual(usageSent);
   });
 });
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import anyio.to_thread
@@ -23,8 +23,15 @@ from goodfetch_foxhound.generated.mcp_tools import (
     FoxhoundMcpProfile,
     foxhound_mcp_tools,
 )
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
+
+from .generated._dataset_page import (
+    committed_page,
+    page_through,
+    record_number,
+    records_exhausted,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -125,7 +132,19 @@ def _input_model_for(tool_name: str, schema_json: str) -> type[BaseModel]:
         if is_required:
             fields[prop_name] = (annotation, Field(description=desc))
         else:
-            fields[prop_name] = (annotation, Field(default=None, description=desc))
+            # LangChain builds its argument list from the model's serialized fields.
+            # Some optional arguments use None here but disallow null on the wire.
+            nullable = "null" in prop_map.get("type", ()) or {"type": "null"} in (
+                prop_map.get("anyOf", ())
+            )
+            fields[prop_name] = (
+                annotation,
+                Field(
+                    default=None,
+                    description=desc,
+                    exclude_if=None if nullable else lambda value: value is None,
+                ),
+            )
 
     model_config = ConfigDict(extra="allow")
     return create_model(
@@ -152,7 +171,10 @@ def _format_error(error: GoodfetchError, fallback_operation: str) -> str:
     if error.observed is not None:
         payload["observed"] = error.observed
     if error.limit is not None:
-        payload["limit"] = error.limit
+        # The SDK keeps engine enum values as strings, including newer ones.
+        payload["limit"] = error.limit.model_dump(
+            mode="json", exclude_unset=True, serialize_as_any=True
+        )
     if error.details:
         payload["details"] = dict(error.details)
     return json.dumps({"ok": False, "error": payload})
@@ -161,14 +183,6 @@ def _format_error(error: GoodfetchError, fallback_operation: str) -> str:
 # Maximum committed Records collected per `run_records` tool call, matching
 # `goodfetch-mcp` (`MAX_RECORDS_PER_CALL`).
 _MAX_RECORDS_PER_CALL = 10_000
-
-
-def _clean_params(kwargs: Mapping[str, Any]) -> dict[str, JsonValue]:
-    return {key: value for key, value in kwargs.items() if value is not None}
-
-
-def _optional_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _optional_bool(value: object) -> bool | None:
@@ -181,30 +195,8 @@ class _SyncRunOpener(Protocol):
 
 
 @runtime_checkable
-class _SyncCaller(Protocol):
-    def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        form: Form | str | None = None,
-    ) -> JsonValue: ...
-
-
-@runtime_checkable
 class _AsyncRunOpener(Protocol):
     async def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView: ...
-
-
-@runtime_checkable
-class _AsyncCaller(Protocol):
-    async def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        form: Form | str | None = None,
-    ) -> JsonValue: ...
 
 
 def _call_records_sync(
@@ -212,22 +204,14 @@ def _call_records_sync(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after = _optional_int(params.get("after"))
-    through = _optional_int(params.get("through"))
+    after = record_number(params.get("after"))
+    through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, _SyncCaller):
-        page = connection.call(
-            "dataset.page",
-            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
-            form="tool",
-        )
-        if isinstance(page, dict):
-            through = _optional_int(cast("dict[str, object]", page).get("through"))
-
-    if through is not None and (
-        through == 0 or (after is not None and after >= through)
-    ):
+    if through is None and isinstance(connection, SyncFoxhoundCaller):
+        call = partial(connection.call, form="tool")
+        through = page_through(committed_page(call, run_id, dataset_name))
+    if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []
@@ -255,22 +239,14 @@ async def _call_records_async(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after = _optional_int(params.get("after"))
-    through = _optional_int(params.get("through"))
+    after = record_number(params.get("after"))
+    through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, _AsyncCaller):
-        page = await connection.call(
-            "dataset.page",
-            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
-            form="tool",
-        )
-        if isinstance(page, dict):
-            through = _optional_int(cast("dict[str, object]", page).get("through"))
-
-    if through is not None and (
-        through == 0 or (after is not None and after >= through)
-    ):
+    if through is None and isinstance(connection, AsyncFoxhoundCaller):
+        call = partial(connection.call, form="tool")
+        through = page_through(await committed_page(call, run_id, dataset_name))
+    if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []
@@ -339,11 +315,37 @@ class FoxhoundTool(BaseTool):
                 return model
         return value
 
+    def _sole_required_argument(self) -> str:
+        schema = self.args_schema
+        required = (
+            [name for name, field in schema.model_fields.items() if field.is_required()]
+            if isinstance(schema, type) and issubclass(schema, BaseModel)
+            else []
+        )
+        if len(required) != 1:
+            msg = (
+                f"{self.name}: a string input needs exactly one required argument, "
+                f"and this tool has {len(required)}; pass a dictionary of named "
+                "arguments"
+            )
+            raise ToolException(msg)
+        return required[0]
+
+    def _to_args_and_kwargs(
+        self, tool_input: str | dict[str, Any], tool_call_id: str | None
+    ) -> tuple[tuple[str, ...], dict[str, Any]]:
+        if isinstance(tool_input, str):
+            # Name the argument before LangChain skips parsing for empty schemas.
+            tool_input = {self._sole_required_argument(): tool_input}
+        args, kwargs = super()._to_args_and_kwargs(tool_input, tool_call_id)
+        # LangChain adds None defaults. Only an explicit null disables a timeout.
+        return args, {key: value for key, value in kwargs.items() if key in tool_input}
+
     def _run(
         self,
         *args: object,
         run_manager: CallbackManagerForToolRun | None = None,
-        **kwargs: object,
+        **params: JsonValue,
     ) -> str:
         del args, run_manager
         call_fn = self._connection.call
@@ -353,7 +355,6 @@ class FoxhoundTool(BaseTool):
                 "connection; use `ainvoke` or pass a synchronous `Foxhound` connection"
             )
             raise TypeError(msg)
-        params = _clean_params(kwargs)
         try:
             if self.operation == "run.records" and hasattr(
                 self._connection, "open_crawl_run"
@@ -369,11 +370,10 @@ class FoxhoundTool(BaseTool):
         self,
         *args: object,
         run_manager: AsyncCallbackManagerForToolRun | None = None,
-        **kwargs: object,
+        **params: JsonValue,
     ) -> str:
         del args, run_manager
         call_fn = self._connection.call
-        params = _clean_params(kwargs)
         try:
             if self.operation == "run.records" and hasattr(
                 self._connection, "open_crawl_run"

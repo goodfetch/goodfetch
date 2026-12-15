@@ -1,20 +1,25 @@
 //! J-002, "Crawl a site over HTTP to Markdown and export its Dataset as
-//! JSON, CSV and Parquet", on the `cli` surface (ADRs 0063 and 0099;
-//! tickets #1512 and #1513): a person runs Foxhound's shipped executable,
-//! starts a code-free crawl of the Proving ground's catalog with `crawl
-//! start`, reading each page's Markdown and, from a `--fields` file, each
-//! product's `id`, `name` and `price`, follows its Records with `run
-//! records --follow`, and exports its Dataset with `run export --out` into
-//! files of their own, all through the Daemon of the variant's home.
+//! JSON, CSV and Parquet", on the `cli`, `sdk-rust`, `mcp-stdio` and
+//! `mcp-http` surfaces (ADRs 0063, 0070, 0099 and 0104; tickets #1512 and
+//! #1513): a person runs Foxhound's shipped executable, starts a code-free
+//! crawl of the Proving ground's catalog, reading each page's Markdown and
+//! each product's `id`, `name` and `price`, reads its Records as they arrive,
+//! and exports its Dataset as JSON, CSV and Parquet.
 #![expect(
     clippy::disallowed_methods,
-    reason = "the person's steps write the settings file and read the Exports' files"
+    reason = "the person's steps write settings, read Export files, spawn the MCP server and build the loopback Streamable HTTP client"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::TryStreamExt as _;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::tls::{CertificateExceptions, SharedTrust, Trust};
 use goodfetch_foxhound::settings::{Settings, egress, fetch, network, politeness};
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlExtraction, ExportFormat, Foxhound, RunId, Seed,
@@ -22,8 +27,20 @@ use goodfetch_foxhound::{
 use goodfetch_protocol::foxhound::crawl::{CODE_FREE_DATASET, CODE_FREE_LABEL};
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_protocol::run::Lifecycle;
-use goodfetch_test_support::{JourneyRun, cli as command_line, real_time_runtime};
-use serde_json::{Value, json};
+use goodfetch_test_support::{
+    JourneyRun, Process, StrictStdout, TestEnv, cli as command_line, real_time_runtime,
+};
+use rmcp::ServiceExt as _;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, ReadResourceRequestParams,
+    ResourceContents,
+};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_util::task::TaskTracker;
 
 use crate::crawl_commands::{settings_file, short_idle};
 use crate::export_formats::parquet_rows;
@@ -635,4 +652,700 @@ fn sdk_rust() {
     run.finish()
         .expect("J-002's sdk-rust document is written")
         .assert_proved();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum McpTransport {
+    Stdio,
+    Http,
+}
+
+impl McpTransport {
+    fn surface(self) -> &'static str {
+        match self {
+            Self::Stdio => "mcp-stdio",
+            Self::Http => "mcp-http",
+        }
+    }
+}
+
+/// Ensures a spawned MCP child process is stopped and reaped on unwind or
+/// early error so `TestEnv::drop` never observes leaked child processes.
+struct ReapOnDrop(Option<Process>);
+
+impl ReapOnDrop {
+    fn new(process: Process) -> Self {
+        Self(Some(process))
+    }
+
+    fn as_process(&self) -> &Process {
+        self.0.as_ref().expect("process still owned")
+    }
+
+    fn into_inner(mut self) -> Process {
+        self.0.take().expect("process still owned")
+    }
+}
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(process) = self.0.take() {
+            let _ = process.interrupt_and_wait(Duration::from_secs(2));
+        }
+    }
+}
+
+enum McpChild {
+    Stdio {
+        process: ReapOnDrop,
+        tasks: TaskTracker,
+        strict_error: Arc<goodfetch_engine::sync::Mutex<Option<String>>>,
+    },
+    Http {
+        process: ReapOnDrop,
+        stdout_reader: BufReader<std::process::ChildStdout>,
+    },
+}
+
+struct McpSession {
+    client: Option<RunningService<RoleClient, ()>>,
+    child: Option<McpChild>,
+    server_name: String,
+    server_version: String,
+}
+
+impl McpSession {
+    fn start(
+        transport: McpTransport,
+        env: &TestEnv,
+        engine: &Path,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Self {
+        let (client, child) = match transport {
+            McpTransport::Stdio => runtime.block_on(start_mcp_stdio(env, engine)),
+            McpTransport::Http => start_mcp_http(env, engine, runtime),
+        };
+        let peer_info = client
+            .peer_info()
+            .expect("MCP initialize reports peer info");
+        let server_info = peer_info
+            .server_info
+            .as_ref()
+            .expect("MCP initialize reports serverInfo");
+        let server_name = server_info.name.clone();
+        let server_version = server_info.version.clone();
+        Self {
+            client: Some(client),
+            child: Some(child),
+            server_name,
+            server_version,
+        }
+    }
+
+    fn client(&self) -> &RunningService<RoleClient, ()> {
+        self.client.as_ref().expect("MCP client open")
+    }
+
+    fn stop(mut self, runtime: &tokio::runtime::Runtime) -> Result<(), String> {
+        let client = self.client.take();
+        let child = self.child.take();
+        runtime.block_on(async move {
+            if let Some(client) = client {
+                let _ = client.cancel().await;
+            }
+            match child {
+                Some(McpChild::Stdio {
+                    process,
+                    tasks,
+                    strict_error,
+                }) => {
+                    let process = process.into_inner();
+                    if tokio::time::timeout(Duration::from_secs(5), tasks.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = process.interrupt_and_wait(Duration::from_secs(2));
+                        let _ = tokio::time::timeout(Duration::from_secs(3), tasks.wait()).await;
+                    } else if !matches!(process.wait_within(Duration::from_secs(3)), Ok(Some(_))) {
+                        let _ = process.stop();
+                    }
+                    if let Some(err) = strict_error.lock().take() {
+                        return Err(format!("MCP stdio StrictStdout violation: {err}"));
+                    }
+                    Ok(())
+                }
+                Some(McpChild::Http {
+                    process,
+                    mut stdout_reader,
+                }) => {
+                    let process = process.into_inner();
+                    let _ = process.interrupt_and_wait(Duration::from_secs(3));
+                    let mut trailing = String::new();
+                    let _ = stdout_reader.read_to_string(&mut trailing);
+                    if !trailing.is_empty() {
+                        return Err(format!(
+                            "unexpected trailing bytes on MCP HTTP stdout: {trailing:?}"
+                        ));
+                    }
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+async fn start_mcp_stdio(
+    env: &TestEnv,
+    engine: &Path,
+) -> (RunningService<RoleClient, ()>, McpChild) {
+    let mut cmd = env.process_command(engine);
+    cmd.args(["mcp", "--attached"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let process = ReapOnDrop::new(env.spawn(&mut cmd).expect("spawn goodfetch-foxhound mcp"));
+    let mut strict = StrictStdout::of(process.as_process())
+        .expect("MCP stdio stdout and stderr are piped")
+        .within(Duration::from_secs(60));
+    let mut child_stdin = process
+        .as_process()
+        .child()
+        .stdin
+        .take()
+        .expect("MCP stdio stdin piped");
+
+    let (client_read, mut proxy_write) = tokio::io::duplex(64 * 1024);
+    let (mut proxy_read, client_write) = tokio::io::duplex(64 * 1024);
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let strict_error: Arc<goodfetch_engine::sync::Mutex<Option<String>>> =
+        Arc::new(goodfetch_engine::sync::Mutex::new(None));
+    let strict_error_reader = Arc::clone(&strict_error);
+
+    let tasks = TaskTracker::new();
+    tasks.spawn_blocking(move || {
+        loop {
+            if strict.is_quiet_for(Duration::from_millis(250)) {
+                continue;
+            }
+            match strict.try_next() {
+                Ok(Some(value)) => {
+                    let mut line = serde_json::to_string(&value)
+                        .expect("StrictStdout JSON-RPC value serializes");
+                    line.push('\n');
+                    let _ = line_tx.send(line);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    *strict_error_reader.lock() = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+    });
+    tasks.spawn(async move {
+        while let Some(line) = line_rx.recv().await {
+            if proxy_write.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    tasks.spawn(async move {
+        let mut buf = [0_u8; 8192];
+        loop {
+            match proxy_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stdin_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tasks.spawn_blocking(move || {
+        while let Ok(chunk) = stdin_rx.recv() {
+            if child_stdin.write_all(&chunk).is_err() || child_stdin.flush().is_err() {
+                break;
+            }
+        }
+    });
+    tasks.close();
+
+    match ().serve((client_read, client_write)).await {
+        Ok(client) => (
+            client,
+            McpChild::Stdio {
+                process,
+                tasks,
+                strict_error,
+            },
+        ),
+        Err(serve_err) => {
+            let process = process.into_inner();
+            let _ = process.interrupt_and_wait(Duration::from_secs(2));
+            let _ = tokio::time::timeout(Duration::from_secs(5), tasks.wait()).await;
+            if let Some(strict_msg) = strict_error.lock().take() {
+                panic!(
+                    "MCP stdio StrictStdout violation during initialize ({serve_err}): {strict_msg}"
+                );
+            }
+            panic!("rmcp stdio client initialized: {serve_err}");
+        }
+    }
+}
+
+fn start_mcp_http(
+    env: &TestEnv,
+    engine: &Path,
+    runtime: &tokio::runtime::Runtime,
+) -> (RunningService<RoleClient, ()>, McpChild) {
+    let mut cmd = env.process_command(engine);
+    cmd.args(["mcp", "--http", "127.0.0.1:0", "--attached"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let process = ReapOnDrop::new(env.spawn(&mut cmd).unwrap());
+    let mut stdout_reader = BufReader::new(process.as_process().child().stdout.take().unwrap());
+    let mut first_line = String::new();
+    let read = stdout_reader.read_line(&mut first_line).unwrap();
+    assert!(read > 0, "mcp --http must print startup record on stdout");
+    let startup: Value = serde_json::from_str(first_line.trim()).unwrap_or_else(|err| {
+        panic!("invalid MCP HTTP startup JSON ({err}): {first_line:?}");
+    });
+    let url = startup["address"].as_str().expect("address").to_owned();
+    let token = startup["token"].as_str().expect("token").to_owned();
+    assert!(
+        url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp"),
+        "unexpected MCP HTTP address: {url}"
+    );
+    assert!(
+        !token.is_empty(),
+        "MCP HTTP startup token must be non-empty"
+    );
+
+    let client = runtime.block_on(async {
+        let tls = SharedTrust::new(
+            Trust::default(),
+            CertificateExceptions::default(),
+            Clock::system(),
+        )
+        .client_config(None);
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let transport = StreamableHttpClientTransport::with_client(
+            http,
+            StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+        );
+        ().serve(transport)
+            .await
+            .expect("rmcp Streamable HTTP client initialized")
+    });
+    (
+        client,
+        McpChild::Http {
+            process,
+            stdout_reader,
+        },
+    )
+}
+
+async fn mcp_call_tool(
+    client: &RunningService<RoleClient, ()>,
+    name: &'static str,
+    arguments: Value,
+) -> CallToolResult {
+    let args = arguments.as_object().cloned().unwrap_or_else(Map::new);
+    let result = client
+        .call_tool(CallToolRequestParams::new(name).with_arguments(args))
+        .await
+        .unwrap_or_else(|err| panic!("MCP tool `{name}` call failed: {err}"));
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "MCP tool `{name}` returned error: {result:?}"
+    );
+    result
+}
+
+async fn mcp_read_all_records(
+    client: &RunningService<RoleClient, ()>,
+    run_id: &str,
+    dataset: &str,
+) -> Vec<Value> {
+    let mut records = Vec::new();
+    let mut after: Option<u64> = None;
+    loop {
+        let mut args = json!({ "run_id": run_id, "dataset": dataset });
+        if let Some(cursor) = after {
+            args["after"] = json!(cursor);
+        }
+        let reply = mcp_call_tool(client, "run_records", args).await;
+        let payload = reply
+            .structured_content
+            .as_ref()
+            .expect("run_records returns structuredContent");
+        let page = payload["records"]
+            .as_array()
+            .expect("run_records structuredContent.records");
+        records.extend(page.iter().cloned());
+        if payload.get("truncated").and_then(Value::as_bool) == Some(true) {
+            let last = payload["last"]
+                .as_u64()
+                .expect("truncated run_records includes last");
+            assert!(
+                after.is_none_or(|prev| last > prev),
+                "run_records cursor did not advance: {payload}"
+            );
+            after = Some(last);
+        } else {
+            break;
+        }
+    }
+    records
+}
+
+async fn mcp_read_all_outcomes(
+    client: &RunningService<RoleClient, ()>,
+    run_id: &str,
+) -> Vec<Value> {
+    let mut outcomes = Vec::new();
+    let mut after: Option<u64> = None;
+    loop {
+        let mut args = json!({ "run_id": run_id });
+        if let Some(cursor) = after {
+            args["after"] = json!(cursor);
+        }
+        let reply = mcp_call_tool(client, "run_outcomes", args).await;
+        let payload = reply
+            .structured_content
+            .as_ref()
+            .expect("run_outcomes returns structuredContent");
+        let page = payload["outcomes"]
+            .as_array()
+            .expect("run_outcomes structuredContent.outcomes");
+        outcomes.extend(page.iter().cloned());
+        if payload["ended"].as_bool() == Some(true) {
+            break;
+        }
+        let next = payload["next"]
+            .as_u64()
+            .expect("run_outcomes includes next cursor");
+        after = Some(next);
+    }
+    outcomes
+}
+
+async fn mcp_export_bytes(
+    client: &RunningService<RoleClient, ()>,
+    run_id: &str,
+    dataset: &str,
+    format: &str,
+) -> (Value, Vec<u8>) {
+    let reply = mcp_call_tool(
+        client,
+        "run_export",
+        json!({ "run_id": run_id, "dataset": dataset, "format": format }),
+    )
+    .await;
+    let descriptor = reply
+        .structured_content
+        .clone()
+        .expect("run_export returns structuredContent");
+    let link = reply
+        .content
+        .iter()
+        .find_map(ContentBlock::as_resource_link)
+        .unwrap_or_else(|| panic!("run_export `{format}` missing resource_link: {reply:?}"));
+    assert!(
+        link.uri.starts_with("goodfetch://exports/"),
+        "unexpected export resource URI: {}",
+        link.uri
+    );
+    let read = client
+        .read_resource(ReadResourceRequestParams::new(link.uri.clone()))
+        .await
+        .unwrap_or_else(|err| panic!("resources/read `{}` failed: {err}", link.uri));
+    let bytes = match read
+        .contents
+        .into_iter()
+        .next()
+        .expect("export resource has contents")
+    {
+        ResourceContents::TextResourceContents { text, .. } => text.into_bytes(),
+        ResourceContents::BlobResourceContents { blob, .. } => {
+            data_encoding::BASE64.decode(blob.as_bytes()).unwrap()
+        }
+        other => panic!("unexpected export resource contents: {other:?}"),
+    };
+    (descriptor, bytes)
+}
+
+fn verify_mcp_exports(committed: &[Value], exports: &[(String, Value, Vec<u8>)]) {
+    let values: Vec<Value> = committed
+        .iter()
+        .map(|record| record["value"].clone())
+        .collect();
+    let fields: BTreeSet<String> = values
+        .iter()
+        .flat_map(|value| value.as_object().unwrap().keys().cloned())
+        .collect();
+    let mut held = Vec::new();
+    for (format, descriptor, bytes) in exports {
+        assert_eq!(json!(bytes.len()), descriptor["size"], "{format}");
+        let (count, columns): (usize, BTreeSet<String>) = match format.as_str() {
+            "json" => {
+                let exported: Vec<Value> = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(exported, values);
+                (exported.len(), fields.clone())
+            }
+            "csv" => {
+                let mut reader = csv::Reader::from_reader(bytes.as_slice());
+                let columns = reader
+                    .headers()
+                    .unwrap()
+                    .iter()
+                    .map(str::to_owned)
+                    .collect();
+                (reader.records().map(Result::unwrap).count(), columns)
+            }
+            _ => {
+                let (columns, rows) = parquet_rows(bytes.clone());
+                (
+                    rows.len(),
+                    columns.into_iter().map(|(name, _)| name).collect(),
+                )
+            }
+        };
+        held.push((
+            format.clone(),
+            descriptor["records"].clone(),
+            count,
+            columns,
+        ));
+    }
+    let expected: Vec<_> = ["json", "csv", "parquet"]
+        .iter()
+        .map(|format| {
+            (
+                (*format).to_owned(),
+                json!(values.len()),
+                values.len(),
+                fields.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(held, expected);
+}
+
+fn run_mcp_journey(transport: McpTransport) {
+    let surface = transport.surface();
+    let mut run = JourneyRun::start(
+        "J-002",
+        surface,
+        Path::new(FOXHOUND),
+        ResultDocument::journey,
+    )
+    .unwrap_or_else(|err| panic!("J-002's {surface} variant starts: {err}"));
+    let runtime = real_time_runtime();
+    let mut version = String::new();
+    let mut server_name = String::new();
+    let mut server_version = String::new();
+    let mut session: Option<McpSession> = None;
+    let mut followed: Vec<Value> = Vec::new();
+    let mut committed: Vec<Value> = Vec::new();
+    let mut outcomes: Vec<Value> = Vec::new();
+    let mut exports: Vec<(String, Value, Vec<u8>)> = Vec::new();
+
+    run.step(
+        "Install Foxhound into a fresh project from the commit's packages alone, with install scripts ignored: the surface's SDK package, or Foxhound's executable on the other surfaces",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-002 has a Proving ground");
+            run.env().user_configuration(&format!(
+                "{}politeness.domain.delay = 0\n",
+                proving_ground.description().reaching()
+            ));
+            run.env().log_level("trace");
+            let output = run.command().arg("--version").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            version = String::from_utf8(output.stdout).unwrap();
+            let started = McpSession::start(transport, run.env(), run.engine(), &runtime);
+            server_name.clone_from(&started.server_name);
+            server_version.clone_from(&started.server_version);
+            session = Some(started);
+        },
+    );
+    run.step(
+        "Crawl the catalog over HTTP with no browser, from its first listing page, turning each page into Markdown",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-002 has a Proving ground");
+            let start = proving_ground.start_url("catalog/1").unwrap();
+            let client = session.as_ref().expect("MCP session started").client();
+            let started = runtime.block_on(mcp_call_tool(
+                client,
+                "crawl_start",
+                json!({
+                    "run_id": RUN,
+                    "seeds": [{ "url": start, "label": CODE_FREE_LABEL }],
+                    "extraction": {
+                        "formats": { "markdown": true },
+                        "follow": "scope",
+                        "fields": fields_read(),
+                    },
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                    },
+                }),
+            ));
+            let run_id = started
+                .structured_content
+                .as_ref()
+                .and_then(|v| v["run_id"].as_str())
+                .expect("crawl_start returns run_id");
+            assert_eq!(run_id, RUN, "{started:?}");
+        },
+    );
+    run.step("Read the crawl's Records as they arrive", |_| {
+        let client = session.as_ref().expect("MCP session started").client();
+        let (streamed, ended_outcomes) = runtime.block_on(async {
+            let records = mcp_read_all_records(client, RUN, CODE_FREE_DATASET).await;
+            let outcomes = mcp_read_all_outcomes(client, RUN).await;
+            (records, outcomes)
+        });
+        followed = streamed;
+        outcomes = ended_outcomes;
+    });
+    run.step(
+        "Export the crawl's Dataset as JSON, as CSV and as Parquet",
+        |_| {
+            let active = session.take().expect("MCP session started");
+            let client = active.client();
+            let (exported, all_committed) = runtime.block_on(async {
+                let mut exported = Vec::new();
+                for format in ["json", "csv", "parquet"] {
+                    let (descriptor, bytes) =
+                        mcp_export_bytes(client, RUN, CODE_FREE_DATASET, format).await;
+                    exported.push((format.to_owned(), descriptor, bytes));
+                }
+                let records = mcp_read_all_records(client, RUN, CODE_FREE_DATASET).await;
+                (exported, records)
+            });
+            active
+                .stop(&runtime)
+                .unwrap_or_else(|err| panic!("MCP session teardown failed: {err}"));
+            exports = exported;
+            committed = all_committed;
+        },
+    );
+
+    // If an earlier step failed before Step 4 took ownership, stop and reap the
+    // MCP server here so `run.finish()` writes the failed result document
+    // cleanly without leaving a live child process behind.
+    if let Some(active) = session.take() {
+        let _ = active.stop(&runtime);
+    }
+
+    run.check(
+        "The installed package runs, and reports the commit's Product version, the one Foxhound's executable and every SDK package report",
+        |_| {
+            assert_eq!(
+                version.trim(),
+                format!("goodfetch-foxhound {}", env!("CARGO_PKG_VERSION"))
+            );
+            assert_eq!(server_name, "goodfetch-foxhound");
+            assert_eq!(server_version, env!("CARGO_PKG_VERSION"));
+        },
+    );
+    let products: Vec<Value> = committed
+        .iter()
+        .filter(|record| record["value"]["id"].is_string())
+        .map(|record| {
+            PRODUCT_FIELDS
+                .iter()
+                .map(|field| ((*field).to_owned(), record["value"][*field].clone()))
+                .collect::<Map<String, Value>>()
+                .into()
+        })
+        .collect();
+    run.expect_task(
+        "The oracle verifies the crawl's Records",
+        &json!({ "status": "success", "records": products }),
+    );
+    run.check(
+        "The crawl fetched every page over HTTP and launched no browser",
+        |_| {
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            let tiers: BTreeSet<String> = committed
+                .iter()
+                .map(|record| text(&record["provenance"]["tier"]["tier"]))
+                .collect();
+            let kinds: BTreeSet<String> = outcomes
+                .iter()
+                .map(|outcome| text(&outcome["kind"]))
+                .collect();
+            assert_eq!(
+                (tiers, kinds, committed.len() == outcomes.len()),
+                (
+                    BTreeSet::from(["http".to_owned()]),
+                    BTreeSet::from(["succeeded".to_owned()]),
+                    true,
+                ),
+                "{outcomes:?}"
+            );
+        },
+    );
+    run.check("Each Record holds its page's Markdown", |_| {
+        assert!(
+            !committed.is_empty()
+                && committed.iter().all(|record| record["value"]["markdown"]
+                    .as_str()
+                    .is_some_and(|markdown| !markdown.is_empty())),
+            "{committed:?}"
+        );
+    });
+    run.check(
+        "The Records read as they arrived are the Dataset's, in order from its first, each once",
+        |_| {
+            let numbers: Vec<Value> = followed
+                .iter()
+                .map(|record| record["number"].clone())
+                .collect();
+            let expected: Vec<Value> = (1..=committed.len()).map(|number| json!(number)).collect();
+            assert_eq!((numbers, &followed), (expected, &committed));
+        },
+    );
+    run.check(
+        "The JSON, CSV and Parquet Exports each hold every Record of the Dataset, with every field",
+        |_| verify_mcp_exports(&committed, &exports),
+    );
+    run.finish()
+        .unwrap_or_else(|err| panic!("J-002's {surface} document is written: {err}"))
+        .assert_proved();
+}
+
+/// J-002 on `mcp-stdio`: drives `goodfetch-foxhound mcp` over stdio to crawl
+/// `catalog/1` over HTTP to Markdown with fields, reads Records as they arrive
+/// via `run_records`, and exports JSON, CSV and Parquet via `run_export` and
+/// `resources/read`.
+///
+/// Covers: `story:6-276`, `row:SA-01`, `row:CO-18`, `row:CO-25`, `row:CO-27`, `row:CO-29`, `mcp-profile:crawl`
+#[test]
+fn mcp_stdio() {
+    run_mcp_journey(McpTransport::Stdio);
+}
+
+/// J-002 on `mcp-http`: drives `goodfetch-foxhound mcp --http` over Streamable
+/// HTTP to crawl `catalog/1` over HTTP to Markdown with fields, reads Records
+/// as they arrive via `run_records`, and exports JSON, CSV and Parquet via
+/// `run_export` and `resources/read`.
+///
+/// Covers: `story:6-276`, `row:SA-01`, `row:CO-18`, `row:CO-25`, `row:CO-27`, `row:CO-29`, `mcp-profile:crawl`
+#[test]
+fn mcp_http() {
+    run_mcp_journey(McpTransport::Http);
 }

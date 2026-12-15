@@ -6,9 +6,14 @@ packages: []
 
 overrides:
   # Crawlee's core takes minimatch 9, whose pattern preprocessing can grow
-  # without bound (GHSA-g3hv-75wg-m249), fixed in 11.0.1; Crawlee 3.18.2 has
-  # no release that takes 11. It calls only `minimatch()` and `new
-  # Minimatch` (its glob matching of enqueued links and sitemaps), which 11
-  # keeps, as the workspace's same override says. Remove once Crawlee's range
-  # resolves to 11.0.1 or later.
-  "minimatch@<11.0.1": 11.0.3
+  # without bound (GHSA-g3hv-75wg-m249) and 11.0.x advisories
+  # (GHSA-cf2h-pxjq-68xw et al.), fixed in 11.0.8; Crawlee 3.18.2 has no
+  # release that takes 11. It calls only `minimatch()` and `new Minimatch`
+  # (its glob matching of enqueued links and sitemaps), which 11 keeps, as the
+  # workspace's same override says. Remove once Crawlee's range resolves to
+  # 11.0.8 or later.
+  "minimatch@<11.0.8": 11.0.13
+  # Crawlee's cheerio dependency pulls css-what <8.1.0 (GHSA-2xp8-p559-r942
+  # et al., fixed in 8.1.0). Remove once cheerio/css-select resolves to 8.1.0
+  # or later.
+  "css-what@<8.1.0": 8.1.0

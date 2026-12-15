@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::catalog::ErrorGroup;
 use crate::entries::MODULES;
+use crate::jsonrpc::ErrorObject;
 
 /// The hidden command of each Product's executable that runs it as an
 /// Attached engine over stdio, which an SDK, a test's Client and the
@@ -56,6 +57,26 @@ pub struct CommandError {
     /// The Error code's own details, such as `fix`.
     #[serde(flatten)]
     pub details: Map<String, Value>,
+}
+
+impl CommandError {
+    /// Projects an engine failure for both CLI JSON and MCP tool results.
+    #[must_use]
+    pub fn from_rpc(mut error: ErrorObject, operation: Option<&str>) -> Self {
+        // Flattened details must neither duplicate CLI keys nor replace them
+        // in MCP. The operation here is the command's, even for nested failures.
+        for field in ["code", "group", "retryable", "message", "operation"] {
+            error.data.details.remove(field);
+        }
+        Self {
+            group: error.group(),
+            code: error.data.code,
+            retryable: error.data.retryable,
+            message: error.message,
+            operation: operation.map(str::to_owned),
+            details: error.data.details,
+        }
+    }
 }
 
 /// A row of ADR 0069's exit-code table: the exit code of a CLI command and

@@ -149,6 +149,10 @@ path = "crates/goodfetch-collie-client/src/file_saving.rs"
 how = "masked: saves bytes streamed from the Daemon over RPC (already masked at `Scope::Returned` by the engine's RPC layer) into a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
 
 [[writer]]
+path = "crates/goodfetch-collie-client/src/transport.rs"
+how = "holds no value: `attached_pipe` opens the child ends of the Attached engine's Windows named pipes via `OpenOptions` only to hand them to the child's `Stdio` and never writes through them"
+
+[[writer]]
 path = "crates/goodfetch-collie/src/executable/browser_host.rs"
 how = "holds no value: copies optional machine `configuration.toml` and `operator-policy.toml` (settings and Secret references, never resolved values) into the Browser host ephemeral home via `fs::copy`"
 

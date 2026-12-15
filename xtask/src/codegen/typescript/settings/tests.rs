@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
-use super::{foxhound_settings_files, scope_type, settings_files};
+use super::{foxhound_settings_files, settings_files};
 use crate::codegen::layer::Setting;
+use crate::codegen::settings_tree::scope_type;
 
 fn setting(name: &str, value: Value, clearable: bool, scopes: &[&str]) -> Setting {
     Setting {

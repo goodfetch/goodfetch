@@ -1,7 +1,7 @@
 """Unit tests for `FoxhoundDatasetLoader` in `goodfetch-foxhound-langchain`.
 
-Uses the Scripted engine (`sdk-python/crawl/loader-lazy.json`) with zero
-hand-written SDK fakes to prove:
+Uses the Scripted engine (`sdk-python/crawl/loader-*.json`) to check:
+- finite reads stop at the committed Record, while live reads skip the probe;
 - 2-record laziness (`$/cancel` sent immediately after 2 Documents);
 - authoritative provenance keys (`run_id`, `dataset`, `number`, `url`,
   `request_id`, `committed_at`) cannot be clobbered by `metadata_fields`;
@@ -23,7 +23,7 @@ from goodfetch_foxhound.crawl import DatasetRecord
 from goodfetch_foxhound.generated.models import RecordProvenance
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_foxhound_langchain import FoxhoundDatasetLoader, FoxhoundLoaderClient
-from goodfetch_test_support import Finished, play_script
+from goodfetch_test_support import Finished, Way, play_script, three_ways
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -184,79 +184,65 @@ async def test_alazy_load_offloads_sync_client_and_detects_async() -> None:
     assert [d.page_content for d in async_docs] == ["async-no-call"]
 
 
+async def _load_no_records(
+    way: Way, script: str, *, after: int | None, follow: bool = False
+) -> None:
+    played = play_script(f"sdk-python/crawl/loader-{script}.json")
+
+    def loader(client: FoxhoundLoaderClient) -> FoxhoundDatasetLoader:
+        return FoxhoundDatasetLoader(
+            client, run_id="read-run", dataset="catalog", after=after, follow=follow
+        )
+
+    if way is Way.SYNC:
+        with connect_over(played.transport) as sync_client:
+            documents = list(loader(sync_client).lazy_load())
+    else:
+        async with async_connect_over(played.transport) as client:
+            documents = [doc async for doc in loader(client).alazy_load()]
+
+    assert played.done() == Finished()
+    assert documents == []
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-1138")
+@three_ways
+@pytest.mark.parametrize(
+    ("script", "after"),
+    [
+        pytest.param("empty", None, id="empty"),
+        pytest.param("empty", 0, id="zero"),
+        pytest.param("caught-up", 2, id="caught-up"),
+        pytest.param("caught-up", 3, id="beyond"),
+    ],
+)
+async def test_finite_load_opens_no_stream_without_a_record_to_read(
+    way: Way, script: str, after: int | None
+) -> None:
+    """One page request settles an empty Dataset and a caught-up cursor."""
+    await _load_no_records(way, script, after=after)
+
+
 @pytest.mark.covers("adapter:langchain", "story:11-1138")
 @pytest.mark.anyio
-async def test_loader_ignores_boolean_through_cursor() -> None:
-    """Boolean `through` values from `dataset.page` are rejected as non-int."""
-    observed_sync_through: list[int | None] = []
-    observed_async_through: list[int | None] = []
+async def test_aload_offloads_a_finite_read_with_a_sync_client() -> None:
+    """The offloaded read keeps the page's ceiling and resumes after its cursor."""
+    played = play_script("sdk-python/crawl/loader-resume.json")
+    with connect_over(played.transport) as client:
+        loader = FoxhoundDatasetLoader(
+            client, run_id="read-run", dataset="catalog", after=2
+        )
+        documents = await loader.aload()
 
-    class _SyncBoolThroughView:
-        def __enter__(self) -> Self:
-            return self
+    assert played.done() == Finished()
+    [document] = documents
+    assert document.page_content == "Item 3"
+    assert document.metadata["number"] == 3
+    assert document.metadata["committed_at"] == "2026-03-04T05:06:07.123000+00:00"
 
-        def __exit__(self, *_exc: object) -> None:
-            return None
 
-        def records(
-            self,
-            _dataset: object,
-            *,
-            after: int | None = None,
-            through: int | None = None,
-        ) -> Iterator[DatasetRecord[dict[str, object]]]:
-            del after
-            observed_sync_through.append(through)
-            return iter(())
-
-    class _SyncBoolThroughClient:
-        def call(self, _method: str, _params: object) -> dict[str, object]:
-            return {"through": True}
-
-        def open_crawl_run(self, _run_id: str) -> _SyncBoolThroughView:
-            return _SyncBoolThroughView()
-
-    class _AsyncBoolThroughView:
-        async def __aenter__(self) -> Self:
-            return self
-
-        async def __aexit__(self, *_exc: object) -> None:
-            return None
-
-        async def records(
-            self,
-            _dataset: object,
-            *,
-            after: int | None = None,
-            through: int | None = None,
-        ) -> AsyncIterator[DatasetRecord[dict[str, object]]]:
-            del after
-            observed_async_through.append(through)
-            if False:
-                yield cast("DatasetRecord[dict[str, object]]", None)
-
-    class _AsyncBoolThroughClient:
-        async def call(self, _method: str, _params: object) -> dict[str, object]:
-            await anyio.lowlevel.checkpoint()
-            return {"through": True}
-
-        async def open_crawl_run(self, _run_id: str) -> _AsyncBoolThroughView:
-            return _AsyncBoolThroughView()
-
-    sync_loader = FoxhoundDatasetLoader(
-        cast("FoxhoundLoaderClient", _SyncBoolThroughClient()),
-        run_id="r-bool",
-        dataset="catalog",
-        follow=False,
-    )
-    assert list(sync_loader.lazy_load()) == []
-    assert observed_sync_through == [None]
-
-    async_loader = FoxhoundDatasetLoader(
-        cast("FoxhoundLoaderClient", _AsyncBoolThroughClient()),
-        run_id="r-bool",
-        dataset="catalog",
-        follow=False,
-    )
-    assert [doc async for doc in async_loader.alazy_load()] == []
-    assert observed_async_through == [None]
+@pytest.mark.covers("adapter:langchain", "story:11-1138")
+@three_ways
+async def test_following_load_reads_past_the_committed_records(way: Way) -> None:
+    """`follow=True` asks for no ceiling, even with the cursor caught up."""
+    await _load_no_records(way, "follow", after=2, follow=True)

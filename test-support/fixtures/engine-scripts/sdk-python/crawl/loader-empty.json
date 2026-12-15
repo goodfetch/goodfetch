@@ -1,0 +1,41 @@
+{
+  "description": "A finite read of an empty Dataset ends after one page request.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "dataset.page",
+        "params": {
+          "_meta": { "raw": true },
+          "run_id": "read-run",
+          "dataset": "catalog",
+          "columns": [],
+          "limit": 1
+        }
+      }
+    },
+    { "reply": { "result": { "records": [], "through": 0 } } }
+  ]
+}

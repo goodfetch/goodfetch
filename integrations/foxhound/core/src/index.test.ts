@@ -184,11 +184,11 @@ describe("@goodfetch/foxhound-integrations-core", () => {
           jsonrpc: "2.0",
           id: 1,
           error: {
-            code: -32001,
+            code: -32006,
             message: "protocol version 99.0 is not supported",
             data: {
               code: "protocol_version_unsupported",
-              group: "program",
+              retryable: false,
             },
           },
         },
@@ -196,22 +196,22 @@ describe("@goodfetch/foxhound-integrations-core", () => {
       );
       expect(versionErr).toBeInstanceOf(IntegrationToolError);
       expect(versionErr.code).toBe("protocol_version_unsupported");
-      expect(versionErr.group).toBe("program");
+      expect(versionErr.group).toBe("unavailable");
       expect(versionErr.fix.length).toBeGreaterThan(0);
 
       const authErr = parseRpcError(
         {
           jsonrpc: "2.0",
-          id: 1,
+          id: null,
           error: {
-            code: -32002,
+            code: -32600,
             message: "unauthorized",
-            data: { code: "unauthorized", group: "refused" },
+            data: { code: "invalid_request", retryable: false },
           },
         },
         401,
       );
-      expect(authErr.code).toBe("unauthorized");
+      expect(authErr.code).toBe("invalid_request");
       expect(authErr.group).toBe("refused");
       expect(authErr.fix.length).toBeGreaterThan(0);
 
@@ -220,15 +220,15 @@ describe("@goodfetch/foxhound-integrations-core", () => {
           jsonrpc: "2.0",
           id: 1,
           error: {
-            code: -32001,
+            code: -32006,
             message: "Foxhound operation on Collie engine",
-            data: { code: "not_in_product", group: "program" },
+            data: { code: "not_in_product", retryable: false },
           },
         },
         400,
       );
       expect(productErr.code).toBe("not_in_product");
-      expect(productErr.group).toBe("program");
+      expect(productErr.group).toBe("unavailable");
       expect(productErr.fix.length).toBeGreaterThan(0);
     },
   );

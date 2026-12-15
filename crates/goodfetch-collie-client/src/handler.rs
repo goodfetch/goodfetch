@@ -20,30 +20,23 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use goodfetch_protocol::catalog::{ErrorCodeDefinition, ErrorGroup};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
+use goodfetch_protocol::catalog::{ErrorGroup, PluginKind, Product};
+use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::entries;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, ProtocolFailure, Request, RequestId, Response, Version,
 };
-use goodfetch_protocol::model::{
-    MODEL_UNAVAILABLE, ModelUnavailableDetails, ModelUnavailableReason,
-};
-use goodfetch_protocol::page::proxy::{
-    PROXY_PROVIDER_UNAVAILABLE, ProxyProviderFailure, ProxyProviderUnavailableDetails,
-};
-use goodfetch_protocol::plugin::extractor::{EXTRACTOR_UNAVAILABLE, ExtractorUnavailableDetails};
+use goodfetch_protocol::model::{ModelUnavailableDetails, ModelUnavailableReason};
+use goodfetch_protocol::page::proxy::{ProxyProviderFailure, ProxyProviderUnavailableDetails};
+use goodfetch_protocol::plugin::extractor::ExtractorUnavailableDetails;
 use goodfetch_protocol::plugin::kinds::{
-    BROWSER_BACKEND_UNAVAILABLE, BrowserBackendUnavailableDetails, CHALLENGE_SOLVER_UNAVAILABLE,
-    CODE_SOURCE_UNAVAILABLE, ChallengeSolverUnavailableDetails, CodeSourceUnavailableDetails,
-    DECISION_PROVIDER_UNAVAILABLE, DecisionProviderUnavailableDetails,
-    PluginHandlerUnavailableDetails, SEARCH_PROVIDER_UNAVAILABLE, SearchProviderUnavailableDetails,
+    BrowserBackendUnavailableDetails, ChallengeSolverUnavailableDetails,
+    CodeSourceUnavailableDetails, DecisionProviderUnavailableDetails,
+    PluginHandlerUnavailableDetails, SearchProviderUnavailableDetails,
 };
-use goodfetch_protocol::plugin::notification::{
-    NOTIFICATION_CHANNEL_UNAVAILABLE, NotificationChannelUnavailableDetails,
-};
-use goodfetch_protocol::secrets::{SECRET_UNAVAILABLE, SecretFailure, SecretUnavailableDetails};
+use goodfetch_protocol::plugin::notification::NotificationChannelUnavailableDetails;
+use goodfetch_protocol::secrets::{SecretFailure, SecretUnavailableDetails};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -93,7 +86,7 @@ enum DropOutcome {
     /// A Collie built-in Plugin-kind SDK handler call dropped unanswered fails
     /// with its kind's unreachable code (`<kind>_unavailable`, ADR 0104).
     KindUnavailable {
-        kind: &'static str,
+        kind: &'static PluginKind,
         handler: String,
         reference: Option<String>,
     },
@@ -115,7 +108,7 @@ impl std::fmt::Debug for DropOutcome {
                 reference,
             } => formatter
                 .debug_struct("KindUnavailable")
-                .field("kind", kind)
+                .field("kind", &kind.name)
                 .field("handler", handler)
                 .field("reference", reference)
                 .finish(),
@@ -289,32 +282,36 @@ impl Streams {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let id = request.id.clone();
         let params = request.params.unwrap_or(Value::Null);
-        let builtin_kind = plugin_kind_for_method(&request.method);
-        let extra_kind = if builtin_kind.is_none() {
+        let catalog = plugin_kind_for_method(&request.method);
+        // The catalog spans both Products. Only Collie's methods have built-in
+        // detail builders here. Other Products register theirs on the Connection.
+        let extra_kind = if matches!(catalog, Some((Product::Collie, _))) {
+            None
+        } else {
             self.state()
                 .extra_kinds
                 .get(request.method.as_str())
                 .copied()
-        } else {
-            None
         };
-        let plugin_kind = builtin_kind.or_else(|| extra_kind.map(|binding| binding.kind));
+        let plugin_kind = extra_kind
+            .map(|binding| binding.kind)
+            .or_else(|| catalog.map(|(_, kind)| kind.name));
         let handler_name = params
             .get("handler")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let on_drop = match (builtin_kind, extra_kind, &handler_name) {
-            (Some(kind), _, Some(handler)) => DropOutcome::KindUnavailable {
+        let on_drop = match (extra_kind, catalog, &handler_name) {
+            (Some(binding), _, Some(handler)) => DropOutcome::CustomUnavailable {
+                handler: handler.clone(),
+                unavailable: binding.unavailable,
+            },
+            (None, Some((_, kind)), Some(handler)) => DropOutcome::KindUnavailable {
                 kind,
                 handler: handler.clone(),
                 reference: params
                     .get("reference")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-            },
-            (None, Some(binding), Some(handler)) => DropOutcome::CustomUnavailable {
-                handler: handler.clone(),
-                unavailable: binding.unavailable,
             },
             _ => DropOutcome::CancelledByProgram,
         };
@@ -445,23 +442,7 @@ impl Streams {
             return false;
         };
         let _ = cancel_tx.send(true);
-        let details = CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        };
-        let details: Map<String, Value> = serde_json::to_value(details)
-            .and_then(serde_json::from_value)
-            .expect("invariant: call_cancelled's details serialize as an object");
-        let error = ErrorObject {
-            code: CALL_CANCELLED.group.json_rpc_class(),
-            message: "the engine cancelled its request".to_owned(),
-            data: ErrorData {
-                code: CALL_CANCELLED.name.to_owned(),
-                retryable: CALL_CANCELLED.retryable,
-                details,
-            },
-        };
+        let error = cancelled_call(CancelledBy::Client, "the engine cancelled its request");
         if let Ok(line) = line::encode(&ErrorResponse {
             jsonrpc: Version,
             id: Some(id.clone()),
@@ -511,44 +492,53 @@ impl Streams {
     }
 }
 
-/// Maps a Collie built-in Plugin-kind wire method name to its Plugin kind name
-/// via the protocol catalog (`goodfetch_protocol::entries::MODULES`).
-fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
+/// Resolves a wire method to the Product and Plugin kind that declare it.
+fn plugin_kind_for_method(method: &str) -> Option<(Product, &'static PluginKind)> {
     let (kind_name, method_name) = method.split_once('.')?;
-    entries::MODULES
-        .iter()
-        .flat_map(|entry| entry.plugin_kinds)
-        .find(|kind| kind.name == kind_name && kind.methods.iter().any(|m| m.name == method_name))
-        .map(|kind| kind.name)
+    entries::MODULES.iter().find_map(|entry| {
+        let kind = entry.plugin_kinds.iter().find(|kind| {
+            kind.name == kind_name && kind.methods.iter().any(|m| m.name == method_name)
+        })?;
+        Some((Product::of_module(entry.defined_in), kind))
+    })
 }
 
 /// Builds one `<kind>_unavailable` error object from a serializable details struct.
 fn unavailable_object(
-    def: &ErrorCodeDefinition,
+    kind: &PluginKind,
     label: &str,
     handler: &str,
     details: impl Serialize,
 ) -> ErrorObject {
-    let map: Map<String, Value> = serde_json::to_value(details)
+    let details = serde_json::to_value(details)
         .and_then(serde_json::from_value)
         .expect("invariant: unavailable details serialize as an object");
-    error_object_from_def(
-        def,
-        format!("SDK {label} handler `{handler}` left its call unanswered"),
-        map,
-    )
+    let message = format!("SDK {label} handler `{handler}` left its call unanswered");
+    if let Some(definition) = kind.unavailable {
+        return ErrorObject::from_definition(definition, message, details);
+    }
+    // Experimental kinds such as `sample_store` have no declared unavailable code.
+    ErrorObject {
+        code: ErrorGroup::Unavailable.json_rpc_class(),
+        message,
+        data: ErrorData {
+            code: format!("{}_unavailable", kind.name),
+            retryable: true,
+            details,
+        },
+    }
 }
 
 /// Builds the `<kind>_unavailable` error object for a Collie built-in
 /// Plugin-kind SDK handler call dropped unanswered (ADR 0104).
 fn kind_unavailable_error(
-    kind: &'static str,
+    kind: &PluginKind,
     handler: &str,
     reference: Option<&str>,
 ) -> ErrorObject {
-    match kind {
+    match kind.name {
         "extract" => unavailable_object(
-            &EXTRACTOR_UNAVAILABLE,
+            kind,
             "extractor",
             handler,
             ExtractorUnavailableDetails {
@@ -556,7 +546,7 @@ fn kind_unavailable_error(
             },
         ),
         "notification" => unavailable_object(
-            &NOTIFICATION_CHANNEL_UNAVAILABLE,
+            kind,
             "notification channel",
             handler,
             NotificationChannelUnavailableDetails {
@@ -564,7 +554,7 @@ fn kind_unavailable_error(
             },
         ),
         "secret" => unavailable_object(
-            &SECRET_UNAVAILABLE,
+            kind,
             "secret provider",
             handler,
             SecretUnavailableDetails {
@@ -578,7 +568,7 @@ fn kind_unavailable_error(
             },
         ),
         "proxy" => unavailable_object(
-            &PROXY_PROVIDER_UNAVAILABLE,
+            kind,
             "proxy provider",
             handler,
             ProxyProviderUnavailableDetails {
@@ -589,7 +579,7 @@ fn kind_unavailable_error(
             },
         ),
         "browser" => unavailable_object(
-            &BROWSER_BACKEND_UNAVAILABLE,
+            kind,
             "browser backend",
             handler,
             BrowserBackendUnavailableDetails {
@@ -597,7 +587,7 @@ fn kind_unavailable_error(
             },
         ),
         "model" => unavailable_object(
-            &MODEL_UNAVAILABLE,
+            kind,
             "model provider",
             handler,
             ModelUnavailableDetails {
@@ -606,7 +596,7 @@ fn kind_unavailable_error(
             },
         ),
         "decision" => unavailable_object(
-            &DECISION_PROVIDER_UNAVAILABLE,
+            kind,
             "decision provider",
             handler,
             DecisionProviderUnavailableDetails {
@@ -614,7 +604,7 @@ fn kind_unavailable_error(
             },
         ),
         "challenge" => unavailable_object(
-            &CHALLENGE_SOLVER_UNAVAILABLE,
+            kind,
             "challenge solver",
             handler,
             ChallengeSolverUnavailableDetails {
@@ -622,7 +612,7 @@ fn kind_unavailable_error(
             },
         ),
         "search" => unavailable_object(
-            &SEARCH_PROVIDER_UNAVAILABLE,
+            kind,
             "search provider",
             handler,
             SearchProviderUnavailableDetails {
@@ -630,56 +620,21 @@ fn kind_unavailable_error(
             },
         ),
         "code" => unavailable_object(
-            &CODE_SOURCE_UNAVAILABLE,
+            kind,
             "code source",
             handler,
             CodeSourceUnavailableDetails {
                 source: handler.to_owned(),
             },
         ),
-        _ => fallback_unavailable_error(kind, handler),
-    }
-}
-
-fn fallback_unavailable_error(kind: &'static str, handler: &str) -> ErrorObject {
-    let unavailable_def = entries::MODULES
-        .iter()
-        .flat_map(|entry| entry.plugin_kinds)
-        .find(|plugin_kind| plugin_kind.name == kind)
-        .and_then(|plugin_kind| plugin_kind.unavailable);
-    let details: Map<String, Value> = serde_json::to_value(PluginHandlerUnavailableDetails {
-        handler: handler.to_owned(),
-    })
-    .and_then(serde_json::from_value)
-    .expect("invariant: plugin handler unavailable details serialize as an object");
-    let message = format!("SDK `{kind}` handler `{handler}` left its call unanswered");
-    if let Some(def) = unavailable_def {
-        return error_object_from_def(def, message, details);
-    }
-    ErrorObject {
-        code: ErrorGroup::Unavailable.json_rpc_class(),
-        message,
-        data: ErrorData {
-            code: format!("{kind}_unavailable"),
-            retryable: true,
-            details,
-        },
-    }
-}
-
-fn error_object_from_def(
-    def: &ErrorCodeDefinition,
-    message: String,
-    details: Map<String, Value>,
-) -> ErrorObject {
-    ErrorObject {
-        code: def.group.json_rpc_class(),
-        message,
-        data: ErrorData {
-            code: def.name.to_owned(),
-            retryable: def.retryable,
-            details,
-        },
+        _ => unavailable_object(
+            kind,
+            &format!("`{}`", kind.name),
+            handler,
+            PluginHandlerUnavailableDetails {
+                handler: handler.to_owned(),
+            },
+        ),
     }
 }
 
@@ -1031,26 +986,10 @@ impl Drop for HandlerCall {
             return;
         }
         let error = match &self.on_drop {
-            DropOutcome::CancelledByProgram => {
-                let details = CallCancelledDetails {
-                    by: CancelledBy::Program,
-                    closed: None,
-                    person: None,
-                };
-                let details: Map<String, Value> = serde_json::to_value(details)
-                    .and_then(serde_json::from_value)
-                    .expect("invariant: call_cancelled's details serialize as an object");
-                ErrorObject {
-                    code: CALL_CANCELLED.group.json_rpc_class(),
-                    message: "the program dropped the engine's request without answering it"
-                        .to_owned(),
-                    data: ErrorData {
-                        code: CALL_CANCELLED.name.to_owned(),
-                        retryable: CALL_CANCELLED.retryable,
-                        details,
-                    },
-                }
-            }
+            DropOutcome::CancelledByProgram => cancelled_call(
+                CancelledBy::Program,
+                "the program dropped the engine's request without answering it",
+            ),
             DropOutcome::KindUnavailable {
                 kind,
                 handler,

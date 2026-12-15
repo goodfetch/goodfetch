@@ -18,6 +18,7 @@ use goodfetch_protocol::events::{EVENTS, EVENTS_SUBSCRIBE, LastRead, Position};
 use goodfetch_protocol::log::LogLevel;
 use serde_json::Value;
 use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use crate::sync::Mutex;
@@ -96,8 +97,8 @@ impl Relinking {
     }
 
     /// Runs a new link's `task` on the Connection's runtime.
-    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.tracker.spawn_on(task, &self.runtime);
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        self.tracker.spawn_on(task, &self.runtime)
     }
 
     /// Logs that the engine was reached again.

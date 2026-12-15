@@ -9,6 +9,7 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseRpcError } from "@goodfetch/foxhound-integrations-core";
 import {
   GoodfetchFoxhound,
   GoodfetchFoxhoundApi,
@@ -19,6 +20,7 @@ import {
   rangePageParams,
   readFoxhoundErrorMetadata,
   recordsAnswer,
+  verifyStandardWebhookSignature,
 } from "@goodfetch/n8n-nodes-foxhound";
 import {
   NodeOperationError,
@@ -27,6 +29,10 @@ import {
   type IWebhookFunctions,
 } from "n8n-workflow";
 import { describe, expect, test } from "vitest";
+import {
+  rpcErrorCases,
+  webhookCases,
+} from "../../../../test-support/typescript/tests/n8n-cases.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const N8N_PACKAGE_ROOT = join(REPO_ROOT, "integrations", "foxhound", "n8n");
@@ -62,6 +68,22 @@ function signStandardWebhookV1(
   const digest = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
   return `v1,${digest}`;
 }
+
+describe("Foxhound Integration", { tags: ["hermetic", "story:11-1139"] }, () => {
+  test.for(rpcErrorCases)("core $name", ({ body, status, expected }) => {
+    expect(parseRpcError(body, status)).toMatchObject(expected);
+  });
+
+  test.for(rpcErrorCases)("n8n $name", ({ body, status, expected }) => {
+    const error = parseRpcErrorResponse(body, status, TEST_NODE);
+    expect(readFoxhoundErrorMetadata(error)).toMatchObject(expected);
+  });
+
+  test.for(webhookCases)("n8n checks Standard Webhooks $name", async ({ attempts, valid }) => {
+    const accepted = await Promise.all(attempts.map(verifyStandardWebhookSignature));
+    expect(accepted.includes(true)).toBe(valid);
+  });
+});
 
 describe("@goodfetch/n8n-nodes-foxhound", () => {
   test(
@@ -174,10 +196,12 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
     () => {
       const tokenErr = parseRpcErrorResponse(
         {
+          jsonrpc: "2.0",
+          id: null,
           error: {
-            code: -32002,
+            code: -32600,
             message: "unauthorized",
-            data: { code: "unauthorized", group: "refused" },
+            data: { code: "invalid_request", retryable: false },
           },
         },
         401,
@@ -185,7 +209,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       );
       expect(tokenErr).toBeInstanceOf(NodeOperationError);
       const tokenMeta = readFoxhoundErrorMetadata(tokenErr);
-      expect(tokenMeta?.code).toBe("unauthorized");
+      expect(tokenMeta?.code).toBe("invalid_request");
       expect(tokenMeta?.group).toBe("refused");
       expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
 
@@ -194,9 +218,9 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
           jsonrpc: "2.0",
           id: 1,
           error: {
-            code: -32001,
+            code: -32006,
             message: "protocol version 99.0 is not supported",
-            data: { code: "protocol_version_unsupported", group: "program" },
+            data: { code: "protocol_version_unsupported", retryable: false },
           },
         },
         400,
@@ -205,7 +229,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       expect(versionErr).toBeInstanceOf(NodeOperationError);
       const versionMeta = readFoxhoundErrorMetadata(versionErr);
       expect(versionMeta?.code).toBe("protocol_version_unsupported");
-      expect(versionMeta?.group).toBe("program");
+      expect(versionMeta?.group).toBe("unavailable");
       expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
 
       expect(rangePageParams("r_1", "products", { from: 1001, to: 2500 }, TEST_NODE)).toEqual({

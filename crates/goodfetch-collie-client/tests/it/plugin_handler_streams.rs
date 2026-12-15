@@ -350,7 +350,7 @@ async fn verify_last_five_kinds<
 /// `error:secret_handler_failed`
 #[test]
 fn every_collie_plugin_kind_stream_enforces_single_reader_drop_unavailable_and_fail_box_error() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     goodfetch_test_support::runtime().block_on(async {
         let open_conn = ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -359,14 +359,16 @@ fn every_collie_plugin_kind_stream_enforces_single_reader_drop_unavailable_and_f
             hello_all_collie_kinds(),
         );
         let greet = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello_line = lines.next_line().await.unwrap().unwrap();
             writer
                 .write_all(&reply(&hello_line, &said()))
                 .await
                 .unwrap();
             writer.flush().await.unwrap();
+            (lines, writer)
         };
-        let (opened, ()) = tokio::join!(open_conn, greet);
+        let (opened, (mut lines, mut writer)) = tokio::join!(open_conn, greet);
         let (connection, _said) = opened.unwrap();
         let mut next_id = 1_i64;
 

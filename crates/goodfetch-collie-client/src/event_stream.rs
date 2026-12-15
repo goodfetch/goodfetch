@@ -47,7 +47,7 @@ use crate::error::Error;
 use crate::logging;
 use crate::published::{CREDITS, Interest, Membership, Published, REGRANT, Received, Taken};
 use crate::redirect::{RedirectSlot, RedirectedStream};
-use crate::rpc::{Heard, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{CallId, Heard, Outgoing, OutgoingParams, Sender};
 use crate::trace_context;
 pub(crate) use opened::Opens;
 use opened::{Opened, Opening};
@@ -102,8 +102,8 @@ struct Flow {
     heard: mpsc::Receiver<Heard>,
     /// The call's reply, until it is read.
     reply: Option<oneshot::Receiver<Result<Value, Error>>>,
-    /// The call's id, once it was sent.
-    id: Option<i64>,
+    /// The call's id once admitted, even before the stream hears `Sent`.
+    id: CallId,
     /// Whether it handed its last item, after which it hands none.
     ended: bool,
     /// An error to hand before anything else: the call was never sent.
@@ -151,7 +151,7 @@ impl<T> fmt::Debug for EventStream<T> {
         match &self.reads {
             Reads::Flow(flow, _) => debug
                 .field("event", &flow.event)
-                .field("id", &flow.id)
+                .field("id", &flow.id.get())
                 .field("ended", &flow.ended),
             Reads::Opening(opening, _) => debug.field("opening", opening),
             Reads::Opened(opened, _) => debug.field("opened", opened),
@@ -349,7 +349,7 @@ impl Flow {
         };
         let (notified, heard) = mpsc::channel(capacity);
         let mut redirect = None;
-        let refused = match params {
+        let (id, refused) = match params {
             Ok(mut params) => {
                 trace_context::carry(&mut params, sender.trace_context());
                 let method_arc: Arc<str> = Arc::from(method);
@@ -360,7 +360,7 @@ impl Flow {
                 } else {
                     OutgoingParams::Owned(params)
                 };
-                sender.call(Outgoing {
+                let call = sender.stream(Outgoing {
                     method: method_arc,
                     params: call_params,
                     timeout: None,
@@ -371,15 +371,15 @@ impl Flow {
                     // event stream, its call only arming them.
                     streams_itself,
                 });
-                None
+                (call, None)
             }
-            Err(error) => Some(error),
+            Err(error) => (CallId::default(), Some(error)),
         };
         Self {
             event,
             heard,
             reply: refused.is_none().then_some(replied),
-            id: None,
+            id,
             ended: false,
             refused,
             sender,
@@ -463,7 +463,9 @@ impl Flow {
         batches.read += 1;
         if batches.read == REGRANT {
             batches.read = 0;
-            credit(&self.sender, self.id, REGRANT);
+            if let Some(id) = self.id.get() {
+                self.sender.credit(id, REGRANT);
+            }
         }
     }
 
@@ -483,9 +485,9 @@ impl Flow {
                     Poll::Ready(Ok(Ok(redirected))) => {
                         self.redirecting = None;
                         self.sender = redirected.sender;
+                        self.id = redirected.call;
                         self.heard = redirected.heard;
                         self.reply = Some(redirected.reply);
-                        self.id = None;
                         self.owns_sender = true;
                         continue;
                     }
@@ -510,8 +512,7 @@ impl Flow {
                 // Its first credits go once it was sent, which the
                 // program's first read polls for.
                 Poll::Ready(Some(Heard::Sent(id))) => {
-                    self.id = Some(id);
-                    credit(&self.sender, self.id, CREDITS);
+                    self.sender.credit(id, CREDITS);
                 }
                 Poll::Ready(Some(Heard::Notified { method, params })) if method == EVENTS => {
                     self.redirect = None;
@@ -560,12 +561,8 @@ impl Flow {
     /// call does, once the events taken before are read, or when the
     /// Subscription does.
     fn poll_published(&mut self, context: &mut Context<'_>) -> Poll<Option<Result<Value, Error>>> {
-        // The call's id is all it hears.
-        while let Poll::Ready(Some(heard)) = self.heard.poll_recv(context) {
-            if let Heard::Sent(id) = heard {
-                self.id = Some(id);
-            }
-        }
+        // Only the Subscription supplies events. Drain the sent id.
+        while let Poll::Ready(Some(_)) = self.heard.poll_recv(context) {}
         loop {
             let Source::Published { membership, taken } = &mut self.source else {
                 return Poll::Ready(None);
@@ -674,23 +671,11 @@ impl Flow {
         }
     }
 
-    /// Cancels the call unless it ended. A call not sent yet is never
-    /// sent: the closed stream tells the Connection that no one reads it.
+    /// A drop can race dispatch before the reader hears `Sent`.
     fn cancel(&mut self) {
-        // Ended, or never sent: nothing to cancel.
-        if self.reply.take().is_none() {
-            return;
-        }
-        self.heard.close();
-        while self.id.is_none() {
-            match self.heard.try_recv() {
-                Ok(Heard::Sent(id)) => self.id = Some(id),
-                Ok(Heard::Notified { .. }) => {}
-                Err(_) => break,
-            }
-        }
-        if let Some(id) = self.id {
-            self.sender.cancel(id);
+        if self.reply.take().is_some() {
+            self.sender.cancel_call(&self.id);
+            self.heard.close();
         }
     }
 
@@ -714,13 +699,6 @@ impl Flow {
 enum EndOrRedirect {
     Redirected,
     Ended(Option<Error>),
-}
-
-/// Grants the call `id`, once it was sent, `credits` more events.
-fn credit(sender: &Sender, id: Option<i64>, credits: u32) {
-    if let Some(id) = id {
-        sender.credit(id, credits);
-    }
 }
 
 impl<T> futures_core::Stream for EventStream<T> {

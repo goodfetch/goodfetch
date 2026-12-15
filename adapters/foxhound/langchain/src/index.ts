@@ -12,9 +12,9 @@ import {
 import {
   toRawParams,
   toToolError,
-  type CollieToolError as FoxhoundToolError,
-  type CollieToolOutput as FoxhoundToolOutput,
-} from "../../../collie/shared/index.ts";
+  type ToolError as FoxhoundToolError,
+  type ToolOutput as FoxhoundToolOutput,
+} from "../../../shared/index.ts";
 import { callFoxhoundOperation, type FoxhoundToolConnection } from "../../shared/index.ts";
 import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
 

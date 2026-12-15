@@ -26,49 +26,9 @@ pub(super) fn input_name(product: Product) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Stability {
-    Stable,
-    Experimental,
-}
-
-/// The shape an operation takes on every surface (ADR 0099), the catalog's
-/// `OperationKind`, from which each generator applies its one form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
-    RoundTrip,
-    Query,
-    Read,
-    Opener,
-    Sequence,
-    Followed,
-    Waiter,
-    Event,
-}
-
-/// What calling an operation does (ADR 0011), the catalog's
-/// `OperationClass`: after a reconnect, an SDK sends a call in flight
-/// again only when it is a read or an idempotent write (ADR 0079).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Class {
-    Read,
-    IdempotentWrite,
-    Effect,
-}
-
-impl Class {
-    /// Its `snake_case` name, as the catalog writes it.
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::IdempotentWrite => "idempotent_write",
-            Self::Effect => "effect",
-        }
-    }
-}
+pub(super) use goodfetch_protocol::catalog::{
+    OperationClass as Class, OperationKind as Kind, Stability,
+};
 
 /// An entry's deprecation as the catalog file holds it: the protocol
 /// crate's own type, so its one text (ADR 0099) is rendered by the
@@ -101,9 +61,9 @@ impl TryFrom<Reference> for TypeName {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Operation {
     pub(super) name: String,
-    pub(super) product: Product,
+    product: Product,
     pub(super) description: String,
-    pub(super) class: Class,
+    class: Class,
     pub(super) kind: Kind,
     pub(super) params: TypeName,
     pub(super) result: TypeName,
@@ -112,7 +72,7 @@ pub(super) struct Operation {
     pub(super) deprecated: Option<Deprecation>,
     /// Which surfaces offer it; absent from a catalog that marks none.
     #[serde(default)]
-    reach: Option<String>,
+    reach: Option<Reach>,
 }
 
 impl Operation {
@@ -120,14 +80,7 @@ impl Operation {
     /// person's surface, such as the CLI's interactive prompt, gives (ADR
     /// 0041).
     fn offered(&self) -> bool {
-        self.reach.as_deref() != Some(Reach::PersonOnly.as_str())
-    }
-
-    /// Whether calling it sends the engine a message: every kind but a
-    /// read, which its handle answers from the answer that opened it (issue
-    /// 2798), so no operations class has a method for it.
-    pub(super) fn sends(&self) -> bool {
-        self.kind != Kind::Read
+        self.reach != Some(Reach::PersonOnly)
     }
 }
 
@@ -485,12 +438,11 @@ pub(super) struct Layer {
     /// The Product version the workspace carries, which the client package's
     /// `hello` names.
     pub(super) product_version: String,
-    pub(super) operations: Vec<Operation>,
+    operations: Vec<Operation>,
     pub(super) events: Vec<Event>,
-    /// The seven groups, generated once, in Collie's client package.
+    /// Both Products share the groups on Collie's layer, including the Integration packages.
     pub(super) error_groups: Vec<ErrorGroup>,
-    /// The group of each JSON-RPC code a protocol failure takes, generated
-    /// once, in Collie's client package, beside the groups.
+    /// The protocol failure groups belong to the same shared layer.
     pub(super) protocol_failure_groups: BTreeMap<i64, String>,
     pub(super) error_codes: Vec<ErrorCode>,
     pub(super) plugin_kinds: Vec<PluginKind>,
@@ -515,6 +467,23 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    /// All operations available in this SDK, including reads served by the handle.
+    pub(super) fn operations(&self) -> impl Iterator<Item = &Operation> + Clone {
+        self.operations.iter()
+    }
+
+    /// Calls that send a message. The handle answers reads from its opening reply.
+    pub(super) fn sending_operations(&self) -> impl Iterator<Item = &Operation> {
+        self.operations()
+            .filter(|operation| operation.kind != Kind::Read)
+    }
+
+    /// The catalog names and reconnect classes of all operations (ADRs 0011 and 0079).
+    pub(super) fn operation_classes(&self) -> impl Iterator<Item = (&str, Class)> {
+        self.operations()
+            .map(|operation| (operation.name.as_str(), operation.class))
+    }
+
     /// Whether any of the layer's Error codes reads `retry_after` as `kind`,
     /// so its errors module needs the helper that reads it.
     pub(super) fn reads_retry_after(&self, kind: RetryAfter) -> bool {
@@ -923,6 +892,13 @@ mod tests {
             "plugin_kinds": [],
             "$defs": { "Empty": { "type": "object" } },
         })
+    }
+
+    #[test]
+    fn an_unknown_reach_cannot_expose_an_operation_to_the_sdk() {
+        let collie = projection(&[operation("widget.raise", "collie", "other_surface")]);
+        let bundle = json!({ "$defs": {} });
+        assert!(Layer::new(&bundle, &collie, &projection(&[]), Product::Collie, "0.0.0").is_err());
     }
 
     /// Covers: story:3-75

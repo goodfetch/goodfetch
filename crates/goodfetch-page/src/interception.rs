@@ -108,6 +108,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::egress::{self, Navigator, Policy, RequestKind};
 use goodfetch_engine::governor::RunGovernor;
+use goodfetch_engine::host_name;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::request_signing::RequestSigner;
 use goodfetch_engine::response_cache::Caching;
@@ -485,11 +486,7 @@ pub(crate) fn domain_key(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     Some(match url.host()? {
         url::Host::Domain(host) => {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            match psl::domain(host.as_bytes()) {
-                Some(domain) => String::from_utf8_lossy(domain.as_bytes()).into_owned(),
-                None => host,
-            }
+            host_name::domain_key(host.trim_end_matches('.').to_ascii_lowercase())
         }
         url::Host::Ipv4(address) => address.to_string(),
         url::Host::Ipv6(address) => address.to_string(),

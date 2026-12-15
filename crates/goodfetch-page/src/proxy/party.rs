@@ -1,46 +1,14 @@
-//! The proxy-or-site rule (spec #577, **(shape)**): who answered a request
-//! that went through the Session's proxy. A response is the proxy's when the
-//! proxy answers the tunnel's `CONNECT` itself, or when the proxy forwarded
-//! the request itself (an `http:` URL sent to an HTTP or HTTPS proxy, not
-//! around it by `proxy.bypass`) and the last member of its `Proxy-Status`
-//! header (RFC 9209), the member of the intermediary nearest the browser,
-//! names an `error`, the error that intermediary met. Any other response is
-//! the site's: over a tunnel or a SOCKS proxy only the site and its own
-//! intermediaries can write the header. So a site's 403 or 429 stays the
-//! site's and a proxy's own refusal never becomes a site's Block cause
-//! (ADRs 0053 and 0088). Chromium reports the
-//! proxy's answer to a `CONNECT`, a proxy it cannot reach and a SOCKS
-//! refusal only as a network error of its own, so a request that failed is
-//! the proxy's when its error is one of those, and the site's otherwise.
+//! The Session relay answers for an unreachable proxy. The answer is a
+//! proxy failure, but it does not lower the proxy's ceiling (ADR 0053).
 
 use goodfetch_engine::net_error::NetError;
+pub(crate) use goodfetch_engine::proxy_party::proxy_error;
+pub use goodfetch_engine::proxy_party::{Answer, party};
 
 pub use crate::blocks::Party;
 use crate::egress_relay::answers::{RELAY, failed};
 pub(crate) use crate::proxy_status::PROXY_STATUS;
-use crate::proxy_status::{name, nearest, parameter};
-
-/// What a request through the proxy met.
-#[derive(Clone, Copy, Debug)]
-pub enum Answer<'a> {
-    /// No response: the browser's network error, such as
-    /// [`NetError::TunnelRefused`] for a tunnel the proxy refused.
-    Failure {
-        /// The error.
-        error: &'a NetError,
-    },
-    /// A response, with its `Proxy-Status` header if it carries one.
-    Response {
-        /// The header's value.
-        proxy_status: Option<&'a str>,
-        /// Whether the proxy forwarded the request itself: an `http:` URL
-        /// sent to an HTTP or HTTPS proxy, which `proxy.bypass` does not
-        /// send around it. Only then can the proxy add its own member to
-        /// the response; through a tunnel or a SOCKS proxy, the field is
-        /// the site's.
-        forwarded: bool,
-    },
-}
+use crate::proxy_status::{name, nearest};
 
 /// The relay's answer to the browser when an HTTP proxy cannot be reached:
 /// its own `502`, whose `Proxy-Status` member names the relay, so it stays
@@ -53,18 +21,6 @@ pub(crate) fn relay_unreachable() -> Vec<u8> {
 /// Session's own relay's.
 pub(crate) fn relays(field: &str) -> bool {
     nearest(field).map(name) == Some(RELAY)
-}
-
-/// Who gave `answer`.
-pub fn party(answer: Answer<'_>) -> Party {
-    match answer {
-        Answer::Failure { error } if error.from_the_proxy() => Party::Proxy,
-        Answer::Response {
-            proxy_status: Some(field),
-            forwarded: true,
-        } if proxy_error(field).is_some() => Party::Proxy,
-        Answer::Failure { .. } | Answer::Response { .. } => Party::Site,
-    }
 }
 
 /// Whether `answer` is the proxy refusing a request its plan does not
@@ -82,12 +38,6 @@ pub(crate) fn refusal(answer: Answer<'_>, status: Option<u16>) -> bool {
                 && proxy_status.and_then(nearest).map(name) != Some(RELAY)
         }
     }
-}
-
-/// The error the last member of a `Proxy-Status` field, the nearest
-/// intermediary's, names, such as `destination_ip_prohibited`.
-pub(crate) fn proxy_error(field: &str) -> Option<String> {
-    parameter(nearest(field)?, "error")
 }
 
 #[cfg(test)]

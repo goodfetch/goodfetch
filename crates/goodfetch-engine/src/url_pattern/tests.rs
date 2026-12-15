@@ -3,12 +3,12 @@
 //! each expected value the one Playwright 1.64.1's `urlMatches` gives, and
 //! the rules every glob keeps, as properties.
 
-use goodfetch_engine::CallError;
 use goodfetch_protocol::page::PatternConstruct;
 use proptest::prelude::*;
 use rstest::rstest;
 
 use super::UrlPattern;
+use crate::CallError;
 
 /// Covers: `story:5-43`
 #[rstest]

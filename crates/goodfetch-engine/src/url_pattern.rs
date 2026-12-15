@@ -8,11 +8,12 @@
 //! `re.Pattern`'s flags and classes into this syntax is the SDKs' (area 11).
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::CallError;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{PATTERN_UNSUPPORTED, PatternConstruct, PatternUnsupportedDetails};
 use regex::Regex;
 use url::Url;
+
+use crate::CallError;
 
 /// A compiled URL pattern.
 #[derive(Clone, Debug)]
@@ -521,7 +522,7 @@ fn refused_start(error: &regex_syntax::ast::Error) -> usize {
 
 /// The construct of a regular expression the `regex` crate's parser
 /// refused, and how the message names it.
-pub(crate) fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, String) {
+pub fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, String) {
     match error {
         regex_syntax::Error::Parse(error) => {
             let start = refused_start(error);

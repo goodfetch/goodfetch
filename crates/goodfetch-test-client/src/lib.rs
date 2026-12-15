@@ -12,7 +12,7 @@
 
 mod attached;
 mod daemon_client;
-mod handler_request;
+mod exchange;
 mod hello;
 mod home;
 pub mod journey_steps;

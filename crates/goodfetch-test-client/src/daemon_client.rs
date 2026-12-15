@@ -13,7 +13,7 @@ use std::time::Duration;
 use goodfetch_test_support::DaemonEndpoint;
 use serde_json::{Value, json};
 
-use crate::handler_request::is_handler_request;
+use crate::exchange::{handler_reply, reply_id, reply_to};
 use crate::hello::Hello;
 
 /// One Client's Connection.
@@ -119,7 +119,7 @@ impl DaemonClient {
     pub fn open(&mut self, hello: &Hello) -> Value {
         let message = hello.message();
         self.send(&message);
-        self.reply_to(&message["id"])
+        reply_to(&message["id"], || self.next()).expect("the engine closed before replying")
     }
 
     /// Sends `message`.
@@ -184,9 +184,10 @@ impl DaemonClient {
         self.call_handling(id, method, params, &mut |_| None)
     }
 
-    /// Sends the call `id`, answers each `crawl_request.handle` request
-    /// with what `handler` makes of its params (none when it gives none),
-    /// skips every other message, and answers the call's reply.
+    /// Sends the call `id`, answers each `crawl_request.handle` or
+    /// `crawl_hook.handle` request with what `handler` makes of its params
+    /// (none when it gives none), skips every other message, and answers the
+    /// call's reply.
     ///
     /// # Panics
     ///
@@ -204,23 +205,9 @@ impl DaemonClient {
             let message = self.next().unwrap_or_else(|| {
                 panic!("the engine closed before replying to `{method}` (id {id})")
             });
-            if is_handler_request(&message) {
-                if let Some(mut reply) = handler(&message["params"]) {
-                    reply["jsonrpc"] = json!("2.0");
-                    reply["id"] = message["id"].clone();
-                    self.send(&reply);
-                }
-            } else if message["id"] == id && message.get("method").is_none() {
-                return message;
-            }
-        }
-    }
-
-    /// Reads on until the reply to `id`.
-    fn reply_to(&mut self, id: &Value) -> Value {
-        loop {
-            let message = self.next().expect("the engine closed before replying");
-            if message["id"] == *id && message.get("method").is_none() {
+            if let Some(reply) = handler_reply(&message, handler) {
+                self.send(&reply);
+            } else if reply_id(&message) == Some(&id) {
                 return message;
             }
         }

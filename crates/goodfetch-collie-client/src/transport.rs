@@ -437,7 +437,7 @@ async fn attached(engine: &AttachedEngine) -> io::Result<Opened> {
     let prefix = format!(
         r"\\.\pipe\goodfetch-attached-{}-{:032x}",
         std::process::id(),
-        random_pipe_token()
+        random_pipe_token()?
     );
     let (stdin_server, stdin_child) = attached_pipe(&format!("{prefix}-in"), true)?;
     let (stdout_server, stdout_child) = attached_pipe(&format!("{prefix}-out"), false)?;
@@ -453,9 +453,9 @@ async fn attached(engine: &AttachedEngine) -> io::Result<Opened> {
         .arg(ATTACHED_ENGINE)
         .env_clear()
         .envs(&engine.environment)
-        .stdin(stdin_child)
-        .stdout(stdout_child)
-        .stderr(stderr_child)
+        .stdin(Stdio::from(stdin_child))
+        .stdout(Stdio::from(stdout_child))
+        .stderr(Stdio::from(stderr_child))
         .kill_on_drop(true)
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
     #[expect(
@@ -472,8 +472,24 @@ async fn attached(engine: &AttachedEngine) -> io::Result<Opened> {
 }
 
 #[cfg(windows)]
-fn attached_pipe(name: &str, parent_writes: bool) -> io::Result<(AttachedStderr, Stdio)> {
+fn attached_pipe(name: &str, parent_writes: bool) -> io::Result<(AttachedPipe, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     use tokio::net::windows::named_pipe::ServerOptions;
+
+    /// Win32 `GENERIC_READ` (`Win32::Foundation::GENERIC_READ`).
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// Win32 `GENERIC_WRITE` (`Win32::Foundation::GENERIC_WRITE`).
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// Win32 `FILE_READ_ATTRIBUTES` (`Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES`).
+    /// Matches Rust `std::sys::process::windows::child_pipe` so child handle
+    /// attribute/pipe-state queries succeed on write-only stdout/stderr pipes.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    /// Win32 `SECURITY_SQOS_PRESENT` (`Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT`).
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    /// Win32 `SECURITY_ANONYMOUS` (`Win32::Storage::FileSystem::SECURITY_ANONYMOUS`).
+    /// Prevents pipe impersonation of the client's security context.
+    const SECURITY_ANONYMOUS: u32 = 0x0000_0000;
 
     let server = ServerOptions::new()
         .access_inbound(!parent_writes)
@@ -482,6 +498,11 @@ fn attached_pipe(name: &str, parent_writes: bool) -> io::Result<(AttachedStderr,
         .max_instances(1)
         .reject_remote_clients(true)
         .create(name)?;
+    let access_mode = if parent_writes {
+        GENERIC_READ | FILE_READ_ATTRIBUTES
+    } else {
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    };
     // Synchronous handle matching standard Windows child stdio; `Command`
     // duplicates it as inheritable and drops this parent copy after `spawn`.
     #[expect(
@@ -489,20 +510,25 @@ fn attached_pipe(name: &str, parent_writes: bool) -> io::Result<(AttachedStderr,
         reason = "ADR 0060: opens the child end of the Attached engine's named pipe"
     )]
     let child_end = std::fs::OpenOptions::new()
-        .read(parent_writes)
-        .write(!parent_writes)
+        .access_mode(access_mode)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
         .open(name)?;
-    Ok((server, Stdio::from(child_end)))
+    Ok((server, child_end))
 }
 
 #[cfg(windows)]
-fn random_pipe_token() -> u128 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher as _, Hasher as _};
-
-    let low = RandomState::new().build_hasher().finish();
-    let high = RandomState::new().build_hasher().finish();
-    (u128::from(high) << 64) | u128::from(low)
+fn random_pipe_token() -> io::Result<u128> {
+    let mut bytes = [0_u8; 16];
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("CSPRNG failed to generate Windows named-pipe token"))?;
+    Ok(u128::from_be_bytes(bytes))
 }
 
 fn opened_attached(
@@ -615,7 +641,9 @@ type AttachedStderr = ChildStderr;
     clippy::disallowed_types,
     reason = "ADR 0060: the client's transport module opens the Attached engine's pipes"
 )]
-type AttachedStderr = tokio::net::windows::named_pipe::NamedPipeServer;
+type AttachedPipe = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
+type AttachedStderr = AttachedPipe;
 
 /// An Attached engine's process.
 pub(crate) struct Process {
@@ -836,5 +864,62 @@ mod tests {
         assert!(ExposedDaemon::parse_remote_url("http://127.0.0.1:7878", None).is_err());
         assert!(ExposedDaemon::parse_remote_url("wss://[not-an-ip]", None).is_err());
         assert!(ExposedDaemon::parse_remote_url("ws://127.0.0.1:80", None).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_attached_pipe_uses_csprng_token_and_transfers_bytes() {
+        use std::io::{self, Read as _, Write as _};
+        use std::num::NonZeroUsize;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::{attached_pipe, random_pipe_token};
+
+        let first = random_pipe_token().unwrap();
+        let second = random_pipe_token().unwrap();
+        assert_ne!(first, second, "CSPRNG named-pipe tokens must be distinct");
+
+        let one = NonZeroUsize::MIN;
+        let runtime = goodfetch_runtime::named(goodfetch_runtime::Threads {
+            workers: Some(one),
+            blocking: one,
+        })
+        .unwrap();
+
+        runtime.block_on(async {
+            let prefix = format!(
+                r"\\.\pipe\goodfetch-attached-test-{}-{first:032x}",
+                std::process::id()
+            );
+            let (mut stdin_server, mut child_in) =
+                attached_pipe(&format!("{prefix}-in"), true).unwrap();
+            let (mut stdout_server, mut child_out) =
+                attached_pipe(&format!("{prefix}-out"), false).unwrap();
+            stdin_server.connect().await.unwrap();
+            stdout_server.connect().await.unwrap();
+
+            // `FILE_READ_ATTRIBUTES` grants handle-attribute queries on
+            // write-only child stdout/stderr pipes; NPFS rejects
+            // `FileAttributeTagInfo` with `ERROR_INVALID_FUNCTION`, whereas
+            // missing `FILE_READ_ATTRIBUTES` fails with `PermissionDenied`.
+            if let Err(err) = child_out.metadata() {
+                assert_ne!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "write-only child pipe must allow FILE_READ_ATTRIBUTES queries: {err}"
+                );
+            }
+
+            stdin_server.write_all(b"ping").await.unwrap();
+            let mut from_parent = [0_u8; 4];
+            child_in.read_exact(&mut from_parent).unwrap();
+            assert_eq!(&from_parent, b"ping");
+
+            child_out.write_all(b"pong").unwrap();
+            let mut from_child = [0_u8; 4];
+            stdout_server.read_exact(&mut from_child).await.unwrap();
+            assert_eq!(&from_child, b"pong");
+        });
     }
 }

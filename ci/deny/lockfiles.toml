@@ -1,0 +1,113 @@
+# Declarative inventory of every audited lockfile in the repository
+# (ADR 0064; BG-14 / OD-11).
+#
+# `xtask advisories check` verifies that every tracked `Cargo.lock`,
+# `pnpm-lock.yaml`, and `uv.lock` outside `exclude_prefixes` is listed here,
+# so a newly added lockfile cannot silently escape `just audit`.
+# `ci/audit.sh all` audits every entry in this file offline against the
+# advisory snapshot pinned in `ci/advisories.toml`.
+
+exclude_prefixes = [
+  "ci/proofs/",
+  "rnd/",
+  "xtask/tests/fixtures/",
+]
+
+# Root workspaces and first-party crates / tooling
+[[lockfile]]
+ecosystem = "rust"
+path = "Cargo.lock"
+
+[[lockfile]]
+ecosystem = "rust"
+path = "kennel/Cargo.lock"
+
+[[lockfile]]
+ecosystem = "rust"
+path = "fuzz/Cargo.lock"
+
+[[lockfile]]
+ecosystem = "rust"
+path = "goodfetch-bench/scaffolds/rust/Cargo.lock"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "python"
+path = "uv.lock"
+
+# Isolated Python adapter / runtime / integration test environments
+[[lockfile]]
+ecosystem = "python"
+path = "adapters/foxhound/llamaindex/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "integrations/foxhound/airbyte/runtime/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "sdks/python/collie/tests/integration/google-adk/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "sdks/python/collie/tests/integration/mcp-frameworks/uv.lock"
+
+# Benchmark competitor adapters
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/agent-browser/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/browser-use/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/camoufox/uv.lock"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/chrome-devtools-mcp/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/crawl4ai/uv.lock"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/crawlee-js/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/crawlee-py/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/patchright/uv.lock"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/playwright-mcp/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/playwright/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "npm"
+path = "goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/scrapling/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
+path = "goodfetch-bench/competitors/scrapy/uv.lock"
+
+[[lockfile]]
+ecosystem = "rust"
+path = "goodfetch-bench/competitors/spider/Cargo.lock"

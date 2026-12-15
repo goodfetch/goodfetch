@@ -95,7 +95,7 @@ fn month_of(workspace: &Workspace, minutes: u64) {
     write_store(
         workspace,
         &[attempt(
-            ".github/workflows/test-health.yml",
+            ".github/workflows/nightly.yml",
             10,
             "2026-10-02T03:00:00Z",
             vec![job(&["ubuntu-24.04"], minutes * 60, "2026-10-02T03:00:00Z")],
@@ -110,7 +110,7 @@ fn month_counts_hosted_minutes_of_test_health_jobs_rounded_up_and_multiplied() {
         &workspace,
         &[
             attempt(
-                ".github/workflows/test-health.yml",
+                ".github/workflows/nightly.yml",
                 10,
                 "2026-10-02T03:00:00Z",
                 vec![
@@ -123,7 +123,7 @@ fn month_counts_hosted_minutes_of_test_health_jobs_rounded_up_and_multiplied() {
                 ],
             ),
             attempt(
-                ".github/workflows/diagnostic.yml",
+                ".github/workflows/mutants-sdks.yml",
                 11,
                 "2026-10-03T03:00:00Z",
                 vec![
@@ -133,16 +133,22 @@ fn month_counts_hosted_minutes_of_test_health_jobs_rounded_up_and_multiplied() {
                     job(&["macos-15"], 61, "2026-10-03T03:00:00Z"),
                 ],
             ),
-            // Another workflow's minutes are another ceiling's.
+            // Another workflow's minutes (including retired workflows) are not counted.
             attempt(
                 ".github/workflows/pull-request.yml",
                 12,
                 "2026-10-04T03:00:00Z",
                 vec![job(&["ubuntu-24.04"], 600, "2026-10-04T03:00:00Z")],
             ),
-            // Last month's minutes are spent.
             attempt(
                 ".github/workflows/test-health.yml",
+                13,
+                "2026-10-05T03:00:00Z",
+                vec![job(&["ubuntu-24.04"], 600, "2026-10-05T03:00:00Z")],
+            ),
+            // Last month's minutes are spent.
+            attempt(
+                ".github/workflows/nightly.yml",
                 9,
                 "2026-09-30T03:00:00Z",
                 vec![job(&["ubuntu-24.04"], 600, "2026-09-30T03:00:00Z")],
@@ -174,7 +180,7 @@ fn public_repository_counts_only_the_minutes_that_bill(
     write_store(
         &workspace,
         &[attempt(
-            ".github/workflows/test-health.yml",
+            ".github/workflows/nightly.yml",
             10,
             "2026-10-02T03:00:00Z",
             vec![job(labels, seconds, "2026-10-02T03:00:00Z")],
@@ -211,7 +217,7 @@ fn month_counts_the_coverage_jobs_hosted_minutes() {
     write_store(
         &workspace,
         &[attempt(
-            ".github/workflows/coverage.yml",
+            ".github/workflows/mutants-sdks.yml",
             13,
             "2026-10-10T05:00:00Z",
             vec![

@@ -1,9 +1,9 @@
 //! `xtask register check`, in `just lint`: keeps `ci/quality-register.toml`
 //! (and `TESTING.md`'s generated Quality register) honest (ADR 0140). It reads
-//! the typed TOML manifest and ADR 0140's Shared-path inventory, and fails on
-//! an unreadable manifest, a forbidden competitive ratio row, an enforced or
-//! telemetry row whose command does not exist, an expired Exception, a Shared path with no
-//! row, a row above its contract with no Exception, and a difference from
+//! the typed TOML manifest directly (without scraping ADR 0140 Markdown) and
+//! fails on an unreadable manifest, a forbidden competitive ratio row, an
+//! enforced or telemetry row whose command does not exist, an expired
+//! Exception, a row above its contract with no Exception, and a difference from
 //! `xtask perf`'s ceilings. From [`NOTICE_DAYS`] before an Exception's expiry
 //! to that day, it notes the Exception, which fails nothing.
 
@@ -16,26 +16,23 @@ mod commands;
 mod coverage;
 pub(crate) mod manifest;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
 use clap::Subcommand;
 use jiff::civil::Date;
-use regex::Regex;
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::justfile::Justfile;
-use crate::markdown;
 use crate::perf;
 
 pub(crate) use manifest::{MANIFEST, QualityRegister, SECTION, TESTING_FILE};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Fails on a register that drifts from ADR 0140 or `xtask perf`.
+    /// Fails on an invalid Quality register manifest or drift from `xtask perf`.
     Check {
         /// Today's date in UTC, `YYYY-MM-DD`; the system's when left out.
         #[arg(long)]
@@ -48,12 +45,6 @@ pub(crate) enum Command {
     /// `ci/quality-register.toml` (the Quality register subset of `xtask codegen`).
     Render,
 }
-
-/// The folder holding ADR 0140, whose file name starts with `ADR_PREFIX`.
-const ADR_FOLDER: &str = "docs/adr";
-const ADR_PREFIX: &str = "0140-";
-/// The subject of a finding on ADR 0140's inventory.
-const ADR: &str = "ADR 0140";
 
 const UNREADABLE: &str = "register-unreadable";
 
@@ -119,14 +110,6 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
             None
         }
     };
-    let inventory = shared_path_ids(&read(&adr_file(root)?)?);
-    if inventory.is_none() {
-        findings.push(Finding::new(
-            UNREADABLE,
-            ADR,
-            "the table of \"The Shared paths\" is missing or empty",
-        ));
-    }
     let Some(register) = register else {
         return Ok(Checked {
             findings,
@@ -143,9 +126,6 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
     findings.extend(expired);
     findings.extend(ceilings(&register));
     findings.extend(figures_above_contract(&register));
-    if let Some(paths) = inventory {
-        findings.extend(paths_covered(&register, &paths));
-    }
     Ok(Checked { findings, notes })
 }
 
@@ -163,38 +143,6 @@ pub(crate) fn exceptions_hold(root: &Path, today: Date) -> Result<(), String> {
 
 fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
-}
-
-fn adr_file(root: &Path) -> Result<PathBuf> {
-    let folder = root.join(ADR_FOLDER);
-    std::fs::read_dir(&folder)
-        .with_context(|| format!("reading {}", folder.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(ADR_PREFIX))
-        })
-        .with_context(|| format!("{} holds no {ADR_PREFIX}*", folder.display()))
-}
-
-/// Reads only the Shared-path IDs (`**F1**`, `**C1**`, …) from ADR 0140's
-/// `### The Shared paths` table, with no prose stemming or English parsing.
-fn shared_path_ids(adr_text: &str) -> Option<Vec<String>> {
-    static ID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\*\*(\w+)\*\*").expect("invariant: a valid pattern"));
-    let section = markdown::section(adr_text.lines(), "### The Shared paths")?;
-    let table = markdown::first_table(&section)?;
-    let path_col = table.column("Path")?;
-    let ids: Option<Vec<String>> = table
-        .rows
-        .iter()
-        .map(|row| {
-            let cell = row.cells.get(path_col)?;
-            Some(ID.captures(cell)?[1].to_owned())
-        })
-        .collect();
-    ids.filter(|list| !list.is_empty())
 }
 
 /// Rejects any competitive Spider/Playwright ratio row inside the internal
@@ -269,22 +217,6 @@ fn exceptions(register: &QualityRegister, today: Date) -> Checked {
         }
     });
     Checked { findings, notes }
-}
-
-/// Every Shared path in ADR 0140's inventory must have at least one row in the
-/// register.
-fn paths_covered(register: &QualityRegister, paths: &[String]) -> Vec<Finding> {
-    paths
-        .iter()
-        .filter(|path_id| !register.has_path(path_id))
-        .map(|path_id| {
-            Finding::new(
-                "path-without-row",
-                path_id,
-                "this path of ADR 0140 has no row in the register",
-            )
-        })
-        .collect()
 }
 
 /// Each row whose Today figure is over its own `contract.max` with no

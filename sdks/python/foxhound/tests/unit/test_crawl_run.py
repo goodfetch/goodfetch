@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.handles import AsyncSession, Session
     from goodfetch_collie_client.generated.models import PageRead
     from goodfetch_collie_client.json_values import JSONObject
@@ -2173,3 +2174,45 @@ def test_site_preferences_refused_in_flight_waiting_and_page_doc_rule() -> None:
         doc = cls.page.__doc__
         collapsed = " ".join((doc or "").split())
         assert collapsed.startswith(rule), f"{cls.__name__}.page doc: {collapsed!r}"
+
+
+def test_async_crawl_run_is_garbage_collected_without_registry_cycle() -> None:
+    """Registering AsyncCrawlRun internals must not pin it via bound methods."""
+    import gc
+    import weakref
+
+    from goodfetch_collie_client.generated.models import (
+        Lifecycle,
+        Product,
+        RunId,
+        RunStarted,
+        StartedAs,
+    )
+    from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CrawlRuns
+
+    class _StubConnection:
+        def serve(self, _method: str, _handler: object) -> None:
+            pass
+
+    crawl = AsyncCrawl()
+    connection = cast("ClientConnection", _StubConnection())
+    crawls = CrawlRuns(connection)
+    started = RunStarted(
+        run_id=RunId("run-gc-leak-check"),
+        started_as=StartedAs.new,
+        lifecycle=Lifecycle.running,
+        needs=Product.foxhound,
+    )
+    run: AsyncCrawlRun | None = AsyncCrawlRun(
+        connection,
+        started,
+        crawl,
+        crawls,
+        seeds=[],
+        detached=True,
+        hold=False,
+    )
+    ref = weakref.ref(run)
+    del run
+    gc.collect()
+    assert ref() is None, "AsyncCrawlRun leaked after del + gc.collect()"

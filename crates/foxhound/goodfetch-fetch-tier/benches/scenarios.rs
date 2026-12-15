@@ -2,25 +2,11 @@
 //! and DHAT targets: the decoding order of ADR 0119 over a pinned corpus of
 //! documents, each found its encoding and decoded as a non-browser tier
 //! reads a crawl request's document, with no network, no sleep and no
-//! timing. The order's pure modules are compiled in through `#[path]`
-//! (TESTING.md, Benchmarks).
+//! timing.
 
-#[path = "../src/charset.rs"]
-#[expect(
-    dead_code,
-    unreachable_pub,
-    reason = "the scenario runs the order and its decoding, never the fuzz target's body, which the crate exports"
-)]
-mod charset;
-#[path = "../src/sniffing.rs"]
-#[expect(
-    unreachable_pub,
-    reason = "the crate exports the sniffer, which the scenario calls in place"
-)]
-mod sniffing;
-
-use charset::{decode, read};
 use goodfetch_encoding::{Kind, content_type};
+use goodfetch_fetch_tier::bench_api::decode_document;
+use goodfetch_fetch_tier::sniff;
 
 /// `line` repeated past the first 1,024 bytes of a document.
 fn past_1024(line: &str) -> String {
@@ -88,12 +74,10 @@ pub(crate) fn decode_all(corpus: &[(Vec<u8>, Option<&'static str>)]) -> (usize, 
     let mut characters = 0;
     let mut guesses = 0;
     for (body, header) in corpus {
-        let (essence, charset) = header.map_or_else(
-            || (sniffing::sniff(body, "/").to_owned(), None),
-            content_type,
-        );
-        match read(body, Kind::of(&essence), charset, None) {
-            Some(found) => characters += decode(body, found).chars().count(),
+        let (essence, charset) =
+            header.map_or_else(|| (sniff(body, "/").to_owned(), None), content_type);
+        match decode_document(body, Kind::of(&essence), charset, None) {
+            Some(text) => characters += text.chars().count(),
             None => guesses += 1,
         }
     }

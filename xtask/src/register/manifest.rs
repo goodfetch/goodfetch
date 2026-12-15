@@ -689,6 +689,9 @@ impl Row {
         if self.id.trim().is_empty() {
             bail!("a [[row]] entry has an empty id");
         }
+        if self.path.trim().is_empty() {
+            bail!("row `{}` has an empty path", self.id);
+        }
         if !seen_rows.insert(self.id.as_str()) {
             bail!("duplicate [[row]] id `{}`", self.id);
         }
@@ -884,11 +887,6 @@ impl QualityRegister {
         for exception in &self.exceptions {
             f(&exception.id, &exception.expires, &exception.removed_by);
         }
-    }
-
-    /// Whether at least one row covers Shared path `path_id`.
-    pub(crate) fn has_path(&self, path_id: &str) -> bool {
-        self.rows.iter().any(|row| row.path == path_id)
     }
 
     /// Each row whose Today figure exceeds `contract.max` without a waiving Exception.

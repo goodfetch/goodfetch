@@ -9,18 +9,13 @@ from typing import TYPE_CHECKING, cast
 import anyio
 import pytest
 from goodfetch_collie_client._framing import Request
+from goodfetch_collie_client._internal import wire_params
 from goodfetch_collie_client._rpc import ServedRequest
-from goodfetch_collie_client.connection import (
-    _wire as connection_wire,  # pyright: ignore[reportPrivateUsage]
-)
 from goodfetch_collie_client.generated.errors import (
     PageValueInvalidError,
     SecretUnavailableError,
 )
 from goodfetch_collie_client.generated.models import EvaluateParams, PageId
-from goodfetch_collie_client.run import (
-    _wire as run_wire,  # pyright: ignore[reportPrivateUsage]
-)
 from goodfetch_collie_client.secrets import (
     SECRETS_RESOLVE,
     AsyncSecretResolver,
@@ -168,7 +163,7 @@ def test_secret_placeholder_refuses_json_and_wire_serialization() -> None:
     with pytest.raises(TypeError):
         json.dumps(placeholder)
 
-    for wire_fn in (connection_wire, run_wire):
+    for wire_fn in (wire_params,):
         for arg in (
             placeholder,
             {"pw": placeholder},

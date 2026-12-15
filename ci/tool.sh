@@ -15,8 +15,8 @@ if command -v "$tool" >/dev/null 2>&1; then
   exec "$@"
 fi
 
-if [[ -n "${CI:-}" ]]; then
-  echo "error: $tool is not installed, and CI runs every part" >&2
+if [[ -n "${CI:-}" || "${GOODFETCH_GATE_FAIL_ON_SKIP:-0}" == 1 ]]; then
+  echo "error: $tool is not installed, and CI/merge gates run every part" >&2
   exit 1
 fi
 

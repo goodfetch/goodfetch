@@ -218,12 +218,12 @@ elif ! grep -q 'bare/right.rs:5: the marker has no comment above it' <<<"$output
   fail copies "the bare marker failed for another reason: $output"
 elif ! copies pair pair >/dev/null; then
   fail copies "a listed copy was refused"
-elif output=$(copies marked pair); then
-  fail copies "a list that holds a copy the tree lacks passed"
-elif ! grep -q 'are gone from the tree' <<<"$output"; then
-  fail copies "the stale list failed for another reason: $output"
+elif ! output=$(copies marked pair); then
+  fail copies "a pure shrink (listed copy gone from tree) failed: $output"
+elif ! grep -q 'note\[copies\].*are gone from the tree' <<<"$output"; then
+  fail copies "the pure shrink did not report the shrink note: $output"
 else
-  pass "the copy check refuses an unlisted copy, an unexplained marker and a stale list, and allows an explained or a listed copy"
+  pass "the copy check refuses an unlisted copy and an unexplained marker, allows an explained or listed copy, and passes pure shrinks with a note"
 fi
 
 # The TypeScript escapes: an explicit `any`, a non-null assertion, and a

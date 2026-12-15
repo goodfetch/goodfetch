@@ -376,10 +376,10 @@ fn every_family_harness_is_one_of_the_gates_own_files() {
         .unwrap()
         .canonicalize()
         .unwrap();
-    let testing = std::fs::read_to_string(root.join(crate::register::TESTING_FILE)).unwrap();
-    let register = crate::floor_guard::register::read_testing_sections(&testing)
-        .unwrap()
-        .unwrap();
+    let protected_toml =
+        std::fs::read_to_string(root.join(crate::floor_guard::register::PROTECTED_FILES_MANIFEST))
+            .unwrap();
+    let protected = crate::floor_guard::register::ProtectedFiles::parse(&protected_toml).unwrap();
     let packages = crate::metadata::packages(OsStr::new("cargo"), &root).unwrap();
 
     let unlisted: Vec<String> = FAMILIES
@@ -405,7 +405,7 @@ fn every_family_harness_is_one_of_the_gates_own_files() {
                 .to_string_lossy()
                 .into_owned()
         })
-        .filter(|harness| !register.is_gate_file(harness))
+        .filter(|harness| !protected.is_gate_file(harness))
         .collect();
 
     assert_eq!(unlisted, Vec::<String>::new());

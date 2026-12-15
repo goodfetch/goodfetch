@@ -15,14 +15,38 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
+use clap::Subcommand;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Deserialize;
 
-use crate::check::Finding;
+use crate::check::{self, Finding};
+use crate::junit::{self, Ending};
+
+/// Subcommands under `xtask known-failures`.
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Validates `ci/known-failures.toml` and fails if any recorded known
+    /// failure passed in every observed run across the supplied JUnit files.
+    Check {
+        /// JUnit XML files (or directories of `.xml` files) to inspect for
+        /// unexpected passes of recorded known failures.
+        #[arg(long = "junit")]
+        junit: Vec<PathBuf>,
+    },
+}
+
+/// One observed test outcome from a runner's JUnit XML report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedOutcome {
+    pub(crate) runner: String,
+    pub(crate) id: String,
+    pub(crate) passed: bool,
+}
 
 /// Path of the Known-failure ratchet manifest relative to the workspace root.
 pub(crate) const MANIFEST: &str = "ci/known-failures.toml";
@@ -277,6 +301,125 @@ pub(crate) fn check_diff(base: Option<&str>, head: Option<&str>) -> RatchetFindi
     }
 }
 
+/// Checks observed test outcomes against `ci/known-failures.toml` and returns a
+/// `"known-failure-unexpected-pass"` finding for every recorded known failure
+/// that passed in all observed runs (at least one pass and zero failures).
+/// Unobserved entries, still-failing entries, and mixed pass/fail retry runs
+/// are not flagged.
+pub(crate) fn check_unexpected_passes(
+    known: &[Entry],
+    outcomes: &[ObservedOutcome],
+) -> Vec<Finding> {
+    let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    for outcome in outcomes {
+        let entry = counts
+            .entry((outcome.runner.as_str(), outcome.id.as_str()))
+            .or_insert((0, 0));
+        if outcome.passed {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    let mut findings = Vec::new();
+    for entry in known {
+        if let Some(&(passed, failed)) = counts.get(&(entry.runner.as_str(), entry.id.as_str()))
+            && passed > 0
+            && failed == 0
+        {
+            findings.push(Finding::new(
+                "known-failure-unexpected-pass",
+                format!("{} {}", entry.runner, entry.id),
+                format!(
+                    "recorded known failure (tracked by {}) passed in all {passed} observed {}; remove it from {MANIFEST}",
+                    entry.issue,
+                    if passed == 1 { "run" } else { "runs" },
+                ),
+            ));
+        }
+    }
+    findings
+}
+
+/// Executes `xtask known-failures <subcommand>`.
+pub(crate) fn run(command: &Command, root: &Path) -> Result<ExitCode> {
+    match command {
+        Command::Check { junit } => {
+            let known = read(root)?;
+            let mut xml_files = Vec::new();
+            for path in junit {
+                let resolved = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    root.join(path)
+                };
+                collect_junit_files(&resolved, &mut xml_files)?;
+            }
+            let outcomes = parse_junit_outcomes(&xml_files, None)?;
+            let findings = check_unexpected_passes(&known, &outcomes);
+            Ok(check::report(&findings))
+        }
+    }
+}
+
+fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if path.is_dir() {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(path)
+            .with_context(|| format!("reading JUnit directory {}", path.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("reading JUnit directory {}", path.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+        for child in children {
+            if child.is_dir() {
+                collect_junit_files(&child, out)?;
+            } else if child.extension().and_then(|ext| ext.to_str()) == Some("xml") {
+                out.push(child);
+            }
+        }
+        return Ok(());
+    }
+    bail!("JUnit path does not exist: {}", path.display());
+}
+
+/// Parses JUnit XML files into [`ObservedOutcome`] records using either an
+/// explicit `forced_runner` or [`junit::infer_runner`].
+pub(crate) fn parse_junit_outcomes(
+    xml_files: &[PathBuf],
+    forced_runner: Option<&str>,
+) -> Result<Vec<ObservedOutcome>> {
+    let mut outcomes = Vec::new();
+    for file in xml_files {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("reading JUnit XML {}", file.display()))?;
+        let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
+        for case in junit::test_case_outcomes(runner, &text)
+            .with_context(|| format!("parsing JUnit XML {}", file.display()))?
+        {
+            match case.ending {
+                Ending::Passed => outcomes.push(ObservedOutcome {
+                    runner: runner.to_owned(),
+                    id: case.test,
+                    passed: true,
+                }),
+                Ending::Failed => outcomes.push(ObservedOutcome {
+                    runner: runner.to_owned(),
+                    id: case.test,
+                    passed: false,
+                }),
+                Ending::Skipped => {}
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +590,182 @@ reason = "baseline"
         assert_eq!(addition.added.len(), 1);
         assert_eq!(addition.added[0].kind, "known-failure-added");
         assert_eq!(addition.added[0].subject, MANIFEST);
+    }
+
+    #[test]
+    fn unexpected_pass_fails_while_still_failing_mixed_and_unobserved_pass() {
+        let manifest = r##"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::fixed_bug"
+issue = "#4201"
+recorded_at = "2026-11-30"
+reason = "Previously broken."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::still_broken"
+issue = "#4202"
+recorded_at = "2026-11-30"
+reason = "Still broken."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::flaky_retry"
+issue = "#4203"
+recorded_at = "2026-11-30"
+reason = "Intermittent failure."
+
+[[failure]]
+runner = "vitest"
+id = "sdks/ts/collie/src/client.test.ts > not_run_here"
+issue = "#4204"
+recorded_at = "2026-11-30"
+reason = "Other runner."
+"##;
+        let known = parse(manifest).unwrap();
+        let outcomes = vec![
+            ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::fixed_bug".to_owned(),
+                passed: true,
+            },
+            ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::fixed_bug".to_owned(),
+                passed: true,
+            },
+            ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::still_broken".to_owned(),
+                passed: false,
+            },
+            ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::flaky_retry".to_owned(),
+                passed: false,
+            },
+            ObservedOutcome {
+                runner: "nextest".to_owned(),
+                id: "goodfetch-engine::it lease::flaky_retry".to_owned(),
+                passed: true,
+            },
+        ];
+
+        let findings = check_unexpected_passes(&known, &outcomes);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, "known-failure-unexpected-pass");
+        assert_eq!(
+            findings[0].subject,
+            "nextest goodfetch-engine::it lease::fixed_bug"
+        );
+    }
+
+    #[test]
+    fn check_command_reads_junit_and_flags_unexpected_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ci")).unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST),
+            r##"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::fixed_bug"
+issue = "#4201"
+recorded_at = "2026-11-30"
+reason = "Previously broken."
+"##,
+        )
+        .unwrap();
+
+        let failing_xml = dir.path().join("nextest-fail.xml");
+        std::fs::write(
+            &failing_xml,
+            r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase name="lease::fixed_bug"><failure message="still broken"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let ok = run(
+            &Command::Check {
+                junit: vec![failing_xml.clone()],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(ok, ExitCode::SUCCESS);
+
+        let passing_xml = dir.path().join("nextest-pass.xml");
+        std::fs::write(
+            &passing_xml,
+            r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase name="lease::fixed_bug"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let unexpected = run(
+            &Command::Check {
+                junit: vec![passing_xml.clone()],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(unexpected, ExitCode::from(1));
+
+        // Mixed pass + fail across files -> still failing / flaky, does not fail check.
+        let mixed = run(
+            &Command::Check {
+                junit: vec![failing_xml, passing_xml],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(mixed, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn check_command_recognizes_windows_runner_while_linux_nextest_leaves_wine_entry_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ci")).unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST),
+            r##"
+[[failure]]
+runner = "windows"
+id = "goodfetch-filter-broker::it"
+issue = "#4263"
+recorded_at = "2026-11-30"
+reason = "Pre-existing Wine test-listing failure."
+"##,
+        )
+        .unwrap();
+
+        // Linux nextest XML passing does not trip the Windows Wine entry.
+        let linux_xml = dir.path().join("nextest.xml");
+        std::fs::write(
+            &linux_xml,
+            r#"<testsuites><testsuite name="goodfetch-filter-broker::it"><testcase name="smoke"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let linux_ok = run(
+            &Command::Check {
+                junit: vec![linux_xml],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(linux_ok, ExitCode::SUCCESS);
+
+        // Windows JUnit XML reporting #4263 passing DOES fail closed.
+        let windows_xml = dir.path().join("windows-wine.xml");
+        std::fs::write(
+            &windows_xml,
+            r#"<testsuites><testsuite name="windows"><testcase name="goodfetch-filter-broker::it"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let windows_unexpected = run(
+            &Command::Check {
+                junit: vec![windows_xml],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(windows_unexpected, ExitCode::from(1));
     }
 }

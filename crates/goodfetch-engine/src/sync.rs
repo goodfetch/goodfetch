@@ -2,12 +2,10 @@
 //! re-exported from [`goodfetch_sync`], plus the engine's [`ActiveEffects`]
 //! counter.
 
-#[cfg(test)]
-pub(crate) use goodfetch_sync::AtomicUsize;
 pub(crate) use goodfetch_sync::{Arc, Condvar};
 pub use goodfetch_sync::{
-    AsyncMutex, AsyncMutexGuard, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering, OwnerSlot,
-    RwLock, RwLockReadGuard, RwLockWriteGuard, StateOwner, StaticMutex,
+    AsyncMutex, AsyncMutexGuard, AtomicBool, AtomicU64, AtomicUsize, Mutex, MutexGuard, Ordering,
+    OwnerSlot, RwLock, RwLockReadGuard, RwLockWriteGuard, StateOwner, StaticMutex,
 };
 
 /// In-memory count of declared Effect bodies currently running for one Run,

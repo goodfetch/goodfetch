@@ -38,6 +38,10 @@ pub type AtomicBool = loom::sync::atomic::AtomicBool;
 #[cfg(not(goodfetch_loom))]
 pub type AtomicBool = std::sync::atomic::AtomicBool;
 
+/// An atomic `bool` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and `const fn` constructors (such as Windows service state).
+pub type StaticAtomicBool = std::sync::atomic::AtomicBool;
+
 /// An atomic `u64`, loom's under `goodfetch_loom`.
 #[cfg(goodfetch_loom)]
 pub type AtomicU64 = loom::sync::atomic::AtomicU64;

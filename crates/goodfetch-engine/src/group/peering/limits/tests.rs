@@ -1373,3 +1373,130 @@ fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
         lead.owner.stop().await;
     });
 }
+
+#[test]
+fn write_redirect_reply_logs_structured_warnings_on_write_and_flush_errors() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::AsyncWrite;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    use super::{RedirectReply, write_redirect_reply};
+
+    #[derive(Clone, Default)]
+    struct WarningCapture {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only tracing subscriber captures warning messages"
+        )]
+        messages: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct MessageVisitor(String);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(self.0, "{}={value:?}", field.name());
+        }
+    }
+
+    impl Subscriber for WarningCapture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() <= Level::WARN {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.messages.lock().unwrap().push(visitor.0);
+            }
+        }
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
+    }
+
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail_write {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "peer closed",
+                )))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.fail_flush {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "flush failed",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let capture = WarningCapture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let reply = RedirectReply::Refused {
+        code: "unauthorized".to_owned(),
+        message: "mismatch".to_owned(),
+    };
+
+    real_time_runtime().block_on(async {
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let mut bad_write = FailingWriter {
+            fail_write: true,
+            fail_flush: false,
+        };
+        write_redirect_reply("lead-a", &mut bad_write, &reply).await;
+
+        let mut bad_flush = FailingWriter {
+            fail_write: false,
+            fail_flush: true,
+        };
+        write_redirect_reply("lead-b", &mut bad_flush, &reply).await;
+    });
+
+    let messages = capture.messages.lock().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("failed to write group redirect reply") && m.contains("lead-a")),
+        "expected write warning, got: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("failed to flush group redirect reply") && m.contains("lead-b")),
+        "expected flush warning, got: {messages:?}"
+    );
+}

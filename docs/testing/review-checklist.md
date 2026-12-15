@@ -5,7 +5,7 @@ A pull request's tests meet this list, a standard the `code-review` skill applie
 1. Each test sits at a seam the spec names.
 2. The Evidence section lists each new test with its red failure.
 3. One behaviour per test, named as a behaviour in glossary terms, in the right place for its level.
-4. Through the interface: no private call, no `#[cfg(test)]` in product code, no `pub` added for tests, no mock of owned code.
+4. Through the interface: no private call, no ungoverned `#[cfg(test)]` seam in product code (permitted seams are listed in `ci/test-seams.toml` and enforced by `xtask test-seams`), no `pub` added for tests, no mock of owned code.
 5. Expected values come from an independent source; failures are matched on Error codes.
 6. Deterministic and isolated: the rules of [Injection and determinism](injection-and-determinism.md), no real sleep, its own data.
 7. Parameterized cases are named.

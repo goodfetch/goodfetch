@@ -1,4 +1,4 @@
-//! The crate's lock carrying the interrupted-state rule (ADRs 0060 and 0148):
-//! re-exported from [`goodfetch_sync`].
+//! The crate's locks and atomics carrying the interrupted-state rule (ADRs 0060
+//! and 0148): re-exported from [`goodfetch_sync`].
 
-pub(crate) use goodfetch_sync::Mutex;
+pub(crate) use goodfetch_sync::{AtomicUsize, Mutex, Ordering};

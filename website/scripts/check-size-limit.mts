@@ -1,6 +1,7 @@
 // Runs `size-limit --json` from the repository root and enforces both every
-// entry's absolute ceiling and the ADR 0071 +5 kB Brotli delta against an
-// optional `--baseline <path>` JSON report. Exits non-zero on any breach.
+// entry's absolute ceiling and the ADR 0071 Brotli delta (+5 kB for JS/CSS
+// bundles, relative 5% floored at +5 kB for large website search indexes)
+// against an optional `--baseline <path>` JSON report. Exits non-zero on any breach.
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";

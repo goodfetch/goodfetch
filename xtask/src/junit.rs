@@ -81,8 +81,9 @@ pub(crate) fn runner(file_name: &str) -> &str {
 }
 
 /// Strictly infers the canonical test runner (`nextest`, `vitest`,
-/// `playwright`, `pytest`, or `metrology`) from a JUnit XML file's filename or
-/// path, returning `None` when the runner cannot be identified (`N-07`).
+/// `playwright`, `pytest`, `metrology`, or `windows`) from a JUnit XML file's
+/// filename or path, returning `None` when the runner cannot be identified
+/// (`N-07`).
 pub(crate) fn infer_runner_strict(path: &std::path::Path) -> Option<&'static str> {
     let file_name = path
         .file_name()
@@ -94,6 +95,7 @@ pub(crate) fn infer_runner_strict(path: &std::path::Path) -> Option<&'static str
         "playwright" => Some("playwright"),
         "pytest" => Some("pytest"),
         "metrology" => Some("metrology"),
+        "windows" => Some("windows"),
         _ => {
             if path
                 .parent()
@@ -104,7 +106,9 @@ pub(crate) fn infer_runner_strict(path: &std::path::Path) -> Option<&'static str
                 return Some("metrology");
             }
             let full = path.to_string_lossy();
-            if full.contains("nextest")
+            if full.contains("windows") {
+                Some("windows")
+            } else if full.contains("nextest")
                 || full.contains("t2-junit")
                 || file_name.starts_with("chunk-")
             {
@@ -123,19 +127,19 @@ pub(crate) fn infer_runner_strict(path: &std::path::Path) -> Option<&'static str
 }
 
 /// Infers the canonical test runner (`nextest`, `vitest`, `playwright`,
-/// `pytest`, or `metrology`) from a JUnit XML file's filename or path, falling
-/// back to `"nextest"` for chunk/default nextest paths.
+/// `pytest`, `metrology`, or `windows`) from a JUnit XML file's filename or
+/// path, falling back to `"nextest"` for chunk/default nextest paths.
 pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
     infer_runner_strict(path).unwrap_or("nextest")
 }
 
 /// The runtime a JUnit file's name adds after its runner (`vitest-node24.xml`,
-/// `pytest-3.14t.xml`); none for nextest or metrology, whose suffix names a
-/// profile, cell, or metrology phase rather than a runtime.
+/// `pytest-3.14t.xml`); none for nextest, metrology, or windows, whose suffix
+/// names a profile, cell, or harness phase rather than a runtime.
 pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
     let stem = file_name.strip_suffix(".xml").unwrap_or(file_name);
     let runner = runner(file_name);
-    if matches!(runner, "nextest" | "metrology") {
+    if matches!(runner, "nextest" | "metrology" | "windows") {
         return None;
     }
     let suffix = stem
@@ -1994,6 +1998,27 @@ mod tests {
         );
         assert_eq!(file_runtime("metrology-counts-deep.xml"), None);
         assert_eq!(file_runtime("metrology-perf.xml"), None);
+    }
+
+    #[test]
+    fn windows_junit_infers_windows_runner_without_fabricated_runtime() {
+        use std::path::Path;
+
+        use super::{infer_runner, infer_runner_strict};
+
+        assert_eq!(
+            infer_runner_strict(Path::new("windows.xml")),
+            Some("windows")
+        );
+        assert_eq!(
+            infer_runner_strict(Path::new("target/t2-junit/windows-wine.xml")),
+            Some("windows")
+        );
+        assert_eq!(
+            infer_runner(Path::new("target/windows/junit.xml")),
+            "windows"
+        );
+        assert_eq!(file_runtime("windows-wine.xml"), None);
     }
 
     #[test]

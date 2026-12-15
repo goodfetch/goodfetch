@@ -9,7 +9,7 @@
 
 pub mod broker;
 pub mod events;
-#[cfg(windows)]
+pub mod service_stop;
 mod sync;
 #[cfg(windows)]
 pub mod win32;

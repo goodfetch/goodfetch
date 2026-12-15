@@ -282,7 +282,7 @@ fn xtask(
 /// Returns the canonical declarative lint check table for `profile`.
 #[cfg(test)]
 pub(crate) fn checks_for_profile(profile: Profile, cargo_profile: &str) -> Vec<CheckSpec> {
-    checks_for_profile_scoped(profile, cargo_profile, &LintScope::default())
+    checks_for_profile_scoped(profile, cargo_profile, &LintScope::default(), false)
         .expect("invariant: default LintScope is always valid")
 }
 
@@ -296,12 +296,19 @@ pub(crate) fn checks_for_profile_scoped(
     profile: Profile,
     cargo_profile: &str,
     scope: &LintScope,
+    has_chromium_patches: bool,
 ) -> Result<Vec<CheckSpec>> {
     use Profile::{All, Documents, Drift, Fmt, Types};
     use ResourceClass::{ExclusiveTarget, ReadOnly};
     use TokenScope::{QuarantineOnly, Scrubbed};
 
     let clippy_cmd = clippy_command(scope)?;
+    let (chromium_surfaces_after, chromium_surfaces_class): (&[&str], ResourceClass) =
+        if has_chromium_patches {
+            (&["cargo-lock"], ExclusiveTarget)
+        } else {
+            (&[], ReadOnly)
+        };
 
     let all_checks = vec![
         // --- Formatting (`fmt-check`, `lint-documents`, `lint`) ---
@@ -674,18 +681,11 @@ pub(crate) fn checks_for_profile_scoped(
             ExclusiveTarget,
             "ci/clippy-excluded.sh",
         ),
-        shell(
-            "competitors-install",
-            &[All],
-            &[],
-            ExclusiveTarget,
-            "for d in goodfetch-bench/competitors/*; do [[ -f \"$d/competitor.toml\" ]] || continue; if [[ -f \"$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"$d\"; fi; if [[ -f \"$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"$d\"; fi; done",
-        ),
         // --- Static `xtask` checks (`lint`) ---
         xtask(
             "xtask-notices",
             &[All],
-            &["competitors-install"],
+            &[],
             ReadOnly,
             Scrubbed,
             &[
@@ -873,8 +873,8 @@ pub(crate) fn checks_for_profile_scoped(
         xtask(
             "xtask-chromium-surfaces",
             &[All],
-            &["cargo-lock"],
-            ExclusiveTarget,
+            chromium_surfaces_after,
+            chromium_surfaces_class,
             Scrubbed,
             &[
                 "chromium",
@@ -923,6 +923,14 @@ pub(crate) fn checks_for_profile_scoped(
             ReadOnly,
             Scrubbed,
             &["container-rm"],
+        ),
+        xtask(
+            "xtask-child-cargo",
+            &[All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["child-cargo"],
         ),
     ];
 

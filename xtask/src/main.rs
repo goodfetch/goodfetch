@@ -345,6 +345,12 @@ enum Command {
     /// `[workspace.lints]`, the version of a dependency both declare, or its
     /// `rust-version` (ADR 0141).
     KennelManifest,
+    /// The Known-failure ratchet (`ci/known-failures.toml`, ADR 0135): validates
+    /// the manifest and fails if any recorded known failure unexpectedly passes.
+    KnownFailures {
+        #[command(subcommand)]
+        command: known_failures::Command,
+    },
     /// LazyFS, built from pinned source archives, which power-cuts a real
     /// executable on Linux (ADR 0060).
     Lazyfs {
@@ -426,6 +432,11 @@ enum Command {
         #[command(subcommand)]
         command: pgo::Command,
     },
+    /// Runs the consolidated fast static checks for `.githooks/pre-push` in one
+    /// invocation (`modules`, `dependency-direction`, `received-requests`,
+    /// `mask-writers`, `interrupted-locks`, `wording`, `register check`,
+    /// `no-retry`, and `test-tiers --rust-only`), reporting every failure.
+    PrePushStatic,
     /// Confinement and browser-sandbox probe generation and checking (ADR 0067).
     Probes {
         #[command(subcommand)]
@@ -516,8 +527,11 @@ enum Command {
     /// Fails when `ci/runtimes.toml`, the SDKs' runtime matrix, misses a
     /// runtime ADR 0069 lists or places one in a suite the ADR does not run
     /// it in, or when a job step names no set of it or installs none of its
-    /// runtimes.
-    Runtimes,
+    /// runtimes. `xtask runtimes export` reads the matrix for `ci/host/runtimes.sh`.
+    Runtimes {
+        #[command(subcommand)]
+        command: Option<runtimes::Command>,
+    },
     /// Each Product's Size budget (ADRs 0057 and 0087): measures built files
     /// and writes one table of their sizes.
     Size {
@@ -925,6 +939,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
+        Command::KnownFailures { command } => known_failures::run(&command, root),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
         Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),
@@ -944,6 +959,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::PackageDependencies => Ok(check::report(&package_dependencies::check(root)?)),
         Command::Perf { command } => perf::run(command, environment),
         Command::Pgo { command } => pgo::run(command, environment),
+        Command::PrePushStatic => Ok(run_pre_push_static(environment)),
         Command::Probes { command } => probes::run(&command, environment),
         Command::Quarantine { command } => quarantine::run(command, environment),
         Command::ReceivedRequests => Ok(check::report(&received_requests::check(root)?)),
@@ -960,7 +976,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Seccomp { command } => seccomp::run(command, root),
         Command::SemverChecks => semver_checks::run(root, cargo),
         Command::Screenshots { command } => screenshots::run(command, environment),
-        Command::Runtimes => Ok(check::report(&runtimes::check(root)?)),
+        Command::Runtimes { command } => runtimes::run(command.as_ref(), root),
         Command::Size { mode } => size::run(&mode, environment),
         Command::Soak { command } => soak::run(&command, environment),
         Command::StaticPie { target, files } => {
@@ -989,8 +1005,74 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),
-        Command::Wording => Ok(check::report(&wording::check(root)?)),
+        Command::Wording => {
+            let checked = wording::check(root)?;
+            check::note(&checked.notes);
+            Ok(check::report(&checked.findings))
+        }
         Command::WorkflowPolicy => Ok(check::report(&workflow_policy::check(root)?)),
+    }
+}
+
+/// Runs the consolidated fast static checks for `.githooks/pre-push` in one
+/// process, reporting every failure before exiting non-zero.
+fn run_pre_push_static(environment: &Environment) -> ExitCode {
+    let root = environment.root.as_path();
+    let cargo = environment.cargo.as_os_str();
+    let mut failed = false;
+
+    let checks: [(&str, anyhow::Result<Vec<check::Finding>>); 8] = [
+        ("modules", modules::check(cargo, root)),
+        (
+            "dependency-direction",
+            dependency_direction::check(cargo, root),
+        ),
+        ("received-requests", received_requests::check(root)),
+        ("mask-writers", mask_writers::check(root)),
+        ("interrupted-locks", interrupted_locks::check(root)),
+        (
+            "wording",
+            wording::check(root).map(|checked| {
+                check::note(&checked.notes);
+                checked.findings
+            }),
+        ),
+        ("no-retry", no_retry::check(root)),
+        (
+            "test-tiers --rust-only",
+            test_tiers::check(root, cargo, true),
+        ),
+    ];
+    for (name, result) in checks {
+        match result {
+            Ok(findings) => {
+                if check::report(&findings) != ExitCode::SUCCESS {
+                    failed = true;
+                }
+            }
+            Err(err) => {
+                output::error(&format!("error[pre-push-static] {name}: {err:#}"));
+                failed = true;
+            }
+        }
+    }
+    match register::run(
+        &register::Command::Check { today: None },
+        environment,
+        &Cli::command(),
+    ) {
+        Ok(code) if code == ExitCode::SUCCESS => {}
+        Ok(_) => failed = true,
+        Err(err) => {
+            output::error(&format!("error[pre-push-static] register check: {err:#}"));
+            failed = true;
+        }
+    }
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

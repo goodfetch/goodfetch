@@ -1,0 +1,35 @@
+# Canonical allowlist of governed test seams and certified stand-ins (spec
+# `#4190`, `#4223` / `#4225`). Enforced by `xtask test-seams` in `just lint`.
+#
+# Kinds:
+# - `certified-stand-in`: shared stand-in proved against the real dependency by
+#   a dual-target conformance suite.
+# - `production-seam`: production-compiled seam (e.g. loopback-only test/bench
+#   endpoint or public `*_for_test` helper) explicitly permitted in production
+#   crates.
+# - `cfg-test-seam`: `#[cfg(test)]`-gated seam directly inside a production
+#   module (ratcheted here so it cannot disappear silently or lose `#[cfg(test)]`).
+
+[[seam]]
+seam = "CertifiedFakeCdp"
+file = "crates/goodfetch-test-support/src/certified_fake_cdp.rs"
+kind = "certified-stand-in"
+rationale = "Dual-target CDP conformance-proved stand-in for pure CDP framing, transport disconnects, and B2 microbenchmarks (D5)."
+
+[[seam]]
+seam = "Launcher::CdpEndpoint"
+file = "crates/goodfetch-page/src/cdp/launch.rs"
+kind = "production-seam"
+rationale = "Loopback-only (`ip.is_loopback()`) WebSocket launcher connecting pooled sessions to `CertifiedFakeCdp` or a local Chrome relay in B2 and transport tests (spec #4190)."
+
+[[seam]]
+seam = "write_for_test"
+file = "crates/goodfetch-engine/src/mask.rs"
+kind = "cfg-test-seam"
+rationale = "Holds the `Mask` write lock in panic-interruption tests (ADR 0148)."
+
+[[seam]]
+seam = "lock_for_test"
+file = "crates/goodfetch-engine/src/ledger/charging/live.rs"
+kind = "cfg-test-seam"
+rationale = "Holds the charging lock in panic-interruption tests (ADR 0148)."

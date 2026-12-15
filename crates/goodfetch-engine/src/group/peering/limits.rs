@@ -889,9 +889,16 @@ impl Peering {
             let now = self.clock.timestamp();
             row.heartbeat_at = now.to_string();
             let next = row.clone();
-            let _ = self
+            if let Err(error) = self
                 .run_blocking(move || ledger.write_group_redirect(&next, now))
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    member = %self.name,
+                    %error,
+                    "failed to renew group redirect heartbeat row"
+                );
+            }
         }
     }
 }
@@ -945,11 +952,29 @@ impl Peering {
                 message: error.to_string(),
             },
         };
-        if let Ok(mut out) = serde_json::to_vec(&reply) {
-            out.push(b'\n');
-            let _ = write_half.write_all(&out).await;
-            let _ = write_half.flush().await;
+        write_redirect_reply(&self.name, &mut write_half, &reply).await;
+    }
+}
+
+async fn write_redirect_reply(
+    member: &str,
+    write_half: &mut (impl tokio::io::AsyncWrite + Unpin),
+    reply: &RedirectReply,
+) {
+    let mut out = match serde_json::to_vec(reply) {
+        Ok(out) => out,
+        Err(error) => {
+            tracing::warn!(member, %error, "failed to serialize group redirect reply");
+            return;
         }
+    };
+    out.push(b'\n');
+    if let Err(error) = write_half.write_all(&out).await {
+        tracing::warn!(member, %error, "failed to write group redirect reply");
+        return;
+    }
+    if let Err(error) = write_half.flush().await {
+        tracing::warn!(member, %error, "failed to flush group redirect reply");
     }
 }
 

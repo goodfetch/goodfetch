@@ -2,6 +2,7 @@
 //! the Run's folder, through the body module, and keeps a file for the
 //! program, built by the Runs' registry when the Run opens.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use goodfetch_protocol::page::BodyHandle;
@@ -11,6 +12,7 @@ use tokio::sync::watch;
 use super::{FileKind, KeepError, Kept};
 use crate::body;
 use crate::governor::StorageSample;
+use crate::mask::{Masks, Scope};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 
@@ -22,20 +24,24 @@ pub struct RunFiles {
     identity: RunIdentity,
     storage: watch::Receiver<Arc<StorageSample>>,
     state: RunState,
+    masks: Masks,
 }
 
 impl RunFiles {
     /// The files of the Run `identity` names, whose run file `state`
-    /// writes, under the governor's storage samples `storage`.
+    /// writes, under the governor's storage samples `storage`, masking
+    /// stored response bodies through `masks`.
     pub(crate) fn new(
         identity: RunIdentity,
         storage: watch::Receiver<Arc<StorageSample>>,
         state: RunState,
+        masks: Masks,
     ) -> Self {
         Self {
             identity,
             storage,
             state,
+            masks,
         }
     }
 
@@ -54,13 +60,23 @@ impl RunFiles {
     ///
     /// # Errors
     ///
-    /// When the file cannot be written.
+    /// When the engine's masks have been interrupted (refusing to store an
+    /// unmasked body) or the file cannot be written.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future may leave a temporary file beside the bodies,
     /// never a partial body.
     pub async fn store_body(&self, bytes: bytes::Bytes) -> std::io::Result<BodyHandle> {
+        let bytes = match self.masks.apply_bytes_if_live(&bytes, Scope::Returned) {
+            Some(Cow::Borrowed(_)) => bytes,
+            Some(Cow::Owned(masked)) => bytes::Bytes::from(masked),
+            None => {
+                return Err(std::io::Error::other(
+                    "the engine's masks were interrupted; refusing to store an unmasked body",
+                ));
+            }
+        };
         let folder = self.identity.folder().to_owned();
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let (body, file) = self

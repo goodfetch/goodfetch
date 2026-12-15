@@ -120,7 +120,6 @@ const activepiecesClient = new IntegrationHttpClient({
   baseUrl: daemon.baseUrl,
   token: "bench-token",
   protocolVersion: "0.1",
-  product: "collie",
 });
 
 const webhookSecret = Buffer.from("goodfetch-bench-webhook-secret-32b").toString("base64");

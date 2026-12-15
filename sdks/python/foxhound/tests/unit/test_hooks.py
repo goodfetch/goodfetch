@@ -16,6 +16,8 @@ from goodfetch_collie_client.generated.errors import (
     NavigationFailedError,
     SettingInvalidError,
 )
+from goodfetch_collie_client.generated.models import SessionId
+from goodfetch_collie_client.raw_call import carried_id
 from goodfetch_foxhound import (
     AfterResponseContext,
     AsyncAfterResponseContext,
@@ -130,19 +132,19 @@ class _ScriptedHookStream(ByteStream):
                     "id": "h2",
                     "hook": "bn",
                     "stage": "before_navigation",
-                    "page_id": "p1",
+                    "page": {"page_id": "p1", "session_id": "s1"},
                 },
                 {
                     "id": "h3",
                     "hook": "an",
                     "stage": "after_navigation",
-                    "page_id": "p1",
+                    "page": {"page_id": "p1", "session_id": "s1"},
                 },
                 {
                     "id": "h4",
                     "hook": "ar",
                     "stage": "after_response",
-                    "page_id": "p1",
+                    "page": {"page_id": "p1", "session_id": "s1"},
                     "response": {
                         "url": "https://shop.test/book/1",
                         "status": 200,
@@ -152,7 +154,12 @@ class _ScriptedHookStream(ByteStream):
                         "from_service_worker": False,
                     },
                 },
-                {"id": "h5", "hook": "pr", "stage": "page_ready", "page_id": "p1"},
+                {
+                    "id": "h5",
+                    "hook": "pr",
+                    "stage": "page_ready",
+                    "page": {"page_id": "p1", "session_id": "s1"},
+                },
                 {
                     "id": "h6",
                     "hook": "brc",
@@ -306,11 +313,17 @@ async def test_async_crawl_dispatches_all_six_hook_stages() -> None:
 
     @crawl.before_navigation(labels=[book], name="bn")
     async def bn(ctx: AsyncPageHookContext[BookPayload]) -> None:
-        seen.append(f"before_navigation:{ctx.stage}:{ctx.request.payload.shelf}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(
+            f"before_navigation:{ctx.stage}:{ctx.request.payload.shelf}:{sid.root}"
+        )
 
     @crawl.after_navigation(labels=[book], name="an")
     async def an(ctx: AsyncPageHookContext[BookPayload]) -> None:
-        seen.append(f"after_navigation:{ctx.stage}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(f"after_navigation:{ctx.stage}:{sid.root}")
 
     @crawl.after_response(labels=[book], name="ar")
     async def ar(ctx: AsyncAfterResponseContext[BookPayload]) -> None:
@@ -318,7 +331,9 @@ async def test_async_crawl_dispatches_all_six_hook_stages() -> None:
 
     @crawl.page_ready(labels=[book], name="pr")
     async def pr(ctx: AsyncPageHookContext[BookPayload]) -> None:
-        seen.append(f"page_ready:{ctx.stage}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(f"page_ready:{ctx.stage}:{sid.root}")
 
     @crawl.before_record_commit(datasets=[titles], labels=[book], name="brc")
     async def brc(ctx: AsyncBeforeRecordCommitContext[BookRecord]) -> None:
@@ -342,10 +357,10 @@ async def test_async_crawl_dispatches_all_six_hook_stages() -> None:
     assert len(stream.replies) == 6
     assert seen == [
         "before_request:5:browser:None",
-        "before_navigation:before_navigation:5",
-        "after_navigation:after_navigation",
+        "before_navigation:before_navigation:5:s1",
+        "after_navigation:after_navigation:s1",
         "after_response:200",
-        "page_ready:page_ready",
+        "page_ready:page_ready:s1",
         "before_record_commit:titles:Neuromancer",
     ]
 
@@ -364,11 +379,15 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
 
     @crawl.before_navigation(labels=[book], name="bn")
     def bn(ctx: PageHookContext[BookPayload]) -> None:
-        seen.append(f"before_navigation:{ctx.stage}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(f"before_navigation:{ctx.stage}:{sid.root}")
 
     @crawl.after_navigation(labels=[book], name="an")
     def an(ctx: PageHookContext[BookPayload]) -> None:
-        seen.append(f"after_navigation:{ctx.stage}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(f"after_navigation:{ctx.stage}:{sid.root}")
 
     @crawl.after_response(labels=[book], name="ar")
     def ar(ctx: AfterResponseContext[BookPayload]) -> None:
@@ -376,7 +395,9 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
 
     @crawl.page_ready(labels=[book], name="pr")
     def pr(ctx: PageHookContext[BookPayload]) -> None:
-        seen.append(f"page_ready:{ctx.stage}")
+        sid = carried_id(ctx.page.session)
+        assert isinstance(sid, SessionId)
+        seen.append(f"page_ready:{ctx.stage}:{sid.root}")
 
     @crawl.before_record_commit(datasets=[titles], labels=[book], name="brc")
     def brc(ctx: BeforeRecordCommitContext[BookRecord]) -> None:
@@ -401,10 +422,10 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
     assert len(stream.replies) == 6
     assert set(seen) == {
         "before_request:5:browser",
-        "before_navigation:before_navigation",
-        "after_navigation:after_navigation",
+        "before_navigation:before_navigation:s1",
+        "after_navigation:after_navigation:s1",
         "after_response:200",
-        "page_ready:page_ready",
+        "page_ready:page_ready:s1",
         "before_record_commit:titles:Neuromancer",
     }
 
@@ -901,6 +922,8 @@ class _HookRegressionProbeStream(ByteStream):
                     ("h-nest", "rethrow_nested", "before_request", None),
                     ("h-plain", "rethrow_plain", "before_request", None),
                     ("h-unk", "rethrow_plain", "future_stage", None),
+                    ("h-nopage-ar", "ar_nopage", "after_response", None),
+                    ("h-nopage-pr", "pr_nopage", "page_ready", None),
                 ]:
                     params: dict[str, object] = {
                         "run_id": "run-reg",
@@ -927,9 +950,11 @@ class _HookRegressionProbeStream(ByteStream):
                 "h-nest",
                 "h-plain",
                 "h-unk",
+                "h-nopage-ar",
+                "h-nopage-pr",
             }:
                 self.results[req_id] = msg
-                if len(self.results) == 6:
+                if len(self.results) == 8:
                     self.all_done.set()
             elif method == "run.abort":
                 await self._push(
@@ -1008,11 +1033,27 @@ async def test_hook_inplace_mutation_nested_hook_failed_and_unknown_stage() -> N
         err.retryable = True
         raise err
 
+    @crawl.after_response(labels=[page], name="ar_nopage")
+    async def ar_nopage(ctx: AsyncAfterResponseContext[None]) -> None:
+        del ctx
+
+    @crawl.page_ready(labels=[page], name="pr_nopage")
+    async def pr_nopage(ctx: AsyncPageHookContext[None]) -> None:
+        del ctx
+
     @crawl.handle(page)
     async def _handle(ctx: object) -> None:
         del ctx
 
-    del mutate_dict, mutate_model, rethrow_nested, rethrow_plain, _handle
+    del (
+        mutate_dict,
+        mutate_model,
+        rethrow_nested,
+        rethrow_plain,
+        ar_nopage,
+        pr_nopage,
+        _handle,
+    )
 
     stream = _HookRegressionProbeStream()
     async with async_connect_over(stream) as fh:
@@ -1034,3 +1075,8 @@ async def test_hook_inplace_mutation_nested_hook_failed_and_unknown_stage() -> N
     assert unk_data["code"] == "hook_failed"
     assert unk_data["wrapped_code"] == "invalid_params"
     assert unk_data["retryable"] is False
+    for nopage_id in ("h-nopage-ar", "h-nopage-pr"):
+        nopage_data = stream.results[nopage_id]["error"]["data"]
+        assert nopage_data["code"] == "hook_failed"
+        assert nopage_data["wrapped_code"] == "invalid_params"
+        assert nopage_data["retryable"] is False

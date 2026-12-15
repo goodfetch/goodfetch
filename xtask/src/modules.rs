@@ -13,7 +13,7 @@
 //! header. A `[crates]` table names another crate with the top-level modules
 //! that alone may name it (ADR 0146's boundary): any other module's file, or
 //! the crate's root, that names it fails. The wall checks only the crate's
-//! production `src/` tree (from `src/lib.rs` and `src/main.rs`) and exempts
+//! production `src/` tree (from `src/lib.rs`, `src/main.rs`, and `src/bin/*`) and exempts
 //! `benches/`, `tests/`, `examples/`, and `#[cfg(test)]` items so benches and
 //! test harnesses can drive a fake peer below production layers without adding
 //! test-only seams to production code (#3959). Source is parsed with `syn`, so
@@ -58,12 +58,15 @@ struct ModulesFile {
     crates: BTreeMap<String, Vec<String>>,
 }
 
-/// One source file of a module, parsed.
+/// One source file (or inline module body) of a module, parsed.
 struct Source {
     path: PathBuf,
     syntax: syn::File,
     /// Where the modules this file declares find their files.
     folders: Folders,
+    /// Inline module bodies share their declaring file and are skipped by the
+    /// per-file size check.
+    inline: bool,
 }
 
 pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
@@ -112,7 +115,7 @@ fn check_crate(
 
     for (module, table) in &rules.submodules {
         let path: Vec<&str> = module.split("::").collect();
-        let Some(source) = top_level.nested_source(&path)? else {
+        if !top_level.check_nested_submodules(name, &path, table, findings)? {
             findings.push(Finding::new(
                 "unknown-module",
                 format!("{name}/{module}"),
@@ -120,9 +123,7 @@ fn check_crate(
                     "{MODULES_FILE} has a submodule table for a module the crate does not have"
                 ),
             ));
-            continue;
-        };
-        check_submodules(name, &path, &source, table, findings)?;
+        }
     }
     Ok(())
 }
@@ -165,8 +166,9 @@ impl Level {
     /// ADR 0146's boundary: a crate `crates` names is named by the top-level
     /// modules it lists alone, never by another module's non-test code nor by a
     /// root's items other than its module declarations. Only production `src/`
-    /// roots (`lib.rs`, `main.rs`) and non-test items are scanned; `benches/`,
-    /// `tests/`, `examples/`, and `#[cfg(test)]` items are exempt (#3959).
+    /// roots (`lib.rs`, `main.rs`, `src/bin/*`) and non-test items are scanned;
+    /// `benches/`, `tests/`, `examples/`, and `#[cfg(test)]` items are exempt
+    /// (#3959).
     fn check_walled_crates(
         &self,
         name: &str,
@@ -228,15 +230,27 @@ impl Level {
                     scan_item(item, *depth, Scope::Crate, &mut imported);
                 }
             }
-            for sibling in self.modules_of(imported) {
-                if sibling != *module
-                    && self.modules.contains_key(&sibling)
-                    && !allowed.contains(&sibling)
+            let reached = self.modules_of(imported);
+            for sibling in &reached {
+                if sibling != module
+                    && self.modules.contains_key(sibling)
+                    && !allowed.contains(sibling)
                 {
                     findings.push(Finding::new(
                         "forbidden-import",
                         format!("{name}/{module}->{sibling}"),
                         format!("{MODULES_FILE} does not allow `{module}` to import `{sibling}`"),
+                    ));
+                }
+            }
+            for edge in allowed.iter().collect::<BTreeSet<_>>() {
+                if edge != module && self.modules.contains_key(edge) && !reached.contains(edge) {
+                    findings.push(Finding::new(
+                        "unused-import-edge",
+                        format!("{name}/{module}->{edge}"),
+                        format!(
+                            "{MODULES_FILE} allows `{module}` to import `{edge}`, but `{module}` never imports it"
+                        ),
                     ));
                 }
             }
@@ -293,12 +307,24 @@ impl Level {
                     scan_item(item, *depth, Scope::Within(path), &mut imported);
                 }
             }
-            for sibling in self.modules_of(imported) {
-                if sibling != *child && !allowed.contains(&sibling) {
+            let reached = self.modules_of(imported);
+            for sibling in &reached {
+                if sibling != child && !allowed.contains(sibling) {
                     findings.push(Finding::new(
                         "forbidden-import",
                         format!("{name}/{module}::{child}->{sibling}"),
                         format!("{MODULES_FILE}'s [submodules.{module}] does not allow `{child}` to import `{sibling}`"),
+                    ));
+                }
+            }
+            for edge in allowed.iter().collect::<BTreeSet<_>>() {
+                if edge != child && self.modules.contains_key(edge) && !reached.contains(edge) {
+                    findings.push(Finding::new(
+                        "unused-import-edge",
+                        format!("{name}/{module}::{child}->{edge}"),
+                        format!(
+                            "{MODULES_FILE}'s [submodules.{module}] allows `{child}` to import `{edge}`, but `{child}` never imports it"
+                        ),
                     ));
                 }
             }
@@ -328,37 +354,50 @@ impl Level {
         }
     }
 
-    /// The first file of the module `path` names from the crate's root, each
-    /// name after the first a submodule of the one before, if the crate has it
-    /// in a file of its own.
-    fn nested_source(&self, path: &[&str]) -> Result<Option<Source>> {
+    /// Finds the module `path` names from the crate's root and checks its
+    /// direct submodules against `table`, returning `false` if the crate has
+    /// no such module.
+    fn check_nested_submodules(
+        &self,
+        name: &str,
+        path: &[&str],
+        table: &BTreeMap<String, Vec<String>>,
+        findings: &mut Vec<Finding>,
+    ) -> Result<bool> {
         let Some(((top, _), rest)) = path
             .split_first()
             .and_then(|(top, rest)| Some((self.modules.get(*top)?.first()?, rest)))
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        // The top-level module's file read again, where its modules' files are kept.
-        let mut source = Source {
-            syntax: rust_source::parse(&top.path)?,
-            path: top.path.clone(),
-            folders: top.folders.clone(),
-        };
-        for (index, name) in rest.iter().enumerate() {
-            let child = non_test_items(&source.syntax.items).find_map(|item| match item {
-                syn::Item::Mod(child) if child.ident == name => Some(child),
+        if rest.is_empty() {
+            check_submodules(name, path, top, table, findings)?;
+            return Ok(true);
+        }
+        let step = |current: &Source, child_name: &str, depth: usize| -> Result<Option<Source>> {
+            let child = non_test_items(&current.syntax.items).find_map(|item| match item {
+                syn::Item::Mod(child) if child.ident == child_name => Some(child),
                 _ => None,
             });
             let Some(child) = child else {
                 return Ok(None);
             };
-            let files = module_files(child, &source, index + 2)?;
-            let Some((next, _)) = files.into_iter().next() else {
-                return Ok(None);
+            Ok(module_files(child, current, depth)?
+                .into_iter()
+                .next()
+                .map(|(next, _)| next))
+        };
+        let Some(mut source) = step(top, rest[0], 2)? else {
+            return Ok(false);
+        };
+        for (offset, child_name) in rest.iter().enumerate().skip(1) {
+            let Some(next) = step(&source, child_name, offset + 2)? else {
+                return Ok(false);
             };
             source = next;
         }
-        Ok(Some(source))
+        check_submodules(name, path, &source, table, findings)?;
+        Ok(true)
     }
 
     /// A glob names nothing the check can read, so a parent may not take a
@@ -412,6 +451,7 @@ fn top_level(
             syntax: rust_source::parse(&crate_root)?,
             folders: Folders::root(&crate_root),
             path: crate_root,
+            inline: false,
         };
         oversized(root, &source, findings);
         for item in non_test_items(&source.syntax.items) {
@@ -558,9 +598,11 @@ fn record_re_exports(tree: &syn::UseTree, walk: Walk<'_>, scope: Scope<'_>, leve
     }
 }
 
-/// The crate's `lib.rs` and `main.rs`, which only declare modules (STYLE.md).
+/// The crate's `lib.rs`, `main.rs`, and `src/bin/*` roots, which only declare
+/// modules (STYLE.md).
 fn crate_roots(package: &metadata::Package, crate_folder: &Path) -> Vec<PathBuf> {
     let source = crate_folder.join("src");
+    let bin = source.join("bin");
     package
         .targets
         .iter()
@@ -571,28 +613,49 @@ fn crate_roots(package: &metadata::Package, crate_folder: &Path) -> Vec<PathBuf>
                 .any(|kind| kind == "lib" || kind == "bin" || kind == "proc-macro")
         })
         .map(|target| target.src_path.clone())
-        .filter(|path| *path == source.join("lib.rs") || *path == source.join("main.rs"))
+        .filter(|path| {
+            *path == source.join("lib.rs")
+                || *path == source.join("main.rs")
+                || path.starts_with(&bin)
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
-/// The files of a module declared in `declaring`, with their depth below the
-/// crate root; an inline module's items stay in its declaring file.
+/// The files (and inline module bodies) of a module declared in `declaring`,
+/// with their depth below the crate root.
 fn module_files(
     module: &syn::ItemMod,
     declaring: &Source,
     depth: usize,
 ) -> Result<Vec<(Source, usize)>> {
-    if module.content.is_some() {
-        // Inline: its items are scanned with its declaring file's items.
-        return Ok(Vec::new());
-    }
-    let found = rust_source::module_file(module, &declaring.path, &declaring.folders)?;
-    let source = Source {
-        syntax: rust_source::parse(&found.path)?,
-        path: found.path,
-        folders: found.folders,
+    let source = if let Some((_, items)) = &module.content {
+        let mut stream = TokenStream::new();
+        for item in items {
+            item.to_tokens(&mut stream);
+        }
+        let syntax = syn::parse2(stream).with_context(|| {
+            format!(
+                "parsing inline module `{}` in {}",
+                module.ident,
+                declaring.path.display()
+            )
+        })?;
+        Source {
+            path: declaring.path.clone(),
+            syntax,
+            folders: declaring.folders.inline(&module.ident.to_string()),
+            inline: true,
+        }
+    } else {
+        let found = rust_source::module_file(module, &declaring.path, &declaring.folders)?;
+        Source {
+            syntax: rust_source::parse(&found.path)?,
+            path: found.path,
+            folders: found.folders,
+            inline: false,
+        }
     };
     let mut files = Vec::new();
     for item in non_test_items(&source.syntax.items) {
@@ -733,6 +796,9 @@ fn record_targets(tokens: &[TokenTree], index: usize, imported: &mut BTreeSet<St
 /// ADR 0126's size alarm: the file's lines, less its `#[cfg(test)]` items'.
 /// Generated files are exempt from the hand-written `Size:` line requirement.
 fn oversized(root: &Path, source: &Source, findings: &mut Vec<Finding>) {
+    if source.inline {
+        return;
+    }
     if source
         .path
         .components()

@@ -26,3 +26,8 @@ goodfetch-test-support = { path = "../../../test-support/python", editable = tru
 [build-system]
 requires = ["uv_build>=0.9.28,<0.10"]
 build-backend = "uv_build"
+
+[tool.pyright]
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = "error"
+include = ["src", "tests/_runner.py"]

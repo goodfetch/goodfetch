@@ -5694,17 +5694,17 @@
           "minimum": 0,
           "type": "integer"
         },
-        "page_id": {
+        "page": {
           "anyOf": [
             {
-              "$ref": "#/$defs/PageId"
+              "$ref": "#/$defs/HookPageRef"
             },
             {
               "type": "null"
             }
           ],
           "arrived_in": "0.1",
-          "description": "At `before_navigation`, `after_navigation` and `page_ready`, Collie's\npage ID for this attempt (ADR 0104)."
+          "description": "At `after_response`, `before_navigation`, `after_navigation` and\n`page_ready`, Collie's page and owning Session for this attempt\n(ADR 0104)."
         },
         "previous_error": {
           "anyOf": [
@@ -14178,6 +14178,26 @@
       "required": [
         "hook",
         "stage"
+      ],
+      "type": "object"
+    },
+    "HookPageRef": {
+      "description": "The page and owning Session passed to a Hook call that operates on a\npage (`after_response`, `before_navigation`, `after_navigation`, and\n`page_ready`; ADR 0104).\n\nPairing `page_id` and `session_id` in one struct keeps a page reference\nfrom reaching a Hook without its Session so `page.session()` always names\nthe real Session without an extra RPC.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "Collie's page ID for this attempt."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session that owns the page."
+        }
+      },
+      "required": [
+        "page_id",
+        "session_id"
       ],
       "type": "object"
     },

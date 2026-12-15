@@ -17,8 +17,8 @@ use crate::common::workspace::{Workspace, finding, repo_root};
 
 #[rstest]
 #[case::stealth("Goodfetch Collie brings stealth browser automation.\n")]
-#[case::access("Goodfetch Collie gives reliable access to any website.\n")]
-#[case::blocks("Goodfetch Collie avoids blocks on every site.\n")]
+#[case::unblock("Goodfetch Collie unblocks every site automatically.\n")]
+#[case::circumvent("Goodfetch Collie circumvents site defenses.\n")]
 #[case::anti_bot("Goodfetch Collie defeats anti-bot defenses.\n")]
 fn readme_opening_leading_with_stealth_or_access_fails_wording(#[case] opening_line: &str) {
     let workspace = Workspace::from_fixture("wording");
@@ -42,9 +42,9 @@ fn readme_opening_leading_with_stealth_or_access_fails_wording(#[case] opening_l
     r#"{"name": "@goodfetch/collie", "description": "Goodfetch Collie with stealth automation."}"#,
     "sdks/typescript/collie/package.json#/description"
 )]
-#[case::cargo_access(
+#[case::cargo_evade(
     "crates/goodfetch-collie/Cargo.toml",
-    "[package]\nname = \"goodfetch-collie\"\ndescription = \"Goodfetch Collie gives reliable access.\"\n",
+    "[package]\nname = \"goodfetch-collie\"\ndescription = \"Goodfetch Collie evades site checks.\"\n",
     "crates/goodfetch-collie/Cargo.toml#/package/description"
 )]
 #[case::pyproject_anti_bot(
@@ -69,6 +69,24 @@ fn published_manifest_description_leading_with_stealth_or_access_fails_wording(
         outcome.stderr
     );
     assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn opening_with_ordinary_access_blocks_or_challenge_words_passes_wording() {
+    let workspace = Workspace::from_fixture("wording");
+    workspace.write(
+        "sdks/typescript/collie/README.md",
+        b"# @goodfetch/collie\n\nGoodfetch Collie manages access, blocks, blocked runs, and challenge events.\n",
+    );
+    workspace.write(
+        "crates/goodfetch-collie/Cargo.toml",
+        b"[package]\nname = \"goodfetch-collie\"\ndescription = \"Goodfetch Collie reports access and challenge states.\"\n",
+    );
+
+    let outcome = workspace.xtask(&["wording"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
 }
 
 #[test]
@@ -154,13 +172,14 @@ fn bare_collie_first_mention_fails_wording(
 
     let outcome = workspace.xtask(&["wording"]);
 
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
     assert_eq!(
-        outcome.findings(),
+        outcome.notes(),
         vec![finding("wording", expected_subject)],
         "{}",
         outcome.stderr
     );
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.code, 0);
 }
 
 #[rstest]

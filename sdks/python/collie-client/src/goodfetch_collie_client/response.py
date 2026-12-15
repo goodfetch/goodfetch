@@ -258,13 +258,17 @@ class Response(_ResponseHead):
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
-        It answers its body's bytes, as `AsyncResponse.body` does.
+        It answers its body's bytes, as the server sent them once their
+        content coding is undone, read through that handle.
 
         Raises:
             ResponseTruncatedError: The body broke off, never returned as whole.
-            BodyUnavailableError: The browser no longer holds the body, or
-                the file the engine keeps it in cannot be read, as
-                `AsyncResponse.body` raises it.
+            BodyUnavailableError: The browser no longer holds the body, as
+                after the page navigated away, or it is a redirect's, which
+                has none: the engine keeps the body of a response obtained
+                through `page.wait_for_request_finished` or `page.request`,
+                which its fix names. Also when the file the engine keeps it
+                in cannot be read.
         """
         warn_experimental(_BODY)
         from goodfetch_collie_client.generated import models
@@ -277,11 +281,17 @@ class Response(_ResponseHead):
     def text(self) -> str:
         """Its body as text, decoded with the response's own encoding (ADR 0119).
 
-        It decodes as `AsyncResponse.text` does. A legacy charset such as
-        `Shift_JIS` is honoured; a BOM is left out, and a byte that does not
-        decode becomes U+FFFD. Unlike
-        Playwright's `text()`, which decodes every body as UTF-8, it
-        honours the response's encoding.
+        A navigation's document decodes with the one the browser decoded it
+        with, `encoding`; any other response with its BOM, then its
+        `Content-Type` charset, then for HTML a `<meta>` as Chrome's prescan
+        reads it (its first 1,024 bytes always, then on while only tags
+        allowed in the head appear) or an XML declaration at its very
+        start, for an XML type that declaration, and UTF-8 last. A legacy
+        charset such as `Shift_JIS` is honoured; a BOM is left out, and a
+        byte that does not decode becomes U+FFFD. Unlike Playwright's
+        `text()`, which decodes every body as UTF-8, it honours the
+        response's encoding, so a page that declares another one reads as
+        `page.content()` does, not as mojibake.
 
         Raises:
             ResponseTruncatedError: `response_truncated`: the body broke off,

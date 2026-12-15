@@ -10,7 +10,8 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use syn::punctuated::Punctuated;
@@ -124,6 +125,40 @@ pub(crate) fn cfg_test_exactly(attributes: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Path fragments that hold no production Rust code.
+const NON_PRODUCTION_PATHS: [&str; 19] = [
+    "/tests/",
+    "/benches/",
+    "/examples/",
+    "/fuzz/",
+    "/build/",
+    "/generated/",
+    "-compile-fail/",
+    "crates/goodfetch-test-support/",
+    "crates/goodfetch-test-client/",
+    "crates/goodfetch-conformance/",
+    "crates/goodfetch-stub-gateway/",
+    "crates/goodfetch-simulation/",
+    "crates/goodfetch-scripted-model/",
+    "crates/goodfetch-recording-gate/",
+    "/goodfetch-memory-site/",
+    "goodfetch-scripted-engine",
+    "goodfetch-toy-plugin",
+    "goodfetch-scripted-plugin",
+    "goodfetch-mcp-fixture-server",
+];
+
+/// Whether `path`, relative to the workspace root, is production Rust code.
+pub(crate) fn is_production_rust(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension == "rs")
+        && path.contains("/src/")
+        && !path.ends_with("tests.rs")
+        && !path.ends_with("/build.rs")
+        && !NON_PRODUCTION_PATHS.iter().any(|part| path.contains(part))
+}
+
 /// The attributes of `item`, of any kind that carries them.
 pub(crate) fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
     match item {
@@ -144,6 +179,112 @@ pub(crate) fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
         syn::Item::Use(item) => &item.attrs,
         _ => &[],
     }
+}
+
+/// The attributes of `item` inside an `impl` block.
+pub(crate) fn impl_item_attributes(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(item) => &item.attrs,
+        syn::ImplItem::Fn(item) => &item.attrs,
+        syn::ImplItem::Type(item) => &item.attrs,
+        syn::ImplItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// Whether `attributes` hold a `#[cfg(...)]` only a test build meets, such as
+/// `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
+pub(crate) fn has_cfg_test(attributes: &[syn::Attribute]) -> bool {
+    test_builds_only(attributes)
+}
+
+/// Tracks files and directories declared via out-of-line `#[cfg(test)] mod name;`
+/// (or `#[cfg(all(test, ...))] mod name;`) items so production-only AST checks
+/// skip test-only submodules living under `src/`.
+#[derive(Default)]
+pub(crate) struct OutOfLineTestMods {
+    files: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+}
+
+impl OutOfLineTestMods {
+    /// Records any out-of-line test-only module declarations inside `file`,
+    /// including those inside inline `mod foo { ... }` blocks or with
+    /// `#[path = "..."]`.
+    pub(crate) fn collect(&mut self, parent_path: &str, file: &syn::File) {
+        let Some(base_dir) = child_module_dir(parent_path) else {
+            return;
+        };
+        let path_base = beside(Path::new(parent_path))
+            .to_string_lossy()
+            .into_owned();
+        self.collect_items(&base_dir, &path_base, &file.items);
+    }
+
+    fn collect_items(&mut self, base_dir: &str, path_base: &str, items: &[syn::Item]) {
+        for item in items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            let name = module.ident.to_string();
+            if let Some((_, inner)) = &module.content {
+                if !has_cfg_test(&module.attrs) {
+                    let child = format!("{base_dir}/{name}");
+                    self.collect_items(&child, &child, inner);
+                }
+                continue;
+            }
+            if !has_cfg_test(&module.attrs) {
+                continue;
+            }
+            if let Some(explicit) = path_attribute(&module.attrs) {
+                let resolved = normalize_relative(path_base, &explicit);
+                if let Some(dir) = child_module_dir(&resolved) {
+                    self.dirs.insert(format!("{dir}/"));
+                }
+                self.files.insert(resolved);
+            } else {
+                self.files.insert(format!("{base_dir}/{name}.rs"));
+                self.dirs.insert(format!("{base_dir}/{name}/"));
+            }
+        }
+    }
+
+    /// Whether `path` (workspace-relative) belongs to an out-of-line test-only
+    /// module recorded by [`Self::collect`].
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.files.contains(path) || self.dirs.iter().any(|dir| path.starts_with(dir))
+    }
+}
+
+fn child_module_dir(parent_path: &str) -> Option<String> {
+    if let Some(dir) = parent_path
+        .strip_suffix("/lib.rs")
+        .or_else(|| parent_path.strip_suffix("/main.rs"))
+        .or_else(|| parent_path.strip_suffix("/mod.rs"))
+    {
+        return Some(dir.to_owned());
+    }
+    if let Some((prefix, rest)) = parent_path.rsplit_once("/src/bin/")
+        && !rest.contains('/')
+    {
+        return Some(format!("{prefix}/src/bin"));
+    }
+    parent_path.strip_suffix(".rs").map(ToOwned::to_owned)
+}
+
+fn normalize_relative(base: &str, rel: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(base).join(rel).components() {
+        match component {
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
 }
 
 /// Whether `attributes` hold a `#[cfg]` only a test build meets, as
@@ -345,5 +486,87 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn is_production_rust_excludes_test_and_support_crates() {
+        assert!(is_production_rust("crates/goodfetch-engine/src/lib.rs"));
+        assert!(is_production_rust(
+            "crates/foxhound/goodfetch-frontier/src/queue.rs"
+        ));
+        assert!(is_production_rust("proving-ground/src/sync.rs"));
+        assert!(!is_production_rust("crates/goodfetch-engine/tests/it.rs"));
+        assert!(!is_production_rust(
+            "crates/goodfetch-engine/src/foo/tests.rs"
+        ));
+        assert!(!is_production_rust("crates/goodfetch-engine/build.rs"));
+        assert!(!is_production_rust(
+            "crates/goodfetch-test-support/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-test-client/src/journey_steps/j009.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-conformance/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-stub-gateway/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-simulation/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-scripted-model/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-recording-gate/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/foxhound/goodfetch-memory-site/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/foxhound/goodfetch-foxhound-compile-fail/src/lib.rs"
+        ));
+        assert!(!is_production_rust(
+            "crates/goodfetch-engine/src/generated/types.rs"
+        ));
+    }
+
+    #[test]
+    fn out_of_line_test_mods_tracks_cfg_test_and_cfg_all_test_modules() {
+        let lib_file = syn::parse_file(
+            r"
+            mod prod;
+            #[cfg(test)]
+            mod metamorphic;
+            mod inner {
+                #[cfg(all(test, unix))]
+                mod nested_test;
+            }
+            ",
+        )
+        .unwrap();
+        let bridge_file = syn::parse_file(
+            r#"
+            #[cfg(all(test, target_os = "linux"))]
+            mod bridge_sink;
+            #[cfg(test)]
+            #[path = "custom_tests.rs"]
+            mod custom;
+            "#,
+        )
+        .unwrap();
+
+        let mut mods = OutOfLineTestMods::default();
+        mods.collect("crates/example/src/lib.rs", &lib_file);
+        mods.collect("crates/example/src/bridge.rs", &bridge_file);
+
+        assert!(mods.contains("crates/example/src/metamorphic.rs"));
+        assert!(mods.contains("crates/example/src/metamorphic/helper.rs"));
+        assert!(mods.contains("crates/example/src/inner/nested_test.rs"));
+        assert!(mods.contains("crates/example/src/bridge/bridge_sink.rs"));
+        assert!(mods.contains("crates/example/src/bridge/bridge_sink/sub.rs"));
+        assert!(mods.contains("crates/example/src/custom_tests.rs"));
+        assert!(!mods.contains("crates/example/src/prod.rs"));
     }
 }

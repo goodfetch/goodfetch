@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_protocol::egress::EgressRule;
+use goodfetch_protocol::foxhound::sink::WriteMode;
 use serde_json::Value;
 
 /// One copy of a Run: the Run, and the run epoch its lease gave this copy
@@ -339,6 +340,22 @@ impl Failure {
     }
 }
 
+/// Records this Sink instance published through committed replacements.
+/// A swap may include Records staged by another driver or omit superseded
+/// keys. The driver cannot derive its size from accepted batches.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SwappedRecords(u64);
+
+impl SwappedRecords {
+    pub(crate) fn committed(&mut self, rows: impl TryInto<u64>) {
+        self.0 = self.0.saturating_add(rows.try_into().unwrap_or(u64::MAX));
+    }
+
+    pub(crate) fn published(self, mode: WriteMode) -> Option<u64> {
+        (mode == WriteMode::Replace).then_some(self.0)
+    }
+}
+
 /// The steps that differ between Sinks, which the delivery driver calls
 /// (ADR 0129). Each does one step; the order, the retries and the fencing
 /// rule above them are the driver's.
@@ -374,9 +391,9 @@ pub trait Primitives {
         None
     }
 
-    /// Records in parts this Sink has published. A part can span batches,
-    /// or land before the rest of a batch fails. Sinks that acknowledge
-    /// whole batches leave the count to the driver.
+    /// Records this instance has published, including zero while a part
+    /// or replacement is pending. Sinks that publish whole batches on
+    /// write leave the count to the driver.
     fn published_records(&self) -> Option<u64> {
         None
     }

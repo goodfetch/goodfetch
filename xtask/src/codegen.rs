@@ -434,7 +434,9 @@ fn plan(
     );
     let published = projection::published_catalog(&catalog, &bundle)?;
     files.insert(tree::PUBLISHED_CATALOG.to_owned(), json_text(&published)?);
-    files.extend(error_codes::files(&catalog)?);
+    for (path, text) in error_codes::files(&catalog)? {
+        files.insert(path, cdp::rustfmt(&text).context("formatting Error codes")?);
+    }
     files.extend(wire_vectors::generate(root)?);
     files.extend(special_purpose::generate(root)?);
     files.extend(counted_work::generate(root)?);
@@ -445,7 +447,7 @@ fn plan(
     let foxhound_names = names::table(&catalog, command_lines.as_ref());
     files.insert(
         format!("{PROTOCOL_GENERATED}/foxhound_names.rs"),
-        names::render(&foxhound_names).into_bytes(),
+        cdp::rustfmt(&names::render(&foxhound_names)).context("formatting Foxhound's names")?,
     );
     files.extend(executables.into_files());
     files.extend(deploy::files(root)?);

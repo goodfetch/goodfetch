@@ -64,6 +64,8 @@ struct Input {
     license: Option<String>,
     /// Where its source is; without it the check refuses it.
     source: Option<String>,
+    /// The exact filename of an unmodified Proving ground detector under `vendor/`.
+    bundle: Option<String>,
     /// Optional SHA-256 hex digest pinning the vendored asset bytes.
     sha256: Option<String>,
     #[serde(rename = "use")]
@@ -84,6 +86,26 @@ pub(super) fn entries(root: &Path, further: &[PathBuf]) -> Result<Vec<Entry>> {
         let file: File =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         for input in file.input {
+            if matches!(file.set, Set::ProvingGroundDetectors) {
+                anyhow::ensure!(
+                    input.usage == Usage::Unmodified
+                        && input.sha256.is_some()
+                        && input.bundle.as_deref().is_some_and(|bundle| {
+                            bundle.strip_suffix(".js").is_some_and(|stem| {
+                                !stem.is_empty() && !stem.contains(['/', '\\', ':'])
+                            })
+                        }),
+                    "{}: detector `{}` requires a single .js bundle filename, unmodified use and a sha256 pin",
+                    path.display(),
+                    input.name
+                );
+            } else {
+                anyhow::ensure!(
+                    input.bundle.is_none(),
+                    "{}: only Proving ground detectors have a bundle",
+                    path.display()
+                );
+            }
             if let Some(digest) = &input.sha256 {
                 anyhow::ensure!(
                     digest.len() == 64

@@ -156,6 +156,8 @@ pub struct Driver<S> {
     /// Records in accepted batches, including any still buffered. A
     /// partially accepted split changes whether the next pass must probe.
     delivered_count: u64,
+    /// Publications made before this driver took ownership of the Sink.
+    published_before: u64,
     /// How many deliveries landed after the destination's deduplication
     /// window elapsed (ADR 0026).
     outside_dedup_window: u64,
@@ -260,6 +262,7 @@ impl<S: Primitives> Driver<S> {
     /// `datasets` for the copy `run` of a Run.
     #[must_use]
     pub fn new(sink_name: &str, sink: S, run: RunCopy, datasets: Vec<String>) -> Self {
+        let published_before = sink.published_records().unwrap_or_default();
         Self {
             sink_name: sink_name.to_owned(),
             sink,
@@ -279,6 +282,7 @@ impl<S: Primitives> Driver<S> {
             was_behind: false,
             had_rejections: false,
             delivered_count: 0,
+            published_before,
             outside_dedup_window: 0,
             report_status: SinkStatus::Complete,
             keying: None,
@@ -397,13 +401,15 @@ impl<S: Primitives> Driver<S> {
         self.report_status
     }
 
-    /// Records written successfully, counting Files-mode Records only
-    /// once the destination has accepted their part.
+    /// Records published by this driver. Files count once their part
+    /// lands and replacements count once their swap commits.
     #[must_use]
     pub fn delivered_count(&self) -> u64 {
         self.sink
             .published_records()
-            .unwrap_or(self.delivered_count)
+            .map_or(self.delivered_count, |total| {
+                total.saturating_sub(self.published_before)
+            })
     }
 
     /// How many deliveries landed after the destination's deduplication

@@ -27,7 +27,8 @@ use rusqlite::{
 };
 
 use crate::contract::{
-    Batch, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, SwappedRecords,
+    Written,
 };
 use crate::schema::{
     ColumnType, ColumnValue, PreparedRow, RowOutcome, SchemaChange, SchemaCounters, TableSchema,
@@ -64,6 +65,7 @@ pub enum SqliteError {
 pub struct SqliteSink {
     connection: Connection,
     mode: WriteMode,
+    swaps: SwappedRecords,
     schema_settings: SinkSchema,
     /// The target table's name, as the delivery log keys it.
     target_name: String,
@@ -167,6 +169,7 @@ impl SqliteSink {
         Self {
             connection,
             mode,
+            swaps: SwappedRecords::default(),
             schema_settings,
             target_name: target.to_owned(),
             target: quoted(target),
@@ -643,6 +646,10 @@ impl SqliteSink {
 impl Primitives for SqliteSink {
     type Error = SqliteError;
 
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
+    }
+
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, SqliteError> {
         let keyed = self.mode != WriteMode::Append;
         if self.mode == WriteMode::Replace {
@@ -803,7 +810,9 @@ impl Primitives for SqliteSink {
         if let Some(superseded) = superseded(fence, run_epoch) {
             return Ok(superseded);
         }
-        if swapped != Some(run_epoch) {
+        let inserted = if swapped == Some(run_epoch) {
+            0
+        } else {
             let columns = sync_target_columns(
                 &transaction,
                 &self.written_name,
@@ -816,7 +825,7 @@ impl Primitives for SqliteSink {
                 .collect::<Vec<_>>()
                 .join(", ");
             transaction.execute_batch(&format!("DELETE FROM {target}", target = self.target))?;
-            transaction
+            let rows = transaction
                 .prepare_cached(&format!(
                     "INSERT INTO {target} ({col_list}) SELECT {col_list} FROM {written}
                      WHERE _goodfetch_run_id = ?1 AND _goodfetch_run_epoch = ?2
@@ -837,8 +846,10 @@ impl Primitives for SqliteSink {
                      ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = excluded.run_epoch",
                 )?
                 .execute((&self.target_name, &run.run_id, run_epoch))?;
-        }
+            rows
+        };
         transaction.commit()?;
+        self.swaps.committed(inserted);
         Ok(Written::Delivered)
     }
 

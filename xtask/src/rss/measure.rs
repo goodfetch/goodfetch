@@ -23,9 +23,10 @@ use crate::output;
 use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
+use super::RssMetric;
 use super::crawl::{self, Site};
 use super::page_cache::{self, PageCache};
-use super::peak::{self, Phase, PhasePeaks, Resident, RssMetric};
+use super::peak::{self, Phase, PhasePeaks, Resident};
 use super::peaks::{self, Peak};
 use super::platform::Platform;
 use super::scenario::Scenario;
@@ -275,7 +276,7 @@ fn peak_from_resident(
         scenario,
         bytes: resident.peak_bytes,
         executable_bytes: resident.executable_bytes,
-        metric: Some(resident.metric.as_str().to_owned()),
+        metric: Some(resident.metric),
         working_set_bytes: resident.working_set_bytes,
         cgroup_peak_bytes: resident.cgroup_peak_bytes,
         child_peak_bytes: resident.child_peak_bytes,
@@ -285,7 +286,7 @@ fn peak_from_resident(
         first_delivered_result_bytes: resident.phases.first_delivered_result,
         idle_bytes: resident.phases.idle,
         workload_peak_bytes: resident.phases.workload_peak,
-        fallback_metric: resident.fallback_metric.map(|m| m.as_str().to_owned()),
+        fallback_metric: resident.fallback_metric,
         fallback_reason: resident.fallback_reason,
         invalid_samples: (resident.invalid_samples > 0).then_some(resident.invalid_samples),
         invalid_sample_reason: resident.invalid_sample_reason,
@@ -350,7 +351,7 @@ pub(crate) fn probe(
     let mut child = Command::new(program);
     child.args(arguments);
     let Some((scenario, needs)) = scenario else {
-        return peak::of(&mut child, peak::ChildIo::Null, Phase::Workload, |_, _| {
+        return peak::of(&mut child, peak::ChildIo::Null, Phase::Command, |_, _| {
             Ok(())
         });
     };

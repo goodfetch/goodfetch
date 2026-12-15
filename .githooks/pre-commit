@@ -34,6 +34,6 @@ if ((${#oxfmt_files[@]} > 0)); then
   pnpm exec oxfmt --check --no-error-on-unmatched-pattern "${oxfmt_files[@]}" || status=1
 fi
 if ((${#py_files[@]} > 0)); then
-  uv run ruff format --check "${py_files[@]}" || status=1
+  uv run ruff format --check --force-exclude "${py_files[@]}" || status=1
 fi
 exit "$status"

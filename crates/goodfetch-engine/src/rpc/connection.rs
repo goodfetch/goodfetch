@@ -1912,7 +1912,7 @@ impl Session<'_> {
                     && handler.input().is_none()
                     && is_group_routable(method)
                 {
-                    match self.call_group_routed(id, &handler, call.params()) {
+                    match self.call_group_routed(id, &handler, call.params()).await {
                         Ok(()) => return Flow::Continue,
                         Err((refused, error)) => {
                             id = refused;
@@ -1920,7 +1920,7 @@ impl Session<'_> {
                         }
                     }
                 } else {
-                    match self.call(id, &handler, call.params()) {
+                    match self.call(id, &handler, call.params()).await {
                         Ok(()) => return Flow::Continue,
                         Err((refused, error)) => {
                             id = refused;
@@ -2010,7 +2010,7 @@ impl Session<'_> {
         None
     }
 
-    fn call(
+    async fn call(
         &mut self,
         id: RequestId,
         handler: &Handler,
@@ -2020,6 +2020,7 @@ impl Session<'_> {
         if let Some(error) = self.refuse_foxhound_only_run_params(operation.name, params) {
             return Err((id, error));
         }
+        let prepared = handler.prepare().await;
         let token = self.owner.token().child_token();
         let credits = handler.streams().then(Credits::new);
         // Only a call that streams or takes input notifies its Client: any
@@ -2052,7 +2053,7 @@ impl Session<'_> {
         // here, in the task the call already has, and never reaches the
         // Connection's owner.
         let arrived = Arrived::new(params, self.dispatch.work());
-        let started = handler
+        let started = prepared
             .call(arrived.params(), context)
             .and_then(|started| Ok((started, arrived.preamble()?)));
         let (started, preamble) = match started {
@@ -2133,7 +2134,7 @@ impl Session<'_> {
     /// writes the owner's raw response line straight back via [`Line::copying`]
     /// (zero extra encodes), and falls through to local execution when this
     /// Group member owns the call.
-    fn call_group_routed(
+    async fn call_group_routed(
         &mut self,
         id: RequestId,
         handler: &Handler,
@@ -2154,10 +2155,10 @@ impl Session<'_> {
             )
         });
         if run_id.is_none() && placement.is_none() {
-            return self.call(id, handler, params);
+            return self.call(id, handler, params).await;
         }
         let Some(router) = self.connection.engine.group_router() else {
-            return self.call(id, handler, params);
+            return self.call(id, handler, params).await;
         };
         let token = self.owner.token().child_token();
         let operation = handler.operation();
@@ -2555,8 +2556,9 @@ impl LocalDispatcher for RpcLocalDispatcher {
             });
             let token = CancellationToken::new();
             let context = CallContext::new(connection, operation, call.id.clone(), token, None);
+            let prepared = handler.prepare().await;
             let arrived = Arrived::new(call.params_raw.as_deref(), dispatch.work());
-            let started = handler
+            let started = prepared
                 .call(arrived.params(), context)
                 .and_then(|started| Ok((started.answer, arrived.preamble()?)));
             let (answer, preamble) = match started {
@@ -3025,8 +3027,9 @@ async fn run_routed_locally(
     fallback_trace: Option<&TraceContext>,
 ) -> Line {
     let context = CallContext::new(connection, operation, id.clone(), token.clone(), None);
+    let prepared = handler.prepare().await;
     let arrived = Arrived::new(params_raw, dispatch.work());
-    let started = handler
+    let started = prepared
         .call(arrived.params(), context)
         .and_then(|started| Ok((started, arrived.preamble()?)));
     match started {
@@ -3540,8 +3543,9 @@ async fn serve_http_records_inner(
         Some(CallChannels::new(Some(stream), None)),
     );
 
+    let prepared = handler.prepare().await;
     let arrived = Arrived::new(Some(&params_json), context.dispatch.work());
-    let answer = match handler.call(arrived.params(), call_context) {
+    let answer = match prepared.call(arrived.params(), call_context) {
         Ok(started) => started.answer,
         Err(error) => {
             record(operation, Some(error.code()));

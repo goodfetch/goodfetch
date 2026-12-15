@@ -4,8 +4,8 @@
 //!
 //! Trains exclusively on dedicated local `.pgo-train.invalid` / `/pgo-train/` /
 //! `PGO_TRAINING_SEED_BASE` corpora served over loopback HTTP/1.1 plus Collie's
-//! attached-engine IPC pass, mechanically verified disjoint from all 12
-//! [`LAYER3_RESERVED_HOSTS`] (including `scale.test`) and from [`HELD_OUT`].
+//! attached-engine IPC pass, mechanically verified disjoint from the
+//! published Layer 3 hosts and paths and from [`HELD_OUT`].
 //!
 //! Size: one concern — PGO training and held-out workload definitions, their
 //! fail-closed disjointness invariants, and the loopback `.pgo-train.invalid`
@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
-use serde::Serialize;
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::rss;
@@ -49,10 +49,16 @@ pub(crate) const PGO_TRAINING_HOST_SUFFIX: &str = ".pgo-train.invalid";
 /// (mirrors `goodfetch_bench::pgo::PGO_TRAINING_PATH_PREFIX`).
 pub(crate) const PGO_TRAINING_PATH_PREFIX: &str = "/pgo-train/";
 
-// Share the benchmark's data-only exclusions without linking its runtime.
-#[path = "../../../goodfetch-bench/src/workloads/reserved.rs"]
-mod reserved;
-pub(crate) use reserved::{HOSTS as LAYER3_RESERVED_HOSTS, PATHS as LAYER3_RESERVED_PATHS};
+/// The same data file drives the benchmark's development workloads. Keep
+/// the include literal so Cargo and the workspace change detector track it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Layer3Exclusions<'a> {
+    #[serde(borrow)]
+    hosts: Vec<&'a str>,
+    #[serde(borrow)]
+    paths: Vec<&'a str>,
+}
 
 /// Metadata descriptor for one PGO training or held-out validation workload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -88,7 +94,7 @@ pub(crate) struct Executables<'a> {
 ///
 /// [`TRAINING`] and [`HELD_OUT`] are mechanically enforced to be disjoint
 /// (`HELD_OUT ∩ TRAINING == ∅`, ticket #4454), and [`TRAINING`] never touches
-/// `scale.test` or any entry of [`LAYER3_RESERVED_HOSTS`] (ticket #4453).
+/// `scale.test` or another published Layer 3 host (ticket #4453).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Workload {
     /// Foxhound 1,000-page HTTP mesh training crawl on `.pgo-train.invalid` (`formats: {}`).
@@ -123,13 +129,6 @@ pub(crate) const HELD_OUT: [Workload; 2] =
 
 /// Foxhound training crawls mapped for symbol ordering (`TOUCHING ⊆ TRAINING`,
 /// strictly disjoint from [`HELD_OUT`]).
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "touch mapping runs on Linux; TOUCHING is still verified by disjointness checks on all platforms"
-    )
-)]
 pub(crate) const TOUCHING: [Workload; 2] = [Workload::HttpMesh, Workload::ExtractCorpus];
 
 impl Workload {
@@ -323,12 +322,11 @@ pub(crate) fn verify_workload_sets_disjoint(
 /// Verifies that every training workload descriptor stays strictly inside the
 /// reserved `.pgo-train.invalid` / `/pgo-train/` / `PGO_TRAINING_SEED_BASE`
 /// namespace (or IPC-only Collie with empty host and path) and never overlaps
-/// any entry of `reserved_hosts` or `reserved_paths`.
-pub(crate) fn verify_training_descriptors_disjoint(
+/// any published Layer 3 host or path.
+fn verify_training_descriptors_disjoint(
     training: &[WorkloadDescriptor],
-    reserved_hosts: &[&str],
-    reserved_paths: &[&str],
 ) -> Result<(), Vec<String>> {
+    let exclusions = Layer3Exclusions::published().map_err(|error| vec![error.to_string()])?;
     let mut violations = Vec::new();
     if training.is_empty() {
         violations.push("PGO training workload list must not be empty".to_owned());
@@ -358,36 +356,7 @@ pub(crate) fn verify_training_descriptors_disjoint(
             continue;
         }
         http_count += 1;
-        if !desc.host.ends_with(PGO_TRAINING_HOST_SUFFIX)
-            || desc.host.len() <= PGO_TRAINING_HOST_SUFFIX.len()
-        {
-            violations.push(format!(
-                "PGO training workload `{}` host `{}` must reside under `{PGO_TRAINING_HOST_SUFFIX}`",
-                desc.id, desc.host
-            ));
-        }
-        if !desc.path_prefix.starts_with(PGO_TRAINING_PATH_PREFIX) {
-            violations.push(format!(
-                "PGO training workload `{}` path `{}` must start with `{PGO_TRAINING_PATH_PREFIX}`",
-                desc.id, desc.path_prefix
-            ));
-        }
-        for &reserved in reserved_hosts {
-            if host_overlaps_reserved(desc.host, reserved) {
-                violations.push(format!(
-                    "PGO training workload `{}` host `{}` overlaps reserved Layer 3 host `{reserved}`",
-                    desc.id, desc.host
-                ));
-            }
-        }
-        for &reserved_path in reserved_paths {
-            if paths_overlap(desc.path_prefix, reserved_path) {
-                violations.push(format!(
-                    "PGO training workload `{}` path `{}` overlaps reserved Layer 3 path `{reserved_path}`",
-                    desc.id, desc.path_prefix
-                ));
-            }
-        }
+        violations.extend(exclusions.violations(desc.id, desc.host, desc.path_prefix));
     }
     if !training.is_empty() && http_count == 0 {
         violations.push(
@@ -402,13 +371,53 @@ pub(crate) fn verify_training_descriptors_disjoint(
     }
 }
 
-/// Verifies that no training workload host overlaps any reserved Layer 3 host.
-pub(crate) fn verify_training_hosts_disjoint(
-    training: &[Workload],
-    reserved_hosts: &[&str],
-) -> Result<(), Vec<String>> {
-    let descriptors: Vec<WorkloadDescriptor> = training.iter().map(|w| w.descriptor()).collect();
-    verify_training_descriptors_disjoint(&descriptors, reserved_hosts, &LAYER3_RESERVED_PATHS)
+impl Layer3Exclusions<'static> {
+    pub(super) fn published() -> Result<Self> {
+        let exclusions: Self =
+            serde_json::from_str(include_str!("../../../bench/layer3-reserved.json"))
+                .context("reading Layer 3 exclusions for PGO training")?;
+        ensure!(
+            !exclusions.hosts.is_empty()
+                && exclusions.hosts.iter().all(|host| !host.trim().is_empty()),
+            "Layer 3 exclusions require published hosts"
+        );
+        ensure!(
+            !exclusions.paths.is_empty()
+                && exclusions.paths.iter().all(|path| path.starts_with('/')),
+            "Layer 3 exclusions require absolute URL paths"
+        );
+        Ok(exclusions)
+    }
+
+    pub(super) fn violations(&self, id: &str, host: &str, path: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        if !host.ends_with(PGO_TRAINING_HOST_SUFFIX) || host.len() <= PGO_TRAINING_HOST_SUFFIX.len()
+        {
+            violations.push(format!(
+                "PGO training workload `{id}` host `{host}` must reside under `{PGO_TRAINING_HOST_SUFFIX}`"
+            ));
+        }
+        if !path.starts_with(PGO_TRAINING_PATH_PREFIX) {
+            violations.push(format!(
+                "PGO training workload `{id}` path `{path}` must start with `{PGO_TRAINING_PATH_PREFIX}`"
+            ));
+        }
+        for &reserved in &self.hosts {
+            if host_overlaps_reserved(host, reserved) {
+                violations.push(format!(
+                    "PGO training workload `{id}` host `{host}` overlaps reserved Layer 3 host `{reserved}`"
+                ));
+            }
+        }
+        for &reserved_path in &self.paths {
+            if paths_overlap(path, reserved_path) {
+                violations.push(format!(
+                    "PGO training workload `{id}` path `{path}` overlaps reserved Layer 3 path `{reserved_path}`"
+                ));
+            }
+        }
+        violations
+    }
 }
 
 fn host_overlaps_reserved(host: &str, reserved: &str) -> bool {
@@ -431,7 +440,7 @@ pub(crate) fn verify_workload_disjointness() -> Result<()> {
     if let Err(errs) = verify_workload_sets_disjoint(&TRAINING, &HELD_OUT, &TOUCHING) {
         violations.extend(errs);
     }
-    if let Err(errs) = verify_training_hosts_disjoint(&TRAINING, &LAYER3_RESERVED_HOSTS) {
+    if let Err(errs) = verify_training_descriptors_disjoint(&TRAINING.map(Workload::descriptor)) {
         violations.extend(errs);
     }
     if !violations.is_empty() {
@@ -457,11 +466,7 @@ impl PgoTrainingServer {
     /// verifying `desc` is strictly disjoint from all Layer 3 reserved hosts
     /// and paths.
     pub(crate) fn start(desc: WorkloadDescriptor, rich_extract: bool) -> Result<Self> {
-        if let Err(errs) = verify_training_descriptors_disjoint(
-            &[desc],
-            &LAYER3_RESERVED_HOSTS,
-            &LAYER3_RESERVED_PATHS,
-        ) {
+        if let Err(errs) = verify_training_descriptors_disjoint(&[desc]) {
             bail!(
                 "refusing to start PGO training server for `{}`: {}",
                 desc.id,
@@ -1103,11 +1108,7 @@ mod tests {
             ..Workload::HttpMesh.descriptor()
         };
 
-        let result = verify_training_descriptors_disjoint(
-            &[workload],
-            &LAYER3_RESERVED_HOSTS,
-            &LAYER3_RESERVED_PATHS,
-        );
+        let result = verify_training_descriptors_disjoint(&[workload]);
 
         assert!(result.is_err());
     }
@@ -1189,7 +1190,7 @@ mod tests {
         }
 
         // Injecting every reserved Layer 3 host (including scale.test) must fail closed.
-        for &reserved in &LAYER3_RESERVED_HOSTS {
+        for &reserved in &Layer3Exclusions::published().unwrap().hosts {
             let bad = WorkloadDescriptor {
                 id: "leaking-host",
                 product: "foxhound",
@@ -1198,12 +1199,8 @@ mod tests {
                 seed: PGO_TRAINING_SEED_BASE | 0x00FF,
                 units: 10,
             };
-            let errs = verify_training_descriptors_disjoint(
-                &[bad],
-                &LAYER3_RESERVED_HOSTS,
-                &LAYER3_RESERVED_PATHS,
-            )
-            .expect_err("reserved Layer 3 host must fail closed");
+            let errs = verify_training_descriptors_disjoint(&[bad])
+                .expect_err("reserved Layer 3 host must fail closed");
             assert!(
                 errs.iter().any(|e| e.contains(reserved)),
                 "expected violation naming `{reserved}`, got {errs:?}"
@@ -1250,7 +1247,7 @@ mod tests {
         assert!(page0.starts_with("HTTP/1.1 200 OK"), "{page0}");
         assert!(page0.contains("data-gf-pgo-train=\"1\""), "{page0}");
         assert!(page0.contains("page-1.html"), "{page0}");
-        for reserved in LAYER3_RESERVED_HOSTS {
+        for &reserved in &Layer3Exclusions::published().unwrap().hosts {
             assert!(
                 !page0.contains(reserved),
                 "training HTML must never reference reserved host `{reserved}`"

@@ -1315,7 +1315,7 @@ mod os_warm {
     impl WarmTrialSampler {
         pub(super) fn finish_without_cpu(self, wall_seconds: f64) -> ProcessTreeUsage {
             self.into_usage(
-                Metric::Missing(MissingReason::NoSamplesCollected),
+                Metric::Missing(MissingReason::NoSamplesCollected {}),
                 wall_seconds,
             )
         }
@@ -1338,12 +1338,12 @@ mod os_warm {
                     },
                     (Some(v), None, None) => Metric::Measured(v),
                     (None, _, _) if self.smaps_denied => Metric::Denied,
-                    (None, _, _) => Metric::Missing(MissingReason::NoSamplesCollected),
+                    (None, _, _) => Metric::Missing(MissingReason::NoSamplesCollected {}),
                 };
             let cgroup_metric = |val: Option<u64>| {
                 if self.has_cgroup {
                     val.map_or(
-                        Metric::Missing(MissingReason::NoSamplesCollected),
+                        Metric::Missing(MissingReason::NoSamplesCollected {}),
                         Metric::Measured,
                     )
                 } else {
@@ -1360,7 +1360,7 @@ mod os_warm {
                 if self.smaps_denied && !self.has_cgroup {
                     Metric::Denied
                 } else {
-                    Metric::Missing(MissingReason::NoSamplesCollected)
+                    Metric::Missing(MissingReason::NoSamplesCollected {})
                 },
                 tag_u64,
             );
@@ -1375,7 +1375,7 @@ mod os_warm {
             } else if self.smaps_denied && !self.has_cgroup {
                 Metric::Denied
             } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
+                Metric::Missing(MissingReason::NoSamplesCollected {})
             };
 
             ProcessTreeUsage {
@@ -1773,7 +1773,7 @@ mod os_warm {
                                 system_seconds: sys_usec as f64 / 1_000_000.0,
                             })
                         }
-                        _ => Metric::Missing(MissingReason::NoSamplesCollected),
+                        _ => Metric::Missing(MissingReason::NoSamplesCollected {}),
                     }
                 }
                 Self::ProcFallback { partial_reason, .. } => {

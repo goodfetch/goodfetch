@@ -21,7 +21,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::Keychain;
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
@@ -42,7 +42,9 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::watch;
 
+use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
@@ -58,15 +60,16 @@ use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
 use crate::sync::Mutex;
 
-type ExtFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
-type RpcFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
+/// Runs when the caller polls its request, so a script can act while the
+/// caller waits for this answer.
+type Answer = Arc<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
 
 pub(super) struct ScriptedPeer {
     member: String,
     eligible: Vec<MemberRoute>,
-    on_extension: ExtFn,
-    on_lead_extension: ExtFn,
-    on_rpc: RpcFn,
+    on_extension: Answer,
+    on_lead_extension: Answer,
+    on_rpc: Answer,
 }
 
 impl ScriptedPeer {
@@ -92,9 +95,9 @@ impl ScriptedPeer {
         Self {
             member: member.to_owned(),
             eligible: Vec::new(),
-            on_extension: Box::new(on_extension),
-            on_lead_extension: Box::new(on_lead_extension),
-            on_rpc: Box::new(on_rpc),
+            on_extension: Arc::new(on_extension),
+            on_lead_extension: Arc::new(on_lead_extension),
+            on_rpc: Arc::new(on_rpc),
         }
     }
 
@@ -169,8 +172,8 @@ impl GroupPeer for ScriptedPeer {
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_lead_extension)(&extension_method, &payload);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_lead_extension);
+        Box::pin(async move { answer(&extension_method, &payload) })
     }
 
     fn call_member_extension(
@@ -180,8 +183,8 @@ impl GroupPeer for ScriptedPeer {
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_extension)(&extension_method, &payload);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_extension);
+        Box::pin(async move { answer(&extension_method, &payload) })
     }
 
     fn call_member_rpc(
@@ -191,8 +194,8 @@ impl GroupPeer for ScriptedPeer {
         method: String,
         params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_rpc)(&method, &params);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_rpc);
+        Box::pin(async move { answer(&method, &params) })
     }
 }
 
@@ -781,9 +784,32 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
     .await;
 }
 
-fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+/// A forwarder handle without its worker, for tests in which it refuses no
+/// link: nothing its reporter could reach outlives this call.
+pub(super) fn idle_forwarder(
+    crawl_id: RunId,
+    run_id: RunId,
+) -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("part-0"));
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    ForwarderHandle::for_target(
+        crawl_id,
+        0,
+        run_id,
+        super::ForwardDurabilityPolicy::default().report_domain_bytes,
+        &state,
+        &peer,
+        TaskStarter::clone(&owner),
+    )
+}
+
+pub(super) fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+    inline_store_at(env.folder().join(crate::store::STORE.file()))
+}
+
+pub(super) fn inline_store_at(path: PathBuf) -> (Arc<TaskOwner>, UserStore) {
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-    let path = env.folder().join(crate::store::STORE.file());
     let store = UserStore::open(path, &crate::store::STORE, None, Arc::clone(&owner));
     (owner, store)
 }
@@ -799,17 +825,7 @@ fn registered_crawl(state: &State, name: &str) -> PartitionedCrawlRecord {
             peer_address: "lead:9671".to_owned(),
         }],
     );
-    state.cache_record(PartitionedCrawlRecord {
-        crawl_id: id,
-        map,
-        created_at: 1,
-        start_token: None,
-        domain_keys: BTreeMap::new(),
-        start_params: None,
-        known_domains: BTreeSet::new(),
-        departed: Vec::new(),
-        incomplete_forwards: Vec::new(),
-    })
+    state.cache_record(PartitionedCrawlRecord::from_map(id, map, 1))
 }
 
 #[tokio::test]
@@ -876,6 +892,36 @@ async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
 }
 
 #[tokio::test]
+async fn registration_requires_a_bound_store_before_claiming_the_crawl() {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let record = registered_crawl(&State::new(CrawlRuntime::default()), "unbound");
+    let handler = super::RegisterHandler(Arc::clone(&state));
+    let register = || {
+        handler.handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(&record).unwrap(),
+        )
+    };
+    assert_eq!(
+        register().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert!(state.get_known(&record.crawl_id).is_none());
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    state.bind_store(store.clone());
+    register().await.unwrap();
+    assert!(
+        crate::store::load_record(&store, &record.crawl_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    owner.stop().await;
+}
+
+#[tokio::test]
 async fn unreadable_crawl_state_is_retried_after_repair() {
     let env = TestEnv::new();
     let (owner, store) = inline_store(&env);
@@ -909,6 +955,115 @@ async fn unreadable_crawl_state_is_retried_after_repair() {
         serde_json::to_value(repaired.map).unwrap()
     );
     owner.stop().await;
+}
+
+async fn damaged_engine_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let record = registered_crawl(&State::new(CrawlRuntime::default()), "recover");
+    crate::store::save_record(&store, record).await.unwrap();
+    store
+        .write(|db| db.execute_batch("INSERT INTO partitioned_crawls VALUES ('damaged', '{', 1)"))
+        .await
+        .unwrap();
+    (owner, store)
+}
+
+async fn repair_engine_store(store: &UserStore) {
+    crate::store::delete_record(store, &RunId::parse("damaged").unwrap())
+        .await
+        .unwrap();
+}
+
+async fn first_rpc_after_repair(method: &str, params: Value) -> (Value, Vec<(String, Value)>) {
+    use goodfetch_protocol::run::RunUsage;
+
+    let env = TestEnv::new();
+    let (owner, store) = damaged_engine_store(&env).await;
+    let site = MemorySite::new(|_: &Url| Page::html("<html><body>ok</body></html>"));
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let peer = ScriptedPeer::new(
+        "lead",
+        |name, _| panic!("unexpected extension {name}"),
+        move |name, params| {
+            seen.lock().push((name.to_owned(), params.clone()));
+            Ok(serde_json::to_value(RunUsage {
+                proxy_bytes: 17,
+                ..RunUsage::default()
+            })
+            .unwrap())
+        },
+    );
+    let (engine, dependencies, _) = build_test_engine(&env, &runtime, Arc::new(peer), 4524);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let invalid = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "run.usage",
+            json!({"run_id": "recover", "_meta": {"unknown": true}}),
+        )
+        .await;
+        assert_eq!(
+            invalid["error"]["data"]["code"], "invalid_params",
+            "{invalid}"
+        );
+        let refused = send_rpc(
+            &mut writer,
+            &mut lines,
+            "3",
+            "run.usage",
+            json!({"run_id": "recover"}),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["data"]["code"], "internal_error",
+            "{refused}"
+        );
+        assert!(calls.lock().is_empty());
+        repair_engine_store(&store).await;
+        send_rpc(&mut writer, &mut lines, "4", method, params).await
+    };
+    let (served, response) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        request
+    );
+    served.unwrap();
+    owner.stop().await;
+    (response, calls.lock().clone())
+}
+
+#[tokio::test]
+async fn first_guarded_rpc_after_repair_routes_the_recovered_crawl_once() {
+    let (reply, calls) = first_rpc_after_repair("run.usage", json!({"run_id": "recover"})).await;
+    assert_eq!(reply["result"]["proxy_bytes"], 17, "{reply}");
+    assert_eq!(
+        calls,
+        [("run.usage".to_owned(), json!({"run_id": "recover-p0"}))]
+    );
+}
+
+#[tokio::test]
+async fn first_guarded_rpc_after_repair_falls_through_to_an_ordinary_crawl() {
+    let (reply, calls) = first_rpc_after_repair(
+        "crawl.start",
+        json!({
+            "run_id": "plain",
+            "seeds": [{"url": "https://stay.test/plain", "label": "page"}],
+            "extraction": {"formats": {"text": true}},
+            "settings": {
+                "crawl": {"scope": {"strategy": "all"}},
+                "network": {"resolve": goodfetch_memory_site::resolve(["stay.test"])},
+                "politeness": {"sharing": "run", "domain": {"concurrency": 1, "delay": 0}}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reply["result"]["run_id"], "plain", "{reply}");
+    assert_eq!(calls, Vec::new());
 }
 
 #[tokio::test]
@@ -1319,6 +1474,2237 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     owner.stop().await;
 }
 
+#[test]
+fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::ForwardDurabilityPolicy;
+
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl = registered_crawl(&state, "budget");
+    let run = &crawl.map.slots[0].run_id;
+    let initial = json!({
+        "run_state": {"memory": {"budget": 0}},
+        "crawl": {"forwarding": {"max_report_domain_bytes": 17}}
+    });
+    let layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            initial.as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let policy = ForwardDurabilityPolicy::from_resolved(&resolved);
+    assert_eq!(policy.report_domain_bytes, 17);
+    state.set_durability_policy(run.clone(), policy);
+    let settings = json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}});
+    let resumed = state.durability_policy_for(&crawl, run, settings.as_object().unwrap());
+    assert_eq!(resumed.report_domain_bytes, 0);
+    assert_eq!(resumed.memory_budget_bytes, 0);
+    let restored = state.durability_policy_for(&crawl, run, &serde_json::Map::new());
+    assert_eq!(restored, resumed);
+    let spill = json!({"run_state": {"memory": {"budget": 4096}}});
+    let changed = state.durability_policy_for(&crawl, run, spill.as_object().unwrap());
+    assert_eq!(changed.memory_budget_bytes, 4096);
+    assert_eq!(changed.report_domain_bytes, 0);
+}
+
+#[test]
+fn forwarding_diagnostics_reject_a_budget_past_the_peer_message_allowance() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::ForwardDurabilityPolicy;
+
+    let defaults = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    assert_eq!(
+        ForwardDurabilityPolicy::from_resolved(&defaults).report_domain_bytes,
+        65_536
+    );
+    let read = |size| {
+        let value = json!({"crawl":{"forwarding":{"max_report_domain_bytes":size}}});
+        Values::read(
+            SettingsLayer::ProjectConfiguration,
+            value.as_object().unwrap(),
+            Product::Foxhound,
+        )
+    };
+    assert!(read(4_194_304).is_ok());
+    assert!(read(4_194_305).is_err());
+}
+
+async fn report_failure(
+    state: &Arc<State>,
+    crawl_id: &RunId,
+    record: crate::store::ForwardingIncompleteRecord,
+) -> Result<Value, CallError> {
+    super::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(crate::handoff::ReportIncompleteForwardRequest {
+                crawl_id: crawl_id.clone(),
+                record,
+                settlement: None,
+            })
+            .unwrap(),
+        )
+        .await
+}
+
+pub(super) async fn refuse_forwarding_commit(store: &UserStore) {
+    store
+        .write(|db| db.execute_batch(REFUSE_REPORT))
+        .await
+        .unwrap();
+}
+
+const REFUSE_REPORT: &str = "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
+                 BEGIN SELECT RAISE(ABORT, 'report refused'); END;";
+
+#[tokio::test]
+async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_retry() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let mut record = registered_crawl(&state, "retry-incomplete");
+    let crawl_id = record.crawl_id.clone();
+    state.persist_record(&crawl_id).await.unwrap();
+    state
+        .commit_known_record(&crawl_id, |_, pending| {
+            pending.deferred.insert("joining".to_owned());
+        })
+        .await
+        .unwrap();
+    let pending = state.pending_added_handoffs(&crawl_id);
+    let mut failure = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "no live owner".to_owned(),
+        source_partition: 0,
+        source_run_id: record.map.slots[0].run_id.clone(),
+        undelivered_count: 1,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+    };
+    refuse_forwarding_commit(&store).await;
+    assert_eq!(
+        report_failure(&state, &crawl_id, failure.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
+    assert_eq!(
+        crate::store::load_record(&store, &crawl_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&record)
+    );
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_report"))
+        .await
+        .unwrap();
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
+    failure.undelivered_count = 3;
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
+    record.incomplete_forwards.push(failure);
+    assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
+    owner.stop().await;
+
+    let (new_owner, reopened) = inline_store(&env);
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(reopened);
+    restarted.hydrate().await.unwrap();
+    assert_eq!(restarted.get_known(&crawl_id), Some(record));
+    assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
+    let restored = super::handoff::ForwardStatusHandler(restarted)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"run_id":"retry-incomplete-p0"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored["incomplete"]["undelivered_count"], 3);
+    new_owner.stop().await;
+}
+
+async fn report_after_forwarding_restart(failed: bool, bytes: u64) -> Value {
+    use crate::aggregation::running_placeholder;
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+    use goodfetch_protocol::run::{EndingError, Lifecycle, RunUsage};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let runtime = CrawlRuntime::default();
+    let mut crawl = registered_crawl(&State::new(runtime.clone()), "mixed");
+    let run = crawl.map.slots[0].run_id.clone();
+    let pending = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "pending".to_owned(),
+        source_partition: 0,
+        source_run_id: run.clone(),
+        reason: ForwardingIncompleteReason::Cancelled,
+        undelivered_count: 2,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+    };
+    let refused = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+        undelivered_count: 3,
+        domains: vec!["gamma.test".to_owned()],
+        message: "refused".to_owned(),
+        ..pending.clone()
+    };
+    let mut committed = refused.clone();
+    committed.undelivered_count = 1;
+    committed.domains_truncated = true;
+    crawl.incomplete_forwards.push(committed);
+    // The restarted worker recovered three of the five links recorded on disk.
+    crawl.incomplete_forwards.push(ForwardingIncompleteRecord {
+        undelivered_count: 5,
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+        ..pending.clone()
+    });
+    crawl.incomplete_forwards.push(ForwardingIncompleteRecord {
+        source_partition: 1,
+        source_run_id: RunId::parse("departed-p1").unwrap(),
+        undelivered_count: 4,
+        ..pending.clone()
+    });
+    crawl.report_domain_bytes = Some(bytes);
+    crate::store::save_record(&store, crawl).await.unwrap();
+    owner.stop().await;
+    let mut partition =
+        running_placeholder(&run, std::time::SystemTime::UNIX_EPOCH, RunUsage::default());
+    partition.lifecycle = Lifecycle::Finished;
+    if failed {
+        partition.lifecycle = Lifecycle::Failed;
+        partition.error = Some(EndingError {
+            code: "handler_failed".to_owned(),
+            message: "failed handler".to_owned(),
+            details: serde_json::Map::from_iter([("label".to_owned(), json!("product"))]),
+        });
+    }
+    let peer = ScriptedPeer::new(
+        "other",
+        move |method, _| {
+            assert_eq!(method, crate::handoff::PEER_FORWARD_STATUS);
+            Ok(json!({"pending": 0, "incomplete": pending, "refused": refused}))
+        },
+        move |method, _| match method {
+            "run.progress" => {
+                let mut progress = running_progress_json(run.as_str());
+                progress["lifecycle"] = json!(partition.lifecycle);
+                progress["last"] = json!(true);
+                Ok(progress)
+            }
+            "run.report" => Ok(serde_json::to_value(&partition).unwrap()),
+            _ => panic!("unexpected RPC {method}"),
+        },
+    );
+    query_forwarding_report(&env, &runtime, peer, "mixed", None).await
+}
+
+async fn query_forwarding_report(
+    env: &TestEnv,
+    runtime: &CrawlRuntime,
+    peer: ScriptedPeer,
+    crawl: &str,
+    resume: Option<(u64, Result<(), &'static str>)>,
+) -> Value {
+    let (engine, dependencies, _) = build_test_engine(env, runtime, Arc::new(peer), 4478);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        if let Some((bytes, expected)) = resume {
+            let reply = send_rpc(
+                &mut writer, &mut lines, "resume", "run.resume",
+                json!({"run_id":crawl, "settings":{"crawl":{"forwarding":{"max_report_domain_bytes":bytes}}}}),
+            ).await;
+            match expected {
+                Ok(()) => assert_eq!(reply["result"]["started_as"], "resumed", "{reply}"),
+                Err(code) => assert_eq!(reply["error"]["data"]["code"], code, "{reply}"),
+            }
+        }
+        let progress = send_rpc(
+            &mut writer,
+            &mut lines,
+            "progress",
+            "run.progress",
+            json!({"run_id":crawl}),
+        )
+        .await;
+        // A missing status is no proof of coverage. It is also no reason
+        // to poll a finished Partition forever.
+        assert_eq!(progress["result"]["last"], true, "{progress}");
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "run.report",
+            json!({"run_id":crawl}),
+        )
+        .await
+    };
+    let (served, reply) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        request
+    );
+    served.unwrap();
+    reply
+}
+
+pub(super) async fn report_from_store(
+    env: &TestEnv,
+    crawl: &PartitionedCrawlRecord,
+    status: impl Fn() -> Result<Value, CallError> + Send + Sync + 'static,
+    resume: Option<u64>,
+) -> Value {
+    save_crawl(env, crawl).await;
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        forwarding_peer(status),
+        crawl.crawl_id.as_str(),
+        resume.map(|bytes| (bytes, Ok(()))),
+    )
+    .await
+}
+
+async fn save_crawl(env: &TestEnv, crawl: &PartitionedCrawlRecord) {
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    owner.stop().await;
+}
+
+fn forwarding_peer(
+    status: impl Fn() -> Result<Value, CallError> + Send + Sync + 'static,
+) -> ScriptedPeer {
+    forwarding_peer_by_run(move |_| status())
+}
+
+fn forwarding_peer_by_run(
+    status: impl Fn(&str) -> Result<Value, CallError> + Send + Sync + 'static,
+) -> ScriptedPeer {
+    use goodfetch_protocol::run::{Lifecycle, RunUsage};
+    ScriptedPeer::new(
+        "other",
+        move |method, request| {
+            assert_eq!(method, crate::handoff::PEER_FORWARD_STATUS);
+            status(request["run_id"].as_str().unwrap())
+        },
+        |method, payload| {
+            let run = RunId::parse(payload["run_id"].as_str().unwrap()).unwrap();
+            match method {
+                "run.resume" => Ok(json!({
+                    "run_id":run, "started_as":"resumed", "lifecycle":"running", "needs":"foxhound"
+                })),
+                "run.progress" => {
+                    let mut progress = running_progress_json(run.as_str());
+                    progress["lifecycle"] = json!("finished");
+                    progress["last"] = json!(true);
+                    Ok(progress)
+                }
+                "run.report" => {
+                    let mut report = crate::aggregation::running_placeholder(
+                        &run,
+                        std::time::SystemTime::UNIX_EPOCH,
+                        RunUsage::default(),
+                    );
+                    report.lifecycle = Lifecycle::Finished;
+                    Ok(serde_json::to_value(report).unwrap())
+                }
+                _ => panic!("unexpected RPC {method}"),
+            }
+        },
+    )
+}
+
+fn pending_crawl() -> PartitionedCrawlRecord {
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
+    crawl.report_domain_bytes = Some(17);
+    crawl.incomplete_forwards.push(
+        serde_json::from_value(json!({
+            "code":"partition_forward_incomplete", "source_partition":0,
+            "source_run_id":"pending-p0", "reason":"cancelled", "undelivered_count":4,
+            "domains":["beta.test"], "message":"cannot deliver beta.test"
+        }))
+        .unwrap(),
+    );
+    crawl.forwarding_settlements.push(
+        serde_json::from_value(json!({
+            "source_partition":0, "source_run_id":"pending-p0", "revision":2,
+            "recovered":false, "lost_domains":[false]
+        }))
+        .unwrap(),
+    );
+    crawl
+}
+
+fn recovered_status(revision: u64, pending: u64) -> Value {
+    json!({"pending":pending, "settlement":{
+        "source_partition":0, "source_run_id":"pending-p0", "revision":revision, "recovered":true
+    }})
+}
+
+#[tokio::test]
+async fn recovery_notice_cannot_clear_a_legacy_failure_of_unknown_origin() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    lead.bind_store(store.clone());
+    super::handoff::ForwardRecoveredHandler(lead)
+        .handle(
+            "part-0".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
+        )
+        .await
+        .unwrap();
+    let saved = crate::store::load_record(&store, &crawl.crawl_id)
+        .await
+        .unwrap();
+    owner.stop().await;
+    crawl
+        .forwarding_settlements
+        .push(serde_json::from_value(recovered_status(3, 0)["settlement"].clone()).unwrap());
+    assert_eq!(saved, Some(crawl));
+}
+
+async fn deliver_worker_notice(env: &TestEnv, notice: Value) {
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    lead.bind_store(store);
+    record_worker_notice(lead, notice).await;
+    owner.stop().await;
+}
+
+async fn record_worker_notice(lead: Arc<State>, notice: Value) {
+    let mut payload = json!({"crawl_id":"pending", "settlement":notice["settlement"]});
+    let response = if let Some(record) = notice.get("incomplete") {
+        payload["record"] = record.clone();
+        super::handoff::ReportIncompleteForwardHandler(lead)
+            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .await
+    } else {
+        super::handoff::ForwardRecoveredHandler(lead)
+            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .await
+    };
+    assert_eq!(response.unwrap()["ok"], true);
+}
+
+#[rstest::rstest]
+#[case::in_order(pending_status(1, 7), recovered_status(2, 0), 7)]
+#[case::delayed_failure(recovered_status(2, 0), pending_status(1, 7), 4)]
+#[tokio::test]
+async fn an_older_notice_cannot_revive_links_beside_an_unclassified_failure(
+    #[case] first: Value,
+    #[case] second: Value,
+    #[case] interim_count: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    save_crawl(&env, &crawl).await;
+
+    deliver_worker_notice(&env, first).await;
+    let interim = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        interim["result"]["error"]["details"]["undelivered_count"], interim_count,
+        "{interim}"
+    );
+    deliver_worker_notice(&env, second).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    let details = &durable["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{durable}");
+    assert_eq!(details["domains"], json!(["beta.test"]));
+    assert_eq!(details["undelivered_count_unknown"], true);
+    assert!(details.get("causes").is_none());
+}
+
+async fn member_status(source: Arc<State>) -> Value {
+    super::handoff::ForwardStatusHandler(source)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"run_id":"pending-p0"}),
+        )
+        .await
+        .unwrap()
+}
+
+#[rstest::rstest]
+#[case::prior_notice(64, true, json!(["beta.test"]), false, None, 4)]
+#[case::lost_notices(64, false, json!(["beta.test"]), false, None, 4)]
+#[case::zero_prior_notice(0, true, json!([]), true, None, 4)]
+#[case::zero_lost_notices(0, false, json!([]), true, None, 4)]
+#[case::with_refusal(64, false, json!(["beta.test"]), false, Some(1), 5)]
+#[tokio::test]
+async fn a_member_recovery_survives_polling_with_unclassified_losses(
+    #[case] bytes: u64,
+    #[case] prior_notice: bool,
+    #[case] domains: Value,
+    #[case] truncated: bool,
+    #[case] refused: Option<u64>,
+    #[case] expected: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crawl.report_domain_bytes = Some(64);
+    let (writer, member) = inline_store(&env);
+    crate::store::save_record(&member, crawl.clone())
+        .await
+        .unwrap();
+    let source = Arc::new(State::new(CrawlRuntime::default()));
+    source.bind_store(member);
+    let mut pending = pending_status(1, 7);
+    pending["incomplete"]["domains"] = json!(["later.test"]);
+    record_worker_notice(Arc::clone(&source), pending.clone()).await;
+    if let Some(count) = refused {
+        record_worker_notice(Arc::clone(&source), refusal_status(count, 0)).await;
+    }
+    record_worker_notice(source, recovered_status(2, 0)).await;
+    writer.stop().await;
+    let (reader, member) = inline_store(&env);
+    let reopened = Arc::new(State::new(CrawlRuntime::default()));
+    reopened.bind_store(member);
+    let status = member_status(reopened).await;
+    reader.stop().await;
+    // Earlier minors still see the failure in the original slot.
+    assert_eq!(status["incomplete"]["undelivered_count"], 4);
+    assert!(status.get("settlement").is_none());
+
+    crawl.incomplete_forwards.clear();
+    crawl.report_domain_bytes = Some(bytes);
+    save_crawl(&env, &crawl).await;
+    if prior_notice {
+        deliver_worker_notice(&env, pending.clone()).await;
+    }
+    let poll = || {
+        let reply = status.clone();
+        forwarding_peer(move || Ok(reply.clone()))
+    };
+    let first =
+        query_forwarding_report(&env, &CrawlRuntime::default(), poll(), "pending", None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, pending).await;
+    let delayed = report_after_reopen(&env, &crawl).await;
+    let second =
+        query_forwarding_report(&env, &CrawlRuntime::default(), poll(), "pending", None).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, recovered_status(2, 0)).await;
+    let direct = report_after_reopen(&env, &crawl).await;
+    let control = &direct["result"]["error"]["details"];
+    assert_eq!(control["undelivered_count"], expected, "{direct}");
+    assert_eq!(control["undelivered_count_unknown"], true);
+    assert_eq!(control["domains"], domains);
+    assert_eq!(control["domains_truncated"] == true, truncated);
+    assert_eq!(first["result"]["error"]["details"], *control, "{status}");
+    assert_eq!(reopened["result"]["error"]["details"], *control);
+    assert_eq!(delayed["result"]["error"]["details"], *control);
+    assert_eq!(second["result"]["error"]["details"], *control);
+    assert_eq!(durable["result"]["error"]["details"], *control);
+}
+
+#[rstest::rstest]
+#[case::different_source(json!({"source_run_id":"other"}), false)]
+#[case::zero_revision(json!({"revision":0}), false)]
+#[case::deferred(json!({"deferred":"Recovered"}), false)]
+#[case::ordinary_settlement(json!({}), true)]
+#[tokio::test]
+async fn contradictory_recovery_evidence_cannot_change_a_worker_balance(
+    #[case] invalid: Value,
+    #[case] ordinary: bool,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut recovery = recovered_status(3, 0)["settlement"].clone();
+    recovery
+        .as_object_mut()
+        .unwrap()
+        .extend(invalid.as_object().unwrap().clone());
+    let mut status =
+        json!({"pending":0, "incomplete":pending_status(1,9)["incomplete"], "recovery":recovery});
+    if ordinary {
+        status["settlement"] = recovered_status(3, 0)["settlement"].clone();
+    }
+    let first = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&first, 4);
+    assert_pending_report(&reopened, 4);
+}
+
+#[rstest::rstest]
+#[case::status_first(None, false, 64, json!(["beta.test","later.test"]), false)]
+#[case::same_revision(Some(1), false, 64, json!(["beta.test","later.test"]), false)]
+#[case::older_revision(Some(2), false, 64, json!(["beta.test","later.test"]), false)]
+#[case::interim_only(Some(1), true, 64, json!(["beta.test","later.test"]), false)]
+#[case::tight_budget(Some(1), false, 17, json!(["beta.test"]), true)]
+#[tokio::test]
+async fn a_worker_status_preserves_an_independent_legacy_loss_across_recovery(
+    #[case] prior_notice: Option<u64>,
+    #[case] interim_only: bool,
+    #[case] bytes: u64,
+    #[case] domains: Value,
+    #[case] truncated: bool,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crawl.report_domain_bytes = Some(64);
+    let (owner, store) = inline_store(&env);
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    let source = Arc::new(State::new(CrawlRuntime::default()));
+    source.bind_store(store);
+    let mut notice = pending_status(1, 1);
+    notice["incomplete"]["domains"] = json!(["later.test"]);
+    record_worker_notice(Arc::clone(&source), notice.clone()).await;
+    let status = member_status(source).await;
+    owner.stop().await;
+    assert_eq!(status["settlement"]["unclassified"]["undelivered_count"], 4);
+
+    crawl.incomplete_forwards.clear();
+    crawl.report_domain_bytes = Some(bytes);
+    let peer = if interim_only {
+        forwarding_peer(add_waiting_member(
+            &mut crawl,
+            vec![status],
+            json!({"pending":0}),
+        ))
+    } else {
+        forwarding_peer(move || Ok(status.clone()))
+    };
+    save_crawl(&env, &crawl).await;
+    if let Some(revision) = prior_notice {
+        notice["settlement"]["revision"] = json!(revision);
+        deliver_worker_notice(&env, notice).await;
+    }
+    let report =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", None).await;
+    let details = &report["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{report}");
+    assert_eq!(details["undelivered_count_unknown"], true);
+    assert_eq!(details["causes"][0]["undelivered_count"], 1);
+    assert_ne!(details["causes"][0]["undelivered_count_unknown"], true);
+    assert_eq!(details["causes"][1]["undelivered_count"], 3);
+    assert_eq!(details["causes"][1]["undelivered_count_unknown"], true);
+    assert_eq!(details["domains"], domains);
+    assert_eq!(details["domains_truncated"] == true, truncated);
+
+    deliver_worker_notice(&env, recovered_status(3, 0)).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let remaining = &reopened["result"]["error"]["details"];
+    assert_eq!(remaining["undelivered_count"], 4, "{reopened}");
+    assert_eq!(remaining["undelivered_count_unknown"], true);
+    assert_eq!(remaining["domains"], json!(["beta.test"]));
+    assert!(remaining.get("causes").is_none());
+}
+
+#[tokio::test]
+async fn a_later_outbox_drain_preserves_an_unclassified_failure_after_reopen() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    let mut legacy = pending_crawl();
+    legacy.forwarding_settlements.clear();
+    crate::store::save_record(&store, legacy.clone())
+        .await
+        .unwrap();
+    lead.bind_store(store.clone());
+
+    let mut later = pending_crawl();
+    later.forwarding_settlements[0].revision = 1;
+    later.incomplete_forwards[0].undelivered_count = 1;
+    later.incomplete_forwards[0].domains = vec!["later.test".to_owned()];
+    later.incomplete_forwards[0].message = "One link remains".to_owned();
+    super::handoff::ReportIncompleteForwardHandler(Arc::clone(&lead))
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "record":later.incomplete_forwards[0],
+                "settlement":later.forwarding_settlements[0]}),
+        )
+        .await
+        .unwrap();
+    let mixed = crate::store::load_record(&store, &legacy.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    super::handoff::ForwardRecoveredHandler(lead)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "settlement":recovered_status(2, 0)["settlement"]}),
+        )
+        .await
+        .unwrap();
+    owner.stop().await;
+    let (reader, reopened) = inline_store(&env);
+    let saved = crate::store::load_record(&reopened, &legacy.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.stop().await;
+    assert_eq!(saved.incomplete_forwards[0].undelivered_count, 4);
+    assert_eq!(saved.forwarding_settlements[0].revision, 2);
+    let reply = report_from_store(&env, &mixed, || Ok(json!({"pending":0})), None).await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{reply}");
+    assert_eq!(details["undelivered_count_unknown"], true);
+    assert_eq!(details["domains_truncated"], true);
+}
+
+#[rstest::rstest]
+#[case::unversioned(false, "incomplete")]
+#[case::stale_typed_failure(true, "complete")]
+#[tokio::test]
+async fn a_drain_rejects_stale_pairs_but_cannot_disprove_unversioned_losses(
+    #[case] stale: bool,
+    #[case] completeness: &str,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut live = crawl.incomplete_forwards.pop().unwrap();
+    live.reason = crate::store::ForwardingIncompleteReason::NoLiveOwner;
+    let mut status = json!({"pending":0,"incomplete":live});
+    if stale {
+        status["settlement"] = json!(crawl.forwarding_settlements[0]);
+    }
+    crawl.forwarding_settlements[0] =
+        serde_json::from_value(recovered_status(3, 0)["settlement"].clone()).unwrap();
+    let reply = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    assert_eq!(reply["result"]["completeness"], completeness, "{reply}");
+    if !stale {
+        let details = &reply["result"]["error"]["details"];
+        assert_eq!(details["undelivered_count"], 4);
+        assert_eq!(details["reason"], "no_live_owner");
+    }
+}
+
+#[rstest::rstest]
+#[case::worker_failure_in_refused("cancelled", "pending-p0", false, 4)]
+#[case::other_source("forwarder_closed", "other-run", false, 4)]
+#[case::two_refusal_slots("forwarder_closed", "pending-p0", true, 4)]
+#[case::refusal_alongside_recovery("forwarder_closed", "pending-p0", false, 2)]
+#[tokio::test]
+async fn only_a_valid_refusal_can_accompany_a_committed_recovery(
+    #[case] reason: &str,
+    #[case] source: &str,
+    #[case] duplicate: bool,
+    #[case] count: u64,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut status = recovered_status(3, 0);
+    status["refused"] = json!(crawl.incomplete_forwards[0]);
+    status["refused"]["reason"] = json!(reason);
+    status["refused"]["source_run_id"] = json!(source);
+    status["refused"]["undelivered_count"] = json!(2);
+    if duplicate {
+        status["incomplete"] = status["refused"].clone();
+    }
+
+    let reply = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let (reader, reopened) = inline_store_at(path);
+    let saved = crate::store::load_record(&reopened, &crawl.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.stop().await;
+    if count == 4 {
+        assert_eq!(saved, crawl);
+    } else {
+        assert!(saved.forwarding_settlements[0].recovered);
+    }
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], count,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_reports_do_not_assign_unclassified_links_to_a_known_cause() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut legacy = crawl.incomplete_forwards[0].clone();
+    legacy.reason = crate::store::ForwardingIncompleteReason::NoLiveOwner;
+    crawl.incomplete_forwards[0].reason =
+        crate::store::ForwardingIncompleteReason::OutboxSpillFailed;
+    crawl.incomplete_forwards[0].undelivered_count = 1;
+    crawl.forwarding_settlements[0]
+        .lost
+        .insert(crate::store::ForwardingIncompleteReason::Cancelled, 1);
+    crawl.forwarding_settlements[0].lost_domains = vec![true];
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || Ok(json!({"pending":0, "incomplete":legacy})),
+        None,
+    )
+    .await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count_unknown"], true, "{reply}");
+    assert_eq!(details["undelivered_count"], 4);
+    let causes = details["causes"].as_array().unwrap();
+    assert!(
+        causes
+            .iter()
+            .any(|cause| cause["reason"] == "cancelled" && cause["undelivered_count"] == 1)
+    );
+    assert!(
+        causes.iter().any(|cause| cause["reason"] == "no_live_owner"
+            && cause["undelivered_count_unknown"] == true)
+    );
+}
+
+fn refusal_status(count: u64, pending: u64) -> Value {
+    let mut entry = pending_crawl().incomplete_forwards.pop().unwrap();
+    entry.reason = crate::store::ForwardingIncompleteReason::ForwarderClosed;
+    entry.undelivered_count = count;
+    json!({"pending":pending, "incomplete":entry})
+}
+
+async fn report_after_reopen(env: &TestEnv, crawl: &PartitionedCrawlRecord) -> Value {
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        forwarding_peer(|| Ok(json!({"pending":0}))),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn refusals_reported_with_a_recovery_survive_reopening_the_lead_store() {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut status = recovered_status(3, 0);
+    status["refused"] = refusal_status(2, 0)["incomplete"].clone();
+    let first = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    assert_eq!(
+        first["result"]["error"]["details"]["undelivered_count"], 2,
+        "{first}"
+    );
+
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let result = &reopened["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reopened}");
+    let details = &result["error"]["details"];
+    assert_eq!(details["reason"], "forwarder_closed");
+    assert_eq!(details["undelivered_count"], 2);
+}
+
+fn failed_worker_status(permanent: bool) -> Value {
+    let crawl = pending_crawl();
+    let mut status = json!({"pending":0, "incomplete":crawl.incomplete_forwards[0],
+        "settlement":crawl.forwarding_settlements[0]});
+    if permanent {
+        status["settlement"]["lost"] = json!({"cancelled":4});
+        status["settlement"]["lost_domains"] = json!([true]);
+    }
+    status
+}
+
+fn add_waiting_member(
+    crawl: &mut PartitionedCrawlRecord,
+    earlier: Vec<Value>,
+    last: Value,
+) -> impl Fn() -> Result<Value, CallError> + use<> {
+    add_second_member(crawl);
+    waiting_replies(earlier, last)
+}
+
+fn add_second_member(crawl: &mut PartitionedCrawlRecord) {
+    crawl.map.slots.push(PartitionSlot {
+        partition: 1,
+        member: "second".to_owned(),
+        run_id: RunId::parse("pending-p1").unwrap(),
+        peer_address: "second:9671".to_owned(),
+    });
+}
+
+fn waiting_replies(earlier: Vec<Value>, last: Value) -> impl Fn() -> Result<Value, CallError> {
+    waiting_for_final_status(earlier, Ok(last))
+}
+
+fn waiting_for_final_status(
+    earlier: Vec<Value>,
+    last: Result<Value, CallError>,
+) -> impl Fn() -> Result<Value, CallError> {
+    // The progress RPC samples both members before the report starts.
+    let mut replies = vec![Ok(json!({"pending":0})), Ok(json!({"pending":0}))];
+    for status in earlier {
+        replies.extend([Ok(status), Ok(json!({"pending":1}))]);
+    }
+    replies.extend([last, Ok(json!({"pending":0}))]);
+    let replies = Mutex::new(replies.into_iter());
+    move || replies.lock().next().unwrap()
+}
+
+fn pending_status(revision: u64, remaining: u64) -> Value {
+    let mut status = failed_worker_status(false);
+    status["settlement"]["revision"] = json!(revision);
+    status["incomplete"]["undelivered_count"] = json!(remaining);
+    status
+}
+
+async fn report_with_final_status(env: &TestEnv, last: Value) -> Value {
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        forwarding_peer(waiting_replies(vec![], last)),
+        "pending",
+        None,
+    )
+    .await
+}
+
+fn assert_pending_report(reply: &Value, remaining: u64) {
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], remaining, "{reply}");
+    assert_eq!(details["domains"], json!(["beta.test"]));
+    assert_ne!(details["undelivered_count_unknown"], true);
+}
+
+#[rstest::rstest]
+#[case::stale_recovery(recovered_status(3, 0), 4)]
+#[case::contradictory_recovery(recovered_status(4, 0), 4)]
+#[case::different_balance(pending_status(4, 2), 4)]
+#[case::matching_confirmation(pending_status(4, 1), 1)]
+#[tokio::test]
+async fn only_a_matching_final_failure_can_confirm_a_pending_reduction_after_reopen(
+    #[case] last: Value,
+    #[case] remaining: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let status = add_waiting_member(&mut crawl, vec![pending_status(4, 1)], json!({"pending":0}));
+    let first = report_from_store(&env, &crawl, status, None).await;
+    assert_pending_report(&first, 4);
+
+    let next = report_with_final_status(&env, last).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&next, remaining);
+    assert_pending_report(&durable, remaining);
+
+    let recovered = report_with_final_status(&env, recovered_status(5, 0)).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        recovered["result"]["completeness"], "complete",
+        "{recovered}"
+    );
+    assert_eq!(reopened["result"]["completeness"], "complete", "{reopened}");
+}
+
+fn permanent_losses() -> Value {
+    let mut lost = failed_worker_status(true);
+    lost["settlement"]["revision"] = json!(4);
+    lost
+}
+
+#[rstest::rstest]
+#[case::stale_then_new(vec![failed_worker_status(false), permanent_losses()], "incomplete")]
+#[case::stale_only(vec![failed_worker_status(false)], "complete")]
+#[case::new_only(vec![permanent_losses()], "incomplete")]
+#[tokio::test]
+async fn a_stale_pending_report_cannot_hide_new_losses_after_recovery(
+    #[case] earlier: Vec<Value>,
+    #[case] completeness: &str,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements[0] =
+        serde_json::from_value(recovered_status(3, 0)["settlement"].clone()).unwrap();
+    let status = add_waiting_member(&mut crawl, earlier, json!({"pending":0}));
+    let first = report_from_store(&env, &crawl, status, None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(first["result"]["completeness"], completeness, "{first}");
+    assert_eq!(
+        reopened["result"]["completeness"], completeness,
+        "{reopened}"
+    );
+    if completeness == "incomplete" {
+        assert_pending_report(&first, 4);
+        assert_pending_report(&reopened, 4);
+    }
+}
+
+#[tokio::test]
+async fn a_concurrent_recovery_does_not_hide_later_permanent_losses() {
+    assert_report_across_recovery(pending_crawl(), vec![permanent_losses()], 4).await;
+}
+
+#[tokio::test]
+async fn a_concurrent_recovery_retires_only_the_earlier_pending_balance() {
+    // Revision 2 reached the Lead through polling ahead of its notification.
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crawl.incomplete_forwards.clear();
+    assert_report_across_recovery(crawl, vec![pending_status(4, 2), pending_status(5, 1)], 2).await;
+}
+
+async fn assert_report_across_recovery(
+    crawl: PartitionedCrawlRecord,
+    later: Vec<Value>,
+    remaining: u64,
+) {
+    let env = TestEnv::new();
+    let first =
+        report_across_recovery(&env, crawl, vec![], failed_worker_status(false), later).await;
+    let reopened = report_with_final_status(&env, recovered_status(3, 0)).await;
+    assert_pending_report(&first, remaining);
+    assert_pending_report(&reopened, remaining);
+}
+
+async fn report_across_recovery(
+    env: &TestEnv,
+    crawl: PartitionedCrawlRecord,
+    earlier: Vec<Value>,
+    concurrent: Value,
+    later: Vec<Value>,
+) -> Value {
+    report_during_recovery(
+        env,
+        crawl,
+        earlier,
+        concurrent,
+        later,
+        RecoveryWriter::Local,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryWriter {
+    Local,
+    Second,
+    SecondWhilePollsFail,
+    SecondWhileAllWritesFail,
+}
+
+async fn report_during_recovery(
+    env: &TestEnv,
+    mut crawl: PartitionedCrawlRecord,
+    earlier: Vec<Value>,
+    concurrent: Value,
+    later: Vec<Value>,
+    writer: RecoveryWriter,
+) -> Value {
+    add_second_member(&mut crawl);
+    save_crawl(env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(&path).unwrap();
+    if matches!(
+        writer,
+        RecoveryWriter::SecondWhilePollsFail | RecoveryWriter::SecondWhileAllWritesFail
+    ) {
+        // Reject every poll carrying losses while leaving the second
+        // writer's recovery free to commit, even if both race.
+        db.execute_batch(
+            "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
+             WHEN json_array_length(NEW.record_json, '$.incomplete_forwards') > 0
+             BEGIN SELECT RAISE(ABORT, 'report refused'); END;",
+        )
+        .unwrap();
+    }
+
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&observed);
+    let (committed, ready) = watch::channel(false);
+    let earlier = Mutex::new(earlier.into_iter());
+    let replies = Mutex::new(later.into_iter());
+    let offline = Mutex::new(false);
+    let peer = forwarding_peer_by_run(move |run| match run {
+        "pending-p0" if !*ready.borrow() => {
+            if let Some(reply) = earlier.lock().next() {
+                return Ok(reply);
+            }
+            // The previous round ended before this request. A delayed
+            // notification can now be ordered precisely against that round.
+            signal.notify_one();
+            Ok(concurrent.clone())
+        }
+        "pending-p0" => {
+            if let Some(status) = replies.lock().next() {
+                return Ok(status);
+            }
+            if writer == RecoveryWriter::SecondWhilePollsFail {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute_batch("DROP TRIGGER refuse_report")
+                    .unwrap();
+            }
+            *offline.lock() = true;
+            Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "offline",
+            ))
+        }
+        // Keep polling until the first member actually disconnects.
+        "pending-p1" => Ok(json!({"pending":u64::from(!*offline.lock())})),
+        _ => panic!("unexpected source {run}"),
+    });
+    let (engine, dependencies, extensions) =
+        build_test_engine(env, &CrawlRuntime::default(), Arc::new(peer), 4478);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "run.report",
+            json!({"run_id":"pending"}),
+        )
+        .await
+    };
+    let notice = async {
+        observed.notified().await;
+        if writer == RecoveryWriter::Local {
+            let ack = extensions[crate::handoff::PEER_FORWARD_RECOVERED]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ack["ok"], true);
+        } else {
+            deliver_worker_notice(env, recovered_status(3, 0)).await;
+        }
+        committed.send(true).unwrap();
+    };
+    let (served, first, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            request,
+            notice
+        )
+    })
+    .await
+    .unwrap();
+    served.unwrap();
+    if writer == RecoveryWriter::SecondWhileAllWritesFail {
+        db.execute_batch("DROP TRIGGER refuse_report").unwrap();
+    }
+    first
+}
+
+fn peak_with_refusal() -> Value {
+    let mut peak = pending_status(2, 7);
+    peak["refused"] = refusal_status(1, 0)["incomplete"].clone();
+    peak
+}
+
+#[rstest::rstest]
+#[case::before(RecoveryWriter::SecondWhilePollsFail, vec![], vec![peak_with_refusal(), permanent_losses()], permanent_losses(), 5, 5)]
+#[case::between(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal()], vec![permanent_losses()], permanent_losses(), 5, 5)]
+#[case::after(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal(), permanent_losses()], vec![], permanent_losses(), 5, 5)]
+#[case::smaller_pending(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal(), pending_status(4, 2)], vec![], pending_status(4, 2), 3, 3)]
+#[case::committed(RecoveryWriter::Second, vec![peak_with_refusal(), permanent_losses()], vec![], permanent_losses(), 12, 5)]
+#[tokio::test]
+async fn retry_orders_worker_results_against_the_durable_recovery(
+    #[case] writer: RecoveryWriter,
+    #[case] earlier: Vec<Value>,
+    #[case] later: Vec<Value>,
+    #[case] latest: Value,
+    #[case] expected: u64,
+    #[case] confirmed: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements.clear();
+    crawl.report_domain_bytes = Some(64);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        earlier,
+        json!({"pending":1}),
+        later,
+        writer,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, pending_status(2, 7)).await;
+    let stale = report_after_reopen(&env, &crawl).await;
+    let last = report_with_final_status(&env, latest).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&first, expected);
+    assert_pending_report(&reopened, expected);
+    assert_pending_report(&stale, expected);
+    assert_pending_report(&last, confirmed);
+    assert_pending_report(&durable, confirmed);
+}
+
+#[tokio::test]
+async fn retry_keeps_the_new_loss_domains_after_the_old_peak_is_retired() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements.clear();
+    let mut loss = permanent_losses();
+    loss["incomplete"]["domains"] = json!(["gamma.test"]);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![pending_status(2, 7), loss],
+        json!({"pending":1}),
+        vec![],
+        RecoveryWriter::SecondWhilePollsFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let details = &first["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{first}");
+    assert_eq!(details["domains"], json!(["gamma.test"]));
+    assert_ne!(details["domains_truncated"], true);
+    assert_eq!(reopened["result"]["error"]["details"], *details);
+}
+
+#[tokio::test]
+async fn retry_waits_for_confirmation_even_when_a_failed_outbox_counted_zero_rows() {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut empty = pending_status(4, 0);
+    empty["incomplete"]["reason"] = json!("outbox_spill_failed");
+    empty["incomplete"]["domains"] = json!([]);
+    empty["settlement"]["lost_domains"] = json!([]);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![],
+        json!({"pending":1}),
+        vec![empty, recovered_status(5, 0)],
+        RecoveryWriter::SecondWhilePollsFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(first["result"]["completeness"], "incomplete", "{first}");
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], 0,
+        "{reopened}"
+    );
+    let confirmed = report_with_final_status(&env, recovered_status(5, 0)).await;
+    assert_eq!(
+        confirmed["result"]["completeness"], "complete",
+        "{confirmed}"
+    );
+}
+
+#[rstest::rstest]
+#[case::empty(vec![], "unverified")]
+#[case::rejected(vec![permanent_losses()], "incomplete")]
+#[tokio::test]
+async fn the_final_report_uses_the_committed_row_even_when_the_registry_lags(
+    #[case] later: Vec<Value>,
+    #[case] completeness: &str,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![],
+        json!({"pending":1}),
+        later,
+        RecoveryWriter::SecondWhileAllWritesFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(first["result"]["completeness"], completeness, "{first}");
+    if completeness == "incomplete" {
+        assert_pending_report(&first, 4);
+    }
+    assert_eq!(reopened["result"]["completeness"], "complete", "{reopened}");
+}
+
+#[tokio::test]
+async fn a_late_recovery_cannot_recreate_a_removed_crawl_on_retry() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let replies = add_waiting_member(
+        &mut crawl,
+        vec![peak_with_refusal()],
+        recovered_status(3, 0),
+    );
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(REFUSE_REPORT).unwrap();
+    let peer = forwarding_peer(move || {
+        let reply = replies()?;
+        if reply["settlement"]["revision"] == 3 {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER refuse_report; DELETE FROM partitioned_crawls")
+                .unwrap();
+        }
+        Ok(reply)
+    });
+    let report =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", None).await;
+    assert_eq!(
+        report["error"]["data"]["code"], "invalid_params",
+        "{report}"
+    );
+    let (reader, reopened) =
+        inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    assert_eq!(
+        crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap(),
+        None
+    );
+    reader.stop().await;
+}
+
+#[rstest::rstest]
+#[case::another_decrease(pending_status(6, 1), true)]
+#[case::identical(pending_status(4, 2), false)]
+#[tokio::test]
+async fn a_failed_write_cannot_silently_discard_an_intermediate_balance(
+    #[case] third: Value,
+    #[case] ambiguous: bool,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements[0].revision = 1;
+    let replies = add_waiting_member(
+        &mut crawl,
+        vec![pending_status(2, 7), pending_status(4, 2), third],
+        json!({"pending":0}),
+    );
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(REFUSE_REPORT).unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(3),
+        query_forwarding_report(
+            &env,
+            &CrawlRuntime::default(),
+            forwarding_peer(replies),
+            "pending",
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    db.execute_batch("DROP TRIGGER refuse_report").unwrap();
+    if ambiguous {
+        assert_eq!(first["error"]["data"]["code"], "internal_error", "{first}");
+    } else {
+        assert_pending_report(&first, 7);
+    }
+    assert_pending_report(&report_after_reopen(&env, &crawl).await, 4);
+}
+
+fn mixed_worker_status() -> Value {
+    let mut latest = permanent_losses();
+    latest["settlement"]["revision"] = json!(5);
+    latest["incomplete"]["undelivered_count"] = json!(5);
+    latest["incomplete"]["domains"] = json!(["gamma.test"]);
+    latest
+}
+
+#[rstest::rstest]
+#[case::smaller_pending(2, pending_status(5, 1), 4, false, Some((1, "beta.test")))]
+#[case::drained(2, recovered_status(5, 0), 4, false, None)]
+#[case::additional_losses(2, mixed_worker_status(), 8, true, Some((5, "gamma.test")))]
+#[case::higher_peak(6, mixed_worker_status(), 10, true, Some((5, "gamma.test")))]
+#[tokio::test]
+async fn a_delayed_recovery_cannot_retire_a_balance_from_a_later_poll(
+    #[case] middle: u64,
+    #[case] latest: Value,
+    #[case] expected: u64,
+    #[case] truncated: bool,
+    #[case] final_failure: Option<(u64, &str)>,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crawl.incomplete_forwards.clear();
+    let earlier = vec![
+        pending_status(2, 4),
+        pending_status(4, middle),
+        latest.clone(),
+    ];
+    let first =
+        report_across_recovery(&env, crawl.clone(), earlier, json!({"pending":1}), vec![]).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let stale = report_with_final_status(&env, recovered_status(3, 0)).await;
+    assert_pending_report(&first, expected);
+    assert_pending_report(&reopened, expected);
+    assert_pending_report(&stale, expected);
+    assert_eq!(
+        reopened["result"]["error"]["details"]["domains_truncated"] == true,
+        truncated
+    );
+
+    let confirmed = report_with_final_status(&env, latest).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    if let Some((count, domain)) = final_failure {
+        let details = &confirmed["result"]["error"]["details"];
+        assert_eq!(details["undelivered_count"], count, "{confirmed}");
+        assert_eq!(details["domains"], json!([domain]));
+        assert_ne!(details["undelivered_count_unknown"], true);
+        assert_ne!(details["domains_truncated"], true);
+        assert_eq!(durable["result"]["error"]["details"], *details);
+    } else {
+        assert_eq!(
+            confirmed["result"]["completeness"], "complete",
+            "{confirmed}"
+        );
+        assert_eq!(durable["result"]["completeness"], "complete", "{durable}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_matching_notice_can_reduce_an_interim_peak_after_disconnect() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    add_second_member(&mut crawl);
+    let status = waiting_for_final_status(
+        vec![pending_status(4, 7), pending_status(5, 2)],
+        Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "offline",
+        )),
+    );
+    let first = report_from_store(&env, &crawl, status, None).await;
+    assert_pending_report(&first, 7);
+    deliver_worker_notice(&env, recovered_status(3, 0)).await;
+    assert_pending_report(&report_after_reopen(&env, &crawl).await, 7);
+    assert_pending_report(
+        &report_with_final_status(&env, pending_status(4, 7)).await,
+        7,
+    );
+    deliver_worker_notice(&env, pending_status(5, 2)).await;
+    assert_pending_report(&report_after_reopen(&env, &crawl).await, 2);
+}
+
+#[rstest::rstest]
+#[case::first_write_refused(true, vec![pending_status(4, 7), pending_status(5, 2)], json!({"pending":0}))]
+#[case::last_write_refused(false, vec![pending_status(4, 7)], pending_status(5, 2))]
+#[tokio::test]
+async fn a_refused_write_cannot_hide_a_pending_peak_or_confirm_a_reduction(
+    #[case] refuse_first: bool,
+    #[case] earlier: Vec<Value>,
+    #[case] last: Value,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let replies = add_waiting_member(&mut crawl, earlier, last);
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(&path).unwrap();
+    if refuse_first {
+        db.execute_batch(REFUSE_REPORT).unwrap();
+    }
+    let peer = forwarding_peer(move || {
+        let reply = replies()?;
+        if reply["settlement"]["revision"] == 5 {
+            let change = if refuse_first {
+                "DROP TRIGGER refuse_report"
+            } else {
+                REFUSE_REPORT
+            };
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(change)
+                .unwrap();
+        }
+        Ok(reply)
+    });
+    let report =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", None).await;
+    db.execute_batch("DROP TRIGGER IF EXISTS refuse_report")
+        .unwrap();
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&report, 7);
+    assert_pending_report(&reopened, 7);
+    let recovered = report_with_final_status(&env, recovered_status(6, 0)).await;
+    assert_eq!(
+        recovered["result"]["completeness"], "complete",
+        "{recovered}"
+    );
+    let durable = report_after_reopen(&env, &crawl).await;
+    assert_eq!(durable["result"]["completeness"], "complete", "{durable}");
+}
+
+#[tokio::test]
+async fn repeated_write_failures_cannot_revive_links_settled_before_the_poll() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements[0] =
+        serde_json::from_value(recovered_status(3, 0)["settlement"].clone()).unwrap();
+    let mut stale = pending_status(2, 7);
+    stale["refused"] = refusal_status(1, 0)["incomplete"].clone();
+    let replies = add_waiting_member(
+        &mut crawl,
+        vec![stale, permanent_losses()],
+        recovered_status(1, 0),
+    );
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(REFUSE_REPORT)
+        .unwrap();
+    let peer = forwarding_peer(move || {
+        let reply = replies()?;
+        if reply["settlement"]["revision"] == 1 {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER refuse_report")
+                .unwrap();
+        }
+        Ok(reply)
+    });
+    let report =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    // One closed-router refusal and four later permanent losses.
+    assert_pending_report(&report, 5);
+    assert_pending_report(&reopened, 5);
+}
+
+#[rstest::rstest]
+#[case::stale(3, 4)]
+#[case::contradictory(4, 4)]
+#[case::newer(5, 0)]
+#[tokio::test]
+async fn delayed_recovery_notices_respect_the_last_observed_failure(
+    #[case] revision: u64,
+    #[case] remaining: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    add_second_member(&mut crawl);
+    let status = waiting_for_final_status(
+        vec![pending_status(4, 1)],
+        Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "offline",
+        )),
+    );
+    let first = report_from_store(&env, &crawl, status, None).await;
+    assert_pending_report(&first, 4);
+    deliver_worker_notice(&env, recovered_status(revision, 0)).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    if remaining == 0 {
+        assert_eq!(reopened["result"]["completeness"], "complete", "{reopened}");
+    } else {
+        assert_pending_report(&reopened, remaining);
+    }
+}
+
+#[tokio::test]
+async fn larger_pending_balance_keeps_uncertainty_until_confirmed() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements[0].count_unknown = true;
+    let status = add_waiting_member(&mut crawl, vec![pending_status(4, 7)], json!({"pending":0}));
+    let first = report_from_store(&env, &crawl, status, None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let details = &first["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 7, "{first}");
+    assert_eq!(details["undelivered_count_unknown"], true);
+    assert_eq!(reopened["result"]["error"]["details"], *details);
+    let confirmed = report_with_final_status(&env, pending_status(4, 7)).await;
+    assert_pending_report(&confirmed, 7);
+}
+
+#[tokio::test]
+async fn deferred_recovery_waits_for_matching_confirmation() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let status = add_waiting_member(
+        &mut crawl,
+        vec![recovered_status(4, 0)],
+        json!({"pending":0}),
+    );
+    let first = report_from_store(&env, &crawl, status, None).await;
+    let stale = report_with_final_status(&env, recovered_status(3, 0)).await;
+    assert_pending_report(&first, 4);
+    assert_pending_report(&stale, 4);
+    let confirmed = report_with_final_status(&env, recovered_status(4, 0)).await;
+    assert_eq!(
+        confirmed["result"]["completeness"], "complete",
+        "{confirmed}"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_source_reports_refusals_without_confirming_a_deferred_balance() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut interim = pending_status(4, 1);
+    interim["refused"] = refusal_status(2, 0)["incomplete"].clone();
+    let status = add_waiting_member(&mut crawl, vec![interim], json!({"pending":0}));
+    let first = report_from_store(&env, &crawl, status, None).await;
+    assert_pending_report(&first, 6);
+
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let source = Arc::new(State::new(CrawlRuntime::default()));
+    source.bind_store(store);
+    let reply = super::handoff::ForwardStatusHandler(source)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"run_id":"pending-p0"}),
+        )
+        .await
+        .unwrap();
+    owner.stop().await;
+    assert_eq!(reply["incomplete"]["reason"], "forwarder_closed", "{reply}");
+    assert_eq!(reply["incomplete"]["undelivered_count"], 2);
+    assert!(reply.get("settlement").is_none());
+}
+
+#[tokio::test]
+async fn registration_cannot_supply_a_deferred_forwarding_outcome() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store);
+    let mut payload = json!(pending_crawl());
+    payload["forwarding_settlements"][0]["deferred"] = json!("Recovered");
+    let reply = super::RegisterHandler(state)
+        .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+        .await;
+    owner.stop().await;
+    assert_eq!(
+        reply.unwrap_err().code(),
+        ProtocolFailure::InvalidParams.name()
+    );
+}
+
+#[rstest::rstest]
+#[case::room_for_all(128, json!(["alpha.test", "beta.test", "gamma.test"]))]
+#[case::room_for_two(27, json!(["beta.test", "gamma.test"]))]
+#[tokio::test]
+async fn retained_loss_domains_promote_overlaps_and_keep_new_names_in_source_order(
+    #[case] bytes: u64,
+    #[case] expected: Value,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.report_domain_bytes = Some(bytes);
+    let mut lost = permanent_losses();
+    lost["incomplete"]["domains"] = json!(["gamma.test", "beta.test", "alpha.test", "gamma.test"]);
+    lost["settlement"]["lost_domains"] = json!([true, true, true, true]);
+    let status = add_waiting_member(&mut crawl, vec![lost], json!({"pending":0}));
+    let first = report_from_store(&env, &crawl, status, None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let details = &first["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 8, "{first}");
+    assert_eq!(details["domains"], expected);
+    assert_eq!(reopened["result"]["error"]["details"], *details);
+}
+
+#[rstest::rstest]
+#[case::interim_only(None, false, 4)]
+#[case::refused_commit(Some(4), true, 4)]
+#[case::committed(Some(4), false, 1)]
+#[case::stale_final(Some(3), false, 4)]
+#[tokio::test]
+async fn a_partial_drain_reduces_the_report_only_after_final_confirmation_and_commit(
+    #[case] final_revision: Option<u64>,
+    #[case] refuse_commit: bool,
+    #[case] remaining: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    // Three of the four links are pending. One can never be recovered.
+    let worker = &mut crawl.forwarding_settlements[0];
+    worker
+        .lost
+        .insert(crate::store::ForwardingIncompleteReason::Cancelled, 1);
+    worker.lost_domains = vec![true];
+    let mut drained = json!({
+        "pending":0, "settlement":worker, "incomplete":crawl.incomplete_forwards[0]
+    });
+    drained["settlement"]["revision"] = json!(4);
+    drained["incomplete"]["undelivered_count"] = json!(1);
+    let last = if let Some(revision) = final_revision {
+        let mut last = drained.clone();
+        last["settlement"]["revision"] = json!(revision);
+        last
+    } else {
+        json!({"pending":0})
+    };
+    let status = add_waiting_member(&mut crawl, vec![drained], last);
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    if refuse_commit {
+        refuse_forwarding_commit(&store).await;
+    }
+    owner.stop().await;
+
+    let reply = query_forwarding_report(
+        &env,
+        &CrawlRuntime::default(),
+        forwarding_peer(status),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], remaining,
+        "{reply}"
+    );
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], remaining,
+        "{reopened}"
+    );
+}
+
+#[rstest::rstest]
+#[case::refusals_then_empty(refusal_status(5, 0), json!({"pending":0}), Some(5))]
+#[case::pending_with_refusals(refusal_status(5, 1), refusal_status(2, 0), Some(5))]
+#[case::permanent_loss_then_empty(failed_worker_status(true), json!({"pending":0}), Some(4))]
+#[case::permanent_loss_then_contradiction(
+    failed_worker_status(true),
+    recovered_status(3, 0),
+    Some(4)
+)]
+#[case::outbox_then_stale(failed_worker_status(false), recovered_status(1, 0), Some(4))]
+#[case::outbox_then_drain(failed_worker_status(false), recovered_status(3, 0), None)]
+#[case::unclassified_then_empty(
+    json!({"pending":0, "incomplete":pending_crawl().incomplete_forwards[0]}),
+    json!({"pending":0}),
+    Some(4)
+)]
+#[tokio::test]
+async fn waiting_for_another_member_retains_losses_until_a_confirmed_drain(
+    #[case] first: Value,
+    #[case] last: Value,
+    #[case] remaining: Option<u64>,
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
+    crawl.report_domain_bytes = Some(0);
+    let status = add_waiting_member(&mut crawl, vec![first], last);
+    let reply = report_from_store(&env, &crawl, status, None).await;
+    let result = &reply["result"];
+    if let Some(count) = remaining {
+        assert_eq!(
+            result["error"]["details"]["undelivered_count"], count,
+            "{reply}"
+        );
+        assert!(!result.to_string().contains("beta.test"));
+        assert_eq!(result["error"]["details"]["domains_truncated"], true);
+        let reopened = report_after_reopen(&env, &crawl).await;
+        assert_eq!(
+            reopened["result"]["error"]["details"]["undelivered_count"], count,
+            "{reopened}"
+        );
+    } else {
+        assert_eq!(result["completeness"], "complete", "{reply}");
+        let path = env.home().join("0.1").join(crate::store::STORE.file());
+        let (reader, reopened) = inline_store_at(path);
+        let saved = crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reader.stop().await;
+        assert_eq!(saved.forwarding_settlements[0].revision, 3);
+        assert!(saved.forwarding_settlements[0].recovered);
+    }
+}
+
+#[tokio::test]
+async fn interim_losses_survive_without_accepting_a_smaller_pending_balance() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut lost = failed_worker_status(true);
+    lost["settlement"]["revision"] = json!(3);
+    let status = add_waiting_member(
+        &mut crawl,
+        vec![failed_worker_status(false), lost.clone()],
+        json!({"pending":0}),
+    );
+    let reply = report_from_store(&env, &crawl, status, None).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 8,
+        "{reply}"
+    );
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], 8,
+        "{reopened}"
+    );
+    let confirmed = waiting_replies(vec![lost.clone()], lost);
+    let reply = query_forwarding_report(
+        &env,
+        &CrawlRuntime::default(),
+        forwarding_peer(confirmed),
+        crawl.crawl_id.as_str(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn pending_then_stale_observations_cannot_certify_recovery() {
+    let env = TestEnv::new();
+    let replies = Mutex::new(
+        [
+            json!({"pending":0}),
+            recovered_status(3, 1),
+            recovered_status(1, 0),
+        ]
+        .into_iter(),
+    );
+    let reply = report_from_store(
+        &env,
+        &pending_crawl(),
+        move || Ok(replies.lock().next().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
+}
+
+#[rstest::rstest]
+#[case::narrowing(Some((0,Err("internal_error"))))]
+#[case::recovery(None)]
+#[tokio::test]
+async fn refused_lead_commit_cannot_publish_recovery_or_leak_names(
+    #[case] resume: Option<(u64, Result<(), &'static str>)>,
+) {
+    let env = TestEnv::new();
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let (owner, store) = inline_store_at(path.clone());
+    let crawl = pending_crawl();
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    refuse_forwarding_commit(&store).await;
+    owner.stop().await;
+    let peer = forwarding_peer(move || {
+        if resume.is_some() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "offline",
+            ));
+        }
+        Ok(recovered_status(3, 0))
+    });
+    let reply =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", resume).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
+    if resume.is_some() {
+        assert!(!reply.to_string().contains("beta.test"));
+        assert_eq!(
+            reply["result"]["error"]["details"]["domains_truncated"],
+            true
+        );
+    }
+    let (reader, reopened) = inline_store_at(path);
+    assert_eq!(
+        crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap(),
+        Some(crawl)
+    );
+    reader.stop().await;
+}
+
+#[rstest::rstest]
+#[case::malformed(Some(json!({"pending":"none"})))]
+#[case::unreachable(None)]
+#[case::unrelated_settlement(Some(json!({"pending":0,"settlement":{
+    "source_run_id":"other","source_partition":0,"revision":42,"recovered":true
+}})))]
+#[case::missing_failure(Some(json!({"pending":0,"settlement":{
+    "source_run_id":"offline-p0","source_partition":0,"revision":42,"recovered":false
+}})))]
+#[tokio::test]
+async fn unavailable_forwarding_status_cannot_certify_complete_coverage(
+    #[case] status: Option<Value>,
+) {
+    let env = TestEnv::new();
+    let crawl = registered_crawl(&State::new(CrawlRuntime::default()), "offline");
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            status
+                .clone()
+                .ok_or_else(|| CallError::protocol(ProtocolFailure::InternalError, "offline"))
+        },
+        None,
+    )
+    .await;
+    assert_eq!(reply["result"]["completeness"], "unverified", "{reply}");
+    assert!(reply["result"]["error"].is_null());
+}
+
+#[rstest::rstest]
+#[case::earlier_peer(Some(ProtocolFailure::MethodNotFound))]
+#[case::offline(Some(ProtocolFailure::InternalError))]
+#[case::no_recovery(None)]
+#[tokio::test]
+async fn a_missing_recovery_cannot_retire_a_committed_failure(
+    #[case] error: Option<ProtocolFailure>,
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "offline");
+    crawl.report_domain_bytes = Some(0);
+    crawl.incomplete_forwards.push(
+        serde_json::from_value(json!({
+            "code":"partition_forward_incomplete", "source_partition":0,
+            "source_run_id":crawl.map.slots[0].run_id, "reason":"cancelled",
+            "undelivered_count":4, "domains":["beta.test"], "message":"cannot deliver beta.test"
+        }))
+        .unwrap(),
+    );
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            if let Some(error) = error {
+                return Err(CallError::protocol(error, "unavailable"));
+            }
+            Ok(json!({"pending":0}))
+        },
+        None,
+    )
+    .await;
+    let result = &reply["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reply}");
+    assert_eq!(result["error"]["details"]["undelivered_count"], 4);
+    assert!(!result.to_string().contains("beta.test"));
+}
+
+#[rstest::rstest]
+#[case::resume_enables_names(0, 64, &["beta.test"])]
+#[case::resume_disables_names(64, 0, &[])]
+#[tokio::test]
+async fn resumed_report_uses_the_new_budget_in_the_lead_and_after_reopen(
+    #[case] original: u64,
+    #[case] bytes: u64,
+    #[case] domains: &[&str],
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "new-budget");
+    crawl.report_domain_bytes = Some(original);
+    let mut failure = json!({
+        "code":"partition_forward_incomplete", "source_partition":0,
+        "source_run_id":crawl.map.slots[0].run_id, "reason":"forwarder_closed",
+        "undelivered_count":1, "domains":["beta.test"], "message":"refused"
+    });
+    if original > 0 {
+        crawl
+            .incomplete_forwards
+            .push(serde_json::from_value(failure.clone()).unwrap());
+    }
+    failure["undelivered_count"] = json!(2);
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            Ok(json!({
+                "pending":0, "incomplete":failure
+            }))
+        },
+        Some(bytes),
+    )
+    .await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 2, "{reply}");
+    assert_eq!(details["domains"], json!(domains));
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let reopened = crate::store::load_record(&store, &crawl.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.report_domain_bytes, Some(bytes));
+    if bytes == 0 {
+        assert_eq!(
+            reopened.incomplete_forwards[0].domains,
+            Vec::<String>::new()
+        );
+        assert!(reopened.incomplete_forwards[0].domains_truncated);
+    }
+    owner.stop().await;
+}
+
+#[rstest::rstest]
+#[case::forwarding_only(false, 26, &["beta.test", "gamma.test"])]
+#[case::another_error(true, 13, &["beta.test"])]
+#[case::disabled(false, 0, &[])]
+#[tokio::test]
+async fn run_report_combines_refusals_and_pending_links_after_restart(
+    #[case] failed: bool,
+    #[case] bytes: u64,
+    #[case] keys: &[&str],
+) {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    let reply = report_after_forwarding_restart(failed, bytes).await;
+    let result = &reply["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reply}");
+    let error = &result["error"];
+    let details = if failed {
+        assert_eq!(error["code"], "handler_failed");
+        assert_eq!(error["details"]["label"], "product");
+        &error["details"]["partition_forward_incomplete"]
+    } else {
+        assert_eq!(error["code"], PARTITION_FORWARD_INCOMPLETE.name);
+        &error["details"]
+    };
+    assert_eq!(details["undelivered_count"], 9);
+    assert_eq!(details["domains"], json!(keys));
+    assert_eq!(details["domains_truncated"], true);
+    assert!(details.get("source_partition").is_none());
+    let causes = details["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 3);
+    assert!(
+        causes
+            .iter()
+            .any(|cause| cause["source_run_id"] == "mixed-p0"
+                && cause["reason"] == "cancelled"
+                && cause["undelivered_count"] == 2)
+    );
+    assert!(causes.iter().all(|cause| cause.get("domains").is_none()));
+}
+
+#[tokio::test]
+async fn full_registration_supplies_the_report_budget_after_an_early_map_and_restart() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let early = registered_crawl(&state, "early-map");
+    let mut registration = serde_json::to_value(&early).unwrap();
+    registration["report_domain_bytes"] = json!(17);
+    state.cache_fresh_registration(serde_json::from_value(registration).unwrap(), None);
+    state.persist_record(&early.crawl_id).await.unwrap();
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(store);
+    restarted.hydrate().await.unwrap();
+    let loaded = restarted.get_known(&early.crawl_id).unwrap();
+    let policy = restarted.durability_policy_for(
+        &loaded,
+        &early.map.slots[0].run_id,
+        &serde_json::Map::new(),
+    );
+    assert_eq!(policy.report_domain_bytes, 17);
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_domains_across_sources_share_the_persisted_budget() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "copies");
+    crawl.report_domain_bytes = Some(13);
+    let id = crawl.crawl_id.clone();
+    let failure = |source| ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "refused".to_owned(),
+        source_partition: source,
+        source_run_id: RunId::parse(&format!("part-{source}")).unwrap(),
+        undelivered_count: 7,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+    };
+    // Earlier peers can register a crawl with all the names already present.
+    crawl.incomplete_forwards.extend((0..2).map(failure));
+    let cached = state.cache_record(crawl);
+    assert!(cached.incomplete_forwards[1].domains_truncated);
+    state.persist_record(&id).await.unwrap();
+    for source in 2..5 {
+        report_failure(&state, &id, failure(source)).await.unwrap();
+    }
+    let snapshots = load_record(&store, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .incomplete_forwards;
+    assert_eq!(snapshots.len(), 5);
+    assert!(snapshots.iter().all(|s| s.undelivered_count == 7));
+    assert_eq!(snapshots[0].domains, ["beta.test"]);
+    assert!(!snapshots[0].domains_truncated);
+    assert!(
+        snapshots[1..]
+            .iter()
+            .all(|s| s.domains.is_empty() && s.domains_truncated)
+    );
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    lead.bind_store(store.clone());
+    let crawl = registered_crawl(&lead, "replay");
+    let id = &crawl.crawl_id;
+    lead.persist_record(id).await.unwrap();
+    let earlier = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        source_partition: 0,
+        source_run_id: crawl.map.slots[0].run_id.clone(),
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+        undelivered_count: 5,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+        message: "refused 5".to_owned(),
+    };
+    let total = ForwardingIncompleteRecord {
+        undelivered_count: 8,
+        domains: vec!["beta.test".to_owned(), "gamma.test".to_owned()],
+        domains_truncated: true,
+        message: "refused 8".to_owned(),
+        ..earlier.clone()
+    };
+    let other = ForwardingIncompleteRecord {
+        source_run_id: RunId::parse("other-run").unwrap(),
+        ..earlier.clone()
+    };
+    let pending = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::Cancelled,
+        message: "pending".to_owned(),
+        ..earlier.clone()
+    };
+    let interrupted = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+        ..pending.clone()
+    };
+    let recovered = ForwardingIncompleteRecord {
+        undelivered_count: 1,
+        ..pending.clone()
+    };
+    report_failure(&lead, id, total.clone()).await.unwrap();
+    report_failure(&lead, id, interrupted).await.unwrap();
+    report_failure(&lead, id, pending).await.unwrap();
+    report_failure(&lead, id, other.clone()).await.unwrap();
+    report_failure(&lead, id, total.clone()).await.unwrap();
+    report_failure(&lead, id, recovered.clone()).await.unwrap();
+    report_failure(&lead, id, earlier).await.unwrap();
+    let mut delayed = total.clone();
+    delayed.domains_truncated = false;
+    report_failure(&lead, id, delayed).await.unwrap();
+
+    let committed = load_record(&store, id).await.unwrap().unwrap();
+    assert_eq!(committed.incomplete_forwards, [total, recovered, other]);
+    assert_eq!(lead.get_known(id), Some(committed));
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_crawl() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    lead.bind_store(store.clone());
+    let record = registered_crawl(&lead, "overlap");
+    let id = &record.crawl_id;
+    lead.persist_record(id).await.unwrap();
+    let other = Arc::new(State::new(CrawlRuntime::default()));
+    other.bind_store(store.clone());
+    other.hydrate().await.unwrap();
+    let failure = |reason: ForwardingIncompleteReason| ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: reason.as_str().to_owned(),
+        source_partition: 0,
+        source_run_id: record.map.slots[0].run_id.clone(),
+        undelivered_count: 1,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+        reason,
+    };
+    let first = failure(ForwardingIncompleteReason::NoLiveOwner);
+    let second = failure(ForwardingIncompleteReason::ForwarderClosed);
+    report_failure(&lead, id, first.clone()).await.unwrap();
+    report_failure(&other, id, second.clone()).await.unwrap();
+    let committed = load_record(&store, id).await.unwrap().unwrap();
+    let cached = other.get_known(id).unwrap();
+    assert!(lead.unregister(id, None).await.unwrap());
+    let late = report_failure(&other, id, second.clone()).await;
+    let after = load_record(&store, id).await.unwrap();
+    owner.stop().await;
+
+    assert_eq!(committed.incomplete_forwards, [first, second]);
+    assert_eq!(cached, committed);
+    assert_eq!(
+        late.unwrap_err().code(),
+        ProtocolFailure::InvalidParams.name()
+    );
+    assert_eq!(after, None);
+}
+
 /// A queued write picks up the newest fields when its turn arrives, and
 /// a stale registry in another instance cannot overwrite a newer epoch.
 #[tokio::test]
@@ -1345,10 +3731,13 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     };
     state.cache_record(record_e3.clone());
 
@@ -1370,6 +3759,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned(), "adopted.test".to_owned()]),
         departed: vec![ArchivedPartition {
@@ -1382,6 +3772,8 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
             records: BTreeMap::new(),
         }],
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     };
     state.cache_record(record_e4.clone());
     queued.await.unwrap();
@@ -1651,10 +4043,13 @@ async fn start_member_addition(
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: Some(start_params),
         known_domains: BTreeSet::new(),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
     let ctx = GroupMembershipContext {
         home: Home::new(env.home().to_path_buf()),
@@ -1774,11 +4169,25 @@ async fn restart_until_drain(
     peer: Arc<dyn GroupPeer>,
     seed: u64,
     drain: &tokio::sync::Notify,
+    repair: Option<&UserStore>,
 ) -> Result<(), tokio::time::error::Elapsed> {
-    let (engine, dependencies, _) = build_test_engine(env, &CrawlRuntime::default(), peer, seed);
+    let (engine, dependencies, extensions) =
+        build_test_engine(env, &CrawlRuntime::default(), peer, seed);
     let (network, dialer) = transport::in_memory();
     let wait = async {
         let _client = connect_and_hello(dialer).await;
+        if let Some(store) = repair {
+            repair_engine_store(store).await;
+            // A peer touching a different crawl is the first caller after repair.
+            extensions[crate::handoff::PEER_REMOVE_MEMBER_MAP]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({"crawl_id": "recover", "member": "absent", "from_removal_drain": true}),
+                )
+                .await
+                .unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(3), drain.notified()).await
     };
     let (served, replay) = tokio::join!(
@@ -1864,12 +4273,14 @@ async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
 }
 
 #[rstest::rstest]
-#[case::publication(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"])]
-#[case::drain(PEER_DRAIN_DOMAINS, &["publish-p0"])]
+#[case::publication(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"], false)]
+#[case::drain(PEER_DRAIN_DOMAINS, &["publish-p0"], false)]
+#[case::peer_first_after_repair(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"], true)]
 #[tokio::test]
 async fn restart_after_refused_addition_publishes_then_drains_the_original_source(
     #[case] refused: &'static str,
     #[case] expected: &'static [&'static str],
+    #[case] damaged: bool,
 ) {
     let drained = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&drained);
@@ -1902,7 +4313,14 @@ async fn restart_after_refused_addition_publishes_then_drains_the_original_sourc
     owner.stop().await;
     assert!(events.lock().is_empty());
     *accepting.lock() = true;
-    let replay = restart_until_drain(&env, peer, 4520, &drained).await;
+    let replay = if damaged {
+        let (owner, store) = damaged_engine_store(&env).await;
+        let result = restart_until_drain(&env, peer, 4520, &drained, Some(&store)).await;
+        owner.stop().await;
+        result
+    } else {
+        restart_until_drain(&env, peer, 4520, &drained, None).await
+    };
     assert_eq!(*events.lock(), expected);
     replay.expect("the Lead must retry the interrupted transfer after publication");
 }
@@ -1959,7 +4377,7 @@ async fn successive_additions_resume_in_source_order_after_restart(#[case] refus
     owner.stop().await;
     assert_eq!(*moves.lock(), Vec::<(String, String)>::new());
     *ready.lock() = true;
-    let replay = restart_until_drain(&env, peer, 4523, &done).await;
+    let replay = restart_until_drain(&env, peer, 4523, &done, None).await;
     assert_eq!(
         *moves.lock(),
         [
@@ -2756,6 +5174,10 @@ async fn a_failed_member_registration_rolls_back_before_any_partition_is_prepare
             json!({
                 "run_id": "failed-registration",
                 "partitions": 2,
+                "project": {
+                    "path": "/project/configuration.toml",
+                    "settings": {"crawl": {"forwarding": {"max_report_domain_bytes": 17}}}
+                },
                 "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
                 "extraction": { "formats": { "text": true } }
             }),
@@ -2783,6 +5205,8 @@ async fn a_failed_member_registration_rolls_back_before_any_partition_is_prepare
     assert!(sent["start_token"].is_string());
     assert_eq!(removed["expected_start_token"], sent["start_token"]);
     assert_eq!(removed["expected_created_at"], sent["created_at"]);
+    assert_eq!(sent["report_domain_bytes"], 17);
+    assert!(sent["start_params"]["settings"].get("crawl").is_none());
 }
 
 #[tokio::test]
@@ -2930,10 +5354,13 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
                     created_at: 1,
                     start_token: None,
                     domain_keys: BTreeMap::new(),
+                    report_domain_bytes: None,
                     start_params: None,
                     known_domains: BTreeSet::new(),
                     departed: Vec::new(),
                     incomplete_forwards: Vec::new(),
+                    forwarding_settlements: Vec::new(),
+                    report_budget_revision: 0,
                 })
                 .unwrap(),
             )
@@ -3245,15 +5672,8 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
     );
     map.domain_overrides.insert("alpha.test".to_owned(), 1);
     state.cache_record(PartitionedCrawlRecord {
-        crawl_id: crawl_id.clone(),
-        map,
-        created_at: 1,
-        start_token: None,
-        domain_keys: BTreeMap::new(),
-        start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
-        departed: Vec::new(),
-        incomplete_forwards: Vec::new(),
+        ..PartitionedCrawlRecord::from_map(crawl_id.clone(), map, 1)
     });
 
     let allow_drain = Arc::new(Mutex::new(false));
@@ -3508,6 +5928,199 @@ fn local_busy_map_and_item(
     (map_e2, item)
 }
 
+/// The owner Partition of every forwarded link, reached as `member`. It
+/// accepts each link once and records how many links a batch offered and how
+/// many of them it did not hold yet.
+pub(super) fn deduplicating_owner(
+    member: &str,
+    exchanges: Arc<Mutex<Vec<(usize, usize)>>>,
+    reports: Arc<Mutex<Vec<Value>>>,
+) -> Arc<dyn GroupPeer> {
+    observing_owner(member, exchanges, reports).0
+}
+
+pub(super) fn observing_owner(
+    member: &str,
+    exchanges: Arc<Mutex<Vec<(usize, usize)>>>,
+    reports: Arc<Mutex<Vec<Value>>>,
+) -> (Arc<dyn GroupPeer>, tokio::sync::watch::Receiver<usize>) {
+    use crate::forwarding::{ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS};
+    use crate::handoff::PEER_REPORT_INCOMPLETE_FORWARD;
+
+    let (observed, acknowledgements) = tokio::sync::watch::channel(0);
+    let held = Mutex::new(BTreeSet::new());
+    let peer = ScriptedPeer::with_lead(
+        member,
+        move |method, payload| {
+            assert_eq!(method, PEER_FORWARD_LINKS);
+            let request: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+            let offered = request.links.len();
+            let mut held = held.lock();
+            let before = held.len();
+            held.extend(request.links.into_iter().map(|link| link.url));
+            let accepted = held.len() - before;
+            exchanges.lock().push((offered, accepted));
+            observed.send_modify(|count| *count += 1);
+            Ok(serde_json::to_value(ForwardLinksResponse {
+                accepted,
+                rerouted: 0,
+                credits_granted: request.credits_requested,
+                current_map_epoch: request.partition_map_epoch,
+            })
+            .unwrap())
+        },
+        move |method, payload| {
+            assert!(matches!(
+                method,
+                PEER_REPORT_INCOMPLETE_FORWARD | crate::handoff::PEER_FORWARD_RECOVERED
+            ));
+            reports.lock().push(payload.clone());
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| unreachable!("forwarding uses only peer extensions"),
+    );
+    (Arc::new(peer), acknowledgements)
+}
+
+/// Leaves `links` durable in the forward outbox of `folder` the way a
+/// replaced worker does, then has SQLite refuse to delete their second row.
+/// The first row is deleted before the refusal, so a batch committed in part
+/// would lose it.
+pub(super) async fn durable_links_with_refused_delete(
+    folder: &Path,
+    owner: &goodfetch_engine::tasks::TaskStarter,
+    predecessor: super::forwarder::PreparedForwarder,
+    links: Vec<goodfetch_crawl::partition::ForwardedItem>,
+) -> tokio::sync::watch::Receiver<bool> {
+    use goodfetch_crawl::partition::PartitionRouter as _;
+
+    predecessor.router().forward(links);
+    let mut exited = predecessor.handle().cancel_for_replacement();
+    predecessor.spawn(None);
+    exited.wait_for(|&done| done).await.unwrap();
+    let path = folder.join(super::forwarder::FORWARD_OUTBOX_FILE);
+    owner
+        .blocking_threads()
+        .run(move || {
+            Connection::open(path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_delete BEFORE DELETE ON pending_forwards
+                     WHEN OLD.seq = 2 BEGIN SELECT RAISE(ABORT, 'delete refused'); END;",
+                )
+                .unwrap();
+        })
+        .await;
+    exited
+}
+
+/// The local Partition admits two recovered links whose outbox rows SQLite
+/// then refuses to delete. They are delivered, so forwarding ends reporting
+/// only the link still pending for another Partition, without offering it.
+#[tokio::test]
+async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_pending() {
+    use super::forwarder::{
+        DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderTarget,
+        prepare_forwarder,
+    };
+    use crate::handoff::ReportIncompleteForwardRequest;
+    use crate::store::ForwardingIncompleteReason;
+    use crate::sync::RwLock;
+    use goodfetch_crawl::partition::ForwardedItem;
+    use goodfetch_frontier::DomainKeys;
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    let crawl_id = RunId::parse("local-delete").unwrap();
+    let run_id = RunId::parse("local-delete-p0").unwrap();
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4480,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            let env = TestEnv::new();
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let (store_owner, store) = inline_store(&env);
+            let state = Arc::new(State::new(session.runtime.clone()));
+            state.bind_store(store.clone());
+            let record = registered_crawl(&state, crawl_id.as_str());
+            crate::store::save_record(&store, record).await.unwrap();
+            let (mut map, local) =
+                local_busy_map_and_item(&run_id, RunId::parse("local-delete-p1").unwrap());
+            map.domain_overrides.insert("away.test".to_owned(), 1);
+            let also_local = ForwardedItem {
+                url: "https://local.test/reclassified-2".to_owned(),
+                ..local.clone()
+            };
+            let away = ForwardedItem {
+                url: "https://away.test/page-1".to_owned(),
+                domain_key: "away.test".to_owned(),
+                ..local.clone()
+            };
+            let exchanges = Arc::new(Mutex::new(Vec::new()));
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let peer = deduplicating_owner("lead", Arc::clone(&exchanges), Arc::clone(&reports));
+            let prepare = || {
+                prepare_forwarder(
+                    ForwarderTarget {
+                        crawl_id: crawl_id.clone(),
+                        local_partition: 0,
+                        local_run_id: run_id.clone(),
+                        map: Arc::new(RwLock::new(Arc::new(map.clone()))),
+                        domain_keys: Arc::new(DomainKeys::default()),
+                        run_folder: Some(env.folder().to_path_buf()),
+                        durability: ForwardDurabilityPolicy::default(),
+                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    Arc::clone(&state),
+                    Arc::clone(&peer),
+                    (*owner).clone(),
+                    Clock::system(),
+                )
+            };
+            let links = vec![local, also_local, away];
+            let exited =
+                durable_links_with_refused_delete(env.folder(), &owner, prepare(), links).await;
+            let successor = prepare();
+            let handle = Arc::clone(successor.handle());
+
+            successor.spawn(Some(exited));
+            owner.wait().await;
+
+            let persisted = crate::store::load_record(&store, &crawl_id)
+                .await
+                .unwrap()
+                .unwrap();
+            session.abort_run(&run_id).await;
+            store_owner.stop().await;
+            assert_eq!(*exchanges.lock(), []);
+            let failure = handle.status().incomplete.unwrap();
+            assert_eq!(failure.code, PARTITION_FORWARD_INCOMPLETE.name);
+            let reason = ForwardingIncompleteReason::OutboxSpillFailed;
+            assert_eq!(failure.reason, reason);
+            assert_eq!(failure.source_partition, 0);
+            assert_eq!(failure.source_run_id, run_id);
+            assert_eq!(failure.undelivered_count, 1);
+            assert_eq!(failure.domains, ["away.test"]);
+            let reports = reports.lock();
+            assert_eq!(reports.len(), 1);
+            let report: ReportIncompleteForwardRequest =
+                serde_json::from_value(reports[0].clone()).unwrap();
+            assert_eq!(report.crawl_id, crawl_id);
+            assert_eq!(report.record, failure);
+            assert_eq!(persisted.incomplete_forwards, [failure]);
+        },
+    )
+    .await;
+}
+
 /// Regression for #4478 (Disprove #208 #1): when links reclassify onto
 /// `local_partition` while that domain is temporarily fenced (`held_incoming`),
 /// `admit_local_reclassified` receives `RUN_BUSY` and must retry until unfenced
@@ -3516,7 +6129,7 @@ fn local_busy_map_and_item(
 async fn local_reclassified_run_busy_retries_until_unfenced() {
     use super::forwarder::{
         DrainOutcome, ForwardDurabilityPolicy, ForwardOutbox, ForwarderDrainContext,
-        ForwarderHandle, ForwarderTarget, drain_outbound_windows,
+        ForwarderTarget, drain_outbound_windows,
     };
     use crate::sync::RwLock;
     use goodfetch_frontier::DomainKeys;
@@ -3555,20 +6168,14 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
                 durability: policy,
                 delivery_deadline: Duration::from_secs(5),
             };
-            let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            let mut outbox = ForwardOutbox::new(
                 target.run_folder.as_deref(),
                 policy,
-                &map_e2,
-                0,
                 owner.blocking_threads(),
-            )
-            .await;
-            let (handle, mut cancel_rx) = ForwarderHandle::for_target(
-                target.crawl_id.clone(),
-                0,
-                local_for_body.clone(),
-                None,
             );
+            let (handle, mut cancel_rx) =
+                idle_forwarder(target.crawl_id.clone(), local_for_body.clone());
+            let state = Arc::new(State::new(session.runtime.clone()));
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             tx.send(vec![item]).await.unwrap();
 
@@ -3587,7 +6194,7 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
             let starter = goodfetch_engine::tasks::TaskStarter::clone(&owner);
             let mut ctx = ForwarderDrainContext {
                 target: &target,
-                state: None,
+                state: &state,
                 runtime: &session.runtime,
                 peer: &peer_for_body,
                 clock: &clock,
@@ -3604,7 +6211,7 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
             owner.stop().await;
 
             assert_eq!(outcome, DrainOutcome::Drained);
-            assert!(handle.terminal_error().is_none());
+            assert!(handle.status().incomplete.is_none());
             session.abort_run(&local_for_body).await;
         },
     )
@@ -3624,7 +6231,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
     #[case] use_remove_handler: bool,
 ) {
     let env = TestEnv::new();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let (owner, store) = inline_store(&env);
     let version = ProductVersion::parse("0.1.0").unwrap();
     let clock = Clock::system();
     let crawl_id = RunId::parse(if use_remove_handler {
@@ -3700,6 +6307,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         run_index: run_index.clone(),
         clock,
     };
+    state.bind_store(store);
     state.remember_membership_context(&ctx).await.unwrap();
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
@@ -3707,10 +6315,13 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         created_at: 100,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
     let pending_item = DomainMove {
         domain_key: "alpha.test".to_owned(),
@@ -3723,14 +6334,13 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         to_peer_address: "worker-b:9672".to_owned(),
         map_epoch: 2,
     };
-    state.cache_rebalance(
-        &crawl_id,
-        PendingRebalance {
-            deferred: BTreeSet::new(),
-            publication: None,
-            domains: vec![pending_item],
-        },
-    );
+    state.persist_record(&crawl_id).await.unwrap();
+    state
+        .commit_known_record(&crawl_id, move |_, pending| {
+            pending.domains.push(pending_item);
+        })
+        .await
+        .unwrap();
     super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
 
     // Advance paused virtual time long enough for all 40 attempts to exhaust.
@@ -5332,18 +7942,21 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
             })
             .await
             .unwrap();
-        state.bind_store(store);
     }
+    state.bind_store(store);
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map_e1.clone(),
         created_at: 100,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: Some(start_params),
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
 
     let aborted = Arc::new(Mutex::new(Vec::<String>::new()));

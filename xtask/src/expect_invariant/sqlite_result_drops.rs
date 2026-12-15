@@ -32,19 +32,13 @@ use crate::rust_source::{
 use crate::tree;
 
 /// Exact shrink-only ratchet for pre-existing `BUG-04` drops still on `main`:
-/// - `forwarder.rs` (2: `stmt.execute` & `tx.commit` in `delete_seqs`, handled
-///   on a parallel remediation branch; `delivery.rs` is already clean via C1a)
 /// - `browser_host.rs` (2: `run_state.write` / `run.state.write` at L3112, L4010)
 /// - `sessions.rs` (3: `run.state.write` recovery-report upserts at L3569, L3664, L6593)
 ///
 /// - Any *new* drop in a listed file (`actual > expected`) fails immediately.
 /// - Once a file's drops are fixed (`actual < expected`), this check emits
 ///   `sqlite-result-drop-stale-exemption` so the entry must shrink or be removed.
-const KNOWN_IN_FLIGHT_BUG04: [(&str, usize); 3] = [
-    (
-        "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder.rs",
-        2,
-    ),
+const KNOWN_IN_FLIGHT_BUG04: [(&str, usize); 2] = [
     ("crates/goodfetch-page/src/browser_host.rs", 2),
     ("crates/goodfetch-page/src/sessions.rs", 3),
 ];

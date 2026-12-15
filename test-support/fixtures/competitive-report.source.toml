@@ -1,0 +1,8 @@
+# The target and PGO readers in xtask consume the same synthetic campaign
+# that goodfetch-bench serializes with a fixed identity and two views.
+# When the report changes, review the JSON printed by the failed assertion,
+# replace competitive-report.json with that output and format it with oxfmt.
+generator = "goodfetch-bench compare::tests::targets_summary_round_trips_tagged_metrics_and_cell_parameters"
+version = "goodfetch-bench.layer3.report.v1"
+date = "2026-12-14"
+command = "cargo test -p goodfetch-bench --lib compare::tests::targets_summary_round_trips_tagged_metrics_and_cell_parameters -- --exact"

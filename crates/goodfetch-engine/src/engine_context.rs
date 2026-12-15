@@ -154,6 +154,14 @@ pub struct GroupMembershipContext {
 /// Contribution callback invoked when Daemon group membership changes or when a
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
+    /// Commit member state for an accepted resume before the driver can
+    /// admit work. A refusal stops the Run at its new epoch.
+    fn prepare_resume(
+        &self,
+        run_id: &RunId,
+        settings: &Resolved,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
+
     /// Bind contributed stores before any peer message or operation can
     /// arrive. Retain individual store and task handles for recovery, never
     /// the engine context.

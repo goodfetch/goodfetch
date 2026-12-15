@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
@@ -32,13 +33,39 @@ pub const DEV_PATH_PREFIX: &str = "/l1-micro/";
 /// Dedicated HTML attribute marker stamped on every Layer 1 synthetic specimen.
 pub const DEV_PAGE_MARKER: &str = "data-gf-workload=\"l1-micro-dev\"";
 
-mod reserved;
+/// Published workload locations excluded from development and PGO training.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer3Exclusions<'a> {
+    /// Host patterns used by published scenarios.
+    #[serde(borrow)]
+    pub hosts: Vec<&'a str>,
+    /// URL path prefixes used by published scenarios.
+    #[serde(borrow)]
+    pub paths: Vec<&'a str>,
+}
 
-/// Published host patterns excluded from development and PGO training.
-pub const LAYER3_RESERVED_HOSTS: [&str; reserved::HOSTS.len()] = reserved::HOSTS;
-
-/// Published URL path prefixes excluded from development and PGO training.
-pub const LAYER3_RESERVED_PATHS: [&str; reserved::PATHS.len()] = reserved::PATHS;
+/// The published scenarios shared with `xtask pgo`.
+///
+/// # Errors
+///
+/// Refuses a malformed manifest or an empty list of hosts or paths.
+pub fn layer3_exclusions() -> Result<&'static Layer3Exclusions<'static>, Vec<String>> {
+    static EXCLUSIONS: LazyLock<Result<Layer3Exclusions<'static>, String>> = LazyLock::new(|| {
+        let exclusions: Layer3Exclusions<'_> =
+            serde_json::from_str(include_str!("../../bench/layer3-reserved.json"))
+                .map_err(|error| format!("invalid Layer 3 exclusions: {error}"))?;
+        if exclusions.hosts.is_empty()
+            || exclusions.paths.is_empty()
+            || exclusions.hosts.iter().any(|host| host.trim().is_empty())
+            || exclusions.paths.iter().any(|path| !path.starts_with('/'))
+        {
+            return Err("Layer 3 exclusions require hosts and absolute URL paths".to_owned());
+        }
+        Ok(exclusions)
+    });
+    EXCLUSIONS.as_ref().map_err(|error| vec![error.clone()])
+}
 
 /// Layer 3 published page structural markers that Layer 1 dev workloads must never emit.
 pub const LAYER3_RESERVED_PAGE_MARKERS: [&str; 4] = [
@@ -188,6 +215,7 @@ pub fn verify_layer3_disjointness(
     sample_urls: &[String],
     sample_html: &str,
 ) -> Result<(), Vec<String>> {
+    let exclusions = layer3_exclusions()?;
     let mut violations = Vec::new();
 
     if descriptor.namespace != DEV_WORKLOAD_NAMESPACE {
@@ -217,14 +245,14 @@ pub fn verify_layer3_disjointness(
                 "sample URL `{url}` must stay inside `{DEV_HOST_SUFFIX}` and `{DEV_PATH_PREFIX}`"
             ));
         }
-        for reserved_host in LAYER3_RESERVED_HOSTS {
+        for &reserved_host in &exclusions.hosts {
             if url.contains(reserved_host) {
                 violations.push(format!(
                     "sample URL `{url}` overlaps Layer 3 host `{reserved_host}`"
                 ));
             }
         }
-        for reserved_path in LAYER3_RESERVED_PATHS {
+        for &reserved_path in &exclusions.paths {
             if url.contains(reserved_path) {
                 violations.push(format!(
                     "sample URL `{url}` overlaps Layer 3 path `{reserved_path}`"
@@ -245,7 +273,7 @@ pub fn verify_layer3_disjointness(
             ));
         }
     }
-    for reserved_host in LAYER3_RESERVED_HOSTS {
+    for &reserved_host in &exclusions.hosts {
         if sample_html.contains(reserved_host) {
             violations.push(format!(
                 "sample HTML references Layer 3 host `{reserved_host}`"

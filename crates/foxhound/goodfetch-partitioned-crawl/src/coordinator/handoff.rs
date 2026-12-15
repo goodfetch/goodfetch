@@ -43,13 +43,13 @@ use super::{
     prepare_response_supports_marker, warm_member_host_handles,
 };
 use crate::handoff::{
-    ActivateDomainRequest, AdoptionReroute, ArchivePartitionRequest, DomainMove,
-    DrainDomainsRequest, DrainDomainsResponse, EndedSourceError, FencedDomainMove,
-    ForwardStatusRequest, ForwardStatusResponse, HandoffDomainRequest, HandoffDomainResponse,
-    ListDomainsRequest, ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
-    PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP,
-    PEER_REMOVE_MEMBER_MAP, PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
-    ReportIncompleteForwardRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerReason,
+    ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
+    DrainDomainsResponse, EndedSourceError, FencedDomainMove, ForwardStatusRequest,
+    HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
+    PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
+    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PublishMapRequest,
+    RemoveMemberMapRequest, RemoveMemberMapResponse, ReportIncompleteForwardRequest,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerReason,
     ResolveForwardOwnerRequest, ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
     delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
     install_ended_domain_snapshot, map_with_added_member, map_without_member,
@@ -811,9 +811,8 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
             if let Some(peer) = state.peer() {
                 publish_assignment(&state, Some(&peer), &updated.crawl_id, &updated.map).await?;
                 wake_or_spawn_added_handoff_reconciler(&state, &updated.crawl_id, None);
-                let record_json = serde_json::to_value(&updated)
-                    .expect("invariant: PartitionedCrawlRecord encodes");
-                for slot in &updated.map.slots {
+                let (map, record_json) = super::registration_payload(updated);
+                for slot in &map.slots {
                     if slot.member != peer.member_name() {
                         let _ = peer
                             .call_member_extension(
@@ -894,15 +893,13 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
     ) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            let AdoptionReroute {
-                request: req,
-                from_member,
-            } = serde_json::from_value(payload).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
-                )
-            })?;
+            let req: RerouteAdoptedDomainRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
+                    )
+                })?;
             state.hydrate().await?;
             let Some(peer) = state.peer() else {
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
@@ -950,7 +947,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     base_epoch,
                     &req.domain_key,
                     target.partition,
-                    from_member.clone(),
+                    req.from_member.clone(),
                 )
                 .await?
                 else {
@@ -1277,9 +1274,36 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
                     )
                 })?;
             state.hydrate().await?;
-            if let Some(updated) = state.record_incomplete_forward(&req.crawl_id, req.record) {
-                state.persist_record(&updated.crawl_id).await?;
-            }
+            state
+                .record_forwarding(&req.crawl_id, Some(req.record), req.settlement)
+                .await?;
+            Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+pub(super) struct ForwardRecoveredHandler(pub(super) Arc<State>);
+
+impl PeerExtensionHandler for ForwardRecoveredHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: crate::handoff::ForwardRecoveredRequest = serde_json::from_value(payload)
+                .map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid forwarding recovery: {error}"),
+                    )
+                })?;
+            state.hydrate().await?;
+            state
+                .record_forwarding(&req.crawl_id, None, Some(req.settlement))
+                .await?;
             Ok(json!({ "ok": true }))
         })
     }
@@ -1302,12 +1326,14 @@ impl PeerExtensionHandler for ForwardStatusHandler {
                     format!("invalid `partition.forward_status` payload: {error}"),
                 )
             })?;
-            let (pending, incomplete) = state.forwarder_status(&req.run_id);
-            Ok(serde_json::to_value(ForwardStatusResponse {
-                pending: u64::try_from(pending).unwrap_or(u64::MAX),
-                incomplete,
-            })
-            .expect("invariant: ForwardStatusResponse encodes"))
+            state.hydrate().await?;
+            let status = state.forwarder_status(&req.run_id).ok_or_else(|| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "forwarder status unavailable",
+                )
+            })?;
+            Ok(serde_json::to_value(status).expect("invariant: ForwardStatusResponse encodes"))
         })
     }
 }
@@ -3336,9 +3362,51 @@ pub(super) fn resume_publications(state: &Arc<State>) {
 }
 
 impl GroupMembershipHook for PartitionMembershipHook {
+    fn prepare_resume(
+        &self,
+        run_id: &RunId,
+        settings: &goodfetch_engine::settings::Resolved,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
+        let state = Arc::clone(&self.0);
+        let run_id = run_id.clone();
+        let policy = super::ForwardDurabilityPolicy::from_resolved(settings);
+        Box::pin(async move {
+            state.hydrate().await?;
+            let Some((crawl, index)) = state.partition_of(&run_id) else {
+                return Ok(());
+            };
+            let slot = crawl
+                .map
+                .slot(index)
+                .filter(|slot| {
+                    slot.run_id == run_id
+                        && state
+                            .peer()
+                            .is_some_and(|peer| peer.member_name() == slot.member)
+                })
+                .ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        "the Partition has no local owner",
+                    )
+                })?;
+            state
+                .commit_report_budget(
+                    &crawl.crawl_id,
+                    policy.report_domain_bytes,
+                    Some(slot.clone()),
+                )
+                .await?;
+            state.set_durability_policy(run_id, policy);
+            Ok(())
+        })
+    }
+
     fn bind_peer(&self, peer: Option<std::sync::Weak<dyn GroupPeer>>) {
         self.0.host.lock().peer_weak = peer;
-        resume_publications(&self.0);
+        if self.0.hydrated.initialized() {
+            resume_publications(&self.0);
+        }
     }
 
     fn bind_stores(
@@ -3352,13 +3420,9 @@ impl GroupMembershipHook for PartitionMembershipHook {
         state.bind_store(store.clone());
         state.remember_engine(engine);
         Box::pin(async move {
-            let failure = state.hydrate().await.err();
-            if let Some(error) = &failure {
+            if let Err(error) = state.hydrate().await {
                 tracing::error!(%error, "could not restore Partition ownership");
-            } else {
-                resume_publications(&state);
             }
-            *state.startup_failure.lock() = failure;
         })
     }
 

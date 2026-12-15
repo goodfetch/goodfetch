@@ -13,8 +13,8 @@ use goodfetch_bench::schema::{
 use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
 use goodfetch_bench::workloads::{
     DEV_HOST_SUFFIX, DEV_PAGE_MARKER, DEV_PATH_PREFIX, DEV_SEED_BASE, DEV_WORKLOAD_NAMESPACE,
-    LAYER3_RESERVED_HOSTS, LAYER3_RESERVED_PAGE_MARKERS, LAYER3_RESERVED_PATHS, dev_url,
-    generate_dev_html_specimen, verify_layer3_disjointness,
+    LAYER3_RESERVED_PAGE_MARKERS, dev_url, generate_dev_html_specimen, layer3_exclusions,
+    verify_layer3_disjointness,
 };
 use tempfile::TempDir;
 
@@ -108,7 +108,7 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
     );
     assert_eq!(
         wall.off_cpu_ns,
-        Metric::Missing(MissingReason::NotInstrumented),
+        Metric::Missing(MissingReason::NotInstrumented {}),
         "off_cpu_ns must never be fabricated by saturating wall_ns - cpu_total_ns"
     );
     let tokio_metrics = wall
@@ -345,6 +345,7 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
     assert!(!combined_layer3.contains(DEV_PAGE_MARKER));
     assert!(!combined_layer3.contains(&format!("{DEV_SEED_BASE:#x}")));
 
+    let exclusions = layer3_exclusions().unwrap();
     for brick in all_bricks() {
         let descriptor = brick.workload_descriptor(None);
         let sample_urls: Vec<String> = (0..8)
@@ -358,10 +359,10 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
                 brick.id()
             );
         }
-        for host in LAYER3_RESERVED_HOSTS {
+        for &host in &exclusions.hosts {
             assert!(!descriptor.url_template.contains(host));
         }
-        for path in LAYER3_RESERVED_PATHS {
+        for &path in &exclusions.paths {
             assert!(!descriptor.url_template.contains(path));
         }
         for marker in LAYER3_RESERVED_PAGE_MARKERS {
@@ -390,7 +391,7 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         .expect("counted metrics");
     assert_eq!(
         unmeasured_counted.counted_work,
-        Metric::Missing(MissingReason::NotInstrumented)
+        Metric::Missing(MissingReason::NotInstrumented {})
     );
     assert_eq!(unmeasured_counted.counting_vfs, Metric::NotApplicable);
 
@@ -410,7 +411,7 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         .expect("counted metrics");
     assert_eq!(
         synthetic_counted.counted_work,
-        Metric::Missing(MissingReason::NotInstrumented)
+        Metric::Missing(MissingReason::NotInstrumented {})
     );
 
     let measured_artifact = run_and_parse(&[

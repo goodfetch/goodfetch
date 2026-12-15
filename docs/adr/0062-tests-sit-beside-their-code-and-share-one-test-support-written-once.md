@@ -1,5 +1,7 @@
 # Tests sit beside their code, cross one seam each, and share one test support written once
 
+Status: Amended
+
 Every package keeps two kinds of test in two fixed places: **unit tests** beside the module they test, through that module's interface, and **integration tests** in the package's own `tests/` folder, through the package's public interface. End-to-end tests follow the Journey catalog. Shared setup is written once, in Rust, in an internal `goodfetch-test-support` crate that depends on no Goodfetch crate. TypeScript and Python reach that setup through a `goodfetch-test-env` executable, from two thin packages under a new `test-support/` folder. Agents write tests first, at the seams their spec names, and each pull request shows each new test failing before the code.
 
 The owner asked for unit, integration and end-to-end tests that go through public interfaces, one behaviour per test with a name that says what it proves, tests kept next to the code they cover, and shared helpers instead of duplicated test code. `STYLE.md` already set one integration-test binary per crate and behaviour names. It did not say where TypeScript and Python tests live, where helpers live, or how tests are written. Comparable projects agree on the shape:
@@ -7,7 +9,7 @@ The owner asked for unit, integration and end-to-end tests that go through publi
 - **One separately compiled helper crate.** uv moved its `TestContext` into a `uv-test` crate, Cargo has `cargo-test-support`, and Nushell has `nu-test-support`.
 - **One harness for several languages.** Temporal and Pulumi drive every SDK's cases from one harness written in the core's language.
 
-Decided in [Test layout, naming, shared helpers and the test-first process](https://github.com/goodfetch/goodfetch/issues/277) ([grilling record](https://github.com/goodfetch/goodfetch/issues/277#issuecomment-6152108165)). The facts come from [Rust test tooling in 2026](https://github.com/goodfetch/goodfetch/issues/263) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-rust-test-tooling.md)), [Testing TypeScript and Python SDKs over a separate engine](https://github.com/goodfetch/goodfetch/issues/266) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-sdk-testing.md)) and [Testing a web console and a docs site](https://github.com/goodfetch/goodfetch/issues/265) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-web-console-testing.md)). The rules every test follows are in `TESTING.md`.
+Decided in [Test layout, naming, shared helpers and the test-first process](https://github.com/goodfetch/goodfetch/issues/277) ([grilling record](https://github.com/goodfetch/goodfetch/issues/277#issuecomment-6152108165)). The facts come from [Rust test tooling in 2026](https://github.com/goodfetch/goodfetch/issues/263) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-rust-test-tooling.md`), [Testing TypeScript and Python SDKs over a separate engine](https://github.com/goodfetch/goodfetch/issues/266) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-sdk-testing.md`) and [Testing a web console and a docs site](https://github.com/goodfetch/goodfetch/issues/265) (findings — `goodfetch/research`: `rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-web-console-testing.md`). The rules every test follows are in `TESTING.md`.
 
 ## Decision
 
@@ -90,6 +92,7 @@ Decided in [Test layout, naming, shared helpers and the test-first process](http
 - **Fixtures live in a `fixtures/` folder beside the tests that read them.** Data that several languages read lives once, in `test-support/fixtures/`.
 - **A test copies a fixture into its own temporary folder before changing it.**
 - **No fixture file exceeds 256 KiB.** Larger or repetitive data is generated from a seed, by the Proving ground or by a generator in test support. Git LFS is not used.
+  - **Amendment (2026-12-14).** An unmodified third-party JavaScript detector under `proving-ground/pages/access/detectors/vendor/` may occupy up to 1 MiB. The adjacent `third-party.toml` must declare its exact `bundle` filename and SHA-256 in the same detector entry. The Proving ground checks the file and served bytes against that pin. Keeping one upstream file preserves the release artifact for inspection and verification. Every other Proving ground file remains subject to the 256 KiB limit.
 - **A generated fixture or a recorded exchange is committed with a `<name>.source.toml` file beside it.** It names the generator or the recording job, its version, the seed or the recording date, and the command that regenerates it. Secrets are redacted from recordings. When recorded model exchanges are made is decided by [Testing AI features and agent skills](https://github.com/goodfetch/goodfetch/issues/281).
 
 ### Snapshots

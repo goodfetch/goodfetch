@@ -588,21 +588,41 @@ reason = "no longer locked"
     );
 }
 
-#[test]
-fn proving_ground_detectors_manifest_passes_with_mit_and_fails_on_disallowed_license() {
-    let workspace = installed_workspace();
-    let manifest = br#"
+const DETECTORS: &str = r#"
 set = "proving-ground-detectors"
 
 [[input]]
 name = "fpscanner"
+bundle = "fpscanner.es.js"
 version = "1.0.8"
 license = "MIT"
 source = "https://registry.npmjs.org/fpscanner/-/fpscanner-1.0.8.tgz"
 sha256 = "75abba497a00625ed053ce7a0bc9353fa5d5c9859cc67438141fe83d8d0946b2"
 use = "unmodified"
 "#;
-    workspace.write("proving-ground/third-party.toml", manifest);
+
+#[rstest]
+#[case::unlisted("bundle =", "# bundle =")]
+#[case::subdirectory("fpscanner.es.js", "sub/fpscanner.es.js")]
+#[case::missing_digest("sha256 =", "# sha256 =")]
+#[case::modified("unmodified", "modified")]
+#[case::other_set("proving-ground-detectors", "human-input")]
+fn only_pinned_unmodified_detectors_can_declare_a_bundle(#[case] from: &str, #[case] to: &str) {
+    let workspace = installed_workspace();
+    workspace.write(
+        "proving-ground/third-party.toml",
+        DETECTORS.replace(from, to).as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["notices"]);
+    assert_ne!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(outcome.stderr.contains("bundle"), "{}", outcome.stderr);
+}
+
+#[test]
+fn proving_ground_detectors_manifest_passes_with_mit_and_fails_on_disallowed_license() {
+    let workspace = installed_workspace();
+    workspace.write("proving-ground/third-party.toml", DETECTORS.as_bytes());
 
     let passing = workspace.xtask(&["notices", "--out", "target/notices.json"]);
     assert_eq!(

@@ -4702,14 +4702,14 @@ fn unit_graph_parity_resolves_leaf_crate_cross_compile_and_lint() {
     );
 }
 
-/// SC1 (`#4360`): touching `goodfetch-crawl` narrows `lint` clippy to its
-/// 5-crate reverse-dependant closure with dynamic workspace-member feature
-/// unification (`goodfetch-collie/*`) and verifies all four `cross-compile`
+/// SC1 (`#4360`): touching `goodfetch-crawl` narrows Clippy to the affected
+/// crates and Foxhound's build helper, with dynamic workspace-member feature
+/// unification (`goodfetch-collie/*`), and verifies all four `cross-compile`
 /// probes (narrowing or failing closed cleanly with a `Gate (SC1)` diagnostic).
 #[cfg(unix)]
 #[test]
 fn unit_graph_parity_narrows_goodfetch_crawl_closure_with_workspace_features() {
-    const CRAWL_CLOSURE: &str = "goodfetch-bench goodfetch-crawl goodfetch-foxhound goodfetch-foxhound-compile-fail goodfetch-partitioned-crawl";
+    const CRAWL_CLOSURE: &str = "goodfetch-bench goodfetch-build-info goodfetch-crawl goodfetch-foxhound goodfetch-foxhound-compile-fail goodfetch-partitioned-crawl";
     let outcome =
         plan_real_workspace_with_changed_path("crates/foxhound/goodfetch-crawl/src/lib.rs");
     assert_eq!(outcome.code, 0, "stderr:\n{}", outcome.stderr);

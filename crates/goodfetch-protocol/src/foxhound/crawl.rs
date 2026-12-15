@@ -981,6 +981,35 @@ pub const CRAWL_DOMAIN_ORDER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The default byte budget for the domain list in forwarding diagnostics.
+pub const DEFAULT_REPORT_DOMAIN_BYTES: u64 = 64 * 1024;
+
+/// A peer status can carry both pending and refused links in one message.
+pub const MAX_REPORT_DOMAIN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `crawl.forwarding.max_report_domain_bytes` (ADR 0054).
+pub const CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES: Setting = Setting {
+    name: "crawl.forwarding.max_report_domain_bytes",
+    description: concat!(
+        "Byte limit for domain keys in Partitioned crawl forwarding errors.\n",
+        "The default is 64 KiB and the maximum is 4 MiB. Zero omits all names.\n",
+        "The limit counts a compact JSON array in UTF-8, including brackets, commas,\n",
+        "quotes and escapes. Each failure retains distinct keys that fit. The combined\n",
+        "record counts every copy retained across sources. The report lists each key\n",
+        "once and sets `domains_truncated` to true if any keys were omitted.\n",
+        "The undelivered link count is independent of this setting.",
+    ),
+    kind: ValueKind::CountUpTo(MAX_REPORT_DOMAIN_BYTES),
+    default: || Value::from(DEFAULT_REPORT_DOMAIN_BYTES),
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `crawl.analysis.max_pending_bytes`'s default: 16 MiB (spec #2194).
 pub const DEFAULT_ANALYSIS_MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1214,7 +1243,7 @@ pub const PARTITIONS_EXCEED_GROUP_MEMBERS: ErrorCodeDefinition = ErrorCodeDefini
 /// accepted by a live owner Partition (ADR 0054).
 pub const PARTITION_FORWARD_INCOMPLETE: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "partition_forward_incomplete",
-    description: "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.",
+    description: "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete`, the undelivered link count and distinct domains in the error details. When the outbox cannot be counted, `undelivered_count_unknown` is true and `undelivered_count` is a lower bound. `domains_truncated` is true if names were omitted under `crawl.forwarding.max_report_domain_bytes` or could not be read. When another error ended the Run, its details carry this information under `partition_forward_incomplete`.",
     group: ErrorGroup::Unavailable,
     retryable: false,
     exit_code: None,
@@ -1282,6 +1311,7 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_HANDLER_CONCURRENCY,
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
+        CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES,
         CRAWL_ANALYSIS_MAX_PENDING_BYTES,
         CRAWL_ANALYSIS_BUDGET_SCOPE,
         CRAWL_KEEP_ALIVE,

@@ -798,7 +798,7 @@ impl PeakMetricTracker {
             Some(v) => Metric::Measured(v),
             None => self
                 .first_absent
-                .unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
+                .unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected {})),
         }
     }
 }
@@ -1142,11 +1142,11 @@ pub fn evaluate_fixed_rate_work(
         per_origin,
         achieved_verified_rate_per_sec,
         total_cpu_seconds: total_cpu_opt.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Missing(MissingReason::NoSamplesCollected {}),
             Metric::Measured,
         ),
         total_ram_gb_seconds: total_ram_opt.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Missing(MissingReason::NoSamplesCollected {}),
             Metric::Measured,
         ),
         cpu_seconds_per_1k_verified: cpu_per_1k,

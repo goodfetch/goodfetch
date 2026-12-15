@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::SdkHandlers;
-use goodfetch_engine::run::{run_error, run_layer, settings_error};
+use goodfetch_engine::run::{open_run_settings, run_error};
 use goodfetch_engine::runs::{RunError, Runs};
-use goodfetch_engine::settings::{Opening, Resolved};
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{OwnerKind, TaskOwner};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::catalog::Product;
@@ -17,7 +17,7 @@ use goodfetch_protocol::foxhound::sink::{
     SinkProbeParams, SinkSettings,
 };
 use goodfetch_protocol::run::{Presence, RunId, RunKind, RunListParams};
-use goodfetch_protocol::settings::{ProjectSettings, RunOrigin, SettingsLayer};
+use goodfetch_protocol::settings::{ProjectSettings, SettingsLayer};
 
 use crate::contract::RunCopy;
 use crate::report;
@@ -32,21 +32,7 @@ pub(super) async fn open_settings(
     project: Option<ProjectSettings>,
     context: &CallContext,
 ) -> Result<Resolved, CallError> {
-    let (opened, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Foxhound),
-            project,
-            recipe: None,
-            settings: run_layer(settings, context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, context))?;
+    let opened = open_run_settings(Product::Foxhound, settings, project, context).await?;
     Ok(opened.resolved().clone())
 }
 

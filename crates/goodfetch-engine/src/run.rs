@@ -450,6 +450,40 @@ pub fn run_layer(
     beneath_connection(context.connection_settings(), own, engine).map_err(refused)
 }
 
+/// Opens a Run's settings without a Recipe, with the supplied run layer
+/// over the Connection's settings and the Client's project configuration.
+///
+/// # Errors
+///
+/// Returns the setting refusal for the caller's Product and surface.
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the Run's settings unresolved.
+pub async fn open_run_settings(
+    product: Product,
+    settings: &Map<String, Value>,
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    context: &CallContext,
+) -> Result<RunSettings, CallError> {
+    let (opened, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(product),
+            project,
+            recipe: None,
+            settings: run_layer(settings, context)?,
+            origin: Some(RunOrigin::Settings),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+    Ok(opened)
+}
+
 /// The failure a command of the executable itself answers with for a
 /// refused setting, outside any Connection: no gateway relays it, so a
 /// setting the engine's Product lacks names the install that carries it.
@@ -2073,7 +2107,9 @@ pub async fn resume_run(
                 lifecycle: Lifecycle::Running,
                 needs,
             };
-            if let Some(driver) = context.driver(kind) {
+            if let Some(driver) =
+                prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?
+            {
                 identity.spawn(driver(*run.clone(), context.clone(), settings));
             }
             Ok(started)
@@ -2091,6 +2127,43 @@ pub async fn resume_run(
             needs,
         }),
     }
+}
+
+/// Prepare the newly activated Run before spawning its driver or re-admitting
+/// failed work. The calling program drives a Collie Run itself.
+///
+/// # Errors
+///
+/// A refused Group member update stops the Run for another resume.
+/// Activation has already taken the new epoch.
+///
+/// # Cancel safety
+///
+/// Call only from a non-cancellable opener or retry. A queued write or stop
+/// may finish after a dropped future, without starting the driver.
+pub async fn prepare_resumed_driver(
+    context: &CallContext,
+    run_id: &RunId,
+    kind: RunKind,
+    settings: &Resolved,
+) -> Result<Option<crate::Driver>, CallError> {
+    let driver = context.driver(kind);
+    if driver.is_none() {
+        return Ok(driver);
+    }
+    for hook in context.engine().group_membership_hooks().iter() {
+        if let Err(refusal) = hook.prepare_resume(run_id, settings).await {
+            if let Err(error) = context
+                .runs()
+                .stop(run_id.clone(), StopReason::Pause, None)
+                .await
+            {
+                tracing::error!(%run_id, %error, "could not stop a Run after resume preparation failed");
+            }
+            return Err(refusal);
+        }
+    }
+    Ok(driver)
 }
 
 async fn abort(params: RunAbortParams, context: CallContext) -> Result<RunReport, CallError> {

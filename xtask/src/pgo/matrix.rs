@@ -1216,7 +1216,7 @@ mod tests {
     #[test]
     fn pgo_identifies_the_same_host_as_the_competitive_report() {
         let report: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../goodfetch-bench/tests/fixtures/competitive-report.json"
+            "../../../test-support/fixtures/competitive-report.json"
         ))
         .unwrap();
         let host = &report["host"];

@@ -84,8 +84,8 @@ fn peaks(workspace: &Workspace, peaks: &[(&str, &str, u64)]) {
     workspace.write(&format!("{MEASURED}/peaks.jsonl"), lines.as_bytes());
 }
 
-/// A unified `goodfetch-bench` Layer 3 competitive report with Foxhound and
-/// Spider throughput plus Spider's peak memory by site page count.
+/// The Layer 3 figures with both tools' peaks so a test can distinguish
+/// Foxhound's comparison figure from its resident-memory check.
 fn spider_report(
     workspace: &Workspace,
     foxhound: (f64, u64),
@@ -105,20 +105,8 @@ fn spider_report(
     let report = json!({
         "schema_version": "goodfetch-bench.layer3.report.v1",
         "commit": "0123456789abcdef0123456789abcdef01234567",
-        "campaign": "targets-fixture",
-        "execution_class": "strict-exclusive",
-        "publishable": true,
-        "host": {},
-        "axes": [["peak", "matched"]],
-        "rate_card": {},
-        "views": [],
-        "standings": [],
         "targets_summary": {
             "cell": {
-                "family": "raw",
-                "compile_axis": "peak",
-                "guarantee_axis": "matched",
-                "network_profile": "none",
                 "site_pages": 1000,
                 "concurrency": 16,
             },
@@ -128,7 +116,6 @@ fn spider_report(
             "foxhound_peak_memory_bytes": { "status": "measured", "data": foxhound.1 },
             "spider_size_points": size_points,
         },
-        "total_trial_records": 10,
     });
     workspace.write(SPIDER, report.to_string().as_bytes());
 }

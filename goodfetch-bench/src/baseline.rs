@@ -1182,7 +1182,7 @@ pub fn render_innovation_brief(
         } else {
             0.0_f64
         };
-        let off_cpu_share = Metric::Missing(MissingReason::NotInstrumented);
+        let off_cpu_share = Metric::Missing(MissingReason::NotInstrumented {});
         rows.push(InnovationBottleneckRow {
             rank: 0,
             product: view.product.clone(),

@@ -1043,6 +1043,7 @@ mod t2_docker_sinks_tests {
                 proc_macro: false,
                 dependencies: BTreeSet::new(),
                 built_from: BTreeSet::new(),
+                build_dependencies: BTreeSet::new(),
                 runs: BTreeSet::new(),
                 reads: BTreeSet::new(),
                 benches: BTreeSet::new(),

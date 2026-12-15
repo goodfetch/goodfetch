@@ -92,7 +92,7 @@ impl MacOsWarmTrialTracker {
             delta_system_ns = delta_system_ns.saturating_add(end_s.saturating_sub(base_s));
         }
         let cpu = if self.latest_cpu.is_empty() {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         } else {
             Metric::Measured(CpuUsage {
                 user_seconds: delta_user_ns as f64 / 1_000_000_000.0,
@@ -102,12 +102,12 @@ impl MacOsWarmTrialTracker {
         let phys_footprint_bytes = if self.memory_samples > 0 {
             Metric::Measured(self.peak_footprint_bytes)
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         let ram_gb_seconds = if self.memory_samples > 0 {
             Metric::Measured(self.ram_gb_seconds)
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         ProcessTreeUsage {
             cpu,

@@ -50,16 +50,13 @@ impl Code<'_> {
 
 /// The two files by path: Collie's associated constants and Foxhound's
 /// free ones.
-pub(super) fn files(catalog: &Value) -> Result<[(String, Vec<u8>); 2]> {
+pub(super) fn files(catalog: &Value) -> Result<[(String, String); 2]> {
     let (collie, foxhound) = generate(catalog)?;
     Ok([
-        (
-            format!("{PROTOCOL_GENERATED}/error_codes.rs"),
-            collie.into_bytes(),
-        ),
+        (format!("{PROTOCOL_GENERATED}/error_codes.rs"), collie),
         (
             format!("{PROTOCOL_GENERATED}/foxhound_error_codes.rs"),
-            foxhound.into_bytes(),
+            foxhound,
         ),
     ])
 }

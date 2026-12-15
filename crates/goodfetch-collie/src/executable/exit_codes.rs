@@ -76,21 +76,6 @@ pub fn unanswered() -> u8 {
     ErrorGroup::Internal.exit_code()
 }
 
-/// The group of `error`: its numeric class's, or for a failure of the
-/// protocol itself, the one ADR 0079 gives it.
-pub fn group(error: &ErrorObject) -> ErrorGroup {
-    ErrorGroup::ALL
-        .into_iter()
-        .find(|group| group.json_rpc_class() == error.code)
-        .or_else(|| {
-            ProtocolFailure::ALL
-                .into_iter()
-                .find(|failure| failure.name() == error.data.code)
-                .map(ProtocolFailure::group)
-        })
-        .unwrap_or(ErrorGroup::Internal)
-}
-
 /// The failure a Run report's ending `error` raises, as a call that ends
 /// the Run fails with it: its Error code's, or `internal_error`'s class for
 /// a code this executable does not know.

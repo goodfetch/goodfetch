@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { toJsonObject, toJsonValue, toRawParams } from "../../shared/index.ts";
+import { toJsonObject, toJsonValue, toRawParams } from "../../../shared/index.ts";
 
 describe("shared adapter toJsonValue", () => {
   test("preserves exact JSON conversion output across nested values", () => {

@@ -14,17 +14,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import anyio
-import anyio.to_thread
+from goodfetch_collie_client._lifecycle import Opening
 from goodfetch_collie_client.generated.connection import COLLIE_ENGINE_PATH_VARIABLE
 from goodfetch_collie_client.testing import (
+    AsyncProductEngine,
+    ProductEngine,
     ReconciliationAnswer,
     TestEngineOptions,
     fake_error,
-    make_home,
-    parts_of,
-    reconcile_run_effect,
-    remove_home,
+    start_async_product,
+    start_product,
 )
 
 from goodfetch_collie._internal import enable_empty_replay_by_default
@@ -37,7 +36,9 @@ from goodfetch_collie.collie import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from typing import Self, Unpack
+    from typing import Unpack
+
+    from goodfetch_collie_client.testing import TestEngineParts
 
 __all__ = [
     "AsyncTestEngine",
@@ -51,7 +52,7 @@ __all__ = [
 ]
 
 
-class AsyncTestEngine:
+class AsyncTestEngine(AsyncProductEngine[AsyncCollie]):
     """A real Collie engine for a test, in the async API.
 
     An Attached engine in a temporary Goodfetch home, removed when it closes,
@@ -64,13 +65,9 @@ class AsyncTestEngine:
     closes it.
     """
 
-    __test__ = False
-    """Not a test class, though a test module imports it: pytest never collects it."""
-
     def __init__(self, connection: AsyncCollie, home: str) -> None:
         """Takes the open connection and the temporary home it removes on close."""
-        self._connection = connection
-        self._home = home
+        super().__init__(connection, home)
 
     @staticmethod
     def start(**options: Unpack[TestEngineOptions]) -> StartingTestEngine:
@@ -87,68 +84,14 @@ class AsyncTestEngine:
         """The connection to the engine, on which the code under test runs unchanged."""
         return self._connection
 
-    async def reconcile(
-        self, run_id: str, key: str, answer: ReconciliationAnswer
-    ) -> None:
-        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
-
-        Exists in the testing kit only (ADRs 0029 and 0106).
-        """
-        await anyio.to_thread.run_sync(
-            reconcile_run_effect,
-            self._home,
-            self._connection.engine.version,
-            run_id,
-            key,
-            answer,
-        )
-
-    async def close(self) -> None:
-        """Closes the connection, then removes the temporary Goodfetch home.
-
-        The home is removed even when closing the connection raises.
-        """
-        try:
-            await self._connection.close()
-        finally:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(remove_home, self._home)
-
-    async def __aenter__(self) -> Self:
-        """The test engine, for an `async with` block that closes it."""
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        """Closes the test engine."""
-        await self.close()
-
 
 class StartingTestEngine:
     """An `AsyncTestEngine` being started: await it, or open it with `async with`."""
 
     def __init__(self, options: TestEngineOptions) -> None:
         """Takes the options it starts the engine with, once awaited or entered."""
-        self._options = options
-        self._engine: AsyncTestEngine | None = None
 
-    def __await__(self) -> Generator[object, None, AsyncTestEngine]:
-        """Starts the test engine."""
-        return self._start().__await__()
-
-    async def __aenter__(self) -> AsyncTestEngine:
-        """Starts the test engine for an `async with` block."""
-        self._engine = await self._start()
-        return self._engine
-
-    async def __aexit__(self, *_: object) -> None:
-        """Closes the test engine the block started."""
-        if self._engine is not None:
-            await self._engine.close()
-
-    async def _start(self) -> AsyncTestEngine:
-        home = await anyio.to_thread.run_sync(make_home)
-        parts = parts_of(self._options, home, COLLIE_ENGINE_PATH_VARIABLE)
-        try:
+        async def connect(parts: TestEngineParts) -> AsyncCollie:
             connection = await AsyncCollie.connect(
                 env=parts.env,
                 engine="attached",
@@ -156,33 +99,44 @@ class StartingTestEngine:
                 project=parts.project,
             )
             enable_empty_replay_by_default(connection)
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(remove_home, home)
-            raise
-        return AsyncTestEngine(connection, home)
+            return connection
+
+        async def start() -> AsyncTestEngine:
+            connection, home = await start_async_product(
+                options, COLLIE_ENGINE_PATH_VARIABLE, connect
+            )
+            return AsyncTestEngine(connection, home)
+
+        self._opening = Opening(start)
+
+    def __await__(self) -> Generator[object, None, AsyncTestEngine]:
+        """Starts the test engine."""
+        return self._opening.__await__()
+
+    async def __aenter__(self) -> AsyncTestEngine:
+        """Starts the test engine for an `async with` block."""
+        return await self._opening.enter()
+
+    async def __aexit__(self, *_: object) -> None:
+        """Closes the test engine the block started."""
+        await self._opening.close()
 
 
-class TestEngine:
+class TestEngine(ProductEngine[Collie]):
     """A real Collie engine for a test, in the sync API, as `AsyncTestEngine` is.
 
     Opened by `start()`; `with` closes it.
     """
 
-    __test__ = False
-    """Not a test class, though a test module imports it: pytest never collects it."""
-
     def __init__(self, connection: Collie, home: str) -> None:
         """Takes the open connection and the temporary home it removes on close."""
-        self._connection = connection
-        self._home = home
+        super().__init__(connection, home)
 
     @staticmethod
     def start(**options: Unpack[TestEngineOptions]) -> TestEngine:
         """Starts a test engine with `options`, as `AsyncTestEngine.start()` does."""
-        home = make_home()
-        parts = parts_of(options, home, COLLIE_ENGINE_PATH_VARIABLE)
-        try:
+
+        def connect(parts: TestEngineParts) -> Collie:
             connection = Collie.connect(
                 env=parts.env,
                 engine="attached",
@@ -190,43 +144,12 @@ class TestEngine:
                 project=parts.project,
             )
             enable_empty_replay_by_default(connection)
-        except BaseException:
-            remove_home(home)
-            raise
+            return connection
+
+        connection, home = start_product(options, COLLIE_ENGINE_PATH_VARIABLE, connect)
         return TestEngine(connection, home)
 
     @property
     def connection(self) -> Collie:
         """The connection to the engine, on which the code under test runs unchanged."""
         return self._connection
-
-    def reconcile(self, run_id: str, key: str, answer: ReconciliationAnswer) -> None:
-        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
-
-        Exists in the testing kit only (ADRs 0029 and 0106).
-        """
-        reconcile_run_effect(
-            self._home,
-            self._connection.engine.version,
-            run_id,
-            key,
-            answer,
-        )
-
-    def close(self) -> None:
-        """Closes the connection, then removes the temporary Goodfetch home.
-
-        The home is removed even when closing the connection raises.
-        """
-        try:
-            self._connection.close()
-        finally:
-            remove_home(self._home)
-
-    def __enter__(self) -> Self:
-        """The test engine, for a `with` block that closes it."""
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        """Closes the test engine."""
-        self.close()

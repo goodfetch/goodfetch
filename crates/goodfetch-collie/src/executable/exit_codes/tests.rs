@@ -31,6 +31,79 @@ fn a_code_exits_with_its_own_row_else_its_groups(
     assert_eq!(of_error(code, group), exit);
 }
 
+/// ADR 0079 assigns the group by number even when the name suggests another group.
+#[rstest]
+#[case::method_not_found(-32601, "parse_error", ErrorGroup::Program, 3)]
+#[case::invalid_params(-32602, "future_failure", ErrorGroup::Program, 3)]
+#[case::parse_error(-32700, "invalid_params", ErrorGroup::Internal, 1)]
+#[case::invalid_request(-32600, "method_not_found", ErrorGroup::Internal, 1)]
+#[case::internal_error(-32603, "invalid_params", ErrorGroup::Internal, 1)]
+#[case::unknown_server_class(-32099, "invalid_params", ErrorGroup::Internal, 1)]
+#[case::unknown_number_and_name(-32999, "future_failure", ErrorGroup::Internal, 1)]
+#[case::program(-32001, "call_cancelled", ErrorGroup::Program, 3)]
+#[case::refused(-32002, "future_failure", ErrorGroup::Refused, 4)]
+#[case::page(-32003, "future_failure", ErrorGroup::Page, 5)]
+#[case::model(-32004, "future_failure", ErrorGroup::Model, 6)]
+#[case::deadline(-32005, "future_failure", ErrorGroup::DeadlineExceeded, 7)]
+#[case::unavailable(-32006, "invalid_params", ErrorGroup::Unavailable, 8)]
+#[case::internal(-32007, "future_failure", ErrorGroup::Internal, 1)]
+#[case::dedicated_exit(-32003, "protocol_version_unsupported", ErrorGroup::Page, 11)]
+fn command_failure_uses_the_numeric_class(
+    #[case] class: i32,
+    #[case] code: &str,
+    #[case] group: ErrorGroup,
+    #[case] exit: u8,
+) {
+    let wire = super::unknown(
+        code.to_owned(),
+        class,
+        "failed".to_owned(),
+        serde_json::Map::new(),
+    );
+    let failure = super::super::output::command_failed(wire, Some("run.finish")).error;
+
+    assert_eq!(failure.code, code);
+    assert_eq!(failure.group, group);
+    assert_eq!(of_error(&failure.code, failure.group), exit);
+}
+
+#[rstest]
+#[case::same_operation(Some("run.finish"), "run.finish")]
+#[case::nested_failure(Some("run.report"), "run.finish")]
+#[case::before_call(None, "run.finish")]
+fn command_json_keeps_one_authoritative_group_beside_error_details(
+    #[case] called: Option<&str>,
+    #[case] reported: &str,
+) {
+    use serde_json::json;
+
+    let mut wire: goodfetch_protocol::jsonrpc::ErrorObject = serde_json::from_value(json!({
+        "code": -32006,
+        "message": "failed",
+        "data": {
+            "code": "future_failure", "retryable": true, "group": "page", "fix": "retry",
+            "operation": reported, "message": "inner", "cause": {"message": "nested"}
+        }
+    }))
+    .unwrap();
+    // A Run report's details can also supply keys the wire decoder would consume.
+    wire.data.details.insert("code".to_owned(), json!("other"));
+    wire.data
+        .details
+        .insert("retryable".to_owned(), json!(false));
+    let failure = super::super::output::command_failed(wire, called);
+    let bytes = serde_json::to_vec(&failure).unwrap();
+    let parsed: goodfetch_protocol::cli::CommandFailed = serde_json::from_slice(&bytes).unwrap();
+
+    assert_eq!(parsed.error.group, ErrorGroup::Unavailable);
+    assert_eq!(parsed.error.code, "future_failure");
+    assert!(parsed.error.retryable);
+    assert_eq!(parsed.error.operation.as_deref(), called);
+    assert_eq!(parsed.error.message, "failed");
+    assert_eq!(parsed.error.details["cause"]["message"], "nested");
+    assert_eq!(parsed.error.details["fix"], "retry");
+}
+
 #[test]
 fn person_required_is_a_refusal_that_is_not_retryable() {
     let declared = MODULES
@@ -177,7 +250,7 @@ fn an_ending_error_fails_with_its_code(
     assert_eq!(
         (
             failure.data.code.as_str(),
-            super::group(&failure),
+            failure.group(),
             failure.data.retryable
         ),
         (code, group, retryable)
@@ -236,7 +309,7 @@ fn session_persistence_failed_projects_non_retryable_distinct_from_pre_input_ref
     .to_error_object();
 
     assert_eq!(
-        of_error(&wire.data.code, super::group(&wire)),
+        of_error(&wire.data.code, wire.group()),
         ErrorGroup::Unavailable.exit_code()
     );
     let projected = super::super::output::command_failed(wire, Some("page.mouse.click"));

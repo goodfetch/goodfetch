@@ -391,6 +391,162 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
     });
 }
 
+fn assert_tool_error_group(class: i32, code: &str, expected: &str) {
+    let wire = serde_json::from_value(json!({
+        "code": class,
+        "message": "failed",
+        "data": { "code": code, "retryable": true, "fix": "retry" }
+    }))
+    .unwrap();
+
+    let result = crate::projection::error_tool_result(&wire, Some("run.finish"));
+
+    assert_eq!(result.is_error, Some(true));
+    let error = result.structured_content.unwrap();
+    assert_eq!(error["group"], expected);
+    assert_eq!(error["code"], code);
+    assert_eq!(error["retryable"], true);
+    assert_eq!(error["fix"], "retry");
+}
+
+#[test]
+fn a_tool_reports_an_unknown_method_as_program_despite_a_conflicting_name() {
+    assert_tool_error_group(-32601, "parse_error", "program");
+}
+
+#[test]
+fn a_tool_reports_invalid_params_as_program_even_with_a_new_name() {
+    assert_tool_error_group(-32602, "future_failure", "program");
+}
+
+#[test]
+fn a_tool_reports_parse_failure_as_internal_despite_a_conflicting_name() {
+    assert_tool_error_group(-32700, "invalid_params", "internal");
+}
+
+#[test]
+fn a_tool_reports_an_invalid_request_as_internal_despite_a_conflicting_name() {
+    assert_tool_error_group(-32600, "method_not_found", "internal");
+}
+
+#[test]
+fn a_tool_reports_internal_error_despite_a_conflicting_name() {
+    assert_tool_error_group(-32603, "invalid_params", "internal");
+}
+
+#[test]
+fn a_tool_preserves_a_new_code_in_its_numeric_group() {
+    assert_tool_error_group(-32003, "future_failure", "page");
+}
+
+#[test]
+fn a_tool_keeps_the_model_group_for_a_new_code() {
+    assert_tool_error_group(-32004, "future_failure", "model");
+}
+
+#[test]
+fn a_tool_keeps_the_deadline_group_for_a_new_code() {
+    assert_tool_error_group(-32005, "future_failure", "deadline_exceeded");
+}
+
+#[test]
+fn a_tool_keeps_the_internal_group_despite_a_conflicting_name() {
+    assert_tool_error_group(-32007, "invalid_params", "internal");
+}
+
+#[test]
+fn a_tool_reports_an_unknown_numeric_class_as_internal_even_with_a_known_name() {
+    assert_tool_error_group(-32099, "method_not_found", "internal");
+}
+
+#[test]
+fn a_tool_does_not_replace_its_group_with_a_conflicting_detail() {
+    let wire = serde_json::from_value(json!({
+        "code": -32006,
+        "message": "failed",
+        "data": {
+            "code": "future_failure", "retryable": true, "group": "page", "fix": "retry",
+            "message": "inner", "operation": "other.call"
+        }
+    }))
+    .unwrap();
+
+    let result = crate::projection::error_tool_result(&wire, Some("run.finish"));
+
+    let error = result.structured_content.unwrap();
+    assert_eq!(error["group"], "unavailable");
+    assert_eq!(error["message"], "failed");
+    assert_eq!(error["operation"], "run.finish");
+    assert_eq!(error["fix"], "retry");
+    let text = &result.content[0].as_text().unwrap().text;
+    let rendered: Value = serde_json::from_str(text.strip_prefix("retry\n").unwrap()).unwrap();
+    assert_eq!(rendered, error);
+    assert_eq!(wire.data.details["operation"], "other.call");
+}
+
+/// Covers: `story:11-229`
+#[test]
+fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
+    use goodfetch_protocol::jsonrpc::TraceContext;
+    use tokio_util::sync::CancellationToken;
+
+    test_runtime().block_on(async {
+        let (client, engine) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let receive = async {
+            let (r, mut w) = tokio::io::split(engine);
+            let mut lines = BufReader::new(r).lines();
+            let Message::Request(hello) = read_message(&mut lines).await else {
+                panic!("expected hello");
+            };
+            write_line(&mut w, &hello_ok(&hello.id)).await;
+            let request = read_tool_request(&mut lines).await;
+            assert_eq!(request.method, "run.finish");
+
+            cancel.cancel();
+
+            let Message::Notification(notification) = read_message(&mut lines).await else {
+                panic!("expected cancellation");
+            };
+            assert_eq!(notification.method, "$/cancel");
+            assert_eq!(notification.params.unwrap()["id"], json!(request.id));
+        };
+        let call = async {
+            let config = EngineLinkConfig {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.1.0").unwrap(),
+                token: None,
+                live_view_base_url: None,
+            };
+            let (link, _) = EngineLink::connect(client, config).await.unwrap();
+            let mut args = Map::new();
+            args.insert("run_id".to_owned(), json!("run_slow"));
+            let reply = link
+                .call(
+                    "run.finish",
+                    args,
+                    TraceContext::default(),
+                    None,
+                    cancel.clone(),
+                )
+                .await;
+            link.close().await;
+            reply.unwrap_err()
+        };
+
+        let ((), error) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(receive, call)
+        })
+        .await
+        .expect("client cancellation completes without an engine reply");
+
+        assert_eq!(error.code, -32006);
+        assert_eq!(error.data.code, "call_cancelled");
+        assert!(!error.data.retryable);
+        assert_eq!(Value::Object(error.data.details), json!({ "by": "client" }));
+    });
+}
+
 /// Covers: `story:11-229`
 #[test]
 fn cancellation_sends_dollar_cancel_to_engine() {

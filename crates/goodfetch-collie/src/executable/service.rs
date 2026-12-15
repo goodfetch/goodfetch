@@ -15,9 +15,10 @@
 //! foreground Daemon take, and the HTTP listener's token (spec #608); an
 //! installed service's Daemon and a running foreground Daemon stop with it,
 //! so the old persistent token stops working at once, and any other Daemon
-//! refuses the old tokens from its next start. `daemon http-listener-token` prints
-//! the HTTP listener's token on stdout, the one command that prints a
-//! credential, and logs nothing of it.
+//! refuses the old tokens from its next start. A stop that fails then fails
+//! the command with the tokens already replaced, which its `fix` says.
+//! `daemon http-listener-token` prints the HTTP listener's token on stdout,
+//! the one command that prints a credential, and logs nothing of it.
 #![expect(
     clippy::disallowed_methods,
     reason = "the CLI writes the service's files and runs its service manager before and outside any async worker (ADR 0060)"
@@ -38,8 +39,11 @@ use goodfetch_protocol::daemon::{
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 
-use super::daemon::{Failure, Machine};
+use super::daemon::{Failure, Machine, Stop, runtime};
 use super::output::{self, Human};
+
+#[cfg(test)]
+mod tests;
 
 fn unavailable(what: &str) -> impl Fn(std::io::Error) -> Failure + '_ {
     move |error| Failure::Unavailable(format!("{what}: {error}"))
@@ -92,9 +96,14 @@ pub(super) fn uninstall(machine: &Machine<'_>, json: bool, human: &Human) -> Exi
     }
 }
 
-/// `daemon rotate-token`.
-pub(super) fn rotate_token(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCode {
-    match rotated(machine) {
+/// Prints the outcome of `daemon rotate-token`.
+pub(super) fn report_rotation(
+    machine: &Machine<'_>,
+    rotation: Result<TokenRotated, Failure>,
+    json: bool,
+    human: &Human,
+) -> ExitCode {
+    match rotation {
         Ok(rotated) => {
             if json {
                 output::json(&rotated);
@@ -146,7 +155,7 @@ fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonSt
     let earlier = files
         .service()
         .map_err(unavailable("the installed service's record cannot be read"))?;
-    let stopped = machine.stop()?;
+    let stopped = machine.stop(Stop::request(&runtime()))?;
     if let Some(earlier) = &earlier {
         remove(machine, earlier, true)?;
     }
@@ -212,14 +221,16 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
     else {
         return Ok(DaemonUninstallOutput { removed: None });
     };
-    machine.stop()?;
+    machine.stop(Stop::request(&runtime()))?;
     remove(machine, &service, false)?;
     Ok(DaemonUninstallOutput {
         removed: Some(service),
     })
 }
 
-fn rotated(machine: &Machine<'_>) -> Result<TokenRotated, Failure> {
+/// Replaces both tokens, then stops the Daemons that still take the old
+/// ones, including the service's Daemon when it takes the old tokens.
+pub(super) fn rotate_token(machine: &Machine<'_>, stop: Stop<'_>) -> Result<TokenRotated, Failure> {
     let files = machine.files();
     let activated = files
         .service()
@@ -242,7 +253,14 @@ fn rotated(machine: &Machine<'_>) -> Result<TokenRotated, Failure> {
         .map_err(unavailable("the HTTP listener's token cannot be replaced"))?;
     let rotated_at = machine.now();
     if let Some(mut foreground) = foreground {
-        let _: DaemonStopping = foreground.call("daemon.stop", &serde_json::json!({}))?;
+        let _: DaemonStopping = foreground
+            .call("daemon.stop", &serde_json::json!({}))
+            .map_err(|failure| {
+                after_rotation(
+                    failure,
+                    "Stop the foreground Daemon where it runs, and run `daemon stop` if a service is installed or the HTTP listener is on: the next Daemon takes the new tokens.",
+                )
+            })?;
         foreground.close();
     }
     let http_listener_enabled = machine
@@ -252,10 +270,27 @@ fn rotated(machine: &Machine<'_>) -> Result<TokenRotated, Failure> {
     if activated || http_listener_enabled {
         // Connections that opened with the old token close with their
         // Daemon; the next connection starts one that takes the new token.
-        machine.stop()?;
+        machine.stop(stop).map_err(|failure| {
+            after_rotation(
+                failure,
+                "Let its Runs finish saving their Checkpoints, then check `daemon status`. Run `daemon stop` only if the old Daemon is still running. The next Daemon takes the new tokens.",
+            )
+        })?;
     }
     Ok(TokenRotated {
         rotated_at: SystemTime::from(rotated_at),
+    })
+}
+
+/// The failure of a stop that follows the rotation: running the command
+/// again would replace the tokens a second time, so its `fix` says that they
+/// are replaced, then `finish`, what is left to do. A Daemon that refuses
+/// this Client keeps its own `fix`, since `daemon stop` would be refused too.
+fn after_rotation(failure: Failure, finish: &str) -> Failure {
+    let refused = matches!(failure, Failure::DaemonRefused(_));
+    failure.with_fix(|fix| {
+        let finish = if refused { fix } else { finish };
+        format!("The tokens are already replaced: do not run `daemon rotate-token` again. {finish}")
     })
 }
 

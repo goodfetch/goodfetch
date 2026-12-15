@@ -76,6 +76,10 @@ impl HostLockManager {
     /// failing closed with [`HostError::HostLockHeld`] if another benchmark,
     /// build, gate, or agent already holds it.
     ///
+    /// Only the returned guard grants the host. A gate's environment marker,
+    /// such as `GOODFETCH_QUIET_SHARE_LOCK_HELD`, reaches every process the
+    /// gate starts, so two of them may carry it at once: it is never read.
+    ///
     /// # Errors
     ///
     /// Returns [`HostError::HostLockHeld`] on contention or [`HostError::Io`] on
@@ -194,7 +198,11 @@ fn read_holder_info(holder_path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::lock::HostLockManager;
+    use std::path::PathBuf;
+
+    use goodfetch_test_support::{TestEnv, run_host_test};
+
+    use crate::lock::{HostLockManager, QUIET_SHARE_LOCK_ENV};
     use crate::types::HostError;
 
     #[test]
@@ -260,6 +268,54 @@ mod tests {
         assert_eq!(
             resolve_default_lock_path(None, None, fallback),
             fallback.join(DEFAULT_LOCK_FILE)
+        );
+    }
+
+    /// Hands [`competing_benchmark`] the lock its parent holds.
+    const PARENT_LOCK: &str = "GOODFETCH_TEST_PARENT_LOCK";
+
+    #[test]
+    fn inherited_gate_marker_does_not_grant_the_benchmark_lock() {
+        let env = TestEnv::new();
+        let dir = tempfile::tempdir().expect("isolated lock directory");
+        let lock = HostLockManager::lock_path_in(dir.path());
+        let _guard = HostLockManager::acquire(&lock, "outer-gate").expect("outer lock");
+
+        let competing = run_host_test(
+            &env,
+            "lock::tests::competing_benchmark",
+            &[
+                (PARENT_LOCK, lock.as_os_str()),
+                (QUIET_SHARE_LOCK_ENV, lock.as_os_str()),
+                ("GOODFETCH_QUIET_SHARE_LOCK_HELD", "1".as_ref()),
+            ],
+        )
+        .expect("run a second process under the gate marker");
+
+        assert_eq!(
+            (competing.status.success(), competing.stdout.as_str()),
+            (true, ""),
+            "the second process must report contention: {}",
+            competing.stderr
+        );
+    }
+
+    /// A second benchmark process that inherits its gate's environment.
+    #[test]
+    #[ignore = "run as a child by lock::tests::inherited_gate_marker_does_not_grant_the_benchmark_lock"]
+    fn competing_benchmark() {
+        let held = PathBuf::from(std::env::var_os(PARENT_LOCK).expect("run by its parent"));
+
+        let refused =
+            HostLockManager::acquire(&HostLockManager::default_lock_path(), "competing-benchmark");
+
+        assert!(
+            matches!(
+                &refused,
+                Err(HostError::HostLockHeld { lock_path, holder })
+                    if *lock_path == held && holder.contains("owner=outer-gate")
+            ),
+            "{refused:?}"
         );
     }
 }

@@ -98,7 +98,7 @@ runs:
         echo "GOODFETCH_RUNTIME_SET=$SET" >>"$GITHUB_ENV"
 
     - name: Install just, cargo-nextest, cargo-insta and uv
-      uses: taiki-e/install-action@861a07ce7084f55488e375df125cdc99bba60eb7 # v2.87.23
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just@1.46.0,cargo-nextest@0.9.152,cargo-insta@1.49.0,uv@0.9.28
 

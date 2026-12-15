@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use goodfetch_protocol::catalog::Reach;
+use goodfetch_protocol::catalog::{Reach, Stability};
 use serde::Deserialize;
 
 use crate::check::Finding;
@@ -116,13 +116,13 @@ struct Setting {
 struct Operation {
     name: String,
     #[serde(default)]
-    reach: Option<String>,
+    reach: Option<Reach>,
     /// Its doc text, which each member serving it carries.
     #[serde(default)]
     description: String,
     /// `experimental` or `stable`.
     #[serde(default)]
-    stability: Option<String>,
+    stability: Option<Stability>,
     /// Its deprecation, `null` when it is not deprecated.
     #[serde(default)]
     deprecated: Option<serde_json::Value>,
@@ -130,7 +130,7 @@ struct Operation {
 
 impl Operation {
     fn person_only(&self) -> bool {
-        self.reach.as_deref() == Some(Reach::PersonOnly.as_str())
+        self.reach == Some(Reach::PersonOnly)
     }
 }
 
@@ -294,10 +294,10 @@ fn generated_name(language: Language, words: &str) -> Option<String> {
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let catalog = catalog(root)?;
-    let reach: BTreeMap<&str, Option<&str>> = catalog
+    let reach: BTreeMap<&str, Option<Reach>> = catalog
         .operations
         .iter()
-        .map(|operation| (operation.name.as_str(), operation.reach.as_deref()))
+        .map(|operation| (operation.name.as_str(), operation.reach))
         .collect();
     let generated = codegen::handle_members(root)?;
     let mut listed = Vec::new();
@@ -319,7 +319,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
 /// each receiver's entries.
 fn check_entries(
     manifest: &Listed,
-    reach: &BTreeMap<&str, Option<&str>>,
+    reach: &BTreeMap<&str, Option<Reach>>,
     generated: &[codegen::HandleMember],
     findings: &mut Vec<Finding>,
 ) {
@@ -371,7 +371,7 @@ fn check_entries(
                     subject.clone(),
                     format!("`{entry}` is no operation of the catalog"),
                 )),
-                Some(Some(reach)) if *reach == Reach::PersonOnly.as_str() => {
+                Some(Some(Reach::PersonOnly)) => {
                     findings.push(Finding::new(
                         "person-only",
                         subject.clone(),

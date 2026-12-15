@@ -16,7 +16,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use goodfetch_engine::secret_endpoint::{EndpointFailure, SecretProviderEndpoint};
+use goodfetch_engine::http_client::WholeFailure;
+use goodfetch_engine::secret_endpoint::SecretProviderEndpoint;
 use goodfetch_engine::secrets::{
     ConfigProblem, PartyText, ProviderFailure, ProviderInputs, Resolving, SecretProvider,
 };
@@ -181,25 +182,20 @@ pub(crate) fn field_of(body: &[u8], field: &str) -> Result<SecretString, Provide
 }
 
 /// What a request that reached no answer means.
-fn unreached(failure: EndpointFailure, server: &Url) -> ProviderFailure {
-    let refused = |fix: String| ProviderFailure::Refused { fix };
+fn unreached(failure: WholeFailure, server: &Url) -> ProviderFailure {
     match failure {
-        EndpointFailure::Refused(refused_by) => refused(format!(
-            "The Vault server at `{server}` is refused by the egress policy: {refused_by}"
-        )),
-        EndpointFailure::CertificateInvalid(invalid) => refused(format!(
-            "The Vault server at `{server}` presented a certificate that failed verification ({invalid}); list the authority that signed it under `tls.trusted_cas` for its host. `tls.accept_invalid_certs` makes no exception for a Secret provider."
-        )),
-        EndpointFailure::ClientCertificate(failure) => refused(format!(
-            "The Vault server at `{server}` was not reached because its client certificate cannot be presented ({failure}); fix its entry under `tls.client_certificates`."
-        )),
-        EndpointFailure::Network => refused(format!(
-            "The Vault server at `{server}` did not answer; check `{}` and the network, then try again.",
-            SECRET_PROVIDERS_VAULT_ADDRESS.name
-        )),
-        failure @ EndpointFailure::TooLong => {
+        WholeFailure::Refused(_)
+        | WholeFailure::CertificateInvalid(_)
+        | WholeFailure::ClientCertificate(_)
+        | WholeFailure::Network => crate::endpoint::unreached(
+            failure,
+            "The Vault server",
+            server,
+            SECRET_PROVIDERS_VAULT_ADDRESS.name,
+        ),
+        WholeFailure::TooLong { .. } => {
             tracing::warn!(provider = "vault", "the Secret provider's endpoint failed");
-            ProviderFailure::Unrecognized(PartyText::new(failure.to_string()))
+            crate::endpoint::oversized_reply()
         }
     }
 }

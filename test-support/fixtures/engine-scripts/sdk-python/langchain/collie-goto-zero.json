@@ -1,0 +1,62 @@
+{
+  "description": "Collie LangChain calls page.goto with a zero timeout and sees its rejected argument.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "page-1",
+          "url": "https://shop.test/missing",
+          "timeout": 0,
+          "_meta": { "raw": true, "form": "tool" }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "invalid timeout",
+          "data": {
+            "code": "setting_invalid",
+            "retryable": false,
+            "key": "timeout.navigation",
+            "layer": "run",
+            "reason": "below the minimum",
+            "limit": {
+              "key": "timeout.navigation",
+              "layer": "run",
+              "origin": "argument",
+              "value": 0
+            },
+            "operation": "page.goto",
+            "fix": "Give at least 1 ms, or timeout: null for no timeout."
+          }
+        }
+      }
+    }
+  ]
+}

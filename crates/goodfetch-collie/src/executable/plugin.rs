@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use goodfetch_engine::run::local_settings_error;
-use goodfetch_engine::settings::{SettingsError, find_project, project_settings};
+use goodfetch_engine::settings::{find_project, project_settings};
 use goodfetch_engine::{CallError, Dependencies, Engine};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::add::{PLUGIN_ADD, PluginAddParams, PluginAdded, PluginApproval};
@@ -217,6 +217,8 @@ pub(super) fn run(
     suites: PluginSuites,
     human: &Human,
 ) -> ExitCode {
+    let warn = |text: &str| human.warning(text);
+    let reach = |flags: EngineFlags| EngineChoice::passing(flags.choice(), machine, &warn);
     match command {
         PluginCommand::Generated(joining) => {
             joining.call().run(engine, dependencies, machine, human)
@@ -244,11 +246,7 @@ pub(super) fn run(
             reference,
             json,
             engine: flags,
-        }) => {
-            let warn = |text: &str| human.warning(text);
-            let reach = EngineChoice::passing(flags.choice(), machine, &warn);
-            add(engine, dependencies, &reach, reference, json, human)
-        }
+        }) => add(engine, dependencies, &reach(flags), reference, json, human),
         PluginCommand::Own(OwnPluginCommand::Index {
             command:
                 PluginIndexCommand::Import {
@@ -256,29 +254,17 @@ pub(super) fn run(
                     json,
                     engine: flags,
                 },
-        }) => {
-            let warn = |text: &str| human.warning(text);
-            let reach = EngineChoice::passing(flags.choice(), machine, &warn);
-            index_import(engine, dependencies, &reach, &file, json, human)
-        }
+        }) => index_import(engine, dependencies, &reach(flags), &file, json, human),
         PluginCommand::Own(OwnPluginCommand::Remove {
             name,
             json,
             engine: flags,
-        }) => {
-            let warn = |text: &str| human.warning(text);
-            let reach = EngineChoice::passing(flags.choice(), machine, &warn);
-            remove(engine, dependencies, &reach, name, json, human)
-        }
+        }) => remove(engine, dependencies, &reach(flags), name, json, human),
         PluginCommand::Own(OwnPluginCommand::Update {
             reference,
             json,
             engine: flags,
-        }) => {
-            let warn = |text: &str| human.warning(text);
-            let reach = EngineChoice::passing(flags.choice(), machine, &warn);
-            update(engine, dependencies, &reach, reference, json, human)
-        }
+        }) => update(engine, dependencies, &reach(flags), reference, json, human),
         PluginCommand::Own(OwnPluginCommand::Setup {
             helper,
             attestation,
@@ -286,24 +272,20 @@ pub(super) fn run(
             profile_attestation,
             json,
             engine: flags,
-        }) => {
-            let warn = |text: &str| human.warning(text);
-            let reach = EngineChoice::passing(flags.choice(), machine, &warn);
-            setup(
-                engine,
-                dependencies,
-                &reach,
-                &PluginSetupParams {
-                    component: None,
-                    helper: helper.display().to_string(),
-                    attestation: attestation.display().to_string(),
-                    profile: profile.map(|path| path.display().to_string()),
-                    profile_attestation: profile_attestation.map(|path| path.display().to_string()),
-                },
-                json,
-                human,
-            )
-        }
+        }) => setup(
+            engine,
+            dependencies,
+            &reach(flags),
+            &PluginSetupParams {
+                component: None,
+                helper: helper.display().to_string(),
+                attestation: attestation.display().to_string(),
+                profile: profile.map(|path| path.display().to_string()),
+                profile_attestation: profile_attestation.map(|path| path.display().to_string()),
+            },
+            json,
+            human,
+        ),
     }
 }
 
@@ -412,23 +394,9 @@ fn update(
     json: bool,
     human: &Human,
 ) -> ExitCode {
-    if let Err(exit) = UPDATE.person_present(json, human) {
-        return exit;
-    }
-    let Ok(folder) = std::env::current_dir() else {
-        tracing::error!("the working folder cannot be read");
-        return ExitCode::FAILURE;
-    };
-    let project = match project(&folder) {
+    let project = match project(&UPDATE, json, engine, human) {
         Ok(project) => project,
-        Err(error) => {
-            return output::fail(
-                local_settings_error(&error, engine.identity()).to_error_object(),
-                None,
-                false,
-                human,
-            );
-        }
+        Err(exit) => return exit,
     };
     let mut params = PluginUpdateParams {
         reference,
@@ -594,23 +562,9 @@ fn remove(
     json: bool,
     human: &Human,
 ) -> ExitCode {
-    if let Err(exit) = REMOVE.person_present(json, human) {
-        return exit;
-    }
-    let Ok(folder) = std::env::current_dir() else {
-        tracing::error!("the working folder cannot be read");
-        return ExitCode::FAILURE;
-    };
-    let project = match project(&folder) {
+    let project = match project(&REMOVE, json, engine, human) {
         Ok(project) => project,
-        Err(error) => {
-            return output::fail(
-                local_settings_error(&error, engine.identity()).to_error_object(),
-                None,
-                false,
-                human,
-            );
-        }
+        Err(exit) => return exit,
     };
     let question = format!(
         "Remove the Plugin {name} from the Plugin store, its lockfile entry and its approvals?"
@@ -760,23 +714,9 @@ fn add(
     json: bool,
     human: &Human,
 ) -> ExitCode {
-    if let Err(exit) = ADD.person_present(json, human) {
-        return exit;
-    }
-    let Ok(folder) = std::env::current_dir() else {
-        tracing::error!("the working folder cannot be read");
-        return ExitCode::FAILURE;
-    };
-    let project = match project(&folder) {
+    let project = match project(&ADD, json, engine, human) {
         Ok(project) => project,
-        Err(error) => {
-            return output::fail(
-                local_settings_error(&error, engine.identity()).to_error_object(),
-                None,
-                false,
-                human,
-            );
-        }
+        Err(exit) => return exit,
     };
     let yes = match ADD.ask(
         &question(&reference, project.as_ref()),
@@ -966,13 +906,37 @@ fn joined<S: AsRef<str>>(items: &[S]) -> String {
     }
 }
 
-/// The project configuration found from `folder` upward, none outside a
-/// project.
-fn project(folder: &Path) -> Result<Option<ProjectSettings>, SettingsError> {
-    let Some(path) = find_project(folder) else {
+/// The project configuration found from the working folder upward, none
+/// outside a project, read only once a person is there to answer `prompt`.
+///
+/// # Errors
+///
+/// The command's exit code, once its failure is printed: `person_required`
+/// when no person answers, which a project that cannot be read never hides,
+/// then that project's own error.
+fn project(
+    prompt: &Prompt,
+    json: bool,
+    engine: &Engine,
+    human: &Human,
+) -> Result<Option<ProjectSettings>, ExitCode> {
+    prompt.person_present(json, human)?;
+    let Ok(folder) = std::env::current_dir() else {
+        tracing::error!("the working folder cannot be read");
+        return Err(ExitCode::FAILURE);
+    };
+    let Some(path) = find_project(&folder) else {
         return Ok(None);
     };
-    Ok(project_settings(&path)?.map(|settings| ProjectSettings {
+    let settings = project_settings(&path).map_err(|error| {
+        output::fail(
+            local_settings_error(&error, engine.identity()).to_error_object(),
+            None,
+            false,
+            human,
+        )
+    })?;
+    Ok(settings.map(|settings| ProjectSettings {
         settings,
         path: path.display().to_string(),
     }))

@@ -55,8 +55,9 @@ impl CallBounds {
 
     /// The `connection_overloaded` a new call is refused with when the
     /// Connection already holds `pending` calls waiting for their answer.
-    pub(crate) fn refuses_pending(self, pending: usize) -> Option<Error> {
-        (pending >= self.max_pending_calls).then(|| {
+    /// Build its message and serialize its details after unlocking.
+    pub(crate) fn refuses_pending(self, pending: usize) -> Option<impl FnOnce() -> Error> {
+        (pending >= self.max_pending_calls).then_some(move || {
             overloaded(
                 &format!(
                     "the Connection already holds {pending} calls waiting for their answer, sent or queued, its bound, so this call was not sent"
@@ -74,8 +75,12 @@ impl CallBounds {
     /// The `connection_overloaded` a new call of `length` bytes is refused
     /// with when the Connection already holds `waiting` bytes not yet
     /// written; one is always taken while nothing waits.
-    pub(crate) fn refuses_bytes(self, waiting: usize, length: usize) -> Option<Error> {
-        (waiting > 0 && waiting.saturating_add(length) > self.max_queued_write_bytes).then(|| {
+    pub(crate) fn refuses_bytes(
+        self,
+        waiting: usize,
+        length: usize,
+    ) -> Option<impl FnOnce() -> Error> {
+        (waiting > 0 && waiting.saturating_add(length) > self.max_queued_write_bytes).then_some(move || {
             overloaded(
                 &format!(
                     "the Connection already holds {waiting} bytes waiting to be written to the engine, and this call's {length} would pass its bound of {}, so it was not sent",

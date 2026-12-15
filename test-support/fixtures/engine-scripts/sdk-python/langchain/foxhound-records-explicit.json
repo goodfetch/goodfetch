@@ -1,0 +1,60 @@
+{
+  "description": "Foxhound LangChain reads the remaining Record with an explicit ceiling and a Wall filter.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "read-run",
+          "dataset": "catalog",
+          "after": 1,
+          "through": 2,
+          "wall": false
+        }
+      }
+    },
+    { "expect": { "method": "$/credit", "params": { "id": 1, "credits": 16 } } },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 1,
+            "record": {
+              "number": 2,
+              "value": { "sku": "SKU-2" },
+              "request_id": "req-2",
+              "url": "https://shop.test/item/2",
+              "committed_at": "2026-03-04T05:06:07.123Z",
+              "provenance": { "request_id": "req-2" }
+            }
+          }
+        }
+      }
+    },
+    { "reply": { "result": { "count": 1, "last": 2 } } }
+  ]
+}

@@ -15,6 +15,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_test_client::{Attached, Hello, HomeLayout};
 use goodfetch_test_support::{CliOutput, ProvingGround, TestEnv, cli, pty};
+use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -510,4 +511,54 @@ fn run_erase_cli_prompt_applies_at_terminal_and_refuses_non_person_calls() {
         "{}",
         erased.stripped()
     );
+}
+
+/// An empty answer is no: `dataset erase` and `run erase` each warn of what
+/// erasing deletes, say nothing was erased in their own words and exit `0`,
+/// before any engine call, so a run that does not exist is never looked up.
+///
+/// Covers: `exit:success`
+#[rstest]
+/// Covers: `command:dataset.erase`
+#[case::dataset(
+    &["dataset", "erase", "--run-id", "missing", "--dataset", "pages"],
+    "Erase the Dataset `pages` of the run `missing`? [y/N]",
+    "every committed and rejected Record of the Dataset",
+    "The Dataset was not erased."
+)]
+/// Covers: `command:run.erase`
+#[case::run(
+    &["run", "erase", "missing", "--key", "email"],
+    "Erase matching data from the run `missing`? [y/N]",
+    "every matching Record",
+    "Nothing was erased from the run."
+)]
+fn an_empty_answer_declines_erasing_without_looking_up_the_run(
+    #[case] arguments: &[&str],
+    #[case] question: &str,
+    #[case] warning: &str,
+    #[case] declined: &str,
+) {
+    let env = TestEnv::new();
+
+    let mut erase = pty(&env, FOXHOUND).args(arguments).spawn().unwrap();
+    erase.expect(question).unwrap();
+    erase.send_line("").unwrap();
+    let output = erase.finish().unwrap();
+
+    let shown = output.stripped();
+    assert_eq!(
+        (
+            output.exit,
+            shown.contains(warning),
+            shown.contains(declined),
+        ),
+        (Some(0), true, true),
+        "{shown}"
+    );
+    let dispatched = env
+        .exercise_lines()
+        .into_iter()
+        .find(|line| line["target"] == goodfetch_test_support::DISPATCH_TARGET);
+    assert_eq!(dispatched, None, "{shown}");
 }

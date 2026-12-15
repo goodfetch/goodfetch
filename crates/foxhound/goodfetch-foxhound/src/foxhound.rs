@@ -624,41 +624,32 @@ pub(crate) fn register_handler_kinds(connection: &ClientConnection) {
         SINK_KIND, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH, SINK_PLUGIN_PROBE, SINK_UNAVAILABLE,
         SinkUnavailableDetails,
     };
-    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
-    use serde_json::{Map, Value};
+    use goodfetch_protocol::jsonrpc::ErrorObject;
 
     fn fetch_unavailable(handler: &str) -> ErrorObject {
-        let details: Map<String, Value> = serde_json::to_value(FetchBackendUnavailableDetails {
+        let details = serde_json::to_value(FetchBackendUnavailableDetails {
             backend: handler.to_owned(),
         })
         .and_then(serde_json::from_value)
         .expect("invariant: fetch_backend_unavailable details serialize as an object");
-        ErrorObject {
-            code: FETCH_BACKEND_UNAVAILABLE.group.json_rpc_class(),
-            message: format!("SDK Fetch backend handler `{handler}` left its call unanswered"),
-            data: ErrorData {
-                code: FETCH_BACKEND_UNAVAILABLE.name.to_owned(),
-                retryable: FETCH_BACKEND_UNAVAILABLE.retryable,
-                details,
-            },
-        }
+        ErrorObject::from_definition(
+            &FETCH_BACKEND_UNAVAILABLE,
+            format!("SDK Fetch backend handler `{handler}` left its call unanswered"),
+            details,
+        )
     }
 
     fn sink_unavailable(handler: &str) -> ErrorObject {
-        let details: Map<String, Value> = serde_json::to_value(SinkUnavailableDetails {
+        let details = serde_json::to_value(SinkUnavailableDetails {
             sink: handler.to_owned(),
         })
         .and_then(serde_json::from_value)
         .expect("invariant: sink_unavailable details serialize as an object");
-        ErrorObject {
-            code: SINK_UNAVAILABLE.group.json_rpc_class(),
-            message: format!("SDK Sink handler `{handler}` left its call unanswered"),
-            data: ErrorData {
-                code: SINK_UNAVAILABLE.name.to_owned(),
-                retryable: SINK_UNAVAILABLE.retryable,
-                details,
-            },
-        }
+        ErrorObject::from_definition(
+            &SINK_UNAVAILABLE,
+            format!("SDK Sink handler `{handler}` left its call unanswered"),
+            details,
+        )
     }
 
     connection.register_handler_kind(FETCH_KIND.as_str(), &[FETCH_REQUEST], fetch_unavailable);

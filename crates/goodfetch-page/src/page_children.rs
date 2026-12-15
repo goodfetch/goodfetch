@@ -93,6 +93,9 @@ async fn following(cdp: CdpPage, page: Told, handlers: Arc<[OnChild]>, token: Ca
     let mut told = SelectAll::new();
     told.push(page);
     // A frame's own children, which its preparation starts following.
+    // Unbounded, yet each preparation sends at most one, and this loop, which
+    // alone runs those in `attaching`, empties it each turn: it never holds
+    // more than `attaching` did.
     let (frames, mut new_frames) = mpsc::unbounded_channel();
     let mut attaching = FuturesUnordered::new();
     let mut attached: HashMap<TargetSession, CancellationToken> = HashMap::new();

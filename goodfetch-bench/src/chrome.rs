@@ -76,9 +76,7 @@ pub fn resolve_canonical_chrome(
     browsers_path: Option<&Path>,
     chrome_bin_env: Option<&Path>,
 ) -> Result<CanonicalChrome, String> {
-    let env_browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let env_browsers_path = ambient_browsers_path();
     let effective_browsers = browsers_path.or(env_browsers_path.as_deref());
 
     let env_chrome_bin = std::env::var_os(CHROME_BIN_ENV)
@@ -285,6 +283,27 @@ pub fn resolve_pinned_chrome_cache_and_executable(
     ))
 }
 
+/// Returns the cache root that holds a benchmark's browser: ambient
+/// `GOODFETCH_BROWSERS_PATH` as it stands, else the first of `goodfetch_home`
+/// and the [`default_cache_fallback_roots`] with the pinned ADR 0098 Chrome for
+/// Testing, or `None` when none has it.
+#[must_use]
+pub fn discover_browsers_path(goodfetch_home: Option<&Path>) -> Option<PathBuf> {
+    ambient_browsers_path().or_else(|| {
+        let fallbacks = default_cache_fallback_roots();
+        resolve_pinned_chrome_cache_and_executable(None, goodfetch_home, &fallbacks)
+            .ok()
+            .map(|(root, _)| root)
+    })
+}
+
+/// Ambient `GOODFETCH_BROWSERS_PATH`, or `None` when unset or empty.
+fn ambient_browsers_path() -> Option<PathBuf> {
+    std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Returns standard user cache/data fallback roots for ADR 0098 browser discovery.
 #[must_use]
 pub fn default_cache_fallback_roots() -> Vec<PathBuf> {
@@ -487,6 +506,10 @@ fn canonical_cache_root(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use goodfetch_test_support::{TestEnv, run_host_test};
+    #[cfg(unix)]
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::*;
@@ -668,5 +691,69 @@ mod tests {
             env_err.contains("CHROME_BIN version mismatch"),
             "got: {env_err}"
         );
+    }
+
+    /// Hands [`discovery_host`] the root its parent staged a browser in.
+    #[cfg(unix)]
+    const STAGED_ROOT: &str = "GOODFETCH_TEST_STAGED_ROOT";
+
+    /// Stages the pinned browser in the `user_cache` of a fresh home, and
+    /// expects a process that has only that home to find it.
+    #[cfg(unix)]
+    fn assert_discovered_under_home(user_cache: &str) {
+        let env = TestEnv::new();
+        let home = TempDir::new().expect("tempdir");
+        let root = home.path().join(user_cache).join("goodfetch/browsers");
+        stage_fake_adr0098_cache(&root, "Google Chrome for Testing 136.0.7103.92");
+
+        let found = run_host_test(
+            &env,
+            "chrome::tests::discovery_host",
+            &[
+                ("HOME", home.path().as_os_str()),
+                (STAGED_ROOT, root.as_os_str()),
+                // Discovery reads an empty variable as unset.
+                (BROWSERS_PATH_VARIABLE, OsStr::new("")),
+                ("XDG_CACHE_HOME", OsStr::new("")),
+                ("XDG_DATA_HOME", OsStr::new("")),
+                ("LOCALAPPDATA", OsStr::new("")),
+                ("APPDATA", OsStr::new("")),
+            ],
+        )
+        .expect("run discovery with the staged home");
+
+        assert_eq!(
+            (found.status.success(), found.stdout.as_str()),
+            (true, ""),
+            "{}",
+            found.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::cache(".cache")]
+    #[case::data(".local/share")]
+    fn discovery_finds_the_pinned_browser_in_a_home_cache(#[case] user_cache: &str) {
+        assert_discovered_under_home(user_cache);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[rstest]
+    #[case::caches("Library/Caches")]
+    #[case::application_support("Library/Application Support")]
+    fn discovery_finds_the_pinned_browser_in_a_macos_library(#[case] user_cache: &str) {
+        assert_discovered_under_home(user_cache);
+    }
+
+    /// Runs the ambient discovery in a process of its own, whose variables
+    /// its parent chose.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run as a child by the chrome::tests discovery cases"]
+    fn discovery_host() {
+        let staged = PathBuf::from(std::env::var_os(STAGED_ROOT).expect("run by its parent"));
+
+        assert_eq!(discover_browsers_path(None), Some(staged));
     }
 }

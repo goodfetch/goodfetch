@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::connection::Form;
 
+use super::super::super::Method;
 use super::super::super::handles::{Handle, Listened, Listener, Opens};
 use super::super::super::layer::Layer;
 use super::super::super::naming::{pascal, snake};
@@ -280,9 +281,8 @@ pub(super) fn member(
     imports: &mut Imports,
 ) -> Result<String> {
     if let Some(listener) = &handle.listener {
-        let (mut text, event) = head(layer, listener, mode, imports, |listened, imports| {
-            gets(listened, mode, imports)
-        })?;
+        let (method, event) = head(layer, listener, mode, imports)?;
+        let mut text = method.source;
         imports.markers.insert(WARN_ENTRY);
         let opens = if listener.opens() {
             format!(", {}.get(event)", opens_constant(handle, mode))
@@ -323,9 +323,8 @@ fn published_member(
     mode: Mode,
     imports: &mut Imports,
 ) -> Result<String> {
-    let (mut text, event) = head(layer, listener, mode, imports, |listened, imports| {
-        gets(listened, mode, imports)
-    })?;
+    let (method, event) = head(layer, listener, mode, imports)?;
+    let mut text = method.source;
     let operation = listener.operation;
     let params = imports.model(&operation.params.0);
     let Some((last, others)) = listener.events.split_last() else {
@@ -384,6 +383,14 @@ fn gets(listened: &Listened, mode: Mode, imports: &mut Imports) -> String {
     }
 }
 
+pub(in crate::codegen) fn listener_declaration(
+    layer: &Layer,
+    listener: &Listener<'_>,
+) -> Result<String> {
+    let (method, _) = head(layer, listener, ASYNC, &mut Imports::default())?;
+    Ok(method.declaration)
+}
+
 /// The part of a handle's `on` both kinds of listener share: its
 /// signature, one overload per type its listener gets when there are
 /// several, as `gets` names each, its docstring and its markers' warnings.
@@ -393,8 +400,7 @@ fn head(
     listener: &Listener<'_>,
     mode: Mode,
     imports: &mut Imports,
-    gets: impl Fn(&Listened, &mut Imports) -> String,
-) -> Result<(String, String)> {
+) -> Result<(Method, String)> {
     let operation = listener.operation;
     let params = &operation.params.0;
     let Some(Wrapped { model: event, .. }) = layer.definitions.get(params).and_then(|schema| {
@@ -428,13 +434,14 @@ fn head(
             imports.deprecated = true;
             deprecated_decorator(deprecated)
         });
-    let groups = by_gets(&listener.events, |listened| gets(listened, imports));
-    if let [(got, names)] = groups.as_slice() {
-        let _ = writeln!(
-            text,
-            "{decorator}    def on(self, event: Literal[{}], listener: {listens}[{got}]) -> Subscription:",
+    let groups = by_gets(&listener.events, |listened| gets(listened, mode, imports));
+    let declaration = if let [(got, names)] = groups.as_slice() {
+        let signature = format!(
+            "def on(self, event: Literal[{}], listener: {listens}[{got}]) -> Subscription",
             names.join(", ")
         );
+        let _ = writeln!(text, "{decorator}    {signature}:");
+        signature
     } else {
         imports.typing.extend(["Any", "overload"]);
         // PEP 702 marks each overload, after its `@overload`.
@@ -445,11 +452,15 @@ fn head(
                 names.join(", ")
             );
         }
+        // Only overloads are callable. Keep the broad implementation
+        // signature out of the public reference.
+        let overloads = text.trim().replace("\n    ", "\n");
         let _ = writeln!(
             text,
             "    def on(self, event: str, listener: {listens}[Any]) -> Subscription:"
         );
-    }
+        overloads
+    };
     text.push_str(&docstring(
         "        ",
         &format!(
@@ -466,7 +477,13 @@ fn head(
         operation.deprecated.as_ref(),
         &mut imports.markers,
     ));
-    Ok((text, event))
+    Ok((
+        Method {
+            declaration,
+            source: text,
+        },
+        event,
+    ))
 }
 
 /// `events` by what their listener gets, as `gets` names it, in the order

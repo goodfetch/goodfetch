@@ -13,16 +13,20 @@ Rust's `testing` module of `goodfetch-collie-client` is its twin.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypedDict, TypeVar
 
+import anyio
+import anyio.to_thread
 from pydantic import BaseModel
 
 from goodfetch_collie_client._installed_executables import BROWSERS_PATH_VARIABLE
@@ -31,9 +35,10 @@ from goodfetch_collie_client.generated.errors import RunNotFoundError, ValueInva
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from typing import Self, Unpack
 
+    from goodfetch_collie_client.connection_type import AsyncConnection, Connection
     from goodfetch_collie_client.generated.models import ModelUsage, SettingLimit
     from goodfetch_collie_client.generated.settings import (
         ConnectionBrowserCacheSettings,
@@ -178,6 +183,167 @@ class TestEngineParts:
     """The project file the test named, else `None`, which reads none."""
 
 
+AsyncProductT = TypeVar("AsyncProductT", bound="AsyncConnection")
+ProductT = TypeVar("ProductT", bound="Connection")
+
+
+def start_product(
+    options: TestEngineOptions,
+    engine_path_variable: str,
+    connect: Callable[[TestEngineParts], ProductT],
+) -> tuple[ProductT, str]:
+    """Transfer the home to the caller only when the Connection is ready."""
+    home = make_home()
+    try:
+        return connect(parts_of(options, home, engine_path_variable)), home
+    except BaseException:
+        remove_home(home)
+        raise
+
+
+async def start_async_product(
+    options: TestEngineOptions,
+    engine_path_variable: str,
+    connect: Callable[[TestEngineParts], Awaitable[AsyncProductT]],
+) -> tuple[AsyncProductT, str]:
+    """Remove an unclaimed home even when opening is cancelled."""
+    # asyncio shutdown can cancel both the caller and its child while the
+    # worker is still in mkdtemp. Only the handoff needs to be atomic.
+    handoff = threading.Lock()
+    abandoned = False
+    pending: str | None = None
+    failure: BaseException | None = None
+
+    def create_home() -> None:
+        nonlocal pending
+        path = make_home()
+        with handoff:
+            if not abandoned:
+                pending = path
+                return
+        remove_home(path)
+
+    async def run_worker() -> None:
+        # Join the worker on caller cancellation, but keep admission cancellable.
+        nonlocal failure
+        try:
+            await anyio.to_thread.run_sync(create_home)
+        except BaseException as error:
+            # Report the original error without wrapping it in an ExceptionGroup.
+            failure = error
+
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(run_worker)
+        if failure is not None:
+            raise failure
+        home = pending
+        assert home is not None
+        return await connect(parts_of(options, home, engine_path_variable)), home
+    except BaseException as error:
+        with handoff:
+            abandoned = True
+            home = pending
+        if home is not None:
+            await _remove_home_async(
+                home, already_cancelled=isinstance(error, asyncio.CancelledError)
+            )
+        raise
+
+
+class AsyncProductEngine(Generic[AsyncProductT]):
+    """Async testing kit ownership shared by the Products."""
+
+    __test__ = False
+    """Not a test class, though a test module imports it: pytest never collects it."""
+
+    def __init__(self, connection: AsyncProductT, home: str) -> None:
+        """Takes the open connection and the temporary home it removes on close."""
+        self._connection = connection
+        self._home = home
+
+    async def reconcile(
+        self, run_id: str, key: str, answer: ReconciliationAnswer
+    ) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        await anyio.to_thread.run_sync(
+            reconcile_run_effect,
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
+
+    async def close(self) -> None:
+        """Closes the connection, then removes the temporary Goodfetch home.
+
+        The home is removed even when closing the connection raises.
+        """
+        cancelled = False
+        try:
+            await self._connection.close()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            await _remove_home_async(self._home, already_cancelled=cancelled)
+
+    async def __aenter__(self) -> Self:
+        """The test engine, for an `async with` block that closes it."""
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        """Closes the test engine."""
+        await self.close()
+
+
+class ProductEngine(Generic[ProductT]):
+    """Sync testing kit ownership shared by the Products."""
+
+    __test__ = False
+    """Not a test class, though a test module imports it: pytest never collects it."""
+
+    def __init__(self, connection: ProductT, home: str) -> None:
+        """Takes the open connection and the temporary home it removes on close."""
+        self._connection = connection
+        self._home = home
+
+    def reconcile(self, run_id: str, key: str, answer: ReconciliationAnswer) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        reconcile_run_effect(
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
+
+    def close(self) -> None:
+        """Closes the connection, then removes the temporary Goodfetch home.
+
+        The home is removed even when closing the connection raises.
+        """
+        try:
+            self._connection.close()
+        finally:
+            remove_home(self._home)
+
+    def __enter__(self) -> Self:
+        """The test engine, for a `with` block that closes it."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Closes the test engine."""
+        self.close()
+
+
 def parts_of(
     options: TestEngineOptions, home: str, engine_path_variable: str
 ) -> TestEngineParts:
@@ -202,6 +368,35 @@ def make_home() -> str:
 def remove_home(home: str) -> None:
     """Removes the temporary Goodfetch home `home` and all it holds; it blocks."""
     shutil.rmtree(home, ignore_errors=True)
+
+
+async def _remove_home_async(home: str, *, already_cancelled: bool) -> None:
+    """Finish removing the home before propagating cancellation."""
+    with anyio.CancelScope(shield=True):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is None:
+            await anyio.to_thread.run_sync(remove_home, home)
+            return
+
+        # Native Task.cancel() can interrupt AnyIO before it queues the work.
+        # Submit before the first await and join the same job even at shutdown.
+        removal = loop.run_in_executor(None, remove_home, home)
+        cancellation = None
+        while not removal.done():
+            try:
+                await asyncio.shield(removal)
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        removal.result()
+        # Only a cancellation from this start or close takes precedence.
+        # Raise outside the handler to preserve any other error as context.
+        if cancellation is not None and not already_cancelled:
+            raise cancellation
 
 
 def engine_environment(

@@ -237,6 +237,7 @@ describe(
         });
         const versionErr = await expectToolError(badVersionClient.getRunProgress(runId));
         expect(versionErr.code).toBe("protocol_version_unsupported");
+        expect(versionErr.group).toBe("unavailable");
 
         // 5. Client acting for a model (ADR 0056 / ADR 0092):
         //    loopback cdp_url -> cdp_url_not_allowed,
@@ -312,11 +313,13 @@ describe(
               {
                 reply: {
                   error: {
-                    code: -32004,
+                    code: -32006,
                     message: "upstream model provider returned 503",
                     data: {
                       code: "model_unavailable",
-                      group: "model",
+                      retryable: true,
+                      reason: "server_error",
+                      retry_after: null,
                       fix: "Switch to another configured model or retry later.",
                     },
                   },
@@ -342,7 +345,7 @@ describe(
             scriptedClient.startRecipe({ recipe: "scripted-model-err" }),
           );
           expect(modelErr.code).toBe("model_unavailable");
-          expect(modelErr.group).toBe("model");
+          expect(modelErr.group).toBe("unavailable");
           expect(modelErr.fix).toContain("model");
         } finally {
           scriptedModel.kill();
@@ -368,7 +371,7 @@ describe(
                     message: "run currency limit reached",
                     data: {
                       code: "budget_exceeded",
-                      group: "refused",
+                      retryable: false,
                       fix: "Raise the Run budget in Operator policy or start a smaller Run.",
                     },
                   },

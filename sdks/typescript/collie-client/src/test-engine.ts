@@ -1,8 +1,6 @@
-// The testing kit's shared part (ADRs 0069, 0095 and 0105): what a test
-// engine starts with, `TestEngineOptions`, and what every Product's test
-// engine is, `TestEngine`, which `@goodfetch/collie-client/testing`
-// exports; and what a Product's kit starts its engine with, which
-// `@goodfetch/collie-client/runtime` exports to the Product packages. A
+// The testing kit (ADRs 0069, 0095 and 0105) exports `TestEngineOptions`
+// and `TestEngine` from `@goodfetch/collie-client/testing`. The two Product
+// packages share the lifecycle through `@goodfetch/collie-client/runtime`. A
 // Product's kit starts an Attached engine in a temporary Goodfetch home,
 // which closing it removes, with a cleared environment, `egress.offline`
 // and `browser_cache.read_only` on, short durations and no project file
@@ -16,6 +14,7 @@ import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { Connection } from "./connection.ts";
 import { HOME_VARIABLE, homeOf, lineOf } from "./engine-choice.ts";
 import { RunNotFoundError, ValueInvalidError } from "./generated/errors.ts";
 import type { Settings } from "./generated/settings.ts";
@@ -85,8 +84,9 @@ export interface TestEngine<C> extends AsyncDisposable {
   close(): Promise<void>;
 }
 
-/** What a Product's kit connects its test engine with, which `partsOf` answers. */
-export interface TestEngineParts {
+/** What a Product connects its test engine with (ADR 0105). */
+interface TestEngineParts {
+  readonly engine: "attached";
   /** The engine's private home and runtime, plus the caller's browsers and engine. */
   readonly env: Readonly<Record<string, string>>;
   /** The connection's settings, the test's over the kit's. */
@@ -95,22 +95,42 @@ export interface TestEngineParts {
   readonly project: string | null;
 }
 
-/**
- * What a Product's kit connects with in the temporary Goodfetch home
- * `home`: the caller's variables come from `options`' `env`, else the
- * process's environment, read here; `enginePathVariable` is the Product's.
- */
-export function partsOf(
-  options: TestEngineOptions,
-  home: string,
-  enginePathVariable: string,
-): TestEngineParts {
-  const caller = options.env ?? processEnvironment();
-  return {
-    env: engineEnvironment(caller, home, enginePathVariable),
-    settings: isolated(options.settings ?? {}),
-    project: options.project ?? null,
-  };
+/** Starts the Product's Attached engine and owns its temporary Goodfetch home. */
+export async function startProductTestEngine<C extends Pick<Connection, "engine" | "close">>({
+  options,
+  enginePathVariable,
+  connect,
+}: {
+  readonly options: TestEngineOptions;
+  readonly enginePathVariable: string;
+  readonly connect: (parts: TestEngineParts) => Promise<C>;
+}): Promise<TestEngine<C>> {
+  const home = await mkdtemp(join(tmpdir(), "goodfetch-test-engine-"));
+  try {
+    const connection = await connect({
+      engine: "attached",
+      env: engineEnvironment(options.env ?? processEnvironment(), home, enginePathVariable),
+      settings: isolated(options.settings ?? {}),
+      project: options.project ?? null,
+    });
+    async function close(): Promise<void> {
+      try {
+        await connection.close();
+      } finally {
+        await removeHome(home);
+      }
+    }
+    return {
+      connection,
+      reconcile: (runId, key, answer) =>
+        reconcileRunEffect(home, connection.engine().version, runId, key, answer),
+      close,
+      [Symbol.asyncDispose]: close,
+    };
+  } catch (error) {
+    await removeHome(home);
+    throw error;
+  }
 }
 
 /**
@@ -189,13 +209,8 @@ function isLoopback(address: string): boolean {
   return version !== 0 && LOOPBACK.check(address, version === 4 ? "ipv4" : "ipv6");
 }
 
-/** A new temporary Goodfetch home, which `removeHome` removes. */
-export async function makeHome(): Promise<string> {
-  return await mkdtemp(join(tmpdir(), "goodfetch-test-engine-"));
-}
-
 /** Removes the temporary Goodfetch home `home` and all it holds. */
-export async function removeHome(home: string): Promise<void> {
+async function removeHome(home: string): Promise<void> {
   await rm(home, { recursive: true, force: true });
 }
 
@@ -223,7 +238,7 @@ function readEffectJournalRow(raw: unknown): EffectJournalRow | undefined {
  * `TestEngine`'s temporary `home` (ADRs 0029 and 0106). Exists in the testing
  * kit only; no SDK or engine RPC operation offers it.
  */
-export async function reconcileRunEffect(
+async function reconcileRunEffect(
   home: string,
   engineVersion: string,
   runId: string,

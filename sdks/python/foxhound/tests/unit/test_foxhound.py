@@ -38,6 +38,7 @@ from goodfetch_collie_client._sdk_handlers import (
 from goodfetch_collie_client.connection import EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
+    ClosedError,
     NotInProductError,
     UnavailableError,
 )
@@ -64,7 +65,12 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound.generated.errors import ClientGoneError
-from goodfetch_foxhound.testing import async_connect_over, connect_over
+from goodfetch_foxhound.testing import (
+    AsyncTestEngine,
+    TestEngine,
+    async_connect_over,
+    connect_over,
+)
 from goodfetch_test_support import (
     Closed,
     Finished,
@@ -76,6 +82,7 @@ from goodfetch_test_support import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from goodfetch_collie_client.secrets import SecretRequest
@@ -176,6 +183,39 @@ async def test_connects_again_after_a_close(way: Way) -> None:
 def public_members(product: type[object]) -> set[str]:
     """The public members a Connection type carries, its own and inherited."""
     return {name for name in dir(product) if not name.startswith("_")}
+
+
+@three_ways
+async def test_test_engine_closes_and_removes_its_home_on_error(
+    way: Way, tmp_path: Path
+) -> None:
+    """A failed test still closes its Scripted connection and removes its home."""
+    home = tmp_path / "engine"
+    home.mkdir()
+    played = play_script("sdk-python/connect/foxhound-accepted.json")
+    error = ValueError()
+
+    def run_sync() -> None:
+        connection = connect_over(played.transport)
+        with pytest.raises(ValueError) as raised, TestEngine(connection, str(home)):
+            raise error
+        assert raised.value is error
+        with pytest.raises(ClosedError):
+            connection.explain_settings()
+
+    if way is Way.SYNC:
+        await anyio.to_thread.run_sync(run_sync)
+    else:
+        connection = await async_connect_over(played.transport)
+        with pytest.raises(ValueError) as raised:
+            async with AsyncTestEngine(connection, str(home)):
+                raise error
+        assert raised.value is error
+        with pytest.raises(ClosedError):
+            await connection.explain_settings()
+
+    assert played.done() == Finished()
+    assert not home.exists()
 
 
 @pytest.mark.covers("story:11-1003")

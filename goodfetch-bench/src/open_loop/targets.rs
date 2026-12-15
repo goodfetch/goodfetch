@@ -20,8 +20,10 @@
 //! pinned to `sut_cores`, completely separate from the open-loop arrival pacer
 //! OS thread and Generator Tokio runtime pinned to `harness_cores`.
 //!
-//! Size: one concern, the five real workspace service drivers and lock-free
-//! JSON-RPC/actor transport helpers behind `goodfetch-bench open-loop`.
+//! Size: one concern, the five workspace service drivers behind
+//! `goodfetch-bench open-loop`.
+
+mod rpc;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -54,7 +56,7 @@ use goodfetch_mcp::transports::serve_io;
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{BrowserPages, HandlerPages, Observer, PageOpening, PageValue};
 use goodfetch_page::{Launcher, Party};
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::{CHANNEL_PATH, LiveViewTier};
@@ -64,13 +66,15 @@ use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
 use rusqlite::Connection as SqliteConnection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http;
 
+use self::rpc::JsonRpcClient;
+use crate::bricks::ipc_runtime::hello_json_line;
 use crate::open_loop::generator::{
     ArrivalOutcome, GeneratorHealthTuple, InFlightCounter, IsolatedGeneratorConfig,
     OpenLoopCorePlan, OpenLoopDriveOutcome, PacedArrival, PacerSummary, build_pinned_runtime,
@@ -87,6 +91,11 @@ const LIVE_VIEW_ADDRESS: &str = "127.0.0.1:1861";
 const LIVE_VIEW_TOKEN: &str = "open-loop-live-view-token";
 const LIVE_VIEW_SESSION: &str = "session-live-bench";
 const POLITENESS_DOMAIN_DELAY: Duration = Duration::from_millis(12);
+
+/// Most arrivals [`drive_isolated_open_loop`] serves at once, whatever
+/// concurrency a run asks for. Each holds at most one JSON-RPC call, so a
+/// queue of this length never makes a call wait for room.
+const MAX_IN_FLIGHT: usize = 32;
 
 /// Maximum supported Live view acknowledgement-gate window concurrency.
 pub const MAX_LIVE_VIEW_ACK_WINDOW: usize = 64;
@@ -234,164 +243,6 @@ fn bench_engine_dependencies(home: &Path, clock: Clock) -> Dependencies {
         run_state_location: RunStateLocation::PerMajor,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
-    }
-}
-
-fn hello_json_line() -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "hello",
-        "params": {
-            "protocol_version": PROTOCOL_VERSION.to_string(),
-            "surface": "rust",
-            "needs": "collie",
-            "product_version": "0.0.0",
-        }
-    })
-    .to_string()
-}
-
-/// Lock-free actor-backed JSON-RPC line client correlating concurrent calls by
-/// request ID with zero mutexes held across `.await`.
-#[derive(Clone)]
-struct JsonRpcClient {
-    cmd_tx: mpsc::UnboundedSender<RpcCommand>,
-    brick: String,
-}
-
-enum RpcCommand {
-    Call {
-        id: u64,
-        line: String,
-        reply: oneshot::Sender<String>,
-    },
-    Notify {
-        line: String,
-    },
-}
-
-impl JsonRpcClient {
-    fn spawn<R, W>(reader: R, mut writer: W, brick: &str, tasks: &mut JoinSet<()>) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RpcCommand>();
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
-
-        tasks.spawn(async move {
-            while let Some(mut line) = write_rx.recv().await {
-                if !line.ends_with('\n') {
-                    line.push('\n');
-                }
-                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            let _ = writer.shutdown().await;
-        });
-
-        tasks.spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            let mut pending: BTreeMap<u64, oneshot::Sender<String>> = BTreeMap::new();
-            loop {
-                tokio::select! {
-                    cmd = cmd_rx.recv() => match cmd {
-                        Some(RpcCommand::Call { id, line, reply }) => {
-                            pending.insert(id, reply);
-                            if write_tx.send(line).is_err() {
-                                break;
-                            }
-                        }
-                        Some(RpcCommand::Notify { line }) => {
-                            if write_tx.send(line).is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                    next = lines.next_line() => match next {
-                        Ok(Some(line)) => {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
-                                let maybe_id = parsed.get("id").and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                });
-                                if let Some(id) = maybe_id
-                                    && let Some(tx) = pending.remove(&id)
-                                {
-                                    let _ = tx.send(line);
-                                }
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    },
-                }
-            }
-            drop(write_tx);
-        });
-
-        Self {
-            cmd_tx,
-            brick: brick.to_owned(),
-        }
-    }
-
-    async fn call_raw(&self, id: u64, line: String) -> Result<String, MicroError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(RpcCommand::Call {
-                id,
-                line,
-                reply: tx,
-            })
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: self.brick.clone(),
-                detail: format!("JSON-RPC driver closed before request {id}"),
-            })?;
-        rx.await.map_err(|_| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC peer closed before reply {id}"),
-        })
-    }
-
-    async fn call_verified_raw(&self, id: u64, line: String) -> Result<Value, MicroError> {
-        let raw = self.call_raw(id, line).await?;
-        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC handshake/control call {id} failed: {err}"),
-        })
-    }
-
-    async fn call_method(
-        &self,
-        id: u64,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, MicroError> {
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-        let raw = self.call_raw(id, line).await?;
-        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC `{method}` failed: {err}"),
-        })
-    }
-
-    fn notify(&self, line: String) -> Result<(), MicroError> {
-        self.cmd_tx
-            .send(RpcCommand::Notify { line })
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: self.brick.clone(),
-                detail: "JSON-RPC driver closed before notification".to_owned(),
-            })
     }
 }
 
@@ -656,7 +507,7 @@ fn run_mcp_trial(
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        client.notify(initialized_notif.to_string())?;
+        client.notify(initialized_notif.to_string()).await?;
 
         let outcome = drive_json_rpc_open_loop(
             &client,
@@ -1458,7 +1309,7 @@ enum PolitenessCmd {
 }
 
 async fn acquire_politeness_permit(
-    tx: &mpsc::UnboundedSender<PolitenessCmd>,
+    tx: &mpsc::Sender<PolitenessCmd>,
     domain: &str,
 ) -> Result<(Permit, SystemTime, SystemTime), MicroError> {
     let mut earliest_allowed = now_system_time();
@@ -1470,6 +1321,7 @@ async fn acquire_politeness_permit(
             now,
             reply: reply_tx,
         })
+        .await
         .map_err(|_| MicroError::WorkerFailed {
             brick: "open-loop/politeness-jitter".to_owned(),
             detail: "politeness actor channel closed".to_owned(),
@@ -1517,7 +1369,9 @@ fn run_politeness_jitter_trial(
         .map(|d| format!("politeness-{d}.l2-openloop.invalid"))
         .collect();
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PolitenessCmd>();
+    // An arrival may queue the permit it gives back, and the next in its slot
+    // its own take behind it.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PolitenessCmd>(2 * MAX_IN_FLIGHT);
     let mut sut_set = JoinSet::new();
     sut_set.spawn_on(
         async move {
@@ -1550,7 +1404,7 @@ fn run_politeness_jitter_trial(
     let result = gen_runtime.block_on(async {
         drive_isolated_open_loop(
             offsets_ns,
-            concurrency.clamp(1, 32),
+            concurrency.clamp(1, MAX_IN_FLIGHT),
             "open-loop/politeness-jitter",
             gen_cfg,
             |req_idx| {
@@ -1563,10 +1417,12 @@ fn run_politeness_jitter_trial(
                     let jitter_ns = actual_send
                         .duration_since(earliest_allowed)
                         .map_or(0, duration_to_ns);
-                    let _ = tx.send(PolitenessCmd::GiveBack {
-                        permit,
-                        now: actual_send,
-                    });
+                    let _ = tx
+                        .send(PolitenessCmd::GiveBack {
+                            permit,
+                            now: actual_send,
+                        })
+                        .await;
                     Ok(ArrivalOutcome::Succeeded {
                         jitter_ns: Some(jitter_ns),
                     })
@@ -1620,6 +1476,26 @@ mod tests {
                 .last()
                 .is_some_and(|s| s.request_index == 11),
             "final scheduled frame must always be delivered"
+        );
+    }
+
+    #[test]
+    fn benchmark_hello_requests_collie_without_transport_framing() {
+        use goodfetch_protocol::connection::{HELLO, HelloParams, Surface};
+        use goodfetch_protocol::jsonrpc::{Request, RequestId};
+
+        let message = hello_json_line();
+        assert!(!message.contains(['\n', '\r']));
+        let request: Request = serde_json::from_str(&message).expect("JSON-RPC request");
+        assert_eq!(request.id, RequestId::Number(0));
+        assert_eq!(request.method, HELLO);
+        let params: HelloParams = serde_json::from_value(request.params.unwrap()).unwrap();
+        assert_eq!(
+            params,
+            HelloParams {
+                needs: Some(Product::Collie),
+                ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
+            }
         );
     }
 }

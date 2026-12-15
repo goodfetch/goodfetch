@@ -6,10 +6,10 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
-    collie_deprecated_fields, foxhound_deprecated_fields, foxhound_settings_module, scope_type,
-    settings_module,
+    collie_deprecated_fields, foxhound_deprecated_fields, foxhound_settings_module, settings_module,
 };
 use crate::codegen::layer::Setting;
+use crate::codegen::settings_tree::scope_type;
 
 fn setting(name: &str, value: Value, clearable: bool, scopes: &[&str]) -> Setting {
     Setting {

@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack, overload
 
+from goodfetch_collie_client._lifecycle import Opening, open_sync
 from goodfetch_collie_client._sdk_handlers import (
     declared_handlers,
     serve_async_handlers,
@@ -600,31 +601,25 @@ class Connecting:
 
         `fetch_backends` and `sinks` are the handlers the Connection registers.
         """
-        self._opening = opening
-        self._fetch_backends = fetch_backends
-        self._sinks = sinks
-        self._foxhound: AsyncFoxhound | None = None
+
+        async def connect() -> AsyncFoxhound:
+            return AsyncFoxhound(
+                await opening(), fetch_backends=fetch_backends, sinks=sinks
+            )
+
+        self._opening = Opening(connect)
 
     def __await__(self) -> Generator[object, None, AsyncFoxhound]:
         """Opens the Connection."""
-        return self._open().__await__()
+        return self._opening.__await__()
 
     async def __aenter__(self) -> AsyncFoxhound:
         """Opens the Connection for an `async with` block."""
-        self._foxhound = await self._open()
-        return self._foxhound
+        return await self._opening.enter()
 
     async def __aexit__(self, *_: object) -> None:
         """Closes the Connection the block opened."""
-        if self._foxhound is not None:
-            await self._foxhound.close()
-
-    async def _open(self) -> AsyncFoxhound:
-        return AsyncFoxhound(
-            await self._opening(),
-            fetch_backends=self._fetch_backends,
-            sinks=self._sinks,
-        )
+        await self._opening.close()
 
 
 class Foxhound(Connection):
@@ -1179,10 +1174,6 @@ def _open_sync(
     sinks: Mapping[str, SinkHandler] | None = None,
 ) -> Foxhound:
     """Opens a Connection on a private loop, stopped again when the opening fails."""
-    loop = PrivateLoop()
-    try:
-        connection = loop.call(opening)
-    except BaseException:
-        loop.stop()
-        raise
-    return Foxhound(loop, connection, fetch_backends=fetch_backends, sinks=sinks)
+    return open_sync(
+        opening, functools.partial(Foxhound, fetch_backends=fetch_backends, sinks=sinks)
+    )

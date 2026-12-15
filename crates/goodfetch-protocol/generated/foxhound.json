@@ -7391,6 +7391,20 @@
       ],
       "type": "object"
     },
+    "DaemonStopUnconfirmedDetails": {
+      "description": "What `daemon_stop_unconfirmed` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What remains to do given the steps the command already took.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fix"
+      ],
+      "type": "object"
+    },
     "DaemonStopping": {
       "description": "What `daemon.stop` answers, before the Daemon stops.",
       "properties": {
@@ -36534,6 +36548,19 @@
       "name": "daemon_draining",
       "product": "collie",
       "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Client called `daemon.stop`, but the serving lock is still held. The Daemon may still be stopping or a replacement may hold the lock. Check `daemon status` and follow the command's `fix`.",
+      "details": {
+        "$ref": "#/$defs/DaemonStopUnconfirmedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "daemon_stop_unconfirmed",
+      "product": "collie",
+      "retryable": false
     },
     {
       "arrived_in": "0.1",

@@ -15,8 +15,9 @@
 //! Operator-configured endpoint, reached through the provider's own
 //! [`SecretProviderEndpoint`](goodfetch_engine::secret_endpoint::SecretProviderEndpoint).
 //! The instance metadata service, which a host off Azure lacks, is
-//! `not_configured` when it gives no token within [`METADATA_WAIT`], or
-//! answers in no shape of Azure's. A token is fetched for each value read.
+//! `not_configured` when it gives no token by the
+//! [discovery deadline](Reach::metadata_token) or answers in no shape of
+//! Azure's. A token is fetched for each value read.
 //!
 //! Two translation points (ADR 0127): [`translate_token`] reads the OAuth
 //! 2.0 `error` the authority answers, and [`translate_identity`] the status
@@ -26,7 +27,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use goodfetch_engine::secret_endpoint::EndpointFailure;
 use goodfetch_engine::secrets::{ConfigProblem, PartyText, ProviderFailure};
 use goodfetch_protocol::secrets::SECRET_PROVIDERS_AZURE_KV_AUTHORITY;
 use hyper::Request;
@@ -37,7 +37,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::endpoint::{metadata_url, unreached, variable};
-use crate::identity::{METADATA_WAIT, Reach, access_token, not_configured, unrecognized};
+use crate::identity::{Reach, access_token, not_configured, unrecognized};
 
 /// The authority's name in failures.
 const AUTHORITY: &str = "Microsoft Entra ID";
@@ -404,18 +404,10 @@ async fn from_imds(
         .body(Bytes::new())
         .expect("invariant: a joined URL and constant headers make a request");
     let answer = reach
-        .promptly(reach.endpoint.send(request))
-        .await
-        .ok_or_else(|| {
-            absent(&format!(
-                "gave no token within {} s",
-                METADATA_WAIT.as_secs()
-            ))
-        })?
-        .map_err(|failure| match failure {
-            EndpointFailure::Network => absent("did not answer"),
-            failure => unreached(failure, IMDS, &base, "AZURE_POD_IDENTITY_AUTHORITY_HOST"),
-        })?;
+        .metadata_token(request, absent, |failure| {
+            unreached(failure, IMDS, &base, "AZURE_POD_IDENTITY_AUTHORITY_HOST")
+        })
+        .await?;
     let status = answer.status().as_u16();
     if status == 200 {
         return access_token(answer.body(), IMDS);

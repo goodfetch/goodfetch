@@ -34,6 +34,34 @@ async function retryByCode<T>(op: (attempt: number) => Promise<T>): Promise<T> {
 
 describe("fakeError", () => {
   it(
+    "constructs an error once and inherits its details conversion",
+    { tags: ["story:11-167"] },
+    () => {
+      const messages: string[] = [];
+      class PaymentError extends EffectUncertainError {
+        constructor(...args: ConstructorParameters<typeof EffectUncertainError>) {
+          super(...args);
+          messages.push(args[0]);
+        }
+      }
+
+      const error = fakeError(PaymentError, {
+        message: "lost reply",
+        details: {
+          entry: "1",
+          key: "charge-1",
+          reason: "failed_after_send",
+          firstCommand: "page.goto",
+          since: new Date("2026-11-29T00:00:00.000Z"),
+        },
+      });
+
+      expect(messages).toEqual(["lost reply"]);
+      expect(error.typedDetails?.firstCommand).toBe("page.goto");
+    },
+  );
+
+  it(
     "produces instances with instanceof, group, retryable, and typed details for retry-by-code unit tests without an engine",
     { tags: ["story:11-167"] },
     async () => {

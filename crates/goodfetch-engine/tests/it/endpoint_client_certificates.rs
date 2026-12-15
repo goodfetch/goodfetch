@@ -22,11 +22,12 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::Policy as EgressPolicy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
+use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::mask::Redaction;
 use goodfetch_engine::otlp::{Collector, ExportFailure};
 use goodfetch_engine::pinned_download::{Digest, Fetching};
 use goodfetch_engine::rule_sources::{self, SourceFailure};
-use goodfetch_engine::secret_endpoint::{EndpointFailure, SecretProviderEndpoint};
+use goodfetch_engine::secret_endpoint::SecretProviderEndpoint;
 use goodfetch_engine::secrets::{
     Carried, ConfigProblem, DriverSlot, Keychain, ProviderFailure, ProviderInputs, Resolving,
     SecretProvider, Secrets,
@@ -153,8 +154,8 @@ impl Fixture {
         self.settings_with_mirror(listed, key, None)
     }
 
-    /// As [`Self::settings`], optionally setting `browser.mirror`.
-    fn settings_with_mirror(&self, listed: &str, key: &str, mirror: Option<&str>) -> Resolved {
+    /// The user configuration for [`Self::settings`].
+    fn configuration(&self, listed: &str, key: &str) -> Value {
         let own = self.proving_ground.client_certificate().unwrap();
         let tls = json!({
             "trusted_cas": {
@@ -165,7 +166,12 @@ impl Fixture {
                 listed: { "certificate": own.certificate.display().to_string(), "key": key },
             },
         });
-        let mut config = at_catalog(&self.proving_ground, &tls);
+        at_catalog(&self.proving_ground, &tls)
+    }
+
+    /// As [`Self::settings`], optionally setting `browser.mirror`.
+    fn settings_with_mirror(&self, listed: &str, key: &str, mirror: Option<&str>) -> Resolved {
+        let mut config = self.configuration(listed, key);
         if let Some(mirror) = mirror {
             config["browser"] = json!({ "mirror": mirror });
         }
@@ -302,7 +308,7 @@ impl Fixture {
 
     /// Reads a secret from `endpoint` at [`MUTUAL`]: the status, or why
     /// there was none.
-    fn read(&self, endpoint: &SecretProviderEndpoint) -> Result<u16, EndpointFailure> {
+    fn read(&self, endpoint: &SecretProviderEndpoint) -> Result<u16, WholeFailure> {
         let url = format!(
             "https://{MUTUAL}:{}/v1/secret/data/shop",
             self.proving_ground.address().port()
@@ -378,6 +384,23 @@ fn a_provider_endpoint_presents_the_client_certificate_listed_for_its_host() {
     );
 }
 
+/// Covers: `setting:network.max_body_size`, `setting:tls.client_certificates`
+#[test]
+fn an_oversized_provider_reply_preserves_its_status_after_mutual_tls() {
+    let fixture = Fixture::new();
+    let mut config = fixture.configuration(MUTUAL, "env:OWN_KEY");
+    config["network"]["max_body_size"] = json!(1);
+    let endpoint = fixture.endpoint(&machine_settings(json!({}), config));
+
+    let read = fixture.read(&endpoint);
+
+    let Err(WholeFailure::TooLong { status }) = read else {
+        panic!("the provider answer was too long: {read:?}");
+    };
+    assert_eq!(status.as_u16(), 200);
+    assert_eq!(fixture.requested(), [MUTUAL]);
+}
+
 /// Issue 1648: a client certificate listed for another host is never
 /// presented to the endpoint, so the host that requires one refuses the
 /// handshake, nothing is requested and no key is resolved (the negative
@@ -392,7 +415,7 @@ fn a_provider_endpoint_presents_no_certificate_listed_for_another_host() {
 
     assert_eq!(
         (
-            matches!(read, Err(EndpointFailure::Network)),
+            matches!(read, Err(WholeFailure::Network)),
             fixture.requested(),
             fixture.keys_used()
         ),
@@ -412,9 +435,8 @@ fn an_endpoints_key_is_read_only_through_a_carried_provider() {
 
     let read = fixture.read(&endpoint);
 
-    let Err(EndpointFailure::ClientCertificate(ClientCertificateFailure::Unusable {
-        domain, ..
-    })) = &read
+    let Err(WholeFailure::ClientCertificate(ClientCertificateFailure::Unusable { domain, .. })) =
+        &read
     else {
         panic!("the endpoint's key is refused: {read:?}");
     };
@@ -441,7 +463,7 @@ fn the_collector_presents_the_client_certificate_listed_for_its_host_once_the_en
 
     assert_eq!(
         (
-            matches!(before_the_engine, Err(ExportFailure::Network)),
+            matches!(before_the_engine, Err(ExportFailure(WholeFailure::Network))),
             exported.is_ok(),
             fixture.requested(),
             fixture.keys_used()
@@ -470,7 +492,7 @@ fn the_collector_presents_no_certificate_listed_for_another_host() {
 
     assert_eq!(
         (
-            matches!(exported, Err(ExportFailure::Network)),
+            matches!(exported, Err(ExportFailure(WholeFailure::Network))),
             fixture.requested(),
             fixture.keys_used()
         ),

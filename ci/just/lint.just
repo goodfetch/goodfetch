@@ -166,7 +166,7 @@ competitors-install:
         pnpm install --frozen-lockfile --reporter=silent --dir "$d"
       fi
       if [[ -f "$d/uv.lock" ]]; then
-        uv sync --frozen --quiet --directory "$d"
+        env -u UV_PYTHON uv sync --frozen --quiet --directory "$d"
       fi
     done
 

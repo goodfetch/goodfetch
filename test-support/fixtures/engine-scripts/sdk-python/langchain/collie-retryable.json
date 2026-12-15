@@ -1,0 +1,53 @@
+{
+  "description": "Collie LangChain forwards a retryable navigation failure without replaying the call.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "page-1",
+          "url": "https://shop.test/missing",
+          "_meta": { "raw": true, "form": "tool" }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "Navigation failed",
+          "data": {
+            "code": "navigation_failed",
+            "operation": "page.goto",
+            "url": "https://shop.test/missing",
+            "retryable": true,
+            "error": "net::ERR_NAME_NOT_RESOLVED"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -7,15 +7,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::secret_endpoint::SecretProviderEndpoint;
 use goodfetch_engine::secrets::{ConfigProblem, PartyText, ProviderFailure};
 use goodfetch_engine::tasks::BlockingThreads;
+use hyper::body::Bytes;
+use hyper::{Request, Response};
 use secrecy::SecretString;
 use serde_json::Value;
 
 /// How long a cloud's metadata service may take to answer before the host
 /// is taken to have none, as the clouds' own SDKs wait.
-pub(crate) const METADATA_WAIT: Duration = Duration::from_secs(1);
+const METADATA_WAIT: Duration = Duration::from_secs(1);
 
 /// What the sources reach their endpoints and files through.
 pub(crate) struct Reach<'a> {
@@ -25,13 +28,21 @@ pub(crate) struct Reach<'a> {
 }
 
 impl Reach<'_> {
-    /// `asking`'s answer, or none when it takes longer than
-    /// [`METADATA_WAIT`].
-    pub(crate) async fn promptly<T>(&self, asking: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            answer = asking => Some(answer),
-            () = self.clock.sleep(METADATA_WAIT) => None,
-        }
+    /// Only a metadata token request gets the short discovery deadline.
+    /// Dropping the request on timeout closes the connection.
+    pub(crate) async fn metadata_token(
+        &self,
+        request: Request<Bytes>,
+        absent: impl FnOnce(&str) -> ProviderFailure,
+        unreached: impl FnOnce(WholeFailure) -> ProviderFailure,
+    ) -> Result<Response<Bytes>, ProviderFailure> {
+        let answer = tokio::select! {
+            answer = self.endpoint.send(request) => answer,
+            () = self.clock.sleep(METADATA_WAIT) => return Err(absent(&format!(
+                "gave no token within {} s", METADATA_WAIT.as_secs()
+            ))),
+        };
+        answer.map_err(|failure| metadata_failure(failure, absent, unreached))
     }
 
     /// The text of the file at `path`, without the line ending a platform
@@ -46,6 +57,22 @@ impl Reach<'_> {
             .run(move || std::fs::read_to_string(path))
             .await
             .map(|text| SecretString::from(text.trim().to_owned()))
+    }
+}
+
+/// An unreachable metadata service means no ambient identity, including
+/// during EC2's follow-up reads. Other failures keep the provider's remedy.
+pub(crate) fn metadata_failure(
+    failure: WholeFailure,
+    absent: impl FnOnce(&str) -> ProviderFailure,
+    unreached: impl FnOnce(WholeFailure) -> ProviderFailure,
+) -> ProviderFailure {
+    match failure {
+        WholeFailure::Network => absent("did not answer"),
+        WholeFailure::Refused(_)
+        | WholeFailure::CertificateInvalid(_)
+        | WholeFailure::ClientCertificate(_)
+        | WholeFailure::TooLong { .. } => unreached(failure),
     }
 }
 

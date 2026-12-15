@@ -40,11 +40,12 @@ fn cancelled(line: &str, details: &Value) -> Vec<u8> {
 /// The error of an `engine.info` call the played engine answers with
 /// `call_cancelled` carrying `details`.
 fn stopped_with(details: &Value) -> Error {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let said = said();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said)).await.unwrap();
             while let Some(line) = lines.next_line().await.unwrap() {

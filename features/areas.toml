@@ -325,6 +325,11 @@ prefix = "crawl_not_importable"
 [[area]]
 number = 11
 kind = "error"
+prefix = "daemon_stop_unconfirmed"
+
+[[area]]
+number = 11
+kind = "error"
 prefix = "daemon_unreachable"
 
 [[area]]

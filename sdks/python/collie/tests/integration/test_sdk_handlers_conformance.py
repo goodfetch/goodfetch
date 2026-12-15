@@ -392,3 +392,60 @@ async def test_detached_refused_on_daemon_with_registered_sdk_handler(
     assert detached_with_handler.fix is not None
     assert "content.extractor" in detached_with_handler.fix
     assert detached_overridden.code == "run_target_unbuilt"
+
+
+@pytest.mark.covers("story:8-91")
+@three_ways
+async def test_registered_proxy_provider_becomes_proxy_provider_with_registered_origin(
+    way: Way, env: Mapping[str, str]
+) -> None:
+    """`proxy_providers` on `connect()` sets `proxy.provider` (`registered`)."""
+
+    def sync_proxy(_params: ProxyAcquireParams) -> ProxyAcquireResult:
+        return ProxyAcquireResult(server="http://proxy.test:8080")
+
+    async def async_proxy(params: ProxyAcquireParams) -> ProxyAcquireResult:
+        return sync_proxy(params)
+
+    ambiguous = await failure(
+        open_collie(
+            way,
+            env,
+            engine="attached",
+            async_proxy_providers={"east": async_proxy, "west": async_proxy},
+            sync_proxy_providers={"east": sync_proxy, "west": sync_proxy},
+        )
+    )
+    assert isinstance(ambiguous, SettingInvalidError)
+    assert ambiguous.code == "setting_invalid"
+    assert ambiguous.details.get("key") == "proxy.provider"
+    assert ambiguous.fix is not None
+    assert "proxy.provider" in ambiguous.fix
+
+    collie = await open_collie(
+        way,
+        env,
+        engine="attached",
+        async_proxy_providers={"corp": async_proxy},
+        sync_proxy_providers={"corp": sync_proxy},
+    )
+    try:
+        conn_explained = await collie.explain_settings(["proxy.provider"])
+        assert len(conn_explained.settings) == 1
+        conn_row = conn_explained.settings[0]
+        assert conn_row.key == "proxy.provider"
+        assert conn_row.value == "corp"
+        assert conn_row.layer == "run"
+        assert conn_row.origin == "registered"
+
+        run = await collie.start()
+        run_explained = await run.explain_settings(["proxy.provider"])
+        assert len(run_explained.settings) == 1
+        run_row = run_explained.settings[0]
+        assert run_row.key == "proxy.provider"
+        assert run_row.value == "corp"
+        assert run_row.layer == "run"
+        assert run_row.origin == "registered"
+        await run.finish()
+    finally:
+        await collie.close()

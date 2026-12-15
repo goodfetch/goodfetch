@@ -17,7 +17,7 @@ use hyper::body::Bytes;
 use hyper::{Request, Response};
 
 use crate::clock::Clock;
-use crate::egress::{ConfiguredKind, Refused};
+use crate::egress::ConfiguredKind;
 use crate::http_client::{EndpointSettings, WholeFailure};
 use crate::secrets::{DriverSlot, lists_client_certificates};
 use crate::settings::Resolved;
@@ -44,26 +44,27 @@ struct Presenting {
     endpoint: Arc<OnceLock<EndpointSettings>>,
 }
 
-/// Why an export reached no collector, or got no whole answer.
+/// A collector failure with the same cause as any configured endpoint.
+/// Exports hand this error to the telemetry client, which displays it.
 #[derive(Debug, thiserror::Error)]
-pub enum ExportFailure {
-    /// The egress policy refused the collector before any connection.
-    #[error("{0}")]
-    Refused(Refused),
-    /// The collector's certificate failed verification, so nothing was
-    /// sent.
-    #[error("{0}")]
-    CertificateInvalid(crate::tls::CertificateInvalid),
-    /// The client certificate `tls.client_certificates` lists for the
-    /// collector's host cannot be presented, so nothing was sent.
-    #[error("{0}")]
-    ClientCertificate(crate::tls::ClientCertificateFailure),
-    /// No answer, or a connection that broke.
-    #[error("the collector did not answer")]
-    Network,
-    /// The answer was longer than [`ANSWER_LIMIT`].
-    #[error("the collector answered more than {ANSWER_LIMIT} bytes")]
-    TooLong,
+pub struct ExportFailure(
+    /// The cause, including the HTTP status when the answer was too large.
+    pub WholeFailure,
+);
+
+impl std::fmt::Display for ExportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            WholeFailure::Refused(refused) => refused.fmt(formatter),
+            WholeFailure::CertificateInvalid(invalid) => invalid.fmt(formatter),
+            WholeFailure::ClientCertificate(failure) => failure.fmt(formatter),
+            WholeFailure::Network => formatter.write_str("the collector did not answer"),
+            WholeFailure::TooLong { .. } => write!(
+                formatter,
+                "the collector answered more than {ANSWER_LIMIT} bytes"
+            ),
+        }
+    }
 }
 
 impl Collector {
@@ -134,16 +135,6 @@ impl Collector {
         self.endpoint()
             .send_whole(ConfiguredKind::Otlp, request, ANSWER_LIMIT)
             .await
-            .map_err(|failure| match failure {
-                WholeFailure::Refused(refused) => ExportFailure::Refused(refused),
-                WholeFailure::CertificateInvalid(invalid) => {
-                    ExportFailure::CertificateInvalid(invalid)
-                }
-                WholeFailure::ClientCertificate(failure) => {
-                    ExportFailure::ClientCertificate(failure)
-                }
-                WholeFailure::Network => ExportFailure::Network,
-                WholeFailure::TooLong { .. } => ExportFailure::TooLong,
-            })
+            .map_err(ExportFailure)
     }
 }

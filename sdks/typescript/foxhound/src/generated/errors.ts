@@ -6,14 +6,6 @@ import type { RunDetails } from "@goodfetch/collie-client/generated/types";
 import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
-function wireDetails<Details extends object>(
-  details: Readonly<Record<string, unknown>> | undefined,
-  required: readonly (keyof Details & string)[],
-  type: string,
-): Readonly<Details> | undefined {
-  return detailsOf<Details>(details, required, { path: { type }, types: foxhoundWire.types });
-}
-
 /**
  * The call names an attempt that already ended: its handler returned, it failed or was skipped, its lease ended, or its Run stopped. Nothing it asked for was done, so a forgotten `await` never silently loses a link.
  */
@@ -24,9 +16,13 @@ export class AttemptEndedError extends ProgramError<"attempt_ended"> {
    */
   readonly typedDetails: Readonly<AttemptEndedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "AttemptEndedDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "AttemptEndedError", code: "attempt_ended", group: "program", retryable: false });
-    this.typedDetails = wireDetails<AttemptEndedDetails>(fields.details, [], "AttemptEndedDetails");
+    this.typedDetails = detailsOf<AttemptEndedDetails>(fields.details, [], AttemptEndedError.detailsWire);
   }
 }
 
@@ -97,9 +93,13 @@ export class DatasetKeyInvalidError extends ProgramError<"dataset_key_invalid"> 
    */
   readonly typedDetails: Readonly<DatasetKeyInvalidDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "DatasetKeyInvalidDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DatasetKeyInvalidError", code: "dataset_key_invalid", group: "program", retryable: false });
-    this.typedDetails = wireDetails<DatasetKeyInvalidDetails>(fields.details, ["dataset"], "DatasetKeyInvalidDetails");
+    this.typedDetails = detailsOf<DatasetKeyInvalidDetails>(fields.details, ["dataset"], DatasetKeyInvalidError.detailsWire);
   }
 }
 
@@ -154,9 +154,13 @@ export class FetchHandlerFailedError extends ProgramError<"fetch_handler_failed"
    */
   readonly typedDetails: Readonly<FetchHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "FetchHandlerFailedDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "FetchHandlerFailedError", code: "fetch_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<FetchHandlerFailedDetails>(fields.details, ["backend"], "FetchHandlerFailedDetails");
+    this.typedDetails = detailsOf<FetchHandlerFailedDetails>(fields.details, ["backend"], FetchHandlerFailedError.detailsWire);
   }
 }
 
@@ -170,9 +174,13 @@ export class HandlerFailedError extends ProgramError<"handler_failed"> {
    */
   readonly typedDetails: Readonly<HandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "HandlerFailedDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "HandlerFailedError", code: "handler_failed", group: "program", retryable: true });
-    this.typedDetails = wireDetails<HandlerFailedDetails>(fields.details, ["exceptionType", "exceptionMessage", "exceptionStack"], "HandlerFailedDetails");
+    this.typedDetails = detailsOf<HandlerFailedDetails>(fields.details, ["exceptionType", "exceptionMessage", "exceptionStack"], HandlerFailedError.detailsWire);
   }
 }
 
@@ -313,9 +321,13 @@ export class PayloadInvalidError extends ProgramError<"payload_invalid"> {
    */
   readonly typedDetails: Readonly<PayloadInvalidDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PayloadInvalidDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PayloadInvalidError", code: "payload_invalid", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PayloadInvalidDetails>(fields.details, ["label"], "PayloadInvalidDetails");
+    this.typedDetails = detailsOf<PayloadInvalidDetails>(fields.details, ["label"], PayloadInvalidError.detailsWire);
   }
 }
 
@@ -329,9 +341,13 @@ export class PayloadSchemaChangedError extends ProgramError<"payload_schema_chan
    */
   readonly typedDetails: Readonly<PayloadSchemaChangedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PayloadSchemaChangedDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PayloadSchemaChangedError", code: "payload_schema_changed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PayloadSchemaChangedDetails>(fields.details, ["label", "failing", "pending", "crawlRequestId", "issues"], "PayloadSchemaChangedDetails");
+    this.typedDetails = detailsOf<PayloadSchemaChangedDetails>(fields.details, ["label", "failing", "pending", "crawlRequestId", "issues"], PayloadSchemaChangedError.detailsWire);
   }
 }
 
@@ -402,9 +418,13 @@ export class ResponseNotDocumentError extends ProgramError<"response_not_documen
    */
   readonly typedDetails: Readonly<ResponseNotDocumentDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ResponseNotDocumentDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ResponseNotDocumentError", code: "response_not_document", group: "program", retryable: false });
-    this.typedDetails = wireDetails<ResponseNotDocumentDetails>(fields.details, ["contentType", "call"], "ResponseNotDocumentDetails");
+    this.typedDetails = detailsOf<ResponseNotDocumentDetails>(fields.details, ["contentType", "call"], ResponseNotDocumentError.detailsWire);
   }
 }
 
@@ -434,10 +454,14 @@ export class ResponseUnavailableError extends PageError<"response_unavailable"> 
    */
   readonly typedDetails: Readonly<ResponseUnavailableDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ResponseUnavailableDetails" }, types: foxhoundWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ResponseUnavailableError", code: "response_unavailable", group: "page", retryable: true });
     this.retryAfter = retryAfterOf(fields.details);
-    this.typedDetails = wireDetails<ResponseUnavailableDetails>(fields.details, [], "ResponseUnavailableDetails");
+    this.typedDetails = detailsOf<ResponseUnavailableDetails>(fields.details, [], ResponseUnavailableError.detailsWire);
   }
 }
 

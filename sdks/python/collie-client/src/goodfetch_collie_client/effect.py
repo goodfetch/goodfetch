@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
 
 import anyio
+from pydantic import BaseModel
 
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.caller import result_of
@@ -93,7 +94,12 @@ class EffectReconciled:
 
 @dataclass(frozen=True)
 class EffectSourceUnknown:
-    """A source a newer engine sent that this SDK does not know (ADR 0079)."""
+    """An `effect.open` reply the SDK could not decode.
+
+    A newer engine may send an unknown `answer` (ADR 0079). A known answer
+    may also lack a required field, such as `idempotency_key` for `perform`.
+    In either case, `raw` preserves all the fields the engine sent.
+    """
 
     source: str
     """The `answer` string the engine sent."""
@@ -140,34 +146,31 @@ def _output_invalid_error(key: str, problem: str) -> EffectOutputInvalidError:
     )
 
 
+def _decoded(answer: object) -> bool:
+    """Whether `result_of` built a member, rather than leaving the answer as sent."""
+    return isinstance(answer, BaseModel)
+
+
 def _decode_opened(
     raw: object,
 ) -> tuple[str, str] | EffectResult[object]:
     """Decodes `effect.open` into `(entry, idempotency_key)` or a finished result."""
-    members = object_members(raw)
-    answer = members.get("answer") if members is not None else None
-    if answer not in ("perform", "journal", "reconciled"):
-        return EffectSourceUnknown(
-            source=str(answer or ""),
-            raw=dict(members) if members is not None else {},
-        )
-    from goodfetch_collie_client.generated.models import (
-        EffectOpened,
-        EffectOpened1,
-        EffectOpened2,
-        EffectOpened3,
-    )
+    from goodfetch_collie_client.generated.models import EffectOpened
 
     opened = result_of(EffectOpened, raw).root
-    if isinstance(opened, EffectOpened1):
+    if not _decoded(opened):
+        members = object_members(raw) or {}
+        return EffectSourceUnknown(
+            source=str(members.get("answer") or ""), raw=dict(members)
+        )
+    if opened.answer == "perform":
         return (opened.entry, opened.idempotency_key)
-    if isinstance(opened, EffectOpened2):
+    if opened.answer == "journal":
         return EffectDone(
             source="journal",
             output=opened.output,
             performed_at=opened.performed_at,
         )
-    assert isinstance(opened, EffectOpened3)
     return EffectReconciled(
         reconciled_by=opened.reconciled_by,
         reconciled_at=opened.reconciled_at,
@@ -175,27 +178,32 @@ def _decode_opened(
 
 
 def _finish_returned(key: str, value: _T, raw_closed: object) -> EffectDone[_T]:
-    from goodfetch_collie_client.generated.models import (
-        EffectClosed,
-        EffectClosed1,
-        EffectClosed3,
-    )
+    from goodfetch_collie_client.generated.models import EffectClosed
 
     closed = result_of(EffectClosed, raw_closed).root
-    if isinstance(closed, EffectClosed1):
+    if not _decoded(closed) or closed.judged == "dropped":
+        raise _output_invalid_error(key, "the engine dropped the Effect entry")
+    if closed.judged == "done":
         return EffectDone(
             source="performed",
             output=value,
             performed_at=closed.performed_at,
         )
-    if isinstance(closed, EffectClosed3):
-        err = _uncertain_error(closed.effect)
-        if closed.cause == "effect_output_invalid":
-            raise err from _output_invalid_error(
-                key, "output exceeded `effect.output.max_size`"
-            )
-        raise err
-    raise _output_invalid_error(key, "the engine dropped the Effect entry")
+    err = _uncertain_error(closed.effect)
+    if closed.cause == "effect_output_invalid":
+        raise err from _output_invalid_error(
+            key, "output exceeded `effect.output.max_size`"
+        )
+    raise err
+
+
+def _raise_if_uncertain(raw_closed: object, cause: BaseException) -> None:
+    """Only a confirmed uncertain result can replace the original error."""
+    from goodfetch_collie_client.generated.models import EffectClosed
+
+    closed = result_of(EffectClosed, raw_closed).root
+    if _decoded(closed) and closed.judged == "uncertain":
+        raise _uncertain_error(closed.effect) from cause
 
 
 def _open_params(run_id: str, key: str, repeatable: bool) -> EffectOpenParams:
@@ -220,8 +228,6 @@ async def run_effect_async(
 ) -> EffectResult[_T]:
     """Runs `effect.open`, `body`, and `effect.close` on an async Run."""
     from goodfetch_collie_client.generated.models import (
-        EffectClosed,
-        EffectClosed3,
         EffectOutcome,
         EffectOutcome1,
         EffectOutcome2,
@@ -259,9 +265,7 @@ async def run_effect_async(
                     )
             raise
         raw_closed = await call("effect.close", _close_params(run_id, entry, outcome))
-        closed = result_of(EffectClosed, raw_closed).root
-        if isinstance(closed, EffectClosed3):
-            raise _uncertain_error(closed.effect) from error
+        _raise_if_uncertain(raw_closed, error)
         raise
 
     bad = non_json(value)
@@ -272,9 +276,7 @@ async def run_effect_async(
             "effect.close",
             _close_params(run_id, entry, EffectOutcome(EffectOutcome2(ended="threw"))),
         )
-        closed = result_of(EffectClosed, raw_closed).root
-        if isinstance(closed, EffectClosed3):
-            raise _uncertain_error(closed.effect) from output_error
+        _raise_if_uncertain(raw_closed, output_error)
         raise output_error
 
     raw_closed = await call(
@@ -298,8 +300,6 @@ def run_effect_sync(
 ) -> EffectResult[_T]:
     """Runs `effect.open`, `body`, and `effect.close` on a sync Run."""
     from goodfetch_collie_client.generated.models import (
-        EffectClosed,
-        EffectClosed3,
         EffectOutcome,
         EffectOutcome1,
         EffectOutcome2,
@@ -335,9 +335,7 @@ def run_effect_sync(
                 )
             raise
         raw_closed = call("effect.close", _close_params(run_id, entry, outcome))
-        closed = result_of(EffectClosed, raw_closed).root
-        if isinstance(closed, EffectClosed3):
-            raise _uncertain_error(closed.effect) from error
+        _raise_if_uncertain(raw_closed, error)
         raise
 
     bad = non_json(value)
@@ -348,9 +346,7 @@ def run_effect_sync(
             "effect.close",
             _close_params(run_id, entry, EffectOutcome(EffectOutcome2(ended="threw"))),
         )
-        closed = result_of(EffectClosed, raw_closed).root
-        if isinstance(closed, EffectClosed3):
-            raise _uncertain_error(closed.effect) from output_error
+        _raise_if_uncertain(raw_closed, output_error)
         raise output_error
 
     raw_closed = call(

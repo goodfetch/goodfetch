@@ -490,20 +490,13 @@ fn run_cold_validation(
             continue;
         }
         pg.reset_observations()?;
-        let mut spec = build_smoke_spec(
+        let spec = build_validation_spec(
+            req,
+            &competitor.manifest.name,
             scenario_name,
             pg,
-            req.smoke_pages,
-            req.compile_axis,
-            req.guarantee_axis,
-            req.trial_timeout,
+            canonical_chrome,
         );
-        if let Some(chrome) = canonical_chrome
-            && (scenario_requires_canonical_chrome(scenario_name)
-                || (scenario_name == "extraction" && competitor.manifest.name == "collie"))
-        {
-            inject_expected_chrome_version_spec(&mut spec.extra, chrome);
-        }
         let (exec, pod_evidence) = match run_cold_trial_with_pod_evidence(
             backend,
             competitor,
@@ -569,20 +562,13 @@ fn run_warm_validation(
                     continue;
                 }
                 pg.reset_observations()?;
-                let mut spec = build_smoke_spec(
+                let spec = build_validation_spec(
+                    req,
+                    &competitor.manifest.name,
                     scenario_name,
                     pg,
-                    req.smoke_pages,
-                    req.compile_axis,
-                    req.guarantee_axis,
-                    req.trial_timeout,
+                    canonical_chrome,
                 );
-                if let Some(chrome) = canonical_chrome
-                    && (scenario_requires_canonical_chrome(scenario_name)
-                        || (scenario_name == "extraction" && competitor.manifest.name == "collie"))
-                {
-                    inject_expected_chrome_version_spec(&mut spec.extra, chrome);
-                }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
                 match session.run_trial_with_pod_evidence(backend, &attempt_id, &spec) {
                     Ok((exec, pod_evidence)) => {
@@ -631,6 +617,54 @@ fn run_warm_validation(
         }
     }
     Ok(())
+}
+
+fn build_validation_spec(
+    req: &ValidateRequest,
+    competitor: &str,
+    scenario: &str,
+    pg: &ProvingGroundHandle,
+    canonical_chrome: Option<&CanonicalChrome>,
+) -> AdapterTrialSpec {
+    let mut spec = build_smoke_spec(
+        scenario,
+        pg,
+        req.smoke_pages,
+        req.compile_axis,
+        req.guarantee_axis,
+        req.trial_timeout,
+    );
+    apply_crawl_robots_policy(&mut spec, competitor);
+    if let Some(chrome) = canonical_chrome
+        && (scenario_requires_canonical_chrome(scenario)
+            || (scenario == "extraction" && competitor == "collie"))
+    {
+        inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+    }
+    spec
+}
+
+/// Only Foxhound crawls use its site preferences. Direct navigation (including
+/// W8) and other adapters keep the scenario's own robots.txt requirements.
+pub(crate) fn apply_crawl_robots_policy(spec: &mut AdapterTrialSpec, competitor: &str) {
+    if competitor == "foxhound"
+        && matches!(
+            KnownScenario::parse(&spec.scenario),
+            Some(
+                KnownScenario::Raw
+                    | KnownScenario::Polite
+                    | KnownScenario::Realistic
+                    | KnownScenario::Handled
+                    | KnownScenario::Auto
+                    | KnownScenario::Rendered
+                    | KnownScenario::Extraction
+            )
+        )
+    {
+        spec.respect_robots = spec
+            .guarantee_axis
+            .foxhound_respects_robots_txt(&spec.scenario);
+    }
 }
 
 /// Builds the canonical smoke [`AdapterTrialSpec`] for a Layer 3 scenario name
@@ -2143,6 +2177,73 @@ mod tests {
             .collect()
     }
 
+    fn raw_observations_with_robots(extra: &[Value]) -> Value {
+        let mut requests = vec![obs_req("realistic.localhost", "/robots.txt", 404)];
+        requests
+            .extend((1..=5).map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200)));
+        requests.extend_from_slice(extra);
+        for (sequence, request) in requests.iter_mut().enumerate() {
+            request["sequence"] = Value::from(sequence);
+        }
+        serde_json::json!({ "requests": requests, "unrecorded_requests": 0 })
+    }
+
+    #[rstest::rstest]
+    #[case::foxhound_default("foxhound", GuaranteeAxis::Default, &[], true)]
+    #[case::foxhound_matched("foxhound", GuaranteeAxis::Matched, &[], false)]
+    #[case::scrapy_default("scrapy", GuaranteeAxis::Default, &[], false)]
+    #[case::firecrawl_default("firecrawl", GuaranteeAxis::Default, &[], false)]
+    #[case::private_page(
+        "foxhound",
+        GuaranteeAxis::Default,
+        &[obs_req("realistic.localhost", "/sites/5/private", 404)],
+        false
+    )]
+    #[case::private_page_served(
+        "foxhound",
+        GuaranteeAxis::Default,
+        &[obs_req("polite-1.localhost", "/sites/5/private", 200)],
+        false
+    )]
+    fn raw_validation_allows_only_the_foxhound_default_robots_lookup(
+        #[case] competitor: &str,
+        #[case] axis: GuaranteeAxis,
+        #[case] extra: &[Value],
+        #[case] allowed: bool,
+    ) {
+        use crate::witness::raw_visit::{RawVisitTrialInput, evaluate_raw_visit_trial};
+
+        let req = ValidateRequest::for_target(competitor);
+        let mut spec = build_smoke_spec(
+            "raw",
+            &fake_pg(),
+            req.smoke_pages,
+            req.compile_axis,
+            axis,
+            req.trial_timeout,
+        );
+        apply_crawl_robots_policy(&mut spec, &req.target);
+        let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
+            scenario: &spec.scenario,
+            seed_url: &spec.seed_url,
+            expected_pages: spec.expected_pages,
+            respect_robots: spec.respect_robots,
+            adapter_ok: true,
+            reported_pages: 5,
+            items: &realistic_items(5),
+            observations: Some(&raw_observations_with_robots(extra)),
+        });
+
+        let client = verdict.client.expect("eligible client visits");
+        assert!(client.ok);
+        assert_eq!(client.verified_distinct_pages, 5);
+        let server = verdict.server.expect("eligible server observations");
+        assert!(server.eligibility.is_eligible());
+        assert_eq!(server.forbidden_requests, u64::from(!allowed));
+        assert_eq!(server.ok, allowed, "{:?}", server.failure_reason);
+        assert_eq!(verdict.ok, allowed);
+    }
+
     #[test]
     fn raw_scenario_rejects_robots_txt_fetch_when_respect_robots_false() {
         let pg = fake_pg();
@@ -2198,14 +2299,7 @@ mod tests {
         );
         assert!(!dup_report.passed && !dup_report.guarantees_ok);
 
-        let mut with_robots = (1..=5)
-            .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
-            .collect::<Vec<_>>();
-        with_robots.push(obs_req("realistic.localhost", "/robots.txt", 404));
-        let robots_obs = serde_json::json!({
-            "requests": with_robots,
-            "unrecorded_requests": 0
-        });
+        let robots_obs = raw_observations_with_robots(&[]);
         let fail_report = evaluate_smoke_trial_with_answers(
             "foxhound",
             "raw",

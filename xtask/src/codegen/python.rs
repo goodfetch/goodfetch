@@ -176,6 +176,10 @@ pub(super) const DATAMODEL_CODEGEN_OPTIONS: [&str; 19] = [
 mod durations;
 mod enum_members;
 mod handle_classes;
+pub(super) use handle_classes::{
+    explain_declaration, explain_handle_declaration, listener_declaration, member_declaration,
+    read_declaration,
+};
 mod mcp_tools;
 pub(super) mod model_defaults;
 mod points_in_time;
@@ -667,6 +671,15 @@ fn connection(layer: &Layer) -> String {
     ));
     text.push_str("\nfrom typing import Final\n");
     text.push_str(&shared);
+    if layer.product == Product::Collie {
+        let _ = write!(
+            text,
+            "\nDEFAULT_MAX_PENDING_CALLS: Final = {}\n\"\"\"Calls the Client holds waiting for answers (ADR 0081).\"\"\"\n\nDEFAULT_MAX_QUEUED_WRITE_BYTES: Final = {}\n\"\"\"Bytes the Client holds waiting to write (ADR 0081).\"\"\"\n\nDEFAULT_MAX_LISTENER_QUEUE: Final = {}\n\"\"\"Events queued for one listener (ADR 0081).\"\"\"\n",
+            (goodfetch_protocol::connection::CONNECTION_MAX_PENDING_CALLS.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_QUEUED_WRITE_BYTES.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_LISTENER_QUEUE.default)(),
+        );
+    }
     let _ = write!(
         text,
         "\n{constant}_ENGINE_PATH_VARIABLE: Final = {variable:?}\n\"\"\"The variable naming {name}'s executable (ADR 0090).\"\"\"\n\n{constant}_EXECUTABLE: Final = {:?}\n\"\"\"The name of {name}'s executable (ADR 0090).\"\"\"\n",
@@ -677,25 +690,20 @@ fn connection(layer: &Layer) -> String {
 
 fn operations(layer: &Layer) -> String {
     let product = layer.product.name();
-    // A read sends nothing, so no client calls it by name: its handle
-    // answers it (issue 2798).
-    let sent = || {
-        layer
-            .operations
-            .iter()
-            .filter(|operation| operation.sends())
-    };
-    let types: BTreeSet<String> = sent()
+    let types: BTreeSet<String> = layer
+        .sending_operations()
         .flat_map(|operation| [operation.params.0.clone(), operation.result.0.clone()])
         .collect();
-    let deprecates = sent().any(|operation| operation.deprecated.is_some());
+    let deprecates = layer
+        .sending_operations()
+        .any(|operation| operation.deprecated.is_some());
     let mut text = header(&format!(
         "{product}'s operations, each an async method and a sync one (ADR 0038)."
     ));
     text.push_str(
         "\nfrom collections.abc import Mapping\nfrom typing import TYPE_CHECKING, Final, Literal\n\n",
     );
-    let returns = sent().next().is_some();
+    let returns = layer.sending_operations().next().is_some();
     if deprecates {
         text.push_str("from typing_extensions import deprecated\n\n");
     }
@@ -713,7 +721,7 @@ fn operations(layer: &Layer) -> String {
             "\n\nclass {prefix}{product}Operations:\n    \"\"\"{product}'s operations, each a{} {mode} method.\"\"\"\n\n    def __init__(self, caller: {caller}) -> None:\n        \"\"\"Takes the runtime that sends each call.\"\"\"\n        self._caller = caller\n",
             if asynchronous { "n" } else { "" }
         );
-        for operation in sent() {
+        for operation in layer.sending_operations() {
             body.push('\n');
             if let Some(deprecated) = &operation.deprecated {
                 body.push_str(&deprecated_decorator(deprecated));
@@ -768,7 +776,7 @@ fn operations(layer: &Layer) -> String {
     text.push_str(&body);
     text.push_str(&registries(
         "operations",
-        layer.operations.iter().map(|operation| {
+        layer.operations().map(|operation| {
             (
                 operation.name.as_str(),
                 operation.stability,
@@ -787,13 +795,8 @@ fn operation_classes(text: &mut String, layer: &Layer) {
     text.push_str(
         "\nOPERATION_CLASSES: Final[Mapping[str, Literal[\"read\", \"idempotent_write\", \"effect\"]]] = {\n",
     );
-    for operation in &layer.operations {
-        let _ = writeln!(
-            text,
-            "    {:?}: {:?},",
-            operation.name,
-            operation.class.as_str()
-        );
+    for (name, class) in layer.operation_classes() {
+        let _ = writeln!(text, "    {:?}: {:?},", name, class.as_str());
     }
     text.push_str(
         "}\n\"\"\"The class of each operation (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079).\"\"\"\n",

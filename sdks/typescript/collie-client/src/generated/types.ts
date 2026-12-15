@@ -5762,6 +5762,13 @@ export interface DaemonState {
   productVersion: ProductVersion;
 }
 /**
+ * What `daemon_stop_unconfirmed` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonStopUnconfirmedDetails".
+ */
+export interface DaemonStopUnconfirmedDetails {}
+/**
  * What `daemon.stop` answers, before the Daemon stops.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema

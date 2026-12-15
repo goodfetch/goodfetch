@@ -22,7 +22,7 @@ use goodfetch_protocol::events::{
 };
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::error::Error;
@@ -85,9 +85,8 @@ struct Subscription {
     sender: Sender,
     /// Its call's id, once sent.
     call: CallId,
-    /// Where a reader whose own call ended asks its task to let it go once
-    /// it handed the events heard before.
-    finished: mpsc::UnboundedSender<u64>,
+    /// Wakes its task to let go the readers marked [`Reader::finished`].
+    finishing: Notify,
     /// How many events each reader's queue holds.
     bound: ListenerQueue,
     state: Mutex<State>,
@@ -110,6 +109,9 @@ struct State {
 struct Reader {
     key: u64,
     interest: Interest,
+    /// Whether its own call ended: the task lets it go once it handed the
+    /// events heard before.
+    finished: bool,
     taken: mpsc::UnboundedSender<Taken>,
     queue: Arc<Mutex<Queue>>,
 }
@@ -188,7 +190,7 @@ impl Membership {
     /// call, such as those the engine published before it answered the
     /// reader's own call: its receiver then ends.
     pub(crate) fn finish(&self) {
-        let _ended = self.subscription.finished.send(self.key);
+        self.subscription.finish(self.key);
     }
 }
 
@@ -226,6 +228,8 @@ impl Published {
     /// call. It hears what it takes through the [`Received`] it gets, until
     /// its membership is dropped.
     pub(crate) fn join(&self, interest: Interest) -> (Membership, Received) {
+        // Unbounded, yet it holds at most `bound` events, which
+        // [`Reader::take`] counts, and the end of the Subscription.
         let (taken, receiver) = mpsc::unbounded_channel();
         let queue = Arc::new(Mutex::new(Queue::default()));
         let mut current = lock(&self.0.current);
@@ -236,6 +240,7 @@ impl Published {
         state.readers.push(Reader {
             key,
             interest,
+            finished: false,
             taken,
             queue: Arc::clone(&queue),
         });
@@ -262,7 +267,6 @@ impl Published {
         let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
         let (reply, replied) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
-        let (finished, finishing) = mpsc::unbounded_channel();
         let params = serde_json::to_value(EventsSubscribeParams::default())
             .expect("invariant: `events.subscribe`'s params serialize");
         let call = self.0.sender.call_granting(
@@ -280,7 +284,7 @@ impl Published {
         let subscription = Arc::new(Subscription {
             sender: self.0.sender.clone(),
             call,
-            finished,
+            finishing: Notify::new(),
             bound: self.0.bound,
             state: Mutex::new(State {
                 readers: Vec::new(),
@@ -296,7 +300,6 @@ impl Published {
             heard,
             replied,
             stopped,
-            finishing,
         );
         self.0.tasks.spawn_on(reading, &self.0.handle);
         subscription
@@ -312,19 +315,21 @@ async fn read(
     mut heard: mpsc::Receiver<Heard>,
     mut replied: oneshot::Receiver<Result<Value, Error>>,
     mut stopped: oneshot::Receiver<()>,
-    mut finishing: mpsc::UnboundedReceiver<u64>,
 ) {
     loop {
         tokio::select! {
             biased;
             _ = &mut stopped => return,
             Some(heard) = heard.recv() => subscription.hear(heard),
-            Some(key) = finishing.recv() => {
-                // Its call's answer came after these on the Connection.
+            () = subscription.finishing.notified() => {
+                let finished = subscription.finished();
+                // Their calls' answers came after these on the Connection.
                 while let Ok(heard) = heard.try_recv() {
                     subscription.hear(heard);
                 }
-                subscription.leave(&core, key);
+                for key in finished {
+                    subscription.leave(&core, key);
+                }
             }
             reply = &mut replied => {
                 let failure = match reply {
@@ -342,6 +347,23 @@ async fn read(
 impl Subscription {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Marks the reader `key` finished, and wakes the task to let it go.
+    fn finish(&self, key: u64) {
+        let mut state = self.lock();
+        if let Some(reader) = state.readers.iter_mut().find(|reader| reader.key == key) {
+            reader.finished = true;
+        }
+        drop(state);
+        self.finishing.notify_one();
+    }
+
+    /// The readers marked finished that have not left.
+    fn finished(&self) -> Vec<u64> {
+        let state = self.lock();
+        let finished = state.readers.iter().filter(|reader| reader.finished);
+        finished.map(|reader| reader.key).collect()
     }
 
     /// Lets the reader `key` go, if it has not left yet; the last to leave

@@ -18,11 +18,11 @@ use hyper::body::Bytes;
 use hyper::{Request, Response};
 
 use crate::clock::Clock;
-use crate::egress::{ConfiguredKind, Refused};
+use crate::egress::ConfiguredKind;
 use crate::http_client::{EndpointSettings, WholeFailure};
 use crate::retry_after;
 use crate::secrets::ProviderInputs;
-use crate::tls::{CertificateInvalid, ClientCertificateFailure, ClientCertificates};
+use crate::tls::ClientCertificates;
 
 #[cfg(test)]
 mod tests;
@@ -37,28 +37,6 @@ pub const ANSWER_LIMIT: usize = 1024 * 1024;
 pub struct SecretProviderEndpoint {
     endpoint: EndpointSettings,
     clock: Clock,
-}
-
-/// Why a request to a Secret provider's endpoint got no whole answer.
-#[derive(Debug, thiserror::Error)]
-pub enum EndpointFailure {
-    /// The egress policy refused the endpoint before any connection.
-    #[error("{0}")]
-    Refused(Refused),
-    /// The endpoint's certificate failed verification, so nothing was
-    /// sent.
-    #[error("{0}")]
-    CertificateInvalid(CertificateInvalid),
-    /// The client certificate `tls.client_certificates` lists for the
-    /// endpoint's host cannot be presented, so nothing was sent.
-    #[error("{0}")]
-    ClientCertificate(ClientCertificateFailure),
-    /// No answer, or a connection that broke.
-    #[error("the Secret provider's endpoint did not answer")]
-    Network,
-    /// The answer was longer than [`ANSWER_LIMIT`].
-    #[error("the Secret provider's endpoint answered more than {ANSWER_LIMIT} bytes")]
-    TooLong,
 }
 
 impl SecretProviderEndpoint {
@@ -87,7 +65,7 @@ impl SecretProviderEndpoint {
     ///
     /// # Errors
     ///
-    /// [`EndpointFailure`] when the policy refused the endpoint, its
+    /// [`WholeFailure`] when the policy refused the endpoint, its
     /// certificate failed, the client certificate listed for its host
     /// cannot be presented, or it gave no whole answer; the Secret-provider
     /// driver bounds how long it waits.
@@ -95,21 +73,10 @@ impl SecretProviderEndpoint {
     /// # Cancel safety
     ///
     /// Dropping the future closes the connection it opened.
-    pub async fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, EndpointFailure> {
+    pub async fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, WholeFailure> {
         self.endpoint
             .send_whole(ConfiguredKind::SecretProvider, request, ANSWER_LIMIT)
             .await
-            .map_err(|failure| match failure {
-                WholeFailure::Refused(refused) => EndpointFailure::Refused(refused),
-                WholeFailure::CertificateInvalid(invalid) => {
-                    EndpointFailure::CertificateInvalid(invalid)
-                }
-                WholeFailure::ClientCertificate(failure) => {
-                    EndpointFailure::ClientCertificate(failure)
-                }
-                WholeFailure::Network => EndpointFailure::Network,
-                WholeFailure::TooLong { .. } => EndpointFailure::TooLong,
-            })
     }
 
     /// The wait the `Retry-After` of `answer`, an answer the endpoint just

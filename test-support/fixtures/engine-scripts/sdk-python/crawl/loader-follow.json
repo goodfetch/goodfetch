@@ -1,0 +1,36 @@
+{
+  "description": "A reader following the Run requests Records after its cursor without first asking for a page.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": { "run_id": "read-run", "dataset": "catalog", "after": 2 }
+      }
+    },
+    { "expect": { "method": "$/credit", "params": { "id": 1, "credits": 16 } } },
+    { "reply": { "result": { "count": 0, "last": 2 } } }
+  ]
+}

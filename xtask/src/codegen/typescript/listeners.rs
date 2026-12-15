@@ -17,6 +17,12 @@ use super::super::naming::{camel, pascal, snake};
 use super::doc;
 use super::markers::warnings;
 
+pub(in crate::codegen) fn listener_declaration(class: &str) -> String {
+    format!(
+        "on<Name extends keyof {class}Events>(event: Name, listener: Listener<{class}Events[Name]>): Subscription"
+    )
+}
+
 /// What `handle`'s listener adds to its class, if it has one: the
 /// declarations before the class, and its `on` member, which warns of the
 /// markers the `registry` of events gives the event listened to.
@@ -156,7 +162,8 @@ fn opened_class(class: &str, listened: &Listened, opens: &Opens, registry: &str)
     }
     let _ = write!(
         text,
-        "    this.#events = events;\n  }}\n\n  /** Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `{class}` raises `listener_failed`. */\n  on<Name extends keyof {value}Events>(event: Name, listener: Listener<{value}Events[Name]>): Subscription {{\n    const listened = {constant}[event];\n    warnEntry({registry}, listened);\n    return this.#events.listen(listened, listener);\n  }}\n}}\n"
+        "    this.#events = events;\n  }}\n\n  /** Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `{class}` raises `listener_failed`. */\n  {} {{\n    const listened = {constant}[event];\n    warnEntry({registry}, listened);\n    return this.#events.listen(listened, listener);\n  }}\n}}\n",
+        listener_declaration(&value)
     );
     text
 }
@@ -282,7 +289,8 @@ fn listener_member(
     };
     let _ = write!(
         text,
-        "  on<Name extends keyof {class}Events>(event: Name, listener: Listener<{class}Events[Name]>): Subscription {{\n{}    const listened = {events}[event];\n    warnEntry({registry}, `{namespace}.${{listened}}`);\n    return this.#host.listen({:?}, {{ {}: this.#host.id, {}: listened }}, `{namespace}.${{listened}}`, listener{opens});\n  }}\n",
+        "  {} {{\n{}    const listened = {events}[event];\n    warnEntry({registry}, `{namespace}.${{listened}}`);\n    return this.#host.listen({:?}, {{ {}: this.#host.id, {}: listened }}, `{namespace}.${{listened}}`, listener{opens});\n  }}\n",
+        listener_declaration(class),
         warnings(operation),
         operation.name,
         camel(&handle.id.param),
@@ -368,7 +376,8 @@ fn published_member(
     );
     let _ = write!(
         text,
-        "  on<Name extends keyof {class}Events>(event: Name, listener: Listener<{class}Events[Name]>): Subscription {{\n{}    const listened = {events}[event];\n    warnEntry({registry}, `{namespace}.${{listened}}`);\n    const build = {events}_VALUES[event];\n    return this.#host.listenPublished({:?}, {{ {}: this.#host.id, {}: listened }}, `{namespace}.${{listened}}`, {id:?}, (payload: {class}Payloads[Name], dropped: number) => listener(build(this, this.#host, payload), dropped));\n  }}\n",
+        "  {} {{\n{}    const listened = {events}[event];\n    warnEntry({registry}, `{namespace}.${{listened}}`);\n    const build = {events}_VALUES[event];\n    return this.#host.listenPublished({:?}, {{ {}: this.#host.id, {}: listened }}, `{namespace}.${{listened}}`, {id:?}, (payload: {class}Payloads[Name], dropped: number) => listener(build(this, this.#host, payload), dropped));\n  }}\n",
+        listener_declaration(class),
         warnings(operation),
         operation.name,
         camel(&handle.id.param),

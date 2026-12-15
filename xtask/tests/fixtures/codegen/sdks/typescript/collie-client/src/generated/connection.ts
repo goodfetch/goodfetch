@@ -50,6 +50,15 @@ export const PROJECT_FORMAT = "user-configuration";
 /** The version `major.minor` of that format this package reads (ADR 0030). */
 export const PROJECT_FORMAT_VERSION = "0.1";
 
+/** Calls the Client holds waiting for answers (ADR 0081). */
+export const DEFAULT_MAX_PENDING_CALLS = 10000;
+
+/** Bytes the Client holds waiting to write (ADR 0081). */
+export const DEFAULT_MAX_QUEUED_WRITE_BYTES = 67108864;
+
+/** Events queued for one listener (ADR 0081). */
+export const DEFAULT_MAX_LISTENER_QUEUE = 1024;
+
 /** The variable naming Collie's executable (ADR 0090). */
 export const COLLIE_ENGINE_PATH_VARIABLE = "GOODFETCH_COLLIE_ENGINE_PATH";
 

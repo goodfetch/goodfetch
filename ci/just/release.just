@@ -11,7 +11,7 @@ fetch:
       [[ -f "$d/competitor.toml" ]] || continue; \
       if [[ -f "$d/Cargo.toml" ]]; then cargo fetch --locked --manifest-path "$d/Cargo.toml"; fi; \
       if [[ -f "$d/pnpm-lock.yaml" ]]; then pnpm install --frozen-lockfile --dir "$d"; fi; \
-      if [[ -f "$d/uv.lock" ]]; then uv sync --frozen --directory "$d"; fi; \
+      if [[ -f "$d/uv.lock" ]]; then env -u UV_PYTHON uv sync --frozen --directory "$d"; fi; \
     done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.

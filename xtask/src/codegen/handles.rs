@@ -419,6 +419,22 @@ pub(super) struct SubObject<'a> {
     pub(super) members: Vec<Member<'a>>,
 }
 
+impl SubObject<'_> {
+    /// A sub-object is Experimental when every operation it groups is Experimental.
+    pub(super) fn stability(&self) -> Stability {
+        if !self.members.is_empty()
+            && self
+                .members
+                .iter()
+                .all(|member| member.operation.stability == Stability::Experimental)
+        {
+            Stability::Experimental
+        } else {
+            Stability::Stable
+        }
+    }
+}
+
 /// One namespace's handle.
 pub(super) struct Handle<'a> {
     pub(super) namespace: &'static str,
@@ -1092,7 +1108,7 @@ fn opened_value(
 /// The namespace of the handle whose opener answers `payload`, a round trip
 /// named `new_<namespace>` of a namespace in [`HANDLES`], if one does.
 fn opened_by(layer: &Layer, payload: &str) -> Option<&'static str> {
-    layer.operations.iter().find_map(|operation| {
+    layer.operations().find_map(|operation| {
         let (_, name) = operation.name.rsplit_once('.')?;
         let opened = name.strip_prefix("new_")?;
         let namespace = HANDLES.into_iter().find(|handle| *handle == opened)?;
@@ -1145,7 +1161,7 @@ fn handle_of_namespace<'a>(
     namespace: &'static str,
 ) -> Result<Option<Handle<'a>>> {
     let mut found: Option<Handle<'a>> = None;
-    for operation in &layer.operations {
+    for operation in layer.operations() {
         let Some((path, name)) = operation.name.rsplit_once('.') else {
             continue;
         };
@@ -1264,8 +1280,7 @@ fn build_member<'a>(
 /// `id_param` (such as `session_id`; ADR 0083, issue #3082).
 fn explain_operation<'a>(layer: &'a Layer, id_param: &str) -> Option<&'a Operation> {
     let operation = layer
-        .operations
-        .iter()
+        .operations()
         .find(|operation| operation.name == "config.explain")?;
     let schema = layer.definitions.get(&operation.params.0)?;
     schema["properties"]

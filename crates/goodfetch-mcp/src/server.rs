@@ -32,7 +32,7 @@ use crate::profiles::{CODE_MODE_OPERATION, ResolvedProfile};
 use crate::projection::{error_tool_result, success_tool_result};
 use crate::resources::{EXPORTS_URI_PREFIX, ResourceStore};
 use crate::revisions;
-use crate::sync::AsyncMutex;
+use crate::sync::Mutex;
 
 /// Bounded queue for forwarding engine progress updates to MCP notifications.
 const PROGRESS_BUFFER: usize = 32;
@@ -138,7 +138,7 @@ enum SessionEngine {
 struct SessionState {
     engine: SessionEngine,
     tasks: TaskTracker,
-    exports: AsyncMutex<ExportRegistry>,
+    exports: Mutex<ExportRegistry>,
 }
 
 impl Drop for SessionState {
@@ -171,7 +171,7 @@ impl McpServer {
             session: Arc::new(SessionState {
                 engine: SessionEngine::Connected(engine),
                 tasks: TaskTracker::new(),
-                exports: AsyncMutex::new(ExportRegistry::default()),
+                exports: Mutex::new(ExportRegistry::default()),
             }),
         }
     }
@@ -203,7 +203,7 @@ impl McpServer {
                     stateless_link,
                 },
                 tasks: TaskTracker::new(),
-                exports: AsyncMutex::new(ExportRegistry::default()),
+                exports: Mutex::new(ExportRegistry::default()),
             }),
         }
     }
@@ -298,10 +298,7 @@ impl ServerHandler for McpServer {
             return Ok(ReadResourceResponse::from(result));
         }
         if request.uri.starts_with(EXPORTS_URI_PREFIX) {
-            let registered = {
-                let guard = self.session.exports.lock().await;
-                guard.get(&request.uri)
-            };
+            let registered = self.session.exports.lock().get(&request.uri);
             if let Some(export) = registered {
                 return self
                     .read_export_resource(&request.uri, &export, &context)
@@ -449,9 +446,7 @@ impl ServerHandler for McpServer {
         }
 
         let tool_result = match outcome {
-            Ok(value) if projected.operation == "run.export" => {
-                self.export_tool_result(value).await
-            }
+            Ok(value) if projected.operation == "run.export" => self.export_tool_result(value),
             Ok(value) => success_tool_result(value),
             Err(error) => error_tool_result(&error, Some(projected.operation)),
         };
@@ -460,7 +455,7 @@ impl ServerHandler for McpServer {
 }
 
 impl McpServer {
-    async fn export_tool_result(&self, value: Value) -> CallToolResult {
+    fn export_tool_result(&self, value: Value) -> CallToolResult {
         let json_text = serde_json::to_string(&value).expect("invariant: JSON value serializes");
         let mut content = vec![ContentBlock::text(json_text)];
         if let Some((uri, export)) = parse_export_descriptor(&value)
@@ -469,10 +464,7 @@ impl McpServer {
             let link = Resource::new(uri.clone(), export.export_id.clone())
                 .with_mime_type(export.mime_type)
                 .with_size(export.size);
-            {
-                let mut guard = self.session.exports.lock().await;
-                guard.insert(uri, export);
-            }
+            self.session.exports.lock().insert(uri, export);
             content.push(ContentBlock::resource_link(link));
         }
         let mut result = CallToolResult::success(content);

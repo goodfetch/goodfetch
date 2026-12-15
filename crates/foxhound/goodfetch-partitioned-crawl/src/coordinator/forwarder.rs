@@ -479,6 +479,7 @@ impl ForwarderHandle {
                 pending,
                 incomplete: Some(failure.record.clone()),
                 settlement: Some(failure.settlement.clone()),
+                recovery: None,
                 refused,
             };
         }
@@ -494,6 +495,7 @@ impl ForwarderHandle {
             incomplete,
             refused,
             settlement: guard.settlement.clone(),
+            recovery: None,
         }
     }
 

@@ -1951,6 +1951,119 @@ async fn an_older_notice_cannot_revive_links_beside_an_unclassified_failure(
     assert!(details.get("causes").is_none());
 }
 
+async fn member_status(source: Arc<State>) -> Value {
+    super::handoff::ForwardStatusHandler(source)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"run_id":"pending-p0"}),
+        )
+        .await
+        .unwrap()
+}
+
+#[rstest::rstest]
+#[case::prior_notice(64, true, json!(["beta.test"]), false, None, 4)]
+#[case::lost_notices(64, false, json!(["beta.test"]), false, None, 4)]
+#[case::zero_prior_notice(0, true, json!([]), true, None, 4)]
+#[case::zero_lost_notices(0, false, json!([]), true, None, 4)]
+#[case::with_refusal(64, false, json!(["beta.test"]), false, Some(1), 5)]
+#[tokio::test]
+async fn a_member_recovery_survives_polling_with_unclassified_losses(
+    #[case] bytes: u64,
+    #[case] prior_notice: bool,
+    #[case] domains: Value,
+    #[case] truncated: bool,
+    #[case] refused: Option<u64>,
+    #[case] expected: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crawl.report_domain_bytes = Some(64);
+    let (writer, member) = inline_store(&env);
+    crate::store::save_record(&member, crawl.clone())
+        .await
+        .unwrap();
+    let source = Arc::new(State::new(CrawlRuntime::default()));
+    source.bind_store(member);
+    let mut pending = pending_status(1, 7);
+    pending["incomplete"]["domains"] = json!(["later.test"]);
+    record_worker_notice(Arc::clone(&source), pending.clone()).await;
+    if let Some(count) = refused {
+        record_worker_notice(Arc::clone(&source), refusal_status(count, 0)).await;
+    }
+    record_worker_notice(source, recovered_status(2, 0)).await;
+    writer.stop().await;
+    let (reader, member) = inline_store(&env);
+    let reopened = Arc::new(State::new(CrawlRuntime::default()));
+    reopened.bind_store(member);
+    let status = member_status(reopened).await;
+    reader.stop().await;
+    // Earlier minors still see the failure in the original slot.
+    assert_eq!(status["incomplete"]["undelivered_count"], 4);
+    assert!(status.get("settlement").is_none());
+
+    crawl.incomplete_forwards.clear();
+    crawl.report_domain_bytes = Some(bytes);
+    save_crawl(&env, &crawl).await;
+    if prior_notice {
+        deliver_worker_notice(&env, pending.clone()).await;
+    }
+    let poll = || {
+        let reply = status.clone();
+        forwarding_peer(move || Ok(reply.clone()))
+    };
+    let first =
+        query_forwarding_report(&env, &CrawlRuntime::default(), poll(), "pending", None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, pending).await;
+    let delayed = report_after_reopen(&env, &crawl).await;
+    let second =
+        query_forwarding_report(&env, &CrawlRuntime::default(), poll(), "pending", None).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, recovered_status(2, 0)).await;
+    let direct = report_after_reopen(&env, &crawl).await;
+    let control = &direct["result"]["error"]["details"];
+    assert_eq!(control["undelivered_count"], expected, "{direct}");
+    assert_eq!(control["undelivered_count_unknown"], true);
+    assert_eq!(control["domains"], domains);
+    assert_eq!(control["domains_truncated"] == true, truncated);
+    assert_eq!(first["result"]["error"]["details"], *control, "{status}");
+    assert_eq!(reopened["result"]["error"]["details"], *control);
+    assert_eq!(delayed["result"]["error"]["details"], *control);
+    assert_eq!(second["result"]["error"]["details"], *control);
+    assert_eq!(durable["result"]["error"]["details"], *control);
+}
+
+#[rstest::rstest]
+#[case::different_source(json!({"source_run_id":"other"}), false)]
+#[case::zero_revision(json!({"revision":0}), false)]
+#[case::deferred(json!({"deferred":"Recovered"}), false)]
+#[case::ordinary_settlement(json!({}), true)]
+#[tokio::test]
+async fn contradictory_recovery_evidence_cannot_change_a_worker_balance(
+    #[case] invalid: Value,
+    #[case] ordinary: bool,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut recovery = recovered_status(3, 0)["settlement"].clone();
+    recovery
+        .as_object_mut()
+        .unwrap()
+        .extend(invalid.as_object().unwrap().clone());
+    let mut status =
+        json!({"pending":0, "incomplete":pending_status(1,9)["incomplete"], "recovery":recovery});
+    if ordinary {
+        status["settlement"] = recovered_status(3, 0)["settlement"].clone();
+    }
+    let first = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&first, 4);
+    assert_pending_report(&reopened, 4);
+}
+
 #[rstest::rstest]
 #[case::status_first(None, false, 64, json!(["beta.test","later.test"]), false)]
 #[case::same_revision(Some(1), false, 64, json!(["beta.test","later.test"]), false)]
@@ -1978,14 +2091,7 @@ async fn a_worker_status_preserves_an_independent_legacy_loss_across_recovery(
     let mut notice = pending_status(1, 1);
     notice["incomplete"]["domains"] = json!(["later.test"]);
     record_worker_notice(Arc::clone(&source), notice.clone()).await;
-    let status = super::handoff::ForwardStatusHandler(source)
-        .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
-            json!({"run_id":"pending-p0"}),
-        )
-        .await
-        .unwrap();
+    let status = member_status(source).await;
     owner.stop().await;
     assert_eq!(status["settlement"]["unclassified"]["undelivered_count"], 4);
 
@@ -2387,13 +2493,55 @@ async fn assert_report_across_recovery(
 
 async fn report_across_recovery(
     env: &TestEnv,
-    mut crawl: PartitionedCrawlRecord,
+    crawl: PartitionedCrawlRecord,
     earlier: Vec<Value>,
     concurrent: Value,
     later: Vec<Value>,
 ) -> Value {
+    report_during_recovery(
+        env,
+        crawl,
+        earlier,
+        concurrent,
+        later,
+        RecoveryWriter::Local,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryWriter {
+    Local,
+    Second,
+    SecondWhilePollsFail,
+    SecondWhileAllWritesFail,
+}
+
+async fn report_during_recovery(
+    env: &TestEnv,
+    mut crawl: PartitionedCrawlRecord,
+    earlier: Vec<Value>,
+    concurrent: Value,
+    later: Vec<Value>,
+    writer: RecoveryWriter,
+) -> Value {
     add_second_member(&mut crawl);
     save_crawl(env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(&path).unwrap();
+    if matches!(
+        writer,
+        RecoveryWriter::SecondWhilePollsFail | RecoveryWriter::SecondWhileAllWritesFail
+    ) {
+        // Reject every poll carrying losses while leaving the second
+        // writer's recovery free to commit, even if both race.
+        db.execute_batch(
+            "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
+             WHEN json_array_length(NEW.record_json, '$.incomplete_forwards') > 0
+             BEGIN SELECT RAISE(ABORT, 'report refused'); END;",
+        )
+        .unwrap();
+    }
 
     let observed = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&observed);
@@ -2414,6 +2562,12 @@ async fn report_across_recovery(
         "pending-p0" => {
             if let Some(status) = replies.lock().next() {
                 return Ok(status);
+            }
+            if writer == RecoveryWriter::SecondWhilePollsFail {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute_batch("DROP TRIGGER refuse_report")
+                    .unwrap();
             }
             *offline.lock() = true;
             Err(CallError::protocol(
@@ -2441,15 +2595,19 @@ async fn report_across_recovery(
     };
     let notice = async {
         observed.notified().await;
-        let ack = extensions[crate::handoff::PEER_FORWARD_RECOVERED]
-            .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
-                json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ack["ok"], true);
+        if writer == RecoveryWriter::Local {
+            let ack = extensions[crate::handoff::PEER_FORWARD_RECOVERED]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ack["ok"], true);
+        } else {
+            deliver_worker_notice(env, recovered_status(3, 0)).await;
+        }
         committed.send(true).unwrap();
     };
     let (served, first, ()) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -2462,7 +2620,220 @@ async fn report_across_recovery(
     .await
     .unwrap();
     served.unwrap();
+    if writer == RecoveryWriter::SecondWhileAllWritesFail {
+        db.execute_batch("DROP TRIGGER refuse_report").unwrap();
+    }
     first
+}
+
+fn peak_with_refusal() -> Value {
+    let mut peak = pending_status(2, 7);
+    peak["refused"] = refusal_status(1, 0)["incomplete"].clone();
+    peak
+}
+
+#[rstest::rstest]
+#[case::before(RecoveryWriter::SecondWhilePollsFail, vec![], vec![peak_with_refusal(), permanent_losses()], permanent_losses(), 5, 5)]
+#[case::between(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal()], vec![permanent_losses()], permanent_losses(), 5, 5)]
+#[case::after(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal(), permanent_losses()], vec![], permanent_losses(), 5, 5)]
+#[case::smaller_pending(RecoveryWriter::SecondWhilePollsFail, vec![peak_with_refusal(), pending_status(4, 2)], vec![], pending_status(4, 2), 3, 3)]
+#[case::committed(RecoveryWriter::Second, vec![peak_with_refusal(), permanent_losses()], vec![], permanent_losses(), 12, 5)]
+#[tokio::test]
+async fn retry_orders_worker_results_against_the_durable_recovery(
+    #[case] writer: RecoveryWriter,
+    #[case] earlier: Vec<Value>,
+    #[case] later: Vec<Value>,
+    #[case] latest: Value,
+    #[case] expected: u64,
+    #[case] confirmed: u64,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements.clear();
+    crawl.report_domain_bytes = Some(64);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        earlier,
+        json!({"pending":1}),
+        later,
+        writer,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    deliver_worker_notice(&env, pending_status(2, 7)).await;
+    let stale = report_after_reopen(&env, &crawl).await;
+    let last = report_with_final_status(&env, latest).await;
+    let durable = report_after_reopen(&env, &crawl).await;
+    assert_pending_report(&first, expected);
+    assert_pending_report(&reopened, expected);
+    assert_pending_report(&stale, expected);
+    assert_pending_report(&last, confirmed);
+    assert_pending_report(&durable, confirmed);
+}
+
+#[tokio::test]
+async fn retry_keeps_the_new_loss_domains_after_the_old_peak_is_retired() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.incomplete_forwards.clear();
+    crawl.forwarding_settlements.clear();
+    let mut loss = permanent_losses();
+    loss["incomplete"]["domains"] = json!(["gamma.test"]);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![pending_status(2, 7), loss],
+        json!({"pending":1}),
+        vec![],
+        RecoveryWriter::SecondWhilePollsFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    let details = &first["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{first}");
+    assert_eq!(details["domains"], json!(["gamma.test"]));
+    assert_ne!(details["domains_truncated"], true);
+    assert_eq!(reopened["result"]["error"]["details"], *details);
+}
+
+#[tokio::test]
+async fn retry_waits_for_confirmation_even_when_a_failed_outbox_counted_zero_rows() {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut empty = pending_status(4, 0);
+    empty["incomplete"]["reason"] = json!("outbox_spill_failed");
+    empty["incomplete"]["domains"] = json!([]);
+    empty["settlement"]["lost_domains"] = json!([]);
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![],
+        json!({"pending":1}),
+        vec![empty, recovered_status(5, 0)],
+        RecoveryWriter::SecondWhilePollsFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(first["result"]["completeness"], "incomplete", "{first}");
+    assert_eq!(
+        reopened["result"]["error"]["details"]["undelivered_count"], 0,
+        "{reopened}"
+    );
+    let confirmed = report_with_final_status(&env, recovered_status(5, 0)).await;
+    assert_eq!(
+        confirmed["result"]["completeness"], "complete",
+        "{confirmed}"
+    );
+}
+
+#[rstest::rstest]
+#[case::empty(vec![], "unverified")]
+#[case::rejected(vec![permanent_losses()], "incomplete")]
+#[tokio::test]
+async fn the_final_report_uses_the_committed_row_even_when_the_registry_lags(
+    #[case] later: Vec<Value>,
+    #[case] completeness: &str,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let first = report_during_recovery(
+        &env,
+        crawl.clone(),
+        vec![],
+        json!({"pending":1}),
+        later,
+        RecoveryWriter::SecondWhileAllWritesFail,
+    )
+    .await;
+    let reopened = report_after_reopen(&env, &crawl).await;
+    assert_eq!(first["result"]["completeness"], completeness, "{first}");
+    if completeness == "incomplete" {
+        assert_pending_report(&first, 4);
+    }
+    assert_eq!(reopened["result"]["completeness"], "complete", "{reopened}");
+}
+
+#[tokio::test]
+async fn a_late_recovery_cannot_recreate_a_removed_crawl_on_retry() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let replies = add_waiting_member(
+        &mut crawl,
+        vec![peak_with_refusal()],
+        recovered_status(3, 0),
+    );
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(REFUSE_REPORT).unwrap();
+    let peer = forwarding_peer(move || {
+        let reply = replies()?;
+        if reply["settlement"]["revision"] == 3 {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER refuse_report; DELETE FROM partitioned_crawls")
+                .unwrap();
+        }
+        Ok(reply)
+    });
+    let report =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", None).await;
+    assert_eq!(
+        report["error"]["data"]["code"], "invalid_params",
+        "{report}"
+    );
+    let (reader, reopened) =
+        inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    assert_eq!(
+        crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap(),
+        None
+    );
+    reader.stop().await;
+}
+
+#[rstest::rstest]
+#[case::another_decrease(pending_status(6, 1), true)]
+#[case::identical(pending_status(4, 2), false)]
+#[tokio::test]
+async fn a_failed_write_cannot_silently_discard_an_intermediate_balance(
+    #[case] third: Value,
+    #[case] ambiguous: bool,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements[0].revision = 1;
+    let replies = add_waiting_member(
+        &mut crawl,
+        vec![pending_status(2, 7), pending_status(4, 2), third],
+        json!({"pending":0}),
+    );
+    save_crawl(&env, &crawl).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(REFUSE_REPORT).unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(3),
+        query_forwarding_report(
+            &env,
+            &CrawlRuntime::default(),
+            forwarding_peer(replies),
+            "pending",
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    db.execute_batch("DROP TRIGGER refuse_report").unwrap();
+    if ambiguous {
+        assert_eq!(first["error"]["data"]["code"], "internal_error", "{first}");
+    } else {
+        assert_pending_report(&first, 7);
+    }
+    assert_pending_report(&report_after_reopen(&env, &crawl).await, 4);
 }
 
 fn mixed_worker_status() -> Value {

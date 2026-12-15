@@ -514,6 +514,10 @@ pub struct ForwardStatusResponse {
     /// A zero pending count alone does not establish recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<crate::store::ForwardingSettlement>,
+    /// An independent recovery when `incomplete` still holds an unversioned
+    /// loss. Earlier minors must see that loss without a paired settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::store::ForwardingSettlement>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.

@@ -952,10 +952,7 @@ impl State {
         // A replacement must not retire this handle between lookup and sampling.
         let forwarders = self.active_forwarders.lock();
         let live = forwarders.get(run_id).map(|handle| handle.status());
-        if live
-            .as_ref()
-            .is_some_and(|s| s.settlement.is_some() || s.pending > 0)
-        {
+        if live.as_ref().is_some_and(|s| s.pending > 0) {
             return live;
         }
         let registry = self.registry.read();
@@ -968,16 +965,32 @@ impl State {
         };
         let known = live.is_some();
         let mut status = live.unwrap_or_default();
-        status.settlement = crawl
+        let saved = crawl
             .forwarding_settlements
             .iter()
-            .find(|s| s.source_run_id == *run_id && s.source_partition == partition)
-            .cloned();
-        let mut refused = status.incomplete.take();
+            .find(|s| s.source_run_id == *run_id && s.source_partition == partition);
+        if let Some(worker) = &status.settlement
+            && saved.is_none_or(|s| s.revision < worker.revision)
+        {
+            return Some(status);
+        }
+        status.settlement = saved.cloned();
+        let mut refused = status.refused.take().or_else(|| {
+            status
+                .incomplete
+                .take()
+                .filter(|entry| entry.reason == store::ForwardingIncompleteReason::ForwarderClosed)
+        });
+        status.incomplete = None;
         for failure in &crawl.incomplete_forwards {
             if failure.source_run_id == *run_id && failure.source_partition == partition {
                 if failure.reason != store::ForwardingIncompleteReason::ForwarderClosed {
                     status.incomplete = Some(failure.clone());
+                    // This is the unversioned remainder of a typed drain.
+                    // A recovery and a worker failure are never a wire pair.
+                    if saved.is_some_and(|s| s.recovered) {
+                        status.settlement = None;
+                    }
                 } else if refused
                     .as_ref()
                     .is_none_or(|current| current.undelivered_count < failure.undelivered_count)
@@ -1125,85 +1138,105 @@ impl State {
         incoming: impl IntoIterator<Item = ForwardingIncompleteRecord>,
         settlements: impl IntoIterator<Item = ForwardingSettlement>,
     ) -> bool {
-        use store::ForwardingIncompleteReason::ForwarderClosed;
-
         let domain_bytes = ForwardDurabilityPolicy::for_record(record).report_domain_bytes;
-        let mut newer = BTreeSet::new();
-        for next in settlements {
-            let run = &next.source_run_id;
-            let source = next.source_partition;
-            if !next.belongs_to(record) {
-                continue;
-            }
-            if let Some(prev) = record
-                .forwarding_settlements
-                .iter()
-                .find(|prev| prev.source_run_id == *run && prev.source_partition == source)
-            {
-                if prev.revision >= next.revision
-                    || prev
-                        .lost
-                        .iter()
-                        .any(|(reason, count)| next.lost.get(reason) < Some(count))
-                {
-                    continue;
-                }
-            } else if next.recovered
-                && record.incomplete_forwards.iter().any(|entry| {
-                    entry.source_run_id == *run
-                        && entry.source_partition == source
-                        && entry.reason != ForwarderClosed
-                })
-            {
-                // A legacy failure may include lost links, even after a drain.
-                continue;
-            }
-            // Replace the previous worker outcome atomically, even when
-            // this revision confirms a drain and contains no failure.
-            record.incomplete_forwards.retain(|entry| {
-                entry.reason == ForwarderClosed
-                    || entry.source_run_id != *run
-                    || entry.source_partition != source
-            });
-            record
-                .forwarding_settlements
-                .retain(|prev| prev.source_run_id != *run || prev.source_partition != source);
-            newer.insert((run.clone(), source));
-            record.forwarding_settlements.push(next);
-        }
-        let target = &mut record.incomplete_forwards;
-        for mut entry in incoming {
-            let cumulative = entry.reason == ForwarderClosed;
-            if !cumulative
-                && !newer.contains(&(entry.source_run_id.clone(), entry.source_partition))
-                && record.forwarding_settlements.iter().any(|s| {
-                    s.source_run_id == entry.source_run_id
-                        && s.source_partition == entry.source_partition
-                })
-            {
-                continue;
-            }
-            if let Some(existing) = target.iter_mut().find(|e| {
-                e.source_run_id == entry.source_run_id
-                    && e.source_partition == entry.source_partition
-                    && (e.reason == ForwarderClosed) == cumulative
-            }) {
-                // Only refused links never entered the outbox. A successor
-                // can redeliver the others and stop for a different reason.
-                if cumulative && entry.undelivered_count < existing.undelivered_count {
-                    existing.domains_truncated |= entry.domains_truncated;
-                    continue;
-                }
-                if cumulative || entry.undelivered_count == existing.undelivered_count {
-                    entry.domains_truncated |= existing.domains_truncated;
-                }
-                *existing = entry;
+        let mut remaining: Vec<_> = incoming.into_iter().collect();
+        let mut advanced = false;
+        for mut next in settlements {
+            // Consume both halves before checking the revision. Rejecting a
+            // stale pair must never transform its failure into a legacy one.
+            let failure = if next.recovered {
+                None
             } else {
-                target.push(entry);
+                remaining
+                    .iter()
+                    .position(|entry| next.same_worker(entry))
+                    .map(|index| remaining.remove(index))
+            };
+            if !next.belongs_to(record) || !next.matches(failure.as_ref()) {
+                continue;
             }
+            if let Some(legacy) = next.unclassified.take() {
+                remaining.push(*legacy);
+            }
+            advanced |= Self::merge_worker(record, next, failure);
+        }
+        for entry in remaining {
+            Self::merge_unversioned(record, entry);
         }
         Self::trim_forwarding(record, domain_bytes);
-        !newer.is_empty()
+        advanced
+    }
+
+    fn merge_worker(
+        record: &mut PartitionedCrawlRecord,
+        mut next: ForwardingSettlement,
+        failure: Option<ForwardingIncompleteRecord>,
+    ) -> bool {
+        let previous = record.forwarding_settlements.iter().position(|saved| {
+            saved.source_run_id == next.source_run_id
+                && saved.source_partition == next.source_partition
+        });
+        let prior = record
+            .incomplete_forwards
+            .iter()
+            .position(|entry| next.same_worker(entry));
+        if let Some(index) = previous {
+            if !next.advances(&record.forwarding_settlements[index]) {
+                return false;
+            }
+        } else if next.recovered && prior.is_some() {
+            // No typed failure ties this recovery to the recorded loss.
+            return false;
+        }
+        let previous = previous.map(|index| record.forwarding_settlements.remove(index));
+        let prior = prior.map(|index| record.incomplete_forwards.remove(index));
+        let legacy = match previous {
+            Some(saved) if !saved.recovered => saved.unclassified,
+            _ => prior.map(Box::new),
+        };
+        if let Some(entry) = failure {
+            next.unclassified = legacy;
+            record.incomplete_forwards.push(entry);
+        } else if let Some(entry) = legacy {
+            record.incomplete_forwards.push(*entry);
+        }
+        record.forwarding_settlements.push(next);
+        true
+    }
+
+    fn merge_unversioned(
+        record: &mut PartitionedCrawlRecord,
+        mut entry: ForwardingIncompleteRecord,
+    ) {
+        use store::ForwardingIncompleteReason::ForwarderClosed;
+
+        if let Some(worker) = record
+            .forwarding_settlements
+            .iter_mut()
+            .find(|worker| !worker.recovered && worker.same_worker(&entry))
+        {
+            worker.unclassified = Some(Box::new(entry));
+            return;
+        }
+        let cumulative = entry.reason == ForwarderClosed;
+        if let Some(existing) = record.incomplete_forwards.iter_mut().find(|e| {
+            e.source_run_id == entry.source_run_id
+                && e.source_partition == entry.source_partition
+                && (e.reason == ForwarderClosed) == cumulative
+        }) {
+            // A legacy worker may report fewer outstanding links after a
+            // retry. Refusals, in contrast, never entered the outbox.
+            if cumulative && entry.undelivered_count < existing.undelivered_count {
+                existing.domains_truncated |= entry.domains_truncated;
+                return;
+            }
+            if cumulative || entry.undelivered_count == existing.undelivered_count {
+                entry.domains_truncated |= existing.domains_truncated;
+            }
+            *existing = entry;
+        } else {
+            record.incomplete_forwards.push(entry);
+        }
     }
 
     fn trim_forwarding(record: &mut PartitionedCrawlRecord, domain_bytes: u64) {
@@ -1211,11 +1244,10 @@ impl State {
         // Keeping a key in one snapshot cannot make its other copies free.
         let mut budget = DomainBudget::new(domain_bytes);
         for failure in &mut record.incomplete_forwards {
-            let settlement = record.forwarding_settlements.iter_mut().find(|s| {
-                failure.reason != store::ForwardingIncompleteReason::ForwarderClosed
-                    && s.source_partition == failure.source_partition
-                    && s.source_run_id == failure.source_run_id
-            });
+            let settlement = record
+                .forwarding_settlements
+                .iter_mut()
+                .find(|s| !s.recovered && s.same_worker(failure));
             Self::trim_failure(failure, settlement, &mut budget);
             if domain_bytes == 0 {
                 failure.message = format!("Forwarding ended with reason {}", failure.reason);
@@ -1238,6 +1270,13 @@ impl State {
         mut settlement: Option<&mut ForwardingSettlement>,
         budget: &mut DomainBudget,
     ) {
+        if let Some(legacy) = settlement
+            .as_mut()
+            .and_then(|worker| worker.unclassified.as_mut())
+        {
+            legacy.message = format!("Forwarding ended with reason {}", legacy.reason);
+            Self::trim_failure(legacy, None, budget);
+        }
         let before = failure.domains.len();
         let mut index = 0;
         let mut retained = 0;
@@ -4441,24 +4480,35 @@ async fn query_slot_forward_status(
     peer: &Arc<dyn GroupPeer>,
     slot: &PartitionSlot,
 ) -> Option<ForwardStatusResponse> {
-    if slot.member == peer.member_name() {
-        return state.forwarder_status(&slot.run_id);
-    }
-    let payload = serde_json::to_value(ForwardStatusRequest {
-        run_id: slot.run_id.clone(),
-    })
-    .expect("invariant: ForwardStatusRequest encodes");
-    let raw = peer
-        .call_member_extension(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            PEER_FORWARD_STATUS.to_owned(),
-            payload,
-        )
-        .await
-        .ok()?;
-    let status: ForwardStatusResponse = serde_json::from_value(raw).ok()?;
-    if status
+    use store::ForwardingIncompleteReason::ForwarderClosed;
+
+    let status = if slot.member == peer.member_name() {
+        state.forwarder_status(&slot.run_id)?
+    } else {
+        let payload = serde_json::to_value(ForwardStatusRequest {
+            run_id: slot.run_id.clone(),
+        })
+        .expect("invariant: ForwardStatusRequest encodes");
+        let raw = peer
+            .call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_FORWARD_STATUS.to_owned(),
+                payload,
+            )
+            .await
+            .ok()?;
+        serde_json::from_value(raw).ok()?
+    };
+    // A single refusal can occupy the original slot for earlier peers.
+    // The second slot is exclusively for a separate refusal total.
+    let worker_failure = status
+        .incomplete
+        .as_ref()
+        .filter(|entry| entry.reason != ForwarderClosed);
+    if status.refused.as_ref().is_some_and(|entry| {
+        entry.reason != ForwarderClosed || (status.incomplete.is_some() && worker_failure.is_none())
+    }) || status
         .incomplete
         .iter()
         .chain(&status.refused)
@@ -4466,9 +4516,7 @@ async fn query_slot_forward_status(
         || status.settlement.as_ref().is_some_and(|worker| {
             worker.source_run_id != slot.run_id
                 || worker.source_partition != slot.partition
-                || !worker.matches(status.incomplete.as_ref().filter(|failure| {
-                    failure.reason != store::ForwardingIncompleteReason::ForwarderClosed
-                }))
+                || !worker.matches(worker_failure)
         })
     {
         return None;
@@ -4510,9 +4558,50 @@ async fn poll_forwarders(
     progress
 }
 
+struct ForwardingCause {
+    reason: store::ForwardingIncompleteReason,
+    count: u64,
+    uncertain: bool,
+}
+
+fn forwarding_causes(
+    entry: &ForwardingIncompleteRecord,
+    worker: Option<&ForwardingSettlement>,
+) -> impl Iterator<Item = ForwardingCause> {
+    let mut totals = worker.map_or_else(BTreeMap::new, |s| s.lost.clone());
+    let pending = totals
+        .values()
+        .fold(entry.undelivered_count, |rest, value| {
+            rest.saturating_sub(*value)
+        });
+    let uncertain = worker.is_some_and(|s| s.count_unknown || s.recovered);
+    if pending > 0 || totals.is_empty() || uncertain {
+        let total = totals.entry(entry.reason).or_default();
+        *total = total.saturating_add(pending);
+    }
+    // The snapshots can overlap. Only count the excess as an additional
+    // lower bound, without attributing it to a known worker loss.
+    let legacy = worker
+        .and_then(|worker| worker.unclassified.as_ref())
+        .map(|previous| ForwardingCause {
+            reason: previous.reason,
+            count: previous
+                .undelivered_count
+                .saturating_sub(entry.undelivered_count),
+            uncertain: true,
+        });
+    totals
+        .into_iter()
+        .map(move |(reason, count)| ForwardingCause {
+            reason,
+            count,
+            uncertain: uncertain && reason == entry.reason,
+        })
+        .chain(legacy)
+}
+
 fn apply_incomplete_forwards_to_report(report: &mut RunReport, current: &PartitionedCrawlRecord) {
     use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
-    use store::ForwardingIncompleteReason;
 
     if current.incomplete_forwards.is_empty() {
         return;
@@ -4524,26 +4613,23 @@ fn apply_incomplete_forwards_to_report(report: &mut RunReport, current: &Partiti
     let mut unknown = false;
     let mut causes = Vec::new();
     for entry in &current.incomplete_forwards {
-        count = count.saturating_add(entry.undelivered_count);
         domains.extend(&entry.domains);
         domains.truncated |= entry.domains_truncated;
-        let worker = current.forwarding_settlements.iter().find(|worker| {
-            entry.reason != ForwardingIncompleteReason::ForwarderClosed
-                && worker.source_run_id == entry.source_run_id
-                && worker.source_partition == entry.source_partition
-        });
-        let mut totals = worker.map_or_else(BTreeMap::new, |s| s.lost.clone());
-        let pending = totals
-            .values()
-            .fold(entry.undelivered_count, |rest, value| {
-                rest.saturating_sub(*value)
-            });
-        if pending > 0 || totals.is_empty() || worker.is_some_and(|s| s.count_unknown) {
-            let total = totals.entry(entry.reason).or_default();
-            *total = total.saturating_add(pending);
+        let worker = current
+            .forwarding_settlements
+            .iter()
+            .find(|worker| worker.same_worker(entry));
+        if let Some(legacy) = worker.and_then(|worker| worker.unclassified.as_ref()) {
+            domains.extend(&legacy.domains);
+            domains.truncated |= legacy.domains_truncated;
         }
-        for (reason, total) in totals {
-            let uncertain = reason == entry.reason && worker.is_some_and(|s| s.count_unknown);
+        for ForwardingCause {
+            reason,
+            count: total,
+            uncertain,
+        } in forwarding_causes(entry, worker)
+        {
+            count = count.saturating_add(total);
             unknown |= uncertain;
             // Earlier peers may include domain keys in free-form messages.
             // Retain names exclusively in the budgeted array.

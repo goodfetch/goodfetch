@@ -2613,6 +2613,7 @@ fn next_settlement(
         lost_domains: Vec::new(),
         lost_domains_truncated: false,
         count_unknown: false,
+        unclassified: None,
     };
     let registry = ctx.state.registry.read();
     let Some(crawl) = registry.known.get(&ctx.target.crawl_id) else {
@@ -2640,7 +2641,7 @@ fn next_settlement(
     };
     next.revision = previous.revision.saturating_add(1);
     next.lost.clone_from(&previous.lost);
-    if let Some(previous_failure) = prior {
+    if let Some(previous_failure) = prior.filter(|_| !previous.recovered) {
         domains.truncated |= previous.lost_domains_truncated;
         domains.extend(
             previous_failure

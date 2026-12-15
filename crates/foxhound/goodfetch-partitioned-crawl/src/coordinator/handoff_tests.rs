@@ -1889,6 +1889,164 @@ async fn recovery_notice_cannot_clear_a_legacy_failure_of_unknown_origin() {
 }
 
 #[tokio::test]
+async fn a_later_outbox_drain_preserves_an_unclassified_failure_after_reopen() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    let mut legacy = pending_crawl();
+    legacy.forwarding_settlements.clear();
+    crate::store::save_record(&store, legacy.clone())
+        .await
+        .unwrap();
+    lead.bind_store(store.clone());
+
+    let mut later = pending_crawl();
+    later.forwarding_settlements[0].revision = 1;
+    later.incomplete_forwards[0].undelivered_count = 1;
+    later.incomplete_forwards[0].domains = vec!["later.test".to_owned()];
+    later.incomplete_forwards[0].message = "One link remains".to_owned();
+    super::handoff::ReportIncompleteForwardHandler(Arc::clone(&lead))
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "record":later.incomplete_forwards[0],
+                "settlement":later.forwarding_settlements[0]}),
+        )
+        .await
+        .unwrap();
+    let mixed = crate::store::load_record(&store, &legacy.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    super::handoff::ForwardRecoveredHandler(lead)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "settlement":recovered_status(2, 0)["settlement"]}),
+        )
+        .await
+        .unwrap();
+    owner.stop().await;
+    let (reader, reopened) = inline_store(&env);
+    let saved = crate::store::load_record(&reopened, &legacy.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.stop().await;
+    assert_eq!(saved.incomplete_forwards[0].undelivered_count, 4);
+    assert_eq!(saved.forwarding_settlements[0].revision, 2);
+    let reply = report_from_store(&env, &mixed, || Ok(json!({"pending":0})), None).await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 4, "{reply}");
+    assert_eq!(details["undelivered_count_unknown"], true);
+    assert_eq!(details["domains_truncated"], true);
+}
+
+#[rstest::rstest]
+#[case::unversioned(false, "incomplete")]
+#[case::stale_typed_failure(true, "complete")]
+#[tokio::test]
+async fn a_drain_rejects_stale_pairs_but_cannot_disprove_unversioned_losses(
+    #[case] stale: bool,
+    #[case] completeness: &str,
+) {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut live = crawl.incomplete_forwards.pop().unwrap();
+    live.reason = crate::store::ForwardingIncompleteReason::NoLiveOwner;
+    let mut status = json!({"pending":0,"incomplete":live});
+    if stale {
+        status["settlement"] = json!(crawl.forwarding_settlements[0]);
+    }
+    crawl.forwarding_settlements[0] =
+        serde_json::from_value(recovered_status(3, 0)["settlement"].clone()).unwrap();
+    let reply = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    assert_eq!(reply["result"]["completeness"], completeness, "{reply}");
+    if !stale {
+        let details = &reply["result"]["error"]["details"];
+        assert_eq!(details["undelivered_count"], 4);
+        assert_eq!(details["reason"], "no_live_owner");
+    }
+}
+
+#[rstest::rstest]
+#[case::worker_failure_in_refused("cancelled", "pending-p0", false, 4)]
+#[case::other_source("forwarder_closed", "other-run", false, 4)]
+#[case::two_refusal_slots("forwarder_closed", "pending-p0", true, 4)]
+#[case::refusal_alongside_recovery("forwarder_closed", "pending-p0", false, 2)]
+#[tokio::test]
+async fn only_a_valid_refusal_can_accompany_a_committed_recovery(
+    #[case] reason: &str,
+    #[case] source: &str,
+    #[case] duplicate: bool,
+    #[case] count: u64,
+) {
+    let env = TestEnv::new();
+    let crawl = pending_crawl();
+    let mut status = recovered_status(3, 0);
+    status["refused"] = json!(crawl.incomplete_forwards[0]);
+    status["refused"]["reason"] = json!(reason);
+    status["refused"]["source_run_id"] = json!(source);
+    status["refused"]["undelivered_count"] = json!(2);
+    if duplicate {
+        status["incomplete"] = status["refused"].clone();
+    }
+
+    let reply = report_from_store(&env, &crawl, move || Ok(status.clone()), None).await;
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let (reader, reopened) = inline_store_at(path);
+    let saved = crate::store::load_record(&reopened, &crawl.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.stop().await;
+    if count == 4 {
+        assert_eq!(saved, crawl);
+    } else {
+        assert!(saved.forwarding_settlements[0].recovered);
+    }
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], count,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_reports_do_not_assign_unclassified_links_to_a_known_cause() {
+    let env = TestEnv::new();
+    let mut crawl = pending_crawl();
+    let mut legacy = crawl.incomplete_forwards[0].clone();
+    legacy.reason = crate::store::ForwardingIncompleteReason::NoLiveOwner;
+    crawl.incomplete_forwards[0].reason =
+        crate::store::ForwardingIncompleteReason::OutboxSpillFailed;
+    crawl.incomplete_forwards[0].undelivered_count = 1;
+    crawl.forwarding_settlements[0]
+        .lost
+        .insert(crate::store::ForwardingIncompleteReason::Cancelled, 1);
+    crawl.forwarding_settlements[0].lost_domains = vec![true];
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || Ok(json!({"pending":0, "incomplete":legacy})),
+        None,
+    )
+    .await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count_unknown"], true, "{reply}");
+    assert_eq!(details["undelivered_count"], 4);
+    let causes = details["causes"].as_array().unwrap();
+    assert!(
+        causes
+            .iter()
+            .any(|cause| cause["reason"] == "cancelled" && cause["undelivered_count"] == 1)
+    );
+    assert!(
+        causes.iter().any(|cause| cause["reason"] == "no_live_owner"
+            && cause["undelivered_count_unknown"] == true)
+    );
+}
+
+#[tokio::test]
 async fn pending_then_stale_observations_cannot_certify_recovery() {
     let env = TestEnv::new();
     let replies = Mutex::new(

@@ -203,9 +203,28 @@ pub struct ForwardingSettlement {
     /// The total is a lower bound when even COUNT(*) was unavailable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub count_unknown: bool,
+    /// An older peer may have reported this source without saying which
+    /// links were durable. Keep one such total beside a typed failure.
+    /// On a typed drain it becomes the sole remaining failure again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclassified: Option<Box<ForwardingIncompleteRecord>>,
 }
 
 impl ForwardingSettlement {
+    pub(crate) fn same_worker(&self, entry: &ForwardingIncompleteRecord) -> bool {
+        entry.source_run_id == self.source_run_id
+            && entry.source_partition == self.source_partition
+            && entry.reason != ForwardingIncompleteReason::ForwarderClosed
+    }
+
+    pub(crate) fn advances(&self, previous: &Self) -> bool {
+        self.revision > previous.revision
+            && previous
+                .lost
+                .iter()
+                .all(|(reason, count)| self.lost.get(reason) >= Some(count))
+    }
+
     pub(crate) fn belongs_to(&self, record: &PartitionedCrawlRecord) -> bool {
         record.map.slots.iter().any(|slot| {
             slot.run_id == self.source_run_id && slot.partition == self.source_partition
@@ -229,12 +248,15 @@ impl ForwardingSettlement {
             return self.recovered
                 && self.lost.is_empty()
                 && self.lost_domains.is_empty()
+                && self.unclassified.is_none()
                 && !self.count_unknown;
         };
         !self.recovered
-            && entry.source_run_id == self.source_run_id
-            && entry.source_partition == self.source_partition
-            && entry.reason != ForwardingIncompleteReason::ForwarderClosed
+            && self.same_worker(entry)
+            && self
+                .unclassified
+                .as_ref()
+                .is_none_or(|legacy| self.same_worker(legacy))
             && self.lost_domains.len() == entry.domains.len()
             && self
                 .lost

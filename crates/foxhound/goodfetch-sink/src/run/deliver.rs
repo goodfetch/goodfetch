@@ -20,6 +20,7 @@ use goodfetch_protocol::foxhound::sink::{
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
+use goodfetch_sync::{AtomicBool, Ordering};
 use rusqlite::Connection;
 
 use crate::contract::{DeliveryId, GuaranteeClass, RunCopy};
@@ -345,6 +346,8 @@ async fn persist_backlog_pass(
         let notifications_for_write = notifications.clone();
         let state_row_for_write = state_row.clone();
         let acknowledged_for_write = acknowledged.clone();
+        let write_ran = Arc::new(AtomicBool::new(false));
+        let write_ran_for_write = Arc::clone(&write_ran);
 
         // Share the ended writer only for bookkeeping, never for a send, in
         // strict lock order `ended_edit < notifier.reader < run.lock`.
@@ -367,7 +370,9 @@ async fn persist_backlog_pass(
                             &notifications_for_write,
                             &acknowledged_for_write,
                             &state_row_for_write,
-                        )
+                        )?;
+                        write_ran_for_write.store(true, Ordering::Release);
+                        Ok(())
                     },
                 )
                 .await
@@ -380,6 +385,18 @@ async fn persist_backlog_pass(
                 return None;
             }
             Err(RunError::InUse { .. }) => {
+                if write_ran.load(Ordering::Acquire) {
+                    // `state.write` already committed `write_backlog_state`
+                    // before `Editing::truncate_with_retry` timed out against
+                    // an active reader snapshot; never re-run non-idempotent
+                    // dead-letter or notification inserts.
+                    tracing::warn!(
+                        sink = %sink_name,
+                        %run_id,
+                        "Daemon backlog delivery persisted updated Sink state, but WAL truncation was busy against an active reader"
+                    );
+                    return Some(next);
+                }
                 let still_ours = run_reader
                     .read(move |connection| backlog_fence_matches(connection, expected))
                     .await;

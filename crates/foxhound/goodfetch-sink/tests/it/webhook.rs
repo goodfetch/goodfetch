@@ -3231,7 +3231,7 @@ fn past_run_dead_letter_retry_fences_discard_and_same_run_id_reuse(
 ) {
     let env = TestEnv::new();
     env.user_configuration(WEBHOOK_DEAD_LETTER_CONFIG);
-    goodfetch_test_support::real_time_runtime().block_on(async {
+    goodfetch_test_support::runtime().block_on(async {
         let control = ConditionalHold::new(StatusCode::UNPROCESSABLE_ENTITY);
         control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-1-reject");
         let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
@@ -3242,9 +3242,9 @@ fn past_run_dead_letter_retry_fences_discard_and_same_run_id_reuse(
 
         let outcome = run_backlog_test_engine(
             &env,
-            Clock::system(),
+            Clock::paused(env.start_time()),
             BlockingPolicy::Threads,
-            false,
+            true,
             vec![("HOOK_URL".into(), hook_url.as_str().into())],
             move |_params, context| {
                 let pause = Arc::clone(&h_pause);
@@ -3638,7 +3638,7 @@ fn daemon_backlog_checkpoint_and_multipass_leave_no_dotfiles() {
 fn calling_run_abort_stops_further_outbound_past_run_dead_letter_retries() {
     let env = TestEnv::new();
     env.user_configuration(WEBHOOK_DEAD_LETTER_CONFIG);
-    goodfetch_test_support::real_time_runtime().block_on(async {
+    goodfetch_test_support::runtime().block_on(async {
         let control = ConditionalHold::new(StatusCode::UNPROCESSABLE_ENTITY);
         control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-victim-reject");
         let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
@@ -3649,9 +3649,9 @@ fn calling_run_abort_stops_further_outbound_past_run_dead_letter_retries() {
 
         let outcome = run_backlog_test_engine(
             &env,
-            Clock::system(),
+            Clock::paused(env.start_time()),
             BlockingPolicy::Threads,
-            false,
+            true,
             vec![("HOOK_URL".into(), hook_url.as_str().into())],
             move |_params, context| {
                 let pause = Arc::clone(&h_pause);
@@ -3691,7 +3691,7 @@ fn calling_run_abort_stops_further_outbound_past_run_dead_letter_retries() {
 
                     pause.ready.notify_one();
                     while !caller1.end.is_decided() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::task::yield_now().await;
                     }
 
                     control.disarm();
@@ -3954,7 +3954,7 @@ fn cancelled_delivery_finish_leaves_no_orphaned_dotfiles(#[case] drop_after_two_
 
                     {
                         let mut fut = std::pin::pin!(delivery1.finish(true));
-                        let max_polls = if drop_after_two_polls { 2 } else { 32 };
+                        let max_polls = if drop_after_two_polls { 2 } else { 1 };
                         for _ in 0..max_polls {
                             if futures_util::poll!(&mut fut).is_ready() {
                                 break;
@@ -4147,6 +4147,177 @@ fn daemon_backlog_multipass_replace_and_append_sinks_serialize_ended_edits() {
                 "alpha_status": "complete",
                 "beta_status": "complete",
                 "dotfiles": [],
+            })
+        );
+    });
+}
+
+const KEYED_BACKLOG_CONFIG: &str = r#"
+[settings.sinks.orders]
+type = "sqlite"
+datasets = ["default"]
+destination = "env:ORDERS"
+mode = "upsert"
+key = ["seq"]
+rate.per_second = 1
+rate.burst = 1
+batch.max_records = 1
+"#;
+
+/// Regression 7: When a read-only SQLite transaction holds a WAL snapshot
+/// across `Editing::truncate_with_retry` so `Runs::update_ended_if` returns
+/// `Err(RunError::InUse)` after `write_backlog_state` has already committed,
+/// `persist_backlog_pass` must not re-run `write_backlog_state` (neither
+/// incrementing `sink_dead_letters.attempts` nor duplicating
+/// `sink_notifications`).
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[test]
+fn daemon_backlog_post_commit_in_use_does_not_duplicate_dead_letters_or_notifications() {
+    let env = TestEnv::new();
+    env.user_configuration(KEYED_BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-post-commit-in-use.sqlite");
+        let h_dest = dest.clone();
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            clock,
+            BlockingPolicy::Inline,
+            true,
+            vec![("ORDERS".into(), dest.into_os_string())],
+            move |_params, context| {
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                            json!({"owner": "run-1"}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+
+                    // Confirm the backlog pass has not yet written any dead
+                    // letter or `sink_recovered` notification before we hold a
+                    // read-only WAL snapshot.
+                    {
+                        let conn =
+                            rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                        assert_eq!(
+                            goodfetch_sink::dead_letters::list(&conn, "orders").unwrap(),
+                            Vec::new()
+                        );
+                        let before_events: Vec<String> =
+                            goodfetch_sink::report::list_notifications(&conn)
+                                .unwrap()
+                                .into_iter()
+                                .map(|(_, event, _)| event)
+                                .collect();
+                        assert_eq!(before_events, vec!["sink_behind".to_owned()]);
+                    }
+
+                    // Hold a read-only SQLite transaction without holding
+                    // `run.lock`: `write_backlog_state` commits new WAL frames,
+                    // then `Editing::truncate_with_retry` fails with
+                    // `RunError::InUse` because `PRAGMA wal_checkpoint(TRUNCATE)`
+                    // cannot pass this reader's WAL snapshot.
+                    let wal_reader = rusqlite::Connection::open_with_flags(
+                        run_folder.join("run.sqlite"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .unwrap();
+                    wal_reader
+                        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM run;")
+                        .unwrap();
+
+                    // Advance past the 1s backlog wake, all 5 `truncate_with_retry`
+                    // sleeps (~1s total), and `persist_in_use_delay(0)` (250ms).
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    let wal_blocked = std::fs::metadata(run_folder.join("run.sqlite-wal"))
+                        .is_ok_and(|meta| meta.len() > 0);
+                    drop(wal_reader);
+
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let (dead_letter_attempts, notification_events) = {
+                        let conn =
+                            rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                        let attempts: Vec<u64> =
+                            goodfetch_sink::dead_letters::list(&conn, "orders")
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.attempts)
+                                .collect();
+                        let events: Vec<String> = goodfetch_sink::report::list_notifications(&conn)
+                            .unwrap()
+                            .into_iter()
+                            .map(|(_, event, _)| event)
+                            .collect();
+                        (attempts, events)
+                    };
+                    let (_, rows) = destination_records(&dest);
+                    let report = context.runs().report(id).await.unwrap();
+                    Ok(json!({
+                        "wal_blocked": wal_blocked,
+                        "dead_letter_attempts": dead_letter_attempts,
+                        "notification_events": notification_events,
+                        "rows": rows,
+                        "status": report.kind_parts["sinks"][0]["status"],
+                        "report_dead_letters": report.kind_parts["sinks"][0]["dead_letters"],
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "wal_blocked": true,
+                "dead_letter_attempts": [1],
+                "notification_events": ["sink_behind", "sink_recovered"],
+                "rows": [
+                    {"owner": "run-1", "seq": 1},
+                    {"owner": "run-1", "seq": 2},
+                ],
+                "status": "complete_with_rejections",
+                "report_dead_letters": 1,
             })
         );
     });

@@ -20,6 +20,7 @@ use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::route::{RouteEnded, UrlMatcher};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_test_support::{TestEnv, runtime};
+use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
@@ -128,6 +129,20 @@ pub(crate) fn session_side() -> SessionInterception {
 /// The page and the side of the Session the tests hold.
 fn page_and_session() -> (PageId, SessionInterception) {
     (PageId("page-1".to_owned()), session_side())
+}
+
+#[rstest]
+#[case::unicode_host("https://user@Shop.Bücher.Test.:8443/a", Some("xn--bcher-kva.test"))]
+#[case::ascii_host("https://shop.xn--bcher-kva.test/", Some("xn--bcher-kva.test"))]
+#[case::private_suffix("https://images.alice.github.io/", Some("alice.github.io"))]
+#[case::ipv6_address("http://[2001:0DB8:0::A]:8080/", Some("2001:db8::a"))]
+#[case::ipv4_shorthand("http://127.1:8080/", Some("127.0.0.1"))]
+#[case::no_host("file:///tmp/page.html", None)]
+fn blocking_uses_the_browsers_host_spelling_and_the_private_suffix_list(
+    #[case] url: &str,
+    #[case] key: Option<&str>,
+) {
+    assert_eq!(super::domain_key(url).as_deref(), key);
 }
 
 /// A page that closes before its navigation's `load` gives back the permit

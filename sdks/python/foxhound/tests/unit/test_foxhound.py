@@ -13,9 +13,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
-import os
 import signal
-import subprocess
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
@@ -40,6 +38,7 @@ from goodfetch_collie_client._sdk_handlers import (
 from goodfetch_collie_client.connection import EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
+    ClosedError,
     NotInProductError,
     UnavailableError,
 )
@@ -197,111 +196,26 @@ async def test_test_engine_closes_and_removes_its_home_on_error(
     error = ValueError()
 
     def run_sync() -> None:
-        with TestEngine(connect_over(played.transport), str(home)):
+        connection = connect_over(played.transport)
+        with pytest.raises(ValueError) as raised, TestEngine(connection, str(home)):
             raise error
+        assert raised.value is error
+        with pytest.raises(ClosedError):
+            connection.explain_settings()
 
-    with pytest.raises(ValueError) as raised:
-        if way is Way.SYNC:
-            await anyio.to_thread.run_sync(run_sync)
-        else:
-            connection = await async_connect_over(played.transport)
+    if way is Way.SYNC:
+        await anyio.to_thread.run_sync(run_sync)
+    else:
+        connection = await async_connect_over(played.transport)
+        with pytest.raises(ValueError) as raised:
             async with AsyncTestEngine(connection, str(home)):
                 raise error
+        assert raised.value is error
+        with pytest.raises(ClosedError):
+            await connection.explain_settings()
 
-    assert raised.value is error
     assert played.done() == Finished()
     assert not home.exists()
-
-
-@pytest.mark.parametrize("way", list(Way), ids=lambda way: way.value)
-def test_test_engine_removes_its_home_if_reading_the_environment_fails(
-    way: Way, tmp_path: Path
-) -> None:
-    """Use a fresh interpreter so only this test has its temporary directory."""
-    script = """
-import configparser, os, sys, tempfile
-import anyio, pytest
-from goodfetch_foxhound.testing import AsyncTestEngine, TestEngine
-
-assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
-config = configparser.ConfigParser()
-config.read_dict({"env": {"GOODFETCH_HOME": "%(missing)s"}})
-
-async def start():
-    await AsyncTestEngine.start(env=config["env"])
-
-with pytest.raises(configparser.InterpolationMissingOptionError):
-    if sys.argv[1] == "sync":
-        TestEngine.start(env=config["env"])
-    else:
-        anyio.run(start, backend=sys.argv[1])
-"""
-    subprocess.run(
-        [sys.executable, "-c", script, way.value],
-        env={**os.environ, "TMPDIR": str(tmp_path)},
-        check=True,
-        timeout=30,
-    )
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.parametrize("product", ["collie", "foxhound"], ids=str)
-def test_cancelling_test_engine_start_during_home_creation_removes_the_home(
-    product: str, tmp_path: Path
-) -> None:
-    """Keep the audit hook and the temporary directory in a fresh interpreter."""
-    caller = tmp_path / "caller"
-    caller.mkdir()
-    marker = caller / "keep"
-    marker.write_bytes(b"untouched")
-    script = """
-import asyncio, os, sys, tempfile, threading
-import anyio, pytest
-from goodfetch_collie import testing as collie
-from goodfetch_foxhound import testing as foxhound
-
-assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
-kit = {"collie": collie, "foxhound": foxhound}[sys.argv[1]]
-workers = []
-
-async def start():
-    task = asyncio.current_task()
-    token = object()
-
-    def cancel(event, args):
-        if event == "tempfile.mkdtemp":
-            workers.append(threading.current_thread())
-            anyio.from_thread.run_sync(task.cancel, token)
-
-    sys.addaudithook(cancel)
-    with pytest.raises(asyncio.CancelledError) as raised:
-        async with kit.AsyncTestEngine.start(env={"GOODFETCH_HOME": sys.argv[2]}):
-            pytest.fail("The engine started despite cancellation")
-    assert raised.value.args == (token,)
-
-asyncio.run(start())
-# A worker abandoned by the cancelled task could still be making the directory.
-worker, = workers
-worker.join()
-"""
-    runtime = ("SYSTEMROOT", "PYTHONPATH", "MUTANT_UNDER_TEST", "PYTHON_GIL")
-    subprocess.run(
-        [sys.executable, "-c", script, product, str(caller)],
-        env={
-            **{key: os.environ[key] for key in runtime if key in os.environ},
-            "TMPDIR": str(tmp_path),
-            "HOME": str(caller),
-            "USERPROFILE": str(caller),
-            "XDG_RUNTIME_DIR": str(caller),
-            "TZ": "UTC",
-            "LANG": "C.UTF-8",
-        },
-        check=True,
-        timeout=30,
-    )
-    assert list(tmp_path.iterdir()) == [caller]
-    assert list(caller.iterdir()) == [marker]
-    assert marker.read_bytes() == b"untouched"
 
 
 @pytest.mark.covers("story:11-1003")

@@ -16,6 +16,9 @@
 //! add them.
 //! The engine's own outbound connections, which the Simulation never
 //! carries, open in `http_client`.
+//!
+//! Size: one concern, every OS and in-memory transport endpoint the engine
+//! opens, including the Windows stdio thread bridge.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -212,7 +215,7 @@ impl Network {
     /// in-memory one waits for the next call.
     pub async fn attached_connection(&mut self) -> Result<Connection, TransportError> {
         match self {
-            Self::Os => Ok(stdio()),
+            Self::Os => stdio().map_err(TransportError::Stream),
             Self::InMemory(network) => network.accept().await,
         }
     }
@@ -557,13 +560,604 @@ pub async fn connect_daemon_tls(
 }
 
 /// The OS's stdin and stdout, the Attached engine's Connection.
-fn stdio() -> Connection {
+#[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches Windows stdio(), which spawns dedicated bridge threads and returns io::Result"
+)]
+fn stdio() -> io::Result<Connection> {
     #[expect(
         clippy::disallowed_methods,
         reason = "the transport module is the one place that opens stdio (ADR 0060)"
     )]
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    Connection::new(stdin, stdout)
+    Ok(Connection::new(stdin, stdout))
+}
+
+/// The OS's stdin and stdout on Windows, bridged over dedicated OS threads so
+/// an Attached engine's permanent `stdin` read never occupies Tokio's blocking
+/// pool and starves `stdout` writes or blocking tasks under
+/// `governor.blocking_threads = 1` (#3498).
+#[cfg(windows)]
+fn stdio() -> io::Result<Connection> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the transport module is the one place that opens stdio (ADR 0060)"
+    )]
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    bridge_windows_stdio(stdin, stdout)
+}
+
+/// Bytes read per synchronous OS `ReadFile` call on Windows stdio (matches RPC `READ_CHUNK`).
+#[cfg(windows)]
+const WINDOWS_STDIO_CHUNK_BYTES: usize = 8 * 1024;
+/// Bounded chunks in flight per direction so a slow reader exerts backpressure.
+#[cfg(windows)]
+const WINDOWS_STDIO_CHANNEL_CAPACITY: usize = 16;
+/// Win32 `ERROR_OPERATION_ABORTED`: I/O cancelled by `CancelIoEx`.
+#[cfg(windows)]
+const WINDOWS_ERROR_OPERATION_ABORTED: i32 = 995;
+/// Win32 `ERROR_NOT_FOUND`: no pending I/O on the handle yet when `CancelIoEx` ran.
+#[cfg(windows)]
+const WINDOWS_ERROR_NOT_FOUND: i32 = 1168;
+/// Bounded retry count covering the narrow window between checking `cancel`
+/// and entering `ReadFile`/`WriteFile`.
+#[cfg(windows)]
+const WINDOWS_STDIO_CANCEL_ATTEMPTS: usize = 64;
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "CancelIoEx unblocks a dedicated Windows stdio thread when its Connection drops (#3498)"
+)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CancelIoEx(
+        file: std::os::windows::io::RawHandle,
+        overlapped: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+/// Cancels every pending I/O operation on `handle` issued by this process.
+///
+/// # Safety
+///
+/// `handle` must be a live, open Windows handle owned by this process
+/// that cannot be closed or reused until this call returns.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "CancelIoEx unblocks a dedicated Windows stdio thread when its Connection drops (#3498)"
+)]
+unsafe fn cancel_all_windows_io(handle: std::os::windows::io::RawHandle) -> io::Result<()> {
+    if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Ok(());
+    }
+    // SAFETY: The caller keeps `handle` open and un-reused across this call;
+    // passing a null `LPOVERLAPPED` cancels all pending I/O on `handle` for the
+    // current process per Microsoft's `CancelIoEx` contract.
+    let ok = unsafe { CancelIoEx(handle, std::ptr::null()) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn bridge_windows_stdio<R, W>(reader: R, writer: W) -> io::Result<Connection>
+where
+    R: std::os::windows::io::AsRawHandle + Send + Sync + 'static,
+    W: std::os::windows::io::AsRawHandle + Send + Sync + 'static,
+    for<'a> &'a R: io::Read,
+    for<'a> &'a W: io::Write,
+{
+    let reader = spawn_windows_pipe_reader(reader, "goodfetch-stdio-in")?;
+    let writer = spawn_windows_pipe_writer(writer, "goodfetch-stdio-out")?;
+    Ok(Connection::new(reader, writer))
+}
+
+#[cfg(windows)]
+fn stop_windows_io_thread<H: std::os::windows::io::AsRawHandle>(
+    io: &H,
+    cancel: &tokio_util::sync::CancellationToken,
+    done: &std::sync::mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+) {
+    cancel.cancel();
+    let Some(thread) = thread else {
+        return;
+    };
+    if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+        let _ = thread.join();
+        return;
+    }
+    for _ in 0..WINDOWS_STDIO_CANCEL_ATTEMPTS {
+        #[expect(
+            unsafe_code,
+            reason = "calls cancel_all_windows_io with a live Arc-held OS handle"
+        )]
+        // SAFETY: `io` is held alive by the caller's `Arc<H>` until after
+        // `stop_windows_io_thread` returns, preventing close or handle reuse during `CancelIoEx`.
+        let cancelled = unsafe { cancel_all_windows_io(io.as_raw_handle()) };
+        match cancelled {
+            Ok(()) => {
+                if !matches!(
+                    done.recv_timeout(std::time::Duration::from_millis(50)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = thread.join();
+                    return;
+                }
+            }
+            Err(error) if error.raw_os_error() == Some(WINDOWS_ERROR_NOT_FOUND) => {
+                if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    let _ = thread.join();
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            Err(_) => break,
+        }
+    }
+    if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+        let _ = thread.join();
+    }
+}
+
+#[cfg(windows)]
+struct WindowsPipeReader<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> {
+    rx: Option<mpsc::Receiver<io::Result<bytes::Bytes>>>,
+    buffered: bytes::Bytes,
+    io: std::sync::Arc<H>,
+    cancel: tokio_util::sync::CancellationToken,
+    done: std::sync::mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+fn spawn_windows_pipe_reader<H>(io: H, name: &str) -> io::Result<WindowsPipeReader<H>>
+where
+    H: std::os::windows::io::AsRawHandle + Send + Sync + 'static,
+    for<'a> &'a H: io::Read,
+{
+    let io = std::sync::Arc::new(io);
+    let worker_io = std::sync::Arc::clone(&io);
+    let (tx, rx) = mpsc::channel(WINDOWS_STDIO_CHANNEL_CAPACITY);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(0);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Windows Attached-engine stdin runs on a dedicated thread outside Tokio's blocking pool (#3498)"
+    )]
+    let thread = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _done = done_tx;
+            let mut scratch = vec![0_u8; WINDOWS_STDIO_CHUNK_BYTES];
+            while !worker_cancel.is_cancelled() {
+                match io::Read::read(&mut &*worker_io, &mut scratch) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let chunk = bytes::Bytes::copy_from_slice(&scratch[..read]);
+                        if tx.blocking_send(Ok(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error)
+                        if worker_cancel.is_cancelled()
+                            && error.raw_os_error() == Some(WINDOWS_ERROR_OPERATION_ABORTED) =>
+                    {
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = tx.blocking_send(Err(error));
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(WindowsPipeReader {
+        rx: Some(rx),
+        buffered: bytes::Bytes::new(),
+        io,
+        cancel,
+        done: done_rx,
+        thread: Some(thread),
+    })
+}
+
+#[cfg(windows)]
+impl<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> AsyncRead
+    for WindowsPipeReader<H>
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use bytes::Buf as _;
+
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.buffered.is_empty() {
+            let take = self.buffered.len().min(buffer.remaining());
+            buffer.put_slice(&self.buffered[..take]);
+            self.buffered.advance(take);
+            return Poll::Ready(Ok(()));
+        }
+        let Some(rx) = self.rx.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match rx.poll_recv(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
+            Poll::Ready(Some(Ok(mut chunk))) => {
+                let take = chunk.len().min(buffer.remaining());
+                buffer.put_slice(&chunk[..take]);
+                chunk.advance(take);
+                self.buffered = chunk;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> Drop for WindowsPipeReader<H> {
+    fn drop(&mut self) {
+        self.rx = None;
+        stop_windows_io_thread(&*self.io, &self.cancel, &self.done, self.thread.take());
+    }
+}
+
+#[cfg(windows)]
+enum WindowsWriteCommand {
+    Bytes(bytes::Bytes),
+    Flush(tokio::sync::oneshot::Sender<io::Result<()>>),
+    Shutdown(tokio::sync::oneshot::Sender<io::Result<()>>),
+}
+
+#[cfg(windows)]
+type WindowsReserveFuture = Pin<
+    Box<
+        dyn std::future::Future<Output = Result<mpsc::OwnedPermit<WindowsWriteCommand>, ()>> + Send,
+    >,
+>;
+
+#[cfg(windows)]
+struct WindowsPipeWriter<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> {
+    sender: Option<mpsc::Sender<WindowsWriteCommand>>,
+    reserve: Option<WindowsReserveFuture>,
+    pending_reply: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    error_rx: tokio::sync::oneshot::Receiver<io::Error>,
+    io: std::sync::Arc<H>,
+    cancel: tokio_util::sync::CancellationToken,
+    done: std::sync::mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+fn spawn_windows_pipe_writer<H>(io: H, name: &str) -> io::Result<WindowsPipeWriter<H>>
+where
+    H: std::os::windows::io::AsRawHandle + Send + Sync + 'static,
+    for<'a> &'a H: io::Write,
+{
+    let io = std::sync::Arc::new(io);
+    let worker_io = std::sync::Arc::clone(&io);
+    let (tx, mut rx) = mpsc::channel::<WindowsWriteCommand>(WINDOWS_STDIO_CHANNEL_CAPACITY);
+    let (error_tx, error_rx) = tokio::sync::oneshot::channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(0);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Windows Attached-engine stdout runs on a dedicated thread outside Tokio's blocking pool (#3498)"
+    )]
+    let thread = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _done = done_tx;
+            let mut error_tx = Some(error_tx);
+            while let Some(command) = rx.blocking_recv() {
+                if worker_cancel.is_cancelled() {
+                    break;
+                }
+                match command {
+                    WindowsWriteCommand::Bytes(bytes) => {
+                        if let Err(error) = io::Write::write_all(&mut &*worker_io, &bytes) {
+                            if let Some(tx) = error_tx.take() {
+                                let _ = tx.send(error);
+                            }
+                            break;
+                        }
+                    }
+                    WindowsWriteCommand::Flush(reply) => {
+                        let result = io::Write::flush(&mut &*worker_io);
+                        let failed = result.is_err();
+                        let _ = reply.send(result);
+                        if failed {
+                            break;
+                        }
+                    }
+                    WindowsWriteCommand::Shutdown(reply) => {
+                        let result = io::Write::flush(&mut &*worker_io);
+                        let _ = reply.send(result);
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(WindowsPipeWriter {
+        sender: Some(tx),
+        reserve: None,
+        pending_reply: None,
+        error_rx,
+        io,
+        cancel,
+        done: done_rx,
+        thread: Some(thread),
+    })
+}
+
+#[cfg(windows)]
+impl<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> WindowsPipeWriter<H> {
+    fn take_error(&mut self) -> io::Error {
+        self.error_rx
+            .try_recv()
+            .unwrap_or_else(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stdio writer closed"))
+    }
+
+    fn poll_permit(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<io::Result<mpsc::OwnedPermit<WindowsWriteCommand>>> {
+        if let Some(reserve) = self.reserve.as_mut() {
+            return match reserve.as_mut().poll(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(permit)) => {
+                    self.reserve = None;
+                    Poll::Ready(Ok(permit))
+                }
+                Poll::Ready(Err(())) => {
+                    self.reserve = None;
+                    Poll::Ready(Err(self.take_error()))
+                }
+            };
+        }
+        let Some(sender) = self.sender.as_ref() else {
+            return Poll::Ready(Err(self.take_error()));
+        };
+        match sender.clone().try_reserve_owned() {
+            Ok(permit) => Poll::Ready(Ok(permit)),
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(self.take_error())),
+            Err(mpsc::error::TrySendError::Full(owned)) => {
+                let mut future: WindowsReserveFuture =
+                    Box::pin(async move { owned.reserve_owned().await.map_err(|_| ()) });
+                match future.as_mut().poll(context) {
+                    Poll::Pending => {
+                        self.reserve = Some(future);
+                        Poll::Pending
+                    }
+                    Poll::Ready(Ok(permit)) => Poll::Ready(Ok(permit)),
+                    Poll::Ready(Err(())) => Poll::Ready(Err(self.take_error())),
+                }
+            }
+        }
+    }
+
+    fn poll_reply(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(reply) = self.pending_reply.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(reply).poll(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(result)) => {
+                self.pending_reply = None;
+                Poll::Ready(result)
+            }
+            Poll::Ready(Err(_)) => {
+                self.pending_reply = None;
+                Poll::Ready(Err(self.take_error()))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> AsyncWrite
+    for WindowsPipeWriter<H>
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let Ok(error) = self.error_rx.try_recv() {
+            self.sender = None;
+            self.reserve = None;
+            return Poll::Ready(Err(error));
+        }
+        match self.poll_permit(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(permit)) => {
+                permit.send(WindowsWriteCommand::Bytes(bytes::Bytes::copy_from_slice(
+                    buffer,
+                )));
+                Poll::Ready(Ok(buffer.len()))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending_reply.is_some() {
+            return self.poll_reply(context);
+        }
+        match self.poll_permit(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(permit)) => {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                permit.send(WindowsWriteCommand::Flush(reply_tx));
+                self.pending_reply = Some(reply_rx);
+                self.poll_reply(context)
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.sender.is_none() {
+            return self.poll_reply(context);
+        }
+        self.pending_reply = None;
+        match self.poll_permit(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.sender = None;
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(permit)) => {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                permit.send(WindowsWriteCommand::Shutdown(reply_tx));
+                self.sender = None;
+                self.pending_reply = Some(reply_rx);
+                self.poll_reply(context)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<H: std::os::windows::io::AsRawHandle + Send + Sync + 'static> Drop for WindowsPipeWriter<H> {
+    fn drop(&mut self) {
+        self.reserve = None;
+        self.sender = None;
+        if let Some(thread) = self.thread.take() {
+            if !matches!(
+                self.done.recv_timeout(std::time::Duration::from_millis(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = thread.join();
+                return;
+            }
+            stop_windows_io_thread(&*self.io, &self.cancel, &self.done, Some(thread));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    use std::io::{Read as _, Write as _};
+    #[cfg(windows)]
+    use std::num::NonZeroUsize;
+    #[cfg(windows)]
+    use std::time::Duration;
+
+    #[cfg(windows)]
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[cfg(windows)]
+    use super::bridge_windows_stdio;
+
+    #[cfg(windows)]
+    #[test]
+    fn bridged_pipes_progress_on_one_blocking_thread_while_blocking_pool_is_busy() {
+        let (stdin_read, mut stdin_write) = std::io::pipe().unwrap();
+        let (mut stdout_read, stdout_write) = std::io::pipe().unwrap();
+        let one = NonZeroUsize::MIN;
+        let runtime = goodfetch_runtime::named(goodfetch_runtime::Threads {
+            workers: Some(one),
+            blocking: one,
+        })
+        .unwrap();
+
+        runtime.block_on(async {
+            let connection = bridge_windows_stdio(stdin_read, stdout_write).unwrap();
+            let (mut reader, mut writer) = connection.split();
+
+            // Hold the sole Tokio blocking thread occupied throughout the
+            // round trip to prove neither reads nor writes depend on it.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test intentionally occupies the sole Tokio blocking thread"
+            )]
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            let mut read_buf = [0_u8; 5];
+            let read_task = async {
+                reader.read_exact(&mut read_buf).await.unwrap();
+                read_buf
+            };
+            let write_and_feed = async {
+                writer.write_all(b"reply\n").await.unwrap();
+                writer.flush().await.unwrap();
+                let mut got = [0_u8; 6];
+                stdout_read.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"reply\n");
+
+                stdin_write.write_all(b"hello").unwrap();
+                drop(stdin_write);
+            };
+            let (received, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(read_task, write_and_feed)
+            })
+            .await
+            .expect("bridged stdio must not deadlock on a 1-blocking-thread runtime");
+            assert_eq!(&received, b"hello");
+
+            let mut eof = [0_u8; 8];
+            assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+            writer.shutdown().await.unwrap();
+
+            drop(release_tx);
+            blocker.await.unwrap();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_reader_mid_read_cancels_and_joins_promptly() {
+        let (stdin_read, _stdin_write_kept_open) = std::io::pipe().unwrap();
+        let (_stdout_read, stdout_write) = std::io::pipe().unwrap();
+        let one = NonZeroUsize::MIN;
+        let runtime = goodfetch_runtime::named(goodfetch_runtime::Threads {
+            workers: Some(one),
+            blocking: one,
+        })
+        .unwrap();
+
+        runtime.block_on(async {
+            let connection = bridge_windows_stdio(stdin_read, stdout_write).unwrap();
+            let (mut reader, writer) = connection.split();
+            let mut buf = [0_u8; 16];
+            // Start a read while the write end stays open, then drop it.
+            let timed =
+                tokio::time::timeout(Duration::from_millis(25), reader.read(&mut buf)).await;
+            assert!(timed.is_err(), "expected read to block while pipe is open");
+
+            let dropped = tokio::time::timeout(Duration::from_secs(5), async move {
+                drop(reader);
+                drop(writer);
+            })
+            .await;
+            assert!(dropped.is_ok(), "dropping reader mid-read must not hang");
+        });
+    }
 }
 
 /// The engine's side of an in-memory network.

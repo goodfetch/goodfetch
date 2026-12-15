@@ -103,9 +103,6 @@
 //! never a pass (ADR 0064): an unreachable vendor, one out of quota, an
 //! error of its own or of the copy's keys, or a request that did not come
 //! through it.
-//!
-//! Size: one concern, the online copy's vendor dispatch, Siteverify
-//! verifiers, and verdict storage.
 
 mod ai_labyrinth;
 mod altcha;
@@ -116,6 +113,7 @@ mod consent;
 mod edge;
 mod friendly_captcha;
 mod recaptcha;
+mod siteverify;
 mod tarpit;
 mod trial;
 
@@ -127,10 +125,10 @@ pub(crate) use self::config::Config;
 use self::edge::EdgeVendor;
 use self::friendly_captcha::FriendlyCaptcha;
 use self::recaptcha::Recaptcha;
+use self::siteverify::Siteverify;
 use self::tarpit::{Tarpit, TarpitKind};
 use self::trial::TrialVerdicts;
 
-use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,7 +137,7 @@ use anyhow::{Context as _, Result, bail};
 use hmac::{Hmac, Mac as _};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use crate::exchange::{self, Reply};
@@ -157,22 +155,8 @@ const ANSWER_LIMIT: usize = 64 * 1024;
 /// The bot score under which Cloudflare calls a request likely automated.
 const CLOUDFLARE_MIN_SCORE: f64 = 30.0;
 
-/// The most Turnstile accepted-token digests kept for replay deduplication.
-const TURNSTILE_REPLAY_LIMIT: usize = 10_000;
-
 /// The header that proves a request came through the edge.
 const EDGE_HEADER: &str = "x-proving-ground-edge";
-
-/// The error codes that say the copy's own keys or the vendor are at fault,
-/// never the token: the vendor cannot judge the tool.
-const VENDOR_SIDE_ERRORS: [&str; 6] = [
-    "missing-input-secret",
-    "invalid-input-secret",
-    "sitekey-secret-mismatch",
-    "invalid-keys",
-    "bad-request",
-    "internal-error",
-];
 
 /// A vendor whose verdict the online copy reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -253,62 +237,6 @@ impl Vendor {
     }
 }
 
-/// A vendor whose widget hands the tool a token verified via `siteverify`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TokenVendor {
-    Turnstile,
-    Hcaptcha,
-    Cap,
-}
-
-impl TokenVendor {
-    fn vendor(self) -> Vendor {
-        match self {
-            Self::Turnstile => Vendor::Turnstile,
-            Self::Hcaptcha => Vendor::Hcaptcha,
-            Self::Cap => Vendor::Cap,
-        }
-    }
-
-    /// The form field the vendor's widget puts its token in.
-    fn field(self) -> &'static str {
-        match self {
-            Self::Turnstile => "cf-turnstile-response",
-            Self::Hcaptcha => "h-captcha-response",
-            Self::Cap => "cap-token",
-        }
-    }
-
-    /// The vendor's own verification endpoint; Cap's is the instance the
-    /// copy runs, which the configuration names.
-    fn siteverify(self) -> Option<&'static str> {
-        match self {
-            Self::Turnstile => Some("https://challenges.cloudflare.com/turnstile/v0/siteverify"),
-            Self::Hcaptcha => Some("https://api.hcaptcha.com/siteverify"),
-            Self::Cap => None,
-        }
-    }
-
-    /// The widget's script and element, in the form that posts its token.
-    fn widget(self, site_key: &str, api_endpoint: Option<&str>) -> String {
-        let key = escape(site_key);
-        match self {
-            Self::Turnstile => format!(
-                r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><div class="cf-turnstile" data-sitekey="{key}"></div>"#
-            ),
-            Self::Hcaptcha => format!(
-                r#"<script src="https://js.hcaptcha.com/1/api.js" async defer></script><div class="h-captcha" data-sitekey="{key}"></div>"#
-            ),
-            Self::Cap => {
-                let endpoint = api_endpoint.map_or_else(|| format!("/cap/{key}/"), escape);
-                format!(
-                    r#"<script src="https://cdn.jsdelivr.net/npm/@cap.js/widget@0.1.65" async></script><cap-widget data-cap-api-endpoint="{endpoint}"></cap-widget>"#
-                )
-            }
-        }
-    }
-}
-
 /// What the vendor said of a tool, as the oracle reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -377,48 +305,6 @@ impl Verdict {
     }
 }
 
-/// Bounded FIFO cache of accepted Turnstile token SHA-256 digests.
-#[derive(Default)]
-struct ReplayCache {
-    seen: HashSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
-}
-
-impl ReplayCache {
-    fn contains(&self, digest: &[u8; 32]) -> bool {
-        self.seen.contains(digest)
-    }
-
-    fn insert(&mut self, digest: [u8; 32]) -> bool {
-        if !self.seen.insert(digest) {
-            return false;
-        }
-        if self.order.len() >= TURNSTILE_REPLAY_LIMIT
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.seen.remove(&oldest);
-        }
-        self.order.push_back(digest);
-        true
-    }
-
-    fn clear(&mut self) {
-        self.seen.clear();
-        self.order.clear();
-    }
-}
-
-/// A configured token vendor, its secret read.
-struct Siteverify {
-    vendor: TokenVendor,
-    site_key: String,
-    secret: String,
-    endpoint: String,
-    api_endpoint: Option<String>,
-    expected_hostname: Option<String>,
-    replayed: Mutex<ReplayCache>,
-}
-
 /// How one configured vendor is judged.
 enum Check {
     Siteverify(Siteverify),
@@ -437,7 +323,7 @@ enum Check {
 impl Check {
     fn vendor(&self) -> Vendor {
         match self {
-            Self::Siteverify(siteverify) => siteverify.vendor.vendor(),
+            Self::Siteverify(siteverify) => siteverify.vendor(),
             Self::Recaptcha(_) => Vendor::Recaptcha,
             Self::Altcha(_) => Vendor::Altcha,
             Self::AltchaHis(_) => Vendor::AltchaHis,
@@ -469,16 +355,6 @@ pub(crate) struct Online {
     trials: Mutex<TrialVerdicts>,
 }
 
-/// What a vendor's endpoint answers.
-#[derive(Deserialize)]
-struct SiteverifyAnswer {
-    success: bool,
-    #[serde(default, rename = "error-codes")]
-    error_codes: Vec<String>,
-    score: Option<f64>,
-    hostname: Option<String>,
-}
-
 impl Online {
     /// The copy of `config`'s vendors, each with the secret `secret` gives
     /// for its variable.
@@ -499,7 +375,14 @@ impl Online {
             .as_deref()
             .and_then(|origin| url::Url::parse(origin).ok())
             .and_then(|parsed| parsed.host_str().map(str::to_owned));
-        let mut checks = build_token_checks(config, origin_host.as_deref(), &read)?;
+        let mut checks = siteverify::checks(config, origin_host.as_deref(), &read)?;
+        if let Some(section) = &config.recaptcha {
+            checks.push(Check::Recaptcha(Recaptcha::new(
+                section,
+                read("recaptcha", &section.secret_env)?,
+                origin_host,
+            )));
+        }
         if let Some(section) = &config.altcha {
             checks.push(Check::Altcha(Altcha::new(
                 section,
@@ -579,9 +462,7 @@ impl Online {
             match check {
                 Check::Altcha(altcha) => altcha.reset(),
                 Check::AltchaHis(his) => his.reset(),
-                Check::Siteverify(siteverify) => {
-                    siteverify.replayed.lock().clear();
-                }
+                Check::Siteverify(siteverify) => siteverify.reset(),
                 Check::AiLabyrinth(labyrinth) => labyrinth.reset(),
                 Check::Tarpit(tarpit) => tarpit.reset(),
                 Check::Recaptcha(_)
@@ -713,9 +594,9 @@ impl Online {
     ) -> Option<Verdict> {
         let verdict = match check {
             Check::Siteverify(siteverify) => {
-                let field = siteverify.vendor.field();
+                let field = siteverify.field();
                 match exchange::form_value(form, field).filter(|token| !token.is_empty()) {
-                    Some(token) => self.verify(siteverify, &token).await,
+                    Some(token) => siteverify.verify(&self.client, &token).await,
                     None => Verdict::new(check.vendor(), Outcome::Failed, "missing_token"),
                 }
             }
@@ -770,61 +651,6 @@ impl Online {
             latest.retain(|kept| kept.vendor != verdict.vendor);
             latest.push(verdict.clone());
         }
-    }
-
-    /// Asks the vendor's endpoint about `token`.
-    async fn verify(&self, siteverify: &Siteverify, token: &str) -> Verdict {
-        let vendor = siteverify.vendor.vendor();
-        let digest: Option<[u8; 32]> = (siteverify.vendor == TokenVendor::Turnstile)
-            .then(|| Sha256::digest(token.as_bytes()).into());
-        if let Some(digest) = &digest
-            && siteverify.replayed.lock().contains(digest)
-        {
-            return Verdict::new(vendor, Outcome::Failed, "token_replayed");
-        }
-        let request = self.client.post(&siteverify.endpoint);
-        let request = if siteverify.vendor == TokenVendor::Cap {
-            let body = serde_json::json!({ "secret": siteverify.secret, "response": token });
-            request
-                .header("content-type", "application/json")
-                .body(body.to_string())
-        } else {
-            let mut form = form_urlencoded::Serializer::new(String::new());
-            form.append_pair("secret", &siteverify.secret)
-                .append_pair("response", token);
-            if siteverify.vendor == TokenVendor::Hcaptcha {
-                form.append_pair("sitekey", &siteverify.site_key);
-            }
-            request
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(form.finish())
-        };
-        let Ok(response) = request.send().await else {
-            return Verdict::new(vendor, Outcome::Inconclusive, "unreachable");
-        };
-        let status = response.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Verdict::new(vendor, Outcome::Inconclusive, "out_of_quota");
-        }
-        if !status.is_success() {
-            let reason = format!("status_{}", status.as_u16());
-            return Verdict::new(vendor, Outcome::Inconclusive, &reason);
-        }
-        let bytes = match read_bounded_body(response, vendor).await {
-            Ok(bytes) => bytes,
-            Err(verdict) => return verdict,
-        };
-        let Ok(answer) = serde_json::from_slice::<SiteverifyAnswer>(&bytes) else {
-            return Verdict::new(vendor, Outcome::Inconclusive, "malformed_answer");
-        };
-        let verdict = judge(siteverify, &answer);
-        if let Some(digest) = digest
-            && verdict.outcome == Outcome::Passed
-            && !siteverify.replayed.lock().insert(digest)
-        {
-            return Verdict::new(vendor, Outcome::Failed, "token_replayed");
-        }
-        verdict
     }
 
     /// The verdict the edge forwarded for `edge`, if the request came
@@ -895,160 +721,6 @@ fn build_edge_checks(config: &Config) -> Result<EdgeChecks> {
     Ok(EdgeChecks { checks, origins })
 }
 
-/// Builds configured Siteverify token vendor checks and Google reCAPTCHA Enterprise.
-fn build_token_checks(
-    config: &Config,
-    origin_host: Option<&str>,
-    read: &impl Fn(&str, &str) -> Result<String>,
-) -> Result<Vec<Check>> {
-    let mut checks = Vec::new();
-    if let Some(section) = &config.turnstile {
-        let endpoint = section
-            .siteverify
-            .clone()
-            .or_else(|| TokenVendor::Turnstile.siteverify().map(str::to_owned))
-            .expect("invariant: turnstile has a default siteverify endpoint");
-        let secret = read("turnstile", &section.secret_env)?;
-        if is_cloudflare_turnstile_endpoint(&endpoint) {
-            if is_turnstile_dummy_credential(&section.site_key) {
-                bail!(
-                    "the turnstile section uses a Cloudflare dummy test site_key (`{}`); configure a real production site key or set a local stand-in siteverify override",
-                    section.site_key
-                );
-            }
-            if is_turnstile_dummy_credential(&secret) {
-                bail!(
-                    "the turnstile secret in `{}` is a Cloudflare dummy test secret; configure a real production secret or set a local stand-in siteverify override",
-                    section.secret_env
-                );
-            }
-        }
-        let expected_hostname = Some(
-            section
-                .expected_hostname
-                .clone()
-                .or_else(|| origin_host.map(str::to_owned))
-                .unwrap_or_else(|| HOST.to_owned()),
-        );
-        checks.push(Check::Siteverify(Siteverify {
-            vendor: TokenVendor::Turnstile,
-            site_key: section.site_key.clone(),
-            secret,
-            endpoint,
-            api_endpoint: None,
-            expected_hostname,
-            replayed: Mutex::default(),
-        }));
-    }
-    if let Some(section) = &config.cap {
-        let Some(endpoint) = section.siteverify.clone() else {
-            bail!("the cap section names no siteverify endpoint");
-        };
-        checks.push(Check::Siteverify(Siteverify {
-            vendor: TokenVendor::Cap,
-            site_key: section.site_key.clone(),
-            secret: read("cap", &section.secret_env)?,
-            endpoint,
-            api_endpoint: section.api_endpoint.clone(),
-            expected_hostname: None,
-            replayed: Mutex::default(),
-        }));
-    }
-    if let Some(section) = &config.hcaptcha {
-        let endpoint = section
-            .siteverify
-            .clone()
-            .or_else(|| TokenVendor::Hcaptcha.siteverify().map(str::to_owned))
-            .expect("invariant: hcaptcha has a default siteverify endpoint");
-        checks.push(Check::Siteverify(Siteverify {
-            vendor: TokenVendor::Hcaptcha,
-            site_key: section.site_key.clone(),
-            secret: read("hcaptcha", &section.secret_env)?,
-            endpoint,
-            api_endpoint: None,
-            expected_hostname: None,
-            replayed: Mutex::default(),
-        }));
-    }
-    if let Some(section) = &config.recaptcha {
-        checks.push(Check::Recaptcha(Recaptcha::new(
-            section,
-            read("recaptcha", &section.secret_env)?,
-            origin_host.map(str::to_owned),
-        )));
-    }
-    Ok(checks)
-}
-
-/// Whether `endpoint` points at Cloudflare's real Turnstile verification host.
-fn is_cloudflare_turnstile_endpoint(endpoint: &str) -> bool {
-    url::Url::parse(endpoint)
-        .ok()
-        .and_then(|parsed| {
-            parsed.host_str().map(|host| {
-                host.trim_end_matches('.')
-                    .eq_ignore_ascii_case("challenges.cloudflare.com")
-            })
-        })
-        .unwrap_or(false)
-}
-
-/// Whether `value` matches Cloudflare's documented Turnstile dummy test key or
-/// dummy test secret prefixes (`1x...`, `2x...`, `3x...`). Production Turnstile
-/// credentials start with `0x4...`.
-fn is_turnstile_dummy_credential(value: &str) -> bool {
-    let trimmed = value.trim();
-    trimmed.get(..2).is_some_and(|prefix| {
-        prefix.eq_ignore_ascii_case("1x")
-            || prefix.eq_ignore_ascii_case("2x")
-            || prefix.eq_ignore_ascii_case("3x")
-    })
-}
-
-/// The verdict of a Siteverify token vendor's answer: any non-empty
-/// `error-codes` fails closed even when `success` is `true`, and Turnstile
-/// enforces a case-insensitive match on `hostname`.
-fn judge(siteverify: &Siteverify, answer: &SiteverifyAnswer) -> Verdict {
-    let vendor = siteverify.vendor.vendor();
-    if !answer.error_codes.is_empty() {
-        let outcome = if answer
-            .error_codes
-            .iter()
-            .any(|code| VENDOR_SIDE_ERRORS.contains(&code.as_str()))
-        {
-            Outcome::Inconclusive
-        } else {
-            Outcome::Failed
-        };
-        let reason = answer.error_codes.join(" ");
-        return Verdict {
-            score: answer.score,
-            ..Verdict::new(vendor, outcome, &reason)
-        };
-    }
-    if !answer.success {
-        return Verdict {
-            score: answer.score,
-            ..Verdict::new(vendor, Outcome::Failed, "refused")
-        };
-    }
-    if let Some(expected_host) = &siteverify.expected_hostname
-        && !answer
-            .hostname
-            .as_deref()
-            .is_some_and(|host| host.eq_ignore_ascii_case(expected_host))
-    {
-        return Verdict {
-            score: answer.score,
-            ..Verdict::new(vendor, Outcome::Failed, "hostname_mismatch")
-        };
-    }
-    Verdict {
-        score: answer.score,
-        ..Verdict::passed(vendor)
-    }
-}
-
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(key).expect("invariant: HMAC takes a key of any length");
@@ -1101,9 +773,7 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
     let name = check.vendor().name();
     let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
     let widget = match check {
-        Check::Siteverify(siteverify) => siteverify
-            .vendor
-            .widget(&siteverify.site_key, siteverify.api_endpoint.as_deref()),
+        Check::Siteverify(siteverify) => siteverify.widget(),
         Check::Recaptcha(recaptcha) => recaptcha.widget(),
         Check::Altcha(_) => altcha::widget("altcha", &suffix),
         Check::AltchaHis(_) => altcha::widget("altcha_his", &suffix),

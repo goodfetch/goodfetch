@@ -565,14 +565,25 @@ fn states(stdout: &str) -> BTreeMap<&str, &str> {
 #[case::powershell("ps1")]
 fn standalone_installers_differ_only_in_product_name(#[case] extension: &str) {
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../install");
-    let normalized = |name: &str| {
-        let key = name.to_ascii_lowercase();
-        std::fs::read_to_string(scripts.join(format!("{key}.{extension}")))
-            .unwrap()
-            .replace(name, "{Product}")
-            .replace(&key, "{product}")
+    let read = |product: &str| {
+        std::fs::read_to_string(scripts.join(format!("{product}.{extension}"))).unwrap()
     };
-    assert_eq!(normalized("Collie"), normalized("Foxhound"));
+    let collie = read("collie");
+    let foxhound = read("foxhound");
+
+    // Check both directions so neither script can contain the other Product's name.
+    assert_eq!(
+        foxhound,
+        collie
+            .replace("Collie", "Foxhound")
+            .replace("collie", "foxhound")
+    );
+    assert_eq!(
+        collie,
+        foxhound
+            .replace("Foxhound", "Collie")
+            .replace("foxhound", "collie")
+    );
 }
 
 #[test]

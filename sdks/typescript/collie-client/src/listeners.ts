@@ -17,6 +17,7 @@ import type { Stream } from "./client-connection.ts";
 import { ListenerEventsLostError } from "./generated/errors.ts";
 import type { Listener, Subscription } from "./handle.ts";
 import type { Opened } from "./opened.ts";
+import { DEFAULT_MAX_LISTENER_QUEUE } from "./generated/connection.ts";
 import type { Bound, ChannelOpenOptions } from "./rpc.ts";
 import type { SharedSubscription } from "./shared-subscription.ts";
 import { batchOf, type StreamedEvent } from "./stream.ts";
@@ -28,7 +29,7 @@ export const CREDITS = 16;
 export const REGRANT = 8;
 
 /** How many events a listener of published events holds in its own queue when `connection.maxListenerQueue` is left out: as many as the engine holds for a `page.on` call. */
-export const MAX_LISTENER_QUEUE = 1_024;
+export const MAX_LISTENER_QUEUE: number = DEFAULT_MAX_LISTENER_QUEUE;
 
 /** The bound on each listener's own queue, a setting of `connect()`'s own `settings` alone (issue 2518). */
 export const LISTENER_QUEUE: Bound = {

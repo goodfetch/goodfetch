@@ -8349,6 +8349,20 @@
       ],
       "type": "object"
     },
+    "DaemonStopUnconfirmedDetails": {
+      "description": "What `daemon_stop_unconfirmed` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What remains to do given the steps the command already took.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fix"
+      ],
+      "type": "object"
+    },
     "DaemonStopping": {
       "description": "What `daemon.stop` answers, before the Daemon stops.",
       "properties": {

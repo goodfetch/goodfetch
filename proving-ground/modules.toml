@@ -103,6 +103,7 @@ consent = ["config"]
 edge = []
 friendly_captcha = ["config"]
 recaptcha = ["config"]
+siteverify = ["config"]
 tarpit = ["config", "trial"]
 trial = []
 
@@ -208,3 +209,4 @@ spa = []
 
 [submodules.site]
 copy = []
+routes = []

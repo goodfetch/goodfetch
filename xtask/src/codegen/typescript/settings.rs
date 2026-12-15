@@ -14,12 +14,13 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Map, Value};
 
-use goodfetch_protocol::catalog::SettingScope;
-
-use super::super::handles::{Handle, Member};
+use super::super::handles::Handle;
 use super::super::layer::Setting;
 use super::super::naming::camel;
-use super::super::settings_tree::{Node, every, opened_scope, tree};
+use super::super::settings_tree::{
+    COLLIE_SCOPES, FOXHOUND_SCOPES, Node, ScopeType, every, is_link_pattern_schema, scope_settings,
+    tree,
+};
 use super::HEADER;
 use super::wire::{inline_path, path_value};
 
@@ -39,60 +40,6 @@ const COLLIE_WALKER: &str = "../settings.ts";
 /// Where Foxhound's package's generated settings module takes it from: the
 /// client package's runtime.
 const FOXHOUND_WALKER: &str = "@goodfetch/collie-client/runtime";
-
-/// A scope's settings type: the scope, its type's name and its `TSDoc`.
-struct ScopeType {
-    scope: SettingScope,
-    name: &'static str,
-    doc: &'static str,
-}
-
-/// The scopes a Collie program's code opens with its own `settings`,
-/// outermost first, which Collie's client package types.
-const COLLIE_SCOPES: [ScopeType; 4] = [
-    ScopeType {
-        scope: SettingScope::Connection,
-        name: "Settings",
-        doc: "The settings `connect()` takes, which every Run it starts inherits (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Run,
-        name: "RunSettings",
-        doc: "The settings starting a Run takes, which its Sessions and pages inherit (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Session,
-        name: "SessionSettings",
-        doc: "The settings opening a Session takes, over its Run's, which its pages inherit (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Page,
-        name: "PageSettings",
-        doc: "The settings opening a page takes, over its Session's and its Run's (ADR 0083).",
-    },
-];
-
-/// The scopes a Foxhound program's code opens with its own `settings`,
-/// outermost first, which Foxhound's package types: its Connection's and
-/// its crawl's Run's, Collie's and Foxhound's keys, and each Label's (ADR
-/// 0093).
-const FOXHOUND_SCOPES: [ScopeType; 3] = [
-    ScopeType {
-        scope: SettingScope::Connection,
-        name: "FoxhoundSettings",
-        doc: "The settings `Foxhound.connect()` takes, Collie's and Foxhound's, which every Run it starts inherits (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Run,
-        name: "CrawlSettings",
-        doc: "The settings starting a crawl takes, Collie's and Foxhound's, which its Labels and requests inherit (ADRs 0083 and 0093).",
-    },
-    ScopeType {
-        scope: SettingScope::Label,
-        name: "LabelSettings",
-        doc: "The settings a crawl's Label takes, over its Run's, which its requests inherit (ADR 0093); a Label is refused every other key.",
-    },
-];
 
 /// The names of the settings types Foxhound's package generates, which its
 /// generated index exports.
@@ -184,7 +131,8 @@ fn files(settings: &[Setting], scopes: &[ScopeType], walker: &str) -> Result<Set
         let _ = write!(
             types,
             "\n/**\n * {}\n *\n * A key left out inherits, `null` clears a setting that can be cleared,\n * and a value sets it; the program needs `exactOptionalPropertyTypes`, so\n * that `undefined` is never a value.\n */\nexport interface {} ",
-            scope.doc, scope.name
+            scope.ts_doc.unwrap_or(scope.doc),
+            scope.name
         );
         types.push_str(&area_type(&level, "")?);
         types.push('\n');
@@ -232,21 +180,6 @@ fn deprecated_settings(settings: &[Setting]) -> String {
     format!(
         "\n/** Each deprecated setting's deprecation text, by its dotted wire key. */\nconst DEPRECATED_SETTINGS: DeprecatedSettings = {map};\n"
     )
-}
-
-/// The type name of the settings `opened`'s option takes.
-pub(super) fn scope_type(opened: &str) -> Result<&'static str> {
-    COLLIE_SCOPES
-        .iter()
-        .find(|scope| scope.scope.as_str() == opened)
-        .map(|scope| scope.name)
-        .with_context(|| format!("`{opened}` opens no scope that takes settings"))
-}
-
-/// The settings type of the scope `member` opens, when it takes `settings`;
-/// an error when the scope it opens takes none.
-pub(super) fn scope_settings(member: &Member<'_>) -> Result<Option<&'static str>> {
-    opened_scope(member).map(scope_type).transpose()
 }
 
 /// The import of the settings types `handles`' members take, and of
@@ -503,17 +436,6 @@ fn property_key(name: &str) -> String {
     } else {
         format!("{name:?}")
     }
-}
-
-/// Whether `schema` is the JSON Schema of a `LinkPattern` or `KeptResponseUrl`
-/// (a glob string or a tagged `UrlMatcher`), which TypeScript callers may also
-/// pass as a `RegExp` translated to the engine's syntax (ADRs 0081 and 0120).
-fn is_link_pattern_schema(schema: &Value) -> bool {
-    let link = (goodfetch_protocol::foxhound::frontier::LINK_PATTERN_SHAPE.schema)();
-    let kept = (goodfetch_protocol::foxhound::fetch::KEPT_RESPONSE_URL_SHAPE.schema)();
-    let same_any_of =
-        |other: &Value| schema.get("anyOf").is_some() && schema.get("anyOf") == other.get("anyOf");
-    same_any_of(&link) || same_any_of(&kept)
 }
 
 #[cfg(test)]

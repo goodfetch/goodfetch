@@ -362,26 +362,13 @@ impl Error {
 
     /// The error the engine answered a call with.
     pub(crate) fn answered(object: ErrorObject) -> Self {
-        let ErrorObject {
-            code: class,
-            message,
-            data,
-        } = object;
+        let group = object.group();
+        let ErrorObject { message, data, .. } = object;
         let ErrorData {
             code,
             retryable,
             details,
         } = data;
-        let group = ErrorGroup::ALL
-            .into_iter()
-            .find(|group| group.json_rpc_class() == class)
-            .or_else(|| {
-                ProtocolFailure::ALL
-                    .into_iter()
-                    .find(|failure| failure.code() == class)
-                    .map(ProtocolFailure::group)
-            })
-            .unwrap_or(ErrorGroup::Internal);
         Self(Box::new(Inner {
             code: ErrorCode::new(&code).unwrap_or(ErrorCode::INTERNAL),
             group,

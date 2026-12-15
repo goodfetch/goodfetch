@@ -182,14 +182,14 @@ fn operation_entry(
         "name": operation.name,
         "product": product.as_str(),
         "description": operation.description,
-        "class": operation.class.as_str(),
-        "kind": operation.kind.as_str(),
-        "reach": operation.reach.as_str(),
+        "class": operation.class,
+        "kind": operation.kind,
+        "reach": operation.reach,
         "params": (operation.params)(generator),
         "result": (operation.result)(generator),
         "events": operation.events.iter().map(|event| event.name).collect::<Vec<_>>(),
         "cancellable": operation.cancellable,
-        "stability": operation.stability.as_str(),
+        "stability": operation.stability,
         "deprecated": deprecation(operation.deprecated),
         "arrived_in": operation.arrived_in.to_string(),
     })
@@ -202,7 +202,7 @@ fn event_entry(product: Product, event: &Event, generator: &mut SchemaGenerator)
         "description": event.description,
         "class": event.class.as_str(),
         "payload": (event.payload)(generator),
-        "stability": event.stability.as_str(),
+        "stability": event.stability,
         "deprecated": deprecation(event.deprecated),
         "arrived_in": event.arrived_in.to_string(),
     })
@@ -219,7 +219,7 @@ fn handler_request_entry(
         "description": request.description,
         "params": (request.params)(generator),
         "result": (request.result)(generator),
-        "stability": request.stability.as_str(),
+        "stability": request.stability,
         "deprecated": deprecation(request.deprecated),
         "arrived_in": request.arrived_in.to_string(),
     })
@@ -280,7 +280,7 @@ fn plugin_kind_entry(
         "product": product.as_str(),
         "description": kind.description,
         "methods": methods,
-        "stability": kind.stability.as_str(),
+        "stability": kind.stability,
         "arrived_in": kind.arrived_in.to_string(),
     });
     if let Some(setting) = kind.chosen_by {
@@ -326,7 +326,7 @@ fn metric_entry(product: Product, metric: &Metric, shared_type_values: &[Value])
                 json!({ "name": label.name, "values": values })
             })
             .collect::<Vec<_>>(),
-        "stability": metric.stability.as_str(),
+        "stability": metric.stability,
         "arrived_in": metric.arrived_in.to_string(),
     })
 }

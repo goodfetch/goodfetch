@@ -38,6 +38,7 @@ import anyio
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._rpc import whole_bound
 from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.generated.connection import DEFAULT_MAX_LISTENER_QUEUE
 from goodfetch_collie_client.generated.errors import ListenerEventsLostError
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, GoodfetchError
 from goodfetch_collie_client.handle import Subscription
@@ -68,7 +69,7 @@ CREDITS = 16
 REGRANT = 8
 """How many events its listener gets through before as many are granted again."""
 
-MAX_LISTENER_QUEUE = 1_024
+MAX_LISTENER_QUEUE = DEFAULT_MAX_LISTENER_QUEUE
 """How many events a listener of published events holds in its own queue.
 
 When `max_listener_queue` is left out: as many as the engine holds for a

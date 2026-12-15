@@ -22,6 +22,10 @@ import { replyOfError } from "./errors.ts";
 import { inCall, type ErrorLimit, type OperationNames } from "./goodfetch-error.ts";
 import { encodeMessage, isRecord, LineDecoder, type Message, type MessageId } from "./framing.ts";
 import {
+  DEFAULT_MAX_PENDING_CALLS,
+  DEFAULT_MAX_QUEUED_WRITE_BYTES,
+} from "./generated/connection.ts";
+import {
   CallCancelledError,
   ConnectionLostError,
   ConnectionOverloadedError,
@@ -188,14 +192,14 @@ export interface Bound {
 export const PENDING_CALLS: Bound = {
   key: "connection.max_pending_calls",
   spelled: "connection.maxPendingCalls",
-  fallback: 10_000,
+  fallback: DEFAULT_MAX_PENDING_CALLS,
 };
 
 /** The bound on bytes waiting to be written. */
 export const QUEUED_WRITE_BYTES: Bound = {
   key: "connection.max_queued_write_bytes",
   spelled: "connection.maxQueuedWriteBytes",
-  fallback: 64 * 1024 * 1024,
+  fallback: DEFAULT_MAX_QUEUED_WRITE_BYTES,
 };
 
 /** A Connection's bounds, each given or its default. */

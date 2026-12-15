@@ -1,8 +1,8 @@
-// Shared internal helpers for Collie's TypeScript framework adapters
-// (ADRs 0011, 0070, 0095 and 0099; spec #608): canonical JSON value
+// Shared internal helpers for both Products' TypeScript framework adapters
+// (ADRs 0011, 0070, 0095 and 0099; specs #608 and #611): canonical JSON value
 // conversion, parameter normalization, and structured Goodfetch Error mapping.
 
-/** Readonly JSON value structurally identical to `@goodfetch/collie`'s `JSONValue`. */
+/** Readonly JSON value structurally identical to `@goodfetch/collie-client`'s `JSONValue`. */
 export type ReadonlyJsonValue =
   | null
   | string
@@ -29,7 +29,7 @@ export type MutableJsonArray = MutableJsonValue[];
 /** Plain JSON object with {@link MutableJsonValue} entries. */
 export type JsonObject = MutableJsonObject;
 
-/** Structural shape of a `@goodfetch/collie` `GoodfetchError` instance. */
+/** Structural shape of a `@goodfetch/collie-client` `GoodfetchError` instance. */
 export interface GoodfetchErrorLike {
   readonly code: string;
   readonly group: string;
@@ -45,7 +45,7 @@ export interface GoodfetchErrorLike {
 }
 
 /** Structured Goodfetch Error returned as a tool error to the model. */
-export interface CollieToolError {
+export interface ToolError {
   readonly code: string;
   readonly group: string;
   readonly retryable: boolean;
@@ -59,10 +59,10 @@ export interface CollieToolError {
   readonly details?: Readonly<Record<string, MutableJsonValue>> | undefined;
 }
 
-/** Discriminated tool execution outcome shared across Collie framework adapters. */
-export type CollieToolOutput =
+/** Discriminated tool execution outcome shared across framework adapters. */
+export type ToolOutput =
   | { readonly ok: true; readonly result: ReadonlyJsonValue }
-  | { readonly ok: false; readonly error: CollieToolError };
+  | { readonly ok: false; readonly error: ToolError };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -77,6 +77,9 @@ export function toJsonValue(value: unknown): MutableJsonValue {
     typeof value === "boolean"
   ) {
     return value;
+  }
+  if (value instanceof Date) {
+    return value.toJSON();
   }
   if (Array.isArray(value)) {
     const out: MutableJsonArray = [];
@@ -114,8 +117,8 @@ export function toRawParams(input: unknown): Readonly<Record<string, ReadonlyJso
   return toJsonObject(input);
 }
 
-/** Maps a Goodfetch Error onto a structured {@link CollieToolError}. */
-export function toToolError(error: GoodfetchErrorLike, fallbackOperation: string): CollieToolError {
+/** Maps a Goodfetch Error onto a structured {@link ToolError}. */
+export function toToolError(error: GoodfetchErrorLike, fallbackOperation: string): ToolError {
   const details = Object.keys(error.details).length > 0 ? toJsonObject(error.details) : undefined;
   return {
     code: error.code,
@@ -132,8 +135,8 @@ export function toToolError(error: GoodfetchErrorLike, fallbackOperation: string
   };
 }
 
-/** Serializes a {@link CollieToolError} to a plain {@link JsonObject}. */
-export function errorToJsonObject(error: CollieToolError): JsonObject {
+/** Serializes a {@link ToolError} to a plain {@link JsonObject}. */
+export function errorToJsonObject(error: ToolError): JsonObject {
   const out: JsonObject = {
     code: error.code,
     group: error.group,

@@ -618,7 +618,7 @@ fn run(
         (Ok(_), _) if !flags.follow => ExitCode::from(exit_codes::SUCCESS),
         (Ok(report), _) => ended(report, flags.require_verified, json, human),
         (Err(Failed::Error(error)), Some(operation)) => {
-            let exit = exit_codes::of_error(&error.data.code, exit_codes::group(&error));
+            let exit = exit_codes::of_error(&error.data.code, error.group());
             output::failed_after(&output::command_failed(error, Some(operation)), json, human);
             ExitCode::from(exit)
         }

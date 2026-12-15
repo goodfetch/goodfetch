@@ -7,7 +7,7 @@ import { MessageChannel } from "node:worker_threads";
 import { playScript, test } from "@goodfetch/test-support";
 import { describe, expect, onTestFinished, vi } from "vitest";
 import { startAndFinish } from "../tests/programs/tracer.ts";
-import { EngineExitedError, NotInProductError } from "@goodfetch/collie-client";
+import { EngineExitedError, NotInProductError, PageCrashedError } from "@goodfetch/collie-client";
 import { pageOf } from "@goodfetch/collie-client/runtime";
 import { Collie } from "./collie.ts";
 import { connectOver } from "./testing.ts";
@@ -32,6 +32,26 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
 }
 
 describe("a Collie Connection", () => {
+  test("keeps a page crash non-retryable after a click may have reached the site", async () => {
+    const { collie, played } = await collieOn("page/crash-after-click.json");
+    const run = await collie.start();
+    const page = await run.newPage();
+
+    const error = await failure(page.locator("#buy").click());
+
+    await run.finish();
+    await collie.close();
+    expect(error).toBeInstanceOf(PageCrashedError);
+    expect(Object.prototype.toString.call(error)).toBe("[object Error]");
+    expect(error).toMatchObject({
+      code: "page_crashed",
+      group: "unavailable",
+      retryable: false,
+      operation: "locator.click",
+    });
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+
   test(
     "starts a Run, finishes it and answers its Run report",
     { tags: ["story:11-2"] },

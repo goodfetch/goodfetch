@@ -34,10 +34,13 @@ use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::cli::{CommandError, CommandFailed};
 use goodfetch_protocol::connection::NOT_IN_PRODUCT;
+use goodfetch_protocol::entries::error_code;
 use goodfetch_protocol::formats::{Compatibility, Rule};
-use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure};
 use goodfetch_protocol::plugin::index::ConformanceResult;
-use goodfetch_protocol::plugin::{FILE_NAME, MANIFEST_VERSION, PluginKindName, PluginManifest};
+use goodfetch_protocol::plugin::{
+    FILE_NAME, MANIFEST_VERSION, PLUGIN_PROTOCOL_UNSUPPORTED, PluginKindName, PluginManifest,
+};
 use goodfetch_protocol::result_document::{ConformanceDocument, Outcome, ResultDocument};
 use serde::Deserialize;
 use serde_json::Value;
@@ -560,55 +563,65 @@ fn fail_protocol(failure: ProtocolFailure, message: String, json: bool, human: &
 }
 
 fn fail_suite_error(error: &PluginSuiteError, json: bool, human: &Human) -> ExitCode {
-    match error {
+    let (name, response) = match error {
         PluginSuiteError::HelloNotAccepted(refusal) => {
-            let code = refusal.code();
-            let failed = CommandFailed {
-                error: CommandError {
-                    code: code.as_str().to_owned(),
-                    group: goodfetch_protocol::catalog::ErrorGroup::Refused,
-                    retryable: false,
-                    message: error.to_string(),
-                    operation: None,
-                    details: serde_json::Map::new(),
-                },
-            };
-            output::failed(&failed, json, human);
-            ExitCode::from(exit_codes::of_code(code.as_str()))
+            (Some(refusal.code().as_str().to_owned()), None)
         }
-        PluginSuiteError::HelloRefused { error: obj } => {
-            let code = obj
-                .pointer("/data/code")
+        PluginSuiteError::HelloRefused { error: obj } => (
+            obj.pointer("/data/code")
                 .and_then(Value::as_str)
-                .unwrap_or("plugin_protocol_unsupported");
-            let retryable = obj
-                .pointer("/data/retryable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let message = obj
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| error.to_string(), str::to_owned);
-            let failed = CommandFailed {
-                error: CommandError {
-                    code: code.to_owned(),
-                    group: goodfetch_protocol::catalog::ErrorGroup::Refused,
-                    retryable,
-                    message,
-                    operation: None,
-                    details: serde_json::Map::new(),
-                },
-            };
-            output::failed(&failed, json, human);
-            ExitCode::from(exit_codes::of_code(code))
-        }
-        other => fail_protocol(
-            ProtocolFailure::InternalError,
-            other.to_string(),
-            json,
-            human,
+                .map(str::to_owned),
+            Some(obj),
         ),
-    }
+        other => {
+            return fail_protocol(
+                ProtocolFailure::InternalError,
+                other.to_string(),
+                json,
+                human,
+            );
+        }
+    };
+    // A Plugin may name a newer code. Only a local refusal or an answer
+    // without a wire class needs the catalog to supply its group.
+    let wire = response
+        .and_then(|obj| obj.get("code"))
+        .and_then(Value::as_i64)
+        .and_then(|raw| i32::try_from(raw).ok());
+    let code = name.unwrap_or_else(|| {
+        match wire {
+            Some(class) => {
+                ProtocolFailure::from_code(class).map_or("internal", ProtocolFailure::name)
+            }
+            None => PLUGIN_PROTOCOL_UNSUPPORTED.name,
+        }
+        .to_owned()
+    });
+    let class = wire
+        .or_else(|| error_code(&code).map(|definition| definition.group.json_rpc_class()))
+        .unwrap_or_else(|| ProtocolFailure::InternalError.code());
+    let retryable = response
+        .and_then(|obj| obj.pointer("/data/retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let message = response
+        .and_then(|obj| obj.get("message"))
+        .and_then(Value::as_str)
+        .map_or_else(|| error.to_string(), str::to_owned);
+    let failure = ErrorObject {
+        code: class,
+        message,
+        data: ErrorData {
+            code,
+            retryable,
+            details: response
+                .and_then(|obj| obj.get("data"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        },
+    };
+    output::fail(failure, None, json, human)
 }
 
 fn print_human(document: &ConformanceDocument) {

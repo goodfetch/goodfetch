@@ -4,7 +4,7 @@
 //   pnpm run bench:ts
 import { performance } from "node:perf_hooks";
 import { bench, group, run } from "mitata";
-import { toJsonValue } from "../../adapters/collie/shared/index.ts";
+import { toJsonValue } from "../../adapters/shared/index.ts";
 import { decodeBase64Chunk } from "../../sdks/typescript/collie-client/src/file-saving.ts";
 import { LineDecoder } from "../../sdks/typescript/collie-client/src/framing.ts";
 

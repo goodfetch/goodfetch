@@ -125,6 +125,7 @@ pub(crate) struct RedirectConfig {
 /// A redirected streaming call opened on a temporary WebSocket connection.
 pub(crate) struct RedirectedStream {
     pub(crate) sender: Sender,
+    pub(crate) call: CallId,
     pub(crate) heard: mpsc::Receiver<Heard>,
     pub(crate) reply: oneshot::Receiver<Result<Value, Error>>,
 }
@@ -372,7 +373,7 @@ impl Redirector {
         let guard = self.open_channel(advertise_url, None, original).await?;
         let (notified, heard) = mpsc::channel(queue_capacity);
         let (reply_tx, reply_rx) = oneshot::channel();
-        guard.sender().call(Outgoing {
+        let call = guard.sender().stream(Outgoing {
             method,
             params: OutgoingParams::Shared(params),
             timeout: None,
@@ -383,6 +384,7 @@ impl Redirector {
         });
         Ok(RedirectedStream {
             sender: guard.into_inner(),
+            call,
             heard,
             reply: reply_rx,
         })
@@ -409,6 +411,7 @@ impl Redirector {
                     () = ready_tx.closed() => {}
                     opened = redirector.open_stream(&advertise_url, method, params, queue_capacity, original) => {
                         if let Err(Ok(stream)) = ready_tx.send(opened) {
+                            stream.sender.cancel_call(&stream.call);
                             stream.sender.close();
                         }
                     }

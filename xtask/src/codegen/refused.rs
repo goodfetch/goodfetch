@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
+use goodfetch_protocol::catalog::{OperationKind, Reach};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -124,9 +125,9 @@ struct OperationEntry {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    reach: Option<String>,
+    reach: Option<Reach>,
     #[serde(default)]
-    kind: Option<String>,
+    kind: Option<OperationKind>,
 }
 
 #[derive(Deserialize)]
@@ -299,11 +300,16 @@ fn refusals(names: &Names) -> BTreeSet<String> {
 /// chars, and never be a Live view grant entry.
 fn mcp_projection_refusals(operations: &[OperationEntry], refused: &mut BTreeSet<String>) {
     for op in operations {
-        let is_mcp_candidate = op.reach.as_deref() == Some("all_surfaces")
+        let is_mcp_candidate = op.reach == Some(Reach::AllSurfaces)
             && (op.name == "run.records"
                 || matches!(
-                    op.kind.as_deref(),
-                    None | Some("round_trip" | "query" | "opener" | "followed")
+                    op.kind,
+                    None | Some(
+                        OperationKind::RoundTrip
+                            | OperationKind::Query
+                            | OperationKind::Opener
+                            | OperationKind::Followed
+                    )
                 ));
         if !is_mcp_candidate {
             continue;

@@ -1,9 +1,9 @@
-//! The members the generators write on Collie's handles, for `xtask
-//! sdk-manifests` (ADR 0099): read from the committed bundle and Collie's
-//! projection by the same rules each generator applies, so a manifest line
-//! is checked against the generators rather than a copy of their rules.
+//! Handle members for the SDK manifests and reference pages (ADR 0099).
+//! The manifest check reads the committed bundle and projection. The docs
+//! renderer uses the linked catalog and the generators' own declarations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -11,11 +11,128 @@ use goodfetch_protocol::catalog::Product;
 use serde_json::Value;
 
 use super::{
-    PROTOCOL_GENERATED, handles,
-    layer::{Layer, input_name},
-    naming,
+    PROTOCOL_GENERATED, emit, emitter, handles,
+    layer::{Layer, Operation, input_name},
+    naming, projection, python, rust, typescript,
 };
 use crate::tree;
+
+/// Members of async handles as the generators declare them. A sub-object is
+/// the receiver of its methods. Both Products use Collie's handles.
+#[derive(Clone, Default)]
+pub(crate) struct SdkSignatures {
+    pub(crate) typescript: String,
+    pub(crate) python: String,
+    pub(crate) rust: String,
+}
+
+impl SdkSignatures {
+    fn push(&mut self, receiver: &str, ts: &str, py: &str, rs: &str) {
+        let separator = if self.typescript.is_empty() {
+            ""
+        } else {
+            "\n\n"
+        };
+        let _ = write!(self.typescript, "{separator}// {receiver}\n{ts}");
+        let _ = write!(self.python, "{separator}# Async{receiver}\n{py}");
+        let _ = write!(self.rust, "{separator}// {receiver}\n{rs}");
+    }
+
+    /// Connection and Run import the result directly. The generated handle
+    /// qualifies it through the module that defines the models (ADR 0083).
+    fn handwritten_settings(operation: &Operation) -> Self {
+        let ts = typescript::explain_declaration(&operation.result.0);
+        let py = python::explain_declaration(&operation.result.0);
+        let rs = rust::explain_declaration(operation);
+        let mut scopes = Self::default();
+        scopes.push("Connection", &ts, &py, &rs);
+        scopes.push("Run", &format!("async {ts}"), &py, &format!("pub {rs}"));
+        scopes
+    }
+}
+
+/// Handle declarations and the models Foxhound imports from the client
+/// package. The same layer partitions names for SDK generation.
+pub(crate) struct SdkReference {
+    pub(crate) handles: BTreeMap<String, SdkSignatures>,
+    pub(crate) foxhound_imports: BTreeSet<String>,
+}
+
+pub(crate) fn sdk_signatures() -> Result<SdkReference> {
+    let emitted = emit::emit();
+    let collie = projection::project(&emitted.catalog, &emitted.bundle, Product::Collie)?;
+    let layer = Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "")?;
+    let handles = handles::handles(&layer)?;
+    // The reference pages use the linked catalog. Resolve its Rust types
+    // in the same crate even when the pages belong to another workspace.
+    let mut declarations = rust::declarations(Path::new(emitter::BUILT_FROM), &layer, &handles)?;
+    let mut signatures = handles
+        .iter()
+        .filter_map(|handle| handle.explains)
+        .map(|op| (op.name.clone(), SdkSignatures::handwritten_settings(op)))
+        .collect::<BTreeMap<_, _>>();
+    let mut record = |name: &str, receiver: &str, ts: String, py: String| -> Result<()> {
+        let rs = declarations
+            .remove(name)
+            .with_context(|| format!("no Rust declaration of {name}"))?;
+        signatures
+            .entry(name.to_owned())
+            .or_default()
+            .push(receiver, &ts, &py, &rs);
+        Ok(())
+    };
+    for handle in handles {
+        let class = naming::pascal(handle.namespace);
+        let receivers = std::iter::once((class.clone(), &handle.members)).chain(
+            handle
+                .sub_objects
+                .iter()
+                .map(|sub| (format!("{class}{}", naming::pascal(sub.name)), &sub.members)),
+        );
+        for (receiver, members) in receivers {
+            for member in members {
+                record(
+                    &member.operation.name,
+                    &receiver,
+                    typescript::member(member, &handle.id)?.declaration,
+                    python::member_declaration(&layer, member, &handle.id)?,
+                )?;
+            }
+        }
+        if let Some(explain) = handle.explains {
+            record(
+                &explain.name,
+                &class,
+                typescript::explain_member(explain, &handle.id).declaration,
+                python::explain_handle_declaration(explain, &handle.id),
+            )?;
+        }
+        if let Some(reads) = &handle.reads {
+            for read in &reads.members {
+                record(
+                    &read.operation.name,
+                    &class,
+                    typescript::read_declaration(read, &reads.opened),
+                    python::read_declaration(&layer, read)?,
+                )?;
+            }
+        }
+        for listener in handle.listener.iter().chain(&handle.published_listener) {
+            record(
+                &listener.operation.name,
+                &class,
+                typescript::listener_declaration(&class),
+                python::listener_declaration(&layer, listener)?,
+            )?;
+        }
+    }
+    let foxhound = projection::project(&emitted.catalog, &emitted.bundle, Product::Foxhound)?;
+    let layer = Layer::new(&emitted.bundle, &collie, &foxhound, Product::Foxhound, "")?;
+    Ok(SdkReference {
+        handles: signatures,
+        foxhound_imports: layer.collie_types,
+    })
+}
 
 /// A member a generator writes on a handle.
 pub(crate) struct HandleMember {

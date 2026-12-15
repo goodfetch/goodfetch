@@ -94,6 +94,24 @@ fn a_malformed_protocol_version_is_refused(#[case] text: &str) {
     assert!(read.is_err(), "{text:?} was read as {read:?}");
 }
 
+#[test]
+fn operation_metadata_round_trips_through_the_catalog() {
+    use super::{OperationClass, OperationKind, Reach, Stability};
+    let generated: Value =
+        serde_json::from_str(include_str!("../../generated/catalog.json")).unwrap();
+    for operation in generated["operations"].as_array().unwrap() {
+        let mark = json!([
+            operation["class"],
+            operation["kind"],
+            operation["reach"],
+            operation["stability"]
+        ]);
+        let metadata: (OperationClass, OperationKind, Reach, Stability) =
+            serde_json::from_value(mark.clone()).unwrap();
+        assert_eq!(serde_json::to_value(metadata).unwrap(), mark);
+    }
+}
+
 /// Covers: story:11-218, story:5-77
 #[test]
 fn the_catalog_marks_every_entry_it_keeps_to_the_sdks() {

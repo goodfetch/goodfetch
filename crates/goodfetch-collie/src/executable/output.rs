@@ -147,14 +147,7 @@ pub fn failed_after(failed: &CommandFailed, json: bool, human: &Human) {
 /// `operation`, by its canonical name, or nothing yet (`None`).
 pub fn command_failed(error: ErrorObject, operation: Option<&str>) -> CommandFailed {
     CommandFailed {
-        error: CommandError {
-            group: exit_codes::group(&error),
-            code: error.data.code,
-            retryable: error.data.retryable,
-            message: error.message,
-            operation: operation.map(str::to_owned),
-            details: error.data.details,
-        },
+        error: CommandError::from_rpc(error, operation),
     }
 }
 
@@ -162,7 +155,7 @@ pub fn command_failed(error: ErrorObject, operation: Option<&str>) -> CommandFai
 /// nothing yet, as [`failed`] does, and answers its exit code: its Error
 /// code's row, else its group's (ADR 0069).
 pub fn fail(error: ErrorObject, operation: Option<&str>, json: bool, human: &Human) -> ExitCode {
-    let exit = exit_codes::of_error(&error.data.code, exit_codes::group(&error));
+    let exit = exit_codes::of_error(&error.data.code, error.group());
     fail_exiting(error, operation, exit, json, human)
 }
 

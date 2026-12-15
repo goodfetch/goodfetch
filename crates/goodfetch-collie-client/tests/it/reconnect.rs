@@ -27,7 +27,9 @@ use goodfetch_collie_client::{
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{DeadlineExceededDetails, HelloParams, WaitedFor};
+use goodfetch_protocol::connection::{
+    ConnectionOverloadedDetails, DeadlineExceededDetails, HelloParams, OverloadedBound, WaitedFor,
+};
 use goodfetch_test_support::{Ending, Script, TestEnv, case_logs, engine_script, play_relinking};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -504,6 +506,401 @@ fn a_link_not_reached_again_within_timeout_connect_closes_the_connection() {
 
     let codes = [held, later].map(|failed| failed.unwrap_err().code());
     assert_eq!(codes, [ErrorCode::CLOSED; 2]);
+}
+
+/// An uncapped replacement link can send both the retried read and the
+/// read queued behind it before either gets an answer.
+///
+/// Covers: `story:11-6`
+#[test]
+fn a_new_link_without_a_cap_releases_the_old_links_queue() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, mut peer) = Peer::network();
+        let (connection, mut first) = tokio::join!(connected(network, exposed(), hello()), async {
+            let mut link = peer.accept().await;
+            let greeting = link.line().await;
+            let mut capped = said();
+            capped["max_calls_in_flight"] = json!(1);
+            link.writer
+                .write_all(&reply(&greeting, &capped))
+                .await
+                .unwrap();
+            link
+        });
+        let relink = async {
+            let original = first.line().await;
+            first.writer.shutdown().await.unwrap();
+            assert_eq!(first.rest().await, Vec::<String>::new());
+            let mut next = peer.accept().await;
+            next.greeted().await;
+            let resent = next.line().await;
+            assert_eq!(resent, original);
+            let following = tokio::time::timeout(Duration::from_secs(1), next.line())
+                .await
+                .expect("the first link's cap still held the second read");
+            let request: Value = serde_json::from_str(&following).unwrap();
+            assert_eq!(request["params"]["text"], "second");
+            for request in [resent, following] {
+                next.writer
+                    .write_all(&reply(&request, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+            }
+            next
+        };
+        let list = |text| connection.call::<Value>("run.list", &json!({"text": text}));
+        let (retried, queued, next) = tokio::join!(biased; list("first"), list("second"), relink);
+        assert_eq!(retried.unwrap(), json!({"runs": []}));
+        assert_eq!(queued.unwrap(), json!({"runs": []}));
+        connection.close().await.unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+    });
+}
+
+/// Submit inside the wake itself. Polling after the correlator yields
+/// would miss a lost Effect released before the retry reserves its bytes.
+struct Caller {
+    connection: ClientConnection,
+    result: std::sync::OnceLock<std::task::Poll<Result<Value, Error>>>,
+}
+
+impl std::task::Wake for Caller {
+    fn wake(self: std::sync::Arc<Self>) {
+        use std::future::IntoFuture as _;
+        use std::task::{Context, Waker};
+
+        let mut call = self
+            .connection
+            .call::<Value>("run.list", &json!({}))
+            .into_future();
+        self.result
+            .set(call.as_mut().poll(&mut Context::from_waker(Waker::noop())))
+            .unwrap();
+    }
+}
+
+/// Covers: `story:11-6`, `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
+#[rstest::rstest]
+#[case::written(3, true)]
+#[case::partial(100 * 1024, false)]
+fn a_retried_read_counts_towards_the_byte_bound_when_a_lost_call_wakes(
+    #[case] text_len: usize,
+    #[case] complete: bool,
+) {
+    use std::future::IntoFuture as _;
+    use std::sync::{Arc, OnceLock};
+    use std::task::{Context, Poll, Waker};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, mut peer) = Peer::network();
+        let mut greeting = hello();
+        greeting.settings = serde_json::from_value(json!({
+            "connection": {"max_pending_calls": 2, "max_queued_write_bytes": 1}
+        }))
+        .unwrap();
+        let (connection, mut first) =
+            tokio::join!(connected(network, exposed(), greeting), async {
+                let mut link = peer.accept().await;
+                link.greeted().await;
+                link
+            });
+        let caller = Arc::new(Caller {
+            connection: connection.clone(),
+            result: OnceLock::new(),
+        });
+        let waker = Waker::from(Arc::clone(&caller));
+        let mut effect = connection
+            .call::<Value>(
+                "run.new_page",
+                &json!({"run_id":"01ke6p4ym0j8x3v5wq2rtbn7hc"}),
+            )
+            .into_future();
+        assert!(
+            effect
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&first.line().await).unwrap()["method"],
+            "run.new_page"
+        );
+        let params = json!({"text": "x".repeat(text_len)});
+        let mut read = connection.call::<Value>("run.list", &params).into_future();
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // The large request cannot fit in the 64 KiB link.
+        let original = first.lines.get_mut().fill_buf().await.unwrap();
+        assert_ne!(original, b"");
+        assert_eq!(original.ends_with(b"\n"), complete);
+
+        first.writer.shutdown().await.unwrap();
+        let mut second = peer.accept().await;
+        let Poll::Ready(Err(error)) = caller.result.get().unwrap() else {
+            panic!("the woken caller was not refused immediately");
+        };
+        assert_eq!(error.code(), ErrorCode::CONNECTION_OVERLOADED);
+        assert_eq!(
+            error.details::<ConnectionOverloadedDetails>(),
+            Some(ConnectionOverloadedDetails {
+                bound: OverloadedBound::QueuedWriteBytes,
+                value: 1,
+            })
+        );
+        second.greeted().await;
+        let resent = second.line().await;
+        assert!(format!("{resent}\n").as_bytes().starts_with(original));
+        let request: Value = serde_json::from_str(&resent).unwrap();
+        assert_eq!(request["method"], "run.list");
+        assert_eq!(request["params"], params);
+        second
+            .writer
+            .write_all(&reply(&resent, &json!({"runs": []})))
+            .await
+            .unwrap();
+        assert_resent_and_lost(&(effect.await.unwrap_err(), read.await.unwrap()));
+        connection.close().await.unwrap();
+        assert_eq!(second.rest().await, Vec::<String>::new());
+    });
+}
+
+/// While a read waits for a new link it still occupies a caller's
+/// place and its line counts as waiting to be written. The new `hello`
+/// and resend can go ahead. A later call can use the same bounds.
+///
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
+#[rstest::rstest]
+#[case::calls("max_pending_calls", OverloadedBound::PendingCalls)]
+#[case::bytes("max_queued_write_bytes", OverloadedBound::QueuedWriteBytes)]
+fn a_read_keeps_its_reservation_across_a_reconnect(
+    #[case] setting: &str,
+    #[case] bound: OverloadedBound,
+) {
+    use std::future::IntoFuture as _;
+    use std::task::Poll;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, mut peer) = Peer::network();
+        let mut hello = hello();
+        hello.settings = serde_json::from_value(json!({
+            "connection": { (setting): 1 }
+        }))
+        .unwrap();
+        let (connection, mut first) = tokio::join!(connected(network, exposed(), hello), async {
+            let mut link = peer.accept().await;
+            link.greeted().await;
+            link
+        });
+        let (held, mut next) = tokio::join!(
+            async { connection.raw_call("run.list").await.unwrap() },
+            async {
+                let original = first.line().await;
+                drop(first);
+                let mut next = peer.accept().await;
+                let mut excess = connection
+                    .call::<Value>("run.list", &json!({}))
+                    .into_future();
+                let refusal =
+                    std::future::poll_fn(|context| Poll::Ready(excess.as_mut().poll(context)))
+                        .await;
+                let Poll::Ready(Err(error)) = refusal else {
+                    panic!("expected an immediate refusal, got {refusal:?}");
+                };
+                assert_eq!(error.code(), ErrorCode::CONNECTION_OVERLOADED);
+                assert_eq!(
+                    error.details::<ConnectionOverloadedDetails>(),
+                    Some(ConnectionOverloadedDetails { bound, value: 1 })
+                );
+                next.greeted().await;
+                let resent = next.line().await;
+                assert_eq!(resent, original);
+                next.writer
+                    .write_all(&reply(&resent, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+                next
+            }
+        );
+        assert_eq!(held, json!({"runs": []}));
+        let (later, ()) = tokio::join!(
+            async { connection.raw_call("run.list").await.unwrap() },
+            async {
+                let line = next.line().await;
+                next.writer
+                    .write_all(&reply(&line, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(later, json!({"runs": []}));
+        connection.close().await.unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+    });
+}
+
+/// A feed can still hear a credit from a lost call after the Connection
+/// has opened its next link. That call's seeds belong only to the old one.
+///
+/// Covers: story:11-6
+#[test]
+fn a_new_link_never_gets_a_seed_batch_for_a_lost_feed() {
+    use std::future::poll_fn;
+
+    use goodfetch_collie_client::FeedEvent;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let mut feed = connection.feed("run.add_seeds", &json!({"run_id": "nightly"}));
+        let sent: Value = serde_json::from_str(&old.line().await).unwrap();
+        let FeedEvent::Sent(id) = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the feed's sent id");
+        };
+        assert_eq!(sent["id"], id);
+        let credit =
+            json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"id": id, "credits": 256}});
+        old.writer
+            .write_all(format!("{credit}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(old);
+
+        let mut next = peer.accept().await;
+        next.greeted().await;
+        // A round trip proves that the new writer has taken over.
+        let (listed, ()) = tokio::join!(
+            async { connection.raw_call("run.list").await.unwrap() },
+            async {
+                let line = next.line().await;
+                next.writer
+                    .write_all(&reply(&line, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(listed, json!({"runs": []}));
+        let FeedEvent::Notified { method, params } = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the buffered credit");
+        };
+        assert_eq!(method, "$/credit");
+        assert_eq!(params, credit["params"]);
+        feed.notify("$/seeds", &json!({"id": id, "seeds": [], "end": true}))
+            .unwrap();
+        let FeedEvent::Finished(Err(error)) = poll_fn(|cx| feed.poll_event(cx)).await else {
+            panic!("expected the feed to lose its call");
+        };
+        assert_eq!(error.code(), ErrorCode::CONNECTION_LOST);
+        drop(feed);
+        connection.close().await.unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+    });
+}
+
+/// Both streams still have the first link's sent id to read. Only
+/// the first was sent again. Its credit must precede its cancellation,
+/// and no credit for the other stream belongs on the new link.
+///
+/// Covers: `story:11-6`
+#[rstest::rstest]
+#[case::queued("run.records", json!({"run_id": "nightly", "dataset": "products"}), "$/record", None)]
+#[case::lost("page.on", json!({"page_id": "page-1", "event": "console"}), "$/events", Some(ErrorCode::CONNECTION_LOST))]
+fn a_new_link_only_gets_credits_for_streams_sent_on_it(
+    #[case] method: &str,
+    #[case] params: Value,
+    #[case] item: &'static str,
+    #[case] failure: Option<ErrorCode>,
+) {
+    goodfetch_test_support::runtime().block_on(async {
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let mut first = connection.stream::<Value>(
+            "run.records",
+            &json!({"run_id": "nightly", "dataset": "orders"}),
+            "$/record",
+        );
+        let mut other = connection.stream::<Value>(method, &params, item);
+        let original = old.line().await;
+        old.line().await;
+        drop(old);
+        let mut next = peer.accept().await;
+        let greeting = next.line().await;
+        let mut answer = said();
+        answer["max_calls_in_flight"] = json!(1);
+        next.writer
+            .write_all(&reply(&greeting, &answer))
+            .await
+            .unwrap();
+        assert_eq!(next.line().await, original);
+
+        // Take both sent ids and drop the readers without yielding.
+        tokio::select! {
+            biased;
+            result = first.next() => panic!("unexpected item {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let ended = tokio::select! {
+            biased;
+            result = other.next() => Some(result.unwrap().unwrap_err().code()),
+            () = std::future::ready(()) => None,
+        };
+        assert_eq!(ended, failure);
+        drop(other);
+        drop(first);
+        connection.close().await.unwrap();
+
+        let sent: Value = serde_json::from_str(&original).unwrap();
+        let notes: Vec<Value> = next
+            .rest()
+            .await
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"id": sent["id"], "credits": RECORD_CREDITS}}),
+                json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": sent["id"]}}),
+            ]
+        );
+    });
+}
+
+/// The first link stops answering while a read fills its input. Even
+/// if the peer keeps that input open and unread, the new link can send
+/// the read again and closing the Connection leaves no writer behind.
+///
+/// Covers: `story:11-6`
+#[test]
+fn a_reconnected_connection_closes_with_a_partial_write_on_the_old_link() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let read = connection
+            .raw_call("run.list")
+            .params(json!({"large": "x".repeat(100 * 1024)}));
+        let (result, next) = tokio::join!(read, async {
+            // Only a prefix of this request fits the 64 KiB link.
+            assert_ne!(old.lines.get_mut().fill_buf().await.unwrap(), b"");
+            old.writer.shutdown().await.unwrap();
+            let mut next = peer.accept().await;
+            next.greeted().await;
+            let resent = next.line().await;
+            next.writer
+                .write_all(&reply(&resent, &json!({"runs": []})))
+                .await
+                .unwrap();
+            next
+        });
+        assert_eq!(result.unwrap(), json!({"runs": []}));
+        tokio::time::timeout(Duration::from_secs(5), connection.close())
+            .await
+            .expect("the Connection did not retire the old link's writer")
+            .unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+        let mut partial = Vec::new();
+        old.lines.get_mut().read_to_end(&mut partial).await.unwrap();
+        assert!(!partial.contains(&b'\n'));
+    });
 }
 
 /// While the new link's engine does not answer `hello`, a call waits for

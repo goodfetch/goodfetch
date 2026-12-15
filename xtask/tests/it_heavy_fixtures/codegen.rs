@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use rstest::rstest;
 use serde_json::Value;
 
-use crate::common::workspace::{Finding, Outcome, Workspace, finding};
+use crate::common::workspace::{Finding, Outcome, Workspace, finding, repo_root};
 use crate::feature_generators::add_shared_type_values;
 
 const JSON2TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/json2ts");
@@ -90,9 +90,13 @@ fn generated_files(workspace: &Workspace) -> Vec<(String, String)> {
     files
 }
 
-const GENERATED_FOLDERS: [&str; 10] = [
+const GENERATED_FOLDERS: [&str; 14] = [
     "crates/goodfetch-protocol/generated",
     "crates/goodfetch-test-support/generated",
+    "integrations/collie/core/src/generated",
+    "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+    "integrations/foxhound/core/src/generated",
+    "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
     "xtask/generated",
     "test-support/fixtures/schemas",
     "test-support/typescript/src/generated",
@@ -178,12 +182,8 @@ const JOURNEY_SCHEMA: &str = "journeys/journey.schema.json";
 const SKEW_JOBS: &str = "ci/release/skew-jobs.json";
 const RESULT_DOCUMENT: &str = "crates/goodfetch-protocol/src/result_document.rs";
 
-/// The fixture's `goodfetch-protocol` holds the protocol crate's `catalog`
-/// module, and the two modules it imports, as they are, so the catalog the
-/// fixture emits has the shape the real emitter writes and a field the
-/// catalog gains reaches these tests (ADR 0038). On a difference, copy the
-/// protocol crate's file over the fixture's and regenerate the fixture's
-/// committed outputs with `xtask codegen` run in a copy of it.
+/// The emitter uses the real catalog and its dependencies (ADR 0038).
+/// Each workspace can change them without changing another test's inputs.
 #[rstest]
 #[case::catalog("src/catalog.rs")]
 #[case::settings_values("src/catalog/setting.rs")]
@@ -191,23 +191,18 @@ const RESULT_DOCUMENT: &str = "crates/goodfetch-protocol/src/result_document.rs"
 #[case::wire_names("src/wire_name.rs")]
 #[case::secret_references("src/secret_reference.rs")]
 fn the_fixtures_catalog_module_is_the_protocol_crates_own(#[case] file: &str) {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let protocol = manifest.join("../crates/goodfetch-protocol").join(file);
-    let fixture = manifest
-        .join("tests/fixtures/codegen/crates/goodfetch-protocol")
-        .join(file);
+    let path = format!("crates/goodfetch-protocol/{file}");
+    let protocol = repo_root().join(&path);
+    let own = std::fs::read_to_string(&protocol).unwrap();
+    let first = Workspace::from_fixture("codegen");
+    let second = Workspace::from_fixture("codegen");
+    assert_eq!(first.read_text(&path), own);
 
-    let (own, held) = (
-        std::fs::read_to_string(&protocol).unwrap(),
-        std::fs::read_to_string(&fixture).unwrap(),
-    );
+    first.write(&path, b"// local change\n");
 
-    assert!(
-        own == held,
-        "{} differs from {}: copy it over, then regenerate the fixture's outputs",
-        fixture.display(),
-        protocol.display()
-    );
+    assert_eq!(first.read_text(&path), "// local change\n");
+    assert_eq!(second.read_text(&path), own);
+    assert_eq!(std::fs::read_to_string(protocol).unwrap(), own);
 }
 
 /// Covers: story:1-57
@@ -277,6 +272,23 @@ fn the_fixtures_catalog_module_is_the_protocol_crates_own(#[case] file: &str) {
         finding("drift", "crates/goodfetch-protocol/generated/bundle.json"),
         finding("stale", "test-support/python/src/goodfetch_test_support/generated/result_document.py"),
         finding("stale", "test-support/typescript/src/generated/result-document.ts"),
+    ],
+)]
+#[case::wire_class_changed_for_clients_and_standalone_nodes(
+    "crates/goodfetch-protocol/src/catalog.rs",
+    "Self::Program => -32001,",
+    "Self::Program => -32008,",
+    vec![
+        finding("drift", "crates/goodfetch-protocol/generated/catalog.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/collie.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/foxhound.json"),
+        finding("drift", "crates/goodfetch-protocol/generated/goodfetch-catalog.json"),
+        finding("drift", "integrations/collie/core/src/generated/error-groups.ts"),
+        finding("drift", "integrations/collie/n8n/nodes/GoodfetchCollie/generated/error-groups.ts"),
+        finding("drift", "integrations/foxhound/core/src/generated/error-groups.ts"),
+        finding("drift", "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated/error-groups.ts"),
+        finding("drift", "sdks/python/collie-client/src/goodfetch_collie_client/generated/errors.py"),
+        finding("drift", "sdks/typescript/collie-client/src/generated/errors.ts"),
     ],
 )]
 fn check_fails_after_a_type_change_that_was_not_regenerated(
@@ -587,6 +599,66 @@ fn a_stray_file_beside_the_special_purpose_table_is_flagged_and_removed() {
     codegen(&workspace);
 
     assert!(workspace.read(stray).is_none());
+}
+
+/// The helper both Foxhound Python adapters bound a finite Dataset read with,
+/// and the copy each package ships.
+const DATASET_PAGE: &str = "adapters/foxhound/shared/_dataset_page.py";
+const DATASET_PAGE_COPIES: [&str; 2] = [
+    "adapters/foxhound/langchain/src/goodfetch_foxhound_langchain/generated/_dataset_page.py",
+    "adapters/foxhound/llamaindex/src/goodfetch_foxhound_llamaindex/generated/_dataset_page.py",
+];
+
+/// Covers: `story:1-57`
+#[test]
+fn codegen_copies_the_dataset_page_helper_into_each_foxhound_python_adapter() {
+    let workspace = generated();
+    let source = "def page_through():\n    return 1\n";
+    workspace.write(DATASET_PAGE, source.as_bytes());
+
+    codegen(&workspace);
+
+    for copy in DATASET_PAGE_COPIES {
+        let text = workspace.read_text(copy);
+        let (header, body) = text.split_once('\n').unwrap();
+        assert!(
+            header.starts_with("# ") && header.contains(DATASET_PAGE),
+            "{copy}: {header}"
+        );
+        assert_eq!(body, source, "{copy}");
+    }
+
+    workspace.edit(DATASET_PAGE, "return 1", "return 2");
+    let checked = workspace.xtask(&["codegen", "--check"]);
+
+    assert_eq!(
+        checked.findings(),
+        DATASET_PAGE_COPIES.map(|copy| finding("drift", copy)),
+        "{}",
+        checked.stderr
+    );
+    assert_eq!(checked.code, 1);
+}
+
+/// An adapter without the helper's source would lose its copy, so codegen
+/// refuses rather than removing it.
+///
+/// Covers: `story:1-57`
+#[test]
+fn codegen_fails_when_an_adapter_is_there_without_the_dataset_page_helper() {
+    let workspace = Workspace::from_fixture("codegen");
+    workspace.write(DATASET_PAGE_COPIES[0], b"a copy whose source is gone\n");
+
+    let outcome = workspace.xtask(&["codegen", "--check"]);
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("{DATASET_PAGE} is missing")),
+        "{}",
+        outcome.stderr
+    );
 }
 
 /// Covers: story:1-57

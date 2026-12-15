@@ -41,7 +41,7 @@ path = "crates/foxhound/goodfetch-dataset/src/erase.rs"
 how = "holds no value: `scrub_dir_recursive` rewrites existing UTF-8 export/dataset files in place via `durable::replace` only to scrub matching personal data (`scrub_utf8_document`), never introducing a resolved Secret value"
 
 [[writer]]
-path = "crates/foxhound/goodfetch-dataset/src/lib.rs"
+path = "crates/foxhound/goodfetch-dataset/src/run_tables.rs"
 how = "masked: the Records a crawl commits, their Provenance and the rejection table's rejected Records with the check's reason and issues are written with every value the Run resolved as its `%name%` (`Scope::Kept`, in `records.rs`, #972); the Datasets a crawl declares (names, schemas, keys) are the program's own declarations, and the Sink acknowledgment watermark holds only Sink name, Dataset name and Record number"
 
 [[writer]]
@@ -147,6 +147,10 @@ how = "holds no value: build-time helper writing `OUT_DIR/build_info.json` and `
 [[writer]]
 path = "crates/goodfetch-collie-client/src/file_saving.rs"
 how = "masked: saves bytes streamed from the Daemon over RPC (already masked at `Scope::Returned` by the engine's RPC layer) into a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
+
+[[writer]]
+path = "crates/goodfetch-collie-client/src/transport.rs"
+how = "holds no value: `attached_pipe` opens the child ends of the Attached engine's Windows named pipes via `OpenOptions` only to hand them to the child's `Stdio` and never writes through them"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/browser_host.rs"

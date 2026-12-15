@@ -19,8 +19,10 @@ use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonStoppi
 use goodfetch_protocol::formats::RUN_INDEX;
 use rstest::rstest;
 use serde_json::Value;
+use tokio_util::task::TaskTracker;
 
-use super::Machine;
+use super::stopping::{Stop, StoppedDaemon};
+use super::{DaemonTarget, Failure, Machine};
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -201,7 +203,7 @@ fn stop_waits_across_start_lock_and_stops_newly_published_daemon() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             started_tx.send(()).unwrap();
-            let outcome = machine.stop();
+            let outcome = machine.stop(Stop::request(&super::runtime()));
             let _ = result_tx.send(outcome);
         });
 
@@ -304,7 +306,7 @@ fn stop_on_empty_home_returns_none_without_creating_start_lock() {
     };
 
     let stopped = machine
-        .stop()
+        .stop(Stop::request(&super::runtime()))
         .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
     assert_eq!(stopped, None);
     assert!(
@@ -456,7 +458,7 @@ fn stop_retries_when_handover_replacement_publishes(#[case] old_reply: Option<u6
         });
 
         let stopped = machine
-            .stop()
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 3 }));
     });
@@ -541,7 +543,7 @@ fn stop_does_not_deadlock_when_replacement_already_holds_serving_lock(
         });
 
         let stopped = machine
-            .stop()
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 4 }));
     });
@@ -621,7 +623,7 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
         });
 
         let stopped = machine
-            .stop()
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 5 }));
     });
@@ -630,4 +632,219 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
         files.running().unwrap().is_none(),
         "replacement Daemon should be stopped before Machine::stop returns"
     );
+}
+
+/// A Daemon of major 2 after its Connection closed. The paused runtime
+/// advances between synchronous probes of the real serving lock.
+#[derive(Clone, Copy)]
+pub(in crate::executable) struct SlowDaemon {
+    /// The live Runs it answers `daemon.stop` with; `None` closes the
+    /// Connection instead.
+    pub(in crate::executable) answers: Option<u32>,
+    /// Whether its runtime file goes as it answers while the serving lock
+    /// stays held, as when a replacement took the lock and has published
+    /// nothing yet.
+    pub(in crate::executable) unpublishes: bool,
+    /// How long the stop waits before the serving lock is free.
+    pub(in crate::executable) lets_go_after: Duration,
+}
+
+impl SlowDaemon {
+    /// Runs `command` on the Machine of this Daemon's home, with the
+    /// runtime its Clock waits on, and answers what it returned and how long
+    /// it waited on that Clock.
+    pub(in crate::executable) fn during<R>(
+        self,
+        command: impl FnOnce(&Machine<'_>, Stop<'_>) -> R,
+    ) -> (R, Duration) {
+        let env = goodfetch_test_support::TestEnv::new();
+        let home = Home::new(env.home().to_owned());
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("2.6.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let settings =
+            SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+        let environment = BTreeMap::new();
+        let waiting = goodfetch_test_support::runtime();
+        let clock = waiting.block_on(async { Clock::paused(std::time::UNIX_EPOCH) });
+        let machine = Machine {
+            identity: &identity,
+            home: &home,
+            environment: &environment,
+            executable: Some(std::env::current_exe().unwrap()),
+            clock,
+            settings: &settings,
+        };
+        let files = machine.files();
+        let serving_lock = files.serving_lock().unwrap();
+        let running = DaemonRuntimeFile {
+            endpoint: DaemonEndpoint::Unix(files.socket()),
+            token: DaemonToken::new("slow-token"),
+            version: identity.product_version.clone(),
+            pid: std::process::id(),
+        };
+        files.publish(&running).unwrap();
+        if self.unpublishes {
+            files.unpublish(running.pid).unwrap();
+        }
+        let stopped = StoppedDaemon {
+            target: DaemonTarget::Plain(running.endpoint),
+            token: running.token,
+            pid: Some(running.pid),
+        };
+        let reply = self
+            .answers
+            .map(|live_runs| DaemonStopping { live_runs })
+            .ok_or_else(|| Failure::Refused {
+                error: super::connection_lost_at(&stopped.target, "daemon.stop"),
+                operation: Some("daemon.stop".to_owned()),
+            });
+        let stop = Stop::after_response(&waiting, stopped, reply)
+            .unwrap_or_else(|failure| panic!("unexpected failure: {:?}", failure.into_error()));
+        let asked_at = waiting.block_on(async { clock.now() });
+        let tasks = TaskTracker::new();
+        let release = tasks.spawn_on(
+            async move {
+                clock.sleep(self.lets_go_after).await;
+                drop(serving_lock);
+            },
+            waiting.handle(),
+        );
+
+        let returned = command(&machine, stop);
+        let waited = waiting.block_on(async { clock.now().duration_since(asked_at) });
+        waiting.block_on(release).unwrap();
+        (returned, waited)
+    }
+}
+
+/// A stop whose Daemon lets its serving lock go within the limit succeeds
+/// as soon as the lock is free, with what that Daemon answered.
+#[test]
+fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
+    let slow = SlowDaemon {
+        answers: Some(2),
+        unpublishes: true,
+        lets_go_after: Duration::from_secs(15),
+    };
+
+    let (stopped, lasted) =
+        slow.during(|machine, stop| machine.stop(stop).map_err(super::Failure::into_error));
+
+    assert_eq!(stopped, Ok(Some(DaemonStopping { live_runs: 2 })));
+    assert!(
+        (Duration::from_secs(15)..Duration::from_secs(30)).contains(&lasted),
+        "the stop waited {lasted:?}"
+    );
+}
+
+/// A stop whose serving lock is still held after 30 seconds is
+/// unconfirmed. Its failure says what is known: whether the
+/// Daemon accepted the stop, its process only while the runtime file still
+/// names it, and that ending that process can cost its Runs' Checkpoints.
+/// Each Daemon lets go after twice the limit, so a stop without one ends
+/// late and never hangs this test.
+///
+/// Covers: `error:daemon_stop_unconfirmed`
+#[rstest]
+#[case::its_runs_are_still_ending(
+    Some(2),
+    false,
+    true,
+    Some(std::process::id()),
+    "Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::it_never_answered(
+    None,
+    false,
+    false,
+    Some(std::process::id()),
+    "Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::a_replacement_holds_the_lock(
+    Some(0),
+    true,
+    true,
+    None,
+    "Check `daemon status` before deciding whether to stop a replacement."
+)]
+fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
+    #[case] answers: Option<u32>,
+    #[case] unpublishes: bool,
+    #[case] expected_acceptance: bool,
+    #[case] expected_pid: Option<u32>,
+    #[case] fix: &str,
+) {
+    let slow = SlowDaemon {
+        answers,
+        unpublishes,
+        lets_go_after: Duration::from_secs(60),
+    };
+
+    let (failure, lasted) = slow.during(|machine, stop| {
+        machine
+            .stop(stop)
+            .expect_err("the stop succeeded though the serving lock was still held")
+    });
+
+    let Failure::StopTimedOut {
+        ref major,
+        accepted,
+        pid,
+    } = failure
+    else {
+        panic!("unexpected failure: {:?}", failure.into_error());
+    };
+    assert_eq!(lasted, Duration::from_secs(30));
+    assert_eq!(major, "2");
+    assert_eq!(accepted, expected_acceptance);
+    assert_eq!(pid, expected_pid);
+    assert_unconfirmed_stop(failure, fix);
+}
+
+/// A failed restart can say only what it started. A handover may already
+/// be starting another Daemon under the same serving lock.
+#[rstest]
+#[case::its_runs_are_still_ending(
+    2,
+    false,
+    "This restart started no Daemon. Let its Runs finish saving their Checkpoints, then check `daemon status`. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::a_replacement_may_be_starting(
+    0,
+    true,
+    "This restart started no Daemon. Check `daemon status` before deciding whether to stop a replacement."
+)]
+fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
+    #[case] live_runs: u32,
+    #[case] unpublishes: bool,
+    #[case] fix: &str,
+) {
+    let slow = SlowDaemon {
+        answers: Some(live_runs),
+        unpublishes,
+        lets_go_after: Duration::from_secs(60),
+    };
+
+    let (restarted, lasted) = slow.during(|machine, stop| super::restart(machine, stop, false));
+
+    let failure = restarted
+        .map(|(started, _)| started)
+        .expect_err("the restart succeeded though the old Daemon had not stopped");
+    assert_eq!(lasted, Duration::from_secs(30));
+    assert_unconfirmed_stop(failure, fix);
+}
+
+#[track_caller]
+pub(in crate::executable) fn assert_unconfirmed_stop(failure: Failure, fix: &str) {
+    let (failed, exit) = failure.command_failed();
+    let printed = serde_json::to_value(failed).unwrap();
+    assert_eq!(exit, std::process::ExitCode::from(8));
+    assert_eq!(printed["error"]["operation"], "daemon.stop");
+    assert_eq!(printed["error"]["code"], "daemon_stop_unconfirmed");
+    assert_eq!(printed["error"]["group"], "unavailable");
+    assert_eq!(printed["error"]["retryable"], false);
+    assert_eq!(printed["error"]["fix"], fix);
 }

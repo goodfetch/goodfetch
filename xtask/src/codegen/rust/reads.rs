@@ -22,6 +22,7 @@ pub(super) struct ReadsModel {
 }
 
 struct ReadModel {
+    method: String,
     ident: String,
     doc: String,
     warning: Option<String>,
@@ -30,6 +31,12 @@ struct ReadModel {
     ty: String,
     /// The ident of that field.
     field: String,
+}
+
+impl ReadModel {
+    fn declaration(&self) -> String {
+        format!("pub fn {}(&self) -> {}", self.ident, self.ty)
+    }
 }
 
 impl ReadsModel {
@@ -45,6 +52,7 @@ impl ReadsModel {
             let owner = format!("operation `{}`", operation.name);
             let held = field(&fields, &read.property, &owner)?;
             members.push(ReadModel {
+                method: operation.name.clone(),
                 ident: ident(read.name, &owner)?,
                 doc: doc(
                     &operation.description,
@@ -79,6 +87,12 @@ impl ReadsModel {
         }
     }
 
+    pub(super) fn declarations(&self) -> impl Iterator<Item = (&str, String)> {
+        self.members
+            .iter()
+            .map(|read| (read.method.as_str(), read.declaration()))
+    }
+
     /// The reads' methods, as `twin` spells them.
     pub(super) fn members(&self, twin: Twin) -> String {
         let mut text = String::new();
@@ -92,11 +106,7 @@ impl ReadsModel {
                     );
                 }
             }
-            let _ = writeln!(
-                text,
-                "    #[must_use]\n    pub fn {}(&self) -> {} {{",
-                read.ident, read.ty
-            );
+            let _ = writeln!(text, "    #[must_use]\n    {} {{", read.declaration());
             match twin {
                 Twin::Async => {
                     if let Some(warning) = &read.warning {

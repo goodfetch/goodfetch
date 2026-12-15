@@ -8,8 +8,6 @@
 // incoming Standard Webhooks deliveries through `@goodfetch/collie-client`'s
 // `verifyWebhook`.
 import {
-  errorGroupOfProtocolFailure,
-  errorGroupOfWireClass,
   verifyWebhook,
   type ErrorGroup,
   type NotificationPayload,
@@ -17,6 +15,7 @@ import {
   type WebhookHeaders,
 } from "@goodfetch/collie-client";
 import { KEPT_OFF_OPERATIONS } from "@goodfetch/collie-client/mcp-tools";
+import { normalizeGroup, rpcErrorIdentity } from "./generated/error-groups.ts";
 
 export const INTEGRATION_PRODUCT = "collie" as const;
 export const INTEGRATION_FORM = "catalog" as const;
@@ -84,32 +83,6 @@ const GROUP_FIX_GUIDANCE: Readonly<Record<ErrorGroup, string>> = {
   unavailable: "Check that the Collie Daemon and network dependencies are reachable and retry.",
   internal: "Inspect the Collie Daemon logs and report the internal error if it persists.",
 };
-
-const VALID_GROUPS: ReadonlySet<string> = new Set<ErrorGroup>([
-  "program",
-  "refused",
-  "page",
-  "model",
-  "deadline_exceeded",
-  "unavailable",
-  "internal",
-]);
-
-function normalizeGroup(raw: unknown): ErrorGroup {
-  if (typeof raw === "string" && VALID_GROUPS.has(raw)) {
-    switch (raw) {
-      case "program":
-      case "refused":
-      case "page":
-      case "model":
-      case "deadline_exceeded":
-      case "unavailable":
-      case "internal":
-        return raw;
-    }
-  }
-  return "internal";
-}
 
 export interface IntegrationErrorEntry {
   readonly code: string;
@@ -185,27 +158,7 @@ export function parseRpcError(body: unknown, httpStatus: number): IntegrationToo
   if (isRecord(body) && isRecord(body["error"])) {
     const rpcErr = body["error"];
     const data = isRecord(rpcErr["data"]) ? rpcErr["data"] : undefined;
-    const rawCode =
-      typeof data?.["code"] === "string"
-        ? data["code"]
-        : httpStatus === 401 || httpStatus === 403
-          ? "unauthorized"
-          : typeof rpcErr["code"] === "number"
-            ? `jsonrpc_${rpcErr["code"]}`
-            : "internal_error";
-    const wireCode = typeof rpcErr["code"] === "number" ? rpcErr["code"] : undefined;
-    const wireGroup =
-      wireCode !== undefined
-        ? (errorGroupOfWireClass[wireCode] ?? errorGroupOfProtocolFailure[wireCode])
-        : undefined;
-    const group =
-      data?.["group"] !== undefined
-        ? normalizeGroup(data["group"])
-        : httpStatus === 401 || httpStatus === 403
-          ? "refused"
-          : wireGroup !== undefined
-            ? wireGroup
-            : "program";
+    const { code: rawCode, group } = rpcErrorIdentity(rpcErr["code"], data, httpStatus);
     const message =
       typeof rpcErr["message"] === "string" ? rpcErr["message"] : `HTTP ${httpStatus} RPC error`;
     const explicitFix =

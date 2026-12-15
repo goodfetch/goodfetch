@@ -202,6 +202,11 @@ impl ErrorCode {
     /// The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.
     pub const DAEMON_DRAINING: Self = ErrorCode::from_static("daemon_draining");
 
+    /// `daemon_stop_unconfirmed`, in the `unavailable` group, not retryable.
+    ///
+    /// The Client called `daemon.stop`, but the serving lock is still held. The Daemon may still be stopping or a replacement may hold the lock. Check `daemon status` and follow the command's `fix`.
+    pub const DAEMON_STOP_UNCONFIRMED: Self = ErrorCode::from_static("daemon_stop_unconfirmed");
+
     /// `daemon_unreachable`, in the `unavailable` group, retryable.
     ///
     /// No Daemon could be reached, so nothing was called: nothing answers where `GOODFETCH_URL` or its runtime file says it listens, it closed the Connection before it answered `hello`, as one does for a wrong `GOODFETCH_TOKEN`, it went away while the command connected, or its files cannot be read or its major's pick cannot be started. The message says which, and the `fix` what to do.
@@ -1083,6 +1088,7 @@ impl ErrorCode {
         Self::CONNECTION_LOST,
         Self::CONNECTION_OVERLOADED,
         Self::DAEMON_DRAINING,
+        Self::DAEMON_STOP_UNCONFIRMED,
         Self::DAEMON_UNREACHABLE,
         Self::DEADLINE_EXCEEDED,
         Self::DECISION_HANDLER_FAILED,

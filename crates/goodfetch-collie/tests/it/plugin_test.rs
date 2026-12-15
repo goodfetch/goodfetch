@@ -44,8 +44,8 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::result_document::{LoadedDocument, Outcome, read as read_result_document};
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, TestEnv, Tool, cli, lay_out_proving_ground_entry, real_time_runtime,
-    tools,
+    BROWSERS_PATH_VARIABLE, TestEnv, Tool, assert_cli_snapshot, cli, engine_script,
+    lay_out_proving_ground_entry, real_time_runtime, tools,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -147,14 +147,7 @@ fn plugin_test_offline_without_proving_ground_fails_with_artifact_unavailable_of
     );
 }
 
-/// A Proving ground supplied through `GOODFETCH_BROWSERS_PATH` is used without
-/// any download (verified with `egress.offline = true`), producing a valid
-/// conformance document (ADRs 0033 and 0043).
-///
-/// Covers: `story:2-51`, `story:2-77`, `command:plugin.test`
-#[test]
-fn plugin_test_uses_proving_ground_from_goodfetch_browsers_path_without_download() {
-    let env = TestEnv::new();
+fn prepared_cache(env: &TestEnv) -> std::path::PathBuf {
     env.user_configuration("egress.offline = true\n");
     let cache = env.folder().join("prepared-cache");
     let pg_binary = tools()
@@ -163,6 +156,122 @@ fn plugin_test_uses_proving_ground_from_goodfetch_browsers_path_without_download
         .unwrap()
         .to_owned();
     lay_out_proving_ground_entry(&cache, &pg_binary, env!("CARGO_PKG_VERSION"), 212);
+    cache
+}
+
+/// A Plugin's own error and a successful `hello` the harness rejects both
+/// carry the group that sets the exit code.
+///
+/// Covers: `story:2-51`, `command:plugin.test`
+#[rstest]
+#[case::unsupported_version(
+    json!({ "result": {
+        "protocol_version": "9.0", "name": "new-store", "version": "1.0.0",
+        "kinds": [{ "kind": "sample_store", "capabilities": [] }]
+    } }),
+    "plugin_protocol_unsupported", "unavailable", 8,
+)]
+#[case::plugin_refused(
+    json!({ "error": {
+        "code": -32006, "message": "no shared protocol version",
+        "data": { "code": "plugin_protocol_unsupported", "retryable": false }
+    } }),
+    "plugin_protocol_unsupported", "unavailable", 8,
+)]
+#[case::new_plugin_code(
+    json!({ "error": {
+        "code": -32001, "message": "invalid hello",
+        "data": {
+            "code": "future_failure", "retryable": true,
+            "message": "shadow", "group": "internal", "operation": "run.finish",
+            "fix": "check the manifest", "cause": { "message": "missing version" }
+        }
+    } }),
+    "future_failure", "program", 3,
+)]
+#[case::invalid_hello(
+    json!({ "error": { "code": -32602, "message": "invalid hello" } }),
+    "invalid_params", "program", 3,
+)]
+#[case::unknown_class_without_a_name(
+    json!({ "error": { "code": -32099, "message": "unknown failure" } }),
+    "internal", "internal", 1,
+)]
+fn plugin_hello_failure_prints_the_group_it_exits_by(
+    #[case] reply: Value,
+    #[case] code: &str,
+    #[case] group: &str,
+    #[case] exit: i32,
+) {
+    let env = TestEnv::new();
+    let cache = prepared_cache(&env);
+    let bundle = env.folder().join("refusing-plugin");
+    fs::create_dir_all(&bundle).unwrap();
+    // The Scripted engine can return an error to hello over stdio. The
+    // Scripted Plugin always wraps its hello in a successful result.
+    let engine = tools()
+        .unwrap()
+        .path(Tool::ScriptedEngine)
+        .unwrap()
+        .to_owned();
+    fs::copy(engine, bundle.join("store")).unwrap();
+    write_local_manifest(&bundle, "new-store", "sample_store", "store");
+    let path = engine_script("daemon/cli-hello-refused.json");
+    let mut script: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    script["steps"][0]["expect"]["params"] = json!({
+        "protocol": goodfetch_protocol::plugin::PLUGIN_PROTOCOL,
+        "product": "collie", "run_id": "conformance", "network_level": "none"
+    });
+    script["steps"][1]["reply"] = reply.clone();
+    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+
+    let checked = cli(&env, COLLIE)
+        .args([
+            "plugin",
+            "test",
+            bundle.to_str().unwrap(),
+            "--json",
+            "--",
+            "--script",
+            "script.json",
+            "--mode",
+            "stdio",
+        ])
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .json("CommandFailed")
+        .unwrap();
+
+    let error = &checked.documents[0]["error"];
+    assert_eq!(error["code"], code);
+    assert_eq!(error["group"], group);
+    assert!(error.get("operation").is_none());
+    if let Some(response) = reply.get("error") {
+        assert_eq!(error["message"], response["message"]);
+        assert_eq!(
+            error["retryable"],
+            response["data"]["retryable"].as_bool().unwrap_or(false)
+        );
+        assert_eq!(error.get("fix"), response.pointer("/data/fix"));
+        assert_eq!(error.get("cause"), response.pointer("/data/cause"));
+    }
+    assert_eq!(checked.output.exit, Some(exit));
+    let kind = if reply.get("error").is_some() {
+        "error"
+    } else {
+        "result"
+    };
+    assert_cli_snapshot!(format!("plugin_hello_{kind}_{code}"), checked.output);
+}
+
+/// A Proving ground supplied through `GOODFETCH_BROWSERS_PATH` is used without
+/// any download (verified with `egress.offline = true`), producing a valid
+/// conformance document (ADRs 0033 and 0043).
+///
+/// Covers: `story:2-51`, `story:2-77`, `command:plugin.test`
+#[test]
+fn plugin_test_uses_proving_ground_from_goodfetch_browsers_path_without_download() {
+    let env = TestEnv::new();
+    let cache = prepared_cache(&env);
 
     let bundle = env.folder().join("scripted-bundle");
     fs::create_dir_all(&bundle).unwrap();

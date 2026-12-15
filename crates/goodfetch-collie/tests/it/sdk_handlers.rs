@@ -14,8 +14,8 @@ use std::fs;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use goodfetch_collie::{Collie, ConnectOptions, EngineChoice};
-use goodfetch_collie_client::settings::{Settings, content, timeout};
+use goodfetch_collie::{Collie, ConnectOptions, EngineChoice, RunOrigin, SettingsLayer};
+use goodfetch_collie_client::settings::{Settings, content, proxy, timeout};
 use goodfetch_collie_client::{ClientConnection, HandlerRequests};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
@@ -679,13 +679,33 @@ fn rust_handler_event_stream_is_executor_free() {
     handle.join().unwrap();
 }
 
+fn assert_proxy_provider_row(
+    explained: &goodfetch_protocol::settings::SettingsExplanation,
+    expected_value: &str,
+    expected_layer: SettingsLayer,
+    expected_origin: Option<RunOrigin>,
+    expected_locked_by: Option<SettingsLayer>,
+) {
+    let row = explained
+        .settings
+        .iter()
+        .find(|row| row.key == "proxy.provider")
+        .expect("missing explain row for proxy.provider");
+    assert_eq!(row.value, json!(expected_value));
+    assert_eq!(row.layer, expected_layer);
+    assert_eq!(row.origin, expected_origin);
+    assert_eq!(row.locked_by, expected_locked_by);
+}
+
 /// A Rust Proxy provider SDK handler (`ConnectOptions::proxy_provider` +
-/// `collie.proxy_requests`) answers `proxy.acquire` with `server`, `username`
+/// `collie.proxy_requests`) becomes `proxy.provider`'s value with the
+/// `registered` origin, answers `proxy.acquire` with `server`, `username`
 /// and `password` pointing at the Proving ground's authenticated forward
-/// proxy, and the Session's navigation succeeds through that proxy
-/// (ADRs 0021, 0104 and 0129; issue 1354).
+/// proxy, and the Session's navigation succeeds through that proxy rather
+/// than leaving from the host's own address (ADRs 0021, 0104 and 0129;
+/// issue 1354).
 ///
-/// Covers: `plugin-kind:proxy`
+/// Covers: `story:8-91`, `plugin-kind:proxy`
 #[test]
 fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials() {
     let env = TestEnv::new();
@@ -719,8 +739,33 @@ fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials
         )
         .await
         .unwrap();
+        let conn_explained = collie
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &conn_explained,
+            "sdk_proxy",
+            SettingsLayer::Run,
+            Some(RunOrigin::Registered),
+            None,
+        );
+
         let mut proxy_stream = collie.proxy_requests("sdk_proxy").unwrap();
         let run = collie.start().await.unwrap();
+        let run_explained = run
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &run_explained,
+            "sdk_proxy",
+            SettingsLayer::Run,
+            Some(RunOrigin::Registered),
+            None,
+        );
 
         let (page_res, seen_session_id) = tokio::join!(run.new_page(), async {
             let call = proxy_stream.next().await.unwrap().unwrap();
@@ -894,4 +939,123 @@ fn rust_proxy_provider_sdk_handler_accepts_https_proxy_with_trusted_ca() {
         relayed,
         "Proving ground must observe the request relayed through the https:// open_tls proxy"
     );
+}
+
+/// A lone Proxy provider registered on `connect()` becomes `proxy.provider`'s
+/// value in the `run` layer with the origin `registered`: it beats user
+/// configuration, yields to explicit run-layer `settings`, fails `connect()`
+/// with `setting_invalid` when two Proxy providers are registered without
+/// choosing one, and yields with no refusal to an Operator policy lock
+/// (ADR 0104).
+///
+/// Covers: `story:8-91`
+#[test]
+fn registered_proxy_provider_becomes_proxy_provider_with_registered_origin_and_precedence() {
+    real_time_runtime().block_on(async {
+        // 1. Two registered Proxy providers without a choosing key -> setting_invalid.
+        let clean_env = TestEnv::new();
+        let ambiguous = Collie::connect(
+            env_options(&clean_env)
+                .proxy_provider("east")
+                .proxy_provider("west"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ambiguous.code(), ErrorCode::SETTING_INVALID, "{ambiguous}");
+        assert!(
+            ambiguous
+                .fix()
+                .is_some_and(|fix| fix.contains("proxy.provider")),
+            "ambiguous proxy_provider fix must name proxy.provider: {ambiguous:?}"
+        );
+
+        // 2. Registered Proxy provider beats user configuration, and explicit
+        //    connect() / run.start() settings replace it.
+        let configured_env = TestEnv::new();
+        configured_env.user_configuration("proxy.provider = \"bright_data\"\n");
+
+        let collie = Collie::connect(env_options(&configured_env).proxy_provider("corp_pool"))
+            .await
+            .unwrap();
+        let conn_explained = collie
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &conn_explained,
+            "corp_pool",
+            SettingsLayer::Run,
+            Some(RunOrigin::Registered),
+            None,
+        );
+
+        let overridden_run = collie
+            .start()
+            .settings(Settings::new().set(proxy::PROVIDER, Some("list".to_owned())))
+            .await
+            .unwrap();
+        let run_explained = overridden_run
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &run_explained,
+            "list",
+            SettingsLayer::Run,
+            Some(RunOrigin::Settings),
+            None,
+        );
+        overridden_run.finish().await.unwrap();
+        collie.close().await.unwrap();
+
+        let explicit_connect = Collie::connect(
+            env_options(&configured_env)
+                .proxy_provider("corp_pool")
+                .settings(Settings::new().set(proxy::PROVIDER, Some("bright_data".to_owned()))),
+        )
+        .await
+        .unwrap();
+        let explicit_explained = explicit_connect
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &explicit_explained,
+            "bright_data",
+            SettingsLayer::Run,
+            Some(RunOrigin::Settings),
+            None,
+        );
+        explicit_connect.close().await.unwrap();
+
+        // 3. Operator policy lock on proxy.provider wins over `registered` with no refusal.
+        let locked_env = TestEnv::new();
+        let layout = HomeLayout::of(locked_env.home());
+        fs::create_dir_all(layout.per_major()).unwrap();
+        fs::write(
+            layout.operator_policy(),
+            "version = \"0.1\"\n\n[lock.proxy]\nprovider = \"bright_data\"\n",
+        )
+        .unwrap();
+
+        let locked = Collie::connect(env_options(&locked_env).proxy_provider("corp_pool"))
+            .await
+            .unwrap();
+        let locked_explained = locked
+            .explain_settings()
+            .keys(["proxy.provider"])
+            .await
+            .unwrap();
+        assert_proxy_provider_row(
+            &locked_explained,
+            "bright_data",
+            SettingsLayer::OperatorPolicy,
+            None,
+            Some(SettingsLayer::OperatorPolicy),
+        );
+        locked.close().await.unwrap();
+    });
 }

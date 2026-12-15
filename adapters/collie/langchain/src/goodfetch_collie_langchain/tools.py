@@ -20,7 +20,7 @@ from goodfetch_collie_client.generated.mcp_tools import (
     collie_mcp_tools,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
 
 if TYPE_CHECKING:
@@ -121,7 +121,19 @@ def _input_model_for(tool_name: str, schema_json: str) -> type[BaseModel]:
         if is_required:
             fields[prop_name] = (annotation, Field(description=desc))
         else:
-            fields[prop_name] = (annotation, Field(default=None, description=desc))
+            # LangChain builds its argument list from the model's serialized fields.
+            # Some optional arguments use None here but disallow null on the wire.
+            nullable = "null" in prop_map.get("type", ()) or {"type": "null"} in (
+                prop_map.get("anyOf", ())
+            )
+            fields[prop_name] = (
+                annotation,
+                Field(
+                    default=None,
+                    description=desc,
+                    exclude_if=None if nullable else lambda value: value is None,
+                ),
+            )
 
     model_config = ConfigDict(extra="allow")
     return create_model(
@@ -148,14 +160,13 @@ def _format_error(error: GoodfetchError, fallback_operation: str) -> str:
     if error.observed is not None:
         payload["observed"] = error.observed
     if error.limit is not None:
-        payload["limit"] = error.limit
+        # The SDK keeps engine enum values as strings, including newer ones.
+        payload["limit"] = error.limit.model_dump(
+            mode="json", exclude_unset=True, serialize_as_any=True
+        )
     if error.details:
         payload["details"] = dict(error.details)
     return json.dumps({"ok": False, "error": payload})
-
-
-def _clean_params(kwargs: Mapping[str, Any]) -> dict[str, JsonValue]:
-    return {key: value for key, value in kwargs.items() if value is not None}
 
 
 class CollieTool(BaseTool):
@@ -204,11 +215,37 @@ class CollieTool(BaseTool):
                 return model
         return value
 
+    def _sole_required_argument(self) -> str:
+        schema = self.args_schema
+        required = (
+            [name for name, field in schema.model_fields.items() if field.is_required()]
+            if isinstance(schema, type) and issubclass(schema, BaseModel)
+            else []
+        )
+        if len(required) != 1:
+            msg = (
+                f"{self.name}: a string input needs exactly one required argument, "
+                f"and this tool has {len(required)}; pass a dictionary of named "
+                "arguments"
+            )
+            raise ToolException(msg)
+        return required[0]
+
+    def _to_args_and_kwargs(
+        self, tool_input: str | dict[str, Any], tool_call_id: str | None
+    ) -> tuple[tuple[str, ...], dict[str, Any]]:
+        if isinstance(tool_input, str):
+            # Name the argument before LangChain skips parsing for empty schemas.
+            tool_input = {self._sole_required_argument(): tool_input}
+        args, kwargs = super()._to_args_and_kwargs(tool_input, tool_call_id)
+        # LangChain adds None defaults. Only an explicit null disables a timeout.
+        return args, {key: value for key, value in kwargs.items() if key in tool_input}
+
     def _run(
         self,
         *args: object,
         run_manager: CallbackManagerForToolRun | None = None,
-        **kwargs: object,
+        **params: JsonValue,
     ) -> str:
         del args, run_manager
         call_fn = self._connection.call
@@ -218,7 +255,6 @@ class CollieTool(BaseTool):
                 "connection; use `ainvoke` or pass a synchronous `Collie` connection"
             )
             raise TypeError(msg)
-        params = _clean_params(kwargs)
         try:
             result = call_fn(self.operation, params, form="tool")
         except GoodfetchError as error:
@@ -229,11 +265,10 @@ class CollieTool(BaseTool):
         self,
         *args: object,
         run_manager: AsyncCallbackManagerForToolRun | None = None,
-        **kwargs: object,
+        **params: JsonValue,
     ) -> str:
         del args, run_manager
         call_fn = self._connection.call
-        params = _clean_params(kwargs)
         try:
             if inspect.iscoroutinefunction(call_fn):
                 result = await call_fn(self.operation, params, form="tool")

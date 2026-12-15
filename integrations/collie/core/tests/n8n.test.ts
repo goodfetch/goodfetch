@@ -9,11 +9,13 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parseRpcError } from "@goodfetch/collie-integrations-core";
 import {
   GoodfetchCollie,
   GoodfetchCollieApi,
   GoodfetchCollieTrigger,
   mapCatalogErrorToN8n,
+  parseRpcErrorResponse,
   readCollieErrorMetadata,
   verifyStandardWebhookSignature,
 } from "@goodfetch/n8n-nodes-collie";
@@ -28,6 +30,10 @@ import {
 } from "n8n-workflow";
 import { describe, expect, test } from "vitest";
 import { runN8nScanner, validatePublishedManifest } from "../../../../ci/live/n8n-scanner.ts";
+import {
+  rpcErrorCases,
+  webhookCases,
+} from "../../../../test-support/typescript/tests/n8n-cases.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const N8N_PACKAGE_ROOT = join(REPO_ROOT, "integrations", "collie", "n8n");
@@ -99,6 +105,22 @@ function makeExecuteContext(options: {
     },
   } as unknown as IExecuteFunctions;
 }
+
+describe("Collie Integration", { tags: ["hermetic", "story:11-249"] }, () => {
+  test.for(rpcErrorCases)("core $name", ({ body, status, expected }) => {
+    expect(parseRpcError(body, status)).toMatchObject(expected);
+  });
+
+  test.for(rpcErrorCases)("n8n $name", ({ body, status, expected }) => {
+    const error = parseRpcErrorResponse(body, status, TEST_NODE);
+    expect(readCollieErrorMetadata(error)).toMatchObject(expected);
+  });
+
+  test.for(webhookCases)("n8n checks Standard Webhooks $name", async ({ attempts, valid }) => {
+    const accepted = await Promise.all(attempts.map(verifyStandardWebhookSignature));
+    expect(accepted.includes(true)).toBe(valid);
+  });
+});
 
 describe("@goodfetch/n8n-nodes-collie", () => {
   test(
@@ -250,10 +272,12 @@ describe("@goodfetch/n8n-nodes-collie", () => {
         httpRequest: async () => ({
           statusCode: 401,
           body: {
+            jsonrpc: "2.0",
+            id: null,
             error: {
-              code: -32002,
+              code: -32600,
               message: "unauthorized",
-              data: { code: "unauthorized", group: "refused" },
+              data: { code: "invalid_request", retryable: false },
             },
           },
         }),
@@ -266,7 +290,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
       }
       expect(tokenErr).toBeInstanceOf(NodeOperationError);
       const tokenMeta = readCollieErrorMetadata(tokenErr);
-      expect(tokenMeta?.code).toBe("unauthorized");
+      expect(tokenMeta?.code).toBe("invalid_request");
       expect(tokenMeta?.group).toBe("refused");
       expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
 
@@ -283,9 +307,9 @@ describe("@goodfetch/n8n-nodes-collie", () => {
             jsonrpc: "2.0",
             id: 1,
             error: {
-              code: -32001,
+              code: -32006,
               message: "protocol version 99.0 is not supported",
-              data: { code: "protocol_version_unsupported", group: "program" },
+              data: { code: "protocol_version_unsupported", retryable: false },
             },
           },
         }),
@@ -299,7 +323,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
       expect(versionErr).toBeInstanceOf(NodeOperationError);
       const versionMeta = readCollieErrorMetadata(versionErr);
       expect(versionMeta?.code).toBe("protocol_version_unsupported");
-      expect(versionMeta?.group).toBe("program");
+      expect(versionMeta?.group).toBe("unavailable");
       expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
     },
   );

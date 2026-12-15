@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use goodfetch_protocol::catalog::{OperationClass, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::mcp_projection::{
     KEPT_OFF_OPERATIONS, McpToolSpec, ProfileName, profile_tools,
 };
@@ -191,11 +191,7 @@ pub(super) fn foxhound_file() -> Result<String> {
 }
 
 fn write_tool_entry(out: &mut String, spec: &McpToolSpec) -> Result<()> {
-    let class_str = match spec.class {
-        OperationClass::Read => "read",
-        OperationClass::IdempotentWrite => "idempotent_write",
-        OperationClass::Effect => "effect",
-    };
+    let class_str = spec.class.as_str();
     write!(
         out,
         "    {name}: McpToolSpec(\n\

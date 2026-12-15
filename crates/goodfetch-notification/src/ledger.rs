@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use goodfetch_engine::entropy::RunEntropy;
 use goodfetch_engine::run_state::{RunState, RunStateError, RunStateTables, run_row};
 use goodfetch_engine::runs::{RunReader, Runs};
 use goodfetch_protocol::run::RunId;
@@ -23,7 +24,8 @@ mod tests;
 /// The ledger's table, which every run file holds.
 pub const TABLES: RunStateTables = RunStateTables {
     name: "notification",
-    statements: &["CREATE TABLE IF NOT EXISTS notification_deliveries (
+    statements: &[
+        "CREATE TABLE IF NOT EXISTS notification_deliveries (
         event_id TEXT NOT NULL,
         channel TEXT NOT NULL,
         state TEXT NOT NULL,
@@ -31,9 +33,128 @@ pub const TABLES: RunStateTables = RunStateTables {
         run_epoch INTEGER NOT NULL,
         next_attempt_at INTEGER,
         failure TEXT,
+        sink_owner BLOB,
+        sink_notification_id INTEGER,
+        CHECK ((sink_owner IS NULL) = (sink_notification_id IS NULL)),
         PRIMARY KEY (event_id, channel)
-    ) STRICT"],
+    ) STRICT",
+        "CREATE INDEX IF NOT EXISTS pending_sink_notifications
+         ON notification_deliveries (state, attempt, sink_notification_id)
+         WHERE sink_notification_id IS NOT NULL AND (state = 'waiting' OR state = 'sending')",
+    ],
 };
+
+/// One live activation of Sink delivery. A discarded Run's replacement
+/// can reuse its ID, epoch, event and source row. A resume takes a new
+/// live epoch even if two independently seeded engines draw the same nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkOwner {
+    epoch: u64,
+    nonce: [u8; 16],
+}
+
+impl SinkOwner {
+    /// Activate once before probing any Sink. A composition without the
+    /// Notification contribution has no ledger to resume.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::read`] and [`RunState::write`].
+    ///
+    /// # Cancel safety
+    ///
+    /// A queued transfer may still commit. No send starts until it returns.
+    pub async fn activate(
+        state: &RunState,
+        entropy: &RunEntropy,
+    ) -> Result<Option<Self>, RunStateError> {
+        let available: bool = state
+            .read(|db| {
+                db.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                                    WHERE type = 'table' AND name = 'notification_deliveries')",
+                )?
+                .query_row([], |row| row.get(0))
+            })
+            .await?;
+        if !available {
+            return Ok(None);
+        }
+        let mut stream = entropy.fork().await;
+        let mut nonce = [0; 16];
+        nonce[..8].copy_from_slice(&stream.next_u64().to_le_bytes());
+        nonce[8..].copy_from_slice(&stream.next_u64().to_le_bytes());
+        let owner = Self {
+            epoch: state.epoch(),
+            nonce,
+        };
+        if owner.epoch > 1 {
+            state
+                .write(move |db| {
+                    let epoch = to_column(owner.epoch);
+                    db.prepare_cached(
+                        "UPDATE notification_deliveries SET state = 'uncertain'
+                         WHERE sink_notification_id IS NOT NULL AND state = 'sending'
+                           AND run_epoch < ?1",
+                    )?
+                    .execute([epoch])?;
+                    db.prepare_cached(
+                        "UPDATE notification_deliveries SET run_epoch = ?1, sink_owner = ?2
+                         WHERE sink_notification_id IS NOT NULL AND state = 'waiting'
+                           AND attempt = 0 AND run_epoch < ?1",
+                    )?
+                    .execute(params![epoch, owner.nonce])?;
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(Some(owner))
+    }
+
+    /// Next source with a first attempt still waiting for this activation.
+    ///
+    /// # Errors
+    ///
+    /// Returns SQLite's error when the ledger cannot be read.
+    pub fn next_waiting(self, db: &Connection, after: i64) -> rusqlite::Result<Option<i64>> {
+        db.prepare_cached(
+            "SELECT sink_notification_id FROM notification_deliveries
+             WHERE state = 'waiting' AND attempt = 0 AND sink_notification_id > ?1
+               AND run_epoch = ?2 AND sink_owner = ?3
+             ORDER BY sink_notification_id LIMIT 1",
+        )?
+        .query_row(params![after, to_column(self.epoch), self.nonce], |row| {
+            row.get(0)
+        })
+        .optional()
+    }
+
+    /// Queue the first attempt alongside the event, before waiting for a turn.
+    pub(crate) fn enqueue(
+        self,
+        db: &Connection,
+        id: i64,
+        event: &EventId,
+        channel: &str,
+    ) -> rusqlite::Result<()> {
+        if run_row::epoch(db)? != self.epoch {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        db.prepare_cached(
+            "INSERT INTO notification_deliveries
+                 (event_id, channel, state, attempt, run_epoch, next_attempt_at, sink_owner, sink_notification_id)
+             VALUES (?1, ?2, 'waiting', 0, ?3, 0, ?4, ?5)
+             ON CONFLICT (event_id, channel) DO NOTHING",
+        )?.execute(params![event.as_str(), channel, to_column(self.epoch), self.nonce, id])?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SinkSource {
+    owner: SinkOwner,
+    id: i64,
+}
 
 /// What the ledger holds of one event on one channel. An attempt is
 /// counted from 0, the first.
@@ -91,6 +212,7 @@ pub struct Attempt {
     channel: String,
     number: u32,
     run_epoch: u64,
+    sink: Option<SinkSource>,
 }
 
 /// How a claimed attempt ended.
@@ -117,6 +239,7 @@ pub enum Settled {
 pub struct Ledger {
     state: RunState,
     daemon: Option<Arc<Daemon>>,
+    sink: Option<SinkSource>,
 }
 
 #[derive(Debug)]
@@ -132,6 +255,7 @@ impl Ledger {
         Self {
             state,
             daemon: None,
+            sink: None,
         }
     }
 
@@ -148,47 +272,65 @@ impl Ledger {
         self
     }
 
-    /// Queue the first attempt alongside the event, before waiting for a turn.
-    pub(crate) fn enqueue(
-        connection: &Connection,
-        event: &EventId,
-        channel: &str,
-        epoch: u64,
-    ) -> rusqlite::Result<()> {
-        connection
-            .prepare_cached(
-                "INSERT INTO notification_deliveries
-                 (event_id, channel, state, attempt, run_epoch, next_attempt_at)
-             VALUES (?1, ?2, 'waiting', 0, ?3, 0)
-             ON CONFLICT (event_id, channel) DO NOTHING",
-            )?
-            .execute(params![event.as_str(), channel, to_column(epoch)])?;
-        Ok(())
+    /// Limit delivery to the rows queued for this Sink Notification.
+    #[must_use]
+    pub fn for_sink(mut self, owner: SinkOwner, id: i64) -> Self {
+        self.sink = Some(SinkSource { owner, id });
+        self
+    }
+
+    /// Only a still-queued first attempt can take a turn on the Sink path.
+    pub(crate) fn queued_only(&self) -> bool {
+        self.sink.is_some()
     }
 
     // A closed mailbox may race a write. Both operations below check the
     // exact current row again. Never repeat a failed post-Run commit.
-    async fn write<T, F>(&self, work: F) -> Result<T, RunStateError>
+    async fn write<T, F>(&self, attempt: Attempt, work: F) -> Result<T, RunStateError>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, Option<u64>) -> rusqlite::Result<T> + Clone + Send + 'static,
+        F: FnOnce(&Connection, Attempt) -> rusqlite::Result<T> + Clone + Send + 'static,
     {
-        let epoch = self.state.epoch();
         let Some(daemon) = &self.daemon else {
-            return self.state.write(move |db| work(db, Some(epoch))).await;
+            return self.state.write(move |db| work(db, attempt)).await;
         };
         let live = work.clone();
-        match self.state.write(move |db| live(db, Some(epoch))).await {
+        let original = attempt.clone();
+        match self.state.write(move |db| live(db, original)).await {
             Err(RunStateError::Closed) => {}
             other => return other,
         }
+        let source = self.sink.ok_or(RunStateError::Closed)?;
         let mut reader = daemon.reader.lock().await;
         while reader.is_live().await {
             reader.changed().await;
         }
+        // Once the original writer ends, this reader opens the file now at
+        // the Run's path. Even taking a maintenance writer advances its epoch.
+        // Avoid that for stale tasks, then check again inside the transaction.
+        let check = attempt.clone();
+        let current = reader
+            .read(move |db| {
+                Ok(read(db, check.event.as_str(), &check.channel)?.is_some_and(|row| {
+                    row.sink == Some(source)
+                        && matches!(
+                            row.entry,
+                            Entry::Waiting { attempt, .. } | Entry::Sending { attempt, .. }
+                                if attempt == check.number
+                        )
+                }))
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, run_id = %daemon.id, "could not read the ended Run's Notification ledger");
+                RunStateError::Closed
+            })?;
+        if !current {
+            return Err(RunStateError::Closed);
+        }
         daemon
             .runs
-            .update_ended(daemon.id.clone(), move |db| work(db, None))
+            .update_ended(daemon.id.clone(), move |db| work(db, attempt))
             .await
             .map_err(|error| {
                 tracing::warn!(%error, run_id = %daemon.id, "could not update the ended Run's Notification ledger");
@@ -211,8 +353,13 @@ impl Ledger {
         channel: &str,
     ) -> Result<Option<Entry>, RunStateError> {
         let key = (event.as_str().to_owned(), channel.to_owned());
+        let sink = self.sink;
         self.state
-            .read(move |connection| read(connection, &key.0, &key.1))
+            .read(move |connection| {
+                Ok(read(connection, &key.0, &key.1)?
+                    .filter(|row| sink.is_none() || sink == row.sink)
+                    .map(|row| row.entry))
+            })
             .await
     }
 
@@ -236,54 +383,81 @@ impl Ledger {
         channel: &str,
         attempt: u32,
     ) -> Result<Claim, RunStateError> {
-        let key = (event.clone(), channel.to_owned());
-        self.write(move |connection, live| {
-            let (event, channel) = (key.0.as_str(), key.1.as_str());
-            let entry = read(connection, event, channel)?;
-            let claimed = match &entry {
-                None if live.is_none() => return Err(rusqlite::Error::QueryReturnedNoRows),
-                None => true,
-                Some(Entry::Waiting { attempt: next, .. }) => *next == attempt,
-                Some(Entry::Sending { attempt, run_epoch })
-                    if live.is_some_and(|epoch| *run_epoch < epoch) =>
-                {
-                    connection
-                        .prepare_cached(
-                            "UPDATE notification_deliveries SET state = 'uncertain'
-                             WHERE event_id = ?1 AND channel = ?2",
-                        )?
-                        .execute(params![event, channel])?;
-                    return Ok(Claim::Held(Entry::Uncertain { attempt: *attempt }));
+        let epoch = self.state.epoch();
+        let sink = self.sink;
+        if sink.is_some_and(|source| source.owner.epoch != epoch) {
+            return Err(RunStateError::Closed);
+        }
+        let claim = Attempt {
+            event: event.clone(),
+            channel: channel.to_owned(),
+            number: attempt,
+            run_epoch: epoch,
+            sink,
+        };
+        let result = self
+            .write(claim, move |connection, claim| {
+                let (event, channel) = (claim.event.as_str(), claim.channel.as_str());
+                // Read and transition in the same writer transaction. The post-Run
+                // writer's maintenance epoch never replaces the live owner's epoch.
+                match read(connection, event, channel)? {
+                    None if sink.is_some() => return Err(rusqlite::Error::QueryReturnedNoRows),
+                    None => {
+                        connection
+                            .prepare_cached(
+                                "INSERT INTO notification_deliveries
+                                     (event_id, channel, state, attempt, run_epoch)
+                                 VALUES (?1, ?2, 'sending', ?3, ?4)",
+                            )?
+                            .execute(params![event, channel, attempt, to_column(epoch)])?;
+                    }
+                    Some(row) if row.sink != sink => return Ok(Claim::Held(row.entry)),
+                    Some(Row {
+                        entry: Entry::Waiting { attempt: next, .. },
+                        ..
+                    }) if next == attempt => {
+                        connection
+                            .prepare_cached(
+                                "UPDATE notification_deliveries
+                                 SET state = 'sending', run_epoch = ?3, next_attempt_at = NULL
+                                 WHERE event_id = ?1 AND channel = ?2",
+                            )?
+                            .execute(params![event, channel, to_column(epoch)])?;
+                    }
+                    Some(Row {
+                        entry: Entry::Sending { attempt, run_epoch },
+                        ..
+                    }) if run_epoch < epoch && sink.is_none() => {
+                        connection
+                            .prepare_cached(
+                                "UPDATE notification_deliveries SET state = 'uncertain'
+                                 WHERE event_id = ?1 AND channel = ?2",
+                            )?
+                            .execute(params![event, channel])?;
+                        return Ok(Claim::Held(Entry::Uncertain { attempt }));
+                    }
+                    Some(row) => return Ok(Claim::Held(row.entry)),
                 }
-                Some(_) => false,
-            };
-            if !claimed {
-                return Ok(Claim::Held(
-                    entry.expect("invariant: only a held row is not claimed"),
-                ));
+                Ok(Claim::Claimed(claim))
+            })
+            .await?;
+        // A post-Run commit can finish just as the Run resumes. Check the
+        // live owner again before handing a send to the channel.
+        if sink.is_some() && matches!(result, Claim::Claimed(_)) {
+            let current = self
+                .entry(event, channel)
+                .await?
+                .ok_or(RunStateError::Closed)?;
+            if current
+                != (Entry::Sending {
+                    attempt,
+                    run_epoch: epoch,
+                })
+            {
+                return Ok(Claim::Held(current));
             }
-            let epoch = match live {
-                Some(epoch) => epoch,
-                None => run_row::epoch(connection)?,
-            };
-            connection
-                .prepare_cached(
-                    "INSERT INTO notification_deliveries
-                         (event_id, channel, state, attempt, run_epoch)
-                     VALUES (?1, ?2, 'sending', ?3, ?4)
-                     ON CONFLICT (event_id, channel) DO UPDATE SET
-                         state = 'sending', attempt = ?3, run_epoch = ?4,
-                         next_attempt_at = NULL",
-                )?
-                .execute(params![event, channel, attempt, to_column(epoch)])?;
-            Ok(Claim::Claimed(Attempt {
-                event: key.0,
-                channel: key.1,
-                number: attempt,
-                run_epoch: epoch,
-            }))
-        })
-        .await
+        }
+        Ok(result)
     }
 
     /// Settles the exact attempt this engine claimed. A later attempt
@@ -299,11 +473,11 @@ impl Ledger {
     /// that does not leaves the attempt `sending`, as a claim with no
     /// settlement.
     pub async fn settle(&self, claim: Attempt, settled: Settled) -> Result<(), RunStateError> {
-        if claim.run_epoch < self.state.epoch() {
+        if claim.run_epoch != self.state.epoch() || claim.sink != self.sink {
             return Ok(());
         }
         let epoch = to_column(claim.run_epoch);
-        self.write(move |connection, _| {
+        self.write(claim, move |connection, claim| {
             let (state, next, at, failure) = match settled {
                 Settled::Delivered => ("delivered", None, None, None),
                 Settled::RetryAt { attempt, at } => {
@@ -318,7 +492,8 @@ impl Ledger {
                      SET state = ?3, attempt = coalesce(?4, attempt),
                          next_attempt_at = ?5, failure = ?6
                      WHERE event_id = ?1 AND channel = ?2
-                       AND state = 'sending' AND run_epoch = ?7 AND attempt = ?8",
+                       AND state = 'sending' AND run_epoch = ?7 AND attempt = ?8
+                       AND sink_owner IS ?9 AND sink_notification_id IS ?10",
                 )?
                 .execute(params![
                     claim.event.as_str(),
@@ -328,7 +503,9 @@ impl Ledger {
                     at,
                     failure,
                     epoch,
-                    claim.number
+                    claim.number,
+                    claim.sink.map(|source| source.owner.nonce),
+                    claim.sink.map(|source| source.id),
                 ])?;
             Ok(())
         })
@@ -336,20 +513,33 @@ impl Ledger {
     }
 }
 
+struct Row {
+    entry: Entry,
+    sink: Option<SinkSource>,
+}
+
 /// The row of `event` on `channel`.
-fn read(connection: &Connection, event: &str, channel: &str) -> rusqlite::Result<Option<Entry>> {
+fn read(connection: &Connection, event: &str, channel: &str) -> rusqlite::Result<Option<Row>> {
     connection
         .prepare_cached(
-            "SELECT state, attempt, run_epoch, next_attempt_at, failure
+            "SELECT state, attempt, run_epoch, next_attempt_at, failure, sink_owner, sink_notification_id
              FROM notification_deliveries WHERE event_id = ?1 AND channel = ?2",
         )?
         .query_row(params![event, channel], |row| {
             let state: String = row.get(0)?;
             let attempt: u32 = row.get(1)?;
-            Ok(match state.as_str() {
+            let run_epoch = u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default();
+            let sink = match row.get(5)? {
+                Some(nonce) => Some(SinkSource {
+                    owner: SinkOwner { epoch: run_epoch, nonce },
+                    id: row.get(6)?,
+                }),
+                None => None,
+            };
+            let entry = match state.as_str() {
                 "sending" => Entry::Sending {
                     attempt,
-                    run_epoch: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                    run_epoch,
                 },
                 "waiting" => Entry::Waiting {
                     attempt,
@@ -364,7 +554,8 @@ fn read(connection: &Connection, event: &str, channel: &str) -> rusqlite::Result
                     failure: row.get(4)?,
                 },
                 _ => Entry::Uncertain { attempt },
-            })
+            };
+            Ok(Row { entry, sink })
         })
         .optional()
 }

@@ -188,7 +188,13 @@ impl Driver {
     ) -> Result<Entry, RunStateError> {
         let (event, name) = (&message.event_id, channel.name());
         loop {
-            let attempt = match self.ledger.entry(event, name).await? {
+            let entry = self.ledger.entry(event, name).await?;
+            if self.ledger.queued_only()
+                && !matches!(entry, Some(Entry::Waiting { attempt: 0, .. }))
+            {
+                return entry.ok_or(RunStateError::Closed);
+            }
+            let attempt = match entry {
                 None => 0,
                 Some(Entry::Waiting { attempt, at }) => {
                     let wait = at.duration_since(self.clock.wall()).unwrap_or_default();

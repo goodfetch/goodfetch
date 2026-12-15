@@ -1,9 +1,9 @@
 {
-  "digest": "fa4a4ff264ded31e0911026e6ce6e1f8608521eda3ae49c861d02f0d13e9c80d",
+  "digest": "1a1350a8aef0ffdbc8c70fd4df6817307a953e9acfd0eb1325b5f002b9c33587",
   "journal_position": 16,
   "location": "checkpoint.sqlite",
   "run_epoch": 1,
   "run_id": "paused",
-  "size": 618496,
+  "size": 626688,
   "time": "2026-01-05T09:00:51.361Z"
 }

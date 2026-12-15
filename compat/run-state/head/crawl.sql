@@ -158,8 +158,12 @@ CREATE TABLE notification_deliveries (
         run_epoch INTEGER NOT NULL,
         next_attempt_at INTEGER,
         failure TEXT,
+        sink_owner BLOB,
+        sink_notification_id INTEGER,
+        CHECK ((sink_owner IS NULL) = (sink_notification_id IS NULL)),
         PRIMARY KEY (event_id, channel)
     ) STRICT;
+INSERT INTO "notification_deliveries" VALUES('sink_crawl_warehouse_1_sink_paused','ops-webhook','waiting',0,1,0,NULL,X'42424242424242424242424242424242',1);
 CREATE TABLE open_lastmod_claims (
             work_item TEXT NOT NULL PRIMARY KEY,
             host TEXT NOT NULL,
@@ -827,6 +831,9 @@ INSERT INTO "work_items" VALUES('23',23,'https://feeds.test/atom.xml','GET',NULL
 INSERT INTO "work_items" VALUES('24',24,'https://feeds.test/missing.xml','GET',NULL,NULL,NULL,'',0,'failed',1,0,1,NULL,'feeds.test',0,NULL,NULL);
 INSERT INTO "work_items" VALUES('25',25,'https://outlet.test/sale','GET',NULL,NULL,NULL,'home',1,'succeeded',1,0,1,NULL,'outlet.test',0,25,NULL);
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
+CREATE INDEX pending_sink_notifications
+         ON notification_deliveries (state, attempt, sink_notification_id)
+         WHERE sink_notification_id IS NOT NULL AND (state = 'waiting' OR state = 'sending');
 CREATE INDEX pool_sessions_open ON pool_sessions (pool, position)
             WHERE retired_because IS NULL;
 CREATE INDEX revisits_by_identity

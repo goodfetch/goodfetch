@@ -7,16 +7,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_engine::CallError;
+use goodfetch_engine::entropy::RunEntropy;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, RunStateError, run_row};
 use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{RunKeys, RunReader, Runs};
+use goodfetch_engine::runs::{RunKeys, RunParts, RunReader, Runs};
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_notification::dispatch::{
     DeliveryContext, deliver_queued_webhook, deterministic_event_id, queue_webhook_channels,
 };
-use goodfetch_notification::ledger::Ledger;
+use goodfetch_notification::ledger::{Ledger, SinkOwner};
 use goodfetch_notification::message::Message as NotificationMessage;
 use goodfetch_notification::rate_limit::RateLimit as NotificationRateLimit;
 use goodfetch_protocol::catalog::Product;
@@ -32,22 +34,67 @@ use crate::sync::AsyncMutex;
 /// blocking on multi-hour webhook retry schedules.
 pub(super) const NOTIFICATION_FINISH_GRACE: Duration = Duration::from_secs(2);
 
+/// One transfer of pending work per activation, including a resume with
+/// no Sinks or channels. Constructing a view of a Run does not activate it.
+pub(super) struct Activation {
+    identity: RunIdentity,
+    state: RunState,
+    entropy: RunEntropy,
+    channels: Vec<(String, ChannelSettings)>,
+    owner: OnceCell<Option<SinkOwner>>,
+}
+
+impl Activation {
+    pub(super) fn new(run: &RunParts, channels: Vec<(String, ChannelSettings)>) -> Self {
+        Self {
+            identity: run.identity.clone(),
+            state: run.state.clone(),
+            entropy: run.entropy.clone(),
+            channels,
+            owner: OnceCell::new(),
+        }
+    }
+
+    pub(super) async fn start(&self, has_sinks: bool) -> Result<(), CallError> {
+        if self.state.epoch() == 1 && (!has_sinks || self.channels.is_empty()) {
+            return Ok(());
+        }
+        self.owner
+            .get_or_try_init(|| SinkOwner::activate(&self.state, &self.entropy))
+            .await
+            .map_err(|error| {
+                goodfetch_engine::run::state_unavailable(
+                    self.identity.id().clone(),
+                    self.identity.folder(),
+                    &error.to_string(),
+                )
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn subscribed(&self) -> bool {
+        !self.channels.is_empty() && self.owner().is_some()
+    }
+
+    fn owner(&self) -> Option<SinkOwner> {
+        self.owner.get().copied().flatten()
+    }
+}
+
 /// Self-contained asynchronous Sink Notification dispatcher owned by a Sink.
 /// Holds only its own delivery dependencies (never a reference back to `Sink`)
 /// so `run` depends on `run::notify` in one direction.
 #[derive(Clone)]
 pub(super) struct Notifier {
     pub(super) sink_name: String,
-    pub(super) identity: RunIdentity,
-    pub(super) state: RunState,
     pub(super) trace: RunTrace,
     pub(super) keys: RunKeys,
     pub(super) endpoint: NotificationEndpoint,
-    pub(super) channels: Arc<Vec<(String, ChannelSettings)>>,
     pub(super) rate_limit: Arc<NotificationRateLimit>,
     pub(super) daemon: Option<Arc<TaskOwner>>,
     pub(super) runs: Runs,
     pub(super) reader: Arc<OnceCell<Arc<AsyncMutex<RunReader>>>>,
+    pub(super) activation: Arc<Activation>,
     pub(super) pending: Arc<watch::Sender<Option<i64>>>,
 }
 
@@ -55,21 +102,24 @@ impl Notifier {
     /// Capture this generation while it is live. A later resume can reuse
     /// the Run ID, but cannot extend this reader's wait for the writer.
     pub(super) async fn start(&self) {
-        if self.channels.is_empty() {
+        if !self.activation.subscribed() {
             return;
         }
         if self.daemon.is_some()
             && let Err(error) = self
                 .reader
                 .get_or_try_init(|| async {
-                    let reader = self.runs.reader(self.identity.id().clone()).await?;
+                    let reader = self
+                        .runs
+                        .reader(self.activation.identity.id().clone())
+                        .await?;
                     Ok::<_, goodfetch_engine::runs::RunError>(Arc::new(AsyncMutex::new(reader)))
                 })
                 .await
         {
             tracing::warn!(%error, "could not follow the Run for post-Run Notifications");
         }
-        if self.state.epoch() > 1 {
+        if self.activation.state.epoch() > 1 {
             self.spawn(Some(0));
         }
     }
@@ -80,10 +130,14 @@ impl Notifier {
         id: i64,
         note: &SinkNotification,
     ) -> rusqlite::Result<bool> {
+        let Some(owner) = self.activation.owner() else {
+            return Ok(false);
+        };
         queue_webhook_channels(
             db,
-            self.state.epoch(),
-            &self.channels,
+            owner,
+            id,
+            &self.activation.channels,
             &self.message(id, note),
             &run_row::tags(db)?,
         )
@@ -93,6 +147,9 @@ impl Notifier {
     /// the watch holds just the most recent wakeup.
     pub(super) fn spawn(&self, first: Option<i64>) {
         let Some(first) = first else { return };
+        let Some(activation) = self.activation.owner() else {
+            return;
+        };
         if self.pending.send_replace(Some(first)).is_some() {
             return;
         }
@@ -101,11 +158,11 @@ impl Notifier {
             let owner = target
                 .daemon
                 .as_deref()
-                .map_or(target.identity.owner(), |daemon| daemon);
+                .map_or(target.activation.identity.owner(), |daemon| daemon);
             tokio::select! {
                 biased;
                 () = owner.cancelled() => {}
-                result = target.drain(first) => match result {
+                result = target.drain(first, activation) => match result {
                     Ok(()) => return,
                     Err(error) => tracing::warn!(sink = %target.sink_name, %error, "could not read queued Sink Notifications"),
                 }
@@ -115,7 +172,7 @@ impl Notifier {
         if let Some(daemon) = &self.daemon {
             daemon.spawn(task);
         } else {
-            self.identity.spawn(task);
+            self.activation.identity.spawn(task);
         }
     }
 
@@ -125,40 +182,30 @@ impl Notifier {
             return;
         }
         let mut rx = self.pending.subscribe();
-        let clock = self.identity.clock();
+        let clock = self.activation.identity.clock();
         tokio::select! {
             _ = rx.wait_for(Option::is_none) => {}
             () = clock.sleep(NOTIFICATION_FINISH_GRACE) => {}
         }
     }
 
-    async fn drain(&self, first: i64) -> Result<(), RunStateError> {
-        let mut ledger = Ledger::new(self.state.clone());
+    async fn drain(&self, first: i64, owner: SinkOwner) -> Result<(), RunStateError> {
+        let state = &self.activation.state;
+        let identity = &self.activation.identity;
+        let mut ledger = Ledger::new(state.clone());
         if let Some(reader) = self.reader.get() {
-            ledger = ledger.with_daemon(
-                self.runs.clone(),
-                self.identity.id().clone(),
-                Arc::clone(reader),
-            );
+            ledger =
+                ledger.with_daemon(self.runs.clone(), identity.id().clone(), Arc::clone(reader));
         }
-        let clock = self.identity.clock();
-        let delivery = DeliveryContext {
-            ledger: &ledger,
-            trace: Some(&self.trace),
-            secrets: self.keys.secrets(),
-            endpoint: &self.endpoint,
-            rate_limit: &self.rate_limit,
-            clock: &clock,
-        };
-        let tags = self.state.read(run_row::tags).await?;
+        let clock = identity.clock();
+        let tags = state.read(run_row::tags).await?;
         let mut after = first.saturating_sub(1);
         loop {
             let seen = *self.pending.borrow();
             let sink = self.sink_name.clone();
-            let run_id = self.identity.id().clone();
-            let next = self
-                .state
-                .read(move |db| report::next_notification(db, &sink, run_id.as_str(), after))
+            let run_id = identity.id().clone();
+            let next = state
+                .read(move |db| report::next_notification(db, &sink, run_id.as_str(), owner, after))
                 .await?;
             let Some((id, note)) = next else {
                 // A commit raced the read only if a new wakeup arrived.
@@ -175,7 +222,16 @@ impl Notifier {
             };
             after = id;
             let message = self.message(id, &note);
+            let delivery = DeliveryContext {
+                ledger: &ledger.clone().for_sink(owner, id),
+                trace: Some(&self.trace),
+                secrets: self.keys.secrets(),
+                endpoint: &self.endpoint,
+                rate_limit: &self.rate_limit,
+                clock: &clock,
+            };
             let sends = self
+                .activation
                 .channels
                 .iter()
                 .map(|channel| deliver_queued_webhook(channel, &message, &tags, &delivery));
@@ -189,7 +245,7 @@ impl Notifier {
     }
 
     fn message(&self, id: i64, note: &SinkNotification) -> NotificationMessage {
-        let run_id = self.identity.id();
+        let run_id = self.activation.identity.id();
         let event = note.event.notification_event();
         NotificationMessage {
             event_id: deterministic_event_id(

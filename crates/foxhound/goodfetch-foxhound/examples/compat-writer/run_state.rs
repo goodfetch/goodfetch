@@ -580,7 +580,7 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             undeclared_datasets: Vec::new(),
         },
     )?;
-    let _ = goodfetch_sink::report::record_notification(
+    let source = goodfetch_sink::report::record_notification(
         connection,
         &goodfetch_sink::SinkNotification {
             sink: "warehouse".to_owned(),
@@ -590,6 +590,17 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             occurred_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_603_601),
         },
         &masks,
+    )?;
+    let event = goodfetch_notification::dispatch::deterministic_event_id(
+        "sink",
+        &["crawl", "warehouse", &source.to_string()],
+        "sink_paused",
+    );
+    connection.execute(
+        "INSERT INTO notification_deliveries
+         (event_id, channel, state, attempt, run_epoch, next_attempt_at, sink_owner, sink_notification_id)
+         VALUES (?1, 'ops-webhook', 'waiting', 0, 1, 0, ?2, ?3)",
+        (event.as_str(), [0x42_u8; 16], source),
     )?;
     Ok(())
 }

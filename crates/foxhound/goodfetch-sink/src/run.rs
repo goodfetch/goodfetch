@@ -176,9 +176,9 @@ impl Sinks {
             run.identity.clock(),
             run.identity.owner().blocking_threads(),
         );
-        let notification_channels = Arc::new(configured_channels(settings));
         let notification_rate_limit = NotificationRateLimit::shared(notification_turns, settings);
         let notification_reader = Arc::new(OnceCell::new());
+        let notifications = Arc::new(notify::Activation::new(run, configured_channels(settings)));
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
             identity: run.identity.clone(),
@@ -231,16 +231,14 @@ impl Sinks {
                     inactive_undeclared,
                     notifier: notify::Notifier {
                         sink_name: name,
-                        identity: run.identity.clone(),
-                        state: run.state.clone(),
                         trace: run.trace.clone(),
                         keys: run.keys.clone(),
                         endpoint: endpoint.clone(),
-                        channels: Arc::clone(&notification_channels),
                         rate_limit: Arc::clone(&notification_rate_limit),
                         daemon: daemon.clone(),
                         runs: runs.clone(),
                         reader: Arc::clone(&notification_reader),
+                        activation: Arc::clone(&notifications),
                         pending: Arc::new(watch::Sender::new(None)),
                     },
                 })
@@ -248,6 +246,7 @@ impl Sinks {
             .collect();
         Delivery {
             sinks,
+            notifications,
             minimum,
             stop_requested,
             daemon,
@@ -258,6 +257,7 @@ impl Sinks {
 /// The deliveries of one Run to its Sinks.
 pub struct Delivery {
     sinks: Vec<Arc<Sink>>,
+    notifications: Arc<notify::Activation>,
     /// The weakest Guarantee class the Run accepts of each Sink, its
     /// `crawl.min_sink_guarantee`; none when it accepts any.
     minimum: Option<GuaranteeClass>,
@@ -297,28 +297,37 @@ impl Delivery {
     ///
     /// # Errors
     ///
-    /// `sink_guarantee_unmet` for the first Sink whose probe proved a
-    /// weaker class than the Run's `crawl.min_sink_guarantee`, or failed
-    /// under one: no Sink then delivers anything.
+    /// Returns a Run state error if the Notification ledger cannot be
+    /// activated, or `sink_guarantee_unmet` for the first Sink whose probe
+    /// proved a weaker class than the Run's `crawl.min_sink_guarantee` or
+    /// failed under one. No Sink then delivers anything.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future leaves no delivery started; a probe already on
-    /// its blocking thread runs to its end.
+    /// Dropping the future leaves no Dataset delivery started. A transfer of
+    /// queued Notifications may still commit. A probe already on its blocking
+    /// thread runs to its end.
     pub async fn start(&self) -> Result<(), CallError> {
-        for sink in &self.sinks {
-            sink.notifier.start().await;
-            if let Err(error) = self.probe_and_record(sink).await {
-                for sink in &self.sinks {
-                    sink.stopped.send_replace(true);
-                }
-                return Err(error);
+        if let Err(error) = self.probe_all().await {
+            // The crawl calls finish even on a refused start.
+            for sink in &self.sinks {
+                sink.stopped.send_replace(true);
             }
+            return Err(error);
         }
         for sink in &self.sinks {
             if !*sink.stopped.borrow() {
                 sink.identity.spawn(keep_delivering(Arc::clone(sink)));
             }
+        }
+        Ok(())
+    }
+
+    async fn probe_all(&self) -> Result<(), CallError> {
+        self.notifications.start(!self.sinks.is_empty()).await?;
+        for sink in &self.sinks {
+            sink.notifier.start().await;
+            self.probe_and_record(sink).await?;
         }
         Ok(())
     }
@@ -455,9 +464,8 @@ impl Delivery {
                 deliver::spawn_backlog(Arc::clone(sink), engine_owner, wait);
             }
         }
-        for sink in &self.sinks {
-            sink.notifier.wait_pending().await;
-        }
+        futures_util::future::join_all(self.sinks.iter().map(|sink| sink.notifier.wait_pending()))
+            .await;
     }
 }
 
@@ -795,7 +803,7 @@ impl Sink {
             return None;
         }
         let masks = self.keys.secrets().mask().masks().clone();
-        let notifier = (!notifications.is_empty() && !self.notifier.channels.is_empty())
+        let notifier = (!notifications.is_empty() && self.notifier.activation.subscribed())
             .then(|| self.notifier.clone());
         let persisted_row = state_row.clone();
         let ack_for_cache = acknowledged.clone();

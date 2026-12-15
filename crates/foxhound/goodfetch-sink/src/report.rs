@@ -135,34 +135,42 @@ pub(crate) fn next_notification(
     connection: &Connection,
     sink: &str,
     run_id: &str,
-    after: i64,
+    owner: goodfetch_notification::ledger::SinkOwner,
+    mut after: i64,
 ) -> rusqlite::Result<Option<(i64, SinkNotification)>> {
-    connection
-        .prepare_cached(
-            "SELECT id, event, reason, occurred_at FROM sink_notifications
-             WHERE sink = ?1 AND id > ?2 ORDER BY id LIMIT 1",
-        )?
-        .query_row((sink, after), |row| {
-            let event = SinkNotificationEvent::from_str_name(&row.get::<_, String>(1)?)
-                .ok_or_else(|| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        "unknown Sink Notification event".into(),
-                    )
-                })?;
-            Ok((
-                row.get(0)?,
-                SinkNotification {
-                    run_id: run_id.to_owned(),
-                    sink: sink.to_owned(),
-                    event,
-                    reason: row.get(2)?,
-                    occurred_at: row.get::<_, StoredTime>(3)?.0,
-                },
-            ))
-        })
-        .optional()
+    let mut statement = connection.prepare_cached(
+        "SELECT id, event, reason, occurred_at FROM sink_notifications
+         WHERE sink = ?1 AND id = ?2",
+    )?;
+    while let Some(id) = owner.next_waiting(connection, after)? {
+        let found = statement
+            .query_row((sink, id), |row| {
+                let event = SinkNotificationEvent::from_str_name(&row.get::<_, String>(1)?)
+                    .ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            "unknown Sink Notification event".into(),
+                        )
+                    })?;
+                Ok((
+                    row.get(0)?,
+                    SinkNotification {
+                        run_id: run_id.to_owned(),
+                        sink: sink.to_owned(),
+                        event,
+                        reason: row.get(2)?,
+                        occurred_at: row.get::<_, StoredTime>(3)?.0,
+                    },
+                ))
+            })
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        after = id;
+    }
+    Ok(None)
 }
 
 /// Reads all queued Sink Notifications from `connection`, ordered by ID.

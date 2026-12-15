@@ -111,6 +111,7 @@ impl ReferenceStateMachine for Reference {
                             channel,
                             number: attempt,
                             run_epoch: state.epoch,
+                            sink: None,
                         })
                     }
                     None => Claim::Held(state.entries[key].clone()),
@@ -289,6 +290,7 @@ impl StateMachineTest for Subject {
                     channel,
                     number: 0,
                     run_epoch: reference.epoch,
+                    sink: None,
                 });
                 subject
                     .runtime

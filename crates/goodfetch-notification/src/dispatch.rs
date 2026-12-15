@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::channels::{BuildInputs, BuildOutcome, ProviderEndpoints, build_channel, matches_runs};
 use crate::driver::Driver;
-use crate::ledger::{Entry, Ledger};
+use crate::ledger::{Entry, Ledger, SinkOwner};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
 
@@ -224,7 +224,8 @@ fn matches_webhook(cfg: &ChannelSettings, message: &Message, run_tags: &[String]
 /// Returns SQLite's error when a waiting attempt could not be recorded.
 pub fn queue_webhook_channels(
     connection: &rusqlite::Connection,
-    epoch: u64,
+    owner: SinkOwner,
+    id: i64,
     channels: &[(String, ChannelSettings)],
     message: &Message,
     run_tags: &[String],
@@ -232,7 +233,7 @@ pub fn queue_webhook_channels(
     let mut queued = false;
     for (name, cfg) in channels {
         if matches_webhook(cfg, message, run_tags) {
-            Ledger::enqueue(connection, &message.event_id, name, epoch)?;
+            owner.enqueue(connection, id, &message.event_id, name)?;
             queued = true;
         }
     }

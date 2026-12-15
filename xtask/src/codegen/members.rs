@@ -32,19 +32,14 @@ pub(crate) struct SdkReference {
     pub(crate) foxhound_imports: BTreeSet<String>,
 }
 
-pub(crate) fn sdk_signatures(root: &Path) -> Result<SdkReference> {
+pub(crate) fn sdk_signatures() -> Result<SdkReference> {
     let emitted = emit::emit();
     let collie = projection::project(&emitted.catalog, &emitted.bundle, Product::Collie)?;
     let layer = Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "")?;
     let handles = handles::handles(&layer)?;
-    // Docs-only trees have no protocol source. Use the same crate as
-    // the linked catalog in that case, without spawning a child build.
-    let protocol_root = if root.join("crates/goodfetch-protocol/src/lib.rs").is_file() {
-        root
-    } else {
-        Path::new(emitter::BUILT_FROM)
-    };
-    let mut declarations = rust::declarations(protocol_root, &layer, &handles)?;
+    // The reference pages use the linked catalog. Resolve its Rust types
+    // in the same crate even when the pages belong to another workspace.
+    let mut declarations = rust::declarations(Path::new(emitter::BUILT_FROM), &layer, &handles)?;
     let mut signatures = BTreeMap::new();
     let mut record = |name: &str, receiver: &str, ts: String, py: String| -> Result<()> {
         let rs = declarations

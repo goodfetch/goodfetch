@@ -22,14 +22,6 @@
     clippy::disallowed_types,
     reason = "ADR 0060: integration test connects a WebSocket client over TcpStream to the loopback lending listener"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC + WebSocket scenario end to end"
-)]
 
 use std::path::Path;
 use std::sync::Arc;

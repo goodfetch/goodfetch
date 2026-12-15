@@ -40,10 +40,6 @@ fn sign_jwt(key: &SigningKey, kid: &str, claims: &Value) -> String {
 
 /// Covers: story:11-221
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn mcp_http() {
     let mut run = JourneyRun::start(
         "J-048",

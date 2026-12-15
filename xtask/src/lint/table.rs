@@ -100,7 +100,7 @@ fn validate_feature_name(feature: &str) -> Result<()> {
 
 /// Lints relaxed only on test, benchmark, and example targets while remaining
 /// strictly denied on production `--lib --bins` targets (`OD-02` / `OD-03`).
-const CLIPPY_TEST_RELAXED_LINTS: [&str; 4] = [
+pub(super) const CLIPPY_TEST_RELAXED_LINTS: [&str; 4] = [
     "clippy::unwrap_used",
     "clippy::too_many_lines",
     "clippy::print_stdout",

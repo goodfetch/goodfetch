@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "these tests start processes and make files outside any async worker"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
 
 use std::fs;
 use std::net::TcpListener;

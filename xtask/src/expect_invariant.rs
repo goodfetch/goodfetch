@@ -1,9 +1,11 @@
-//! The `expect("invariant: …")` and SQLite/run-state `Result` drop checks
-//! (`STYLE.md`, `AGENTS.md`, `CD-04`): every production `.expect("…")` call
-//! names an invariant with the `"invariant: "` prefix (anything input can
-//! trigger returns an error instead), and production `rusqlite` / `RunState`
-//! persistence writes never silently discard their `Result`
-//! ([`sqlite_result_drops::check`]).
+//! The `expect("invariant: …")`, SQLite/run-state `Result` drop, and
+//! positional tuple-packing checks (`STYLE.md`, `AGENTS.md`, `CD-04`,
+//! `OD-03`): every production `.expect("…")` call names an invariant with the
+//! `"invariant: "` prefix (anything input can trigger returns an error
+//! instead), production `rusqlite` / `RunState` persistence writes never
+//! silently discard their `Result` ([`sqlite_result_drops::check`]), and
+//! production functions/methods do not pack positional parameters into tuples
+//! ([`tuple_packing::check`]).
 //!
 //! Scans non-test production Rust source files under `crates/` (`src/**/*.rs`,
 //! skipping test/bench/example/fuzz/generated/test-only crates, `#[cfg(test)]`
@@ -17,6 +19,7 @@
 
 pub(crate) mod disallowed_methods;
 pub(crate) mod sqlite_result_drops;
+pub(crate) mod tuple_packing;
 
 use std::path::Path;
 
@@ -66,6 +69,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     }
 
     findings.extend(sqlite_result_drops::check(root)?);
+    findings.extend(tuple_packing::check(root)?);
     Ok(findings)
 }
 

@@ -222,10 +222,6 @@ fn assert_proxy_usage_and_report(usage: &Value, report: &Value) {
 
 /// Covers: `story:8-209`, `story:8-218`, `story:8-219`, `story:8-224`, `row:SA-22`, `row:ST-08`, `row:ST-09`, `row:CO-12`, `setting:escalation.proxy_kinds`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-008", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-008's cli variant starts");

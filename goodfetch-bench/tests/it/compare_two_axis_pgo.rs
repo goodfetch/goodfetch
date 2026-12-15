@@ -508,7 +508,6 @@ fn provenance_unguarded_audit_and_same_work_check_enforce_guard_off_marks() {
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "synthetic trial helper constructs explicit per-arm measurements for report assertions"
 )]
 fn synthetic_collie_trial_with_axes(

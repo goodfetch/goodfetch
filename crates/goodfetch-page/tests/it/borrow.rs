@@ -24,14 +24,6 @@
     clippy::disallowed_types,
     reason = "integration test opens a loopback WebSocket to real Chrome for Testing (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC borrow relay scenario end to end"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;

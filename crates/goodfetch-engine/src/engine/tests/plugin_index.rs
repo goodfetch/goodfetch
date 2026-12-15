@@ -304,10 +304,6 @@ fn plugin_search_lists_kinds_signer_and_conformance_results_on_every_surface() {
 /// `plugin_revoked` in the Audit log (ADR 0033, issue 911).
 ///
 /// Covers: `story:7-11`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end RPC test tracking a live in-memory Plugin instance across plugin.index_import"
-)]
 #[test]
 fn plugin_index_import_immediately_stops_live_revoked_plugin_and_audits() {
     use std::sync::Arc;

@@ -237,10 +237,6 @@ fn engine_version(env: &TestEnv, engine: &Path) -> ProductVersion {
 
 /// Covers: `story:14-62`, `story:14-63`, `row:CL-06`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn sdk_rust() {
     let mut run = JourneyRun::start(
         "J-044",

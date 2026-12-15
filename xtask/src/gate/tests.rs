@@ -7629,10 +7629,6 @@ fn init_two_commit_demo_repo(root: &Path) -> ((String, String), (String, String)
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test covering keyed-slot lookup and verdict verification"
-)]
 fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
@@ -7952,10 +7948,6 @@ fn build_demo_t2_units(
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test covering strict vs observe-t2 waived verdict rules"
-)]
 fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_units() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
@@ -8301,10 +8293,6 @@ fn t2_scopes_non_rust_tree_ordering_to_affected_members_while_t3_batch_release_k
 /// that older origin), and stops immediately (fail closed) on any nearer
 /// `fail`, `waived`, unreadable, unclosed, or missing-row record.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers positive not-run walkback plus all five P19 fail-closed stopping barriers"
-)]
 fn per_unit_ancestor_lookup_walks_past_closed_not_run_and_stops_on_all_five_barriers() {
     let older = "older-head-00000000000000000000000000000";
     let nearer = "nearer-head-1111111111111111111111111111";
@@ -8616,10 +8604,6 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "comprehensive table of scoped_ancestor activation and fail-closed gates"
-)]
 fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
     let ancestor = "a".repeat(40);
     let mid = "b".repeat(40);
@@ -8933,10 +8917,6 @@ fn runs_round_trips_signed_scoped_from_and_rejects_tamper() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "round-trip test across plan rendering, DAG scope parsing, and step argument generation"
-)]
 fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
     let ancestor = "a".repeat(40);
     let planned = [
@@ -9054,10 +9034,6 @@ fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end verify test covering every fail-closed scoped ancestor provenance check"
-)]
 fn verify_validates_scoped_ancestor_provenance_and_rejects_all_fail_closed_cases() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");

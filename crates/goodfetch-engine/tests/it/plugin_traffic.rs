@@ -926,10 +926,6 @@ fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records
 /// deadlock the `PluginInstance` actor loop (ADR 0033).
 ///
 /// Covers: `story:7-55`
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercises full in-memory net.connect bidirectional frame burst without deadlocking"
-)]
 #[test]
 fn net_connect_many_small_bidirectional_frames_never_deadlock_instance_loop() {
     let runtime = goodfetch_test_support::runtime();

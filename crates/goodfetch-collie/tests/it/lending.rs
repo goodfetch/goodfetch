@@ -8,10 +8,6 @@
     clippy::disallowed_types,
     reason = "integration test opens its own WebSocket to the lending endpoint (ADR 0060)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end lending proof exercises command classes, interception, secrets, trace, and re-apply together"
-)]
 
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};

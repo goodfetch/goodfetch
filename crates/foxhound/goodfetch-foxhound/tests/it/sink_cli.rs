@@ -343,10 +343,6 @@ impl Drop for LocalWebhookStub {
 /// (ADR 0026; ticket #1515).
 ///
 /// Covers: `story:6-283`, `story:6-292`, `command:sink.list`, `command:sink.probe`, `command:sink.deliver.redeliver`, `command:sink.deliver.recover`, `command:sink.deliver.replay`, `command:sink.deliver.backfill`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end CLI test exercising crawl, sink probe, sink list, and all four sink deliver forms"
-)]
 #[test]
 fn sink_cli_list_probe_and_deliver_forms_against_files_and_webhook_sinks() {
     let env = TestEnv::new();

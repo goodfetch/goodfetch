@@ -6,10 +6,6 @@
     reason = "small exact test byte counts compared against Prometheus f64 gauge values"
 )]
 #![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end paused-clock crawl test scenarios"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "test transport fixtures coordinate mock responses on the test runtime"
 )]

@@ -7,10 +7,6 @@
 //! `T2`, and `nextest-t3` runs without altering `.config/nextest.toml`.
 #![cfg(target_os = "linux")]
 #![expect(
-    clippy::unwrap_used,
-    reason = "integration tests assert protocol and SQLite state directly"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "synchronous LazyFS integration tests inspect run/sink files and poll on the real clock outside async workers"
 )]

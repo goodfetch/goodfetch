@@ -278,10 +278,6 @@ fn extraction_records(records: &[Value]) -> Vec<Value> {
 
 /// Covers: story:3-116, story:3-119
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-024", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-024's cli variant starts");

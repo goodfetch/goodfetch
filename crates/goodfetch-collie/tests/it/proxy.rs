@@ -2530,10 +2530,6 @@ fn carried_by_every_relay(proving_ground: &ProvingGround) -> u64 {
 /// Covers: `story:11-103`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.username`, `setting:proxy.password`, `setting:session.http_credentials`, `error:setting_locked`, `error:setting_invalid`
 #[cfg(unix)]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single Proving ground test exercises proxy routing, bypass, Basic auth for listed vs unlisted domains, empty-domains refusal, model setting_locked, and canary scan"
-)]
 fn sdk_session_proxy_bypass_http_credentials_and_canary_check() {
     use goodfetch_collie::{Collie, ConnectOptions, ErrorCode};
     use goodfetch_collie_client::settings::{Settings, proxy as proxy_key, session as session_key};

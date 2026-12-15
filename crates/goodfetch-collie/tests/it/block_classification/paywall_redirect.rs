@@ -16,10 +16,6 @@
     clippy::disallowed_types,
     reason = "integration tests bind a local loopback HTTP server on a test thread (ADR 0060)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "real-Chrome test exercises goto, click->evaluate, click->wait_for_url, and cookie persistence on one Session"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};

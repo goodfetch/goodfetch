@@ -436,10 +436,6 @@ fn click_request<'a>(
 /// Drives `guard::act` against a scripted CDP page on a paused clock so
 /// deadline slicing, post-deadline refusal, and `last` preservation are
 /// verified deterministically without real wall-clock waits.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single scripted CDP harness for guard check, disarm, and deadline-slicing tests"
-)]
 async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActRun {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
     let env = TestEnv::new();
@@ -2449,10 +2445,6 @@ fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit(#[case] co
 /// `mouseReleased` at the last drag coordinate with zero `CdpPendingOrphans`
 /// (#4783).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP test drives two-phase drag through Phase 2 cancellation and verifies HeldPointer release"
-)]
 fn drag_to_dropped_mid_phase2_releases_held_pointer_without_pending_orphans() {
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
@@ -2866,10 +2858,6 @@ impl LeaseCheck for RetryableDeadlineLease {
 /// latched so the resulting timeout is non-retryable with `observed` and forced
 /// provenance is never dropped (#4783).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP harness drives main-frame miss, child-frame CHECK_SCRIPT failure, and deadline check"
-)]
 fn forced_mutates_in_check_child_frame_failed_keeps_dispatched_and_provenance() {
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {

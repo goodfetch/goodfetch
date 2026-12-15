@@ -751,10 +751,6 @@ fn process_environment_host() {
         collie.close().await.unwrap();
         home
     });
-    #[expect(
-        clippy::print_stdout,
-        reason = "the host is a program of its own, which reports to its parent on its stdout"
-    )]
     {
         println!("{}", serde_json::json!({ "home": home }));
     }

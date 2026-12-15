@@ -153,10 +153,6 @@ fn navigation_events(
 /// Runs the scripted browser on `wire`, holding `Target.closeTarget` for
 /// foreground pages behind `gate` (background targets used for headless
 /// identity reads answer immediately).
-#[expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP browser mock for detached Target.closeTarget gating"
-)]
 async fn gated_browser(mut wire: Wire, gate: CloseGate) {
     let mut fake = CertifiedFakeCdp::new();
     let mut page = Page::blank();

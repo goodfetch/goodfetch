@@ -66,10 +66,6 @@ fn make_trial(
     rec
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "synthetic run fixture populates CompetitiveReport, NDJSON trials, and calibrated calibration.toml"
-)]
 fn build_synthetic_run(
     run_dir: &Path,
     commit: &str,
@@ -1800,10 +1796,6 @@ fn refuses_to_publish_on_dirty_git_working_tree() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "integration test builds full #4790 redo batches across generations and verifies redo disclosure"
-)]
 fn publishes_redo_counts_and_typed_invalidation_reasons() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_root = tmp.path().join("repo");
@@ -2373,10 +2365,6 @@ mod review_deferral_and_dual_editions {
             }
         }
 
-        #[expect(
-            clippy::too_many_lines,
-            reason = "test fixture constructs full #4790 Spider 3-allocator and browser two-scope bundle"
-        )]
         fn write_two_scope_run(&self, name: &str, commit: &str) -> std::path::PathBuf {
             let run_dir = self.tmp.path().join(name);
             std::fs::create_dir_all(&run_dir).expect("mkdir run");
@@ -2906,10 +2894,6 @@ maintainer_corrected = false
         assert!(doc.contains(&ed2.summary.compare_report_path));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "test fixture constructs two workload sizes with full #4790 Spider 3-allocator sets and claims"
-    )]
     fn build_two_size_trials_and_manifest(
         host: &HostIdentity,
     ) -> (Vec<Layer3TrialRecord>, ClaimsManifest) {
@@ -3263,10 +3247,6 @@ maintainer_corrected = false
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end IT exercises reversed opposite sizes, missing pair rejection, 94% vs 95% feasibility separate from correctness, and 98/100 vs 99/100 ranking"
-    )]
     fn recomputes_standings_reversed_opposite_sizes_missing_pair_feasibility_and_98_vs_99_ranking()
     {
         let mut fx = TwoScopeFixture::new();
@@ -3582,10 +3562,6 @@ maintainer_corrected = false
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end IT exercises Level 1, Level 2 (Self-Ablation + Cross-Tool Parity), Level 3 (symmetric Default/Matched), Level 4 6D Pareto + HV, and linear-weight rejection"
-    )]
     fn publishes_four_level_mapping_6d_pareto_hypervolume_and_rejects_linear_weights() {
         let fx = TwoScopeFixture::new();
         fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
@@ -3825,10 +3801,6 @@ maintainer_corrected = false
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end IT exercises versioned compute Price table loading alongside missing-price unavailable rank propagation"
-    )]
     fn publishes_with_versioned_price_table_and_missing_price_leaves_rank_unavailable() {
         let mut fx = TwoScopeFixture::new();
         fx.git
@@ -3987,10 +3959,6 @@ usd_per_ram_gb_second = 0.00005
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end IT verifies Benchmark Nutrition Label, ACM reproducibility bundle, and Crawl4AI attribution presence vs omission"
-    )]
     fn publishes_nutrition_label_acm_bundle_and_conditional_crawl4ai_attribution() {
         let mut fx = TwoScopeFixture::new();
         fx.git
@@ -4983,10 +4951,6 @@ guarantees = ["executes-java-script"]
         }
 
         #[test]
-        #[expect(
-            clippy::too_many_lines,
-            reason = "end-to-end W8 IT chains live Proving ground compare into publish verification of witness, Standing, 6D Pareto, Nutrition Label, and Rung 2 inconclusive handling"
-        )]
         fn w8_antibot_e2e_rung1_compare_and_publish_with_rung2_inconclusive() {
             if resolve_canonical_chrome(None, None).is_err() {
                 crate::skip_or_fail_missing_tool(

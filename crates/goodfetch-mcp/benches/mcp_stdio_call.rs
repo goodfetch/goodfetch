@@ -6,10 +6,6 @@
 //! (`page_screenshot`). Runs strictly on-demand via
 //! `cargo bench -p goodfetch-mcp --bench mcp-stdio-call`.
 #![expect(
-    clippy::print_stdout,
-    reason = "on-demand MCP benchmark emits JSON summary on stdout (ADR 0071, #4708)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "on-demand MCP benchmark measures wall latency with Instant::now (ADR 0071, #4708)"
 )]

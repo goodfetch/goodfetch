@@ -332,10 +332,6 @@ impl Harness {
 /// `consent::begin` is still awaiting `Navigated`, `Runtime.addBinding`, or
 /// `START` for the committed loader; once `START` returns, `pageCheck` reuses
 /// the same guard world and `C4.detection_reads` stays strictly 2.
-#[expect(
-    clippy::too_many_lines,
-    reason = "steps through the full frameNavigated -> createIsolatedWorld -> addBinding -> START -> pageCheck CDP ordering sequence"
-)]
 #[test]
 fn page_check_waits_for_consent_start_over_cdp_and_counts_two_reads() {
     let env = TestEnv::new();
@@ -1488,10 +1484,6 @@ fn noop_lifted_sheet_scroll_unlock_and_empty_clear_grant_zero_final_hide_witness
 /// is NOT recorded while lifted; once the iframe click calls `Sheets::restore()`
 /// and writes the main frame's hiding sheet over CDP, `EffectiveFinalHide` IS
 /// recorded so `consent_acted() == true` matches the live browser stylesheet.
-#[expect(
-    clippy::too_many_lines,
-    reason = "drives main + subframe navigation, iframe click lift, deferred main-frame final hide, and restore over scripted CDP"
-)]
 #[test]
 fn lift_then_deferred_final_hide_then_restore_records_effective_final_hide_over_cdp() {
     let env = TestEnv::new();
@@ -1927,10 +1919,6 @@ fn subframe_settled_does_not_flush_main_frame_pending_failed_extra() {
 /// immediately upon receiving `ANSWER(id=2, true)` must record `Hidden` as a
 /// witnessed `ConsentExtra` intervention (never dropping it when `Ordinary` was
 /// already claimed, and never burning an unwitnessed `Ordinary` slot).
-#[expect(
-    clippy::too_many_lines,
-    reason = "drives cross-frame lift, deferred sheet, restore, and immediate Outcome(Hidden) over scripted CDP"
-)]
 #[test]
 fn deferred_sheet_while_lifted_witnesses_hidden_outcome_without_burning_ordinary() {
     let env = TestEnv::new();

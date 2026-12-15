@@ -13,14 +13,6 @@
     clippy::disallowed_methods,
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
-)]
 
 use std::future::Future;
 use std::path::Path;

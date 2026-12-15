@@ -133,10 +133,6 @@ fn assert_avoid_off_report(hp_count: usize, report: &Value) {
 
 /// Covers: `story:8-226`, `story:8-227`, `story:8-230`, `row:CO-11`, `block-cause:decoy`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-050", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-050's cli variant starts");

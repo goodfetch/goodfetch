@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "loopback tests write Lead Daemon files and run blocking Charging calls on test threads"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end multi-node loopback scenarios assert each step sequentially in one test"
-)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};

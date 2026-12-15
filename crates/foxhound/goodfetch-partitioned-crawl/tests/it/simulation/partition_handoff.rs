@@ -2536,10 +2536,6 @@ struct CrossStoreHandoffResults {
 ///    resuming (`run.resume`) preserves the durable `__goodfetch_held_incoming`
 ///    fence until `PEER_ACTIVATE_DOMAIN` unfences it.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4502 cross-store atomicity and durable held_incoming resume simulation"
-)]
 fn handoff_stop_write_failure_and_durable_held_incoming_survive_resume() {
     let crawl_id = "sim-4502-durability-1";
     let env = TestEnv::new();
@@ -3027,10 +3023,6 @@ fn handoff_stop_write_failure_and_durable_held_incoming_survive_resume() {
 /// cleanup for the unactivated domain, and continues handing off remaining
 /// moves to surviving Partitions instead of aborting the loop.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "3-member simulation exercising mid-loop activate failure and continuation across two surviving receivers"
-)]
 fn mid_loop_activate_failure_continues_remaining_moves_and_retains_failed_source() {
     let crawl_id = "sim-4502-midloop-1";
     let env = TestEnv::new();
@@ -3310,10 +3302,6 @@ fn read_lead_crawl_record(root: &Path, crawl_id: &str) -> PartitionedCrawlRecord
 /// sibling `run-index.sqlite` (preserving other runs' stops), and stays
 /// idempotent on repeat `runs adopt`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4501 runs adopt archival, aggregation, kept run-index cleanup, and idempotency simulation"
-)]
 fn adopt_archives_departed_partition_and_cleans_kept_run_index() {
     let crawl_id = "sim-4501-arch-1";
     let env = TestEnv::new();
@@ -3706,10 +3694,6 @@ fn adopt_archives_departed_partition_and_cleans_kept_run_index() {
 ///   live Partition (`worker-b`), which accepts, activates, and crawls the
 ///   pending work item.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "3-host simulation exercising both closed-owner offline-install and live-reroute branches"
-)]
 fn adopt_into_finished_owner_offline_installs_settled_and_reroutes_pending() {
     let crawl_id = "sim-4501-closed-1";
     let env = TestEnv::new();
@@ -4083,10 +4067,6 @@ fn adopt_into_finished_owner_offline_installs_settled_and_reroutes_pending() {
 /// `partition_domain_state`, and `refetch_stops` remain intact on the kept
 /// volume, and `PEER_ARCHIVE_PARTITION` is skipped).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-host simulation verifying all-finished fail-closed runs adopt path"
-)]
 fn adopt_with_pending_fails_closed_when_all_surviving_owners_are_finished() {
     let crawl_id = "sim-4501-allclosed-1";
     let env = TestEnv::new();
@@ -4276,10 +4256,6 @@ fn adopt_with_pending_fails_closed_when_all_surviving_owners_are_finished() {
 /// ended-source `on_removal_drain` handoff + archival + post-ack cleanup, and
 /// offline `runs adopt` from a custom `run_state.location` folder.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-host simulation exercising custom run_state.location + per_install VFS across dataset.page and ended-source removal drain"
-)]
 fn custom_run_state_location_and_per_install_support_ended_handoff_and_records() {
     use goodfetch_engine::home::RunStateLocation;
     use goodfetch_engine::run_state::RunStateOptions;
@@ -4644,10 +4620,6 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
 /// kept Partition folder lives under a custom `run_state.location` outside
 /// `<per_major>/runs`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-host simulation exercising offline runs adopt on a custom run_state.location folder"
-)]
 fn custom_run_state_location_supports_offline_runs_adopt() {
     use goodfetch_engine::home::RunStateLocation;
 
@@ -5193,10 +5165,6 @@ fn unacked_removal_drain_followed_by_runs_adopt_matches_tla_trace() {
 /// `already_activated: true` and silently drop `worker-b`'s pending work.
 #[test]
 #[expect(
-    clippy::too_many_lines,
-    reason = "3-member multi-departure simulation exercising same-epoch sequential runs adopt from two departed volumes"
-)]
-#[expect(
     clippy::similar_names,
     reason = "worker_a and worker_b are the two distinct departing Group members"
 )]
@@ -5533,10 +5501,6 @@ fn multi_departure_same_epoch_runs_adopt_installs_second_source_pending_work() {
 /// a subsequent `run.resume` on the source reloads `__goodfetch_draining_out`
 /// and NEVER concurrently fetches the domain already activated on the receiver.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-member simulation testing commit_drained_domain failure + source pause/resume NoConcurrentFetch"
-)]
 fn live_source_resume_after_activate_before_cleanup_never_fetches_drained_domain() {
     let crawl_id = "sim-4475-draining-resume-1";
     let env = TestEnv::new();
@@ -5830,10 +5794,6 @@ fn live_source_resume_after_activate_before_cleanup_never_fetches_drained_domain
 /// fetches the domain's remaining work items, and finishes cleanly instead of
 /// deadlocking in `Lifecycle::Running` (`any_pending() == true`) forever.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-member simulation proving surviving live source rolls back draining_out and finishes after unacked handoff"
-)]
 fn surviving_live_source_completes_after_unacked_handoff() {
     let crawl_id = "sim-4475-surviving-rollback-1";
     let env = TestEnv::new();
@@ -6038,10 +5998,6 @@ fn surviving_live_source_completes_after_unacked_handoff() {
 /// Lead MUST still return all committed Dataset records from the restarted
 /// Worker's Partition (never silently dropping them as `records: []`).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "two-boot simulation exercising real Worker Daemon restart + Lead dataset.page before any local Worker RPC"
-)]
 fn restarted_worker_returns_committed_records_before_first_local_rpc() {
     let crawl_id = "sim-4504-worker-restart-1";
     let env = TestEnv::new();
@@ -6232,10 +6188,6 @@ fn restarted_worker_returns_committed_records_before_first_local_rpc() {
 /// `PartitionHandoff.tla`), and must instead go straight to `activate_domain`
 /// (`admit_domain`) so the full trace validates against `TracePartitionHandoff.tla`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-member simulation exercising acked-but-unactivated removal drain followed by runs adopt and full TLA+ trace check"
-)]
 fn acked_unactivated_removal_drain_followed_by_runs_adopt_matches_tla_trace() {
     let crawl_id = "sim-4505-acked-unactivated-adopt-1";
     let env = TestEnv::new();
@@ -6506,10 +6458,6 @@ fn acked_unactivated_removal_drain_followed_by_runs_adopt_matches_tla_trace() {
 /// emit `fence_domain` -> `adopt_handoff` -> `admit_domain` so the full trace
 /// validates against `TracePartitionHandoff.tla`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "2-member simulation exercising crash after remove_member_map before fence_domain followed by runs adopt and TLA+ trace check"
-)]
 fn crash_after_removal_map_before_fence_followed_by_runs_adopt_matches_tla_trace() {
     let crawl_id = "sim-4505-crash-before-fence-adopt-1";
     let env = TestEnv::new();
@@ -6752,10 +6700,6 @@ struct AddedReconcileOutcome {
     moving_domain: String,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "shared turmoil simulation driver for #4512 on_member_added drain/activate fault recovery"
-)]
 fn run_member_added_reconcile_simulation(
     crawl_id: &str,
     fault_hook: PeerExtensionFaultHook,
@@ -7170,10 +7114,6 @@ fn member_added_transient_activate_failure_and_lost_reply_reconcile_to_finish() 
 /// waits forever, and cancelling (`run.pause`) exits promptly while preserving
 /// durably held pending items at recovery.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4512 turmoil coverage of source withdrawal, destination withdrawal, and cancel while held_incoming is stuck"
-)]
 fn member_added_peer_withdrawal_and_cancel_reconcile_without_stalling() {
     // 1. Source peer (`worker-a`) withdrawn AFTER `handoff_domain` acked on
     //    `worker-b` while `worker-a -> worker-b` `activate_domain` failed:
@@ -7847,10 +7787,6 @@ fn pick_three_partition_domains(crawl_id: &str) -> (String, String, String) {
 /// ended owner, deduplicates the duplicate, survives a lost reply at 64
 /// outstanding sends, and delivers all 65 new URLs including the 65th.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4478 multi-Daemon turmoil test covering ended owner, 64+1 sends, lost reply, deduplication, and ADR 0052 refetch-stop transfer"
-)]
 fn forward_to_ended_partition_refreshes_deduplicates_and_preserves_refetch_stop() {
     let crawl_id = "sim-4478-ended-ok";
     let env = TestEnv::new();
@@ -8180,10 +8116,6 @@ fn forward_to_ended_partition_refreshes_deduplicates_and_preserves_refetch_stop(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4478 turmoil test verifying explicit incomplete report and structured error when no live owner remains"
-)]
 fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete() {
     let crawl_id = "sim-4478-no-live";
     let env = TestEnv::new();
@@ -8376,10 +8308,6 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
 /// Lead and workers via `partition.unregister`, and allow a clean retry under
 /// the same `crawl_id`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end #4426 turmoil test verifying failed-start unprepare + SQLite/memory reclamation and clean retry across real Daemons"
-)]
 fn failed_partitioned_start_reclaims_prepared_and_sqlite_and_allows_clean_retry() {
     let crawl_id = "sim-4426-reclaim";
     let env = TestEnv::new();

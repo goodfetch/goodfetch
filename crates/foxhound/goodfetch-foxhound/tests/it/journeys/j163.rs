@@ -82,10 +82,6 @@ fn settings_for(proving_ground: &ProvingGround, retry_max: u64) -> Settings {
 
 /// Covers: `story:11-1079`, `operation:run.failed_requests`, `operation:run.retry_failed`, `operation:run.outcomes`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant reads as its file: each step, then each check, in order"
-)]
 fn sdk_rust() {
     let mut run = JourneyRun::start(
         "J-163",

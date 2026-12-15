@@ -6,10 +6,6 @@
     clippy::disallowed_methods,
     reason = "integration tests start a local Chrome for domain-bound cookie checks"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end cookie and Web Storage verification exercises navigation, page.request, Proving ground records, and domain bounds together"
-)]
 
 use std::path::Path;
 use std::process::Stdio;

@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "the harness copies fixtures with blocking std::fs and runs xtask as a process; it is no async crate"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
 
 #[path = "../common/mod.rs"]
 mod common;

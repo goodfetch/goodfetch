@@ -8,10 +8,6 @@
 //!   output and Session cookies never appear;
 //! - on a virtualized list page, reading `aria_snapshot` leaves the scroll
 //!   position unchanged and emits no `ai`-mode count line.
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
-)]
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::transport::{self, Network};

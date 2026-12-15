@@ -21,10 +21,6 @@
 //! - Uninstall: removes EVERY persistent WFP filter plus sublayer & provider.
 //! - Every filter change is recorded in the Windows Event Log.
 #![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests use std::sync::Mutex for single-process in-memory test state outside loom"
 )]

@@ -59,10 +59,6 @@ fn foxhound_options(home: &Path) -> ConnectOptions {
 ///
 /// Covers: story:7-209, story:7-210, story:7-216, story:7-217, story:7-218
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end integration test covers fetch retry policy and detached refusal"
-)]
 fn fetch_backend_retry_rules_and_detach_refusal() {
     let env = TestEnv::new();
     real_time_runtime().block_on(async {

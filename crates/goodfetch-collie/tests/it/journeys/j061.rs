@@ -134,10 +134,6 @@ fn assert_jsonrpc_error_body(body: &Value, label: &str) {
     );
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 #[test]
 fn http_listener() {
     let mut run = JourneyRun::start(

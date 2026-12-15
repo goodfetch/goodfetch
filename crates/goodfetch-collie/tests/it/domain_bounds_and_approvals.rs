@@ -8,10 +8,6 @@
     clippy::disallowed_types,
     reason = "integration tests prepare Profile directories, start a local Chrome and HTTP server, and run concurrent Daemon clients"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end ADR 0056 tests verify bound sources, model/Recipe approvals, decline/approve paths, and Audit log records together"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};

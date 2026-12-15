@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "integration test spawns the Collie binary and writes its temp config file"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end stdio JSON-RPC session exercises initialize, list, success call, error call, and clean EOF"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::Stdio;

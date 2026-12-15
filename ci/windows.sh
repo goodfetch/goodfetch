@@ -7,7 +7,8 @@
 #   - cargo-xwin sets up the compiler, linker and the Microsoft CRT and
 #     Windows SDK at the versions pinned below, and its environment drives
 #     Cargo, nextest and xtask alike;
-#   - clippy over the workspace, every target and feature, `-D warnings`;
+#   - clippy over the workspace or selected packages: strict `-D warnings` on
+#     production targets and relaxed test/bench/example targets;
 #   - the test tools built for Windows, and the Pre-merge suite's Rust tests
 #     run by nextest under Wine, but the tests ci/windows/skips.toml lists
 #     and those on the test quarantine list (ADR 0064).
@@ -43,14 +44,24 @@ if [[ "${1:-}" == in-container ]]; then
   shift
   trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT
   packages=(--workspace)
-  [[ $# -eq 0 ]] || packages=()
-  for package in "$@"; do packages+=(-p "$package"); done
+  prod_targets=(--lib --bins)
+  if [[ $# -gt 0 ]]; then
+    packages=()
+    prod_targets=()
+    for package in "$@"; do packages+=(-p "$package"); done
+  fi
   # shellcheck source=ci/windows/xwin-env.sh
   source "$root/ci/windows/xwin-env.sh"
   eval "$(cargo xwin env --target "$target")"
   echo "$(wine --version), $(cargo xwin --version), CRT $XWIN_CRT_VERSION, SDK $XWIN_SDK_VERSION"
   status=0
-  cargo clippy --locked --target "$target" "${packages[@]}" --all-targets --all-features -- -D warnings || status=$?
+  cargo clippy --locked --target "$target" "${packages[@]}" ${prod_targets[@]+"${prod_targets[@]}"} --all-features -- -D warnings || status=$?
+  cargo clippy --locked --target "$target" "${packages[@]}" --tests --benches --examples --all-features -- \
+    -D warnings \
+    -A clippy::unwrap_used \
+    -A clippy::too_many_lines \
+    -A clippy::print_stdout \
+    -A clippy::print_stderr || status=$?
 
   export GOODFETCH_TEST_SUITE=pre-merge
   # insta finds the workspace by running `cargo metadata`, which a test under

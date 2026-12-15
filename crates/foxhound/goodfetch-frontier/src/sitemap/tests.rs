@@ -625,10 +625,6 @@ fn sitemap_parses_lastmod_news_changefreq_and_priority() {
 /// `previous_fetched_at` (ADR 0139; issue 1852).
 ///
 /// Covers: `setting:crawl.continuous.max_entry_age`, `setting:crawl.sitemap.read_lastmod`
-#[expect(
-    clippy::too_many_lines,
-    reason = "tests max_entry_age filtering, unchanged re-read, and updated-lastmod change detection in one sequence"
-)]
 #[test]
 fn sitemap_read_filters_max_entry_age_and_detects_changes() {
     let mut sitemaps = Sitemaps::bounded(&Bounds::default());

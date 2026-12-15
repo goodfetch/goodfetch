@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "integration tests spawn Collie, configure trace logging, and poll the local Proving ground"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end matrix cell exercises handshake, tools/list, Effect + Read against Proving ground, cancel, and docs read"
-)]
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::Stdio;

@@ -4,10 +4,6 @@
     clippy::disallowed_types,
     reason = "loopback test HTTP server binds a local TcpListener, wakes it via TcpStream on drop, and coordinates shutdown with an AtomicBool"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end three-Group-member Daemon group scenarios verify form, cache, erasure, rejoin, and canary checks in sequence"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};

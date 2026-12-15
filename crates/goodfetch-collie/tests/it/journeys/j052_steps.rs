@@ -31,10 +31,6 @@ use goodfetch_test_client::HomeLayout;
 /// # Panics
 ///
 /// Panics if any assertion or test setup fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant helper runs its steps and checks in catalog order (TESTING.md, Journeys)"
-)]
 pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
     let layout = HomeLayout::of(run.env().home());
     let policy_path = layout.operator_policy();

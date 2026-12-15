@@ -166,10 +166,6 @@ fn engine_error_code(error: &Error) -> String {
 
 /// Covers: `story:5-56`, `story:5-63`, `story:5-79`, `story:5-80`, `story:5-81`, `story:5-82`, `story:5-84`, `row:CO-13`, `row:SA-05`, `row:SA-11`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn sdk_rust() {
     let manifest = tools().expect("test tools manifest is set");
     let engine = manifest

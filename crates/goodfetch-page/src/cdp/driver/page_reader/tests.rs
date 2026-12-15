@@ -2527,10 +2527,6 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
     });
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies DOM.documentUpdated, DOM.shadowRootPushed, in-flight Page.frameNavigated, and cross-page isolation in one PageReader session"
-)]
 #[test]
 fn closed_shadow_cache_invalidates_directly_from_page_reader_and_isolates_pages() {
     use std::collections::BTreeSet;

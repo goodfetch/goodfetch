@@ -7,10 +7,6 @@
     clippy::disallowed_types,
     reason = "integration tests prepare Profile directories, start a local browser and TCP proxy on their own threads, and read the Run trace"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end running_browser scenarios verify file watching, single connection per Run, shared-browser protections, and drop handling together"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};

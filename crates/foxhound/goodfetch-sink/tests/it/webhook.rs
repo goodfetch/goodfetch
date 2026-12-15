@@ -2511,6 +2511,9 @@ fn table_records(dest: &std::path::Path, table: &str) -> Vec<Value> {
         return Vec::new();
     }
     let cols = crate::run_files::user_columns(&conn, table);
+    if cols.is_empty() {
+        return Vec::new();
+    }
     let select_cols = cols
         .iter()
         .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
@@ -2961,6 +2964,1189 @@ fn daemon_backlog_delivers_ended_not_discarded_run_records_and_refreshes_report(
                 ],
                 "status": "complete",
                 "leftover_markers": [],
+            })
+        );
+    });
+}
+
+fn backlog_dotfiles_in(folder: &std::path::Path) -> Vec<String> {
+    if !folder.exists() {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+            name.starts_with(".sink-backlog-").then_some(name)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+async fn deliver_for_run_with_policy(
+    context: &CallContext,
+    run: &goodfetch_engine::runs::RunParts,
+    policy: BlockingPolicy,
+) -> (goodfetch_sink::Delivery, Arc<TaskOwner>) {
+    let snapshot = context.engine().settings().snapshot().await;
+    let settings = snapshot.resolved().unwrap();
+    let daemon = Arc::new(TaskOwner::root(policy));
+    let host = goodfetch_sink::DeliveryHost {
+        notification_turns: context.engine().notification_turns(),
+        daemon: Some(Arc::clone(&daemon)),
+        http_listener_origin: None,
+        home_root: None,
+    };
+    let delivery =
+        Sinks::new().deliver(run, settings, context.runs(), host, None, &BTreeSet::new());
+    (delivery, daemon)
+}
+
+async fn run_backlog_test_engine<F, Fut>(
+    env: &TestEnv,
+    clock: Clock,
+    blocking: BlockingPolicy,
+    use_held_clock: bool,
+    extra_env: Vec<(String, std::ffi::OsString)>,
+    handler_fn: impl Fn(Value, CallContext) -> Fut + Send + Sync + 'static,
+    drive: F,
+) -> Value
+where
+    Fut: std::future::Future<Output = Result<Value, CallError>> + Send + 'static,
+    F: FnOnce(
+        transport::Connection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
+{
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_notification::contribution())
+        .with(goodfetch_sink::contribution())
+        .with(
+            Contribution::new("backlog-regression")
+                .with_run_state_tables(goodfetch_dataset::TABLES)
+                .with_handler(Handler::new(&FINISH_LIFETIME_OP, handler_fn)),
+        );
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        channel: goodfetch_engine::Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition).unwrap();
+    let mut environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::collections::BTreeMap::new();
+    environment.insert("SIGNING_KEY".into(), TEST_SIGNING_SECRET.into());
+    for (k, v) in extra_env {
+        environment.insert(k.into(), v);
+    }
+    let deps = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        environment,
+        clock,
+        entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+        blocking,
+        run_state_location: goodfetch_engine::home::RunStateLocation::default(),
+        run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let run_both = async {
+        let server = engine.run_attached(transport::Network::InMemory(network), deps);
+        let client = async { drive(dialer.connect().await.unwrap()).await };
+        let (server_res, outcome) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("backlog regression test timed out");
+        server_res.unwrap();
+        outcome
+    };
+    if use_held_clock {
+        HeldClock::run(run_both).await
+    } else {
+        run_both.await
+    }
+}
+
+struct ConditionalHold {
+    match_substring: Mutex<Option<String>>,
+    hold_status: Mutex<StatusCode>,
+    default_status: Mutex<StatusCode>,
+    held_body_response: Mutex<String>,
+    default_body_response: Mutex<String>,
+    received: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ConditionalHold {
+    fn new(default_status: StatusCode) -> Arc<Self> {
+        Arc::new(Self {
+            match_substring: Mutex::new(None),
+            hold_status: Mutex::new(StatusCode::OK),
+            default_status: Mutex::new(default_status),
+            held_body_response: Mutex::new("held-reply".to_owned()),
+            default_body_response: Mutex::new("default-reply".to_owned()),
+            received: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn arm(&self, substring: &str, status: StatusCode, body: &str) {
+        *self.match_substring.lock().unwrap() = Some(substring.to_owned());
+        *self.hold_status.lock().unwrap() = status;
+        body.clone_into(&mut self.held_body_response.lock().unwrap());
+    }
+
+    fn disarm(&self) {
+        *self.match_substring.lock().unwrap() = None;
+    }
+
+    fn set_default(&self, status: StatusCode, body: &str) {
+        *self.default_status.lock().unwrap() = status;
+        body.clone_into(&mut self.default_body_response.lock().unwrap());
+    }
+}
+
+struct ConditionalReceiver {
+    address: SocketAddr,
+    captured: Arc<Mutex<Vec<CapturedDelivery>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ConditionalReceiver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ConditionalReceiver {
+    async fn start(control: Arc<ConditionalHold>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_clone);
+                let ctrl = Arc::clone(&control);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        let ctrl = Arc::clone(&ctrl);
+                        async move {
+                            let header = |name: &str| {
+                                req.headers()
+                                    .get(name)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned)
+                            };
+                            let id = header(ID_HEADER);
+                            let timestamp = header(TIMESTAMP_HEADER);
+                            let signature = header(SIGNATURE_HEADER);
+                            let headers = req
+                                .headers()
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned()))
+                                })
+                                .collect();
+                            let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                            let body_str = String::from_utf8_lossy(&body).into_owned();
+                            cap.lock().unwrap().push(CapturedDelivery {
+                                id,
+                                timestamp,
+                                signature,
+                                headers,
+                                body,
+                            });
+                            let should_hold = {
+                                let guard = ctrl.match_substring.lock().unwrap();
+                                guard.as_deref().is_some_and(|sub| body_str.contains(sub))
+                            };
+                            let (status, resp_body) = if should_hold {
+                                ctrl.received.notify_one();
+                                ctrl.release.notified().await;
+                                let s = *ctrl.hold_status.lock().unwrap();
+                                let b = ctrl.held_body_response.lock().unwrap().clone();
+                                (s, b)
+                            } else {
+                                let s = *ctrl.default_status.lock().unwrap();
+                                let b = ctrl.default_body_response.lock().unwrap().clone();
+                                (s, b)
+                            };
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from(resp_body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            address,
+            captured,
+            task,
+        }
+    }
+
+    fn url(&self) -> Url {
+        Url::parse(&format!("http://{}/hook", self.address)).unwrap()
+    }
+
+    fn deliveries(&self) -> Vec<CapturedDelivery> {
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+const WEBHOOK_DEAD_LETTER_CONFIG: &str = r#"
+[settings.sinks.hook]
+type = "webhook"
+datasets = ["default"]
+destination = "env:HOOK_URL"
+webhook.signing_secret = "env:SIGNING_KEY"
+batch.max_records = 1
+"#;
+
+/// Regression 1: Discarding a Past Run and reusing the same `RunId` while a
+/// calling Run's `retry_past_runs_dead_letters` HTTP retry is in flight must
+/// neither delete Past Run 2's undelivered dead letter (on 200 OK) nor
+/// overwrite its stored `record` JSON / attempt count (on 422).
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[rstest::rstest]
+#[case::old_retry_succeeds_200(StatusCode::OK)]
+#[case::old_retry_rejected_422(StatusCode::UNPROCESSABLE_ENTITY)]
+fn past_run_dead_letter_retry_fences_discard_and_same_run_id_reuse(
+    #[case] old_retry_status: StatusCode,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(WEBHOOK_DEAD_LETTER_CONFIG);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let control = ConditionalHold::new(StatusCode::UNPROCESSABLE_ENTITY);
+        control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-1-reject");
+        let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_control = Arc::clone(&control);
+        let hook_url = receiver.url();
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            Clock::system(),
+            BlockingPolicy::Threads,
+            false,
+            vec![("HOOK_URL".into(), hook_url.as_str().into())],
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let control = Arc::clone(&h_control);
+                async move {
+                    let past_id = RunId::parse("past-dl-run").unwrap();
+                    let caller_id = RunId::parse("caller-dl-run").unwrap();
+
+                    let past1 = start_crawl_run(&context, past_id.as_str()).await;
+                    let (del_past1, daemon_past1) =
+                        deliver_for_run_with_policy(&context, &past1, BlockingPolicy::Threads)
+                            .await;
+                    del_past1.start().await.unwrap();
+                    commit_default_records(
+                        &past1,
+                        1,
+                        vec![json!({"owner": "past-1-DISCARDED", "seq": 1})],
+                    )
+                    .await;
+                    del_past1.finish(true).await;
+                    past1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    daemon_past1.wait().await;
+
+                    let past1_report = context.runs().report(past_id.clone()).await.unwrap();
+                    assert_eq!(past1_report.kind_parts["sinks"][0]["dead_letters"], json!(1));
+
+                    control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-2-reject");
+                    control.arm("past-1-DISCARDED", old_retry_status, "old-retry-reply");
+
+                    let caller = start_crawl_run(&context, caller_id.as_str()).await;
+                    let (del_caller, daemon_caller) =
+                        deliver_for_run_with_policy(&context, &caller, BlockingPolicy::Threads)
+                            .await;
+                    del_caller.start().await.unwrap();
+                    control.received.notified().await;
+
+                    pause.wait().await;
+
+                    let past2 = start_crawl_run(&context, past_id.as_str()).await;
+                    let past2_folder = past2.identity.folder().to_path_buf();
+                    let (del_past2, daemon_past2) =
+                        deliver_for_run_with_policy(&context, &past2, BlockingPolicy::Threads)
+                            .await;
+                    del_past2.start().await.unwrap();
+                    commit_default_records(
+                        &past2,
+                        1,
+                        vec![json!({"owner": "past-2-UNDELIVERED", "seq": 1})],
+                    )
+                    .await;
+                    del_past2.finish(true).await;
+                    past2.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    daemon_past2.wait().await;
+
+                    let before_dl = {
+                        let conn =
+                            rusqlite::Connection::open(past2_folder.join("run.sqlite")).unwrap();
+                        goodfetch_sink::dead_letters::list(&conn, "hook").unwrap()
+                    };
+                    assert_eq!(before_dl.len(), 1);
+                    let expected_reason = before_dl[0].reason.clone();
+
+                    control.set_default(StatusCode::OK, "caller-ok");
+                    control.disarm();
+                    control.release.notify_one();
+
+                    del_caller.finish(true).await;
+                    caller.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(caller_id).await.unwrap();
+                    daemon_caller.wait().await;
+
+                    let after_dl = {
+                        let conn =
+                            rusqlite::Connection::open(past2_folder.join("run.sqlite")).unwrap();
+                        goodfetch_sink::dead_letters::list(&conn, "hook").unwrap()
+                    };
+                    let after_report = context.runs().report(past_id).await.unwrap();
+
+                    Ok(json!({
+                        "after_dl_count": after_dl.len(),
+                        "after_dl_value": after_dl.first().map(|d| d.value.clone()),
+                        "after_dl_attempts": after_dl.first().map(|d| d.attempts),
+                        "reason_unchanged": after_dl.first().is_some_and(|d| d.reason == expected_reason),
+                        "after_report_dead_letters": after_report.kind_parts["sinks"][0]["dead_letters"],
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.discard",
+                        json!({"run_id": "past-dl-run"}),
+                    )
+                    .await;
+                    let discard_reply = sink_reply(&mut lines, 4).await;
+                    assert!(discard_reply.get("run_id").is_some());
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "after_dl_count": 1,
+                "after_dl_value": {"owner": "past-2-UNDELIVERED", "seq": 1},
+                "after_dl_attempts": 1,
+                "reason_unchanged": true,
+                "after_report_dead_letters": 1,
+            })
+        );
+    });
+}
+
+/// Regression 2: Reopening a Run in the same folder during Daemon backlog wait
+/// (via `run.retry_failed` or `run.stop` + `run.resume`, even with no Sinks
+/// configured in epoch 2) advances `run.live_epoch` and fences out stale
+/// epoch-1 backlog delivery and SQLite mutations.
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[rstest::rstest]
+#[case::retry_failed(false, true)]
+#[case::stop_and_resume(true, false)]
+fn daemon_backlog_fences_same_folder_reopen_during_wait(
+    #[case] end_stopped: bool,
+    #[case] retry_failed: bool,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-reopen-fence.sqlite");
+        let h_dest = dest.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (del1, daemon1) = deliver_for_run(&context, &run1).await;
+                    del1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1-epoch-1", "seq": 1}),
+                            json!({"owner": "run-1-epoch-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    del1.finish(true).await;
+                    let first_ending = if end_stopped {
+                        Ending::Stopped(StopReason::Pause)
+                    } else {
+                        Ending::Finished(Vec::new())
+                    };
+                    run1.end.end(first_ending).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+
+                    let resumed = context
+                        .runs()
+                        .resume(goodfetch_engine::runs::Resume {
+                            run_id: id.clone(),
+                            checkpoint: None,
+                            checkpoint_interval: None,
+                            timeout: None,
+                            settings: None,
+                            retry_failed,
+                            redeclared: true,
+                            detached: false,
+                            accept_plugin_change: Vec::new(),
+                            accepted_by: None,
+                        })
+                        .await
+                        .unwrap();
+                    let goodfetch_engine::runs::Resumed::New {
+                        run: run_reopened, ..
+                    } = resumed
+                    else {
+                        panic!("expected Resumed::New");
+                    };
+                    assert!(run_reopened.state.epoch() >= 2);
+                    commit_default_records(
+                        &run_reopened,
+                        3,
+                        vec![json!({"owner": "run-1-epoch-2-no-sink", "seq": 3})],
+                    )
+                    .await;
+                    run_reopened.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+                    let epoch_after_reopen_end: i64 = {
+                        let conn =
+                            rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                        conn.query_row("SELECT epoch FROM run", [], |row| row.get(0))
+                            .unwrap()
+                    };
+
+                    for _ in 0..5 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let epoch_after_stale_backlog: i64 = {
+                        let conn =
+                            rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                        conn.query_row("SELECT epoch FROM run", [], |row| row.get(0))
+                            .unwrap()
+                    };
+                    let (_, rows) = destination_records(&dest);
+                    let leaked_epoch2_rows: Vec<Value> = rows
+                        .iter()
+                        .filter(|r| r["owner"] == "run-1-epoch-2-no-sink")
+                        .cloned()
+                        .collect();
+                    Ok(json!({
+                        "epoch_after_reopen_end": epoch_after_reopen_end,
+                        "epoch_after_stale_backlog": epoch_after_stale_backlog,
+                        "leaked_epoch2_rows": leaked_epoch2_rows,
+                        "dotfiles": backlog_dotfiles_in(&run_folder),
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(outcome["leaked_epoch2_rows"], json!([]));
+        assert_eq!(
+            outcome["epoch_after_stale_backlog"],
+            outcome["epoch_after_reopen_end"]
+        );
+        assert_eq!(outcome["dotfiles"], json!([]));
+    });
+}
+
+/// Regression 3: SQLite-native backlog fencing creates zero `.sink-backlog-*`
+/// dotfiles in the Run folder at any point during backlog wait, checkpoint
+/// export, or multi-pass completion.
+///
+/// Covers: `story:6-292`
+#[test]
+fn daemon_backlog_checkpoint_and_multipass_leave_no_dotfiles() {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-no-dotfiles.sqlite");
+        let cp_path = env.folder().join("backlog-checkpoint.sqlite");
+        let h_dest = dest.clone();
+        let h_cp = cp_path.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let dest = h_dest.clone();
+                let cp_path = h_cp.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                            json!({"owner": "run-1", "seq": 3}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+
+                    let dotfiles_during_wait = backlog_dotfiles_in(&run_folder);
+                    let cp = context
+                        .runs()
+                        .checkpoint(id.clone(), Some(cp_path.clone()))
+                        .await
+                        .unwrap();
+                    assert!(cp.size > 0);
+                    let raw_cp = std::fs::read(&cp_path).unwrap();
+                    let leaked_in_bytes = raw_cp
+                        .windows(b".sink-backlog-".len())
+                        .any(|w| w == b".sink-backlog-");
+
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let (_, rows) = destination_records(&dest);
+                    let after = context.runs().report(id).await.unwrap();
+                    Ok(json!({
+                        "dotfiles_during_wait": dotfiles_during_wait,
+                        "dotfiles_after": backlog_dotfiles_in(&run_folder),
+                        "leaked_in_bytes": leaked_in_bytes,
+                        "rows": rows,
+                        "status": after.kind_parts["sinks"][0]["status"],
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "dotfiles_during_wait": [],
+                "dotfiles_after": [],
+                "leaked_in_bytes": false,
+                "rows": [
+                    {"owner": "run-1", "seq": 1},
+                    {"owner": "run-1", "seq": 2},
+                    {"owner": "run-1", "seq": 3},
+                ],
+                "status": "complete",
+            })
+        );
+    });
+}
+
+/// Regression 4: Once a calling Run is aborted (`end.is_decided()`),
+/// `Driver::retry_dead_letters_while` stops before sending any remaining
+/// past-Run dead-letter entries outbound and leaves the past Run untouched.
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[test]
+fn calling_run_abort_stops_further_outbound_past_run_dead_letter_retries() {
+    let env = TestEnv::new();
+    env.user_configuration(WEBHOOK_DEAD_LETTER_CONFIG);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let control = ConditionalHold::new(StatusCode::UNPROCESSABLE_ENTITY);
+        control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-victim-reject");
+        let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_control = Arc::clone(&control);
+        let hook_url = receiver.url();
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            Clock::system(),
+            BlockingPolicy::Threads,
+            false,
+            vec![("HOOK_URL".into(), hook_url.as_str().into())],
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let control = Arc::clone(&h_control);
+                async move {
+                    let past_id = RunId::parse("past-victim").unwrap();
+                    let caller_id = RunId::parse("caller-reuse").unwrap();
+
+                    let past = start_crawl_run(&context, past_id.as_str()).await;
+                    let past_folder = past.identity.folder().to_path_buf();
+                    let (del_past, daemon_past) =
+                        deliver_for_run_with_policy(&context, &past, BlockingPolicy::Threads).await;
+                    del_past.start().await.unwrap();
+                    commit_default_records(
+                        &past,
+                        1,
+                        vec![
+                            json!({"owner": "victim-rec-1", "seq": 1}),
+                            json!({"owner": "victim-rec-2", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    del_past.finish(true).await;
+                    past.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    daemon_past.wait().await;
+
+                    control.set_default(StatusCode::OK, "ok");
+                    control.arm("victim-rec-1", StatusCode::OK, "ok");
+
+                    let caller1 = start_crawl_run(&context, caller_id.as_str()).await;
+                    let (del_caller1, daemon_caller1) =
+                        deliver_for_run_with_policy(&context, &caller1, BlockingPolicy::Threads)
+                            .await;
+                    del_caller1.start().await.unwrap();
+                    control.received.notified().await;
+
+                    pause.ready.notify_one();
+                    while !caller1.end.is_decided() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+
+                    control.disarm();
+                    control.release.notify_one();
+
+                    pause.proceed.notified().await;
+                    del_caller1.finish(false).await;
+                    daemon_caller1.wait().await;
+
+                    let caller2 = start_crawl_run(&context, caller_id.as_str()).await;
+                    commit_default_records(
+                        &caller2,
+                        1,
+                        vec![json!({"owner": "caller-2", "seq": 1})],
+                    )
+                    .await;
+                    caller2.end.end(Ending::Finished(Vec::new())).await;
+
+                    let past_dl = {
+                        let conn =
+                            rusqlite::Connection::open(past_folder.join("run.sqlite")).unwrap();
+                        goodfetch_sink::dead_letters::list(&conn, "hook").unwrap()
+                    };
+                    let past_report = context.runs().report(past_id).await.unwrap();
+                    let caller2_report = context.runs().report(caller_id).await.unwrap();
+
+                    Ok(json!({
+                        "past_dl_count": past_dl.len(),
+                        "past_report_dead_letters": past_report.kind_parts["sinks"][0]["dead_letters"],
+                        "caller2_lifecycle": format!("{:?}", caller2_report.lifecycle),
+                        "caller2_sinks": caller2_report.kind_parts.get("sinks"),
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.abort",
+                        json!({"run_id": "caller-reuse"}),
+                    )
+                    .await;
+                    assert_eq!(sink_reply(&mut lines, 4).await["lifecycle"], "stopped");
+                    send_jsonrpc(
+                        &mut write,
+                        5,
+                        "run.discard",
+                        json!({"run_id": "caller-reuse"}),
+                    )
+                    .await;
+                    let _ = sink_reply(&mut lines, 5).await;
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        let victim2_calls = receiver
+            .deliveries()
+            .iter()
+            .filter(|d| String::from_utf8_lossy(&d.body).contains("victim-rec-2"))
+            .count();
+
+        assert_eq!(
+            outcome,
+            json!({
+                "past_dl_count": 2,
+                "past_report_dead_letters": 2,
+                "caller2_lifecycle": "Finished",
+                "caller2_sinks": Value::Null,
+            })
+        );
+        assert_eq!(
+            victim2_calls, 1,
+            "aborted Calling Run 1 must not send post-abort retry for victim-rec-2"
+        );
+    });
+}
+
+/// Regression 5: Transient `RunError::InUse` contention on the final backlog
+/// pass retries in place and persists `Complete` once `run.lock` clears, while
+/// `daemon.stop()` breaks out of the retry sleep promptly.
+///
+/// Covers: `story:6-292`
+#[rstest::rstest]
+#[case::recovers_after_release(false)]
+#[case::exits_promptly_on_daemon_stop(true)]
+fn daemon_backlog_retries_in_use_lock_contention_on_final_pass(#[case] stop_during_retry: bool) {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-in-use-retry.sqlite");
+        let h_dest = dest.clone();
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            clock,
+            BlockingPolicy::Inline,
+            true,
+            vec![
+                ("ORDERS".into(), dest.into_os_string()),
+                ("OPS".into(), ops.url().as_str().into()),
+            ],
+            move |_params, context| {
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+
+                    let lock_file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(run_folder.join("run.lock"))
+                        .unwrap();
+                    lock_file.try_lock().unwrap();
+
+                    // Advance past 1s backlog wake + all 5 `retried` sleeps in `Editing::lock`
+                    // so attempt 0 returns `RunError::InUse`.
+                    for _ in 0..6 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    if stop_during_retry {
+                        daemon1.token().cancel();
+                        for _ in 0..2 {
+                            tokio::task::yield_now().await;
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                        }
+                        daemon1.wait().await;
+                        drop(lock_file);
+                    } else {
+                        drop(lock_file);
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                        }
+                        daemon1.wait().await;
+                    }
+
+                    let (_, rows) = destination_records(&dest);
+                    let after = context.runs().report(id).await.unwrap();
+                    Ok(json!({
+                        "row_count": rows.len(),
+                        "status": after.kind_parts["sinks"][0]["status"],
+                        "dotfiles": backlog_dotfiles_in(&run_folder),
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(outcome["row_count"], json!(2));
+        assert_eq!(outcome["dotfiles"], json!([]));
+        if stop_during_retry {
+            assert_eq!(outcome["status"], json!("behind"));
+        } else {
+            assert_eq!(outcome["status"], json!("complete"));
+        }
+    });
+}
+
+/// Regression 6: Dropping `Delivery::finish(true)` mid-flight leaves zero
+/// orphaned dotfiles or dangling state, and `run.checkpoint` / `run.discard`
+/// both succeed cleanly afterwards.
+///
+/// Covers: `story:6-292`
+#[rstest::rstest]
+#[case::drop_on_first_spawn_step(false)]
+#[case::drop_after_two_polls(true)]
+fn cancelled_delivery_finish_leaves_no_orphaned_dotfiles(#[case] drop_after_two_polls: bool) {
+    let env = TestEnv::new();
+    env.user_configuration(BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-cancelled-finish.sqlite");
+        let cp_path = env.folder().join("cancelled-finish-cp.sqlite");
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_cp = cp_path.clone();
+
+        let outcome = run_finish_lifetime_engine(
+            &env,
+            clock,
+            (&ops, &spare),
+            dest,
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let cp_path = h_cp.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "orders".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+
+                    {
+                        let mut fut = std::pin::pin!(delivery1.finish(true));
+                        let max_polls = if drop_after_two_polls { 2 } else { 32 };
+                        for _ in 0..max_polls {
+                            if futures_util::poll!(&mut fut).is_ready() {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                            if !backlog_dotfiles_in(&run_folder).is_empty() {
+                                break;
+                            }
+                        }
+                    }
+
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let dotfiles = backlog_dotfiles_in(&run_folder);
+                    let cp = context.runs().checkpoint(id, Some(cp_path)).await.unwrap();
+                    pause.wait().await;
+
+                    Ok(json!({
+                        "dotfiles": dotfiles,
+                        "checkpoint_size_positive": cp.size > 0,
+                        "folder_exists_after_discard": run_folder.exists(),
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    pause.ready.notified().await;
+                    send_jsonrpc(
+                        &mut write,
+                        4,
+                        "run.discard",
+                        json!({"run_id": FINISH_LIFETIME_RUN_ID}),
+                    )
+                    .await;
+                    let discard_reply = sink_reply(&mut lines, 4).await;
+                    assert!(discard_reply.get("run_id").is_some());
+                    pause.proceed.notify_one();
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            json!({
+                "dotfiles": [],
+                "checkpoint_size_positive": true,
+                "folder_exists_after_discard": false,
+            })
+        );
+    });
+}
+
+const MULTI_SINK_REPLACE_BACKLOG_CONFIG: &str = r#"
+[settings.sinks.alpha]
+type = "sqlite"
+datasets = ["default"]
+destination = "env:ORDERS"
+target = "alpha_target"
+mode = "replace"
+key = ["seq"]
+rate.per_second = 1
+rate.burst = 1
+batch.max_records = 1
+
+[settings.sinks.beta]
+type = "sqlite"
+datasets = ["default"]
+destination = "env:ORDERS"
+target = "beta_target"
+mode = "append"
+rate.per_second = 1
+rate.burst = 1
+batch.max_records = 1
+"#;
+
+/// Sibling Sinks of one Run (`replace` + `append`, with no Notification
+/// channels subscribed) serialize post-Run `persist_backlog_pass` edits via
+/// `ended_edit`, complete across multiple passes, swap `replace` once on the
+/// final pass, and leave zero dotfiles.
+///
+/// Covers: `story:6-292`
+#[test]
+fn daemon_backlog_multipass_replace_and_append_sinks_serialize_ended_edits() {
+    let env = TestEnv::new();
+    env.user_configuration(MULTI_SINK_REPLACE_BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(env.start_time());
+        let dest = env.folder().join("backlog-multi-replace.sqlite");
+        let h_dest = dest.clone();
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            clock,
+            BlockingPolicy::Inline,
+            true,
+            vec![("ORDERS".into(), dest.into_os_string())],
+            move |_params, context| {
+                let dest = h_dest.clone();
+                async move {
+                    let id = RunId::parse(FINISH_LIFETIME_RUN_ID).unwrap();
+                    let run1 = start_crawl_run(&context, FINISH_LIFETIME_RUN_ID).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (delivery1, daemon1) = deliver_for_run(&context, &run1).await;
+                    delivery1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "run-1", "seq": 1}),
+                            json!({"owner": "run-1", "seq": 2}),
+                            json!({"owner": "run-1", "seq": 3}),
+                            json!({"owner": "run-1", "seq": 4}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![
+                            (
+                                "alpha".to_owned(),
+                                goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                            ),
+                            (
+                                "beta".to_owned(),
+                                goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                            ),
+                        ]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    delivery1.finish(true).await;
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+
+                    assert_eq!(table_records(&dest, "alpha_target"), Vec::<Value>::new());
+                    assert_eq!(table_records(&dest, "beta_target").len(), 1);
+                    assert_eq!(backlog_dotfiles_in(&run_folder), Vec::<String>::new());
+
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    daemon1.wait().await;
+
+                    let report = context.runs().report(id).await.unwrap();
+                    Ok(json!({
+                        "alpha_target": table_records(&dest, "alpha_target"),
+                        "beta_target": table_records(&dest, "beta_target"),
+                        "alpha_status": report.kind_parts["sinks"][0]["status"],
+                        "beta_status": report.kind_parts["sinks"][1]["status"],
+                        "dotfiles": backlog_dotfiles_in(&run_folder),
+                    }))
+                }
+            },
+            |connection| {
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        let expected_rows = json!([
+            {"owner": "run-1", "seq": 1},
+            {"owner": "run-1", "seq": 2},
+            {"owner": "run-1", "seq": 3},
+            {"owner": "run-1", "seq": 4},
+        ]);
+        assert_eq!(
+            outcome,
+            json!({
+                "alpha_target": expected_rows,
+                "beta_target": expected_rows,
+                "alpha_status": "complete",
+                "beta_status": "complete",
+                "dotfiles": [],
             })
         );
     });

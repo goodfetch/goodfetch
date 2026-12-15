@@ -6315,6 +6315,7 @@ impl Registry {
             clean_up_published_at,
             fixed_settings: FixedSettings::of(start.settings.as_ref(), &self.setup.masks).kept(),
             setting_digests: ChangeableSettings::of(start.settings.as_ref()).kept(),
+            instance_id: [0; 16],
         }
     }
 

@@ -3,14 +3,13 @@
 //! and `backfill`) against past Runs and Sinks configured later.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::run_row;
-use goodfetch_engine::runs::{RunError, RunReader};
+use goodfetch_engine::runs::{RunError, RunFileOpener, RunReader};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CallContext, CallError, named};
@@ -47,19 +46,68 @@ pub(super) struct PassOutput {
     pub(super) acknowledged: BTreeMap<String, u64>,
 }
 
+/// Fence verified inside [`conclude`]'s blocking closure immediately before
+/// calling `Driver::finish()` (e.g., `WriteMode::Replace` staging swap).
+pub(super) enum FinishFence {
+    /// Live Run: abort finish if the Run's end was decided.
+    Live(Arc<super::notify::Activation>),
+    /// Post-Run Daemon backlog: open a fresh read-only connection right before
+    /// `Driver::finish()`, verify `(instance_id, live_epoch, Finished)` and
+    /// `!owner.is_cancelled()`, then drop the connection before running
+    /// destination I/O so WAL truncation is never blocked.
+    Backlog {
+        opener: RunFileOpener,
+        expected: run_row::RunInstance,
+        owner: Arc<TaskOwner>,
+    },
+    /// Explicit operator RPC (`sink.deliver`): no automatic live/backlog fence.
+    None,
+}
+
+impl FinishFence {
+    fn allows(&self) -> bool {
+        match self {
+            Self::Live(activation) => activation.ensure_live().is_ok(),
+            Self::Backlog {
+                opener,
+                expected,
+                owner,
+            } => {
+                if owner.is_cancelled() {
+                    return false;
+                }
+                match opener.open() {
+                    Ok(Some(conn)) => backlog_fence_matches(&conn, *expected).unwrap_or(false),
+                    Ok(None) | Err(_) => false,
+                }
+            }
+            Self::None => true,
+        }
+    }
+}
+
 /// Called after releasing the Run reader, while still owning the delivery
-/// turn. A superseded copy must stop without publishing any state.
+/// turn. A superseded or fenced-out copy stops without publishing any state.
 pub(super) async fn conclude(
     driver: &Arc<Mutex<Driver<BuiltInSink>>>,
     sink_name: &str,
     status: Status,
     finished: bool,
     owner: &TaskStarter,
+    fence: FinishFence,
 ) -> Option<PassOutput> {
     let status = if finished && matches!(status, Status::Complete | Status::CompleteWithRejections)
     {
         let driver = Arc::clone(driver);
-        owner.blocking(move || driver.lock().finish()).await
+        owner
+            .blocking(move || {
+                // Verify the fence (and drop any read connection) before destination I/O / swap.
+                if !fence.allows() {
+                    return None;
+                }
+                Some(driver.lock().finish())
+            })
+            .await?
     } else {
         status
     };
@@ -107,64 +155,33 @@ pub(super) async fn conclude(
     })
 }
 
-/// Per-Run-instance marker file inside the originating Run's folder
-/// (`.sink-backlog-<32-hex>`), created on the live Run's writer actor while it
-/// holds `run.lock` and removed automatically by `run.discard`. Verifying its
-/// presence inside reads and `Runs::update_ended_if` proves the folder still
-/// holds the originating Run instance even if a replacement Run reuses the same
-/// `RunId`, epoch, clock tick, and Sink name.
-#[derive(Clone, Debug)]
-struct BacklogMarker {
-    path: PathBuf,
+/// Maximum retries of `Runs::update_ended_if` on transient `RunError::InUse`
+/// contention after the initial attempt (each attempt also retries `run.lock`
+/// internally for `run_lock_retry_total`, 1 s at catalog defaults).
+const PERSIST_IN_USE_RETRIES: u32 = 8;
+const PERSIST_IN_USE_BASE: Duration = Duration::from_millis(250);
+const PERSIST_IN_USE_CAP: Duration = Duration::from_secs(5);
+
+fn persist_in_use_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5);
+    let factor = 1_u32 << shift;
+    PERSIST_IN_USE_BASE
+        .saturating_mul(factor)
+        .min(PERSIST_IN_USE_CAP)
 }
 
-impl BacklogMarker {
-    fn for_run(folder: &Path, nonce: [u8; 16]) -> Self {
-        let mut hex = String::with_capacity(32);
-        for byte in nonce {
-            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-        }
-        Self {
-            path: folder.join(format!(".sink-backlog-{hex}")),
-        }
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs on RunState::write while the live Run holds run.lock, outside per-unit Shared paths"
-    )]
-    fn create_sync(&self) -> std::io::Result<()> {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.path)?;
-        Ok(())
-    }
-
-    fn exists(&self) -> bool {
-        self.path.try_exists().unwrap_or(false)
-    }
-
-    async fn exists_blocking(&self, owner: &TaskStarter) -> bool {
-        let marker = self.clone();
-        owner.blocking(move || marker.exists()).await
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs under TaskOwner::blocking when a post-Run Daemon backlog task exits, outside per-unit Shared paths"
-    )]
-    fn remove_sync(&self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-
-    async fn remove(&self, owner: &TaskStarter) {
-        let marker = self.clone();
-        owner.blocking(move || marker.remove_sync()).await;
-    }
+/// Whether `connection` still holds the originating finished Run instance at
+/// the same `live_epoch` (rejecting discarded+reused Runs and same-folder
+/// reopens via `run.resume` / `run.retry_failed`).
+fn backlog_fence_matches(
+    connection: &Connection,
+    expected: run_row::RunInstance,
+) -> rusqlite::Result<bool> {
+    Ok(run_row::instance(connection)? == Some(expected)
+        && run_row::lifecycle(connection)? == Lifecycle::Finished)
 }
 
-/// Captures a live [`RunReader`] and creates a per-Run-instance backlog marker
+/// Captures a live [`RunReader`] and the Run's immutable [`run_row::RunInstance`]
 /// while the Run is still live, then spawns a task on `engine_owner` (the
 /// Daemon's task owner, which outlives the Run) to keep retrying a behind
 /// Sink's backlog after its Run finishes (ADR 0026).
@@ -180,51 +197,30 @@ pub(super) async fn spawn_backlog(
     let Ok(run_reader) = sink.runs.reader(run_id).await else {
         return;
     };
-    if sink.notifier.activation.ensure_live().is_err() {
+    let Ok(Some(expected)) = sink.state.read(run_row::instance).await else {
         return;
-    }
-    let nonce = sink.notifier.activation.backlog_nonce().await;
-    let marker = BacklogMarker::for_run(sink.identity.folder(), nonce);
-    let activation = Arc::clone(&sink.notifier.activation);
-    let marker_for_create = marker.clone();
-    let created = sink
-        .state
-        .write(move |_connection| {
-            if activation.ensure_live().is_err() {
-                return Ok(false);
-            }
-            if let Err(error) = marker_for_create.create_sync() {
-                tracing::warn!(%error, "could not create Daemon backlog ownership marker");
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .await;
-    if !matches!(created, Ok(true)) {
-        return;
-    }
-    if sink.notifier.activation.ensure_live().is_err() {
-        marker.remove(sink.identity.owner()).await;
+    };
+    if expected.live_epoch != sink.state.epoch() || sink.notifier.activation.ensure_live().is_err()
+    {
         return;
     }
     let owner = Arc::clone(engine_owner);
     engine_owner.spawn(async move {
-        deliver_backlog(sink, owner, initial_wait, run_reader, marker).await;
+        deliver_backlog(sink, owner, initial_wait, run_reader, expected).await;
     });
 }
 
 /// Retries `sink`'s backlog against the originating ended Run's file until
 /// every Record lands, the Sink pauses/fails/is superseded, the Run is
-/// discarded or replaced, or the Daemon shuts down.
+/// discarded, replaced, or reopened, or the Daemon shuts down.
 async fn deliver_backlog(
     sink: Arc<Sink>,
     engine_owner: Arc<TaskOwner>,
     mut wait: Duration,
     mut run_reader: RunReader,
-    marker: BacklogMarker,
+    expected: run_row::RunInstance,
 ) {
     let Some(Ok(driver)) = sink.driver.get().cloned() else {
-        marker.remove(&engine_owner).await;
         return;
     };
     let clock = sink.identity.clock();
@@ -250,42 +246,80 @@ async fn deliver_backlog(
             break;
         }
         let driver_for_read = Arc::clone(&driver);
-        let marker_for_read = marker.clone();
+        let owner_for_read = Arc::clone(&engine_owner);
         let delivered = run_reader
             .read(move |run_file| {
-                if !marker_for_read.exists() || run_row::lifecycle(run_file)? != Lifecycle::Finished
-                {
+                if owner_for_read.is_cancelled() || !backlog_fence_matches(run_file, expected)? {
                     return Ok(None);
                 }
                 driver_for_read
                     .lock()
-                    .deliver_pass(run_file, true)
-                    .map(Some)
+                    .deliver_pass_while(run_file, true, || {
+                        !owner_for_read.is_cancelled()
+                            && backlog_fence_matches(run_file, expected).unwrap_or(false)
+                    })
             })
             .await;
         let Ok(Some(status)) = delivered else {
             break;
         };
-        if !marker.exists_blocking(&engine_owner).await {
-            break;
-        }
-        let Some(output) = conclude(&driver, &sink.name, status, true, &engine_owner).await else {
+        let fence = FinishFence::Backlog {
+            opener: run_reader.opener(),
+            expected,
+            owner: Arc::clone(&engine_owner),
+        };
+        let Some(output) = conclude(&driver, &sink.name, status, true, &engine_owner, fence).await
+        else {
             break;
         };
-        match persist_backlog_pass(&sink, &marker, &masks, output).await {
+        match persist_backlog_pass(
+            &sink,
+            expected,
+            &mut run_reader,
+            &engine_owner,
+            &masks,
+            output,
+        )
+        .await
+        {
             Some(Next::Retry(after)) => wait = after,
             Some(Next::Wait | Next::Stop) | None => break,
         }
     }
-    marker.remove(&engine_owner).await;
+}
+
+fn write_backlog_state(
+    connection: &Connection,
+    sink_name: &str,
+    masks: &goodfetch_engine::mask::Masks,
+    rejected: &[DeadLetter],
+    notifications: &[SinkNotification],
+    acknowledged: &BTreeMap<String, u64>,
+    state_row: &SinkStateRow,
+) -> rusqlite::Result<()> {
+    for entry in rejected {
+        dead_letters::record(connection, entry, masks)?;
+    }
+    for notification in notifications {
+        let _ = report::record_notification(connection, notification, masks)?;
+    }
+    for (dataset, number) in acknowledged {
+        goodfetch_dataset::acknowledge_sink(connection, dataset, sink_name, *number)?;
+    }
+    report::record_state(connection, state_row)?;
+    report::refresh_stored_report(connection)
 }
 
 /// Persists one Daemon backlog delivery pass into the originating ended Run's
-/// file under `Runs::update_ended_if`. Returns `None` when the originating Run
-/// is gone, replaced, or no longer `Finished`.
+/// file under `Runs::update_ended_if`, retrying transient `RunError::InUse`
+/// contention in place without dropping `PassOutput`. Returns `None` when the
+/// originating Run is gone, replaced, reopened, or no longer `Finished`, or
+/// when the Daemon shuts down.
 async fn persist_backlog_pass(
     sink: &Sink,
-    marker: &BacklogMarker,
+    expected: run_row::RunInstance,
+    run_reader: &mut RunReader,
+    engine_owner: &TaskOwner,
     masks: &goodfetch_engine::mask::Masks,
     output: PassOutput,
 ) -> Option<Next> {
@@ -299,58 +333,87 @@ async fn persist_backlog_pass(
     } = output;
     let run_id = sink.identity.id().clone();
     let sink_name = sink.name.clone();
-    let sink_name_for_write = sink_name.clone();
-    let masks_for_write = masks.clone();
-    let marker_for_check = marker.clone();
-    // Share the ended writer only for bookkeeping, never for a send.
-    let _edit = match sink.notifier.reader.get() {
-        Some(reader) => Some(reader.lock().await),
-        None => None,
-    };
-    match sink
-        .runs
-        .update_ended_if(
-            run_id.clone(),
-            move |connection| {
-                Ok(marker_for_check.exists()
-                    && run_row::lifecycle(connection)? == Lifecycle::Finished)
-            },
-            move |connection| {
-                for entry in &rejected {
-                    dead_letters::record(connection, entry, &masks_for_write)?;
-                }
-                for notification in &notifications {
-                    let _ =
-                        report::record_notification(connection, notification, &masks_for_write)?;
-                }
-                for (dataset, number) in &acknowledged {
-                    goodfetch_dataset::acknowledge_sink(
-                        connection,
-                        dataset,
-                        &sink_name_for_write,
-                        *number,
-                    )?;
-                }
-                report::record_state(connection, &state_row)?;
-                report::refresh_stored_report(connection)
-            },
-        )
-        .await
-    {
-        Ok(Some(())) => Some(next),
-        Ok(None) | Err(RunError::NotFound(_) | RunError::Live(_) | RunError::Discarding { .. }) => {
-            None
+    let clock = sink.identity.clock();
+
+    for attempt in 0..=PERSIST_IN_USE_RETRIES {
+        if engine_owner.is_cancelled() {
+            return None;
         }
-        Err(error) => {
-            tracing::warn!(
-                sink = %sink_name,
-                %run_id,
-                %error,
-                "Daemon backlog delivery could not persist updated Sink state"
-            );
-            Some(next)
+        let sink_name_for_write = sink_name.clone();
+        let masks_for_write = masks.clone();
+        let rejected_for_write = rejected.clone();
+        let notifications_for_write = notifications.clone();
+        let state_row_for_write = state_row.clone();
+        let acknowledged_for_write = acknowledged.clone();
+
+        // Share the ended writer only for bookkeeping, never for a send, in
+        // strict lock order `ended_edit < notifier.reader < run.lock`.
+        let result = {
+            let _sink_edit = sink.ended_edit.lock().await;
+            let _notifier_edit = match sink.notifier.reader.get() {
+                Some(reader) => Some(reader.lock().await),
+                None => None,
+            };
+            sink.runs
+                .update_ended_if(
+                    run_id.clone(),
+                    move |connection| backlog_fence_matches(connection, expected),
+                    move |connection| {
+                        write_backlog_state(
+                            connection,
+                            &sink_name_for_write,
+                            &masks_for_write,
+                            &rejected_for_write,
+                            &notifications_for_write,
+                            &acknowledged_for_write,
+                            &state_row_for_write,
+                        )
+                    },
+                )
+                .await
+        };
+
+        match result {
+            Ok(Some(())) => return Some(next),
+            Ok(None)
+            | Err(RunError::NotFound(_) | RunError::Live(_) | RunError::Discarding { .. }) => {
+                return None;
+            }
+            Err(RunError::InUse { .. }) => {
+                let still_ours = run_reader
+                    .read(move |connection| backlog_fence_matches(connection, expected))
+                    .await;
+                if !matches!(still_ours, Ok(true)) {
+                    return None;
+                }
+                if attempt == PERSIST_IN_USE_RETRIES {
+                    tracing::warn!(
+                        sink = %sink_name,
+                        %run_id,
+                        retries = PERSIST_IN_USE_RETRIES,
+                        "Daemon backlog delivery could not persist updated Sink state after lock retries"
+                    );
+                    return Some(next);
+                }
+                let delay = persist_in_use_delay(attempt);
+                tokio::select! {
+                    biased;
+                    () = engine_owner.cancelled() => return None,
+                    () = clock.sleep(delay) => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    sink = %sink_name,
+                    %run_id,
+                    %error,
+                    "Daemon backlog delivery could not persist updated Sink state"
+                );
+                return Some(next);
+            }
         }
     }
+    Some(next)
 }
 
 /// What one `sink.deliver` execution against a read connection produced,
@@ -543,6 +606,7 @@ pub(super) async fn deliver_op(
         status,
         should_finish,
         context.engine().owner(),
+        FinishFence::None,
     )
     .await;
     scope_owner.stop().await;

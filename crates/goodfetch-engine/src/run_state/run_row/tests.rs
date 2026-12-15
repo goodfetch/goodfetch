@@ -6,7 +6,7 @@
 use goodfetch_protocol::run::{Lifecycle, RunKind};
 use rusqlite::Connection;
 
-use super::{clean_up_digest, epoch, is_of_kind, lifecycle};
+use super::{RunInstance, clean_up_digest, epoch, instance, is_of_kind, lifecycle};
 use crate::run_state::SCHEMA;
 
 /// A run file's tables, holding the Run's row as `values` gives it.
@@ -66,4 +66,45 @@ fn a_run_that_holds_to_no_clean_up_rules_reads_no_digest() {
     let file = run_file("('r', 'collie', 'collie', 'os_user', 1, '{}', 'running', 't', NULL)");
 
     assert_eq!(clean_up_digest(&file).unwrap(), None);
+}
+
+#[test]
+fn run_instance_reads_sixteen_byte_id_and_live_epoch_and_rejects_missing_or_short_ids() {
+    let empty = Connection::open_in_memory().unwrap();
+    for statement in SCHEMA {
+        empty.execute(statement, []).unwrap();
+    }
+    assert_eq!(instance(&empty).unwrap(), None);
+
+    let without_id =
+        run_file("('r', 'crawl', 'foxhound', 'os_user', 1, '{}', 'finished', 't', NULL)");
+    assert_eq!(instance(&without_id).unwrap(), None);
+
+    let expected = [0x11_u8; 16];
+    without_id
+        .execute(
+            "UPDATE run SET instance_id = ?1, live_epoch = ?2",
+            rusqlite::params![expected.as_slice(), 4_i64],
+        )
+        .unwrap();
+    assert_eq!(
+        instance(&without_id).unwrap(),
+        Some(RunInstance {
+            instance_id: expected,
+            live_epoch: 4,
+        })
+    );
+
+    without_id
+        .execute("UPDATE run SET instance_id = ?1", [&[0xaa_u8; 8][..]])
+        .unwrap();
+    assert_eq!(instance(&without_id).unwrap(), None);
+
+    without_id
+        .execute(
+            "UPDATE run SET instance_id = ?1, live_epoch = -1",
+            [expected.as_slice()],
+        )
+        .unwrap();
+    assert!(instance(&without_id).is_err());
 }

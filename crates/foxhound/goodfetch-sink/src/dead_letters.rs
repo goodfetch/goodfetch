@@ -118,6 +118,43 @@ pub fn record(connection: &Connection, entry: &DeadLetter, masks: &Masks) -> rus
     Ok(())
 }
 
+/// Updates an existing dead letter after a retry was rejected again, without
+/// modifying its stored `record` JSON and without inserting a row if it was
+/// removed or modified concurrently.
+///
+/// # Errors
+///
+/// SQLite's, when the update fails.
+pub fn update_retried(
+    connection: &Connection,
+    entry: &DeadLetter,
+    expected_attempts: u64,
+    masks: &Masks,
+) -> rusqlite::Result<bool> {
+    if !has_table(connection)? {
+        return Ok(false);
+    }
+    let reason = masks.apply(&entry.reason, Scope::Kept);
+    let changed = connection
+        .prepare_cached(
+            "UPDATE sink_dead_letters
+             SET run_epoch = ?3,
+                 reason = ?4,
+                 attempts = attempts + 1
+             WHERE sink = ?1
+               AND delivery_id = ?2
+               AND attempts = ?5",
+        )?
+        .execute((
+            entry.sink.as_str(),
+            entry.delivery_id.as_str(),
+            integer(entry.run.run_epoch),
+            reason.as_ref(),
+            integer(expected_attempts),
+        ))?;
+    Ok(changed > 0)
+}
+
 /// Every dead letter stored for `sink` in `connection`, in Dataset and
 /// Record number order. Answers empty when the table does not exist.
 ///

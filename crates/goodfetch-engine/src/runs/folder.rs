@@ -48,23 +48,26 @@ pub(super) struct RunRow {
     /// The digests of the settings it runs with past those, as
     /// [`ChangeableSettings::kept`] writes them.
     pub(super) setting_digests: String,
+    /// Immutable 128-bit per-Run-instance identifier drawn on start.
+    pub(super) instance_id: [u8; 16],
 }
 
 impl RunRow {
     pub(super) fn insert(&self, connection: &Connection) -> rusqlite::Result<()> {
+        let epoch = i64::try_from(self.epoch).unwrap_or(i64::MAX);
         connection
             .prepare_cached(
                 "INSERT INTO run (run_id, kind, needs, caller, epoch, inputs, lifecycle, started_at, \
                  policy_version, weakened, binding, clean_up_digest, clean_up_published_at, \
-                 fixed_settings, setting_digests) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 fixed_settings, setting_digests, instance_id, live_epoch) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?
-            .execute((
+            .execute(rusqlite::params![
                 self.run_id.as_str(),
                 self.kind.as_str(),
                 text(&self.needs),
                 CALLER,
-                i64::try_from(self.epoch).unwrap_or(i64::MAX),
+                epoch,
                 &self.inputs,
                 Lifecycle::Running.as_str(),
                 StoredTime(self.started_at),
@@ -76,7 +79,9 @@ impl RunRow {
                 self.clean_up_published_at.map(StoredTime),
                 &self.fixed_settings,
                 &self.setting_digests,
-            ))?;
+                self.instance_id.as_slice(),
+                epoch,
+            ])?;
         Ok(())
     }
 }

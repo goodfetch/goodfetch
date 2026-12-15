@@ -93,16 +93,6 @@ impl Activation {
     fn owner(&self) -> Option<SinkOwner> {
         self.owner.get().copied().flatten()
     }
-
-    /// Draws a 128-bit per-Run nonce from this Run's entropy stream (ADR 0059)
-    /// to bind a post-Run Daemon backlog task to this Run instance.
-    pub(super) async fn backlog_nonce(&self) -> [u8; 16] {
-        let mut stream = self.entropy.fork().await;
-        let mut nonce = [0; 16];
-        nonce[..8].copy_from_slice(&stream.next_u64().to_le_bytes());
-        nonce[8..].copy_from_slice(&stream.next_u64().to_le_bytes());
-        nonce
-    }
 }
 
 /// Self-contained asynchronous Sink Notification dispatcher owned by a Sink.

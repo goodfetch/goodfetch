@@ -36,7 +36,7 @@ async fn last_pass(
 ) -> Option<PassOutput> {
     let run = Connection::open_in_memory().unwrap();
     let status = driver.lock().deliver_pass(&run, true).unwrap();
-    conclude(driver, "mine", status, true, owner).await
+    conclude(driver, "mine", status, true, owner, FinishFence::None).await
 }
 
 #[tokio::test(start_paused = true)]

@@ -40,7 +40,7 @@ use goodfetch_protocol::foxhound::sink::{
     CRAWL_MIN_SINK_GUARANTEE, CRAWL_ON_SINK_FAILURE, DeliveredAs, OnSinkFailure, SINK_DELIVER,
     SINK_LIST, SINK_PROBE, SINKS, SinkSettings, SinkType,
 };
-use goodfetch_protocol::run::{Lifecycle, Presence, RunKind, RunListParams};
+use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunKind, RunListParams};
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_SINK_WRITE,
 };
@@ -178,6 +178,7 @@ impl Sinks {
         );
         let notification_rate_limit = NotificationRateLimit::shared(notification_turns, settings);
         let notification_reader = Arc::new(OnceCell::new());
+        let ended_edit = Arc::new(AsyncMutex::new(()));
         let notifications = Arc::new(notify::Activation::new(run, configured_channels(settings)));
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
@@ -222,6 +223,7 @@ impl Sinks {
                     runs: runs.clone(),
                     driver: OnceCell::new(),
                     delivering: AsyncMutex::new(()),
+                    ended_edit: Arc::clone(&ended_edit),
                     retried_dead_letters: OnceCell::new(),
                     last_persisted: Mutex::new(None),
                     last_acknowledged: Mutex::new(BTreeMap::new()),
@@ -536,6 +538,11 @@ struct Sink {
     /// `state`) so `Delivery::finish` never overtakes an in-flight pass
     /// before `RunEnd::end` closes the run-state writer.
     delivering: AsyncMutex<()>,
+    /// Shared across all Sinks of one Run to serialize post-Run ended
+    /// bookkeeping (`persist_backlog_pass`) in strict lock order
+    /// `ended_edit < notifier.reader < run.lock`, avoiding `run.lock`
+    /// contention among sibling Sinks even without Notification channels.
+    ended_edit: Arc<AsyncMutex<()>>,
     /// Set once dead letters from this Run and earlier ended Runs have
     /// been retried.
     retried_dead_letters: OnceCell<()>,
@@ -845,8 +852,7 @@ impl Sink {
                 }
                 driver_for_read
                     .lock()
-                    .deliver_pass(run_file, finished)
-                    .map(Some)
+                    .deliver_pass_while(run_file, finished, || activation.ensure_live().is_ok())
             })
             .await;
         match delivered {
@@ -857,9 +863,16 @@ impl Sink {
                 // Release the reader but keep the delivery turn through
                 // finish and persistence. Otherwise a later pass could
                 // publish its status before this one saves its outcome.
-                let Some(output) =
-                    deliver::conclude(driver, &self.name, status, finished, self.identity.owner())
-                        .await
+                let fence = deliver::FinishFence::Live(Arc::clone(&self.notifier.activation));
+                let Some(output) = deliver::conclude(
+                    driver,
+                    &self.name,
+                    status,
+                    finished,
+                    self.identity.owner(),
+                    fence,
+                )
+                .await
                 else {
                     return (Next::Stop, None, None);
                 };
@@ -998,16 +1011,15 @@ impl Sink {
         let sink_name = self.name.clone();
         let driver = Arc::clone(driver);
         let activation = Arc::clone(&self.notifier.activation);
-        let outcome = self
+        let retried = self
             .state
             .read(move |run_file| {
-                if activation.ensure_live().is_err() {
-                    return Ok(None);
-                }
-                retry_in(run_file, &sink_name, &driver)
+                retry_in_while(run_file, &sink_name, &driver, || {
+                    activation.ensure_live().is_ok()
+                })
             })
             .await;
-        let Ok(Some(outcome)) = outcome else {
+        let Ok(Some((snapshot, outcome))) = retried else {
             return;
         };
         if (outcome.delivered.is_empty() && outcome.still_rejected.is_empty())
@@ -1017,9 +1029,15 @@ impl Sink {
         }
         let sink_name = self.name.clone();
         let masks = masks.clone();
+        let activation = Arc::clone(&self.notifier.activation);
         if let Err(error) = self
             .state
-            .write(move |connection| apply_retry_outcome(connection, &sink_name, &outcome, &masks))
+            .write(move |connection| {
+                if activation.ensure_live().is_err() {
+                    return Ok(());
+                }
+                apply_retry_outcome(connection, &sink_name, &snapshot, &outcome, &masks)
+            })
             .await
         {
             tracing::warn!(sink = %self.name, %error, "dead-letter retry results could not be saved");
@@ -1048,75 +1066,98 @@ impl Sink {
             {
                 continue;
             }
-            let Ok(mut reader) = self.runs.reader(row.run_id.clone()).await else {
-                continue;
-            };
-            if self.notifier.activation.ensure_live().is_err() {
-                return;
-            }
-            let sink_name = self.name.clone();
-            let driver = Arc::clone(driver);
-            let activation = Arc::clone(&self.notifier.activation);
-            let outcome = reader
-                .read(move |run_file| {
-                    if activation.ensure_live().is_err()
-                        || run_row::lifecycle(run_file)? == Lifecycle::Running
-                        || !run_row::is_of_kind(run_file, RunKind::Crawl)?
-                    {
-                        return Ok(None);
-                    }
-                    retry_in(run_file, &sink_name, &driver)
-                })
+            self.retry_past_run_dead_letters(row.run_id, driver, masks)
                 .await;
-            let Ok(Some(outcome)) = outcome else {
-                continue;
-            };
-            if outcome.delivered.is_empty() && outcome.still_rejected.is_empty() {
-                continue;
-            }
-            if self.notifier.activation.ensure_live().is_err() {
-                return;
-            }
-            let targeted_ids: BTreeSet<String> = outcome
-                .delivered
-                .iter()
-                .map(|id| id.as_str().to_owned())
-                .chain(
-                    outcome
-                        .still_rejected
-                        .iter()
-                        .map(|entry| entry.delivery_id.as_str().to_owned()),
-                )
-                .collect();
-            let sink_name_for_check = self.name.clone();
-            let sink_name = self.name.clone();
-            let masks = masks.clone();
-            let activation = Arc::clone(&self.notifier.activation);
-            if let Err(error) = self
-                .runs
-                .update_ended_if(
-                    row.run_id.clone(),
-                    move |connection| {
-                        if activation.ensure_live().is_err()
-                            || run_row::lifecycle(connection)? == Lifecycle::Running
-                            || !run_row::is_of_kind(connection, RunKind::Crawl)?
-                        {
-                            return Ok(false);
-                        }
-                        let current = dead_letters::list(connection, &sink_name_for_check)?;
-                        Ok(current
-                            .iter()
-                            .any(|entry| targeted_ids.contains(entry.delivery_id.as_str())))
-                    },
-                    move |connection| {
-                        apply_retry_outcome(connection, &sink_name, &outcome, &masks)?;
-                        report::refresh_stored_report(connection)
-                    },
-                )
-                .await
-            {
-                tracing::warn!(sink = %self.name, run_id = %row.run_id, %error, "earlier Run's dead letters could not be updated");
-            }
+        }
+    }
+
+    async fn retry_past_run_dead_letters(
+        &self,
+        past_run_id: RunId,
+        driver: &Arc<Mutex<Driver<BuiltInSink>>>,
+        masks: &Masks,
+    ) {
+        let Ok(mut reader) = self.runs.reader(past_run_id.clone()).await else {
+            return;
+        };
+        if self.notifier.activation.ensure_live().is_err() {
+            return;
+        }
+        let sink_name = self.name.clone();
+        let driver = Arc::clone(driver);
+        let activation = Arc::clone(&self.notifier.activation);
+        let retried = reader
+            .read(move |run_file| {
+                if activation.ensure_live().is_err()
+                    || run_row::lifecycle(run_file)? == Lifecycle::Running
+                    || !run_row::is_of_kind(run_file, RunKind::Crawl)?
+                {
+                    return Ok(None);
+                }
+                let Some(past_instance) = run_row::instance(run_file)? else {
+                    return Ok(None);
+                };
+                let Some((snapshot, outcome)) =
+                    retry_in_while(run_file, &sink_name, &driver, || {
+                        activation.ensure_live().is_ok()
+                    })?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((past_instance, snapshot, outcome)))
+            })
+            .await;
+        let Ok(Some((past_instance, snapshot, outcome))) = retried else {
+            return;
+        };
+        if (outcome.delivered.is_empty() && outcome.still_rejected.is_empty())
+            || self.notifier.activation.ensure_live().is_err()
+        {
+            return;
+        }
+        let targeted_snapshot: BTreeMap<String, dead_letters::DeadLetter> = outcome
+            .delivered
+            .iter()
+            .map(crate::contract::DeliveryId::as_str)
+            .chain(
+                outcome
+                    .still_rejected
+                    .iter()
+                    .map(|entry| entry.delivery_id.as_str()),
+            )
+            .filter_map(|id| snapshot.get(id).map(|entry| (id.to_owned(), entry.clone())))
+            .collect();
+        let sink_name_for_check = self.name.clone();
+        let sink_name = self.name.clone();
+        let masks = masks.clone();
+        let activation = Arc::clone(&self.notifier.activation);
+        if let Err(error) = self
+            .runs
+            .update_ended_if(
+                past_run_id.clone(),
+                move |connection| {
+                    if activation.ensure_live().is_err()
+                        || run_row::lifecycle(connection)? == Lifecycle::Running
+                        || !run_row::is_of_kind(connection, RunKind::Crawl)?
+                        || run_row::instance(connection)? != Some(past_instance)
+                    {
+                        return Ok(false);
+                    }
+                    let current = dead_letters::list(connection, &sink_name_for_check)?;
+                    Ok(current.iter().any(|entry| {
+                        targeted_snapshot
+                            .get(entry.delivery_id.as_str())
+                            .is_some_and(|expected| expected == entry)
+                    }))
+                },
+                move |connection| {
+                    apply_retry_outcome(connection, &sink_name, &snapshot, &outcome, &masks)?;
+                    report::refresh_stored_report(connection)
+                },
+            )
+            .await
+        {
+            tracing::warn!(sink = %self.name, run_id = %past_run_id, %error, "earlier Run's dead letters could not be updated");
         }
     }
 
@@ -1165,41 +1206,63 @@ impl Sink {
 }
 
 /// Retries every dead letter of `sink_name` stored in `run_file` through
-/// `driver`, or `None` when none are stored there.
-fn retry_in(
+/// `driver` while `should_continue` holds, returning the pre-retry snapshot
+/// paired with the retry outcome, or `None` when none are stored or stopped.
+fn retry_in_while(
     run_file: &Connection,
     sink_name: &str,
     driver: &Mutex<Driver<BuiltInSink>>,
-) -> rusqlite::Result<Option<RetryOutcome>> {
+    mut should_continue: impl FnMut() -> bool,
+) -> rusqlite::Result<Option<(BTreeMap<String, dead_letters::DeadLetter>, RetryOutcome)>> {
+    if !should_continue() {
+        return Ok(None);
+    }
     let entries = dead_letters::list(run_file, sink_name)?;
     if entries.is_empty() {
         return Ok(None);
     }
-    driver
-        .lock()
-        .retry_dead_letters(run_file, &entries)
-        .map(Some)
+    let snapshot: BTreeMap<String, dead_letters::DeadLetter> = entries
+        .iter()
+        .map(|entry| (entry.delivery_id.as_str().to_owned(), entry.clone()))
+        .collect();
+    let outcome =
+        driver
+            .lock()
+            .retry_dead_letters_while(run_file, &entries, &mut should_continue)?;
+    if !should_continue() {
+        return Ok(None);
+    }
+    Ok(Some((snapshot, outcome)))
 }
 
-/// Applies `outcome` to `connection`'s `sink_dead_letters`: removes each
-/// delivered dead letter and updates each still-rejected one that is still
-/// stored there.
+/// Applies `outcome` to `connection`'s `sink_dead_letters`, touching only rows
+/// that still match `snapshot` exactly: removes each delivered dead letter and
+/// conditionally updates each still-rejected one without mutating `record` JSON
+/// or inserting removed rows.
 fn apply_retry_outcome(
     connection: &Connection,
     sink_name: &str,
+    snapshot: &BTreeMap<String, dead_letters::DeadLetter>,
     outcome: &RetryOutcome,
     masks: &Masks,
 ) -> rusqlite::Result<()> {
-    let existing: BTreeSet<String> = dead_letters::list(connection, sink_name)?
-        .into_iter()
-        .map(|entry| entry.delivery_id.as_str().to_owned())
-        .collect();
+    let current: BTreeMap<String, dead_letters::DeadLetter> =
+        dead_letters::list(connection, sink_name)?
+            .into_iter()
+            .map(|entry| (entry.delivery_id.as_str().to_owned(), entry))
+            .collect();
     for id in &outcome.delivered {
-        dead_letters::remove(connection, sink_name, id)?;
+        if let Some(expected) = snapshot.get(id.as_str())
+            && current.get(id.as_str()) == Some(expected)
+        {
+            dead_letters::remove(connection, sink_name, id)?;
+        }
     }
     for entry in &outcome.still_rejected {
-        if existing.contains(entry.delivery_id.as_str()) {
-            dead_letters::record(connection, entry, masks)?;
+        if let Some(expected) = snapshot.get(entry.delivery_id.as_str())
+            && current.get(entry.delivery_id.as_str()) == Some(expected)
+        {
+            dead_letters::update_retried(connection, entry, expected.attempts, masks)?;
         }
     }
     Ok(())

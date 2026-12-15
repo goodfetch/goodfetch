@@ -24,9 +24,11 @@ use goodfetch_engine::plugin_provenance::AttestationSigner;
 use goodfetch_engine::plugin_runtime::RuntimeCatalog;
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::plugin_update::{self, UpdateOptions};
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::signed_set::SignedSetSigner;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::plugin::PluginKindName;
+use goodfetch_protocol::plugin::add::{AttestationFailureReason, PluginAttestationInvalidDetails};
 use goodfetch_protocol::plugin::approvals::{Origin, Permission};
 use goodfetch_protocol::plugin::index::{
     IndexEntry, PluginIndex, ProvenanceAttestation, ProvenanceStatement, SignerIdentity,
@@ -35,10 +37,12 @@ use goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME;
 use goodfetch_test_support::TestEnv;
 use hyper::{HeaderMap, StatusCode};
 use jiff::Timestamp;
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::downloads::StandIn;
 use crate::plugin_install::store;
+use crate::plugin_provenance::policy_allowing;
 
 const ATT_KEY_ID: &str = "sigstore-update-key-1";
 const ATT_SEED: [u8; 32] = [0x61; 32];
@@ -289,6 +293,7 @@ struct UpdateHarness {
     blocking: goodfetch_engine::tasks::BlockingThreads,
     cache: BrowserCache,
     catalog: RuntimeCatalog,
+    policy: Option<Resolved>,
     now: Timestamp,
 }
 
@@ -312,6 +317,7 @@ impl UpdateHarness {
             blocking,
             cache,
             catalog,
+            policy: None,
             now,
         }
     }
@@ -324,7 +330,7 @@ impl UpdateHarness {
         let fetching = self.server.fetching();
         let prov = ProvenancePolicy {
             index: Some(index),
-            settings: None,
+            settings: self.policy.as_ref(),
             trust,
         };
         let out = self
@@ -355,7 +361,7 @@ impl UpdateHarness {
         let fetching = self.server.fetching();
         let prov = ProvenancePolicy {
             index: Some(index),
-            settings: None,
+            settings: self.policy.as_ref(),
             trust,
         };
         let out = self
@@ -480,6 +486,149 @@ fn assert_v2_diff(diff: &goodfetch_protocol::plugin::update::PermissionDiff) {
             .any(|w| w.kind == "effects" && w.from == "api.shop.test" && w.to == "*.shop.test")
     );
     assert!(diff.removed.iter().any(|p| p.permission == removed_effect));
+}
+
+/// A previous pin and even explicit rotation approval cannot authenticate
+/// a release whose signer disagrees with the current index.
+///
+/// Covers: `story:7-7`, `story:7-12`, `error:plugin_attestation_invalid`
+#[rstest]
+#[case::stale_signer(original_signer(), new_owner_signer(), false)]
+#[case::approved_but_unlisted_signer(new_owner_signer(), original_signer(), false)]
+#[case::preview(new_owner_signer(), original_signer(), true)]
+fn update_checks_the_index_signer_before_accepting_a_rotation(
+    #[case] found: SignerIdentity,
+    #[case] expected: SignerIdentity,
+    #[case] preview: bool,
+) {
+    let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let mut reg = RegistryRoutes::new();
+    let d1 = reg.publish("kettle", &v1_manifest(), &att_signer, original_signer());
+    let d2 = reg.publish("kettle", &v2_wider_manifest(), &att_signer, found.clone());
+    let mut h = UpdateHarness::new(reg);
+    let first = index_entry(&h.server.authority(), &d1, original_signer(), 1);
+    h.add_kettle(&first, &trust);
+    let target = index_entry(&h.server.authority(), &d2, expected.clone(), 2);
+    h.policy = Some(policy_allowing("kettle", &d1));
+
+    let refused = h
+        .update_kettle(
+            UpdateOptions {
+                preview,
+                approve: true,
+                approve_signer_change: true,
+            },
+            &target,
+            &trust,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code(), "plugin_attestation_invalid");
+    let details: PluginAttestationInvalidDetails =
+        serde_json::from_value(Value::Object(refused.details().unwrap().clone())).unwrap();
+    assert_eq!(details.reason, AttestationFailureReason::SignerMismatch);
+    assert_eq!(details.expected_signer, Some(expected));
+    assert_eq!(details.found_signer, Some(found));
+    assert_eq!(details.digest, d2);
+    let locked = read_lockfile_entry(&h.lockfile, "kettle").unwrap();
+    assert_eq!(locked.digest, d1);
+    assert_eq!(locked.signer, Some(original_signer().to_string()));
+    assert_eq!(h.plugin_store.installed("kettle").unwrap().digest, Some(d1));
+}
+
+/// An exact digest permits this artifact only. It cannot confer a verified
+/// signer or approve the wider permissions declared by the new release.
+///
+/// Covers: `story:7-7`, `story:7-11`, `error:plugin_permission_denied`
+#[test]
+fn update_by_digest_neither_records_an_unverified_signer_nor_approves_permissions() {
+    let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let mut reg = RegistryRoutes::new();
+    let d1 = reg.publish("kettle", &v1_manifest(), &att_signer, original_signer());
+    let d2 = reg.publish(
+        "kettle",
+        &v2_wider_manifest(),
+        &att_signer,
+        new_owner_signer(),
+    );
+    let mut h = UpdateHarness::new(reg);
+    let first = index_entry(&h.server.authority(), &d1, original_signer(), 1);
+    h.add_kettle(&first, &trust);
+    let target = index_entry(&h.server.authority(), &d2, original_signer(), 2);
+    h.policy = Some(policy_allowing("kettle", &d2));
+
+    let preview = h
+        .update_kettle(
+            UpdateOptions {
+                preview: true,
+                ..UpdateOptions::default()
+            },
+            &target,
+            &trust,
+        )
+        .unwrap();
+    assert_eq!(preview.signer, None);
+    assert!(!preview.signer_changed);
+    assert!(preview.diff.requires_approval);
+    let refused = h
+        .update_kettle(UpdateOptions::default(), &target, &trust)
+        .unwrap_err();
+    assert_eq!(refused.code(), "plugin_permission_denied");
+    assert_eq!(
+        read_lockfile_entry(&h.lockfile, "kettle").unwrap().digest,
+        d1
+    );
+
+    let applied = h
+        .update_kettle(
+            UpdateOptions {
+                approve: true,
+                ..UpdateOptions::default()
+            },
+            &target,
+            &trust,
+        )
+        .unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.signer, None);
+    let locked = read_lockfile_entry(&h.lockfile, "kettle").unwrap();
+    assert_eq!(locked.digest, d2);
+    assert_eq!(locked.signer, None);
+    assert_eq!(h.plugin_store.installed("kettle").unwrap().signer, None);
+}
+
+/// Covers: `story:7-12`, `error:plugin_signer_changed`
+#[test]
+fn an_exact_digest_does_not_approve_an_authenticated_rotation() {
+    let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let mut reg = RegistryRoutes::new();
+    let d1 = reg.publish("kettle", &v1_manifest(), &att_signer, original_signer());
+    let d2 = reg.publish(
+        "kettle",
+        &v2_wider_manifest(),
+        &att_signer,
+        new_owner_signer(),
+    );
+    let mut h = UpdateHarness::new(reg);
+    let first = index_entry(&h.server.authority(), &d1, original_signer(), 1);
+    h.add_kettle(&first, &trust);
+    let target = index_entry(&h.server.authority(), &d2, new_owner_signer(), 2);
+    h.policy = Some(policy_allowing("kettle", &d2));
+
+    let refused = h
+        .update_kettle(
+            UpdateOptions {
+                approve: true,
+                ..UpdateOptions::default()
+            },
+            &target,
+            &trust,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code(), "plugin_signer_changed");
+    assert_eq!(
+        read_lockfile_entry(&h.lockfile, "kettle").unwrap().digest,
+        d1
+    );
 }
 
 /// A release whose verified signer changed from the previously installed

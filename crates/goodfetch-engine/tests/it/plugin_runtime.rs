@@ -8,6 +8,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,17 +21,18 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::mask::Redaction;
 use goodfetch_engine::pinned_download::Digest;
-use goodfetch_engine::plugin_add;
+use goodfetch_engine::plugin_add::{self, ProvenancePolicy};
 use goodfetch_engine::plugin_kinds::run_plugins::{RunPlugins, StartError};
 use goodfetch_engine::plugin_oci::TAR_GZIP_MEDIA_TYPE;
+use goodfetch_engine::plugin_provenance::AttestationTrustRoot;
 use goodfetch_engine::plugin_runtime::{
-    RuntimeCatalog, RuntimeEntry, RuntimePlatform, artifact_id,
+    RuntimeCatalog, RuntimeEntry, RuntimePlatform, RuntimeTarget, artifact_id,
 };
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::sandbox_probe::SandboxProbe;
 use goodfetch_engine::secrets::{Carried, Keychain, Secrets};
 use goodfetch_engine::settings::{Layers, Policy, Values, resolve};
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::plugin::Runtime;
 use goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME;
@@ -42,6 +44,7 @@ use serde_json::{Map, Value, json};
 
 use crate::downloads::StandIn;
 use crate::plugin_install::{Artifact, gzip, store};
+use crate::plugin_provenance::policy_allowing;
 
 /// The runtime path served by the loopback stand-in HTTPS server.
 const RUNTIME_PATH: &str = "/runtimes/node-22.11.0.tar.gz";
@@ -106,6 +109,35 @@ fn catalog_for(stand_in: &StandIn, archive_digest: Digest) -> RuntimeCatalog {
     )
 }
 
+async fn add_runtime_plugin(
+    artifact: &Artifact,
+    registry: &StandIn,
+    blocking: &BlockingThreads,
+    store: &PluginStore,
+    lockfile: &Path,
+    runtime: RuntimeTarget<'_>,
+) -> Result<goodfetch_protocol::plugin::add::PluginAdded, goodfetch_engine::CallError> {
+    let reference = artifact.reference(registry);
+    let policy = policy_allowing(reference.plugin(), &reference.index().to_string());
+    let provenance = ProvenancePolicy {
+        index: None,
+        settings: Some(&policy),
+        trust: &AttestationTrustRoot::bundled(),
+    };
+    plugin_add::add_checked(
+        &reference.to_string(),
+        &provenance,
+        &registry.fetching(),
+        blocking,
+        store,
+        lockfile,
+        runtime.cache,
+        runtime.catalog,
+        runtime.now,
+    )
+    .await
+}
+
 /// `plugin add` of a Plugin declaring a runtime downloads it by digest from
 /// the local HTTPS server the pinned host resolves to, checks its digest,
 /// stores it in the runtime cache, and keeps it pinned across cache
@@ -135,18 +167,18 @@ fn plugin_add_downloads_verifies_and_caches_declared_runtime() {
             }
         })
         .await;
-        let reference = artifact.reference(&stand_in);
-        let fetching = stand_in.fetching();
         let catalog = catalog_for(&stand_in, runtime_digest);
-        let added = plugin_add::add_with_runtime(
-            &reference,
-            &fetching,
+        let added = add_runtime_plugin(
+            &artifact,
+            &stand_in,
             &blocking,
             &plugin_store,
             &lockfile,
-            &cache,
-            &catalog,
-            now,
+            RuntimeTarget {
+                cache: &cache,
+                catalog: &catalog,
+                now,
+            },
         )
         .await;
         let requests = stand_in.requests();
@@ -224,18 +256,18 @@ fn plugin_add_refuses_runtime_with_wrong_digest() {
             }
         })
         .await;
-        let reference = artifact.reference(&stand_in);
-        let fetching = stand_in.fetching();
         let catalog = catalog_for(&stand_in, expected_digest);
-        plugin_add::add_with_runtime(
-            &reference,
-            &fetching,
+        add_runtime_plugin(
+            &artifact,
+            &stand_in,
             &blocking,
             &plugin_store,
             &lockfile,
-            &cache,
-            &catalog,
-            now,
+            RuntimeTarget {
+                cache: &cache,
+                catalog: &catalog,
+                now,
+            },
         )
         .await
         .unwrap_err()
@@ -280,18 +312,18 @@ fn plugin_add_reports_failed_runtime_download_with_failure_detail() {
             }
         })
         .await;
-        let reference = artifact.reference(&stand_in);
-        let fetching = stand_in.fetching();
         let catalog = catalog_for(&stand_in, expected_digest);
-        plugin_add::add_with_runtime(
-            &reference,
-            &fetching,
+        add_runtime_plugin(
+            &artifact,
+            &stand_in,
             &blocking,
             &plugin_store,
             &lockfile,
-            &cache,
-            &catalog,
-            now,
+            RuntimeTarget {
+                cache: &cache,
+                catalog: &catalog,
+                now,
+            },
         )
         .await
         .unwrap_err()

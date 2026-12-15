@@ -9,9 +9,10 @@ use goodfetch_engine::plugin_install::{self, InstallError, PullFailure};
 use goodfetch_engine::plugin_oci::{
     INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform, Reference, TAR_GZIP_MEDIA_TYPE, TAR_MEDIA_TYPE,
 };
-use goodfetch_engine::plugin_store::{Installed, PluginStore};
+use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::plugin::PluginKindName;
+use goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME;
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_test_support::TestEnv;
 use hyper::{HeaderMap, StatusCode};
@@ -19,6 +20,7 @@ use rstest::rstest;
 use serde_json::json;
 
 use crate::downloads::{Received, StandIn};
+use crate::plugin_provenance::add_allowed_fixture;
 
 /// The repository the stand-in registry serves the Plugin `kettle` from.
 pub(crate) const REPOSITORY: &str = "goodfetch-plugin-kettle";
@@ -178,24 +180,21 @@ impl Artifact {
         }
     }
 
-    /// Installs it into the store of `env` from a stand-in registry that
-    /// answers with `answer`, through what `fetching` makes of the
-    /// stand-in's fetching; answers the outcome and the requests the
-    /// registry received.
-    fn install(
+    /// Exercises a failed pull or unpack without publishing anything.
+    fn stage(
         &self,
         env: &TestEnv,
         answer: impl Fn(&str, &HeaderMap) -> (StatusCode, Vec<u8>) + Send + Sync + 'static,
         fetching: impl FnOnce(Fetching) -> Fetching,
-    ) -> (Result<Installed, InstallError>, Vec<Received>) {
+    ) -> (Result<(), InstallError>, Vec<Received>) {
         let store = PluginStore::new(store(env));
         let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
         goodfetch_test_support::runtime().block_on(async {
             let mut stand_in = StandIn::serve_with(answer).await;
             let reference = self.reference(&stand_in);
             let fetching = fetching(stand_in.fetching());
-            let installed = plugin_install::install(&reference, &fetching, &blocking, &store).await;
-            (installed, stand_in.requests())
+            let staged = plugin_install::stage(&reference, &fetching, &blocking, &store).await;
+            (staged.map(drop), stand_in.requests())
         })
     }
 }
@@ -239,12 +238,21 @@ fn a_plugin_installs_from_its_registry_for_the_host_platform() {
     let marker = env.home().join("ran");
     let artifact = Artifact::of(gzip(&bundle(&marker)), TAR_GZIP_MEDIA_TYPE);
 
-    let (installed, requests) =
-        artifact.install(&env, artifact.answer(artifact.clone()), |fetching| fetching);
+    let (added, requests) = goodfetch_test_support::runtime().block_on(async {
+        let mut stand_in = StandIn::serve_with(artifact.answer(artifact.clone())).await;
+        let reference = artifact.reference(&stand_in);
+        let lockfile = env.folder().join(LOCKFILE_NAME);
+        let added = add_allowed_fixture(&env, &stand_in, &reference, &lockfile, None)
+            .await
+            .unwrap();
+        (added, stand_in.requests())
+    });
 
     let bundle = store(&env).join("kettle").join("1.0.0");
-    assert_eq!(installed.unwrap().bundle, bundle);
-    let resolved = PluginStore::new(store(&env))
+    assert_eq!(added.digest, Digest::of(&artifact.index).to_string());
+    let plugin_store = PluginStore::new(store(&env));
+    assert_eq!(plugin_store.installed("kettle").unwrap().bundle, bundle);
+    let resolved = plugin_store
         .resolve("kettle", &PluginKindName::EXTRACT)
         .unwrap();
     assert_eq!(resolved.bundle, bundle);
@@ -283,15 +291,15 @@ fn a_pull_the_registry_refuses_installs_nothing(
     let env = TestEnv::new();
     let artifact = Artifact::of(tar(&[]), TAR_MEDIA_TYPE);
 
-    let (installed, _) = artifact.install(
+    let (staged, _) = artifact.stage(
         &env,
         move |_, _| (status, b"refused".to_vec()),
         |fetching| fetching,
     );
 
     assert!(
-        matches!(&installed, Err(InstallError::Pull(failure)) if *failure == expected),
-        "{installed:?}"
+        matches!(&staged, Err(InstallError::Pull(failure)) if *failure == expected),
+        "{staged:?}"
     );
     assert_eq!(left_behind(&env), Vec::<String>::new());
 }
@@ -309,14 +317,11 @@ fn bytes_that_are_not_the_pinned_ones_install_nothing(#[case] tamper: fn(&mut Ar
     let mut served = artifact.clone();
     tamper(&mut served);
 
-    let (installed, _) = artifact.install(&env, artifact.answer(served), |fetching| fetching);
+    let (staged, _) = artifact.stage(&env, artifact.answer(served), |fetching| fetching);
 
     assert!(
-        matches!(
-            installed,
-            Err(InstallError::Pull(PullFailure::DigestMismatch))
-        ),
-        "{installed:?}"
+        matches!(staged, Err(InstallError::Pull(PullFailure::DigestMismatch))),
+        "{staged:?}"
     );
     assert_eq!(left_behind(&env), Vec::<String>::new());
 }
@@ -333,13 +338,9 @@ fn a_bundle_the_unpack_refuses_installs_nothing() {
         TAR_MEDIA_TYPE,
     );
 
-    let (installed, _) =
-        artifact.install(&env, artifact.answer(artifact.clone()), |fetching| fetching);
+    let (staged, _) = artifact.stage(&env, artifact.answer(artifact.clone()), |fetching| fetching);
 
-    assert!(
-        matches!(installed, Err(InstallError::Bundle(_))),
-        "{installed:?}"
-    );
+    assert!(matches!(staged, Err(InstallError::Bundle(_))), "{staged:?}");
     assert_eq!(left_behind(&env), Vec::<String>::new());
 }
 
@@ -351,20 +352,19 @@ fn offline_refuses_the_pull_before_it_connects() {
     let env = TestEnv::new();
     let artifact = Artifact::of(tar(&[]), TAR_MEDIA_TYPE);
 
-    let (installed, requests) =
-        artifact.install(&env, artifact.answer(artifact.clone()), |fetching| {
-            Fetching {
-                offline: Some(SettingsLayer::UserConfiguration),
-                ..fetching
-            }
-        });
+    let (staged, requests) = artifact.stage(&env, artifact.answer(artifact.clone()), |fetching| {
+        Fetching {
+            offline: Some(SettingsLayer::UserConfiguration),
+            ..fetching
+        }
+    });
 
     assert!(
         matches!(
-            installed,
+            staged,
             Err(InstallError::Offline(SettingsLayer::UserConfiguration))
         ),
-        "{installed:?}"
+        "{staged:?}"
     );
     assert_eq!(requests, []);
 }

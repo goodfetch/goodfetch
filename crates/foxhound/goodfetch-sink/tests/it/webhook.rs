@@ -4322,3 +4322,509 @@ fn daemon_backlog_post_commit_in_use_does_not_duplicate_dead_letters_or_notifica
         );
     });
 }
+
+const WEBHOOK_MIDPASS_BACKLOG_CONFIG: &str = r#"
+[settings.sinks.hook]
+type = "webhook"
+datasets = ["default"]
+destination = "env:HOOK_URL"
+webhook.signing_secret = "env:SIGNING_KEY"
+rate.per_second = 1
+rate.burst = 3
+batch.max_records = 1
+"#;
+
+#[derive(Clone, Copy)]
+enum MidPassFenceAction {
+    DiscardUnlinked,
+    DiscardAndStartGen2,
+    ReopenRetryFailed,
+}
+
+/// Regression 8: While `deliver_backlog` is mid-pass inside `deliver_pass_while`
+/// (Chunk 1 in outbound HTTP flight, Chunks 2 and 3 ready with token-bucket
+/// headroom), breaking the Run's fence via `run.discard` (unlinked `run.sqlite`,
+/// with or without a Gen2 replacement under the same `RunId`) or same-inode
+/// `run.retry_failed` (`live_epoch` bump) must stop immediately before sending
+/// Chunk 2 or Chunk 3 outbound.
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[rstest::rstest]
+#[case::discard_unlinked(MidPassFenceAction::DiscardUnlinked)]
+#[case::discard_and_start_gen2(MidPassFenceAction::DiscardAndStartGen2)]
+#[case::reopen_retry_failed(MidPassFenceAction::ReopenRetryFailed)]
+fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_reopen(
+    #[case] action: MidPassFenceAction,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(WEBHOOK_MIDPASS_BACKLOG_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let control = ConditionalHold::new(StatusCode::OK);
+        control.set_default(StatusCode::OK, "ok");
+        let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_control = Arc::clone(&control);
+        let hook_url = receiver.url();
+        let needs_discard = matches!(
+            action,
+            MidPassFenceAction::DiscardUnlinked | MidPassFenceAction::DiscardAndStartGen2
+        );
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            Clock::paused(env.start_time()),
+            BlockingPolicy::Threads,
+            false,
+            vec![("HOOK_URL".into(), hook_url.as_str().into())],
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let control = Arc::clone(&h_control);
+                async move {
+                    let mut held = HeldClock::acquire();
+                    let id = RunId::parse("midpass-backlog").unwrap();
+                    let run1 = start_crawl_run(&context, id.as_str()).await;
+                    let run_folder = run1.identity.folder().to_path_buf();
+                    let (del1, daemon1) =
+                        deliver_for_run_with_policy(&context, &run1, BlockingPolicy::Threads).await;
+                    del1.start().await.unwrap();
+                    commit_default_records(
+                        &run1,
+                        1,
+                        vec![
+                            json!({"owner": "midpass-rec-1", "seq": 1}),
+                            json!({"owner": "midpass-rec-2", "seq": 2}),
+                            json!({"owner": "midpass-rec-3", "seq": 3}),
+                            json!({"owner": "midpass-rec-4", "seq": 4}),
+                        ],
+                    )
+                    .await;
+                    while sink_statuses_in_run(&run1)
+                        != vec![(
+                            "hook".to_owned(),
+                            goodfetch_protocol::foxhound::report::SinkStatus::Behind,
+                        )]
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    del1.finish(true).await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    // Advance past the 1 s retry wait and refill all 3 burst
+                    // tokens while `run1` is still live so `deliver_backlog`
+                    // parks on `run_reader.changed()` with full burst headroom.
+                    held.advance(Duration::from_secs(3)).await;
+
+                    control.arm("midpass-rec-1", StatusCode::OK, "chunk-1-ok");
+                    run1.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(id.clone()).await.unwrap();
+                    control.received.notified().await;
+
+                    let mut epoch_after_reopen_end: Option<i64> = None;
+                    match action {
+                        MidPassFenceAction::DiscardUnlinked => {
+                            pause.wait().await;
+                        }
+                        MidPassFenceAction::DiscardAndStartGen2 => {
+                            pause.wait().await;
+                            let run2 = start_crawl_run(&context, id.as_str()).await;
+                            commit_default_records(
+                                &run2,
+                                1,
+                                vec![json!({"owner": "gen2-rec-1", "seq": 1})],
+                            )
+                            .await;
+                            run2.end.end(Ending::Finished(Vec::new())).await;
+                            let _ = context.runs().ended(id.clone()).await.unwrap();
+                        }
+                        MidPassFenceAction::ReopenRetryFailed => {
+                            let resumed = context
+                                .runs()
+                                .resume(goodfetch_engine::runs::Resume {
+                                    run_id: id.clone(),
+                                    checkpoint: None,
+                                    checkpoint_interval: None,
+                                    timeout: None,
+                                    settings: None,
+                                    retry_failed: true,
+                                    redeclared: true,
+                                    detached: false,
+                                    accept_plugin_change: Vec::new(),
+                                    accepted_by: None,
+                                })
+                                .await
+                                .unwrap();
+                            let goodfetch_engine::runs::Resumed::New {
+                                run: run_reopened, ..
+                            } = resumed
+                            else {
+                                panic!("expected Resumed::New");
+                            };
+                            assert!(run_reopened.state.epoch() >= 2);
+                            commit_default_records(
+                                &run_reopened,
+                                5,
+                                vec![json!({"owner": "epoch2-rec-1", "seq": 5})],
+                            )
+                            .await;
+                            run_reopened.end.end(Ending::Finished(Vec::new())).await;
+                            let _ = context.runs().ended(id.clone()).await.unwrap();
+                            let conn =
+                                rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                            let epoch: i64 = conn
+                                .query_row("SELECT epoch FROM run", [], |row| row.get(0))
+                                .unwrap();
+                            epoch_after_reopen_end = Some(epoch);
+                        }
+                    }
+
+                    control.disarm();
+                    control.release.notify_one();
+                    daemon1.wait().await;
+                    held.finish().await;
+
+                    let dotfiles = backlog_dotfiles_in(&run_folder);
+                    let extra = match action {
+                        MidPassFenceAction::DiscardUnlinked => json!({
+                            "folder_exists": run_folder.exists(),
+                        }),
+                        MidPassFenceAction::DiscardAndStartGen2 => {
+                            let report = context.runs().report(id).await.unwrap();
+                            json!({
+                                "gen2_sinks": report.kind_parts.get("sinks"),
+                            })
+                        }
+                        MidPassFenceAction::ReopenRetryFailed => {
+                            let conn =
+                                rusqlite::Connection::open(run_folder.join("run.sqlite")).unwrap();
+                            let epoch_after: i64 = conn
+                                .query_row("SELECT epoch FROM run", [], |row| row.get(0))
+                                .unwrap();
+                            json!({
+                                "epoch_unchanged": Some(epoch_after) == epoch_after_reopen_end,
+                            })
+                        }
+                    };
+                    Ok(json!({
+                        "dotfiles": dotfiles,
+                        "extra": extra,
+                    }))
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    if needs_discard {
+                        pause.ready.notified().await;
+                        send_jsonrpc(
+                            &mut write,
+                            4,
+                            "run.discard",
+                            json!({"run_id": "midpass-backlog"}),
+                        )
+                        .await;
+                        let reply = sink_reply(&mut lines, 4).await;
+                        assert!(reply.get("run_id").is_some());
+                        pause.proceed.notify_one();
+                    }
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        let deliveries = receiver.deliveries();
+        let count_matching = |needle: &str| {
+            deliveries
+                .iter()
+                .filter(|d| String::from_utf8_lossy(&d.body).contains(needle))
+                .count()
+        };
+        assert_eq!(count_matching("midpass-rec-1"), 2);
+        assert_eq!(
+            count_matching("midpass-rec-2"),
+            1,
+            "midpass-rec-2 must not be sent outbound after fence broke"
+        );
+        assert_eq!(
+            count_matching("midpass-rec-3"),
+            1,
+            "midpass-rec-3 must not be sent outbound after fence broke"
+        );
+        assert_eq!(count_matching("midpass-rec-4"), 0);
+        assert_eq!(count_matching("gen2-rec-1"), 0);
+        assert_eq!(count_matching("epoch2-rec-1"), 0);
+        assert_eq!(outcome["dotfiles"], json!([]));
+        match action {
+            MidPassFenceAction::DiscardUnlinked => {
+                assert_eq!(outcome["extra"], json!({"folder_exists": false}));
+            }
+            MidPassFenceAction::DiscardAndStartGen2 => {
+                assert_eq!(outcome["extra"], json!({"gen2_sinks": Value::Null}));
+            }
+            MidPassFenceAction::ReopenRetryFailed => {
+                assert_eq!(outcome["extra"], json!({"epoch_unchanged": true}));
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum PastRunMidBatchAction {
+    DiscardUnlinked,
+    DiscardAndStartGen2,
+    ReopenRetryFailed,
+    StoppedIntact,
+}
+
+/// Regression 9: While `retry_past_run_dead_letters` is mid-batch inside
+/// `retry_dead_letters_while` (entry 1 in outbound HTTP flight, entries 2 and 3
+/// queued next), discarding or reopening `past_run` (`run.discard`, optional
+/// Gen2 replacement, or `run.retry_failed`) must stop immediately before sending
+/// entry 2 or entry 3 outbound, while an intact `Stopped` past Run still retries
+/// and clears all its dead letters.
+///
+/// Covers: `story:6-292`, `story:11-270`
+#[rstest::rstest]
+#[case::discard_unlinked(PastRunMidBatchAction::DiscardUnlinked)]
+#[case::discard_and_start_gen2(PastRunMidBatchAction::DiscardAndStartGen2)]
+#[case::reopen_retry_failed(PastRunMidBatchAction::ReopenRetryFailed)]
+#[case::stopped_past_run_intact_retries_all(PastRunMidBatchAction::StoppedIntact)]
+fn past_run_dead_letter_mid_batch_fence_stops_outbound_retries_on_discard_replace_and_reopen(
+    #[case] action: PastRunMidBatchAction,
+) {
+    let env = TestEnv::new();
+    env.user_configuration(WEBHOOK_DEAD_LETTER_CONFIG);
+    goodfetch_test_support::runtime().block_on(async {
+        let control = ConditionalHold::new(StatusCode::UNPROCESSABLE_ENTITY);
+        control.set_default(StatusCode::UNPROCESSABLE_ENTITY, "past-reject");
+        let receiver = ConditionalReceiver::start(Arc::clone(&control)).await;
+        let pause = Arc::new(ActivationPause::default());
+        let h_pause = Arc::clone(&pause);
+        let h_control = Arc::clone(&control);
+        let hook_url = receiver.url();
+        let needs_discard = matches!(
+            action,
+            PastRunMidBatchAction::DiscardUnlinked | PastRunMidBatchAction::DiscardAndStartGen2
+        );
+
+        let outcome = run_backlog_test_engine(
+            &env,
+            Clock::paused(env.start_time()),
+            BlockingPolicy::Threads,
+            true,
+            vec![("HOOK_URL".into(), hook_url.as_str().into())],
+            move |_params, context| {
+                let pause = Arc::clone(&h_pause);
+                let control = Arc::clone(&h_control);
+                async move {
+                    let past_id = RunId::parse("past-midbatch").unwrap();
+                    let caller_id = RunId::parse("caller-midbatch").unwrap();
+
+                    let past1 = start_crawl_run(&context, past_id.as_str()).await;
+                    let past_folder = past1.identity.folder().to_path_buf();
+                    let (del_past1, daemon_past1) =
+                        deliver_for_run_with_policy(&context, &past1, BlockingPolicy::Threads)
+                            .await;
+                    del_past1.start().await.unwrap();
+                    commit_default_records(
+                        &past1,
+                        1,
+                        vec![
+                            json!({"owner": "past-dl-1", "seq": 1}),
+                            json!({"owner": "past-dl-2", "seq": 2}),
+                            json!({"owner": "past-dl-3", "seq": 3}),
+                        ],
+                    )
+                    .await;
+                    if matches!(action, PastRunMidBatchAction::StoppedIntact) {
+                        del_past1.finish(false).await;
+                        past1.end.end(Ending::Stopped(StopReason::Pause)).await;
+                    } else {
+                        del_past1.finish(true).await;
+                        past1.end.end(Ending::Finished(Vec::new())).await;
+                    }
+                    let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    daemon_past1.wait().await;
+
+                    let past1_report = context.runs().report(past_id.clone()).await.unwrap();
+                    assert_eq!(
+                        past1_report.kind_parts["sinks"][0]["dead_letters"],
+                        json!(3)
+                    );
+
+                    control.set_default(StatusCode::OK, "ok");
+                    control.arm("past-dl-1", StatusCode::OK, "dl-1-ok");
+
+                    let caller = start_crawl_run(&context, caller_id.as_str()).await;
+                    let (del_caller, daemon_caller) =
+                        deliver_for_run_with_policy(&context, &caller, BlockingPolicy::Threads)
+                            .await;
+                    del_caller.start().await.unwrap();
+                    control.received.notified().await;
+
+                    match action {
+                        PastRunMidBatchAction::DiscardUnlinked => {
+                            pause.wait().await;
+                        }
+                        PastRunMidBatchAction::DiscardAndStartGen2 => {
+                            pause.wait().await;
+                            let past2 = start_crawl_run(&context, past_id.as_str()).await;
+                            commit_default_records(
+                                &past2,
+                                1,
+                                vec![json!({"owner": "past2-rec-1", "seq": 1})],
+                            )
+                            .await;
+                            past2.end.end(Ending::Finished(Vec::new())).await;
+                            let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                        }
+                        PastRunMidBatchAction::ReopenRetryFailed => {
+                            let resumed = context
+                                .runs()
+                                .resume(goodfetch_engine::runs::Resume {
+                                    run_id: past_id.clone(),
+                                    checkpoint: None,
+                                    checkpoint_interval: None,
+                                    timeout: None,
+                                    settings: None,
+                                    retry_failed: true,
+                                    redeclared: true,
+                                    detached: false,
+                                    accept_plugin_change: Vec::new(),
+                                    accepted_by: None,
+                                })
+                                .await
+                                .unwrap();
+                            let goodfetch_engine::runs::Resumed::New {
+                                run: past_reopened, ..
+                            } = resumed
+                            else {
+                                panic!("expected Resumed::New");
+                            };
+                            assert!(past_reopened.state.epoch() >= 2);
+                            past_reopened.end.end(Ending::Finished(Vec::new())).await;
+                            let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                        }
+                        PastRunMidBatchAction::StoppedIntact => {}
+                    }
+
+                    control.disarm();
+                    control.release.notify_one();
+
+                    del_caller.finish(true).await;
+                    caller.end.end(Ending::Finished(Vec::new())).await;
+                    let _ = context.runs().ended(caller_id).await.unwrap();
+                    daemon_caller.wait().await;
+
+                    let result = match action {
+                        PastRunMidBatchAction::DiscardUnlinked => json!({
+                            "folder_exists": past_folder.exists(),
+                        }),
+                        PastRunMidBatchAction::DiscardAndStartGen2 => {
+                            let report = context.runs().report(past_id).await.unwrap();
+                            json!({
+                                "past2_sinks": report.kind_parts.get("sinks"),
+                            })
+                        }
+                        PastRunMidBatchAction::ReopenRetryFailed
+                        | PastRunMidBatchAction::StoppedIntact => {
+                            let conn =
+                                rusqlite::Connection::open(past_folder.join("run.sqlite")).unwrap();
+                            let remaining =
+                                goodfetch_sink::dead_letters::list(&conn, "hook").unwrap();
+                            json!({
+                                "remaining_dead_letters": remaining.len(),
+                            })
+                        }
+                    };
+                    Ok(result)
+                }
+            },
+            move |connection| {
+                let pause = Arc::clone(&pause);
+                Box::pin(async move {
+                    let (read, mut write) = connection.split();
+                    let mut lines = BufReader::new(read).lines();
+                    send_hello(&mut write, &mut lines).await;
+                    send_jsonrpc(&mut write, 3, FINISH_LIFETIME_OP.name, json!({})).await;
+                    if needs_discard {
+                        pause.ready.notified().await;
+                        send_jsonrpc(
+                            &mut write,
+                            4,
+                            "run.discard",
+                            json!({"run_id": "past-midbatch"}),
+                        )
+                        .await;
+                        let reply = sink_reply(&mut lines, 4).await;
+                        assert!(reply.get("run_id").is_some());
+                        pause.proceed.notify_one();
+                    }
+                    sink_reply(&mut lines, 3).await
+                })
+            },
+        )
+        .await;
+
+        let deliveries = receiver.deliveries();
+        let count_matching = |needle: &str| {
+            deliveries
+                .iter()
+                .filter(|d| String::from_utf8_lossy(&d.body).contains(needle))
+                .count()
+        };
+        assert_eq!(count_matching("past-dl-1"), 2);
+        match action {
+            PastRunMidBatchAction::StoppedIntact => {
+                assert_eq!(count_matching("past-dl-2"), 2);
+                assert_eq!(count_matching("past-dl-3"), 2);
+                assert_eq!(outcome, json!({"remaining_dead_letters": 0}));
+            }
+            PastRunMidBatchAction::DiscardUnlinked => {
+                assert_eq!(
+                    count_matching("past-dl-2"),
+                    1,
+                    "past-dl-2 must not be retried outbound after past_run discard"
+                );
+                assert_eq!(
+                    count_matching("past-dl-3"),
+                    1,
+                    "past-dl-3 must not be retried outbound after past_run discard"
+                );
+                assert_eq!(outcome, json!({"folder_exists": false}));
+            }
+            PastRunMidBatchAction::DiscardAndStartGen2 => {
+                assert_eq!(
+                    count_matching("past-dl-2"),
+                    1,
+                    "past-dl-2 must not be retried outbound after past_run discard+replace"
+                );
+                assert_eq!(
+                    count_matching("past-dl-3"),
+                    1,
+                    "past-dl-3 must not be retried outbound after past_run discard+replace"
+                );
+                assert_eq!(outcome, json!({"past2_sinks": Value::Null}));
+            }
+            PastRunMidBatchAction::ReopenRetryFailed => {
+                assert_eq!(
+                    count_matching("past-dl-2"),
+                    1,
+                    "past-dl-2 must not be retried outbound after past_run reopen"
+                );
+                assert_eq!(
+                    count_matching("past-dl-3"),
+                    1,
+                    "past-dl-3 must not be retried outbound after past_run reopen"
+                );
+                assert_eq!(outcome, json!({"remaining_dead_letters": 3}));
+            }
+        }
+    });
+}

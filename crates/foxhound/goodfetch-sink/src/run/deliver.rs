@@ -73,15 +73,7 @@ impl FinishFence {
                 opener,
                 expected,
                 owner,
-            } => {
-                if owner.is_cancelled() {
-                    return false;
-                }
-                match opener.open() {
-                    Ok(Some(conn)) => backlog_fence_matches(&conn, *expected).unwrap_or(false),
-                    Ok(None) | Err(_) => false,
-                }
-            }
+            } => !owner.is_cancelled() && backlog_fence_on_disk(opener, *expected),
             Self::None => true,
         }
     }
@@ -182,6 +174,16 @@ fn backlog_fence_matches(
         && run_row::lifecycle(connection)? == Lifecycle::Finished)
 }
 
+/// Reopens the Run file by path read-only (catching unlinked inodes after
+/// `run.discard` as well as in-place `live_epoch`/lifecycle changes), verifies
+/// [`backlog_fence_matches`], and drops the transient connection immediately.
+fn backlog_fence_on_disk(opener: &RunFileOpener, expected: run_row::RunInstance) -> bool {
+    matches!(
+        opener.open(),
+        Ok(Some(conn)) if backlog_fence_matches(&conn, expected).unwrap_or(false)
+    )
+}
+
 /// Captures a live [`RunReader`] and the Run's immutable [`run_row::RunInstance`]
 /// while the Run is still live, then spawns a task on `engine_owner` (the
 /// Daemon's task owner, which outlives the Run) to keep retrying a behind
@@ -248,6 +250,7 @@ async fn deliver_backlog(
         }
         let driver_for_read = Arc::clone(&driver);
         let owner_for_read = Arc::clone(&engine_owner);
+        let opener = run_reader.opener();
         let delivered = run_reader
             .read(move |run_file| {
                 if owner_for_read.is_cancelled() || !backlog_fence_matches(run_file, expected)? {
@@ -256,8 +259,7 @@ async fn deliver_backlog(
                 driver_for_read
                     .lock()
                     .deliver_pass_while(run_file, true, || {
-                        !owner_for_read.is_cancelled()
-                            && backlog_fence_matches(run_file, expected).unwrap_or(false)
+                        !owner_for_read.is_cancelled() && backlog_fence_on_disk(&opener, expected)
                     })
             })
             .await;

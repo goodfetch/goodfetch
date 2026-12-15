@@ -23,7 +23,7 @@ use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, run_row};
-use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
+use goodfetch_engine::runs::{RunFileOpener, RunKeys, RunParts, Runs};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::{CallError, Contribution, Handler, named};
@@ -1086,6 +1086,7 @@ impl Sink {
         let sink_name = self.name.clone();
         let driver = Arc::clone(driver);
         let activation = Arc::clone(&self.notifier.activation);
+        let opener = reader.opener();
         let retried = reader
             .read(move |run_file| {
                 if activation.ensure_live().is_err()
@@ -1100,6 +1101,7 @@ impl Sink {
                 let Some((snapshot, outcome)) =
                     retry_in_while(run_file, &sink_name, &driver, || {
                         activation.ensure_live().is_ok()
+                            && past_run_fence_on_disk(&opener, past_instance)
                     })?
                 else {
                     return Ok(None);
@@ -1137,9 +1139,7 @@ impl Sink {
                 past_run_id.clone(),
                 move |connection| {
                     if activation.ensure_live().is_err()
-                        || run_row::lifecycle(connection)? == Lifecycle::Running
-                        || !run_row::is_of_kind(connection, RunKind::Crawl)?
-                        || run_row::instance(connection)? != Some(past_instance)
+                        || !past_run_fence_matches(connection, past_instance)?
                     {
                         return Ok(false);
                     }
@@ -1205,6 +1205,29 @@ impl Sink {
     }
 }
 
+/// Whether `connection` still holds the same ended Crawl Run instance
+/// (`Stopped`, `Finished`, or `Failed` — never `Running`) at the same
+/// `live_epoch`, rejecting discarded+reused Runs and in-place reopens.
+fn past_run_fence_matches(
+    connection: &Connection,
+    expected: run_row::RunInstance,
+) -> rusqlite::Result<bool> {
+    Ok(run_row::lifecycle(connection)? != Lifecycle::Running
+        && run_row::is_of_kind(connection, RunKind::Crawl)?
+        && run_row::instance(connection)? == Some(expected))
+}
+
+/// Reopens the past Run's file by path read-only (catching unlinked inodes
+/// after `run.discard` as well as in-place `live_epoch`/lifecycle changes),
+/// verifies [`past_run_fence_matches`], and drops the transient connection
+/// immediately.
+fn past_run_fence_on_disk(opener: &RunFileOpener, expected: run_row::RunInstance) -> bool {
+    matches!(
+        opener.open(),
+        Ok(Some(conn)) if past_run_fence_matches(&conn, expected).unwrap_or(false)
+    )
+}
+
 /// Retries every dead letter of `sink_name` stored in `run_file` through
 /// `driver` while `should_continue` holds, returning the pre-retry snapshot
 /// paired with the retry outcome, or `None` when none are stored or stopped.
@@ -1214,11 +1237,8 @@ fn retry_in_while(
     driver: &Mutex<Driver<BuiltInSink>>,
     mut should_continue: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<(BTreeMap<String, dead_letters::DeadLetter>, RetryOutcome)>> {
-    if !should_continue() {
-        return Ok(None);
-    }
     let entries = dead_letters::list(run_file, sink_name)?;
-    if entries.is_empty() {
+    if entries.is_empty() || !should_continue() {
         return Ok(None);
     }
     let snapshot: BTreeMap<String, dead_letters::DeadLetter> = entries

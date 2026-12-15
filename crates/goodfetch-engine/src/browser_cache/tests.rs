@@ -483,16 +483,17 @@ fn a_recorded_use_whose_folder_cannot_be_synced_is_reported_and_the_launch_goes_
     // Without its read permission a folder takes a new file and a rename,
     // and cannot be opened to be synced.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
-    if fs::File::open(&folder).is_ok() {
-        // No permission stops root.
-        return;
-    }
+    let open = fs::File::open(&folder);
 
     let (found, logs) = goodfetch_test_support::logged(|| {
         goodfetch_test_support::runtime().block_on(cache.find_prepared(&id, now(&env)))
     });
     make_writable(&folder);
 
+    assert_eq!(
+        open.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
     let logs = String::from_utf8(logs).unwrap();
     let entry = folder.display().to_string();
     let warnings = logs

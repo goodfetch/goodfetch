@@ -53,7 +53,7 @@ const MIN_WIDE_TUPLE_ARITY: usize = 3;
 /// - Any listed file whose finding count decreases (`actual < expected`,
 ///   including `0` or deleted files) emits `tuple-packing-stale-ratchet` so the
 ///   entry must be lowered or removed in the same change.
-const BASELINE_OFFENDERS: [(&str, usize); 73] = [
+const BASELINE_OFFENDERS: [(&str, usize); 79] = [
     ("crates/foxhound/goodfetch-crawl/src/attempt_outcome.rs", 2),
     ("crates/foxhound/goodfetch-crawl/src/crawl_run.rs", 1),
     (
@@ -139,7 +139,13 @@ const BASELINE_OFFENDERS: [(&str, usize); 73] = [
     ("proving-ground/src/main.rs", 1),
     ("proving-ground/src/raw_site.rs", 1),
     ("xtask/src/gate.rs", 5),
-    ("xtask/src/gate/dag_exec.rs", 14),
+    ("xtask/src/gate/dag_exec/doctest_l2.rs", 1),
+    ("xtask/src/gate/dag_exec/nextest_l2.rs", 2),
+    ("xtask/src/gate/dag_exec/non_rust.rs", 1),
+    ("xtask/src/gate/dag_exec/non_rust_l2.rs", 2),
+    ("xtask/src/gate/dag_exec/non_rust_retry.rs", 5),
+    ("xtask/src/gate/dag_exec/rust_chunks.rs", 1),
+    ("xtask/src/gate/dag_exec/suite.rs", 2),
     ("xtask/src/gate/plan.rs", 2),
     ("xtask/src/gate/record.rs", 3),
     ("xtask/src/gate/subblock_exec.rs", 1),

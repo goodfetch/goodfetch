@@ -43,7 +43,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::sink::{SINK_PROBE, WebhookPayload};
-use goodfetch_protocol::run::{RunId, StopReason};
+use goodfetch_protocol::run::{Lifecycle, RunId, StopReason};
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_sink::{
     Batch, DEFAULT_MAX_BATCH_BYTES, Delivered, DeliveryId, Driver, PauseReason, Primitives as _,
@@ -247,6 +247,7 @@ enum AlertRun {
     Resume,
     Refused,
     Unavailable,
+    Stale(ActivationOrder),
     Missing,
     Discard,
     Before(Reopen),
@@ -257,6 +258,29 @@ enum AlertRun {
     Inspect,
     Delayed,
     Replacement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+enum ActivationOrder {
+    Ended,
+    Reused,
+    RefusalBeforeReuse,
+    NoChannels,
+    NoLedger,
+    DuringPreparation,
+}
+
+#[derive(Default)]
+struct ActivationPause {
+    ready: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+impl ActivationPause {
+    async fn wait(&self) {
+        self.ready.notify_one();
+        self.proceed.notified().await;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -278,6 +302,7 @@ impl AlertRun {
             | Self::Resume
             | Self::Refused
             | Self::Unavailable
+            | Self::Stale(_)
             | Self::Inspect
             | Self::After(_)
             | Self::Delayed
@@ -471,6 +496,22 @@ impl AlertDelivery {
     }
 }
 
+async fn end_refused_delivery(
+    delivery: &goodfetch_sink::Delivery,
+    run: &goodfetch_engine::runs::RunParts,
+    error: &CallError,
+) {
+    // CrawlRun ends a refused start with this final pass and driver command.
+    delivery.finish(false).await;
+    run.end
+        .end(Ending::Failed(goodfetch_protocol::run::EndingError {
+            code: error.code().to_owned(),
+            message: error.message().to_owned(),
+            details: error.details().cloned().unwrap_or_default(),
+        }))
+        .await;
+}
+
 async fn refused_start(
     case: AlertRun,
     context: &CallContext,
@@ -485,22 +526,72 @@ async fn refused_start(
         context.runs().discard(id.clone()).await.unwrap();
     }
     let error = delivery.start().await.unwrap_err();
-    // CrawlRun ends a refused start with this final pass.
-    delivery.finish(false).await;
+    end_refused_delivery(delivery, run, &error).await;
     if case == AlertRun::Unavailable {
         assert_eq!(error.code(), "run_state_unavailable");
     } else {
         assert_eq!(error.code(), "sink_guarantee_unmet");
-        run.end
-            .end(Ending::Failed(goodfetch_protocol::run::EndingError {
-                code: error.code().to_owned(),
-                message: error.message().to_owned(),
-                details: error.details().cloned().unwrap_or_default(),
-            }))
-            .await;
         context.runs().ended(id).await.unwrap();
     }
     daemon.wait().await;
+}
+
+async fn stale_activation(
+    order: ActivationOrder,
+    pause: &ActivationPause,
+    context: &CallContext,
+    run: &goodfetch_engine::runs::RunParts,
+    prepared: AlertDelivery,
+) -> Value {
+    let runs = context.runs();
+    let id = run.identity.id().clone();
+    let mut start = std::pin::pin!(prepared.delivery.start());
+    assert_eq!(run.state.epoch(), 1);
+    assert!(!run.end.is_decided());
+    if order == ActivationOrder::DuringPreparation {
+        // Suspend at the pending reader request, before probing the destination.
+        assert!(futures_util::poll!(&mut start).is_pending());
+    }
+    pause.wait().await;
+    assert!(run.end.is_decided());
+    let started = start.await;
+    if order == ActivationOrder::RefusalBeforeReuse {
+        pause.wait().await;
+    }
+    let before = runs.live(id.clone()).await.is_ok();
+    match &started {
+        Ok(()) => prepared.delivery.finish(false).await,
+        Err(error) => end_refused_delivery(&prepared.delivery, run, error).await,
+    }
+    prepared.daemon.wait().await;
+    let current = runs.live(id.clone()).await.ok();
+    let after = current.is_some();
+    if let Some(replacement) = current {
+        assert_eq!(runs.progress(id.clone(), None).await.unwrap().epoch, 1);
+        assert!(!replacement.end.is_decided());
+        replacement.end.end(Ending::Finished(Vec::new())).await;
+        assert_eq!(
+            runs.ended(id.clone()).await.unwrap().lifecycle,
+            Lifecycle::Finished
+        );
+        let report = runs.report(id).await.unwrap();
+        assert_eq!(report.lifecycle, Lifecycle::Finished);
+        assert!(report.error.is_none());
+    }
+    for _ in 0..BURST {
+        assert!(
+            prepared
+                .limiter
+                .wait_turn("127.0.0.1")
+                .now_or_never()
+                .is_some()
+        );
+    }
+    json!({
+        "started":started.as_ref().map_or_else(CallError::code, |()| "ok"),
+        "live_before_finish":before,
+        "live_after_finish":after,
+    })
 }
 
 async fn end_with_failed_sink(
@@ -508,6 +599,7 @@ async fn end_with_failed_sink(
     context: CallContext,
     original: Arc<TaskOwner>,
     reply: Option<Arc<HeldReply>>,
+    pause: Arc<ActivationPause>,
 ) -> Result<Value, CallError> {
     if case == AlertRun::Refresh {
         context.engine().settings().refresh().await;
@@ -515,13 +607,17 @@ async fn end_with_failed_sink(
     }
     let id = RunId::parse("orders-run").unwrap();
     let run = context.runs().live(id.clone()).await.unwrap();
+    let prepared = AlertDelivery::prepare(case, &context, &run, &original).await;
+    if let AlertRun::Stale(order) = case {
+        return Ok(stale_activation(order, &pause, &context, &run, prepared).await);
+    }
     let AlertDelivery {
         delivery,
         daemon,
         limiter,
         booked,
         event,
-    } = AlertDelivery::prepare(case, &context, &run, &original).await;
+    } = prepared;
     let clock = run.identity.clock();
     let ledger = Ledger::new(run.state.clone());
     let start = clock.now();
@@ -643,7 +739,26 @@ async fn ledger_outcome(
     })
 }
 
-async fn drive_sink_end(connection: transport::Connection, case: AlertRun, env: &TestEnv) -> Value {
+async fn sink_reply(
+    lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    id: u64,
+) -> Value {
+    loop {
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if reply["id"] == id {
+            assert!(reply.get("result").is_some(), "{reply}");
+            return reply["result"].clone();
+        }
+    }
+}
+
+async fn drive_sink_end(
+    connection: transport::Connection,
+    case: AlertRun,
+    env: &TestEnv,
+    pause: &ActivationPause,
+) -> Value {
     let (read, mut write) = connection.split();
     let mut lines = BufReader::new(read).lines();
     let mut calls = vec![
@@ -661,7 +776,12 @@ async fn drive_sink_end(connection: transport::Connection, case: AlertRun, env: 
         ),
         (END_WITH_FAILED_SINK.name, json!(case)),
     ];
-    if matches!(case, AlertRun::Before(Reopen::Reuse) | AlertRun::Delayed) {
+    if matches!(case, AlertRun::Stale(_)) {
+        calls.push(("run.abort", json!({"run_id":"orders-run"})));
+    }
+    if matches!(case, AlertRun::Before(Reopen::Reuse) | AlertRun::Delayed)
+        || matches!(case, AlertRun::Stale(order) if order != ActivationOrder::Ended)
+    {
         calls.push(("run.discard", json!({"run_id":"orders-run"})));
         calls.push(("run.start", json!({"run_id":"orders-run"})));
     } else if matches!(case, AlertRun::Before(_)) {
@@ -674,48 +794,58 @@ async fn drive_sink_end(connection: transport::Connection, case: AlertRun, env: 
         calls.push((END_WITH_FAILED_SINK.name, json!(AlertRun::Replacement)));
     }
     let mut result = Value::Null;
+    let mut pending = None;
     for (id, (method, params)) in (1..).zip(calls) {
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
-        loop {
-            let reply: Value =
-                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            if reply["id"] == id {
-                assert!(reply.get("result").is_some(), "{reply}");
-                result = reply["result"].clone();
-                if method == "run.start" {
-                    assert_eq!(result["started_as"], "new");
+        if matches!(case, AlertRun::Stale(_)) && method == END_WITH_FAILED_SINK.name {
+            pause.ready.notified().await;
+            pending = Some(id);
+            continue;
+        }
+        result = sink_reply(&mut lines, id).await;
+        if method == "run.start" {
+            assert_eq!(result["started_as"], "new");
+        }
+        if method == "run.abort" {
+            assert_eq!(result["lifecycle"], "stopped");
+        }
+        if method == "run.discard" && case == AlertRun::Stale(ActivationOrder::RefusalBeforeReuse) {
+            pause.proceed.notify_one();
+            pause.ready.notified().await;
+        }
+        if result["queued"] == true {
+            let healthy = ALERT_CONFIG.replace("env:ORDERS", "env:HEALTHY");
+            match case {
+                AlertRun::Before(Reopen::ChangeChannels) => {
+                    env.user_configuration(&healthy.replace(".ops]", ".late]"));
                 }
-                if result["queued"] == true {
-                    let healthy = ALERT_CONFIG.replace("env:ORDERS", "env:HEALTHY");
-                    match case {
-                        AlertRun::Before(Reopen::ChangeChannels) => {
-                            env.user_configuration(&healthy.replace(".ops]", ".late]"));
-                        }
-                        AlertRun::Before(Reopen::NoChannels) => {
-                            env.user_configuration(
-                                healthy.split_once("[settings.notifications").unwrap().0,
-                            );
-                        }
-                        AlertRun::Before(Reopen::NoSinks) => env.user_configuration(""),
-                        AlertRun::Before(Reopen::Refused) => {
-                            let broken = ALERT_CONFIG
-                                .split_once("[settings.notifications")
-                                .unwrap()
-                                .0;
-                            env.user_configuration(&format!(
-                                "crawl.min_sink_guarantee = \"fenced\"\n{broken}"
-                            ));
-                        }
-                        _ => {}
-                    }
+                AlertRun::Before(Reopen::NoChannels) => {
+                    env.user_configuration(
+                        healthy.split_once("[settings.notifications").unwrap().0,
+                    );
                 }
-                break;
+                AlertRun::Before(Reopen::NoSinks) => env.user_configuration(""),
+                AlertRun::Before(Reopen::Refused) => {
+                    let broken = ALERT_CONFIG
+                        .split_once("[settings.notifications")
+                        .unwrap()
+                        .0;
+                    env.user_configuration(&format!(
+                        "crawl.min_sink_guarantee = \"fenced\"\n{broken}"
+                    ));
+                }
+                _ => {}
             }
         }
+    }
+    if let Some(id) = pending {
+        assert!(!env.folder().join("orders.sqlite").try_exists().unwrap());
+        pause.proceed.notify_one();
+        return sink_reply(&mut lines, id).await;
     }
     result
 }
@@ -748,7 +878,7 @@ async fn deliver_alert(
 ) -> Value {
     let destination = if matches!(
         case,
-        AlertRun::Resume | AlertRun::Inspect | AlertRun::Unavailable
+        AlertRun::Resume | AlertRun::Inspect | AlertRun::Unavailable | AlertRun::Stale(_)
     ) {
         env.folder().join("orders.sqlite")
     } else {
@@ -756,17 +886,25 @@ async fn deliver_alert(
     };
     let original = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let reply = ops.reply.clone();
-    let composition = Composition::default()
-        .with(goodfetch_engine::contribution())
-        .with(goodfetch_notification::contribution())
-        .with(goodfetch_sink::contribution())
-        .with(
-            Contribution::new("sink-alert")
-                .with_run_state_tables(goodfetch_dataset::TABLES)
-                .with_handler(Handler::new(&END_WITH_FAILED_SINK, move |case, context| {
-                    end_with_failed_sink(case, context, Arc::clone(&original), reply.clone())
-                })),
-        );
+    let pause = Arc::new(ActivationPause::default());
+    let handler_pause = Arc::clone(&pause);
+    let mut composition = Composition::default().with(goodfetch_engine::contribution());
+    if case != AlertRun::Stale(ActivationOrder::NoLedger) {
+        composition = composition.with(goodfetch_notification::contribution());
+    }
+    let composition = composition.with(goodfetch_sink::contribution()).with(
+        Contribution::new("sink-alert")
+            .with_run_state_tables(goodfetch_dataset::TABLES)
+            .with_handler(Handler::new(&END_WITH_FAILED_SINK, move |case, context| {
+                end_with_failed_sink(
+                    case,
+                    context,
+                    Arc::clone(&original),
+                    reply.clone(),
+                    Arc::clone(&handler_pause),
+                )
+            })),
+    );
     let identity = Identity {
         product: Product::Foxhound,
         product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -805,7 +943,8 @@ async fn deliver_alert(
     let (network, dialer) = transport::in_memory();
     let (ledger, held) = with_the_blocking_pool_held(async {
         let server = engine.run_attached(transport::Network::InMemory(network), deps);
-        let client = async { drive_sink_end(dialer.connect().await.unwrap(), case, env).await };
+        let client =
+            async { drive_sink_end(dialer.connect().await.unwrap(), case, env, &pause).await };
         // The last booked turn is at nine seconds on the held clock.
         let (result, ledger) =
             tokio::time::timeout(INTERVAL * 10, async { tokio::join!(server, client) })
@@ -897,6 +1036,49 @@ fn a_failed_notification_activation_stops_the_last_sink_pass() {
         assert_eq!(result, json!({"refused":true}));
         assert!(!env.folder().join("orders.sqlite").exists());
         assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+    });
+}
+
+/// Covers: `story:11-270`
+#[rstest::rstest]
+#[case::ended(ActivationOrder::Ended, false)]
+#[case::reused(ActivationOrder::Reused, true)]
+#[case::refusal_before_reuse(ActivationOrder::RefusalBeforeReuse, true)]
+#[case::no_channels(ActivationOrder::NoChannels, true)]
+#[case::no_ledger(ActivationOrder::NoLedger, true)]
+#[case::during_preparation(ActivationOrder::DuringPreparation, true)]
+fn an_ended_run_cannot_activate_a_sink_or_end_its_replacement(
+    #[case] order: ActivationOrder,
+    #[case] replacement: bool,
+) {
+    let env = TestEnv::new();
+    let settings = if order == ActivationOrder::NoChannels {
+        ALERT_CONFIG
+            .split_once("[settings.notifications")
+            .unwrap()
+            .0
+    } else {
+        ALERT_CONFIG
+    };
+    env.user_configuration(settings);
+    goodfetch_test_support::runtime().block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let spare = Receiver::start(vec![]).await;
+        let clock = Clock::paused(env.start_time());
+        let result = deliver_alert(&env, clock, &ops, &spare, AlertRun::Stale(order)).await;
+        assert!(ops.deliveries().is_empty() && spare.deliveries().is_empty());
+        assert!(
+            !env.folder().join("orders.sqlite").try_exists().unwrap(),
+            "{result}"
+        );
+        assert_eq!(
+            result,
+            json!({
+                "started":"run_state_unavailable",
+                "live_before_finish":replacement,
+                "live_after_finish":replacement,
+            })
+        );
     });
 }
 

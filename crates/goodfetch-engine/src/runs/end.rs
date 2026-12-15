@@ -19,10 +19,10 @@ use super::send_window::RunSendWindow;
 /// Sends a live Run's ending to the registry's loop without coupling
 /// [`RunEnd`] to the registry's command channel.
 pub(super) trait EndSender: Send + Sync {
-    /// Delivers `ending` for `run_id` to the registry's loop.
+    /// Delivers `ending` for the originating live Run to the registry's loop.
     fn send_end<'a>(
         &'a self,
-        run_id: RunId,
+        origin: Arc<Origin>,
         ending: Ending,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
@@ -40,18 +40,22 @@ pub(crate) enum StopPhase {
     Closing,
 }
 
+/// The registry can reuse a Run ID after discard (ADR 0102). Only handles
+/// of the same live Run share this decision marker.
+pub(super) struct Origin {
+    pub(super) run_id: RunId,
+    decided: OnceLock<()>,
+}
+
 /// The end of a live Run, which a function takes in place of the Run's
 /// handle to end it, to wait until it is let finish or to learn whether
 /// its end is decided (ADR 0145).
 #[derive(Clone)]
 pub struct RunEnd {
-    run_id: RunId,
+    pub(super) origin: Arc<Origin>,
     sender: Arc<dyn EndSender>,
     /// Whether `run.finish` let it finish, which only the registry sets.
     finish: watch::Receiver<bool>,
-    /// Whether its end is decided, which only the registry sets, in the
-    /// step of its loop that takes the Run's handle from its live Runs.
-    decided: Arc<OnceLock<()>>,
     /// Its send window, whose declared Effects a stop waits for.
     send_window: RunSendWindow,
     /// The safe-point stop phase, so `run.stop` does not time out while
@@ -63,7 +67,7 @@ impl std::fmt::Debug for RunEnd {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RunEnd")
-            .field("run_id", &self.run_id)
+            .field("run_id", &self.origin.run_id)
             .finish_non_exhaustive()
     }
 }
@@ -79,10 +83,12 @@ impl RunEnd {
         send_window: RunSendWindow,
     ) -> Self {
         Self {
-            run_id,
+            origin: Arc::new(Origin {
+                run_id,
+                decided: OnceLock::new(),
+            }),
             sender,
             finish,
-            decided: Arc::default(),
             send_window,
             phase: Arc::new(watch::Sender::new(StopPhase::Running)),
         }
@@ -98,13 +104,13 @@ impl RunEnd {
     /// finds the Run, on. What answers for a Run through a handle it holds,
     /// as a crawl's staging does, answers it as the registry would.
     pub fn is_decided(&self) -> bool {
-        self.decided.get().is_some()
+        self.origin.decided.get().is_some()
     }
 
     /// Marks the Run's end decided, in the registry's step that takes its
     /// handle from the live Runs.
     pub(super) fn decide(&self) {
-        self.decided.get_or_init(|| ());
+        self.origin.decided.get_or_init(|| ());
     }
 
     /// Whether `run.finish` let the Run finish: a driver that waits for new
@@ -142,6 +148,6 @@ impl RunEnd {
             self.send_window.settle(None).await;
             let _ = self.phase.send(StopPhase::Closing);
         }
-        self.sender.send_end(self.run_id.clone(), ending).await;
+        self.sender.send_end(Arc::clone(&self.origin), ending).await;
     }
 }

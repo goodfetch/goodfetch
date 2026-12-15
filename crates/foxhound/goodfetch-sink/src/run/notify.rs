@@ -13,7 +13,7 @@ use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, RunStateError, run_row};
 use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{RunKeys, RunParts, RunReader, Runs};
+use goodfetch_engine::runs::{RunEnd, RunKeys, RunParts, RunReader, Runs};
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_notification::dispatch::{
     DeliveryContext, deliver_queued_webhook, deterministic_event_id, queue_webhook_channels,
@@ -38,6 +38,7 @@ pub(super) const NOTIFICATION_FINISH_GRACE: Duration = Duration::from_secs(2);
 /// no Sinks or channels. Constructing a view of a Run does not activate it.
 pub(super) struct Activation {
     identity: RunIdentity,
+    end: RunEnd,
     state: RunState,
     entropy: RunEntropy,
     channels: Vec<(String, ChannelSettings)>,
@@ -48,6 +49,7 @@ impl Activation {
     pub(super) fn new(run: &RunParts, channels: Vec<(String, ChannelSettings)>) -> Self {
         Self {
             identity: run.identity.clone(),
+            end: run.end.clone(),
             state: run.state.clone(),
             entropy: run.entropy.clone(),
             channels,
@@ -55,21 +57,33 @@ impl Activation {
         }
     }
 
+    fn unavailable(&self, error: &RunStateError) -> CallError {
+        goodfetch_engine::run::state_unavailable(
+            self.identity.id().clone(),
+            self.identity.folder(),
+            &error.to_string(),
+        )
+    }
+
+    /// An ended Run can still read a ledger, even its replacement's at
+    /// the same path and epoch. Only the original driver can activate.
+    pub(super) fn ensure_live(&self) -> Result<(), CallError> {
+        if self.end.is_decided() {
+            return Err(self.unavailable(&RunStateError::Closed));
+        }
+        Ok(())
+    }
+
     pub(super) async fn start(&self, has_sinks: bool) -> Result<(), CallError> {
+        self.ensure_live()?;
         if self.state.epoch() == 1 && (!has_sinks || self.channels.is_empty()) {
             return Ok(());
         }
         self.owner
             .get_or_try_init(|| SinkOwner::activate(&self.state, &self.entropy))
             .await
-            .map_err(|error| {
-                goodfetch_engine::run::state_unavailable(
-                    self.identity.id().clone(),
-                    self.identity.folder(),
-                    &error.to_string(),
-                )
-            })?;
-        Ok(())
+            .map_err(|error| self.unavailable(&error))?;
+        self.ensure_live()
     }
 
     pub(super) fn subscribed(&self) -> bool {
@@ -101,9 +115,9 @@ pub(super) struct Notifier {
 impl Notifier {
     /// Capture this generation while it is live. A later resume can reuse
     /// the Run ID, but cannot extend this reader's wait for the writer.
-    pub(super) async fn start(&self) {
+    pub(super) async fn start(&self) -> Result<(), CallError> {
         if !self.activation.subscribed() {
-            return;
+            return Ok(());
         }
         if self.daemon.is_some()
             && let Err(error) = self
@@ -119,9 +133,11 @@ impl Notifier {
         {
             tracing::warn!(%error, "could not follow the Run for post-Run Notifications");
         }
+        self.activation.ensure_live()?;
         if self.activation.state.epoch() > 1 {
             self.spawn(Some(0));
         }
+        Ok(())
     }
 
     pub(super) fn queue(

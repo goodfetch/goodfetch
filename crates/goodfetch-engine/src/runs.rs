@@ -1497,7 +1497,7 @@ struct CommandEndSender(mpsc::Sender<Command>);
 impl end::EndSender for CommandEndSender {
     fn send_end<'a>(
         &'a self,
-        run_id: RunId,
+        origin: Arc<end::Origin>,
         ending: Ending,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         let end = match ending {
@@ -1506,7 +1506,7 @@ impl end::EndSender for CommandEndSender {
             Ending::Stopped(reason) => End::Stopped(reason),
         };
         Box::pin(async move {
-            let _ = self.0.send(Command::End(run_id, end)).await;
+            let _ = self.0.send(Command::End(origin, end)).await;
         })
     }
 }
@@ -1630,9 +1630,9 @@ enum Command {
         Option<RawMark>,
         oneshot::Sender<Result<Waiting, RunError>>,
     ),
-    End(RunId, End),
+    End(Arc<end::Origin>, End),
     /// One of the Run's own tasks or its run file's writer panicked (ADR 0148).
-    Panicked(RunId),
+    Panicked(Arc<end::Origin>),
     Uses(RunId, Product),
     Ended(RunId, Box<Ended>),
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
@@ -1849,11 +1849,10 @@ impl Command {
                 None => Reach::InOrder,
             },
             Self::Resume(request, ..) => Reach::Run(request.resume.run_id.clone()),
+            Self::End(origin, _) | Self::Panicked(origin) => Reach::Run(origin.run_id.clone()),
             Self::Finish(run_id, ..)
             | Self::ProgressMessage(run_id, ..)
             | Self::Abort(run_id, ..)
-            | Self::End(run_id, _)
-            | Self::Panicked(run_id)
             | Self::Uses(run_id, _)
             | Self::Live(run_id, _)
             | Self::Checkpoint(run_id, ..)
@@ -5271,9 +5270,12 @@ impl Registry {
                 let aborted = self.abort(&run_id, by, forwarded, raw).await;
                 self.reply(&run_id, aborted, answer);
             }
-            // An ended Run's report is read for no one.
-            Command::End(run_id, end) => _ = self.end_or_report(&run_id, end).await,
-            Command::Panicked(run_id) => self.panicked(&run_id).await,
+            Command::End(origin, end) => {
+                if self.live_origin(&origin).is_some() {
+                    let _ = self.end_or_report(&origin.run_id, end).await;
+                }
+            }
+            Command::Panicked(origin) => self.panicked(&origin).await,
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
             Command::StopAll(cause, answer) => {
@@ -5764,7 +5766,8 @@ impl Registry {
                     run.shared.send_window.settle(Some(by)).await;
                     if let Some(registry) = registry.upgrade() {
                         let end = End::Stopped(StopReason::Drain);
-                        let _ = registry.send(Command::End(run_id, end)).await;
+                        let origin = Arc::clone(&run.shared.end.origin);
+                        let _ = registry.send(Command::End(origin, end)).await;
                     }
                 });
                 reports.push(report);
@@ -5922,11 +5925,21 @@ impl Registry {
         }
     }
 
+    /// A driver or watcher can wake after discard and reuse. Check its
+    /// decision marker in the same registry step that acts on the Run.
+    fn live_origin(&self, origin: &Arc<end::Origin>) -> Option<&Live> {
+        self.live.get(&origin.run_id).filter(|live| {
+            live.run
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&run.shared.end.origin, origin))
+        })
+    }
+
     /// Watches `run`'s task owner and `live`'s run-file writer owner, telling
     /// the registry once either panics so the registry ends the Run from
     /// outside (ADR 0148). Exits once the Run ends or the registry stops.
     fn watch_panics(&self, live: &Live, run: &LiveRun) {
-        let run_id = live.id.clone();
+        let origin = Arc::clone(&run.shared.end.origin);
         let registry = self.runs.clone();
         let run_panicked = run.owner.panicked();
         let writer_panicked = live.writer.panicked();
@@ -5941,19 +5954,20 @@ impl Registry {
                 () = stopping.cancelled() => false,
             };
             if panicked && let Some(registry) = registry.upgrade() {
-                let _ = registry.send(Command::Panicked(run_id)).await;
+                let _ = registry.send(Command::Panicked(origin)).await;
             }
         });
     }
 
-    /// Ends the live Run `run_id` when one of its own tasks or its run file's
+    /// Ends the live Run when one of its own tasks or its run file's
     /// writer panicked (ADR 0148): `failed` with `engine_panicked` (`ended:
     /// run`) for a task of the Run, or left interrupted when its writer
     /// panicked. A Run whose end was already decided is left to that end.
-    async fn panicked(&mut self, run_id: &RunId) {
-        let Some(live) = self.live.get(run_id) else {
+    async fn panicked(&mut self, origin: &Arc<end::Origin>) {
+        let Some(live) = self.live_origin(origin) else {
             return;
         };
+        let run_id = &origin.run_id;
         if live.lifecycle != Lifecycle::Running {
             return;
         }

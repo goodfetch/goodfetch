@@ -297,10 +297,11 @@ impl Delivery {
     ///
     /// # Errors
     ///
-    /// Returns a Run state error if the Notification ledger cannot be
-    /// activated, or `sink_guarantee_unmet` for the first Sink whose probe
-    /// proved a weaker class than the Run's `crawl.min_sink_guarantee` or
-    /// failed under one. No Sink then delivers anything.
+    /// Returns a Run state error if the Run ended or the Notification ledger
+    /// cannot be activated, or `sink_guarantee_unmet` for the first Sink
+    /// whose probe proved a weaker class than the Run's
+    /// `crawl.min_sink_guarantee` or failed under one. No Sink then delivers
+    /// anything.
     ///
     /// # Cancel safety
     ///
@@ -326,8 +327,9 @@ impl Delivery {
     async fn probe_all(&self) -> Result<(), CallError> {
         self.notifications.start(!self.sinks.is_empty()).await?;
         for sink in &self.sinks {
-            sink.notifier.start().await;
+            sink.notifier.start().await?;
             self.probe_and_record(sink).await?;
+            self.notifications.ensure_live()?;
         }
         Ok(())
     }
@@ -576,21 +578,33 @@ impl Sink {
     /// Probes its destination, opening it first: the class it proves, or
     /// why it proved none (preserving `FailureKind::Auth` and policy refusals).
     async fn probe(&self) -> Result<GuaranteeClass, ProbeError> {
-        let driver = self.driver().await.map_err(|error| match error {
+        // Opening can suspend while resolving Secrets. Recheck before
+        // resuming it and on the blocking thread before the actual probe.
+        let activation = &self.notifier.activation;
+        let mut opening = std::pin::pin!(self.driver());
+        let driver = std::future::poll_fn(|context| {
+            activation.ensure_live().map_err(OpenError::Refused)?;
+            opening.as_mut().poll(context)
+        })
+        .await
+        .map_err(|error| match error {
             OpenError::Refused(call_error) => ProbeError::Refused(call_error),
             OpenError::Failed(cause) => ProbeError::Failed {
                 cause,
                 is_auth: false,
             },
         })?;
+        let activation = Arc::clone(activation);
         self.identity
             .owner()
-            .blocking(move || driver.lock().probe())
-            .await
-            .map_err(|failure| ProbeError::Failed {
-                is_auth: failure.kind() == FailureKind::Auth,
-                cause: probe_failed(&failure),
+            .blocking(move || {
+                activation.ensure_live().map_err(ProbeError::Refused)?;
+                driver.lock().probe().map_err(|failure| ProbeError::Failed {
+                    is_auth: failure.kind() == FailureKind::Auth,
+                    cause: probe_failed(&failure),
+                })
             })
+            .await
     }
 
     /// Checks destination reachability without wiping healthy unflushed

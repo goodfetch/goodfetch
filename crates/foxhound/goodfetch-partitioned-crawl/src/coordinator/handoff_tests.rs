@@ -1958,7 +1958,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
             epoch: LeadEpoch::new(1),
             token: "losing".to_owned(),
         };
-        state.cleanup_failed_partition_start(id, &losing_handle, Some(&losing_ticket));
+        state.cleanup_failed_partition_start(id, &losing_handle, Some(&losing_ticket), &[], 0);
 
         let fwd = client.extensions[super::PEER_FORWARD_STATUS]
             .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id": id}))
@@ -2762,6 +2762,15 @@ pub(super) fn inline_store_at(path: PathBuf) -> (Arc<TaskOwner>, UserStore) {
     (owner, store)
 }
 
+pub(super) async fn persist_record(state: &State, crawl_id: &RunId) -> Result<(), CallError> {
+    let store = state.bound_store()?;
+    let registry = Arc::clone(&state.registry);
+    let id = crawl_id.clone();
+    crate::store::save_current(&store, move || registry.read().known.get(&id).cloned())
+        .await
+        .map_err(|error| super::store_error(&error))
+}
+
 fn registered_crawl(state: &State, name: &str) -> PartitionedCrawlRecord {
     let id = RunId::parse(name).unwrap();
     let map = PartitionMap::new(
@@ -2794,6 +2803,7 @@ async fn unregister_does_not_forget_a_crawl_when_the_persisted_attempt_changed()
             .unregister(&record.crawl_id, Some(&guard))
             .await
             .unwrap()
+            .deleted()
     );
     assert!(state.get_known(&record.crawl_id).is_some());
     assert_eq!(
@@ -2822,8 +2832,7 @@ async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
         () = std::future::ready(()) => {}
     }
     assert_eq!(
-        state
-            .persist_record(&record.crawl_id)
+        persist_record(&state, &record.crawl_id)
             .await
             .unwrap_err()
             .code(),
@@ -3526,7 +3535,7 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     state.bind_store(store.clone());
     let mut record = registered_crawl(&state, "retry-incomplete");
     let crawl_id = record.crawl_id.clone();
-    state.persist_record(&crawl_id).await.unwrap();
+    persist_record(&state, &crawl_id).await.unwrap();
     state
         .commit_known_record(&crawl_id, |_, pending| {
             pending.deferred.insert("joining".to_owned());
@@ -5480,8 +5489,10 @@ async fn full_registration_supplies_the_report_budget_after_an_early_map_and_res
     let early = registered_crawl(&state, "early-map");
     let mut registration = serde_json::to_value(&early).unwrap();
     registration["report_domain_bytes"] = json!(17);
-    state.cache_fresh_registration(serde_json::from_value(registration).unwrap(), None);
-    state.persist_record(&early.crawl_id).await.unwrap();
+    state
+        .commit_registration(serde_json::from_value(registration).unwrap(), None, false)
+        .await
+        .unwrap();
     let restarted = Arc::new(State::new(CrawlRuntime::default()));
     restarted.bind_store(store);
     restarted.hydrate().await.unwrap();
@@ -5522,7 +5533,7 @@ async fn repeated_domains_across_sources_share_the_persisted_budget() {
     crawl.incomplete_forwards.extend((0..2).map(failure));
     let cached = state.cache_record(crawl);
     assert!(cached.incomplete_forwards[1].domains_truncated);
-    state.persist_record(&id).await.unwrap();
+    persist_record(&state, &id).await.unwrap();
     for source in 2..5 {
         report_failure(&state, &id, failure(source)).await.unwrap();
     }
@@ -5555,7 +5566,7 @@ async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
     lead.bind_store(store.clone());
     let crawl = registered_crawl(&lead, "replay");
     let id = &crawl.crawl_id;
-    lead.persist_record(id).await.unwrap();
+    persist_record(&lead, id).await.unwrap();
     let earlier = ForwardingIncompleteRecord {
         code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
         source_partition: 0,
@@ -5619,7 +5630,7 @@ async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_c
     lead.bind_store(store.clone());
     let record = registered_crawl(&lead, "overlap");
     let id = &record.crawl_id;
-    lead.persist_record(id).await.unwrap();
+    persist_record(&lead, id).await.unwrap();
     let other = Arc::new(State::new(CrawlRuntime::default()));
     other.bind_store(store.clone());
     other.hydrate().await.unwrap();
@@ -5639,7 +5650,7 @@ async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_c
     report_failure(&other, id, second.clone()).await.unwrap();
     let committed = load_record(&store, id).await.unwrap().unwrap();
     let cached = other.get_known(id).unwrap();
-    assert!(lead.unregister(id, None).await.unwrap());
+    assert!(lead.unregister(id, None).await.unwrap().deleted());
     let late = report_failure(&other, id, second.clone()).await;
     let after = load_record(&store, id).await.unwrap();
     owner.stop().await;
@@ -5690,7 +5701,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     state.cache_record(record_e3.clone());
 
     // Poll up to enqueueing without letting the inline writer take its turn.
-    let mut queued = std::pin::pin!(state.persist_record(&crawl_id));
+    let mut queued = std::pin::pin!(persist_record(&state, &crawl_id));
     tokio::select! {
         biased;
         result = &mut queued => panic!("write ran before yielding: {result:?}"),
@@ -5736,7 +5747,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     let fresh_state = State::new(CrawlRuntime::default());
     fresh_state.bind_store(store.clone());
     fresh_state.cache_record(record_e3);
-    fresh_state.persist_record(&crawl_id).await.unwrap();
+    persist_record(&fresh_state, &crawl_id).await.unwrap();
     assert_eq!(
         crate::store::load_record(&store, &crawl_id).await.unwrap(),
         Some(record_e4),
@@ -8282,7 +8293,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         to_peer_address: "worker-b:9672".to_owned(),
         map_epoch: 2,
     };
-    state.persist_record(&crawl_id).await.unwrap();
+    persist_record(&state, &crawl_id).await.unwrap();
     state
         .commit_known_record(&crawl_id, move |_, pending| {
             pending.domains.push(pending_item);
@@ -10549,7 +10560,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 "StandaloneResume must advance forwarder_seq past seq_before_resume"
             );
 
-            state.cleanup_failed_partition_start(id, &h_start, Some(&ticket));
+            state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &[], 0);
             drop(opening);
 
             // Direction B: ForwarderFor::Start carrying max_replaceable_seq < H_resume.attached_seq()
@@ -11240,6 +11251,630 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
                 "unsettled OpeningPartition::drop must stop the spawned forwarder task"
             );
             client.prepare(&map.slots[1], &map, "a3-retry").await;
+        },
+    )
+    .await;
+}
+
+fn two_worker_routes() -> Vec<MemberRoute> {
+    vec![
+        MemberRoute {
+            member: "worker-a".to_owned(),
+            peer_address: "worker-a:9671".to_owned(),
+            advertise_url: None,
+        },
+        MemberRoute {
+            member: "worker-b".to_owned(),
+            peer_address: "worker-b:9671".to_owned(),
+            advertise_url: None,
+        },
+    ]
+}
+
+async fn serve_extension_until_done(
+    extensions: BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
+    sender: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<MemberCall>,
+    done: &tokio::sync::Notify,
+) {
+    loop {
+        tokio::select! {
+            call = rx.recv() => {
+                let Some(call) = call else { break; };
+                let resp = extensions[call.method.as_str()]
+                    .handle(sender.to_owned(), LeadEpoch::new(1), call.params)
+                    .await;
+                let _ = call.answer.send(resp);
+            }
+            () = done.notified() => break,
+        }
+    }
+}
+
+/// Regression for R4b Defect 1: overlapping failed starts on a real Lead (where
+/// `call_lead_extension` dispatches locally to Lead's own `RegisterHandler`)
+/// must broadcast each attempt's own `start_token` (never `"superseded"`),
+/// retire each failed attempt on `LaunchFailure::Rejected`, and leave zero
+/// ghost records across Lead, `worker-a`, and `worker-b`.
+#[tokio::test(start_paused = true)]
+async fn overlapping_double_failed_start_on_real_lead_leaves_no_ghost_across_three_members() {
+    let lead_env = TestEnv::new();
+    let (a_tx, mut a_rx) = tokio::sync::mpsc::channel(32);
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::channel(32);
+    let (lead_self_tx, mut lead_self_rx) = tokio::sync::mpsc::channel::<MemberCall>(32);
+
+    let mut lead_peer = ScriptedPeer::ok("lead").with_eligible(two_worker_routes());
+    lead_peer.is_lead = true;
+    lead_peer.lead_channel = Some(lead_self_tx);
+    lead_peer.workers =
+        BTreeMap::from([("worker-a".to_owned(), a_tx), ("worker-b".to_owned(), b_tx)]);
+    let lead_peer: Arc<dyn GroupPeer> = Arc::new(lead_peer);
+
+    let b_prep1_held = Arc::new(tokio::sync::Notify::new());
+    let release_b_prep1 = Arc::new(tokio::sync::Notify::new());
+
+    let worker_a = run_member_engine("worker-a", 2011, None, |mut client| async move {
+        serve_member_calls(&mut client, &mut a_rx).await;
+    });
+
+    let worker_b = {
+        let b_prep1_held = Arc::clone(&b_prep1_held);
+        let release_b_prep1 = Arc::clone(&release_b_prep1);
+        run_member_engine("worker-b", 2012, None, move |mut client| async move {
+            let mut prep_count = 0_usize;
+            let mut held_prep1: Option<MemberCall> = None;
+            loop {
+                tokio::select! {
+                    call = b_rx.recv() => {
+                        let Some(call) = call else { break; };
+                        if call.method == super::PEER_PREPARE_MEMBER {
+                            prep_count += 1;
+                            if prep_count == 1 {
+                                held_prep1 = Some(call);
+                                b_prep1_held.notify_one();
+                                continue;
+                            }
+                            let _ = call.answer.send(Err(CallError::new(
+                                &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                                "worker-b unreachable on second prepare",
+                                &(),
+                            )));
+                            continue;
+                        }
+                        let resp = member_answer(&mut client, &call.method, call.params).await;
+                        let _ = call.answer.send(resp);
+                    }
+                    () = release_b_prep1.notified(), if held_prep1.is_some() => {
+                        let held = held_prep1.take().unwrap();
+                        let _ = held.answer.send(Err(CallError::new(
+                            &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                            "worker-b unreachable on first prepare",
+                            &(),
+                        )));
+                    }
+                }
+            }
+        })
+    };
+
+    let coordinator = async move {
+        let (engine, mut dependencies, extensions) =
+            build_test_engine(&lead_env, &CrawlRuntime::default(), lead_peer, 2013);
+        dependencies.clock = Clock::paused(lead_env.start_time());
+        let (network, dialer) = transport::in_memory();
+        let done = Arc::new(tokio::sync::Notify::new());
+        let lead_self_srv =
+            serve_extension_until_done(extensions, "lead", &mut lead_self_rx, &done);
+        let driver = async {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let params = partitioned_start_params(0);
+            write_rpc(&mut writer, "start1", "crawl.start", params.clone()).await;
+            b_prep1_held.notified().await;
+
+            write_rpc(&mut writer, "start2", "crawl.start", params).await;
+            let start2 = read_rpc_id(&mut lines, "start2").await;
+            assert_eq!(start2["error"]["data"]["code"], "run_busy", "{start2}");
+
+            release_b_prep1.notify_one();
+            let start1 = read_rpc_id(&mut lines, "start1").await;
+            assert_eq!(
+                start1["error"]["data"]["code"], "group_member_unreachable",
+                "{start1}"
+            );
+            done.notify_one();
+        };
+        let (served, (), ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver,
+            lead_self_srv
+        );
+        served.unwrap();
+        has_binding(&lead_env).await
+    };
+
+    let (saved_lead, (saved_a, ()), (saved_b, ())) = tokio::join!(coordinator, worker_a, worker_b);
+    assert!(
+        !saved_lead && !saved_a && !saved_b,
+        "overlapping failed starts with 0 usage must leave no ghost record: lead={saved_lead} a={saved_a} b={saved_b}"
+    );
+}
+
+/// Regression for R4b Defect 1: when a non-Lead (`worker-a`) runs a failed
+/// Start 2 while Start 1's `PEER_UNREGISTER` to `worker-a` is still in flight,
+/// retiring Start 2 and then delivering Start 1's delayed unregister must leave
+/// zero ghost records across Lead, `worker-a`, and `worker-b`.
+#[tokio::test(start_paused = true)]
+async fn delayed_worker_unregister_with_non_lead_failed_start_leaves_no_ghost_across_three_members()
+{
+    let lead_env = TestEnv::new();
+    let worker_a_env = TestEnv::new();
+    let (a_tx, mut a_rx) = tokio::sync::mpsc::channel(32);
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::channel(32);
+    let (lead_ext_tx, mut lead_ext_rx) = tokio::sync::mpsc::channel::<MemberCall>(32);
+
+    let mut lead_peer = ScriptedPeer::ok("lead").with_eligible(two_worker_routes());
+    lead_peer.is_lead = true;
+    lead_peer.workers = BTreeMap::from([
+        ("worker-a".to_owned(), a_tx),
+        ("worker-b".to_owned(), b_tx.clone()),
+    ]);
+    let lead_peer: Arc<dyn GroupPeer> = Arc::new(lead_peer);
+
+    let mut worker_a_peer = ScriptedPeer::ok("worker-a").with_eligible(two_worker_routes());
+    worker_a_peer.is_lead = false;
+    worker_a_peer.lead_channel = Some(lead_ext_tx);
+    worker_a_peer.workers = BTreeMap::from([("worker-b".to_owned(), b_tx)]);
+    let worker_a_peer: Arc<dyn GroupPeer> = Arc::new(worker_a_peer);
+
+    let a_unreg1_held = Arc::new(tokio::sync::Notify::new());
+    let release_a_unreg1 = Arc::new(tokio::sync::Notify::new());
+    let start2_done = Arc::new(tokio::sync::Notify::new());
+    let start1_done = Arc::new(tokio::sync::Notify::new());
+
+    let worker_b = run_member_engine("worker-b", 2021, None, |mut client| async move {
+        while let Some(call) = b_rx.recv().await {
+            if call.method == super::PEER_PREPARE_MEMBER {
+                let _ = call.answer.send(Err(CallError::new(
+                    &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                    "worker-b unreachable on prepare",
+                    &(),
+                )));
+                continue;
+            }
+            let resp = member_answer(&mut client, &call.method, call.params).await;
+            let _ = call.answer.send(resp);
+        }
+    });
+
+    let worker_a_node = {
+        let a_unreg1_held = Arc::clone(&a_unreg1_held);
+        let release_a_unreg1 = Arc::clone(&release_a_unreg1);
+        let start2_done = Arc::clone(&start2_done);
+        let start1_done = Arc::clone(&start1_done);
+        async move {
+            let (engine, mut dependencies, extensions) =
+                build_test_engine(&worker_a_env, &CrawlRuntime::default(), worker_a_peer, 2022);
+            dependencies.clock = Clock::paused(worker_a_env.start_time());
+            let (network, dialer) = transport::in_memory();
+            let ext_srv = async {
+                let mut held_unreg: Option<MemberCall> = None;
+                let mut held_once = false;
+                loop {
+                    tokio::select! {
+                        call = a_rx.recv() => {
+                            let Some(call) = call else { break; };
+                            if !held_once && call.method == super::PEER_UNREGISTER {
+                                held_once = true;
+                                held_unreg = Some(call);
+                                a_unreg1_held.notify_one();
+                                continue;
+                            }
+                            let resp = extensions[call.method.as_str()]
+                                .handle("lead".to_owned(), LeadEpoch::new(1), call.params)
+                                .await;
+                            let _ = call.answer.send(resp);
+                        }
+                        () = release_a_unreg1.notified(), if held_unreg.is_some() => {
+                            let held = held_unreg.take().unwrap();
+                            let resp = extensions[held.method.as_str()]
+                                .handle("lead".to_owned(), LeadEpoch::new(1), held.params)
+                                .await;
+                            let _ = held.answer.send(resp);
+                        }
+                    }
+                }
+            };
+            let driver = async {
+                let (mut writer, mut lines) = connect_and_hello(dialer).await;
+                a_unreg1_held.notified().await;
+                let start2 = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    "start2_on_a",
+                    "crawl.start",
+                    partitioned_start_params(0),
+                )
+                .await;
+                assert_eq!(
+                    start2["error"]["data"]["code"], "group_member_unreachable",
+                    "{start2}"
+                );
+                release_a_unreg1.notify_one();
+                start2_done.notify_one();
+                start1_done.notified().await;
+            };
+            let (served, (), ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+                ext_srv
+            );
+            served.unwrap();
+            has_binding(&worker_a_env).await
+        }
+    };
+
+    let lead_node = async move {
+        let (engine, mut dependencies, extensions) =
+            build_test_engine(&lead_env, &CrawlRuntime::default(), lead_peer, 2023);
+        dependencies.clock = Clock::paused(lead_env.start_time());
+        let (network, dialer) = transport::in_memory();
+        let done_srv = Arc::new(tokio::sync::Notify::new());
+        let lead_srv =
+            serve_extension_until_done(extensions, "worker-a", &mut lead_ext_rx, &done_srv);
+        let driver = async {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let start1 = send_rpc(
+                &mut writer,
+                &mut lines,
+                "start1_on_lead",
+                "crawl.start",
+                partitioned_start_params(0),
+            )
+            .await;
+            assert_eq!(
+                start1["error"]["data"]["code"], "group_member_unreachable",
+                "{start1}"
+            );
+            start2_done.notified().await;
+            start1_done.notify_one();
+            done_srv.notify_one();
+        };
+        let (served, (), ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver,
+            lead_srv
+        );
+        served.unwrap();
+        has_binding(&lead_env).await
+    };
+
+    let (saved_lead, saved_a, (saved_b, ())) = tokio::join!(lead_node, worker_a_node, worker_b);
+    assert!(
+        !saved_lead && !saved_a && !saved_b,
+        "non-Lead Start 2 with delayed worker-a unregister must leave no ghost: lead={saved_lead} a={saved_a} b={saved_b}"
+    );
+}
+
+type UnregisterLog = Arc<Mutex<Vec<String>>>;
+
+fn recording_unregister_peer() -> (Arc<dyn GroupPeer>, UnregisterLog, UnregisterLog) {
+    let lead_unreg_sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let worker_unreg_sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lead_rec = Arc::clone(&lead_unreg_sent);
+    let worker_rec = Arc::clone(&worker_unreg_sent);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+        "lead",
+        move |method, payload| {
+            if method == super::PEER_UNREGISTER {
+                worker_rec.lock().push(
+                    payload["expected_start_token"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+            Ok(json!({ "ok": true, "removed": false }))
+        },
+        move |method, payload| {
+            if method == super::PEER_UNREGISTER {
+                lead_rec.lock().push(
+                    payload["expected_start_token"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+            Ok(json!({ "ok": true, "removed": false }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+    (peer, lead_unreg_sent, worker_unreg_sent)
+}
+
+/// Regression for R4b Defect 1: `unregister_failed_start` must still fan out
+/// guarded `PEER_UNREGISTER` to Lead and remote slot members when local
+/// `State::unregister` retires one attempt from `RegistrationAttempts::Multiple`.
+#[tokio::test(start_paused = true)]
+async fn unregister_failed_start_fans_out_when_local_attempt_retired() {
+    let env = TestEnv::new();
+    let map = admission_map();
+    let crawl_id = RunId::parse("retire-fanout").unwrap();
+
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store);
+
+    let mut r1 = PartitionedCrawlRecord::from_map(crawl_id.clone(), map.clone(), 100);
+    r1.start_token = Some("t1".to_owned());
+    let mut r2 = PartitionedCrawlRecord::from_map(crawl_id, map, 101);
+    r2.start_token = Some("t2".to_owned());
+    state
+        .commit_registration(r1.clone(), Some("lead".to_owned()), false)
+        .await
+        .unwrap();
+    state
+        .commit_registration(r2, Some("lead".to_owned()), false)
+        .await
+        .unwrap();
+
+    let (peer, lead_unreg_sent, worker_unreg_sent) = recording_unregister_peer();
+    super::unregister_failed_start(&state, &peer, &r1).await;
+    let worker_calls = worker_unreg_sent.lock().clone();
+    let lead_calls = lead_unreg_sent.lock().clone();
+    owner.stop().await;
+
+    assert_eq!(lead_calls, vec!["t1".to_owned()]);
+    assert_eq!(worker_calls, vec!["t1".to_owned()]);
+}
+
+/// Regression for R4b Defect 1: `unregister_failed_start` must still fan out
+/// guarded `PEER_UNREGISTER` to Lead and remote slot members when the crawl is
+/// absent locally (`Missing`).
+#[tokio::test(start_paused = true)]
+async fn unregister_failed_start_fans_out_when_local_attempt_missing() {
+    let env = TestEnv::new();
+    let map = admission_map();
+    let crawl_id = RunId::parse("missing-fanout").unwrap();
+
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store);
+
+    let mut r1 = PartitionedCrawlRecord::from_map(crawl_id, map, 100);
+    r1.start_token = Some("t1".to_owned());
+
+    let (peer, lead_unreg_sent, worker_unreg_sent) = recording_unregister_peer();
+    super::unregister_failed_start(&state, &peer, &r1).await;
+    let worker_calls = worker_unreg_sent.lock().clone();
+    let lead_calls = lead_unreg_sent.lock().clone();
+    owner.stop().await;
+
+    assert_eq!(lead_calls, vec!["t1".to_owned()]);
+    assert_eq!(worker_calls, vec!["t1".to_owned()]);
+}
+
+/// Regression for R4b Defect 1: if a non-Lead registers on Lead first and then
+/// fails its own local `commit_registration` (SQLite error), Lead's accepted
+/// registration must be rolled back via guarded `PEER_UNREGISTER`.
+#[tokio::test(start_paused = true)]
+async fn non_lead_local_commit_failure_rolls_back_registration_on_lead() {
+    let lead_env = TestEnv::new();
+    let worker_c_env = TestEnv::new();
+    let (lead_ext_tx, mut lead_ext_rx) = tokio::sync::mpsc::channel::<MemberCall>(16);
+
+    let mut worker_c_peer = ScriptedPeer::ok("worker-c").with_eligible(two_worker_routes());
+    worker_c_peer.is_lead = false;
+    worker_c_peer.lead_channel = Some(lead_ext_tx);
+
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_lead = Arc::clone(&done);
+
+    let lead_node = async move {
+        let (engine, mut dependencies, extensions) = build_test_engine(
+            &lead_env,
+            &CrawlRuntime::default(),
+            Arc::new(ScriptedPeer::ok("lead")),
+            2051,
+        );
+        dependencies.clock = Clock::paused(lead_env.start_time());
+        let (network, dialer) = transport::in_memory();
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let _ = send_rpc(&mut writer, &mut lines, "u", "usage.list", json!({})).await;
+            serve_extension_until_done(extensions, "worker-c", &mut lead_ext_rx, &done_lead).await;
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+        has_binding(&lead_env).await
+    };
+
+    let worker_c_node = async move {
+        let runtime = CrawlRuntime::default();
+        let state = Arc::new(State::new(runtime.clone()));
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+            .with(goodfetch_crawl::contribution_with(&runtime))
+            .with(super::contribution_for_state(&state));
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_group_peer(Arc::new(worker_c_peer));
+        let dependencies = Dependencies {
+            home: Home::new(worker_c_env.home().to_path_buf()),
+            clock: Clock::paused(worker_c_env.start_time()),
+            entropy: Entropy::seeded(2052),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::default(),
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let _ = send_rpc(&mut writer, &mut lines, "u", "usage.list", json!({})).await;
+            let store = state.bound_store().unwrap();
+            store
+                .write(|db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER fail_local_insert BEFORE INSERT ON partitioned_crawls
+                         BEGIN SELECT RAISE(ABORT, 'worker-c local disk full'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+
+            let reply = send_rpc(
+                &mut writer,
+                &mut lines,
+                "start_c_fail_local",
+                "crawl.start",
+                partitioned_start_params(0),
+            )
+            .await;
+            assert_eq!(reply["error"]["data"]["code"], "internal_error", "{reply}");
+            done.notify_one();
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    };
+
+    let (saved_lead, ()) = tokio::join!(lead_node, worker_c_node);
+    assert!(
+        !saved_lead,
+        "non-Lead local commit_registration failure must roll back Lead registration"
+    );
+}
+
+/// Regression for R4b Defect 2: `cleanup_failed_partition_start` must preserve
+/// concurrent `run.resume`'s cached `domain_keys`, `durability_policies`,
+/// `run_folders`, `draining_out_epochs`, and pre-existing rebalance
+/// `held_incoming_fences` when `start_partition` fails while `H_start` is still
+/// in `active_forwarders`.
+#[tokio::test]
+async fn cleanup_failed_partition_start_preserves_resume_domain_keys_and_preexisting_fences() {
+    with_state_admission_client_ctx(
+        BlockingPolicy::Threads,
+        |client, state, map, captured_ctx| async move {
+            let slot = &map.slots[0];
+            let id = &slot.run_id;
+
+            let record = state.get_known(&RunId::parse("binding").unwrap()).unwrap();
+            let mut override_settings = serde_json::Map::new();
+            override_settings.insert(
+                "crawl".to_owned(),
+                json!({ "domain_keys": { "override.test": "resume-group" } }),
+            );
+            let dk = state.domain_keys_for(&record, id, &override_settings);
+            assert_eq!(dk.key("override.test"), "resume-group");
+            let pre_policy = super::forwarder::ForwardDurabilityPolicy {
+                report_domain_bytes: 99,
+                ..super::forwarder::ForwardDurabilityPolicy::default()
+            };
+            state.set_durability_policy(id.clone(), pre_policy);
+            state.set_run_folder(id.clone(), PathBuf::from("/tmp/existing-resume-folder"));
+            state.record_held_incoming_fences(
+                id,
+                2,
+                [("rebalanced.test".to_owned(), Some("worker-b".to_owned()))],
+                false,
+            );
+            state.record_draining_out_epochs(id, 2, ["draining.test".to_owned()]);
+
+            client.prepare(slot, &map, "lose-start").await;
+            let (_, ticket, mut opening) = state.take_prepared(id, Some("lose-start")).unwrap();
+            let ticket = ticket.expect("ticketed");
+            let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+            let ctx = captured_ctx.lock().clone().expect("ctx");
+            let (_router, h_start) = state
+                .attach_forwarder(
+                    super::forwarder::ForwarderTarget {
+                        crawl_id: RunId::parse("binding").unwrap(),
+                        local_partition: 0,
+                        local_run_id: id.clone(),
+                        map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                        domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                        run_folder: None,
+                        durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                        delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    peer,
+                    &ctx,
+                    &super::ForwarderFor::Start {
+                        ticket: Some(ticket.clone()),
+                        max_replaceable_seq: state.forwarder_seq(),
+                    },
+                )
+                .unwrap();
+            opening.record_attached(&h_start);
+            let inserted = state.record_held_incoming_fences(
+                id,
+                2,
+                [
+                    ("init-only.test".to_owned(), None),
+                    ("rebalanced.test".to_owned(), None),
+                ],
+                false,
+            );
+            assert_eq!(inserted, vec!["init-only.test".to_owned()]);
+
+            state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &inserted, 2);
+            drop(opening);
+
+            let surviving_dk = state.domain_keys_for(&record, id, &serde_json::Map::new());
+            assert_eq!(
+                surviving_dk.key("override.test"),
+                "resume-group",
+                "cleanup_failed_partition_start must preserve concurrent run.resume domain_keys"
+            );
+            assert_eq!(
+                state.registry.read().durability_policies.get(id).copied(),
+                Some(pre_policy),
+                "cleanup_failed_partition_start must preserve pre-existing durability_policies"
+            );
+            assert_eq!(
+                state.run_folder(id),
+                Some(PathBuf::from("/tmp/existing-resume-folder")),
+                "cleanup_failed_partition_start must preserve pre-existing run_folders"
+            );
+            assert!(
+                !state
+                    .registry
+                    .read()
+                    .held_incoming_fences
+                    .contains_key(&(id.clone(), "init-only.test".to_owned())),
+                "cleanup_failed_partition_start must remove held_incoming_fences newly inserted by this start"
+            );
+            assert!(
+                state
+                    .registry
+                    .read()
+                    .held_incoming_fences
+                    .contains_key(&(id.clone(), "rebalanced.test".to_owned())),
+                "cleanup_failed_partition_start must preserve pre-existing held_incoming_fences"
+            );
+            assert!(
+                state
+                    .registry
+                    .read()
+                    .draining_out_epochs
+                    .contains_key(&(id.clone(), "draining.test".to_owned())),
+                "cleanup_failed_partition_start must preserve pre-existing draining_out_epochs"
+            );
         },
     )
     .await;

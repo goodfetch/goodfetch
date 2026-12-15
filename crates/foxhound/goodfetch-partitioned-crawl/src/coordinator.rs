@@ -1059,6 +1059,36 @@ enum RecordChange {
     Assignment,
 }
 
+/// Outcome of a local failed-start unregister check against SQLite and the
+/// in-memory registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnregisterOutcome {
+    /// The crawl was deleted locally (SQLite row and/or in-memory metadata).
+    Deleted,
+    /// Only this attempt was retired from `RegistrationAttempts::Multiple`
+    /// while other attempts remain; remote peers may still hold this attempt
+    /// and must be notified.
+    RetiredAttempt,
+    /// Neither SQLite nor the in-memory registry held this crawl locally (for
+    /// example, a non-Lead local commit failure after Lead accepted); remote
+    /// peers may still hold this attempt and must be notified.
+    Missing,
+    /// The crawl exists locally and is protected from failed-start removal
+    /// (`map_epoch > 1`, `Committed`, active/prepared Partition, or attempt
+    /// mismatch); do not broadcast `partition.unregister`.
+    Protected,
+}
+
+impl UnregisterOutcome {
+    fn deleted(self) -> bool {
+        matches!(self, Self::Deleted)
+    }
+
+    fn should_notify_peers(self) -> bool {
+        !matches!(self, Self::Protected)
+    }
+}
+
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
 /// Holds NO strong `EngineContext` or `Runs` handles so shutdown never forms an
@@ -1922,7 +1952,8 @@ impl State {
         map_epoch: u64,
         domains: impl IntoIterator<Item = (String, Option<String>)>,
         snapshot_installed: bool,
-    ) {
+    ) -> Vec<String> {
+        let mut inserted = Vec::new();
         let mut registry = self.registry.write();
         let CrawlRegistry {
             held_incoming_fences,
@@ -1930,10 +1961,9 @@ impl State {
             ..
         } = &mut *registry;
         for (domain_key, from_member) in domains {
-            let key = (run_id.clone(), domain_key);
-            if !held_incoming_fences.contains_key(&key)
-                && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES
-            {
+            let key = (run_id.clone(), domain_key.clone());
+            let is_new = !held_incoming_fences.contains_key(&key);
+            if is_new && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
                 held_incoming_fences.retain(|(rid, _), _| by_partition_run.contains_key(rid));
                 while held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
                     let Some(victim) = held_incoming_fences
@@ -1968,7 +1998,11 @@ impl State {
                     sources: FenceSourceProvenance::from_option(incoming_from),
                     snapshot_installed_epoch,
                 });
+            if is_new {
+                inserted.push(domain_key);
+            }
         }
+        inserted
     }
 
     fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
@@ -2378,17 +2412,20 @@ impl State {
         }
     }
 
-    fn remove_crawl_metadata(&self, crawl_id: &RunId, guard: Option<&FailedStartGuard>) -> bool {
+    fn remove_crawl_metadata(
+        &self,
+        crawl_id: &RunId,
+        guard: Option<&FailedStartGuard>,
+    ) -> UnregisterOutcome {
         let now = self.monotonic_now();
         {
             let mut forwarders = self.active_forwarders.lock();
             let mut registry = self.registry.write();
             if let Some(failed_guard) = guard {
-                let matches_record = registry
-                    .known
-                    .get(crawl_id)
-                    .is_some_and(|record| record.matches_failed_start(failed_guard));
-                if !matches_record
+                let Some(record) = registry.known.get(crawl_id) else {
+                    return UnregisterOutcome::Missing;
+                };
+                if !record.matches_failed_start(failed_guard)
                     || !registry.allows_live_failed_start_removal(
                         crawl_id,
                         failed_guard.expected_start_token(),
@@ -2396,11 +2433,11 @@ impl State {
                         &forwarders,
                     )
                 {
-                    return false;
+                    return UnregisterOutcome::Protected;
                 }
             }
             let Some(part_ids) = registry.remove_crawl(crawl_id, guard) else {
-                return false;
+                return UnregisterOutcome::Missing;
             };
             for part_id in &part_ids {
                 if let Some(handle) = forwarders.remove(part_id) {
@@ -2409,7 +2446,7 @@ impl State {
             }
         }
         self.cancel_reconciler(crawl_id);
-        true
+        UnregisterOutcome::Deleted
     }
 
     fn cleanup_failed_partition_start(
@@ -2417,6 +2454,8 @@ impl State {
         part_run_id: &RunId,
         failed_handle: &Arc<ForwarderHandle>,
         failed_ticket: Option<&StartTicket>,
+        inserted_held_domains: &[String],
+        inserted_epoch: u64,
     ) {
         let owns_active = {
             let mut forwarders = self.active_forwarders.lock();
@@ -2428,16 +2467,25 @@ impl State {
                 if let Some(current) = forwarders.remove(part_run_id) {
                     current.cancel();
                 }
-                let mut registry = self.registry.write();
-                registry.domain_keys.remove(part_run_id);
-                registry.durability_policies.remove(part_run_id);
-                registry.run_folders.remove(part_run_id);
-                registry
-                    .held_incoming_fences
-                    .retain(|(run_id, _), _| run_id != part_run_id);
-                registry
-                    .draining_out_epochs
-                    .retain(|(run_id, _), _| run_id != part_run_id);
+                if !inserted_held_domains.is_empty() {
+                    let mut registry = self.registry.write();
+                    for domain in inserted_held_domains {
+                        let key = (part_run_id.clone(), domain.clone());
+                        let removable =
+                            registry
+                                .held_incoming_fences
+                                .get(&key)
+                                .is_some_and(|fence| {
+                                    fence.map_epoch == inserted_epoch
+                                        && fence.earliest_epoch == inserted_epoch
+                                        && fence.snapshot_installed_epoch.is_none()
+                                        && fence.sources == FenceSourceProvenance::MultipleOrUnknown
+                                });
+                        if removable {
+                            registry.held_incoming_fences.remove(&key);
+                        }
+                    }
+                }
                 true
             } else {
                 false
@@ -3039,21 +3087,11 @@ impl State {
             .map(|record| (record, *idx))
     }
 
-    #[cfg(test)]
-    async fn persist_record(&self, crawl_id: &RunId) -> Result<(), CallError> {
-        let store = self.bound_store()?;
-        let registry = Arc::clone(&self.registry);
-        let id = crawl_id.clone();
-        store::save_current(&store, move || registry.read().known.get(&id).cloned())
-            .await
-            .map_err(|error| store_error(&error))
-    }
-
     async fn unregister(
         self: &Arc<Self>,
         crawl_id: &RunId,
         guard: Option<&FailedStartGuard>,
-    ) -> Result<bool, CallError> {
+    ) -> Result<UnregisterOutcome, CallError> {
         let store = self.bound_store()?;
         let state_for_acquire = Arc::clone(self);
         let id_for_acquire = crawl_id.clone();
@@ -3087,7 +3125,8 @@ impl State {
                 })
             },
             move |result, lease| match result {
-                store::Removal::Changed | store::Removal::RetiredAttempt => false,
+                store::Removal::Changed => UnregisterOutcome::Protected,
+                store::Removal::RetiredAttempt => UnregisterOutcome::RetiredAttempt,
                 store::Removal::Deleted => {
                     {
                         let mut forwarders = state_for_commit.active_forwarders.lock();
@@ -3104,7 +3143,7 @@ impl State {
                         }
                     }
                     state_for_commit.cancel_reconciler(&id_for_commit);
-                    true
+                    UnregisterOutcome::Deleted
                 }
                 store::Removal::Missing => {
                     if let Some(mut lease) = lease {
@@ -3538,27 +3577,6 @@ impl State {
         now: tokio::time::Instant,
     ) {
         pending.retain(|_, entry| entry.expires_at > now);
-    }
-
-    #[cfg(test)]
-    fn cache_fresh_registration(
-        &self,
-        record: PartitionedCrawlRecord,
-        local_member: Option<&str>,
-    ) -> PartitionedCrawlRecord {
-        let is_fresh_input = record.map.map_epoch == 1 && record.departed.is_empty();
-        let incoming_created_at = record.created_at;
-        let incoming_start_token = record.start_token.clone();
-        let merged = self.cache_record(record);
-        if is_fresh_input
-            && merged.map.map_epoch == 1
-            && merged.departed.is_empty()
-            && merged.created_at == incoming_created_at
-            && merged.start_token == incoming_start_token
-        {
-            self.record_pending_partition_starts(&merged, local_member);
-        }
-        merged
     }
 
     fn record_pending_partition_starts(
@@ -4445,7 +4463,10 @@ impl PeerExtensionHandler for UnregisterHandler {
             let guard =
                 FailedStartGuard::from_wire(req.expected_created_at, req.expected_start_token);
             state.hydrate().await?;
-            let removed = state.unregister(&req.crawl_id, guard.as_ref()).await?;
+            let removed = state
+                .unregister(&req.crawl_id, guard.as_ref())
+                .await?
+                .deleted();
             Ok(json!({ "ok": true, "removed": removed }))
         })
     }
@@ -4853,7 +4874,9 @@ async fn start_prepared_partition(
     .await?;
     opening.record_attached(&attached_handle);
     let part_run_id = prepared.run_id.clone();
-    if !prepared.initial_held_domains.is_empty() {
+    let inserted_held_domains = if prepared.initial_held_domains.is_empty() {
+        Vec::new()
+    } else {
         state.record_held_incoming_fences(
             &part_run_id,
             prepared.map.map_epoch,
@@ -4863,8 +4886,8 @@ async fn start_prepared_partition(
                 .cloned()
                 .map(|domain| (domain, None)),
             false,
-        );
-    }
+        )
+    };
     let options = build_partition_start_options(&prepared, router);
     let scope = OpeningStartScope {
         run_id: part_run_id.clone(),
@@ -4886,6 +4909,8 @@ async fn start_prepared_partition(
                 &part_run_id,
                 &attached_handle,
                 admission.as_ref(),
+                &inserted_held_domains,
+                prepared.map.map_epoch,
             );
             return Err(error);
         }
@@ -5050,7 +5075,11 @@ async fn register_and_launch_partitioned_crawl(
 ) -> Result<Vec<StartedPartition>, CallError> {
     let domain_keys = DomainKeys::of(resolved);
     let initial_domains = collect_initial_seed_domains(params, map, &domain_keys);
-    let mut existed_before = state.get_known(crawl_id).is_some();
+    let mut registration = RegistrationStatus {
+        existed_before: state.get_known(crawl_id).is_some(),
+        older_lead_uncertain: false,
+        needs_rollback: false,
+    };
     let token = state.next_start_token(context);
     let record = PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
@@ -5068,16 +5097,11 @@ async fn register_and_launch_partitioned_crawl(
         forwarding_settlements: Vec::new(),
         report_budget_revision: 0,
     };
-    if let Err(error) = register_partitioned_record(
-        state,
-        peer,
-        &record,
-        !auto_generated_id,
-        &mut existed_before,
-    )
-    .await
+    if let Err(error) =
+        register_partitioned_record(state, peer, &record, !auto_generated_id, &mut registration)
+            .await
     {
-        if !existed_before {
+        if registration.needs_rollback && !registration.older_lead_uncertain {
             unregister_failed_start(state, peer, &record).await;
         }
         return Err(error);
@@ -5091,13 +5115,13 @@ async fn register_and_launch_partitioned_crawl(
         params,
         seeds_by_partition,
         &token,
-        auto_generated_id && !existed_before,
+        auto_generated_id && !registration.existed_before,
     )
     .await
     {
         Ok(started) => Ok(started),
         Err(LaunchFailure::Rejected(error)) => {
-            if !existed_before {
+            if !registration.older_lead_uncertain {
                 unregister_failed_start(state, peer, &record).await;
             }
             Err(error)
@@ -5255,23 +5279,41 @@ fn registration_payload(mut record: PartitionedCrawlRecord) -> (PartitionMap, Va
     (record.map, payload)
 }
 
+struct RegistrationStatus {
+    /// Whether `crawl_id` already existed locally or on the Lead before this
+    /// attempt registered (strictly kept for `allow_uncertain_older_abort`).
+    existed_before: bool,
+    /// Whether a non-Lead contacted an older Lead that omitted `"existed"` on
+    /// a caller-supplied `run_id` (ADR 0055 fail-closed: skip `PEER_UNREGISTER`).
+    older_lead_uncertain: bool,
+    /// Whether a partial registration may remain on local/Lead/remote peers
+    /// and still needs `unregister_failed_start` if registration fails.
+    needs_rollback: bool,
+}
+
 async fn register_partitioned_record(
     state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     record: &PartitionedCrawlRecord,
     requested_run_id_present: bool,
-    existed_out: &mut bool,
+    status: &mut RegistrationStatus,
 ) -> Result<(), CallError> {
     let is_lead = peer.is_lead().await?;
     let local_member = peer.member_name().to_owned();
-    let (map, record_json) = if is_lead {
-        let (existed_local, merged) = state
+    // Always broadcast this attempt's own `record` (`created_at` and
+    // `start_token`), never the locally merged record whose `start_token` may
+    // have been rewritten to `SUPERSEDED_START_TOKEN`: sending `"superseded"`
+    // over `PEER_REGISTER` would irreversibly promote Lead and remote slots to
+    // `RegistrationAttempts::Committed`.
+    let (map, record_json) = registration_payload(record.clone());
+    if is_lead {
+        let (existed_local, _merged) = state
             .commit_registration(record.clone(), Some(local_member.clone()), false)
             .await?;
+        status.needs_rollback = true;
         if existed_local {
-            *existed_out = true;
+            status.existed_before = true;
         }
-        let (map, record_json) = registration_payload(merged);
         let lead_reply = peer
             .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
             .await?;
@@ -5280,32 +5322,46 @@ async fn register_partitioned_record(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            *existed_out = true;
+            status.existed_before = true;
         }
-        (map, record_json)
     } else {
         // Non-Lead (including non-slot Group members): call Lead FIRST so its
         // writer authoritatively reports whether `crawl_id` already existed,
         // failing closed to `requested_run_id_present` on older Leads (ADR 0055).
-        let (_, wire_json) = registration_payload(record.clone());
+        status.needs_rollback = true;
         let lead_reply = peer
-            .call_lead_extension(PEER_REGISTER.to_owned(), wire_json)
+            .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
             .await?;
-        let existed_on_lead = lead_reply
-            .get("existed")
-            .and_then(Value::as_bool)
-            .unwrap_or(requested_run_id_present);
-        if existed_on_lead {
-            *existed_out = true;
+        let lead_existed = lead_reply.get("existed").and_then(Value::as_bool);
+        let older_lead_uncertain = lead_existed.is_none() && requested_run_id_present;
+        if lead_existed.unwrap_or(requested_run_id_present) {
+            status.existed_before = true;
         }
-        let (existed_local, merged) = state
-            .commit_registration(record.clone(), Some(local_member.clone()), existed_on_lead)
-            .await?;
+        if older_lead_uncertain {
+            status.older_lead_uncertain = true;
+        }
+        let (existed_local, _merged) = match state
+            .commit_registration(
+                record.clone(),
+                Some(local_member.clone()),
+                older_lead_uncertain,
+            )
+            .await
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                if !older_lead_uncertain {
+                    unregister_lead_failed_start(peer, record, unregister_crawl_payload(record))
+                        .await;
+                }
+                status.needs_rollback = false;
+                return Err(error);
+            }
+        };
         if existed_local {
-            *existed_out = true;
+            status.existed_before = true;
         }
-        registration_payload(merged)
-    };
+    }
     let pending: Vec<_> = map
         .slots
         .iter()
@@ -5326,27 +5382,22 @@ async fn register_partitioned_record(
     Ok(())
 }
 
-async fn unregister_failed_start(
-    state: &Arc<State>,
-    peer: &Arc<dyn GroupPeer>,
-    record: &PartitionedCrawlRecord,
-) {
-    let guard = FailedStartGuard::for_record(record);
-    match state.unregister(&record.crawl_id, Some(&guard)).await {
-        Ok(false) => return,
-        Ok(true) => {}
-        Err(error) => {
-            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
-        }
-    }
-    let payload = serde_json::to_value(UnregisterCrawlRequest {
+fn unregister_crawl_payload(record: &PartitionedCrawlRecord) -> Value {
+    serde_json::to_value(UnregisterCrawlRequest {
         crawl_id: record.crawl_id.clone(),
         expected_created_at: Some(record.created_at),
         expected_start_token: record.start_token.clone(),
     })
-    .expect("invariant: UnregisterCrawlRequest encodes");
+    .expect("invariant: UnregisterCrawlRequest encodes")
+}
+
+async fn unregister_lead_failed_start(
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+    payload: Value,
+) {
     if let Err(error) = peer
-        .call_lead_extension(PEER_UNREGISTER.to_owned(), payload.clone())
+        .call_lead_extension(PEER_UNREGISTER.to_owned(), payload)
         .await
     {
         if error.code() == ProtocolFailure::MethodNotFound.name() {
@@ -5362,6 +5413,23 @@ async fn unregister_failed_start(
             );
         }
     }
+}
+
+async fn unregister_failed_start(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+) {
+    let guard = FailedStartGuard::for_record(record);
+    match state.unregister(&record.crawl_id, Some(&guard)).await {
+        Ok(outcome) if !outcome.should_notify_peers() => return,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
+        }
+    }
+    let payload = unregister_crawl_payload(record);
+    unregister_lead_failed_start(peer, record, payload.clone()).await;
     let local_member = peer.member_name();
     let pending: Vec<_> = record
         .map
@@ -8117,7 +8185,9 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(live_record.clone());
-            state_driver.persist_record(&live_crawl).await.unwrap();
+            super::handoff_tests::persist_record(&state_driver, &live_crawl)
+                .await
+                .unwrap();
             state_driver
                 .insert_prepared(
                     PreparedPartition {
@@ -9163,8 +9233,7 @@ mod tests {
                 Vec::new(),
             );
             let archived = state_driver.cache_record(arch_base);
-            state_driver
-                .persist_record(&archived.crawl_id)
+            super::handoff_tests::persist_record(&state_driver, &archived.crawl_id)
                 .await
                 .unwrap();
             let archived_part = ArchivedPartition {
@@ -9466,7 +9535,8 @@ mod tests {
                 forwarding_settlements: Vec::new(),
                 report_budget_revision: 0,
             };
-            let _ = state.cache_fresh_registration(rec, Some("worker-a"));
+            let merged = state.cache_record(rec);
+            state.record_pending_partition_starts(&merged, Some("worker-a"));
             inserted += batch;
             crawl_idx += 1;
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -9521,7 +9591,8 @@ mod tests {
             forwarding_settlements: Vec::new(),
             report_budget_revision: 0,
         };
-        let _ = state.cache_fresh_registration(fresh_rec, Some("worker-a"));
+        let merged = state.cache_record(fresh_rec);
+        state.record_pending_partition_starts(&merged, Some("worker-a"));
         {
             let reg = state.registry.read();
             assert_eq!(
@@ -9665,7 +9736,9 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(record);
-            state_driver.persist_record(&crawl_id).await.unwrap();
+            super::handoff_tests::persist_record(&state_driver, &crawl_id)
+                .await
+                .unwrap();
             state_driver
                 .insert_prepared(
                     PreparedPartition {

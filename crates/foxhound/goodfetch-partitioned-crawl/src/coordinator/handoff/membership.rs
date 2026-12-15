@@ -584,7 +584,7 @@ async fn reconcile_drain_batch(
     }
 }
 
-pub(in crate::coordinator) fn ensure_added_handoff_reconciler(
+fn ensure_added_handoff_reconciler(
     state: Arc<State>,
     crawl_id: RunId,
     ctx: &GroupMembershipContext,

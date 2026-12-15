@@ -48,7 +48,7 @@ use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
-use super::{HOST_HANDLES_UNINITIALIZED, PendingRebalance, PreparedPartition, State};
+use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
@@ -57,7 +57,7 @@ use crate::handoff::{
     ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PendingRebalance};
 use crate::sync::Mutex;
 
 /// Runs when the caller polls its request, so a script can act while the
@@ -8314,7 +8314,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         })
         .await
         .unwrap();
-    super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
+    super::handoff::resume_publications(&state);
 
     // Advance paused virtual time long enough for all 40 attempts to exhaust.
     for _ in 0..80 {

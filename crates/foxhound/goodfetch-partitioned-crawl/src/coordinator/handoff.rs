@@ -26,8 +26,6 @@ pub(super) use self::handlers::{
     RemoveMemberMapHandler, ReportIncompleteForwardHandler, RerouteAdoptedDomainHandler,
     ResolveForwardOwnerHandler,
 };
-#[cfg(test)]
-pub(super) use self::membership::ensure_added_handoff_reconciler;
 pub(super) use self::membership::{PartitionMembershipHook, resume_publications};
 use super::{
     HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase, State,

@@ -380,6 +380,8 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
 /// returning `records: []` and dropping committed records.
 #[tokio::test]
 async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
+    use goodfetch_engine::PeerExtensionHandler as _;
+
     use super::*;
     let state = Arc::new(State::new(CrawlRuntime::default()));
     let handler = ReadRecordsHandler(Arc::clone(&state));
@@ -407,6 +409,8 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
 
 #[tokio::test(start_paused = true)]
 async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
+    use goodfetch_engine::PeerExtensionHandler as _;
+
     use super::*;
 
     let state = Arc::new(State::new(CrawlRuntime::default()));
@@ -511,6 +515,8 @@ async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
 
 #[tokio::test]
 async fn unprepare_member_handler_removes_prepared_and_is_idempotent() {
+    use goodfetch_engine::PeerExtensionHandler as _;
+
     use super::*;
 
     let state = Arc::new(State::new(CrawlRuntime::default()));
@@ -899,6 +905,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
 #[test]
 fn crawl_registry_sibling_maps_enforce_style_bounds() {
     use super::*;
+    use crate::store::ActivatedHandoffKey;
 
     let state = Arc::new(State::new(CrawlRuntime::default()));
 
@@ -1664,6 +1671,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     use super::handoff_tests::idle_forwarder;
     use super::*;
     use crate::handoff::{DomainMove, PublishMapRequest};
+    use crate::store::PendingRebalance;
 
     let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
@@ -2696,6 +2704,7 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
 
     use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
     use super::*;
+    use crate::forwarding::{ForwardLinksRequest, ForwardLinksResponse};
     use crate::handoff::ReportIncompleteForwardRequest;
 
     let env = TestEnv::new();

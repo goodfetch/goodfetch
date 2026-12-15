@@ -28,8 +28,6 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_crawl::CrawlRuntime;
 use goodfetch_crawl::partition::{DomainHandoffSnapshot, PartitionRouter, PartitionStartOptions};
-#[cfg(test)]
-use goodfetch_engine::PeerExtensionHandler;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{open_run_settings, run_id};
@@ -90,8 +88,6 @@ use self::registry::{
 };
 use crate::aggregation::{aggregate_lifecycle, aggregate_reports, running_placeholder, sum_usage};
 use crate::forwarding::PEER_FORWARD_LINKS;
-#[cfg(test)]
-use crate::forwarding::{ForwardLinksRequest, ForwardLinksResponse};
 use crate::handoff::{
     ForwardStatusRequest, ForwardStatusResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
     PEER_DRAIN_DOMAINS, PEER_FORWARD_STATUS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS,
@@ -105,8 +101,6 @@ use crate::store::{
     PartitionedCrawlRecord, RUN_STATE_TABLES, STORE, read_partition_limit_scopes,
     write_partition_membership,
 };
-#[cfg(test)]
-use crate::store::{ActivatedHandoffKey, PendingRebalance};
 use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
     PartitionedStartCheck, ValidatedPartitions, check_session_source_for_partitions,

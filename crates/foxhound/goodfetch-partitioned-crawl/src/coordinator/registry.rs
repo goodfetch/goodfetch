@@ -306,7 +306,7 @@ pub(super) struct CrawlRegistry {
     /// Ephemeral restrictions on known crawls, separate from committed settings.
     report_limits: BTreeMap<RunId, ReportLimit>,
     /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
-    pub(super) by_partition_run: BTreeMap<RunId, (RunId, u32)>,
+    by_partition_run: BTreeMap<RunId, (RunId, u32)>,
     /// Old routers can still refuse links and a replacement can inherit
     /// a worker failure the local writer could not commit.
     pub(super) forwarding_sources: ForwardingSources,

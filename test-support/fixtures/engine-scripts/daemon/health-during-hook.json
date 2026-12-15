@@ -1,0 +1,121 @@
+{
+  "description": "A test Client asks about Daemon health while a page navigates and a crawl calls a Hook. The route and the health check share an ID. Only the Hook receives a reply before the Client disconnects.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "debug"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "run_id": "shop",
+          "labels": { "page": {} },
+          "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+          "hooks": [{ "name": "stamp", "stage": "before_request" }]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "shop",
+          "lifecycle": "running",
+          "needs": "foxhound",
+          "started_as": "new",
+          "seeds": [{ "kind": "added", "id": "1", "url": "https://shop.test/" }]
+        }
+      }
+    },
+    { "expect": { "method": "run.new_page", "params": { "run_id": "shop" } } },
+    { "reply": { "result": { "page_id": "page-1", "session_id": "session-1" } } },
+    {
+      "expect": {
+        "method": "page.route",
+        "params": { "page_id": "page-1", "url": { "kind": "glob", "pattern": "**/*" } }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": { "page_id": "page-1", "url": "https://shop.test/cart" }
+      }
+    },
+    { "expect": { "method": "daemon.health", "params": {} } },
+    {
+      "send": {
+        "notification": {
+          "method": "$/log",
+          "params": {
+            "level": "debug",
+            "target": "goodfetch::rpc::dispatch",
+            "message": "Dispatching a call.",
+            "fields": { "operation": "daemon.health" }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "route.handle",
+          "params": {
+            "id": "route",
+            "route_id": "route-1",
+            "page_id": "page-1",
+            "request": {
+              "url": "https://shop.test/cart",
+              "method": "GET",
+              "headers": {},
+              "resource_type": "document",
+              "is_navigation_request": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "crawl_hook.handle",
+          "params": {
+            "run_id": "shop",
+            "hook": "stamp",
+            "stage": "before_request",
+            "crawl_request": {
+              "id": "1",
+              "url": "https://shop.test/",
+              "label": "page",
+              "depth": 0,
+              "method": "GET"
+            },
+            "attempt": 1,
+            "lease_epoch": 1,
+            "tier": "http"
+          }
+        }
+      }
+    },
+    { "await_reply": { "result": { "headers": { "X-Hook": "1" } } } },
+    { "reply": { "result": { "live": true, "ready": true, "unready": [] } } }
+  ]
+}

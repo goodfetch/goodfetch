@@ -40,7 +40,6 @@ use super::{Holder, LedgerError, Slice, SliceId, SliceSizing, StoredLimit};
 
 /// Why a run may not start, or may not charge more.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Refusal {
     /// A Limit covering it has nothing left in its period: `limit_reached`.
     #[error("a Limit on {} {} has nothing left", .0.scope.kind, .0.usage_kind)]

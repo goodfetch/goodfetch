@@ -89,7 +89,6 @@ const STATEMENTS: &[&str] = &[
 
 /// Why the Accounts store could not be opened, read or written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum AccountsStoreError {
     /// SQLite or the file system failed; a write committed nothing.
     #[error("the Accounts store at `{path}`: {message}")]

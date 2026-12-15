@@ -779,7 +779,6 @@ impl Observe for Record {
         let exception = used.map(|used| match used.kind {
             ExceptionKind::TrustOnFirstUse => "trust_on_first_use",
             ExceptionKind::Any => "any",
-            _ => "other",
         });
         let entry = json!({
             "action": TLS_TERMINATED,

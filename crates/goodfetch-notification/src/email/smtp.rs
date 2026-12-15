@@ -55,7 +55,6 @@ pub struct Reply {
 
 /// Why the server did not take the message.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum SmtpFailure {
     /// The endpoint refused the server, failed its certificate, or reached
     /// no address of it.
@@ -256,9 +255,11 @@ pub(super) fn translate(failure: SmtpFailure) -> Failure {
             .unrecognized("an SMTP server answered with no reply SMTP knows"),
         SmtpFailure::Other(text) => text
             .unrecognized("an SMTP dialogue failed in a way its translation table does not know"),
-        SmtpFailure::Endpoint(other) => ChannelText::new(format!("{other:?}")).unrecognized(
-            "an SMTP server's endpoint failed in a way its translation table does not know",
-        ),
+        SmtpFailure::Endpoint(other @ WholeFailure::TooLong { .. }) => {
+            ChannelText::new(format!("{other:?}")).unrecognized(
+                "an SMTP server's endpoint failed in a way its translation table does not know",
+            )
+        }
     }
 }
 

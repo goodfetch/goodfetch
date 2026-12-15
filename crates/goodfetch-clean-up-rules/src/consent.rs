@@ -10,7 +10,6 @@ include!(concat!(env!("OUT_DIR"), "/consent.rs"));
 
 /// Where one of autoconsent's `eval` snippets runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum World {
     /// The guard's isolated world: it reaches only the DOM, cookies,
     /// storage or history.
@@ -42,7 +41,6 @@ pub struct Runner {
 /// Why the embedded bundle did not load: never once the build wrote it,
 /// so a failure names a broken build.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum LoadError {
     /// It did not decompress.
     #[error("the Consent prompt runner's bundle did not decompress: {0}")]

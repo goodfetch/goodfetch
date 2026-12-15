@@ -46,7 +46,6 @@ const RANDOM_BYTES: usize = 16;
 
 /// Why the group's certificate authority could not do what it was asked.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum AuthorityError {
     /// The OS generator gave nothing.
     #[error("the OS generator gave no random bytes: {0}")]
@@ -64,7 +63,6 @@ pub struct GroupMemberName(String);
 
 /// A Group member's name that is no DNS label.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 #[error(
     "`{0}` cannot name a Group member: use 1 to 63 lowercase letters, digits or hyphens, \
      starting and ending with a letter or digit"
@@ -146,7 +144,6 @@ pub struct GroupMemberPublicKey(Vec<u8>);
 
 /// Public key bytes that are no uncompressed P-256 point.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 #[error("a Group member's public key must be an uncompressed P-256 point of 65 bytes")]
 pub struct GroupMemberPublicKeyInvalid;
 

@@ -150,7 +150,6 @@ pub enum Network {
 
 /// Why the engine got no Connection.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum TransportError {
     /// The in-memory network's dialer went away without connecting.
     #[error("the in-memory network's dialer closed before connecting")]

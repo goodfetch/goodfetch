@@ -57,7 +57,6 @@ pub struct Judged<'named, 'policy> {
 
 /// Why a connection is not made.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum Stopped<E> {
     /// Its URL or host was refused before any lookup.
     #[error("{0}")]

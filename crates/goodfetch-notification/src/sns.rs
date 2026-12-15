@@ -67,7 +67,6 @@ pub struct Sns {
 
 /// Why SNS did not take the message.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum SnsFailure {
     /// The access key cannot sign a request, so none was sent.
     Unsignable(Unsignable),

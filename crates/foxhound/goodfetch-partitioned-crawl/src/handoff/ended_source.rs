@@ -58,7 +58,6 @@ pub(crate) struct EndedSourceExport {
 
 /// Failure reading or cleaning up an ended Partition's `run.sqlite` file.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub(crate) enum EndedSourceError {
     /// SQLite failed to open, recover, query, or update the run file.
     #[error("SQLite error on ended Partition run file: {0}")]

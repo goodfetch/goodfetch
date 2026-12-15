@@ -1370,7 +1370,6 @@ impl Engine {
 
 /// Why an Attached engine failed ([`Engine::run_attached`]).
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum AttachedFailure {
     /// It got no Connection.
     #[error("it got no Connection: {0}")]

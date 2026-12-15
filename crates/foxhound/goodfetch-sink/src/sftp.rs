@@ -23,7 +23,6 @@ const SFTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned by [`SftpDestination`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SftpError {
     /// Invalid SFTP destination URL or missing credentials.
     #[error("invalid SFTP Sink configuration: {0}")]

@@ -48,7 +48,6 @@ pub struct Webhook {
 
 /// Why a delivery got no success from the receiver.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum WebhookFailure {
     /// The endpoint refused it, failed its certificate, or gave no whole
     /// answer.
@@ -224,9 +223,10 @@ fn translate(failure: WebhookFailure) -> Failure {
             );
             text.unrecognized("the start of the webhook's answer")
         }
-        WebhookFailure::Endpoint(other) => ChannelText::new(format!("{other:?}")).unrecognized(
-            "a webhook's endpoint failed in a way its translation table does not know",
-        ),
+        WebhookFailure::Endpoint(other @ WholeFailure::TooLong { .. }) => ChannelText::new(
+            format!("{other:?}"),
+        )
+        .unrecognized("a webhook's endpoint failed in a way its translation table does not know"),
     }
 }
 

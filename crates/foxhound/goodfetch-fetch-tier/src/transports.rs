@@ -659,7 +659,7 @@ impl Reqwest {
 fn client_certificate_failure(failure: &ClientCertificateFailure) -> TransportFailure {
     let error = match failure {
         ClientCertificateFailure::Secret(secret) => Some(secret_error(secret)),
-        _ => failure.setting_invalid(),
+        ClientCertificateFailure::Unusable { .. } => failure.setting_invalid(),
     };
     error.map_or(TransportFailure::Tls, |error| {
         TransportFailure::ClientCertificate(CallFailure(error))

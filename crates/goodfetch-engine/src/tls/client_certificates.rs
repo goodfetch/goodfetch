@@ -95,7 +95,6 @@ impl std::fmt::Debug for IdentityFiles {
 
 /// Why a listed client certificate cannot be presented.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientCertificateFailure {
     /// Its key's reference gave no value, or the value may not go to the
     /// host, such as one reached through an invalid-certificate exception.

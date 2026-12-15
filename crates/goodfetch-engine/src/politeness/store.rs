@@ -52,7 +52,6 @@ pub const LAYOUT_MAJOR: u32 = 0;
 
 /// What a [`PolitenessStore::take`] got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Lease {
     /// The Permit is held until its lease expires or it is given back;
     /// `in_flight` counts it.
@@ -69,7 +68,6 @@ pub enum Lease {
 
 /// What a [`PolitenessStore::pace`] answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Pace {
     /// The start is admitted, and counted in the key's rate.
     Now,
@@ -80,7 +78,6 @@ pub enum Pace {
 
 /// A failure of the Politeness store.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum StoreError {
     /// The store could not be reached, or the connection to it dropped.
     #[error("the Politeness store is unreachable")]
@@ -136,7 +133,6 @@ impl From<redis::RedisError> for StoreError {
 
 /// What a [`PolitenessStore::delegate`] answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum DelegationAcquire {
     /// This engine now holds the key's Delegation, with any shared state
     /// stored under the key.
@@ -155,7 +151,6 @@ pub enum DelegationAcquire {
 
 /// What a [`PolitenessStore::peek_shared`] answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum PeekShared {
     /// No other engine holds a Delegation: the key's current in-flight count
     /// and shared state parts.
@@ -172,7 +167,6 @@ pub enum PeekShared {
 
 /// What a [`PolitenessStore::take_shared`] answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TakeShared {
     /// The Permit lease is granted; `in_flight` counts it.
     Granted {
@@ -193,7 +187,6 @@ pub enum TakeShared {
 
 /// What a [`PolitenessStore::give_back_shared`] answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct GiveBackShared {
     /// Whether the Permit was still active when removed.
     pub given: bool,
@@ -203,7 +196,6 @@ pub struct GiveBackShared {
 
 /// One message arriving on a key's pub/sub wakes channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum WakeEvent {
     /// A Permit was given back.
     Wake,

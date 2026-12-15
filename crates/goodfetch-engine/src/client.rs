@@ -64,7 +64,6 @@ pub struct Client {
 
 /// Why a handler request got no answer.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientRequestError {
     /// The Connection ended before the reply, or the answer was read
     /// already: the Client is gone.
@@ -90,7 +89,6 @@ pub enum ClientRequestError {
 /// Why a raw handler request got no answer (ADR 0140's E1: zero deep copy of
 /// the reply payload).
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum ClientRawError {
     /// The Connection ended before the reply, or the answer was read
     /// already: the Client is gone.

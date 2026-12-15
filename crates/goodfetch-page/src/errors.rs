@@ -401,7 +401,7 @@ pub(crate) fn certificate_failure(error: &NetError) -> Option<CertificateFailure
         CertificateError::NameMismatch => known(KnownCertificateFailure::NameMismatch),
         CertificateError::UnknownIssuer => known(KnownCertificateFailure::UnknownIssuer),
         CertificateError::Revoked => known(KnownCertificateFailure::Revoked),
-        other => Some(CertificateFailure::Unrecognized(other.code())),
+        CertificateError::Other(_) => Some(CertificateFailure::Unrecognized(certificate.code())),
     }
 }
 

@@ -3247,7 +3247,12 @@ impl Sessions {
                     goodfetch_engine::saved_identities::StoreError::Crypto(_) => {
                         SessionPersistenceStage::Encryption
                     }
-                    _ => SessionPersistenceStage::Storage,
+                    goodfetch_engine::saved_identities::StoreError::State(_)
+                    | goodfetch_engine::saved_identities::StoreError::Lock { .. }
+                    | goodfetch_engine::saved_identities::StoreError::Corrupt { .. }
+                    | goodfetch_engine::saved_identities::StoreError::ResponseCache { .. } => {
+                        SessionPersistenceStage::Storage
+                    }
                 };
                 Err(self
                     .fail_save_identity(open, name, stage, now, max_unused_age, context)

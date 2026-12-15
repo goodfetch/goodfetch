@@ -144,7 +144,13 @@ pub(crate) fn store_error(error: &StoreError) -> CallError {
                 },
             )
         }
-        other => CallError::protocol(ProtocolFailure::InternalError, other.to_string()),
+        StoreError::State(_)
+        | StoreError::Lock { .. }
+        | StoreError::Crypto(_)
+        | StoreError::Corrupt { .. }
+        | StoreError::ResponseCache { .. } => {
+            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+        }
     }
 }
 
@@ -187,7 +193,6 @@ fn open_key_error(wrapped_by: &str, run_id: Option<&RunId>, error: &KeyError) ->
         KeyError::NoRandomness(_) => {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
         }
-        _ => CallError::protocol(ProtocolFailure::InternalError, error.to_string()),
     }
 }
 

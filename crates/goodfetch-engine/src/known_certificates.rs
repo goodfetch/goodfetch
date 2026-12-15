@@ -56,7 +56,6 @@ pub const CERT_CHANGED_NOTIFICATION: &str = "$/cert_changed";
 /// The kind of exception a host was reached through, as Provenance marks
 /// what was fetched under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ExceptionKind {
     /// Its domain was listed without a pin: the key pinned on first use.
     TrustOnFirstUse,
@@ -195,7 +194,6 @@ pub struct Waiting {
 
 /// Why the store could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum KnownCertificatesError {
     /// SQLite failed; a write committed nothing.
     #[error("the known-certificates store at `{path}`: {message}")]

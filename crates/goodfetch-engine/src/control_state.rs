@@ -155,7 +155,6 @@ impl ControlStateRegistry {
 
 /// Why a control-state publish or apply was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ControlStateError {
     /// The store was never registered in the engine's control-state registry.
     #[error("control-state store `{0}` is not registered")]

@@ -69,7 +69,6 @@ pub struct Geolocation {
 /// presents together, with the exit's facts. Only [`crate::generate`]
 /// makes one.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct IdentityProfile {
     pub family: EngineFamily,
     pub os: Os,
@@ -89,7 +88,6 @@ pub struct IdentityProfile {
 
 /// A Chromium browser's client hints.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ClientHints {
     /// The brands and their major versions, with the GREASE brand, in the
     /// order Chromium writes them for that major.
@@ -119,7 +117,6 @@ pub struct BrandVersion {
 
 /// What `navigator` shows.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Navigator {
     pub platform: String,
     /// `Google Inc.` on Chromium, empty on Firefox.
@@ -138,7 +135,6 @@ pub struct Navigator {
 
 /// What `screen` and `devicePixelRatio` show, in CSS pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Screen {
     pub width: u32,
     pub height: u32,
@@ -161,7 +157,6 @@ pub enum WebGpuBackend {
 /// Coherent WebGPU `GPUAdapterInfo` metadata paired with a drawn WebGL
 /// [`VideoCard`] so WebGL and WebGPU never contradict each other.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct WebGpuAdapter {
     /// Normalized lower-case vendor token (e.g. `"nvidia"`, `"amd"`, `"intel"`,
     /// `"apple"`, `"arm"`, `"qualcomm"`, `"samsung"`, `"img-tec"`).
@@ -186,7 +181,6 @@ pub struct WebGpuAdapter {
 /// The WebGL graphics card the browser reports, unmasked, paired with coherent
 /// WebGPU adapter metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct VideoCard {
     pub vendor: String,
     pub renderer: String,
@@ -196,7 +190,6 @@ pub struct VideoCard {
 /// The headers the browser sends a navigation over HTTP/2 that come from
 /// its identity, lower-case, in the order it sends them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct HttpProfile {
     pub headers: Vec<(String, String)>,
 }

@@ -68,7 +68,6 @@ const SERVER_NOT_MODIFIED: &str = "/revisit/server-not-modified";
 /// Why a file is not a Response recording the engine replays:
 /// `recording_invalid`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum RecordingInvalid {
     /// The file is not WARC records the engine reads.
     #[error(transparent)]

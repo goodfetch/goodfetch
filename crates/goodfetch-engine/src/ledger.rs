@@ -167,7 +167,6 @@ pub type SliceId = i64;
 
 /// Why the ledger could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum LedgerError {
     /// SQLite failed; the transaction committed nothing.
     #[error("the Usage ledger at `{path}`: {message}")]

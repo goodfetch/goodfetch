@@ -15,7 +15,6 @@ use goodfetch_protocol::settings::{
 /// A refused setting, a file that does not read, or a deployment variable
 /// that is not one.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
-#[non_exhaustive]
 pub enum SettingsError {
     /// A key no Product knows, or an unknown `GOODFETCH_` variable.
     #[error("{}", unknown_message(key, *layer, closest.as_deref()))]

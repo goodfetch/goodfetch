@@ -230,6 +230,60 @@ fn run_values(settings: Value) -> Values {
 }
 
 #[test]
+fn a_run_without_settings_allows_every_host_and_no_private_address() {
+    let url = "https://scope.test/";
+
+    let session = Policy::of_optional(None).unwrap();
+
+    assert_eq!(verdict(judge(&fetch(url), &session)), Ok(url.to_owned()));
+    assert_eq!(
+        judge_addresses(url, &sockets(&["127.0.0.1"]), &session),
+        Err(private(url, "127.0.0.1", PRIVATE_RANGES))
+    );
+}
+
+#[test]
+fn a_run_with_settings_keeps_its_blocked_domains() {
+    let layers = Layers {
+        run: run_values(json!({"egress": {"blocked_domains": ["scope.test"]}})),
+        ..Layers::default()
+    };
+    let settings = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let url = "https://scope.test/";
+
+    let session = Policy::of_optional(Some(&settings)).unwrap();
+
+    assert_eq!(
+        verdict(judge(&fetch(url), &session)),
+        Err(refused(url, EgressRule::DomainPolicy, BLOCKED))
+    );
+}
+
+#[rstest]
+#[case::no_layer(None, json!({
+    "key": "egress.blocked_domains",
+    "reason": "`*.scope.test` is no host",
+}))]
+#[case::the_runs_layer(Some(SettingsLayer::Run), json!({
+    "key": "egress.blocked_domains",
+    "layer": "run",
+    "reason": "`*.scope.test` is no host",
+}))]
+fn an_entry_that_is_no_host_is_an_invalid_setting_of_the_layer_the_caller_knows(
+    #[case] layer: Option<SettingsLayer>,
+    #[case] details: Value,
+) {
+    let invalid = Policy::new(&["*"], &["*.scope.test"]).unwrap_err();
+
+    let error = invalid.into_call_error(layer);
+
+    assert_eq!(
+        (error.code(), error.details()),
+        ("setting_invalid", details.as_object())
+    );
+}
+
+#[test]
 fn the_policy_is_the_runs_two_settings() {
     let layers = Layers {
         run: run_values(json!({

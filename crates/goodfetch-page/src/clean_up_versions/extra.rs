@@ -152,7 +152,10 @@ pub(super) async fn fetch(
     let page_policy = if operator {
         None
     } else {
-        Some(page_policy_of(settings, asked.layer)?)
+        Some(
+            Policy::of_optional(settings)
+                .map_err(|invalid| invalid.into_call_error(Some(asked.layer)))?,
+        )
     };
     let mut texts = Vec::with_capacity(asked.entries.len());
     let mut files = Vec::with_capacity(asked.entries.len());
@@ -268,29 +271,6 @@ async fn read_file(
     let bytes = read.map_err(|error| invalid_entry(layer, path, &error))?;
     String::from_utf8(bytes)
         .map_err(|_| invalid_entry(layer, path, "is not valid UTF-8 Filter-list text"))
-}
-
-fn page_policy_of(settings: Option<&Resolved>, layer: SettingsLayer) -> Result<Policy, CallError> {
-    match settings {
-        Some(settings) => Policy::of(settings),
-        None => Policy::new(&["*"], &[] as &[&str]),
-    }
-    .map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: Some(layer),
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
 }
 
 fn invalid_entry(layer: SettingsLayer, entry: &str, reason: &str) -> CallError {

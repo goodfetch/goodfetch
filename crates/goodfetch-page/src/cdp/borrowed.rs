@@ -300,7 +300,8 @@ async fn validate_endpoint(
                 "its host has no address",
             )
         })?;
-    let policy = session_policy(settings)?;
+    // Its private ranges are the ones a `cdp_url` a page can reach may use.
+    let policy = Policy::of_optional(settings).map_err(|invalid| invalid.into_call_error(None))?;
     let endpoints = settings.map(EndpointPolicy::of).unwrap_or_default();
     judge_cdp_url(raw_url, &addresses, origin, &policy, endpoints)
         .map_err(|refused| refused.error())?;
@@ -1479,31 +1480,6 @@ fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME))
-}
-
-/// The Session policy a Run's settings give, whose private ranges a
-/// `cdp_url` that is an address a page can reach may use.
-fn session_policy(settings: Option<&Resolved>) -> Result<Policy, CallError> {
-    match settings {
-        Some(settings) => Policy::of(settings),
-        None => Policy::new(&["*"], &[] as &[&str]),
-    }
-    .map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: None,
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
 }
 
 fn invalid_cdp_url(cdp_url: &CdpUrl) -> CallError {

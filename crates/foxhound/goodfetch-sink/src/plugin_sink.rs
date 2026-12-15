@@ -70,7 +70,7 @@ impl PluginSinkError {
 /// Builds `sink_handler_failed` for a process Plugin whose answer could not be
 /// taken (ADR 0127: keeps the Plugin's text out of the error).
 #[must_use]
-pub fn handler_failed(sink: &str, delivery_id: Option<&str>) -> CallError {
+fn handler_failed(sink: &str, delivery_id: Option<&str>) -> CallError {
     CallError::new(
         &SINK_HANDLER_FAILED,
         format!(
@@ -90,7 +90,7 @@ pub fn handler_failed(sink: &str, delivery_id: Option<&str>) -> CallError {
 
 /// Builds `sink_unavailable` for a Sink Plugin or SDK handler no one answers for.
 #[must_use]
-pub fn unavailable(sink: &str) -> CallError {
+pub(crate) fn unavailable(sink: &str) -> CallError {
     CallError::new(
         &SINK_UNAVAILABLE,
         format!(

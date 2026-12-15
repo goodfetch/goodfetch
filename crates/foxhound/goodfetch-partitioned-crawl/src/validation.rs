@@ -30,7 +30,7 @@ use goodfetch_protocol::settings::session_source::SessionSource;
     clippy::struct_excessive_bools,
     reason = "independent ADR 0056 start refusal conditions evaluated together before placement"
 )]
-pub struct PartitionedStartCheck {
+pub(crate) struct PartitionedStartCheck {
     /// Requested `partitions` parameter, if any.
     pub partitions: Option<Partitions>,
     /// Effective `session.source` setting (run, connection, or label layer), if any.
@@ -43,12 +43,16 @@ pub struct PartitionedStartCheck {
     /// (making `state_file` upload / `cookie_header` non-direct egress).
     pub has_proxy: bool,
     /// Whether the Session source is served via a person's Browser host.
+    #[expect(
+        dead_code,
+        reason = "ADR 0056 Browser-host start-check field populated by coordinator; read once Browser-host placement wires through validation"
+    )]
     pub browser_host_served: bool,
 }
 
 /// Result of checking `partitions` and selecting distinct Group members.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ValidatedPartitions {
+pub(crate) enum ValidatedPartitions {
     /// Single-run crawl (`partitions` absent or `1`).
     Single,
     /// Multi-Partition crawl placed on these distinct Group members (length >= 1).
@@ -62,7 +66,7 @@ pub enum ValidatedPartitions {
 ///
 /// Returns `partitions_need_group`, `session_bound_to_machine`,
 /// `browser_borrowed`, or `partitions_exceed_group_members`.
-pub fn validate_and_select(
+pub(crate) fn validate_and_select(
     check: &PartitionedStartCheck,
     in_group: bool,
     eligible_members: Vec<MemberRoute>,
@@ -122,7 +126,7 @@ pub fn validate_and_select(
 /// # Errors
 ///
 /// Returns `session_bound_to_machine` or `browser_borrowed`.
-pub fn check_session_source_for_partitions(
+pub(crate) fn check_session_source_for_partitions(
     check: &PartitionedStartCheck,
     run_id_hint: Option<&RunId>,
 ) -> Result<(), CallError> {

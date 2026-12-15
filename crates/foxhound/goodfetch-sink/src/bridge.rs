@@ -88,9 +88,9 @@ static FOLDER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 const MAX_BRIDGE_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Container path where the read-only Bridge Sink configuration file is mounted.
-pub const CONTAINER_CONFIG_PATH: &str = "/goodfetch/config.json";
+const CONTAINER_CONFIG_PATH: &str = "/goodfetch/config.json";
 /// Container path where the read-only Airbyte catalog file is mounted.
-pub const CONTAINER_CATALOG_PATH: &str = "/goodfetch/catalog.json";
+const CONTAINER_CATALOG_PATH: &str = "/goodfetch/catalog.json";
 
 /// A validated digest-pinned container image reference (`<name>@sha256:<64 hex>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -978,7 +978,7 @@ impl Primitives for BridgeSink {
 
 /// Helper to read `egress.offline` from resolved settings.
 #[must_use]
-pub fn is_offline(resolved: &Resolved) -> bool {
+pub(crate) fn is_offline(resolved: &Resolved) -> bool {
     resolved.value(&EGRESS_OFFLINE).as_bool().unwrap_or(false)
 }
 

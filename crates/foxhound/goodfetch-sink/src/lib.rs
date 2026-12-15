@@ -11,29 +11,29 @@
 //! against its `crawl.min_sink_guarantee`, to deliver to them while it goes
 //! and to finish them at its end; [`contribution`] answers `sink.probe`.
 
-pub mod bridge;
+mod bridge;
 mod contract;
 pub mod dead_letters;
 mod driver;
-pub mod duckdb_sink;
-pub mod files;
-pub mod ftp;
+mod duckdb_sink;
+mod files;
+mod ftp;
 mod guarantee;
-pub mod mysql;
-pub mod object_store_sink;
-pub mod plugin_sink;
-pub mod postgres;
+mod mysql;
+mod object_store_sink;
+mod plugin_sink;
+mod postgres;
 pub mod report;
 mod run;
-pub mod schedule;
+mod schedule;
 pub mod schema;
-pub mod sftp;
-pub mod sink_process;
-pub mod smtp_sink;
+mod sftp;
+mod sink_process;
+mod smtp_sink;
 mod sqlite;
 mod sync;
-pub mod throughput;
-pub mod webhook;
+mod throughput;
+mod webhook;
 
 pub use bridge::{
     BridgeProtocol, BridgeSink, BridgeSinkConfig, BridgeSinkError, ContainerRuntime, HostOs,

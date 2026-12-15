@@ -435,7 +435,7 @@ impl AdaptiveConcurrency {
 /// Serialized JSON size in bytes of `record`'s value, used to enforce
 /// `batch.max_bytes`.
 #[must_use]
-pub fn record_wire_bytes(record: &Delivered) -> usize {
+pub(crate) fn record_wire_bytes(record: &Delivered) -> usize {
     serde_json::to_vec(&record.value).map_or(0, |bytes| bytes.len())
 }
 

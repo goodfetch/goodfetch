@@ -10,11 +10,11 @@ use goodfetch_protocol::run::RunId;
 use serde_json::Value;
 use tokio::time::Instant;
 
+pub use crate::active_effects::ActiveEffects;
 use crate::call_error::CallError;
 use crate::lease::LeaseCheck;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
-pub use crate::sync::ActiveEffects;
 use crate::sync::Mutex;
 
 /// How one declared Effect was answered during an observed attempt (ADRs 0105

@@ -4,8 +4,8 @@
 // server's `call_records` shape (`{ count, records, truncated? }`).
 //
 // Zero runtime package imports so it resolves cleanly from every adapter
-// package's own `node_modules` (matching `adapters/collie/shared/index.ts`).
-import { toJsonValue, type ReadonlyJsonValue } from "../../collie/shared/index.ts";
+// package's own `node_modules`.
+import { toJsonValue, type ReadonlyJsonValue } from "../../shared/index.ts";
 
 /** Maximum committed Records returned by one `run_records` tool call, matching `goodfetch-mcp` (`MAX_RECORDS_PER_CALL`). */
 const MAX_RECORDS_PER_CALL = 10_000;
@@ -40,6 +40,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Read the last committed Record number once for a finite Dataset read. */
+export async function readCommittedCeiling(
+  connection: Partial<Pick<FoxhoundToolConnection, "call">>,
+  runId: string,
+  dataset: string,
+  options: Parameters<FoxhoundToolConnection["call"]>[2],
+): Promise<number | undefined> {
+  if (typeof connection.call !== "function") {
+    return undefined;
+  }
+  const page = await connection.call(
+    "dataset.page",
+    { run_id: runId, dataset, columns: [], limit: 1 },
+    options,
+  );
+  return isPlainObject(page) && typeof page["through"] === "number" ? page["through"] : undefined;
+}
+
+/** An empty Dataset or a caught-up cursor needs no stream. */
+export function recordsExhausted(after: number | undefined, through: number | undefined): boolean {
+  return through !== undefined && (through === 0 || (after !== undefined && after >= through));
+}
+
 /**
  * Invokes one Foxhound MCP operation over `connection`.
  *
@@ -62,21 +85,9 @@ export async function callFoxhoundOperation(
     const explicitThrough = typeof params["through"] === "number" ? params["through"] : undefined;
     const wall = typeof params["wall"] === "boolean" ? params["wall"] : undefined;
 
-    let effectiveThrough = explicitThrough;
-    if (effectiveThrough === undefined) {
-      const page = await connection.call(
-        "dataset.page",
-        { run_id: runId, dataset: datasetName, columns: [], limit: 1 },
-        options,
-      );
-      if (isPlainObject(page) && typeof page["through"] === "number") {
-        effectiveThrough = page["through"];
-      }
-    }
-    if (
-      effectiveThrough !== undefined &&
-      (effectiveThrough === 0 || (after !== undefined && after >= effectiveThrough))
-    ) {
+    const effectiveThrough =
+      explicitThrough ?? (await readCommittedCeiling(connection, runId, datasetName, options));
+    if (recordsExhausted(after, effectiveThrough)) {
       return { count: 0, records: [] };
     }
 

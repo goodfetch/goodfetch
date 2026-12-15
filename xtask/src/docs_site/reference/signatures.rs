@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use goodfetch_protocol::catalog::{Operation, OperationKind, Reach, SDK_ONLY, SchemaOf};
+use goodfetch_protocol::catalog::{
+    Operation, OperationKind, Product as ProtocolProduct, Reach, SDK_ONLY, SchemaOf,
+};
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::mcp_projection::is_mcp_eligible;
 use goodfetch_protocol::naming;
@@ -14,7 +16,8 @@ use serde_json::{Map, Value};
 use crate::products::Product;
 
 /// Summary of an operation's parameter or result JSON Schema.
-pub(super) struct SchemaSummary {
+pub(super) struct SchemaSummary<'a> {
+    names: ModelNames<'a>,
     pub(super) type_name: String,
     pub(super) is_empty: bool,
     pub(super) fields: Vec<SchemaField>,
@@ -32,7 +35,7 @@ pub(super) struct SchemaField {
     pub(super) description: String,
 }
 
-/// Whether `op` has generated SDK methods (TypeScript, Python, Rust).
+/// Whether an SDK may offer `op`. A handle still needs its own declaration.
 pub(super) fn is_sdk_eligible(op: &Operation) -> bool {
     op.reach != Reach::PersonOnly
 }
@@ -70,7 +73,40 @@ pub(super) fn slug_of(name: &str) -> String {
         .collect()
 }
 
-pub(super) fn inspect_schema(schema_fn: SchemaOf, fallback_name: &str) -> SchemaSummary {
+/// Wire tables and MCP use protocol names. SDK declarations use the same
+/// model namespaces as the generated handles, including inside containers.
+#[derive(Clone, Copy)]
+pub(super) enum ModelNames<'a> {
+    Wire,
+    Sdk(ProtocolProduct, &'a BTreeSet<String>),
+}
+
+impl ModelNames<'_> {
+    fn model(self, name: &str, lang: TypeLang) -> String {
+        match (self, lang) {
+            (_, TypeLang::Cli) => format!("<{}>", slug_of(name)),
+            (Self::Sdk(ProtocolProduct::Foxhound, imports), TypeLang::TypeScript)
+                if imports.contains(name) =>
+            {
+                format!("collieTypes.{name}")
+            }
+            (Self::Sdk(ProtocolProduct::Foxhound, imports), TypeLang::Python)
+                if imports.contains(name) =>
+            {
+                format!("collie_models.{name}")
+            }
+            (Self::Sdk(..), TypeLang::TypeScript) => format!("types.{name}"),
+            (Self::Sdk(..), TypeLang::Python) => format!("models.{name}"),
+            (Self::Wire, _) | (_, TypeLang::Rust) => name.to_owned(),
+        }
+    }
+}
+
+pub(super) fn inspect_schema<'a>(
+    schema_fn: SchemaOf,
+    fallback_name: &str,
+    names: ModelNames<'a>,
+) -> SchemaSummary<'a> {
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     let schema = schema_fn(&mut generator);
     let root = serde_json::to_value(schema).expect("invariant: catalog schema serializes to JSON");
@@ -79,6 +115,7 @@ pub(super) fn inspect_schema(schema_fn: SchemaOf, fallback_name: &str) -> Schema
     let (resolved, type_name) = resolve_root(&root, defs, fallback_name);
     let Some(obj) = resolved.as_object() else {
         return SchemaSummary {
+            names,
             type_name,
             is_empty: resolved.is_null() || *resolved == Value::Bool(true),
             fields: Vec::new(),
@@ -98,12 +135,12 @@ pub(super) fn inspect_schema(schema_fn: SchemaOf, fallback_name: &str) -> Schema
         // Schema's `required` array, then remaining optional fields in schema order.
         for &req_name in &required_order {
             if let Some(prop) = props.get(req_name) {
-                fields.push(build_field(req_name, prop, true, defs));
+                fields.push(build_field(req_name, prop, true, names));
             }
         }
         for (name, prop) in props {
             if !required_set.contains(name.as_str()) {
-                fields.push(build_field(name, prop, false, defs));
+                fields.push(build_field(name, prop, false, names));
             }
         }
     }
@@ -113,13 +150,14 @@ pub(super) fn inspect_schema(schema_fn: SchemaOf, fallback_name: &str) -> Schema
     let is_empty = obj.get("type").and_then(Value::as_str) == Some("null");
 
     SchemaSummary {
+        names,
         type_name,
         is_empty,
         fields,
     }
 }
 
-fn build_field(name: &str, prop: &Value, required: bool, defs: &Map<String, Value>) -> SchemaField {
+fn build_field(name: &str, prop: &Value, required: bool, names: ModelNames<'_>) -> SchemaField {
     let description = prop
         .get("description")
         .and_then(Value::as_str)
@@ -132,10 +170,10 @@ fn build_field(name: &str, prop: &Value, required: bool, defs: &Map<String, Valu
         .get("catalog_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let ts_type = schema_type(prop, defs, TypeLang::TypeScript);
-    let py_type = schema_type(prop, defs, TypeLang::Python);
-    let rust_type = schema_type(prop, defs, TypeLang::Rust);
-    let cli_hint = schema_type(prop, defs, TypeLang::Cli);
+    let ts_type = schema_type(prop, names, TypeLang::TypeScript);
+    let py_type = schema_type(prop, names, TypeLang::Python);
+    let rust_type = schema_type(prop, names, TypeLang::Rust);
+    let cli_hint = schema_type(prop, names, TypeLang::Cli);
     let is_bool = rust_type == "bool";
     SchemaField {
         name: name.to_owned(),
@@ -176,17 +214,14 @@ enum TypeLang {
     Cli,
 }
 
-fn schema_type(schema: &Value, defs: &Map<String, Value>, lang: TypeLang) -> String {
+fn schema_type(schema: &Value, names: ModelNames<'_>, lang: TypeLang) -> String {
     let Some(obj) = schema.as_object() else {
         return any_type(lang).to_owned();
     };
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str)
         && let Some(def_name) = reference.strip_prefix("#/$defs/")
     {
-        return match lang {
-            TypeLang::Cli => format!("<{}>", slug_of(def_name)),
-            TypeLang::TypeScript | TypeLang::Python | TypeLang::Rust => def_name.to_owned(),
-        };
+        return names.model(def_name, lang);
     }
     if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
         let strings: Vec<&str> = enum_vals.iter().filter_map(Value::as_str).collect();
@@ -215,14 +250,14 @@ fn schema_type(schema: &Value, defs: &Map<String, Value>, lang: TypeLang) -> Str
     }
     for combiner in ["anyOf", "oneOf"] {
         if let Some(variants) = obj.get(combiner).and_then(Value::as_array)
-            && let Some(resolved) = combiner_type(variants, defs, lang)
+            && let Some(resolved) = combiner_type(variants, names, lang)
         {
             return resolved;
         }
     }
     if let Some(ty) = obj.get("type") {
         if let Some(ty_str) = ty.as_str() {
-            return primitive_type(ty_str, obj, defs, lang);
+            return primitive_type(ty_str, obj, names, lang);
         }
         if let Some(ty_arr) = ty.as_array() {
             let mut non_null = Vec::new();
@@ -230,7 +265,7 @@ fn schema_type(schema: &Value, defs: &Map<String, Value>, lang: TypeLang) -> Str
             for item in ty_arr {
                 match item.as_str() {
                     Some("null") => nullable = true,
-                    Some(other) => non_null.push(primitive_type(other, obj, defs, lang)),
+                    Some(other) => non_null.push(primitive_type(other, obj, names, lang)),
                     None => {}
                 }
             }
@@ -247,14 +282,14 @@ fn schema_type(schema: &Value, defs: &Map<String, Value>, lang: TypeLang) -> Str
     any_type(lang).to_owned()
 }
 
-fn combiner_type(variants: &[Value], defs: &Map<String, Value>, lang: TypeLang) -> Option<String> {
+fn combiner_type(variants: &[Value], names: ModelNames<'_>, lang: TypeLang) -> Option<String> {
     let mut non_null = Vec::new();
     let mut nullable = false;
     for variant in variants {
         if variant.get("type").and_then(Value::as_str) == Some("null") {
             nullable = true;
         } else {
-            non_null.push(schema_type(variant, defs, lang));
+            non_null.push(schema_type(variant, names, lang));
         }
     }
     if non_null.len() == 1 {
@@ -295,7 +330,7 @@ fn combiner_type(variants: &[Value], defs: &Map<String, Value>, lang: TypeLang) 
 fn primitive_type(
     ty: &str,
     obj: &Map<String, Value>,
-    defs: &Map<String, Value>,
+    names: ModelNames<'_>,
     lang: TypeLang,
 ) -> String {
     match ty {
@@ -323,9 +358,10 @@ fn primitive_type(
             TypeLang::Cli => "<number>".to_owned(),
         },
         "array" => {
-            let item = obj
-                .get("items")
-                .map_or_else(|| any_type(lang).to_owned(), |i| schema_type(i, defs, lang));
+            let item = obj.get("items").map_or_else(
+                || any_type(lang).to_owned(),
+                |i| schema_type(i, names, lang),
+            );
             match lang {
                 TypeLang::TypeScript => format!("Array<{item}>"),
                 TypeLang::Python => format!("list[{item}]"),
@@ -425,7 +461,7 @@ struct OpBinding {
     handle_id_param: Option<String>,
 }
 
-fn bind_operation(op: &Operation, params: &SchemaSummary) -> OpBinding {
+fn bind_operation(op: &Operation, params: &SchemaSummary<'_>) -> OpBinding {
     let parts: Vec<&str> = op.name.split('.').collect();
     let namespace = parts.first().copied().unwrap_or(op.name).to_owned();
     let member = parts.last().copied().unwrap_or(op.name).to_owned();
@@ -484,13 +520,9 @@ impl OpBinding {
     fn method(&self, form: Form) -> String {
         naming::parameter(form, &self.member)
     }
-
-    fn handle_pascal(&self) -> String {
-        naming::pascal(&self.namespace)
-    }
 }
 
-fn unwrapped_result(op: &Operation, result: &SchemaSummary, lang: TypeLang) -> String {
+fn unwrapped_result(op: &Operation, result: &SchemaSummary<'_>, lang: TypeLang) -> String {
     if matches!(
         op.kind,
         OperationKind::RoundTrip | OperationKind::Query | OperationKind::Waiter
@@ -530,12 +562,12 @@ fn unwrapped_result(op: &Operation, result: &SchemaSummary, lang: TypeLang) -> S
             TypeLang::Cli => "<null>".to_owned(),
         };
     }
-    result.type_name.clone()
+    result.names.model(&result.type_name, lang)
 }
 
 fn sdk_params<'a>(
     binding: &OpBinding,
-    params: &'a SchemaSummary,
+    params: &'a SchemaSummary<'_>,
 ) -> (Vec<&'a SchemaField>, Vec<&'a SchemaField>) {
     let mut positional = Vec::new();
     let mut options = Vec::new();
@@ -557,31 +589,21 @@ fn sdk_params<'a>(
 
 pub(super) fn format_ts_signature(
     op: &Operation,
-    params: &SchemaSummary,
-    result: &SchemaSummary,
+    params: &SchemaSummary<'_>,
+    result: &SchemaSummary<'_>,
 ) -> String {
     let binding = bind_operation(op, params);
     let receiver = binding.receiver(Form::Typescript);
-    let header = format!("// {receiver}");
-
-    if op.kind == OperationKind::Event {
-        let events = format!("{}Events", binding.handle_pascal());
-        return format!(
-            "{header}\non<Name extends keyof {events}>(event: Name, listener: Listener<{events}[Name]>): Subscription"
-        );
-    }
+    let header = format!("// Protocol projection of {} on {receiver}", op.name);
 
     let method = binding.method(Form::Typescript);
     let ret = unwrapped_result(op, result, TypeLang::TypeScript);
-    let (async_kw, ret_type) = match op.kind {
-        OperationKind::Read => ("", ret),
-        OperationKind::Sequence | OperationKind::Followed => ("", format!("AsyncIterable<{ret}>")),
-        OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => ("async ", format!("Promise<{ret}>")),
-    };
+    let (async_kw, ret_type) =
+        if matches!(op.kind, OperationKind::Sequence | OperationKind::Followed) {
+            ("", format!("AsyncIterable<{ret}>"))
+        } else {
+            ("async ", format!("Promise<{ret}>"))
+        };
 
     if params.is_empty {
         return format!("{header}\n{async_kw}{method}(): {ret_type}");
@@ -589,7 +611,7 @@ pub(super) fn format_ts_signature(
     if params.fields.is_empty() {
         return format!(
             "{header}\n{async_kw}{method}(params: {}): {ret_type}",
-            params.type_name
+            params.names.model(&params.type_name, TypeLang::TypeScript)
         );
     }
 
@@ -630,31 +652,20 @@ pub(super) fn format_ts_signature(
 
 pub(super) fn format_py_signature(
     op: &Operation,
-    params: &SchemaSummary,
-    result: &SchemaSummary,
+    params: &SchemaSummary<'_>,
+    result: &SchemaSummary<'_>,
 ) -> String {
     let binding = bind_operation(op, params);
     let receiver = binding.receiver(Form::Python);
-    let header = format!("# {receiver}");
-
-    if op.kind == OperationKind::Event {
-        return format!(
-            "{header}\ndef on(self, event: str, listener: AsyncListener[Any]) -> Subscription"
-        );
-    }
+    let header = format!("# Protocol projection of {} on {receiver}", op.name);
 
     let method = binding.method(Form::Python);
     let ret = unwrapped_result(op, result, TypeLang::Python);
-    let (def_kw, ret_type) = match op.kind {
-        OperationKind::Read => ("def", ret),
-        OperationKind::Sequence | OperationKind::Followed => {
-            ("def", format!("AsyncIterator[{ret}]"))
-        }
-        OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => ("async def", ret),
+    let (def_kw, ret_type) = if matches!(op.kind, OperationKind::Sequence | OperationKind::Followed)
+    {
+        ("def", format!("AsyncIterator[{ret}]"))
+    } else {
+        ("async def", ret)
     };
 
     if params.is_empty {
@@ -663,7 +674,7 @@ pub(super) fn format_py_signature(
     if params.fields.is_empty() {
         return format!(
             "{header}\n{def_kw} {method}(self, params: {}) -> {ret_type}",
-            params.type_name
+            params.names.model(&params.type_name, TypeLang::Python)
         );
     }
 
@@ -694,29 +705,19 @@ pub(super) fn format_py_signature(
 
 pub(super) fn format_rust_signature(
     op: &Operation,
-    params: &SchemaSummary,
-    result: &SchemaSummary,
+    params: &SchemaSummary<'_>,
+    result: &SchemaSummary<'_>,
 ) -> String {
     let binding = bind_operation(op, params);
     let receiver = binding.receiver(Form::Rust);
-    let header = format!("// {receiver}");
-
-    if op.kind == OperationKind::Event {
-        return format!(
-            "{header}\npub fn events<E: Event>(&self, event: E) -> EventStream<E::Payload>"
-        );
-    }
+    let header = format!("// Protocol projection of {} on {receiver}", op.name);
 
     let method = binding.method(Form::Rust);
     let inner_type = unwrapped_result(op, result, TypeLang::Rust);
     let return_type = match op.kind {
-        OperationKind::Read => inner_type,
         OperationKind::Sequence | OperationKind::Followed => format!("EventStream<{inner_type}>"),
         OperationKind::Query => format!("Query<Answer<{inner_type}>, {}>", params.type_name),
-        OperationKind::RoundTrip
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => format!("Call<Answer<{inner_type}>, {}>", params.type_name),
+        _ => format!("Call<Answer<{inner_type}>, {}>", params.type_name),
     };
 
     let (positional, options) = sdk_params(&binding, params);
@@ -752,7 +753,7 @@ pub(super) fn format_rust_signature(
 pub(super) fn format_cli_signature(
     section: Product,
     op: &Operation,
-    params: &SchemaSummary,
+    params: &SchemaSummary<'_>,
 ) -> String {
     let cli_bin = section.names().executable;
     let binding = bind_operation(op, params);
@@ -793,8 +794,8 @@ pub(super) fn format_cli_signature(
 
 pub(super) fn format_mcp_signature(
     op: &Operation,
-    params: &SchemaSummary,
-    result: &SchemaSummary,
+    params: &SchemaSummary<'_>,
+    result: &SchemaSummary<'_>,
 ) -> String {
     let mcp_tool = op.name.replace('.', "_");
     let ret = if result.is_empty {

@@ -169,7 +169,8 @@ impl Product {
 }
 
 /// What calling an operation does (ADR 0011).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationClass {
     /// Changes nothing.
     Read,
@@ -194,7 +195,8 @@ impl OperationClass {
 /// each generator applies its one form, such as a method in each SDK or a
 /// CLI command. Whether a call can be cancelled is [`Operation::cancellable`],
 /// which an operation of any kind may be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationKind {
     /// A call answered once with its result, which may wait (ADR 0080).
     RoundTrip,
@@ -223,24 +225,9 @@ pub enum OperationKind {
     Event,
 }
 
-impl OperationKind {
-    /// Its `snake_case` name.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::RoundTrip => "round_trip",
-            Self::Query => "query",
-            Self::Read => "read",
-            Self::Opener => "opener",
-            Self::Sequence => "sequence",
-            Self::Followed => "followed",
-            Self::Waiter => "waiter",
-            Self::Event => "event",
-        }
-    }
-}
-
 /// Which surfaces offer an operation (ADRs 0011, 0089, 0092, 0099 and 0106).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reach {
     /// Every surface of its Product: the SDKs, the CLI, MCP, skills, Code
     /// mode and the Framework adapters.
@@ -289,7 +276,8 @@ pub const SDK_ONLY: [&str; 9] = [
 ];
 
 /// Whether an entry is under semver's promise (ADR 0030).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stability {
     /// Under semver.
     Stable,

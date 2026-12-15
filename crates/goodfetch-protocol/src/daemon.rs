@@ -456,6 +456,25 @@ pub struct DaemonUnreachableDetails {
     pub fix: String,
 }
 
+/// The Client called `daemon.stop` but the serving lock is still held.
+/// A retry could stop a replacement or rotate the tokens twice.
+pub const DAEMON_STOP_UNCONFIRMED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "daemon_stop_unconfirmed",
+    description: "The Client called `daemon.stop`, but the serving lock is still held. The Daemon may still be stopping or a replacement may hold the lock. Check `daemon status` and follow the command's `fix`.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `daemon_stop_unconfirmed` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStopUnconfirmedDetails {
+    /// What remains to do given the steps the command already took.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
 /// What `not_a_daemon` details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NotADaemonDetails {
@@ -794,6 +813,7 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[
         NOT_A_DAEMON,
         DAEMON_DRAINING,
+        DAEMON_STOP_UNCONFIRMED,
         DAEMON_UNREACHABLE,
         SETUP_REQUIRED,
     ],

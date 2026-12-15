@@ -5,7 +5,8 @@
 import { Dataset, type CrawlRunView, type DatasetRecord } from "@goodfetch/foxhound";
 import { BaseDocumentLoader } from "@langchain/core/document_loaders/base";
 import { Document } from "@langchain/core/documents";
-import type { ReadonlyJsonValue } from "../../../collie/shared/index.ts";
+import type { ReadonlyJsonValue } from "../../../shared/index.ts";
+import { readCommittedCeiling, recordsExhausted } from "../../shared/index.ts";
 
 /** Minimal Foxhound client surface needed by {@link FoxhoundDatasetLoader}. */
 export interface FoxhoundLoaderClient {
@@ -104,26 +105,6 @@ function recordToDocument(
   });
 }
 
-async function readCommittedCeiling(
-  foxhound: FoxhoundLoaderClient,
-  runId: string,
-  datasetName: string,
-  signal: AbortSignal | undefined,
-): Promise<number | undefined> {
-  if (typeof foxhound.call !== "function") {
-    return undefined;
-  }
-  const page = await foxhound.call(
-    "dataset.page",
-    { run_id: runId, dataset: datasetName, columns: [], limit: 1 },
-    { signal },
-  );
-  if (isPlainRecord(page) && typeof page["through"] === "number") {
-    return page["through"];
-  }
-  return undefined;
-}
-
 /**
  * Lazily loads committed Records from a Foxhound crawl's Dataset as LangChain
  * `Document` objects through `openCrawlRun` without taking a writer lock.
@@ -143,8 +124,8 @@ export class FoxhoundDatasetLoader extends BaseDocumentLoader {
 
     const through = follow
       ? undefined
-      : await readCommittedCeiling(foxhound, runId, dataset, signal);
-    if (through !== undefined && (through === 0 || (after !== undefined && after >= through))) {
+      : await readCommittedCeiling(foxhound, runId, dataset, { signal });
+    if (recordsExhausted(after, through)) {
       return;
     }
 

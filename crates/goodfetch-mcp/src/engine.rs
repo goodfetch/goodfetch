@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{
-    CANCEL, CONNECTION_LOST, CancelParams, Form, HELLO, HelloParams, HelloResult, ProductVersion,
-    Surface,
+    CANCEL, CONNECTION_LOST, CancelParams, CancelledBy, Form, HELLO, HelloParams, HelloResult,
+    ProductVersion, Surface, cancelled_call,
 };
 use goodfetch_protocol::events::{
     CREDIT, CreditParams, EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams,
@@ -471,15 +471,7 @@ impl EngineLink {
                 if let Some(id) = req_id {
                     let _ = self.commands.send(Command::Cancel { id }).await;
                 }
-                Err(ErrorObject {
-                    code: -32001,
-                    message: "The tool call was cancelled.".to_owned(),
-                    data: ErrorData {
-                        code: "call_cancelled".to_owned(),
-                        retryable: false,
-                        details: Map::new(),
-                    },
-                })
+                Err(cancelled_call(CancelledBy::Client, "The tool call was cancelled."))
             }
         }
     }

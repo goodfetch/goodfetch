@@ -1,0 +1,49 @@
+{
+  "description": "Foxhound LangChain reports a missing Run in tool form.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.report",
+        "params": { "run_id": "missing-run", "_meta": { "raw": true, "form": "tool" } }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "No Run has ID `missing-run`.",
+          "data": {
+            "code": "run_not_found",
+            "retryable": false,
+            "operation": "run.report",
+            "run_id": "missing-run",
+            "fix": "Pass a Run ID listed by `run.list`."
+          }
+        }
+      }
+    }
+  ]
+}

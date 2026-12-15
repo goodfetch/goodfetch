@@ -711,11 +711,13 @@ describe.skipIf(process.platform !== "linux")(
               {
                 reply: {
                   error: {
-                    code: -32004,
+                    code: -32006,
                     message: "model provider unavailable",
                     data: {
                       code: "model_unavailable",
-                      group: "model",
+                      retryable: true,
+                      reason: "server_error",
+                      retry_after: null,
                       fix: "Switch models or retry later.",
                     },
                   },
@@ -745,7 +747,7 @@ describe.skipIf(process.platform !== "linux")(
           }
           expect(scriptedErr).toBeInstanceOf(NodeOperationError);
           expect(readFoxhoundErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
-          expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("model");
+          expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("unavailable");
         } finally {
           scripted.kill();
         }

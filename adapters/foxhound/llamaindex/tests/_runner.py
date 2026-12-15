@@ -16,6 +16,7 @@ import sys
 import threading
 import traceback
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import anyio
@@ -293,8 +294,44 @@ async def _cmd_j081_follow(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "followed_numbers": followed_numbers}
 
 
+def _unit_read(script: str, after: int | None, way: str) -> None:
+    """Replay the same cursor scenarios as the LangChain loader."""
+    played = play_script(f"sdk-python/crawl/loader-{script}.json")
+
+    def reader(client: FoxhoundReaderClient) -> FoxhoundReader:
+        return FoxhoundReader(
+            client,
+            run_id="read-run",
+            dataset="catalog",
+            after=after,
+            follow=script == "follow",
+        )
+
+    async def read_async() -> list[Document]:
+        async with async_connect_over(played.transport) as client:
+            return await reader(client).aload_data()
+
+    if script == "resume":
+        with connect_over(played.transport) as sync_client:
+            [document] = anyio.run(reader(sync_client).aload_data, backend=way)
+        assert played.done() == Finished()
+        assert document.text == "Item 3"
+        assert document.metadata["number"] == 3
+        assert document.metadata["committed_at"] == "2026-03-04T05:06:07.123000+00:00"
+        return
+
+    if way == "sync":
+        with connect_over(played.transport) as sync_client:
+            documents = reader(sync_client).load_data()
+    else:
+        documents = anyio.run(read_async, backend=way)
+
+    assert played.done() == Finished()
+    assert documents == []
+
+
 def _cmd_unit_batch() -> dict[str, Any]:
-    """Run all five LlamaIndex unit cases in a single isolated Python process."""
+    """Run the LlamaIndex unit cases in a single isolated Python process."""
     cases: list[tuple[str, Any]] = [
         ("unit-lazy-sync", _cmd_unit_lazy_sync),
         (
@@ -314,6 +351,21 @@ def _cmd_unit_batch() -> dict[str, Any]:
             lambda: anyio.run(_run_unit_offload, backend="trio"),
         ),
     ]
+    cases.extend(
+        (f"unit-read-{case}:{way}", partial(_unit_read, script, after, way))
+        for case, script, after in (
+            ("empty", "empty", None),
+            ("zero", "empty", 0),
+            ("caught-up", "caught-up", 2),
+            ("beyond", "caught-up", 3),
+            ("follow", "follow", 2),
+        )
+        for way in ("sync", "asyncio", "trio")
+    )
+    cases.extend(
+        (f"unit-resume:{way}", partial(_unit_read, "resume", 2, way))
+        for way in ("asyncio", "trio")
+    )
     results: dict[str, dict[str, Any]] = {}
     for key, fn in cases:
         try:

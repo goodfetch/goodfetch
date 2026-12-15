@@ -173,11 +173,11 @@ describe("@goodfetch/collie-integrations-core", () => {
             jsonrpc: "2.0",
             id: 1,
             error: {
-              code: -32001,
+              code: -32006,
               message: "protocol version 99.0 is not supported",
               data: {
                 code: "protocol_version_unsupported",
-                group: "program",
+                retryable: false,
               },
             },
           }),
@@ -208,7 +208,7 @@ describe("@goodfetch/collie-integrations-core", () => {
         throw new Error(`expected IntegrationToolError, got ${String(caught)}`);
       }
       expect(caught.code).toBe("protocol_version_unsupported");
-      expect(caught.group).toBe("program");
+      expect(caught.group).toBe("unavailable");
       expect(caught.fix.length).toBeGreaterThan(0);
     },
   );

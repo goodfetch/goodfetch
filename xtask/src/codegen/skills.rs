@@ -85,7 +85,7 @@ struct Reachable<'a> {
     /// The catalog's namespaces, whichever Product carries them.
     namespaces: BTreeSet<&'a str>,
     /// The Product's operations, by name, with their reach.
-    operations: BTreeMap<&'a str, &'a str>,
+    operations: BTreeMap<&'a str, Reach>,
     /// The Product's command line; none in a workspace without executables.
     commands: Option<&'a CommandTree>,
 }
@@ -269,7 +269,7 @@ impl<'a> Reachable<'a> {
         };
         for operation in operations {
             let field = |key: &str| operation.get(key).and_then(Value::as_str);
-            let (Some(name), Some(reach)) = (field("name"), field("reach")) else {
+            let (Some(name), Some(reach)) = (field("name"), operation.get("reach")) else {
                 bail!("a catalog operation has no name or reach");
             };
             if let Some((namespace, _)) = name.split_once('.') {
@@ -277,7 +277,9 @@ impl<'a> Reachable<'a> {
             }
             let carried = product == Product::Foxhound || field("product") == Some("collie");
             if carried {
-                reachable.operations.insert(name, reach);
+                reachable
+                    .operations
+                    .insert(name, Reach::deserialize(reach)?);
             }
         }
         Ok(reachable)
@@ -286,7 +288,7 @@ impl<'a> Reachable<'a> {
     /// The person-only operation `words`, a command's path, calls, if any.
     fn person_only_command(&self, words: &[&str]) -> bool {
         let path = words.join(".").replace('-', "_");
-        self.operations.get(path.as_str()) == Some(&Reach::PersonOnly.as_str())
+        self.operations.get(path.as_str()) == Some(&Reach::PersonOnly)
     }
 }
 
@@ -509,7 +511,7 @@ fn check_names(
                     if words.first() == Some(&executable) {
                         check_command(&words[1..], false, asks, reachable, &subject, findings);
                     } else if let Some(reach) = operation_named(span, reachable, &subject, findings)
-                        && reach == Reach::PersonOnly.as_str()
+                        && reach == Reach::PersonOnly
                         && !asks
                     {
                         findings.push(person_only(subject(), span));
@@ -562,12 +564,12 @@ fn check_command(
 
 /// The reach of the operation `span` names, when it names one; a finding
 /// when its Product's catalog holds none of that name for a skill.
-fn operation_named<'a>(
+fn operation_named(
     span: &str,
-    reachable: &Reachable<'a>,
+    reachable: &Reachable<'_>,
     subject: &dyn Fn() -> String,
     findings: &mut Vec<Finding>,
-) -> Option<&'a str> {
+) -> Option<Reach> {
     let (namespace, member) = span.split_once('.')?;
     let is_name = |part: &str| {
         part.starts_with(|character: char| character.is_ascii_lowercase())
@@ -579,7 +581,7 @@ fn operation_named<'a>(
         return None;
     }
     match reachable.operations.get(span) {
-        Some(&reach) if reach != "sdk_only" => Some(reach),
+        Some(&reach) if reach != Reach::SdkOnly => Some(reach),
         found => {
             findings.push(Finding::new(
                 "skill-operation",

@@ -6,8 +6,8 @@
 // result and each event's payload, which fields the engine names otherwise
 // and where a point in time sits. Only those fields are renamed: the keys of
 // a map or of a free value are data and keep their spelling, `__proto__`
-// included, and a field no table knows passes as it is, since results are
-// neither validated nor stripped (ADR 0082). A member of an open tagged
+// included. Unknown fields pass through (ADR 0082) unless they use a
+// declared field's SDK name. A member of an open tagged
 // union that the table does not know, which a newer engine may send, reads as
 // the union's `unknown` member, the tag it was sent in `tag` (ADR 0079).
 // Sending a point in time needs nothing, since `Date.toJSON` writes RFC 3339
@@ -197,11 +197,12 @@ export function fromWire(value: unknown, path: WirePath | undefined, types: Wire
       continue;
     }
     const field = Object.hasOwn(path.fields, key) ? path.fields[key] : undefined;
-    if (field === undefined) {
-      setOwn(read, key, item);
-    } else {
+    if (field !== undefined) {
       const [name, inner] = partsOf(field);
       setOwn(read, name, fromWire(item, inner, types));
+    } else if (!camelFields(path.fields).has(key)) {
+      // An extension cannot replace a declared field or supply a missing one.
+      setOwn(read, key, item);
     }
   }
   return read;

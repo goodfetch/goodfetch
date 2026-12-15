@@ -12,6 +12,68 @@ describe(
   "FoxhoundDatasetLoader lazy streaming contract (Scripted engine)",
   { tags: ["hermetic"] },
   () => {
+    it.for([10, 11])(
+      "stops after dataset.page when the reader is caught up at %i",
+      { tags: ["adapter:langchain", "story:11-1138"] },
+      async (after) => {
+        const played = playScript("run/foxhound-loader-caught-up.json");
+        await using foxhound = await connectOver(played.transport);
+        const loader = new FoxhoundDatasetLoader({
+          foxhound,
+          runId: "lazy-run",
+          dataset: "catalog",
+          after,
+        });
+
+        expect(await loader.load()).toEqual([]);
+        await foxhound.close();
+        expect(played.done()).toEqual({ kind: "finished" });
+      },
+    );
+
+    it(
+      "stops at an empty Dataset even without a starting cursor",
+      { tags: ["adapter:langchain", "story:11-1138"] },
+      async () => {
+        const played = playScript("run/foxhound-loader-empty.json");
+        await using foxhound = await connectOver(played.transport);
+        const loader = new FoxhoundDatasetLoader({
+          foxhound,
+          runId: "lazy-run",
+          dataset: "catalog",
+        });
+
+        expect(await loader.load()).toEqual([]);
+        await foxhound.close();
+        expect(played.done()).toEqual({ kind: "finished" });
+      },
+    );
+
+    it(
+      "follows the Run past the cursor without a page probe or ceiling",
+      { tags: ["adapter:langchain", "story:11-1138"] },
+      async () => {
+        const played = playScript("run/foxhound-loader-follow.json");
+        await using foxhound = await connectOver(played.transport);
+        const loader = new FoxhoundDatasetLoader({
+          foxhound,
+          runId: "read-run",
+          dataset: "catalog",
+          after: 2,
+          follow: true,
+        });
+
+        expect(await loader.load()).toMatchObject([
+          {
+            pageContent: "Item 3",
+            metadata: { number: 3, committed_at: "2026-03-04T05:06:07.123Z" },
+          },
+        ]);
+        await foxhound.close();
+        expect(played.done()).toEqual({ kind: "finished" });
+      },
+    );
+
     it(
       "cancels run.records after two Documents and preserves authoritative provenance",
       { tags: ["adapter:langchain", "story:11-1138"] },

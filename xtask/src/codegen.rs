@@ -23,7 +23,8 @@
 //! beside it with their date (ADR 0067), and the label values of
 //! `goodfetch.counted_work`, from `goodfetch-counted-work`'s rows (ADR 0140).
 //! It writes the Release suite's skew jobs, as `xtask compat jobs` does
-//! (ADR 0066).
+//! (ADR 0066), and Foxhound's Python adapters' copies of the helper that
+//! bounds a finite Dataset read.
 //!
 //! `--check` regenerates in memory what `xtask codegen` writes itself and
 //! fails on any difference. It runs neither outside generator: the output of
@@ -91,8 +92,17 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::{daemon, naming};
 pub(crate) use inputs::{is_input, matching_stdin};
 use layer::Layer;
-pub(crate) use members::{HandleMember, handle_entries, handle_members};
+pub(crate) use members::{
+    HandleMember, SdkReference, SdkSignatures, handle_entries, handle_members, sdk_signatures,
+};
 pub(crate) use naming::{camel, pascal, rust_snake, rust_type, snake};
+
+/// A generated method and the public declaration shown in the API reference.
+/// Python properties and listener overloads retain their decorators.
+struct Method {
+    declaration: String,
+    source: String,
+}
 
 /// The paragraph a Rust or Python member's doc ends with when it serves an
 /// Experimental entry (ADR 0030); TypeScript's carries `@experimental`.
@@ -162,6 +172,25 @@ const PACKAGES: [Package; 4] = [
         product: Product::Foxhound,
         folder: "sdks/python/foxhound/src/goodfetch_foxhound/generated",
     },
+];
+
+/// The same RPC error projection ships in both Integration packages and their
+/// standalone n8n nodes, which cannot depend on the SDK (ADR 0027).
+const INTEGRATION_FOLDERS: [&str; 4] = [
+    "integrations/collie/core/src/generated",
+    "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+    "integrations/foxhound/core/src/generated",
+    "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
+];
+
+/// The helper that bounds a finite Dataset read in Foxhound's Python adapters.
+const DATASET_PAGE: &str = "adapters/foxhound/shared/_dataset_page.py";
+
+/// Both adapters that read finite Datasets ship the helper: they are published
+/// apart and neither depends on the other.
+const DATASET_PAGE_FOLDERS: [&str; 2] = [
+    "adapters/foxhound/langchain/src/goodfetch_foxhound_langchain/generated",
+    "adapters/foxhound/llamaindex/src/goodfetch_foxhound_llamaindex/generated",
 ];
 
 /// The outside generators, as paths to their executables.
@@ -383,6 +412,8 @@ impl Plan {
             helpers::PYTHON_FOLDER,
         ]
         .into_iter()
+        .chain(INTEGRATION_FOLDERS)
+        .chain(DATASET_PAGE_FOLDERS)
         .chain(PACKAGES.iter().map(|package| package.folder))
     }
 
@@ -440,7 +471,14 @@ fn plan(
     files.extend(wire_vectors::generate(root)?);
     files.extend(special_purpose::generate(root)?);
     files.extend(counted_work::generate(root)?);
-    files.extend(rust_files(root, &bundle, &collie, &foxhound, &version)?);
+    let collie_layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, &version)?;
+    let foxhound_layer = Layer::new(&bundle, &collie, &foxhound, Product::Foxhound, &version)?;
+    files.extend(rust::generate(root, &collie_layer)?);
+    files.extend(rust::generate_foxhound(
+        root,
+        &collie_layer,
+        &foxhound_layer,
+    )?);
 
     let executables = resolve_executables(&files)?;
     let command_lines = executables.command_lines()?;
@@ -484,16 +522,72 @@ fn plan(
     files.extend(facts::files(cargo, root)?);
     files.extend(cdp::generate(root)?);
     files.extend(lent_commands::generate(root)?);
+    add_dataset_pages(root, &mut files)?;
 
+    let mut externals = sdk_packages(&collie_layer, &foxhound_layer, &catalog, &mut files)?;
+    helpers::add(&bundle, &mut files, &mut externals)?;
+    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
+    files.extend(compat_and_register_files(root, &version)?);
+    Ok(Plan { files, externals })
+}
+
+fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
+    Ok([
+        (
+            compat::jobs::JOBS.to_owned(),
+            compat::jobs::jobs(root, version)?.text()?,
+        ),
+        quality_register::generate(root)?,
+    ])
+}
+
+/// A workspace without the adapters can omit the helper. Otherwise skipping
+/// it would remove the copies that the adapters import.
+fn add_dataset_pages(root: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let adapter_exists = |folder: &str| root.join(folder).parent().is_some_and(Path::exists);
+    let source = match std::fs::read_to_string(root.join(DATASET_PAGE)) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !DATASET_PAGE_FOLDERS.into_iter().any(adapter_exists) =>
+        {
+            return Ok(());
+        }
+        result => result.with_context(|| format!("{DATASET_PAGE} is missing or unreadable"))?,
+    };
+    let text = format!(
+        "# Generated by `xtask codegen` from `{DATASET_PAGE}`; never edit by hand.\n{source}"
+    )
+    .into_bytes();
+    for folder in DATASET_PAGE_FOLDERS {
+        files.insert(format!("{folder}/_dataset_page.py"), text.clone());
+    }
+    Ok(())
+}
+
+/// The SDKs and standalone Integrations consume the same two Product layers
+/// as the Rust clients. Return the type files that need outside generators.
+fn sdk_packages(
+    collie: &Layer,
+    foxhound: &Layer,
+    catalog: &Value,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<External>> {
+    let groups = typescript::integration_error_groups(collie).into_bytes();
+    for folder in INTEGRATION_FOLDERS {
+        files.insert(format!("{folder}/error-groups.ts"), groups.clone());
+    }
     let mut externals = Vec::new();
     let mut python_fields = Vec::new();
     for package in &PACKAGES {
-        let layer = Layer::new(&bundle, &collie, &foxhound, package.product, &version)?;
+        let layer = match package.product {
+            Product::Collie => collie,
+            Product::Foxhound => foxhound,
+        };
         let generated = match package.language {
-            Language::TypeScript => typescript::generate(&layer)?,
+            Language::TypeScript => typescript::generate(layer)?,
             Language::Python => {
-                python_fields.push(python::deprecated_fields(&layer));
-                python::generate(&layer)?
+                python_fields.push(python::deprecated_fields(layer));
+                python::generate(layer)?
             }
         };
         for (name, text) in generated.files {
@@ -513,42 +607,9 @@ fn plan(
     // plain-data fields that declare it (ADR 0099).
     files.insert(
         deprecated_settings::path(),
-        deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
+        deprecated_settings::generate(catalog, &python_fields)?.into_bytes(),
     );
-    helpers::add(&bundle, &mut files, &mut externals)?;
-    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
-    files.extend(compat_and_register_files(root, &version)?);
-    Ok(Plan { files, externals })
-}
-
-fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
-    Ok([
-        (
-            compat::jobs::JOBS.to_owned(),
-            compat::jobs::jobs(root, version)?.text()?,
-        ),
-        quality_register::generate(root)?,
-    ])
-}
-
-/// Collie's Rust client crate's files, then Foxhound's crate's own settings
-/// keys beside Collie's.
-fn rust_files(
-    root: &Path,
-    bundle: &Value,
-    collie: &Value,
-    foxhound: &Value,
-    version: &str,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let collie_layer = Layer::new(bundle, collie, foxhound, Product::Collie, version)?;
-    let foxhound_layer = Layer::new(bundle, collie, foxhound, Product::Foxhound, version)?;
-    let mut files = rust::generate(root, &collie_layer)?;
-    files.extend(rust::generate_foxhound(
-        root,
-        &collie_layer,
-        &foxhound_layer,
-    )?);
-    Ok(files)
+    Ok(externals)
 }
 
 /// The bundle's value at `path`, such as the schema its `files` gives a
@@ -938,9 +999,86 @@ fn settle_daemon_address(catalog: &mut Value, version: &str) -> Result<()> {
 mod tests {
     use rstest::rstest;
 
-    use serde_json::json;
+    use goodfetch_protocol::catalog::Product;
+    use serde_json::{Value, json};
 
-    use super::settle_daemon_address;
+    use super::{Layer, emit, handles, projection, python, settle_daemon_address, typescript};
+
+    /// Exercise both kinds of deprecated call without changing the linked catalog.
+    fn deprecated_navigation() -> Layer {
+        let emitted = emit::emit();
+        let mut collie =
+            projection::project(&emitted.catalog, &emitted.bundle, Product::Collie).unwrap();
+        let deprecated = json!({
+            "since": "0.1", "earliest_removal": "1.0", "replacement": null, "note": ""
+        });
+        let defs = &mut collie["$defs"];
+        defs["GotoParams"]["properties"]["timeout"]["deprecation"] = deprecated.clone();
+        let choices = defs["WaitUntil"]["oneOf"].as_array_mut().unwrap();
+        let commit = choices
+            .iter_mut()
+            .find(|item| item["const"] == "commit")
+            .unwrap();
+        commit["deprecation"] = deprecated;
+        Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "").unwrap()
+    }
+
+    fn navigation(layer: &Layer) -> (handles::Member<'_>, handles::HandleId) {
+        let page = handles::handles(layer)
+            .unwrap()
+            .into_iter()
+            .find(|handle| handle.namespace == "page")
+            .unwrap();
+        let goto = page
+            .members
+            .into_iter()
+            .find(|op| op.name == "goto")
+            .unwrap();
+        (goto, page.id)
+    }
+
+    #[test]
+    fn typescript_reference_shows_each_public_overload_in_resolution_order() {
+        let layer = deprecated_navigation();
+        let (goto, id) = navigation(&layer);
+        let method = typescript::member(&goto, &id).unwrap();
+        let (public, _) = method.source.split_once("  async goto(").unwrap();
+        let declarations = |text: &str| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("goto("))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let shown = declarations(&method.declaration);
+        assert_eq!(shown, declarations(public));
+        assert_eq!(shown.len(), 4);
+        assert!(!shown[0].contains("timeout"));
+        assert!(shown[1].contains("readonly timeout: Exclude<"));
+        assert!(shown[2].contains("readonly waitUntil: \"commit\""));
+        assert!(shown[3].contains("readonly timeout?:"));
+        assert_eq!(method.declaration.matches("@deprecated").count(), 2);
+        assert!(!method.declaration.contains("async goto("));
+    }
+
+    #[test]
+    fn python_reference_shows_deprecated_overloads_and_the_general_form() {
+        let layer = deprecated_navigation();
+        let (goto, id) = navigation(&layer);
+        let shown = python::member_declaration(&layer, &goto, &id).unwrap();
+        let forms: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("def goto("))
+            .collect();
+        assert_eq!(forms.len(), 4, "{shown}");
+        assert!(forms.iter().all(|form| form.ends_with(": ...")));
+        assert!(!forms[0].contains("timeout"));
+        assert!(forms[1].contains("timeout: timedelta | None,"));
+        assert!(forms[2].contains("wait_until: Literal[\"commit\"]"));
+        assert!(forms[3].contains("timeout: timedelta | None | NotGiven"));
+        assert_eq!(shown.matches("@overload").count(), 4);
+        assert_eq!(shown.matches("@deprecated(").count(), 2);
+    }
 
     /// The catalog lists `daemon.address`'s default for the released
     /// crates' Product version, which the executable listens on, and not

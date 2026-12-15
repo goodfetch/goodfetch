@@ -13,9 +13,9 @@ import {
   errorToJsonObject,
   toJsonValue,
   toToolError,
-  type CollieToolError as FoxhoundToolError,
-  type CollieToolOutput as FoxhoundToolOutput,
-} from "../../../collie/shared/index.ts";
+  type ToolError as FoxhoundToolError,
+  type ToolOutput as FoxhoundToolOutput,
+} from "../../../shared/index.ts";
 import { callFoxhoundOperation, type FoxhoundToolConnection } from "../../shared/index.ts";
 import { jsonSchema, tool, type Tool } from "ai";
 

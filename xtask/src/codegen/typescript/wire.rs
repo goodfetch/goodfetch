@@ -721,7 +721,7 @@ fn table(layer: &Layer) -> Result<Wire> {
     wire(
         &layer.reachable(),
         |name| layer.definitions.contains_key(name),
-        layer.operations.iter().map(|operation| {
+        layer.operations().map(|operation| {
             (
                 operation.name.as_str(),
                 operation.params.0.as_str(),

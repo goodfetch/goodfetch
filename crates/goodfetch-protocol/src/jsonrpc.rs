@@ -12,7 +12,7 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::catalog::ErrorGroup;
+use crate::catalog::{ErrorCodeDefinition, ErrorGroup};
 
 /// The `jsonrpc` member every message carries, `"2.0"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +202,37 @@ pub struct ErrorObject {
     pub data: ErrorData,
 }
 
+impl ErrorObject {
+    /// The group carried by the numeric class, including the predefined
+    /// JSON-RPC failures (ADR 0079). A newer code keeps its received name.
+    #[must_use]
+    pub fn group(&self) -> ErrorGroup {
+        ErrorGroup::ALL
+            .into_iter()
+            .find(|group| group.json_rpc_class() == self.code)
+            .or_else(|| ProtocolFailure::from_code(self.code).map(ProtocolFailure::group))
+            .unwrap_or(ErrorGroup::Internal)
+    }
+
+    /// Builds a failure with the catalog's numeric class, code and retry flag.
+    #[must_use]
+    pub fn from_definition(
+        definition: &ErrorCodeDefinition,
+        message: String,
+        details: Map<String, Value>,
+    ) -> Self {
+        Self {
+            code: definition.group.json_rpc_class(),
+            message,
+            data: ErrorData {
+                code: definition.name.to_owned(),
+                retryable: definition.retryable,
+                details,
+            },
+        }
+    }
+}
+
 /// What a failure's `data` holds: its Error code, whether the same call may
 /// succeed when made again, and the code's own details.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -253,6 +284,13 @@ pub enum ProtocolFailure {
 }
 
 impl ProtocolFailure {
+    /// The standard failure for a bare JSON-RPC code. Size and depth errors
+    /// share `invalid_request`'s number and require an explicit name.
+    #[must_use]
+    pub fn from_code(code: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|failure| failure.code() == code)
+    }
+
     /// Every failure of the protocol itself, in declaration order.
     pub const ALL: [Self; 7] = [
         Self::ParseError,

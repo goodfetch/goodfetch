@@ -391,10 +391,11 @@ fn stopped() -> Value {
 /// Covers: story:11-19, story:11-48
 #[test]
 fn a_connection_close_aborts_its_run_fails_a_call_in_flight_and_ends_the_engines_input() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (finished, closed, heard) = runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
@@ -448,10 +449,11 @@ fn a_connection_close_aborts_its_run_fails_a_call_in_flight_and_ends_the_engines
 /// Covers: story:11-18, story:11-19
 #[test]
 fn a_runs_close_whose_abort_the_connections_close_cancels_succeeds() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (run_closed, connection_closed, heard) = runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
@@ -493,12 +495,13 @@ fn a_runs_close_whose_abort_the_connections_close_cancels_succeeds() {
 /// Covers: story:11-19, story:11-26
 #[test]
 fn a_start_whose_log_level_the_connections_close_cancels_warns_of_no_refusal() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (told, told_heard) = tokio::sync::oneshot::channel::<()>();
     let ((started, heard), log) = logged(|| {
         runtime.block_on(async {
             let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
                 let hello = lines.next_line().await.unwrap().unwrap();
                 writer.write_all(&reply(&hello, &said())).await.unwrap();
                 // The level goes unanswered: the Connection's close comes first.
@@ -555,11 +558,12 @@ fn a_start_whose_log_level_the_connections_close_cancels_warns_of_no_refusal() {
 /// Covers: story:11-20
 #[test]
 fn a_close_the_engine_never_answers_fails_once_timeout_close_runs_out() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let (page_closed, connection_closed, unanswered) = runtime.block_on(async {
         let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
@@ -629,11 +633,12 @@ fn a_close_the_engine_never_answers_fails_once_timeout_close_runs_out() {
 /// Covers: story:11-21
 #[test]
 fn dropping_an_unclosed_value_sends_its_close_without_waiting_and_warns() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (sent, log) = logged(|| {
         runtime.block_on(async {
             let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
                 let hello = lines.next_line().await.unwrap().unwrap();
                 writer.write_all(&reply(&hello, &said())).await.unwrap();
                 let mut sent = Vec::new();
@@ -735,12 +740,13 @@ fn dropping_an_unclosed_value_sends_its_close_without_waiting_and_warns() {
 /// Covers: story:11-19, story:11-21
 #[test]
 fn a_run_a_timed_out_connection_close_did_not_reach_is_closed_all_the_same() {
-    let (network, mut lines, mut writer) = scripted();
+    let (network, incoming) = scripted();
     let runtime = goodfetch_test_support::runtime();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let ((connection_closed, unanswered), log) = logged(|| {
         runtime.block_on(async {
             let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
                 let hello = lines.next_line().await.unwrap().unwrap();
                 writer.write_all(&reply(&hello, &said())).await.unwrap();
                 for run_id in ["01ke6p4ym0j8x3v5wq2rtbn7hc", "01ke6p4ym0j8x3v5wq2rtbn7hd"] {

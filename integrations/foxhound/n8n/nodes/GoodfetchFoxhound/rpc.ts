@@ -11,20 +11,18 @@ import {
   type IHttpRequestOptions,
   type INode,
 } from "n8n-workflow";
+import {
+  normalizeGroup,
+  rpcErrorIdentity,
+  type ErrorGroup as FoxhoundErrorGroup,
+} from "./generated/error-groups.ts";
 
 export const FOXHOUND_PRODUCT = "foxhound" as const;
 export const FOXHOUND_FORM = "catalog" as const;
 export const DEFAULT_PROTOCOL_VERSION = "0.1" as const;
 export const RPC_PATH = "/v1/rpc" as const;
 
-export type FoxhoundErrorGroup =
-  | "program"
-  | "refused"
-  | "page"
-  | "model"
-  | "deadline_exceeded"
-  | "unavailable"
-  | "internal";
+export { normalizeGroup, type FoxhoundErrorGroup };
 
 const GROUP_FIX_GUIDANCE: Readonly<Record<FoxhoundErrorGroup, string>> = {
   program: "Check the n8n node parameters, JSON inputs, or settings and try again.",
@@ -34,21 +32,6 @@ const GROUP_FIX_GUIDANCE: Readonly<Record<FoxhoundErrorGroup, string>> = {
   deadline_exceeded: "Increase the timeout or wait budget and try again.",
   unavailable: "Check that the Foxhound Daemon and network dependencies are reachable and retry.",
   internal: "Inspect the Foxhound Daemon logs and report the internal error if it persists.",
-};
-
-const WIRE_CODE_TO_GROUP: Readonly<Record<number, FoxhoundErrorGroup>> = {
-  [-32700]: "program",
-  [-32600]: "program",
-  [-32601]: "program",
-  [-32602]: "program",
-  [-32603]: "internal",
-  [-32001]: "program",
-  [-32002]: "refused",
-  [-32003]: "page",
-  [-32004]: "model",
-  [-32005]: "deadline_exceeded",
-  [-32006]: "unavailable",
-  [-32007]: "internal",
 };
 
 export interface FoxhoundCredentials {
@@ -120,21 +103,6 @@ export function isRecord(value: unknown): value is IDataObject {
 
 export function readStringParam(raw: unknown, fallback = ""): string {
   return typeof raw === "string" ? raw : fallback;
-}
-
-export function normalizeGroup(raw: unknown): FoxhoundErrorGroup {
-  switch (raw) {
-    case "program":
-    case "refused":
-    case "page":
-    case "model":
-    case "deadline_exceeded":
-    case "unavailable":
-    case "internal":
-      return raw;
-    default:
-      return "internal";
-  }
 }
 
 export function fixForFoxhoundError(
@@ -373,24 +341,7 @@ export function parseRpcErrorResponse(
   if (isRecord(parsedBody) && isRecord(parsedBody["error"])) {
     const rpcErr = parsedBody["error"];
     const data = isRecord(rpcErr["data"]) ? rpcErr["data"] : undefined;
-    const wireCode = typeof rpcErr["code"] === "number" ? rpcErr["code"] : undefined;
-    const rawCode =
-      typeof data?.["code"] === "string"
-        ? data["code"]
-        : httpStatus === 401 || httpStatus === 403
-          ? "unauthorized"
-          : wireCode !== undefined
-            ? `jsonrpc_${wireCode}`
-            : "internal_error";
-    const wireGroup = wireCode !== undefined ? WIRE_CODE_TO_GROUP[wireCode] : undefined;
-    const group: FoxhoundErrorGroup =
-      data?.["group"] !== undefined
-        ? normalizeGroup(data["group"])
-        : httpStatus === 401 || httpStatus === 403
-          ? "refused"
-          : wireGroup !== undefined
-            ? wireGroup
-            : "program";
+    const { code: rawCode, group } = rpcErrorIdentity(rpcErr["code"], data, httpStatus);
     const message =
       typeof rpcErr["message"] === "string" ? rpcErr["message"] : `HTTP ${httpStatus} RPC error`;
     const explicitFix =
@@ -565,6 +516,10 @@ export async function verifyStandardWebhookSignature(options: {
   readonly nowSeconds?: number | undefined;
   readonly toleranceSeconds?: number | undefined;
 }): Promise<boolean> {
+  const endpoint = options.endpoint;
+  if (endpoint !== undefined && (endpoint.length === 0 || endpoint.includes("."))) {
+    return false;
+  }
   const webhookId = readHeader(options.headers, "webhook-id");
   const webhookTimestamp = readHeader(options.headers, "webhook-timestamp");
   const webhookSignature = readHeader(options.headers, "webhook-signature");
@@ -587,7 +542,12 @@ export async function verifyStandardWebhookSignature(options: {
   }
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const tolerance = options.toleranceSeconds ?? 300;
-  if (Math.abs(nowSeconds - parsedTimestamp) > tolerance) {
+  if (
+    !Number.isFinite(nowSeconds) ||
+    !Number.isFinite(tolerance) ||
+    tolerance < 0 ||
+    Math.abs(nowSeconds - parsedTimestamp) > tolerance
+  ) {
     return false;
   }
 
@@ -616,8 +576,7 @@ export async function verifyStandardWebhookSignature(options: {
     }
     version = "v1";
   } else if (options.secret.startsWith("whpk_")) {
-    const endpoint = options.endpoint;
-    if (endpoint === undefined || endpoint.length === 0 || endpoint.includes(".")) {
+    if (endpoint === undefined) {
       return false;
     }
     const keyBytes = decodeCanonicalBase64Bytes(options.secret.slice("whpk_".length));

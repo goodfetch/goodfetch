@@ -247,9 +247,7 @@ fn carried(
                     ),
                 ));
             }
-            if operation.stability.as_deref() == Some(Stability::Experimental.as_str())
-                && !experimental
-            {
+            if operation.stability == Some(Stability::Experimental) && !experimental {
                 let marker = match language {
                     Language::TypeScript => "the TSDoc tag `@experimental`".to_owned(),
                     Language::Rust | Language::Python => {

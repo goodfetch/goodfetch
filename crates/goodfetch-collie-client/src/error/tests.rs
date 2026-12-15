@@ -192,6 +192,41 @@ fn a_code_this_program_does_not_know_stays_a_value_of_its_group() {
     assert_eq!(error.group(), ErrorGroup::Unavailable);
 }
 
+#[rstest::rstest]
+#[case::method_not_found(-32601, "parse_error", ErrorGroup::Program)]
+#[case::invalid_params(-32602, "future_failure", ErrorGroup::Program)]
+#[case::parse_error(-32700, "invalid_params", ErrorGroup::Internal)]
+#[case::invalid_request(-32600, "method_not_found", ErrorGroup::Internal)]
+#[case::internal_error(-32603, "invalid_params", ErrorGroup::Internal)]
+#[case::unknown_server_class(-32099, "invalid_params", ErrorGroup::Internal)]
+#[case::unknown_number_and_name(-32999, "future_failure", ErrorGroup::Internal)]
+#[case::program(-32001, "call_cancelled", ErrorGroup::Program)]
+#[case::refused(-32002, "future_failure", ErrorGroup::Refused)]
+#[case::page(-32003, "future_failure", ErrorGroup::Page)]
+#[case::model(-32004, "future_failure", ErrorGroup::Model)]
+#[case::deadline(-32005, "future_failure", ErrorGroup::DeadlineExceeded)]
+#[case::unavailable(-32006, "invalid_params", ErrorGroup::Unavailable)]
+#[case::internal(-32007, "future_failure", ErrorGroup::Internal)]
+fn an_answer_uses_the_numeric_class_and_keeps_the_received_code(
+    #[case] class: i32,
+    #[case] code: &str,
+    #[case] expected: ErrorGroup,
+) {
+    let error = Error::answered(ErrorObject {
+        code: class,
+        message: "failed".to_owned(),
+        data: ErrorData {
+            code: code.to_owned(),
+            retryable: false,
+            details: Map::new(),
+        },
+    });
+
+    assert_eq!(error.group(), expected);
+    assert_eq!(error.code().as_str(), code);
+    assert!(!error.retryable());
+}
+
 /// A program written for Collie that meets a Foxhound engine (ADRs 0079
 /// and 0095): each Error code only Foxhound carries reaches it as a value
 /// of the code's group, with the code and retryable flag the engine sent.

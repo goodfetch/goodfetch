@@ -1,0 +1,54 @@
+{
+  "description": "Collie LangChain keeps the recovery advice on an inapplicable setting.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "page-1",
+          "url": "https://shop.test/missing",
+          "_meta": { "raw": true, "form": "tool" }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "Invalid setting",
+          "data": {
+            "code": "setting_not_applicable",
+            "key": "mcp.oauth.issuer",
+            "layer": "run",
+            "retryable": false,
+            "operation": "page.goto",
+            "fix": "Remove `mcp.oauth.issuer` from the run settings."
+          }
+        }
+      }
+    }
+  ]
+}

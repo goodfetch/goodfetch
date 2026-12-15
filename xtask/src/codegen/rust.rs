@@ -378,8 +378,13 @@ impl MemberModel {
         )
     }
 
-    fn declared(&self) -> String {
-        declared(&self.positional)
+    fn declaration(&self, twin: Twin) -> String {
+        format!(
+            "pub fn {}(&self{}) -> {}",
+            self.ident,
+            declared(&self.positional),
+            self.returns(twin)
+        )
     }
 
     fn forwarded(&self) -> String {
@@ -416,6 +421,24 @@ struct ExplainModel {
     params: String,
     result: String,
     id_param: String,
+}
+
+impl ExplainModel {
+    fn declaration(&self, twin: Twin) -> String {
+        let query = format!("{}::Query", twin.builders());
+        format!(
+            "pub {}",
+            explain_signature(&query, &self.result, &self.params)
+        )
+    }
+}
+
+fn explain_signature(query: &str, result: &str, params: &str) -> String {
+    format!("fn explain_settings(&self) -> {query}<{result}, {params}>")
+}
+
+pub(super) fn explain_declaration(operation: &super::layer::Operation) -> String {
+    explain_signature("Query", &operation.result.0, &operation.params.0)
 }
 
 /// A handle, resolved against the protocol crate.
@@ -473,16 +496,7 @@ impl HandleModel {
                     &mut setters,
                 )?);
             }
-            let stability = if !sub_object.members.is_empty()
-                && sub_object
-                    .members
-                    .iter()
-                    .all(|member| member.operation.stability == Stability::Experimental)
-            {
-                Stability::Experimental
-            } else {
-                Stability::Stable
-            };
+            let stability = sub_object.stability();
             sub_objects.push(SubObjectModel {
                 ident: ident(
                     sub_object.name,
@@ -760,6 +774,61 @@ fn wire_timeout(member: &Member<'_>, owner: &str) -> Result<Option<String>> {
         bail!("{owner}: its `timeout` names no setting (ADR 0080)");
     };
     Ok(Some(setting))
+}
+
+/// Rust declarations need the actual parameter types and builder setters.
+/// A schema cannot tell an Into<String> argument from a borrowed handle.
+pub(super) fn declarations(
+    root: &Path,
+    layer: &Layer,
+    handles: &[Handle<'_>],
+) -> Result<BTreeMap<String, String>> {
+    let index =
+        Index::read(root)?.context("missing protocol source for Rust reference signatures")?;
+    let mut declarations = BTreeMap::new();
+    let modules = regex::Regex::new(r"(?:::goodfetch_protocol::|crate::)(?:[a-z0-9_]+::)*")?;
+    let mut record = |name: &str, signature: &str| {
+        declarations.insert(
+            name.to_owned(),
+            modules.replace_all(signature, "").into_owned(),
+        );
+    };
+    for handle in handles {
+        let model = HandleModel::new(&index, layer, handle)?;
+        if let Some(explain) = &model.explains {
+            record(&explain.method, &explain.declaration(Twin::Async));
+        }
+        if let Some(reads) = &model.reads {
+            for (name, signature) in reads.declarations() {
+                record(name, &signature);
+            }
+        }
+        if let Some(listener) = &model.listener {
+            let (name, signature) = listener.declaration();
+            record(name, &signature);
+        }
+        for member in model
+            .members
+            .iter()
+            .chain(model.sub_objects.iter().flat_map(|sub| &sub.members))
+        {
+            let mut signature = member.declaration(Twin::Async);
+            let mut options = Vec::new();
+            if member.wire_timeout.is_some() {
+                options.push(".timeout(Duration)".to_owned());
+            }
+            if let Some(fields) = model.setters.get(&(member.builds(), member.params.clone())) {
+                for (name, field) in fields {
+                    options.push(format!(".{name}({})", field.declared));
+                }
+            }
+            if !options.is_empty() {
+                let _ = write!(signature, "\n// Builder methods: {}", options.join(", "));
+            }
+            record(&member.method, &signature);
+        }
+    }
+    Ok(declarations)
 }
 
 fn member_model(
@@ -1133,8 +1202,10 @@ impl Module {
         if let Some(reads) = &model.reads {
             self.body.push_str(&reads.members(self.twin));
         }
-        if let Some(listener) = &model.listener {
-            self.body.push_str(&listener.member(self.twin));
+        if let Twin::Blocking = self.twin
+            && let Some(listener) = &model.listener
+        {
+            self.body.push_str(&listener.member(self.twin).source);
         }
         for built in &model.builders {
             self.builder(built);
@@ -1155,17 +1226,7 @@ impl Module {
                 );
             }
         }
-        let returns = match self.twin {
-            Twin::Async => format!("crate::Query<{}, {}>", explain.result, explain.params),
-            Twin::Blocking => format!(
-                "crate::blocking::Query<{}, {}>",
-                explain.result, explain.params
-            ),
-        };
-        let _ = writeln!(
-            self.body,
-            "    pub fn explain_settings(&self) -> {returns} {{"
-        );
+        let _ = writeln!(self.body, "    {} {{", explain.declaration(self.twin));
         match self.twin {
             Twin::Async => {
                 if let Some(warn) = &explain.warn {
@@ -1196,13 +1257,7 @@ impl Module {
                 );
             }
         }
-        let _ = writeln!(
-            self.body,
-            "    pub fn {}(&self{}) -> {} {{",
-            member.ident,
-            member.declared(),
-            member.returns(self.twin)
-        );
+        let _ = writeln!(self.body, "    {} {{", member.declaration(self.twin));
         let body = match self.twin {
             Twin::Async => {
                 let sent = format!("{:?}, {}", member.method, member.literal);

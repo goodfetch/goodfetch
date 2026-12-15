@@ -1,0 +1,15 @@
+---
+source: crates/goodfetch-collie/tests/it/plugin_test.rs
+expression: output.to_string()
+---
+exit: 1
+----- stdout -----
+{
+  "error": {
+    "code": "internal",
+    "group": "internal",
+    "message": "unknown failure",
+    "retryable": false
+  }
+}
+----- stderr -----

@@ -370,6 +370,27 @@ struct Shared {
     program_tokens: ProgramTokens,
 }
 
+/// Live-view runtime and bound listener addresses attached to [`Shared`].
+struct SharedListeners {
+    live_view: LiveView,
+    live_view_at: Option<SocketAddr>,
+    http_listener_at: Option<SocketAddr>,
+}
+
+impl SharedListeners {
+    fn new(
+        live_view: LiveView,
+        live_view_at: Option<SocketAddr>,
+        http_listener_at: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            live_view,
+            live_view_at,
+            http_listener_at,
+        }
+    }
+}
+
 impl Shared {
     fn new(
         serving: &Serving,
@@ -377,8 +398,7 @@ impl Shared {
         blocking: TaskOwner,
         asks: mpsc::Sender<Ask>,
         state: watch::Receiver<EngineState>,
-        live_view: (LiveView, Option<SocketAddr>),
-        http_listener_at: Option<SocketAddr>,
+        listeners: SharedListeners,
     ) -> Self {
         let health = Health::new(
             serving.runs.clone(),
@@ -417,9 +437,9 @@ impl Shared {
             succession: options.succession,
             websocket: options.websocket.map(Arc::new),
             accounts: options.accounts.map(Arc::new),
-            live_view: live_view.0,
-            live_view_at: live_view.1,
-            http_listener_at,
+            live_view: listeners.live_view,
+            live_view_at: listeners.live_view_at,
+            http_listener_at: listeners.http_listener_at,
             engine: serving.engine.clone(),
             presence: watch::Sender::new(Presence::default()),
             runs: serving.runs.clone(),
@@ -964,8 +984,7 @@ pub(crate) async fn serve(
         owner.part("Daemon's shared state"),
         asks,
         seen,
-        (live_view, live_view_at),
-        http_listener_at,
+        SharedListeners::new(live_view, live_view_at, http_listener_at),
     ));
     serving
         .engine

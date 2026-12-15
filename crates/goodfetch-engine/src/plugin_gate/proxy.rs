@@ -742,23 +742,40 @@ where
     serve_plain_http(
         shared,
         stream,
-        (method, target, version),
+        PlainRequestLine {
+            method,
+            target,
+            version,
+        },
         &forwarded_headers,
         leftover,
     )
     .await;
 }
 
+/// Parsed HTTP request-line fields for a plain proxy request.
+#[derive(Clone, Copy)]
+struct PlainRequestLine<'a> {
+    method: &'a str,
+    target: &'a str,
+    version: &'a str,
+}
+
 /// Handles a non-`CONNECT` plain HTTP proxy request with an absolute-form URL.
 async fn serve_plain_http<S>(
     shared: &Shared,
     mut stream: S,
-    (method, target, version): (&str, &str, &str),
+    request_line: PlainRequestLine<'_>,
     forwarded_headers: &[&str],
     leftover: &[u8],
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let PlainRequestLine {
+        method,
+        target,
+        version,
+    } = request_line;
     let Ok(url) = Url::parse(target) else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;

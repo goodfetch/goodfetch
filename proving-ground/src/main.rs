@@ -157,7 +157,11 @@ fn run(serve: &Serve) -> Result<()> {
     runtime.block_on(shape_and_serve(
         seed,
         address,
-        (network_profile, loss, shaper),
+        NetworkShaping {
+            profile: network_profile,
+            loss,
+            shaper,
+        },
         builds,
         copy_state,
         observation_mode,
@@ -182,6 +186,13 @@ fn online(path: &Path) -> Result<Online> {
     Online::new(&config, secret)
 }
 
+/// Network shaping options passed to [`shape_and_serve`].
+struct NetworkShaping {
+    profile: NetworkProfile,
+    loss: Loss,
+    shaper: Shaper,
+}
+
 /// Listens for the stop signals, shapes and calibrates the network, binds
 /// the server behind it, serves until stopped, then undoes the shaping. A
 /// stop signal that arrives while it starts is acted on once it has
@@ -189,11 +200,16 @@ fn online(path: &Path) -> Result<Online> {
 async fn shape_and_serve(
     seed: u64,
     address: SocketAddr,
-    (network_profile, loss, shaper): (NetworkProfile, Loss, Shaper),
+    shaping: NetworkShaping,
     builds: BrowserBuilds,
     copy_state: CopyState,
     observation_mode: ObservationMode,
 ) -> Result<()> {
+    let NetworkShaping {
+        profile: network_profile,
+        loss,
+        shaper,
+    } = shaping;
     let stop_signal = StopSignal::listen()?;
     let profile = match network_profile.round_trip() {
         Some((name, round_trip)) => Some(Profile::new(name, round_trip, loss)),

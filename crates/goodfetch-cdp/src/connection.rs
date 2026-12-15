@@ -1042,7 +1042,11 @@ fn dispatch(
     let params = envelope.params.map(|params| range_in(&bytes, params.get()));
     let number = readers.take_in(joining);
     let event = Arc::new(Event::sent(
-        (method, session, number),
+        event::EventHeader {
+            method,
+            session,
+            number,
+        },
         bytes,
         params,
         work.clone(),

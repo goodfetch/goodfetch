@@ -156,6 +156,11 @@ fn visit_text_outside_landmarks(
     let not_content = work.literal_selector(Row::PageSelectorCompilations, NOT_CONTENT);
     let landmarks = work.literal_selector(Row::PageSelectorCompilations, "header, footer");
     let sectioning = work.literal_selector(Row::PageSelectorCompilations, SECTIONING);
+    let matchers = LandmarkMatchers {
+        not_content: &not_content,
+        landmarks: &landmarks,
+        sectioning: &sectioning,
+    };
     let body = tree.select_matcher(&work.literal_selector(Row::PageSelectorCompilations, "body"));
     // Depth first, by hand: a page's tree can be deeper than a thread's
     // stack allows a recursion.
@@ -173,8 +178,7 @@ fn visit_text_outside_landmarks(
             if stopped {
                 return ControlFlow::Break(());
             }
-        } else if node.is_element() && !is_landmark(&node, (&not_content, &landmarks, &sectioning))
-        {
+        } else if node.is_element() && !is_landmark(&node, &matchers) {
             next.extend(node.children_it(true));
         }
     }
@@ -217,17 +221,21 @@ fn text_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> String {
     text
 }
 
+/// Compiled CSS matchers used by [`is_landmark`].
+struct LandmarkMatchers<'a> {
+    not_content: &'a Matcher,
+    landmarks: &'a Matcher,
+    sectioning: &'a Matcher,
+}
+
 /// Whether `node` is what [`outside_landmarks`] removes: what holds no main
 /// content, or a header or footer of the page, not of a sectioning element.
-fn is_landmark(
-    node: &NodeRef<'_>,
-    (not_content, landmarks, sectioning): (&Matcher, &Matcher, &Matcher),
-) -> bool {
-    node.is_match(not_content)
-        || (node.is_match(landmarks)
+fn is_landmark(node: &NodeRef<'_>, matchers: &LandmarkMatchers<'_>) -> bool {
+    node.is_match(matchers.not_content)
+        || (node.is_match(matchers.landmarks)
             && !node
                 .ancestors_it(None)
-                .any(|ancestor| ancestor.is_match(sectioning)))
+                .any(|ancestor| ancestor.is_match(matchers.sectioning)))
 }
 
 /// `document`'s body without its navigation landmarks and what no person

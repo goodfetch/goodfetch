@@ -370,6 +370,7 @@ with_crawl_report_fields! {
             usage_doc = "What it has used so far, as the Usage ledger charged it, with the\nLimits that apply to it (ADR 0101).",
             settings_doc = "Each effective value it runs with, when recorded (ADR 0028).",
             warnings_doc = "What the areas warn of so far, each with a code and a message.",
+            clean_up_rules_doc = "The Clean-up rules version and publication date the Run holds to, and\nany switches adopted under `clean_up.follow_latest` (ADRs 0047 and\n0139).",
             after_clean_up_rules {}
             nothing_done_doc = "Why the Run did nothing, if applicable.",
             uncertain_effects_doc = "Each Effect left uncertain so far (ADR 0106).",

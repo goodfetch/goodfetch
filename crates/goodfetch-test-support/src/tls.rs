@@ -25,7 +25,10 @@ mod tests {
 
     #[test]
     fn ring_provider_is_usable_and_install_is_idempotent() {
-        assert!(!ring_provider().cipher_suites.is_empty());
+        assert_ne!(
+            ring_provider().cipher_suites,
+            [] as [rustls::SupportedCipherSuite; 0]
+        );
         install_ring_provider();
         install_ring_provider();
     }

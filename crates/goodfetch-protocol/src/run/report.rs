@@ -47,6 +47,7 @@ macro_rules! run_report_struct {
             usage_doc = $usage_doc:literal,
             settings_doc = $settings_doc:literal,
             warnings_doc = $warnings_doc:literal,
+            clean_up_rules_doc = $clean_up_rules_doc:literal,
             after_clean_up_rules {
                 $(
                     $(#[$after_cleanup_meta:meta])*
@@ -121,9 +122,7 @@ macro_rules! run_report_struct {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[schemars(extend("arrived_in" = "0.1"))]
             pub recording: Option<RecordingReport>,
-            /// The Clean-up rules version and publication date the Run held to, and
-            /// any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
-            /// 0139).
+            #[doc = $clean_up_rules_doc]
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[schemars(extend("arrived_in" = "0.1"))]
             pub clean_up_rules: Option<CleanUpRulesReport>,
@@ -188,6 +187,7 @@ run_report_struct! {
         usage_doc = "What it used, as the Usage ledger charged it, with the Limits that\napply to it (ADR 0101).",
         settings_doc = "Each effective value it ran with, the layer that set it and the one\nthat locked it, as `config.explain` gives them (ADR 0028).",
         warnings_doc = "What the areas warn of, each with a code and a message.",
+        clean_up_rules_doc = "The Clean-up rules version and publication date the Run held to, and\nany switches adopted under `clean_up.follow_latest` (ADRs 0047 and\n0139).",
         after_clean_up_rules {
             /// Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
             /// absent otherwise.

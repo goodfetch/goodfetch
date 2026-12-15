@@ -526,7 +526,8 @@ fn raw_fields(
 }
 
 /// Leading header of a crate-internal struct-defining macro invocation
-/// (`#[...] pub struct Ident { ... }`), read without expanding the macro.
+/// (`[callback::path;] #[...] pub struct Ident { ... }`), read without
+/// expanding the macro.
 struct MacroStructHeader {
     attrs: Vec<syn::Attribute>,
     vis: syn::Visibility,
@@ -535,6 +536,11 @@ struct MacroStructHeader {
 
 impl syn::parse::Parse for MacroStructHeader {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let fork = input.fork();
+        if fork.parse::<syn::Path>().is_ok() && fork.peek(syn::Token![;]) {
+            let _: syn::Path = input.parse()?;
+            let _: syn::Token![;] = input.parse()?;
+        }
         let attrs = input.call(syn::Attribute::parse_outer)?;
         let vis: syn::Visibility = input.parse()?;
         let _: syn::Token![struct] = input.parse()?;

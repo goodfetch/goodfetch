@@ -208,9 +208,51 @@ pub struct ForwardingSettlement {
     /// On a typed drain it becomes the sole remaining failure again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unclassified: Option<Box<ForwardingIncompleteRecord>>,
+    /// Lead-only. The latest source outcome when the reported balance must
+    /// still include earlier pending work. Permanent totals are in `lost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred: Option<ForwardingOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ForwardingOutcome {
+    Recovered,
+    Incomplete {
+        pending: u64,
+        count_unknown: bool,
+        reason: ForwardingIncompleteReason,
+    },
 }
 
 impl ForwardingSettlement {
+    pub(crate) fn outcome(
+        &self,
+        failure: Option<&ForwardingIncompleteRecord>,
+    ) -> ForwardingOutcome {
+        if let Some(deferred) = self.deferred {
+            return deferred;
+        }
+        match failure {
+            None => ForwardingOutcome::Recovered,
+            Some(entry) => ForwardingOutcome::Incomplete {
+                pending: self.pending(entry),
+                count_unknown: self.count_unknown,
+                reason: entry.reason,
+            },
+        }
+    }
+
+    pub(crate) fn confirms(
+        &self,
+        previous: &Self,
+        failure: Option<&ForwardingIncompleteRecord>,
+    ) -> bool {
+        self.revision == previous.revision
+            && self.deferred.is_none()
+            && self.lost == previous.lost
+            && previous.deferred == Some(self.outcome(failure))
+    }
+
     pub(crate) fn lost_count(&self) -> u64 {
         self.lost.values().copied().fold(0, u64::saturating_add)
     }

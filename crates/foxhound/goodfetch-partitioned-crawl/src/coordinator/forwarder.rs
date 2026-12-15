@@ -2632,6 +2632,7 @@ fn next_settlement(
         lost_domains_truncated: false,
         count_unknown: false,
         unclassified: None,
+        deferred: None,
     };
     let registry = ctx.state.registry.read();
     let Some(crawl) = registry.known.get(&ctx.target.crawl_id) else {

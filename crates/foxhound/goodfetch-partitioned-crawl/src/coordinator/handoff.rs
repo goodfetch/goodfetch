@@ -811,9 +811,8 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
             if let Some(peer) = state.peer() {
                 publish_assignment(&state, Some(&peer), &updated.crawl_id, &updated.map).await?;
                 wake_or_spawn_added_handoff_reconciler(&state, &updated.crawl_id, None);
-                let record_json = serde_json::to_value(&updated)
-                    .expect("invariant: PartitionedCrawlRecord encodes");
-                for slot in &updated.map.slots {
+                let (map, record_json) = super::registration_payload(updated);
+                for slot in &map.slots {
                     if slot.member != peer.member_name() {
                         let _ = peer
                             .call_member_extension(

@@ -114,6 +114,8 @@ pub use self::clean_up::{
 };
 pub use self::end::RunEnd;
 pub(crate) use self::end::StopPhase;
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
 pub use self::plugin_effects::RunEffectJournal;
@@ -9419,6 +9421,7 @@ mod edit;
 mod end;
 mod ended;
 mod folder;
+#[cfg(any(test, fuzzing))]
 mod import;
 mod keys;
 pub mod lifecycle;

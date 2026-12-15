@@ -41,10 +41,6 @@ use crate::run_files::{copy, run_file};
 /// Covers: sink:sftp
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end SFTP container conformance exercises delivery, fault retry, resume probe, Unicode, and canary checks"
-)]
 async fn sftp_sink_conformance_against_sftp_container() {
     const IMAGE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -218,10 +214,6 @@ fn wait_for_ftp(url: &str) {
 /// Covers: sink:ftp
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end FTP container conformance exercises delivery, fault retry, resume probe, Unicode, and canary checks"
-)]
 fn ftp_sink_conformance_against_ftp_container() {
     const IMAGE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

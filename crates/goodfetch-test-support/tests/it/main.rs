@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "these tests start processes, read files and wait outside any async worker"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod browser_cache;

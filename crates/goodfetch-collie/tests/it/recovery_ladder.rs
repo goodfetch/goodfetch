@@ -7,10 +7,6 @@
     clippy::disallowed_types,
     reason = "integration tests start a local HTTP server and inspect Run trace / Saved identity files on disk"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end recovery ladder and Golden scenario 04 tests verify refresh, scripted login, Human pause recovery, Provenance, and failure points together"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};

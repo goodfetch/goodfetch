@@ -2,10 +2,6 @@
 //! Proving ground (ADR 0062): each HTTP transport's failures, the
 //! transport conformance gate (pitfall H13) and the fingerprint an
 //! HTTP-only `stealth` Session presents.
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
 
 mod addresses;
 mod body_limits;

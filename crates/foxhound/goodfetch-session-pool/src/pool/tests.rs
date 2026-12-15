@@ -1759,10 +1759,6 @@ fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
 ///
 /// Covers: `story:6-254`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies exempt pool non-rotation across every retiring effect alongside a rotating sibling pool"
-)]
 fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate() {
     use std::collections::BTreeSet;
 

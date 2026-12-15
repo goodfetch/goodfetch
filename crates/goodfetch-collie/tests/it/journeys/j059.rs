@@ -53,10 +53,6 @@ fn extract_console_commands(markdown: &str) -> Vec<Vec<String>> {
     commands
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn run_variant(surface: &str) {
     let mut run = JourneyRun::start("J-059", surface, Path::new(COLLIE), ResultDocument::journey)
         .unwrap_or_else(|error| panic!("J-059 {surface} starts: {error}"));

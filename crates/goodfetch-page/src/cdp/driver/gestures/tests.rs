@@ -571,10 +571,6 @@ fn during_epilogue_yields_when_cross_document_navigation_starts_while_command_is
 /// `page.goto` bump to `started` before `FrameStartedNavigating` as
 /// superseding the gesture's navigation (#4783).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP unit test exercises both drained-commit precedence and non-cross-document goto supersession cases"
-)]
 fn settle_gesture_drains_committed_events_and_ignores_non_cross_document_goto_before_start() {
     use crate::cdp::driver::PageDriver;
 

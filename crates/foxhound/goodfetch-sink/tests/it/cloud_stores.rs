@@ -491,10 +491,6 @@ async fn forward_gcs(
 /// Covers: sink:gcs
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end GCS container conformance exercises delivery, fault retry, fencing, Unicode, and canary checks"
-)]
 async fn gcs_files_mode_conformance_against_fake_gcs() {
     let gcs = FakeGcs::start("goodfetchgcstest");
     let backend_host = gcs.endpoint.trim_start_matches("http://").to_owned();
@@ -668,10 +664,6 @@ async fn gcs_files_mode_conformance_against_fake_gcs() {
 #[expect(
     clippy::doc_markdown,
     reason = "Covers: sink:azure_blob feature tag uses underscore"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Azure Blob container conformance exercises delivery, fault retry, fencing, Unicode, and canary checks"
 )]
 async fn azure_blob_emulator_and_map_failure_contract() {
     let azurite = Azurite::start();

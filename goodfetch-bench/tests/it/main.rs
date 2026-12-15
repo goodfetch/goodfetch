@@ -43,10 +43,6 @@ pub(crate) fn skip_or_fail_missing_tool(context: &str, detail: &str) {
         !require_all_scaffolds(),
         "GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1: {context}: {detail}"
     );
-    #[expect(
-        clippy::print_stderr,
-        reason = "a skipped test says why in its own output, which the test harness keeps"
-    )]
     {
         eprintln!(
             "skipping {context}: {detail} (set GOODFETCH_BENCH_REQUIRE_ALL_SCAFFOLDS=1 to fail closed)"

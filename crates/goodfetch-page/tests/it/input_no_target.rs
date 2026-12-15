@@ -4,10 +4,6 @@
 //! stepped moves, delayed presses and clicks, typed ASCII + non-ASCII
 //! text, invalid parameter refusals before the browser, and Provenance's
 //! `unguarded_input` entries for every operation.
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step input sequence on real Chrome"
-)]
 
 use std::path::Path;
 

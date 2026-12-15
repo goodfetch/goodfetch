@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "integration tests run processes and create temp files outside any async runtime"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
-)]
 
 use std::fs;
 use std::io::Write as _;

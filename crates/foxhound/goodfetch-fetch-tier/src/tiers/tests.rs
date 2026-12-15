@@ -908,10 +908,6 @@ fn test_hand_over(
     clippy::disallowed_methods,
     reason = "tokio::test builds a test runtime for the in-memory FetchTiers leak proof"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single integration-style unit test proving browser table and pending-bytes cleanup across normal, late-callback, and panic paths"
-)]
 #[tokio::test]
 async fn attempt_guard_drop_and_popups_leave_no_browser_table_entries() {
     use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
@@ -1168,10 +1164,6 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test builds a test runtime for the in-memory fetch chain proof"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single test exercising a two-hop refresh chain and asserting HTTP admission usage during both fetches and both CPU-pool reads"
 )]
 #[tokio::test]
 async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_hop() {

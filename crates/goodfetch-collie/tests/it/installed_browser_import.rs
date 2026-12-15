@@ -3,10 +3,6 @@
 //! against Collie's executable with prepared Profile directories, a real
 //! pipe-speaking scripted Chrome executable, and the Proving ground.
 #![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Session source scenarios verify pipe launch, CDP reading, DBSC exclusion, family warning, and Proving ground reuse together"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "synchronous CLI integration test prepares Profile directory fixtures and scripted Chrome binaries on disk"
 )]

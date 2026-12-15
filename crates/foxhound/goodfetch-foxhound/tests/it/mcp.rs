@@ -16,10 +16,6 @@
     clippy::disallowed_types,
     reason = "integration test opens a loopback HTTP connection to `goodfetch-foxhound mcp --http`"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end MCP stdio session drives initialize, crawl_start, run_outcomes, run_records, and run_export"
-)]
 
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};

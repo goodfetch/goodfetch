@@ -5,14 +5,6 @@
 //! composed detection read runs with `check_consent: true` and marks
 //! `consent_walls().detected()` so `settle_navigation` waits for the real
 //! autoconsent runner's verdict.
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "integration test drives login recovery + consent wall end to end on real Chrome"
-)]
 
 use std::sync::Arc;
 

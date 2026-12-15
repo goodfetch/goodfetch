@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "integration tests create temporary files and inspect permissions outside any async worker"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
-)]
 
 use std::fs;
 use std::path::Path;

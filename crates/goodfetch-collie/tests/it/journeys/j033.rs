@@ -88,10 +88,6 @@ fn needs_you<C>(run: &JourneyRun<C>) -> Vec<Value> {
 
 /// Covers: story:12-23, story:12-100
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-033", "cli", Path::new(COLLIE), ResultDocument::journey)
         .expect("J-033's cli variant starts");

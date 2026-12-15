@@ -317,10 +317,6 @@ async fn send_jsonrpc(
     serde_json::from_str(&resp).unwrap()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end JSON-RPC scenario testing subscribe capacity, idempotency, and run-end delivery"
-)]
 async fn drive_subscription_and_run_client(
     conn: goodfetch_engine::transport::Connection,
     webhook_url: String,

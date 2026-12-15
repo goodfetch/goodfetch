@@ -35,10 +35,6 @@ struct Outcomes {
     domain_refused: Error,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single end-to-end conformance play walks cookie add/read/clear, Web Storage actions, and domain refusal in script order"
-)]
 async fn play(endpoint: DaemonEndpoint) -> Outcomes {
     let (connection, _said) = ClientConnection::open(
         ConnectionRuntime::driven(tokio::runtime::Handle::current()),

@@ -191,10 +191,6 @@ fn start_and_kill_at(
 /// Resumes `run_id`, optionally logging in on any engine-raised Human pause
 /// (using `credentials`, or declining when `None`), commits one Record per
 /// handled page, and returns `(finished_result, pauses_seen, handled_pages)`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "integration test event loop driving run.resume, run.progress, login pause handling, crawl_request.push, and run.finish"
-)]
 fn resume_and_finish(
     env: &TestEnv,
     run_id: &str,

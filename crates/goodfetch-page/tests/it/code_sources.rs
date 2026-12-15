@@ -20,14 +20,6 @@
     clippy::disallowed_methods,
     reason = "integration test stand-in servers open loopback TCP listeners and real Chrome runs on wall clock (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario against a stand-in server"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

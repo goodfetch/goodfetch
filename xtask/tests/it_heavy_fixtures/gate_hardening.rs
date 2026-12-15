@@ -2405,10 +2405,6 @@ fn t2_verify_accepts_carried_non_rust_units_and_rejects_forged_red_stale_or_wron
 /// 4. `xtask gate compare` and `xtask gate duplicates` handle `not-run` and
 ///    `closed` markers cleanly without false positives.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end R3/P19 lifecycle test across plan, record, close, verify, compare, and duplicates"
-)]
 fn r3_p19_per_unit_ancestor_walk_not_run_closed_marker_and_verify_end_to_end() {
     let (workspace, _folder, records) = gated_repository(&[]);
 

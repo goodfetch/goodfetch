@@ -21,10 +21,6 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "test helpers drive multi-step Session lifecycle and reopen scenarios end to end"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

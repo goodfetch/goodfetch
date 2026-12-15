@@ -298,10 +298,6 @@ fn a_run_under_the_headless_shell_emits_page_download_for_a_pdf_navigation() {
 #[test]
 fn with_no_gui_session_on_macos_the_full_build_headless_needs_a_gui_session() {
     if !goodfetch_test_support::Variables::from_process().no_gui_session() {
-        #[expect(
-            clippy::print_stderr,
-            reason = "a skipped test says why in its own output, which the test harness keeps"
-        )]
         {
             eprintln!("skipped: only macOS with no GUI session refuses the full build headless");
         }

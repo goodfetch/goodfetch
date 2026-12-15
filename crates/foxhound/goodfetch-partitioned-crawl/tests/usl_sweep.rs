@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "multi-daemon integration sweep starts Foxhound Daemons, measures wall-clock throughput, and writes optional report files"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "integration test asserts daemon setup and RPC responses directly"
-)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

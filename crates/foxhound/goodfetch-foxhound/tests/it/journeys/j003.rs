@@ -224,10 +224,6 @@ async fn handle_item(
 
 /// Covers: `row:SA-05`, `row:CO-15`, `row:CO-20`, `row:CO-21`, `row:SA-09`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant reads as its file: each step, then each check, in order"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-003", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-003's cli variant starts");

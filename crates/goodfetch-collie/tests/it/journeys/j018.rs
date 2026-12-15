@@ -237,10 +237,6 @@ fn env_for_member<'a>(member: &str, lead: &'a TestEnv, worker_b: &'a TestEnv) ->
 
 /// Covers: story:3-106, story:3-111
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-018", "cli", Path::new(COLLIE), ResultDocument::journey)
         .expect("J-018's cli variant starts");

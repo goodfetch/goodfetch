@@ -2,10 +2,6 @@
 //! each test with its own Goodfetch home and a cleared environment, the
 //! executable found through `CARGO_BIN_EXE_goodfetch-collie` (ADRs 0059, 0062
 //! and 0094).
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
 
 /// Collie's executable, which every test drives.
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");

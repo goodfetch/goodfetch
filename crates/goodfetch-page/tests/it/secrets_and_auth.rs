@@ -21,14 +21,6 @@
     clippy::disallowed_methods,
     reason = "real Chrome for Testing and local loopback servers run in real time (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
-)]
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};

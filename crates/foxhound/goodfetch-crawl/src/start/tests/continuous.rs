@@ -475,10 +475,6 @@ fn engine_with_site(site: std::sync::Arc<ScriptedSite>) -> goodfetch_engine::Eng
 /// runs the handler with 1 single Page analysis parse (ADR 0118, ADR 0139, ADR 0140).
 ///
 /// Covers: `row:CO-31`, `setting:revisit.change_check`, `setting:revisit.on_unchanged`, `operation:run.failed_requests`, `operation:run.retry_failed`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous crawl 304/change test scenario"
-)]
 #[test]
 fn conditional_get_304_ends_unchanged_with_zero_parses_and_change_runs_handler() {
     let env = TestEnv::new();
@@ -679,10 +675,6 @@ fn conditional_get_304_ends_unchanged_with_zero_parses_and_change_runs_handler()
 /// `config.explain` yielding on a batch crawl (ADR 0139).
 ///
 /// Covers: `setting:revisit.change_check`, `setting:revisit.on_unchanged`, `operation:config.explain`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test covering all revisit.change_check and revisit.on_unchanged modes"
-)]
 #[test]
 fn revisit_change_check_and_on_unchanged_modes() {
     let env = TestEnv::new();
@@ -831,10 +823,6 @@ fn revisit_change_check_and_on_unchanged_modes() {
 /// notes it with `revisit_browser_signature` (ADR 0139).
 ///
 /// Covers: `setting:revisit.change_check`, `setting:revisit.on_unchanged`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end resume test for browser-tier signature fallback and report warning"
-)]
 #[test]
 fn browser_tier_last_served_revisit_uses_signature_and_warns() {
     let env = TestEnv::new();
@@ -1619,10 +1607,6 @@ fn clean_up_follow_latest_is_off_by_default_in_a_batch_crawl() {
 ///
 /// Covers: `setting:revisit.on_error`, `setting:revisit.gone_after`, `operation:run.failed_requests`, `operation:config.explain`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end revisit.on_error timeline test"
-)]
 fn revisit_on_error_reschedules_failed_revisit_and_keeps_coverage() {
     let env = TestEnv::new();
     let calls = Rc::new(Cell::new(0usize));
@@ -1822,10 +1806,6 @@ fn revisit_on_error_reschedules_failed_revisit_and_keeps_coverage() {
 ///
 /// Covers: `setting:revisit.gone_after`, `setting:revisit.on_error`, `operation:run.outcomes`, `operation:run.failed_requests`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end revisit.gone_after timeline test"
-)]
 fn revisit_gone_after_ends_dead_url_gone_and_stops_revisiting() {
     let env = TestEnv::new();
     let once_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2154,10 +2134,6 @@ fn revisit_policy_defaults_to_adaptive_and_rejects_invalid_settings() {
 /// issue 1845).
 ///
 /// Covers: `setting:revisit.policy`, `setting:crawl.continuous.enabled`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous crawl test exercises adaptive and estimated policies and verifies Run report"
-)]
 #[test]
 fn adaptive_and_estimated_policies_list_fast_urls_in_run_report() {
     let env = TestEnv::new();
@@ -2285,10 +2261,6 @@ fn adaptive_and_estimated_policies_list_fast_urls_in_run_report() {
 /// individually under `revisit.site_hints.*` (ADR 0139; issue 1849).
 ///
 /// Covers: `setting:revisit.site_hints.cache_control`, `setting:revisit.site_hints.expires`, `setting:revisit.site_hints.retry_after`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous crawl test exercises all three HTTP caching headers and per-header switches"
-)]
 #[test]
 fn site_caching_headers_are_floors_by_default_and_switchable_individually() {
     let env = TestEnv::new();
@@ -2419,10 +2391,6 @@ fn site_caching_headers_are_floors_by_default_and_switchable_individually() {
 /// the initial revisit interval when on (ADR 0139; issue 1852).
 ///
 /// Covers: `setting:crawl.sitemap.read_lastmod`, `setting:crawl.sitemap.revisit`, `setting:crawl.sitemap.news_revisit`, `setting:crawl.continuous.max_entry_age`, `setting:revisit.site_hints.changefreq`, `setting:revisit.site_hints.priority`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous crawl test exercises standing news sitemap re-reads, max_entry_age, and changefreq/priority switches"
-)]
 #[test]
 fn continuous_crawl_rereads_sitemaps_as_standing_sources_and_honors_changefreq() {
     let env = TestEnv::new();
@@ -2644,10 +2612,6 @@ fn continuous_crawl_rereads_sitemaps_as_standing_sources_and_honors_changefreq()
 /// for the Run to end.
 /// Covers: `operation:run.report_so_far`, `error:run_not_continuous`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test covers live report_so_far, ended report freshness, batch refusal, and batch report shape"
-)]
 fn report_so_far_answers_live_continuous_crawl_with_freshness_and_refuses_batch() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2887,10 +2851,6 @@ fn report_so_far_answers_live_continuous_crawl_with_freshness_and_refuses_batch(
 ///
 /// Covers: `setting:crawl.continuous.retention`, `setting:crawl.continuous.merged_kept`, `setting:crawl.continuous.forget_after`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous growth scenario covering config.explain, no-Sink warning, latest outcomes, and forget_after"
-)]
 fn continuous_growth_no_sink_warning_latest_outcomes_and_forget_after() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -3147,10 +3107,6 @@ fn continuous_growth_no_sink_warning_latest_outcomes_and_forget_after() {
 ///
 /// Covers: `setting:revisit.site_hints.lastmod`, `setting:crawl.sitemap.lastmod_trust.min_claims`, `setting:crawl.sitemap.lastmod_trust.min_precision`, `setting:crawl.sitemap.lastmod_trust.window`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test covering honest, half-right, stamped, and news sitemap hosts"
-)]
 fn lastmod_trust_honest_half_right_stamped_and_news_claims() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -3465,10 +3421,6 @@ fn lastmod_trust_honest_half_right_stamped_and_news_claims() {
 /// (ADR 0139; issue 1857).
 ///
 /// Covers: `setting:crawl.syndication.revisit`, `setting:crawl.syndication.discover`, `setting:revisit.site_hints.ttl`, `setting:revisit.site_hints.sy_update_period`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end continuous crawl test covering feed discovery, entry_rate, ttl floor, update date bring-forward, and batch yields_to"
-)]
 #[test]
 fn continuous_crawl_discovers_feeds_reads_by_entry_rate_and_brings_revisits_forward() {
     use std::sync::Arc;
@@ -3788,10 +3740,6 @@ fn continuous_crawl_discovers_feeds_reads_by_entry_rate_and_brings_revisits_forw
 ///
 /// Covers: `setting:crawl.continuous.preset`, `operation:config.explain`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous preset and template Recipe scenario"
-)]
 fn continuous_presets_and_template_recipes_run_end_to_end() {
     use goodfetch_engine::recipe;
     use goodfetch_engine::settings::Recipe;
@@ -3949,10 +3897,6 @@ fn continuous_presets_and_template_recipes_run_end_to_end() {
 ///
 /// Covers: `row:CO-102`, `setting:crawl.syndication.websub.mode`, `setting:crawl.syndication.websub.poll_factor`, `setting:http_listener.public_url`, `error:websub_listener_required`, `operation:config.explain`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end WebSub lifecycle scenario covering refusal, auto warning, private hub, verification, signatures, and push"
-)]
 fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_push() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -4292,10 +4236,6 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
 /// (ADR 0139; issue 1864).
 ///
 /// Covers: `setting:sink.reprobe_interval`, `setting:sink.files.rotate_size`, `setting:sink.files.rotate_after`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Continuous crawl test verifies 24h default reprobe with stop, custom reprobe with continue, and batch config.explain yielding"
-)]
 #[test]
 fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
     let env = TestEnv::new();
@@ -4580,10 +4520,6 @@ fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
 /// prunes Records acknowledged by every Sink while never pruning Records behind an
 /// unacknowledged/failed Sink.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end retention test with two live SQLite Sinks"
-)]
 fn continuous_retention_prunes_only_sink_acknowledged_records() {
     let env = TestEnv::new();
     let fast_db = env.folder().join("retention-fast.sqlite");
@@ -4764,10 +4700,6 @@ fn continuous_retention_prunes_only_sink_acknowledged_records() {
 /// Regression for D3: a standing syndication source failing a re-read backs off
 /// by `revisit.on_error` instead of tight-looping, and page revisits ending
 /// `skipped` or `blocked` clear their schedule instead of re-enqueueing forever.
-#[expect(
-    clippy::too_many_lines,
-    reason = "regression test verifies standing source backoff plus skipped and blocked revisits in one Continuous crawl"
-)]
 #[test]
 fn continuous_revisit_skipped_blocked_and_failing_source_do_not_tight_loop() {
     let env = TestEnv::new();
@@ -4929,10 +4861,6 @@ fn continuous_revisit_skipped_blocked_and_failing_source_do_not_tight_loop() {
 /// the idle crawl wakes before expiry to send a renewal POST, and an unrenewed
 /// lapsed lease emits `websub_lease_lapsed` and restores normal polling.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end WebSub spilled push, 12x poll_factor, renewal, and lapsed lease scenario"
-)]
 fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
     let env = TestEnv::new();
     let feed_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5168,10 +5096,6 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
 ///   its old `work_item` is evicted from `RevisitTracker` and never revisited alongside
 ///   the newly admitted `work_item`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies spilled Tally accuracy (D8) and write_source forget eviction (D10)"
-)]
 fn spilled_revisit_tally_and_source_forget_evict_revisits() {
     let env = TestEnv::new();
     let unchanged_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -43,10 +43,6 @@ fn mirror_requests(observations: &Value) -> usize {
 
 /// Covers: story:4-82
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant reads as its file: each step, then each check, in order"
-)]
 fn cli() {
     let mut run = JourneyRun::start_downloading_browser(
         "J-049",

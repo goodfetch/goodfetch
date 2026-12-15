@@ -245,6 +245,65 @@ with pytest.raises(configparser.InterpolationMissingOptionError):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("product", ["collie", "foxhound"], ids=str)
+def test_cancelling_test_engine_start_during_home_creation_removes_the_home(
+    product: str, tmp_path: Path
+) -> None:
+    """Keep the audit hook and the temporary directory in a fresh interpreter."""
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    marker = caller / "keep"
+    marker.write_bytes(b"untouched")
+    script = """
+import asyncio, os, sys, tempfile, threading
+import anyio, pytest
+from goodfetch_collie import testing as collie
+from goodfetch_foxhound import testing as foxhound
+
+assert os.path.samefile(tempfile.gettempdir(), os.environ["TMPDIR"])
+kit = {"collie": collie, "foxhound": foxhound}[sys.argv[1]]
+workers = []
+
+async def start():
+    task = asyncio.current_task()
+    token = object()
+
+    def cancel(event, args):
+        if event == "tempfile.mkdtemp":
+            workers.append(threading.current_thread())
+            anyio.from_thread.run_sync(task.cancel, token)
+
+    sys.addaudithook(cancel)
+    with pytest.raises(asyncio.CancelledError) as raised:
+        async with kit.AsyncTestEngine.start(env={"GOODFETCH_HOME": sys.argv[2]}):
+            pytest.fail("The engine started despite cancellation")
+    assert raised.value.args == (token,)
+
+asyncio.run(start())
+# A worker abandoned by the cancelled task could still be making the directory.
+worker, = workers
+worker.join()
+"""
+    runtime = ("SYSTEMROOT", "PYTHONPATH", "MUTANT_UNDER_TEST", "PYTHON_GIL")
+    subprocess.run(
+        [sys.executable, "-c", script, product, str(caller)],
+        env={
+            **{key: os.environ[key] for key in runtime if key in os.environ},
+            "TMPDIR": str(tmp_path),
+            "HOME": str(caller),
+            "USERPROFILE": str(caller),
+            "XDG_RUNTIME_DIR": str(caller),
+            "TZ": "UTC",
+            "LANG": "C.UTF-8",
+        },
+        check=True,
+        timeout=30,
+    )
+    assert list(tmp_path.iterdir()) == [caller]
+    assert list(caller.iterdir()) == [marker]
+    assert marker.read_bytes() == b"untouched"
+
+
 @pytest.mark.covers("story:11-1003")
 @pytest.mark.parametrize(
     ("base", "collie", "foxhound"),

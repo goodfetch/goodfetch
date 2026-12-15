@@ -205,12 +205,28 @@ async def start_async_product(
     connect: Callable[[TestEngineParts], Awaitable[AsyncProductT]],
 ) -> tuple[AsyncProductT, str]:
     """Remove an unclaimed home even when opening is cancelled."""
-    home = await anyio.to_thread.run_sync(make_home)
+    created = anyio.Future[str]()
+
+    async def create_home() -> None:
+        # Native Task.cancel() bypasses AnyIO shields. The group joins this
+        # child, whose run_sync shields the worker only once it has started.
+        try:
+            created.return_value = await anyio.to_thread.run_sync(make_home)
+        except BaseException as error:
+            # Report the original error without wrapping it in an ExceptionGroup.
+            created.exception = error
+
     try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(create_home)
+        if created.exception is not None:
+            raise created.exception
+        home = created.return_value
         return await connect(parts_of(options, home, engine_path_variable)), home
     except BaseException:
-        with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(remove_home, home)
+        if created.status is anyio.Future.Status.FINISHED:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(remove_home, created.return_value)
         raise
 
 

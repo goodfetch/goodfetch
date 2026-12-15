@@ -337,6 +337,10 @@ class _BlockingWriteEngine(ByteStream):
         self._entered = anyio.Event()
         self._release = anyio.Event()
 
+    async def reply(self, call_id: object, result: object) -> None:
+        answer = {"jsonrpc": "2.0", "id": call_id, "result": result}
+        await self._replies.send((json.dumps(answer) + "\n").encode())
+
     async def receive(self, max_bytes: int = 65536) -> bytes:
         del max_bytes
         try:
@@ -411,5 +415,119 @@ async def test_single_message_larger_than_bound_allowed_when_write_queue_empty()
 
             engine.release_write()
             channel.cancel_all(CallCancelledError("done"))
+    finally:
+        await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancel_while_waiting_on_notify_write_lock_wakes_queued_follower() -> (
+    None
+):
+    """Cancelling B waiting on `notify()`'s `_write_lock` must wake queued C."""
+    engine = _BlockingWriteEngine()
+    channel = Channel(engine, _Owner(), {})
+    channel.cap_calls_in_flight(1)
+    b_scope = anyio.CancelScope()
+    c_answers: list[object] = []
+
+    async def holding_notify() -> None:
+        await channel.notify("$/credit", {"id": 99, "credits": 1})
+
+    async def call_b() -> None:
+        with b_scope:
+            await channel.call("call.b", {})
+
+    async def call_c() -> None:
+        c_answers.append(await channel.call("call.c", {}))
+
+    try:
+        async with anyio.create_task_group() as calls:
+            # 1. `notify()` acquires `_write_lock` and pauses in `transport.send`.
+            calls.start_soon(holding_notify)
+            await engine.wait_write_started()
+            assert len(engine.writes_started) == 1
+
+            # 2. Call B takes the lone in-flight slot and waits on `_write_lock`.
+            calls.start_soon(call_b)
+            await anyio.wait_all_tasks_blocked()
+
+            # 3. Call C sees cap full and enters `_queued`.
+            calls.start_soon(call_c)
+            await anyio.wait_all_tasks_blocked()
+
+            # 4. Cancel B BEFORE `notify()` releases `_write_lock` (must not block!).
+            b_scope.cancel()
+            await anyio.wait_all_tasks_blocked()
+
+            # 5. Release `notify()`: B is never written, and C dispatches at once.
+            engine.release_write()
+            with anyio.fail_after(2.0):
+                while len(engine.writes_started) < 2:
+                    await anyio.lowlevel.checkpoint()
+
+            written = [
+                cast("Mapping[str, object]", json.loads(raw.decode()))
+                for raw in engine.writes_started
+            ]
+            assert [msg.get("method") for msg in written] == ["$/credit", "call.c"]
+            c_id = written[1]["id"]
+            await engine.reply(c_id, "ok")
+
+        assert c_answers == ["ok"]
+        assert channel._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancel_while_waiting_on_stream_write_lock_wakes_queued_follower() -> (
+    None
+):
+    """Cancelling B waiting on `stream()`'s `_write_lock` wakes queued C."""
+    engine = _BlockingWriteEngine()
+    channel = Channel(engine, _Owner(), {})
+    channel.cap_calls_in_flight(2)
+    b_scope = anyio.CancelScope()
+    answers: dict[str, object] = {}
+
+    async def call_a() -> None:
+        answers["a"] = await channel.call("call.a", {})
+
+    async def call_b() -> None:
+        with b_scope:
+            await channel.call("call.b", {})
+
+    async def call_c() -> None:
+        answers["c"] = await channel.call("call.c", {})
+
+    try:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(call_a)
+            await engine.wait_write_started()
+
+            calls.start_soon(call_b)
+            await anyio.wait_all_tasks_blocked()
+
+            calls.start_soon(call_c)
+            await anyio.wait_all_tasks_blocked()
+
+            b_scope.cancel()
+            await anyio.wait_all_tasks_blocked()
+
+            engine.release_write()
+            with anyio.fail_after(2.0):
+                while len(engine.writes_started) < 2:
+                    await anyio.lowlevel.checkpoint()
+
+            written = [
+                cast("Mapping[str, object]", json.loads(raw.decode()))
+                for raw in engine.writes_started
+            ]
+            assert [msg.get("method") for msg in written] == ["call.a", "call.c"]
+            for msg in written:
+                await engine.reply(msg["id"], msg["method"])
+
+        assert answers == {"a": "call.a", "c": "call.c"}
+        assert channel._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
     finally:
         await engine.aclose()

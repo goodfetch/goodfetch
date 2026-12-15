@@ -16,15 +16,22 @@ as `$/chunk`, name its id: the reader hands each to the stream's listener,
 and the caller grants credits with `notify`; a notification that names no
 call, such as the engine's `$/log`, goes to the owner.
 
-At most the engine's cap of calls, which `hello`'s result advertises, are
-in flight; the rest wait in a queue, and the reader sends them in the order
-they were made as answers free their places (ADR 0038). A call cancelled
-once sent keeps its place until the engine answers it. A queued call takes
-its turn at reading, since the calls holding the places may all have been
-cancelled, and fails alone, never sent, when its own timeout passes or its
-task is cancelled there. What waits is bounded: past the Connection's
-bound on calls waiting, sent or queued, or on bytes waiting to be written,
-a new call is refused at once with `connection_overloaded`.
+At most the engine's cap of calls, which `hello`'s result advertises
+(`max_calls_in_flight`, uncapped when omitted), are in flight; the rest wait
+in a FIFO queue, and the reader sends them in order as answers free their
+places (ADR 0038). A call cancelled once sent keeps its place until the
+engine answers it. A call cancelled while queued or waiting on the write lock
+leaves unsent without sending `$/cancel`. A queued call takes its turn at
+reading, since the calls holding the places may all have been cancelled, and
+fails alone, never sent, with `deadline_exceeded` (`waited_for`:
+`calls_in_flight` or `hello`) when its explicit `timeout` or its resolved
+`hello.timeouts` setting passes before dispatch. On first dispatch, an
+explicit `timeout` is reduced by the time spent queued (floored at `1 ms`),
+and a permitted resend on reconnect preserves that first wire timeout. What
+waits is bounded: past the Connection's bound on calls waiting, sent or
+queued (`connection.max_pending_calls`), or on bytes waiting to be written
+(`connection.max_queued_write_bytes`), a new call is refused at once, unsent,
+with `connection_overloaded`.
 
 Told how with `relink_with`, as a Connection to a remote Daemon is, a
 channel whose link drops reaches its engine again instead of ending (spec
@@ -88,7 +95,7 @@ from goodfetch_collie_client.goodfetch_error import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from anyio.abc import ByteStream
 
@@ -204,12 +211,136 @@ def whole_bound(given: object, *, key: str, fix: str, layer: str | None = None) 
 
 @dataclass(frozen=True)
 class CallDeadline:
-    """A call's own timeout, which fails it while it waits in the queue (issue 3188)."""
+    """A call's timeout, which fails it while it waits in the queue (issue 3188).
+
+    `value` is the call's own timeout in milliseconds, or `None` to take
+    `key`'s resolved value from `hello`'s `timeouts`.
+    """
 
     key: str
     """What sets it: the setting a typed call's `timeout` sets, or a raw call's."""
+    value: int | None = None
+    """How long, in milliseconds, or `None` to resolve `key` from `hello.timeouts`."""
+
+
+@dataclass(frozen=True)
+class _HeldDeadline:
+    """A call's active queued deadline, counted from `started_at` on anyio's clock."""
+
+    limit: SettingLimit
+    """The setting that bounds it, at the layer that set it."""
     value: int
     """How long, in milliseconds."""
+    own: bool
+    """Whether the program passed it as the call's own `timeout`."""
+    started_at: float
+    """When this wait started, on anyio's clock."""
+
+
+@dataclass(frozen=True)
+class _Timed:
+    """What a queued first-send call needs to reduce its explicit `timeout` on send."""
+
+    method: str
+    params: Mapping[str, object]
+    deadline: _HeldDeadline
+
+
+def _held_deadline(
+    deadline: CallDeadline | None,
+    settings: Mapping[str, SettingLimit],
+    started_at: float,
+) -> _HeldDeadline | None:
+    """`deadline` from `started_at`: explicit, resolved from `settings`, or none."""
+    if deadline is None:
+        return None
+    if deadline.value is not None:
+        if isinstance(deadline.value, bool) or deadline.value < 1:
+            return None
+        from goodfetch_collie_client.generated.models import (
+            RunOrigin,
+            SettingLimit,
+            SettingsLayer,
+        )
+
+        limit = SettingLimit(
+            key=deadline.key,
+            value=deadline.value,
+            layer=SettingsLayer.run,
+            origin=RunOrigin.argument,
+        )
+        return _HeldDeadline(
+            limit=limit, value=deadline.value, own=True, started_at=started_at
+        )
+    setting = settings.get(deadline.key)
+    if setting is None:
+        return None
+    value = setting.value
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        return None
+    return _HeldDeadline(limit=setting, value=value, own=False, started_at=started_at)
+
+
+def _remaining_ms(deadline: _HeldDeadline) -> float:
+    """How many milliseconds remain before `deadline` passes on anyio's clock."""
+    return deadline.value - (anyio.current_time() - deadline.started_at) * 1000
+
+
+def _is_expired(deadline: _HeldDeadline) -> bool:
+    """Whether `deadline` has already passed, tolerating float noise at the boundary."""
+    return round(_remaining_ms(deadline), 6) <= 0
+
+
+def _with_time_left(message_id: int, timed: _Timed, request: bytes) -> bytes:
+    """`request` with its explicit `timeout` reduced by the time spent queued.
+
+    Counts the call's own `timeout` from when the call was made, floored at
+    1 ms so a live call never sends 0 to the engine (ADR 0080). Leaves
+    `request` untouched when no full millisecond passed.
+    """
+    left = max(1, math.ceil(round(_remaining_ms(timed.deadline), 6)))
+    if left >= timed.deadline.value:
+        return request
+    return encode_message(
+        {
+            "id": message_id,
+            "method": timed.method,
+            "params": {**timed.params, "timeout": left},
+        }
+    )
+
+
+def _deadline_exceeded(
+    method: str, deadline: _HeldDeadline, *, held: bool
+) -> DeadlineExceededError:
+    """The `deadline_exceeded` a queued call fails with once `deadline` passed."""
+    limit = deadline.limit
+    if held:
+        exceeded = phase_exceeded(
+            f"the call waited {deadline.value} ms, its `{limit.key}`, while"
+            " the Client reached the engine again after the link dropped, so it"
+            " was not sent",
+            fix=(
+                "Give the call a longer `timeout`, or make it again once the"
+                " engine is reached."
+            ),
+            limit=limit,
+            started_at=deadline.started_at,
+            waited_for="hello",
+        )
+    else:
+        exceeded = phase_exceeded(
+            f"the call waited {deadline.value} ms, its `{limit.key}`, for a"
+            " place among the engine's calls in flight, so it was not sent",
+            fix=(
+                "Make fewer calls at once on this Connection, or give the call"
+                " a longer `timeout`."
+            ),
+            limit=limit,
+            started_at=deadline.started_at,
+            waited_for="calls_in_flight",
+        )
+    return in_call(exceeded, method)
 
 
 def phase_exceeded(
@@ -232,7 +363,7 @@ def phase_exceeded(
         fix=fix,
         limit=limit,
         details={
-            "elapsed": round((anyio.current_time() - started_at) * 1000),
+            "elapsed": max(0, round((anyio.current_time() - started_at) * 1000)),
             "waited_for": waited_for,
         },
     )
@@ -350,6 +481,10 @@ class _Queued:
     request: bytes
     notes: list[bytes] = field(default_factory=list[bytes])
     """Each notification naming the call made while it was held, such as `$/credit`."""
+    deadline: _HeldDeadline | None = None
+    """Its active queued deadline, if bounded."""
+    timed: _Timed | None = None
+    """First-send explicit timeout metadata reduced when the call leaves the queue."""
 
     @property
     def size(self) -> int:
@@ -405,6 +540,8 @@ class _Waiter:
     """Whether its sync caller's thread was interrupted (`_interruption`)."""
     cancel_sent: bool = False
     """Whether its `$/cancel` was written."""
+    deadline: _HeldDeadline | None = None
+    """Its active queued deadline, updated on reconnect hold for resolved defaults."""
 
     @property
     def answered(self) -> bool:
@@ -452,6 +589,8 @@ class Channel:
         """Each written call whose `$/cancel` goes before the next write, in order."""
         self._cap: float = math.inf
         """How many calls may be in flight at once: as `hello` names it, if it does."""
+        self._setting_timeouts: dict[str, SettingLimit] = {}
+        """Resolved `timeout.*` settings advertised by `hello`'s result."""
         self._unwritten_bytes = 0
         """The bytes queued or waiting to be written, a message being written too."""
         self._listeners: dict[int, Callable[[str, object], None]] = {}
@@ -535,31 +674,81 @@ class Channel:
             raise in_call(overloaded, method)
         self._next_id += 1
         started_at = anyio.current_time()
+        held_deadline = _held_deadline(deadline, self._setting_timeouts, started_at)
         waiter = _Waiter(
             method=method,
             request=request,
             streams=notified is not None,
             resume=resume,
+            deadline=held_deadline,
         )
         self._waiting[message_id] = waiter
         if notified is not None:
             self._listeners[message_id] = notified
         unheard = when_interrupted(lambda: self._interrupted(message_id, waiter))
+        reserved = False
+        transport = self._transport
         try:
+            if waiter.interrupted:
+                self._waiting.pop(message_id, None)
+                raise in_call(
+                    CallCancelledError(
+                        "the call was interrupted before it was sent",
+                        details={"by": "client"},
+                    ),
+                    method,
+                )
             if self._held or self._queued or len(self._in_flight) >= self._cap:
-                self._enqueue(message_id, _Queued(request))
+                members = object_members(params)
+                timed = (
+                    _Timed(method, dict(members), held_deadline)
+                    if held_deadline is not None
+                    and held_deadline.own
+                    and members is not None
+                    else None
+                )
+                self._enqueue(
+                    message_id,
+                    _Queued(request, deadline=held_deadline, timed=timed),
+                )
             else:
                 self._in_flight.add(message_id)
                 self._unwritten_bytes += len(request)
-                with anyio.CancelScope(shield=True):
-                    async with self._write_lock:
-                        await self._send_request_locked(message_id, waiter, request)
-            outcome = await self._wait_answer(
-                message_id, waiter, deadline, started_at, sent
-            )
+                reserved = True
+                async with self._write_lock:
+                    with anyio.CancelScope(shield=True):
+                        reserved = False
+                        if (
+                            self._ending
+                            or self._held
+                            or self._transport is not transport
+                            or waiter.outcome is not None
+                            or waiter.interrupted
+                            or message_id in self._queued
+                        ):
+                            self._unwritten_bytes -= len(request)
+                            if (
+                                self._transport is transport
+                                and not self._held
+                                and not self._ending
+                                and message_id not in self._queued
+                            ):
+                                self._in_flight.discard(message_id)
+                        else:
+                            await self._send_request_locked(message_id, waiter, request)
+                        await self._drain_locked()
+            outcome = await self._wait_answer(message_id, waiter, sent)
         except BaseException:
+            if reserved:
+                reserved = False
+                self._unwritten_bytes -= len(request)
+                if self._transport is transport and message_id not in self._queued:
+                    self._in_flight.discard(message_id)
+                if self._can_drain() and not self._write_lock.locked():
+                    with anyio.CancelScope(shield=True):
+                        await self._drain()
             if waiter.outcome is None:
-                del self._waiting[message_id]
+                self._waiting.pop(message_id, None)
                 # A queued call leaves the queue unsent; a sent one is cancelled.
                 if not self._unqueue(message_id) and message_id in self._in_flight:
                     with anyio.CancelScope(shield=True):
@@ -573,19 +762,24 @@ class Channel:
             raise outcome.error if outcome.answered else in_call(outcome.error, method)
         return outcome.result
 
-    def cap_calls_in_flight(self, cap: int) -> None:
+    def cap_calls_in_flight(self, cap: int | None) -> None:
         """Keeps at most `cap` calls in flight from now on, as `hello`'s result says.
 
-        Set once `hello` is answered, before any call can be queued.
+        `None` lifts any cap, as when a peer omits `max_calls_in_flight`.
         """
-        self._cap = cap
+        self._cap = math.inf if cap is None else cap
+
+    def bound_by_timeout_settings(self, limits: Sequence[SettingLimit]) -> None:
+        """Sets the resolved `timeout.*` settings advertised by `hello`'s result.
+
+        Replaces any previous map so a reconnected peer's settings take effect.
+        """
+        self._setting_timeouts = {limit.key: limit for limit in limits}
 
     async def _wait_answer(
         self,
         message_id: int,
         waiter: _Waiter,
-        deadline: CallDeadline | None,
-        started_at: float,
         sent: Callable[[int], None] | None,
     ) -> _Answered | _Raised:
         """Waits for the call's answer, queued again whenever its link drops.
@@ -595,7 +789,7 @@ class Channel:
         told = sent is None
         while True:
             if message_id in self._queued and waiter.outcome is None:
-                await self._wait_queued(message_id, waiter, deadline, started_at)
+                await self._wait_queued(message_id, waiter)
             if waiter.outcome is not None:
                 return waiter.outcome
             if not told and sent is not None:
@@ -611,16 +805,10 @@ class Channel:
         self._queued[message_id] = queued
         self._unwritten_bytes += queued.size
 
-    async def _wait_queued(
-        self,
-        message_id: int,
-        waiter: _Waiter,
-        deadline: CallDeadline | None,
-        started_at: float,
-    ) -> None:
+    async def _wait_queued(self, message_id: int, waiter: _Waiter) -> None:
         """Holds the call back until the reader sends it, as a place or a link frees.
 
-        `deadline` counts from `started_at`, when the call was made.
+        `waiter.deadline` counts from its `started_at`.
 
         Raises:
             DeadlineExceededError: `deadline` passed first; the call, never
@@ -630,51 +818,15 @@ class Channel:
         def left_the_queue() -> bool:
             return waiter.outcome is not None or message_id not in self._queued
 
+        deadline = waiter.deadline
         if deadline is None:
             await self._wait_until(waiter, left_the_queue)
             return
-        with anyio.CancelScope(deadline=started_at + deadline.value / 1000):
+        with anyio.CancelScope(deadline=deadline.started_at + deadline.value / 1000):
             await self._wait_until(waiter, left_the_queue)
         if left_the_queue():
             return
-        from goodfetch_collie_client.generated.models import (
-            RunOrigin,
-            SettingLimit,
-            SettingsLayer,
-        )
-
-        limit = SettingLimit(
-            key=deadline.key,
-            value=deadline.value,
-            layer=SettingsLayer.run,
-            origin=RunOrigin.argument,
-        )
-        if self._held:
-            exceeded = phase_exceeded(
-                f"the call waited {deadline.value} ms, its `{deadline.key}`, while"
-                " the Client reached the engine again after the link dropped, so it"
-                " was not sent",
-                fix=(
-                    "Give the call a longer `timeout`, or make it again once the"
-                    " engine is reached."
-                ),
-                limit=limit,
-                started_at=started_at,
-                waited_for="hello",
-            )
-        else:
-            exceeded = phase_exceeded(
-                f"the call waited {deadline.value} ms, its `{deadline.key}`, for a"
-                " place among the engine's calls in flight, so it was not sent",
-                fix=(
-                    "Make fewer calls at once on this Connection, or give the call"
-                    " a longer `timeout`."
-                ),
-                limit=limit,
-                started_at=started_at,
-                waited_for="calls_in_flight",
-            )
-        raise in_call(exceeded, waiter.method)
+        raise _deadline_exceeded(waiter.method, deadline, held=self._held)
 
     def _unqueue(self, message_id: int) -> bool:
         """Takes the call `message_id` out of the queue: whether it was queued."""
@@ -863,6 +1015,10 @@ class Channel:
         if self._drop is not None:
             await self._relink_step(self._drop)
             return
+        if self._can_drain():
+            with anyio.CancelScope(shield=True):
+                await self._drain()
+            return
         transport = self._transport
         try:
             chunk = await transport.receive()
@@ -876,7 +1032,7 @@ class Channel:
         if end is not None:
             await self._finish(end)
             return
-        if not self._held and self._queued and len(self._in_flight) < self._cap:
+        if self._can_drain():
             # Answers freed places: the next queued calls take them.
             with anyio.CancelScope(shield=True):
                 await self._drain()
@@ -984,14 +1140,15 @@ class Channel:
         every other one fails with `connection_lost`; the calls queued
         before follow.
         """
+        now = anyio.current_time()
         self._held = True
-        self._drop = _Drop(end, anyio.current_time(), _cause_of(end))
+        self._drop = _Drop(end, now, _cause_of(end))
         earlier = self._queued
         self._queued = {}
         for message_id, waiter in list(self._waiting.items()):
             if message_id in earlier:
                 continue
-            again = self._again_of(message_id, waiter)
+            again = self._again_of(message_id, waiter, now)
             if again is None:
                 del self._waiting[message_id]
                 waiter.settle(_Raised(lost_stream() if waiter.streams else lost_call()))
@@ -1005,11 +1162,22 @@ class Channel:
         # The engine's requests on the old link are answered on none.
         self._stop_served()
 
-    def _again_of(self, message_id: int, waiter: _Waiter) -> _Queued | None:
+    def _again_of(self, message_id: int, waiter: _Waiter, now: float) -> _Queued | None:
         """What the call is sent again with on the new link, if it may be."""
         relinking = self._relinking
         if relinking is None or not relinking.resends(waiter.method):
             return None
+        if waiter.resume is None and waiter.streams:
+            return None
+        deadline = waiter.deadline
+        if deadline is not None and not deadline.own:
+            deadline = _HeldDeadline(
+                limit=deadline.limit,
+                value=deadline.value,
+                own=False,
+                started_at=now,
+            )
+            waiter.deadline = deadline
         if waiter.resume is not None:
             params, credits = waiter.resume.resumed()
             request = encode_message(
@@ -1027,10 +1195,8 @@ class Channel:
                 if credits > 0
                 else []
             )
-            return _Queued(request, notes)
-        if waiter.streams:
-            return None
-        return _Queued(waiter.request)
+            return _Queued(request, notes, deadline=deadline)
+        return _Queued(waiter.request, deadline=deadline)
 
     async def _relink_step(self, drop: _Drop) -> None:
         """Waits for the next attempt to reach the engine again, then makes it.
@@ -1099,6 +1265,7 @@ class Channel:
         if attempt.cancelled_caught:
             await self._failed(drop, transport, TimeoutError("timeout.connect passed"))
             return
+        self._expire_late_held()
         self._drop = None
         self._held = False
         with anyio.CancelScope(shield=True):
@@ -1158,6 +1325,40 @@ class Channel:
             raise outcome.error
         return outcome.result
 
+    def _can_drain(self) -> bool:
+        """Whether queued calls can be dispatched now."""
+        return (
+            bool(self._queued)
+            and len(self._in_flight) < self._cap
+            and not self._ending
+            and not self._held
+        )
+
+    def _expire_queued(
+        self, message_id: int, waiter: _Waiter | None, deadline: _HeldDeadline
+    ) -> None:
+        """Fails queued call `message_id` unsent because `deadline` already passed."""
+        self._unqueue(message_id)
+        popped = self._waiting.pop(message_id, None)
+        target = waiter or popped
+        if target is None or target.outcome is not None:
+            return
+        target.settle(
+            _Raised(_deadline_exceeded(target.method, deadline, held=self._held))
+        )
+
+    def _expire_late_held(self) -> None:
+        """Expires held calls whose deadline already passed while `self._held` is True.
+
+        Called before clearing `self._held` after reconnect `hello`, so a late
+        timer reports `waited_for: hello` rather than dispatching stale work.
+        """
+        for message_id, queued in list(self._queued.items()):
+            if queued.deadline is not None and _is_expired(queued.deadline):
+                self._expire_queued(
+                    message_id, self._waiting.get(message_id), queued.deadline
+                )
+
     async def _drain(self) -> None:
         """Sends queued calls, in the order they were made, while places are free.
 
@@ -1166,23 +1367,30 @@ class Channel:
         notifications held with a call follow it.
         """
         async with self._write_lock:
-            while (
-                self._queued
-                and len(self._in_flight) < self._cap
-                and not self._ending
-                and not self._held
-            ):
-                message_id, queued = next(iter(self._queued.items()))
-                del self._queued[message_id]
-                self._in_flight.add(message_id)
-                waiter = self._waiting.get(message_id)
-                if waiter is None:
-                    await self._send_locked(queued.request)
-                else:
-                    waiter.wake()
-                    await self._send_request_locked(message_id, waiter, queued.request)
-                for note in queued.notes:
-                    await self._send_locked(note)
+            await self._drain_locked()
+
+    async def _drain_locked(self) -> None:
+        """Sends queued calls while places are free under the write lock."""
+        while self._can_drain():
+            message_id, queued = next(iter(self._queued.items()))
+            waiter = self._waiting.get(message_id)
+            if queued.deadline is not None and _is_expired(queued.deadline):
+                self._expire_queued(message_id, waiter, queued.deadline)
+                continue
+            del self._queued[message_id]
+            request = queued.request
+            if queued.timed is not None:
+                request = _with_time_left(message_id, queued.timed, request)
+                self._unwritten_bytes += len(request) - len(queued.request)
+            self._in_flight.add(message_id)
+            if waiter is None:
+                await self._send_locked(request)
+            else:
+                waiter.request = request
+                waiter.wake()
+                await self._send_request_locked(message_id, waiter, request)
+            for note in queued.notes:
+                await self._send_locked(note)
 
     def _hand_over(self, notification: Notification) -> None:
         members = object_members(notification.params)
@@ -1222,6 +1430,7 @@ class Channel:
         with anyio.CancelScope(shield=True):
             async with self._write_lock:
                 await self._send_locked(data)
+                await self._drain_locked()
 
     async def _send_locked(self, data: bytes) -> bool:
         """Sends `data`, counted as waiting, under the write lock its caller holds.
@@ -1267,10 +1476,21 @@ class Channel:
 
         Run on the loop before that thread goes on, while the call's task
         may notice its cancellation later. A call not written yet owes it
-        once it is; one still queued is never sent, as its task takes it
-        out of the queue.
+        once it is; one still queued leaves the queue at once so drain
+        cannot send it before its task unwinds.
         """
         waiter.interrupted = True
+        if self._unqueue(message_id):
+            self._waiting.pop(message_id, None)
+            waiter.settle(
+                _Raised(
+                    CallCancelledError(
+                        "the call was interrupted while queued",
+                        details={"by": "client"},
+                    )
+                )
+            )
+            return
         self._owe_cancel(message_id, waiter)
 
     def _owe_cancel(self, message_id: int, waiter: _Waiter) -> None:
@@ -1285,6 +1505,7 @@ class Channel:
         self._cancels_owed.setdefault(message_id, waiter)
         async with self._write_lock:
             await self._send_cancels_owed_locked()
+            await self._drain_locked()
 
     async def _send_cancels_owed_locked(self) -> None:
         """Sends the `$/cancel`s owed now, in order, under the write lock.
@@ -1440,7 +1661,8 @@ def _lines(value: object) -> list[str] | None:
     return lines if len(lines) == len(cast("list[object]", value)) else None
 
 
-def _setting_limit(value: object) -> SettingLimit | None:
+def setting_limit_of(value: object) -> SettingLimit | None:
+    """Reads `value` as a `SettingLimit`, or `None` when it lacks its shape."""
     members = object_members(value)
     if members is None or not (
         isinstance(members.get("key"), str) and isinstance(members.get("layer"), str)
@@ -1486,7 +1708,7 @@ def _fields_of_data(data: dict[str, object]) -> ErrorFields:
         "target": _take(data, "target", _text),
         "url": _take(data, "url", _text),
         "observed": _take(data, "observed", _text),
-        "limit": _take(data, "limit", _setting_limit),
+        "limit": _take(data, "limit", setting_limit_of),
         "call_log": _take(data, "call_log", _lines) or [],
         "usage": _take(data, "usage", _model_usage),
         "agent_task": _take(data, "agent_task", object_members),

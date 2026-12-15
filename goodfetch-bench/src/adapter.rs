@@ -736,6 +736,7 @@ impl WarmAdapterSession {
                         .as_secs_f64();
                     self.containment
                         .sample_tick(self.root_pid, &mut sampler, dt);
+                    #[cfg(target_os = "linux")]
                     self.containment.flush_exited_container_psi(backend);
                     let usage = self
                         .containment
@@ -764,6 +765,7 @@ impl WarmAdapterSession {
                         >= crate::platform::linux::BASELINE_ADVANCE_MIN_INTERVAL
                     {
                         last_psi_refresh = tick;
+                        #[cfg(target_os = "linux")]
                         self.containment.flush_exited_container_psi(backend);
                         backend.refresh_mid_block_baseline();
                     }
@@ -909,14 +911,20 @@ impl WarmAdapterSession {
         }
         self.stdin.take();
         self.containment.record_live_pids(self.root_pid);
+        #[cfg(target_os = "linux")]
         self.containment.sample_psi_totals();
         let survivors = self
             .containment
             .terminate_all(self.root_pid, &mut self.child);
-        self.containment.sample_psi_totals();
-        if let Some(backend) = backend {
-            self.containment.report_all_completed_psi(backend);
+        #[cfg(target_os = "linux")]
+        {
+            self.containment.sample_psi_totals();
+            if let Some(backend) = backend {
+                self.containment.report_all_completed_psi(backend);
+            }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = backend;
         self.closed = true;
         self.join_reader();
         survivors
@@ -1255,12 +1263,14 @@ mod os_warm {
     use crate::competitor::{LoadedCompetitor, ProfileMapping};
     use crate::platform::accumulate_ram_gb_seconds;
     use crate::platform::linux::{
-        CgroupCpuStat, ConmonContainerTracker, ProcPidCpuTicks, collect_proc_descendants,
-        discover_scope_cgroup, format_allowed_cpus, is_pid_alive_not_zombie, kill_cgroup_unit,
-        proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
-        read_cgroup_pids, read_cgroup_psi_totals, read_cgroup_working_set_bytes,
-        sample_pids_cpu_ticks, sample_pids_smaps, send_sigkill, send_sigkill_pgroup,
+        CgroupCpuStat, ConmonContainerTracker, ProcPidCpuTicks, apply_warm_child_affinity,
+        collect_proc_descendants, discover_scope_cgroup, format_allowed_cpus,
+        is_pid_alive_not_zombie, kill_cgroup_unit, proc_ticks_delta_to_cpu_usage,
+        read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes, read_cgroup_pids,
+        read_cgroup_psi_totals, read_cgroup_working_set_bytes, sample_pids_cpu_ticks,
+        sample_pids_smaps,
     };
+    use crate::platform::unix::{isolate_process_group, send_sigkill, send_sigkill_pgroup};
     use crate::types::{
         CpuUsage, ExecutionClass, HostError, MemorySample, Metric, MissingReason,
         OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
@@ -1520,8 +1530,6 @@ mod os_warm {
         pinned_cores: &[u32],
         partial_reason: String,
     ) -> Result<(Child, WarmContainment), AdapterError> {
-        use std::os::unix::process::CommandExt as _;
-
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.cli_flags)
             .current_dir(&resolved.cwd)
@@ -1529,19 +1537,7 @@ mod os_warm {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[expect(
-            unsafe_code,
-            reason = "places dev-isolated fallback warm child into its own process group before exec"
-        )]
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        isolate_process_group(&mut cmd);
         let child = cmd.spawn().map_err(|source| AdapterError::Io {
             context: format!(
                 "spawning warm adapter `{}` for `{competitor_name}`",
@@ -1551,7 +1547,7 @@ mod os_warm {
         })?;
         let root_pid = child.id();
         if !pinned_cores.is_empty() {
-            apply_linux_affinity(root_pid, pinned_cores);
+            apply_warm_child_affinity(root_pid, pinned_cores);
         }
         Ok((
             child,
@@ -1560,30 +1556,6 @@ mod os_warm {
                 seen_pids: BTreeSet::from([root_pid]),
             },
         ))
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "best-effort core affinity for dev-isolated Linux warm fallback via libc::sched_setaffinity"
-    )]
-    fn apply_linux_affinity(pid: u32, pinned_cores: &[u32]) {
-        // SAFETY: `cpu_set_t` is a POD C bitset initialized via `CPU_ZERO`/`CPU_SET`.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut set);
-            for &core in pinned_cores {
-                if let Ok(idx) = usize::try_from(core)
-                    && idx < libc::CPU_SETSIZE as usize
-                {
-                    libc::CPU_SET(idx, &mut set);
-                }
-            }
-            let _ = libc::sched_setaffinity(
-                libc::pid_t::try_from(pid).unwrap_or(0),
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &raw const set,
-            );
-        }
     }
 
     impl WarmContainment {
@@ -1946,8 +1918,10 @@ mod os_warm {
     use crate::backend::HostBackend;
     use crate::competitor::{LoadedCompetitor, ProfileMapping};
     use crate::platform::macos::{
-        MacOsWarmTrialTracker, collect_descendants, is_pid_alive, read_pid_rusage, read_timebase,
-        send_sigkill,
+        MacOsWarmTrialTracker, collect_descendants, read_pid_rusage, read_timebase,
+    };
+    use crate::platform::unix::{
+        is_pid_alive, isolate_process_group, send_sigkill, send_sigkill_pgroup,
     };
     use crate::types::{ExecutionClass, PageCacheMode, ProcessTreeUsage};
 
@@ -1974,8 +1948,6 @@ mod os_warm {
         page_cache: PageCacheMode,
         _execution_class: ExecutionClass,
     ) -> Result<(Child, WarmContainment), AdapterError> {
-        use std::os::unix::process::CommandExt as _;
-
         let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.cli_flags)
@@ -1984,19 +1956,7 @@ mod os_warm {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[expect(
-            unsafe_code,
-            reason = "places macOS warm adapter into a dedicated process group before exec"
-        )]
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        isolate_process_group(&mut cmd);
         let child = cmd.spawn().map_err(|source| AdapterError::Io {
             context: format!(
                 "spawning warm adapter `{}` for `{}`",
@@ -2100,40 +2060,11 @@ mod os_warm {
 
         pub(super) fn send_kills(&mut self, root_pid: u32) {
             self.record_live_pids(root_pid);
-            if let Ok(pgid) = libc::pid_t::try_from(root_pid)
-                && pgid > 1
-            {
-                #[expect(
-                    unsafe_code,
-                    reason = "sends SIGKILL to the dedicated process group on macOS teardown"
-                )]
-                // SAFETY: `pgid` is the child's dedicated process group ID.
-                unsafe {
-                    let _ = libc::killpg(pgid, libc::SIGKILL);
-                }
-            }
+            send_sigkill_pgroup(root_pid);
             for &pid in &self.seen_pids {
                 send_sigkill(pid);
             }
         }
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn sample_psi_totals(&mut self) {}
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
     }
 }
 
@@ -2241,24 +2172,6 @@ mod os_warm {
         }
 
         pub(super) fn record_live_pids(&mut self, _root_pid: u32) {}
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn sample_psi_totals(&mut self) {}
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
-
-        #[expect(
-            clippy::unused_self,
-            reason = "no-op stub matching Linux WarmContainment API"
-        )]
-        pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
 
         pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {
             let snap = sample_job_snapshot(self.job_handle);
@@ -2482,6 +2395,70 @@ guarantees = ["no-browser-on-http"]
         assert!(
             diag.contains("boom-mid-trial-diagnostic"),
             "warm_pipe_failure diagnostic must include stderr tail, got: {diag}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[expect(
+        unsafe_code,
+        reason = "inspect the test thread's CPU affinity mask via libc::sched_getaffinity (STYLE.md)"
+    )]
+    fn read_current_thread_affinity() -> (libc::cpu_set_t, Vec<u32>) {
+        // SAFETY: `cpu_set_t` is a POD integer bitset where all-zeros is a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is uniquely borrowed and writable for `size_of_val(&set)` bytes.
+        let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &raw mut set) };
+        assert_eq!(
+            rc,
+            0,
+            "sched_getaffinity(0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+        let cpus = (0..max_cpus)
+            .filter(|&idx| {
+                // SAFETY: `set` was initialized by `sched_getaffinity` and `idx < CPU_SETSIZE`.
+                unsafe { libc::CPU_ISSET(idx, &set) }
+            })
+            .filter_map(|idx| u32::try_from(idx).ok())
+            .collect();
+        (set, cpus)
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RestoreThreadAffinity(libc::cpu_set_t);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RestoreThreadAffinity {
+        #[expect(
+            unsafe_code,
+            reason = "restore the test thread's CPU affinity mask on exit or panic (STYLE.md)"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was populated by `sched_getaffinity(0)` for this thread.
+            let _ = unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of_val(&self.0), &raw const self.0)
+            };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::pid_zero(0)]
+    #[case::unrepresentable_pid(u32::MAX)]
+    fn best_effort_affinity_ignores_invalid_target_pids(#[case] pid: u32) {
+        let (before_set, before_cpus) = read_current_thread_affinity();
+        let _restore = RestoreThreadAffinity(before_set);
+        let target_core = *before_cpus
+            .first()
+            .expect("test thread affinity mask has at least one CPU");
+
+        crate::platform::linux::apply_warm_child_affinity(pid, &[target_core]);
+
+        let (_, after_cpus) = read_current_thread_affinity();
+        assert_eq!(
+            after_cpus, before_cpus,
+            "invalid target PID {pid} must not retarget the caller thread's CPU affinity"
         );
     }
 }

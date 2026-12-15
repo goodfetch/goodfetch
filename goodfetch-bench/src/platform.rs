@@ -17,6 +17,61 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
+/// Process groups used by Linux fallback launches and macOS warm adapters.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(
+    unsafe_code,
+    reason = "dedicated groups, teardown and liveness checks require POSIX process calls (STYLE.md)"
+)]
+pub(crate) mod unix {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    // Keep the existing fork/exec path. A process_group(0) attribute alone
+    // would allow Command to take a different spawn path on some hosts.
+    pub(crate) fn isolate_process_group(command: &mut Command) {
+        // SAFETY: the child captures no state. Between fork and exec it only
+        // calls async-signal-safe setpgid on itself and reads errno on failure.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn workload_pid(pid: u32) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(pid).ok().filter(|&raw| raw > 1)
+    }
+
+    /// The caller supplies a PID from its tracked workload.
+    pub(crate) fn send_sigkill(pid: u32) {
+        if let Some(raw) = workload_pid(pid) {
+            // SAFETY: a positive PID targets an individual process.
+            let _ = unsafe { libc::kill(raw, libc::SIGKILL) };
+        }
+    }
+
+    /// The caller supplies the leader of the dedicated workload group.
+    pub(crate) fn send_sigkill_pgroup(pgid: u32) {
+        if let Some(raw) = workload_pid(pgid) {
+            // SAFETY: the checked group ID excludes the caller-group selector.
+            let _ = unsafe { libc::killpg(raw, libc::SIGKILL) };
+        }
+    }
+
+    pub(crate) fn is_pid_alive(pid: u32) -> bool {
+        let Some(raw) = workload_pid(pid) else {
+            return false;
+        };
+        // SAFETY: signal zero checks existence without delivering a signal.
+        let result = unsafe { libc::kill(raw, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 /// Integrates memory samples into `RAM·GB·s` (decimal gigabyte-seconds, `1e9` bytes/GB).
 #[expect(
     clippy::cast_precision_loss,

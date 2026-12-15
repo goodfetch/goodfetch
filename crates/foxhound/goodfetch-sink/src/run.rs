@@ -64,15 +64,15 @@ mod ops;
 
 use built_in::{BuiltInSink, Destination, OpenError};
 
-/// Host engine facilities that Sink delivery reaches when running inside a
-/// Daemon: the Daemon's task owner for outliving backlog delivery (ADR 0026)
-/// and the HTTP listener's origin (`http://host:port` or `https://host:port`)
-/// for thin webhook `fetch_url` values (ADR 0027, issue 1525).
-#[derive(Clone, Debug, Default)]
+/// Facilities that Sink delivery shares with its engine (ADRs 0026 and 0027).
+#[derive(Clone, Debug)]
 pub struct DeliveryHost {
-    /// The Daemon's task owner when running in a Daemon engine.
+    /// Each destination's Notification turns, independent of Record throughput.
+    pub notification_rate_limit: Arc<NotificationRateLimit>,
+    /// The Daemon's task owner for backlog delivery after a Run ends.
     pub daemon: Option<Arc<TaskOwner>>,
-    /// The HTTP listener's origin when `http_listener.enabled` is on.
+    /// The HTTP listener's origin for thin webhook `fetch_url` values
+    /// when `http_listener.enabled` is on (ADR 0027, issue 1525).
     pub http_listener_origin: Option<String>,
     /// The engine's Home root directory (`<home>`), used to share the
     /// content-addressed first-party Sink process cache across Runs
@@ -154,6 +154,7 @@ impl Sinks {
         own_sinks: &BTreeSet<String>,
     ) -> Delivery {
         let DeliveryHost {
+            notification_rate_limit,
             daemon,
             http_listener_origin,
             home_root,
@@ -175,7 +176,6 @@ impl Sinks {
             run.identity.owner().blocking_threads(),
         );
         let notification_channels = Arc::new(configured_channels(settings));
-        let notification_rate_limit = Arc::new(NotificationRateLimit::new(run.identity.clock()));
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
             identity: run.identity.clone(),

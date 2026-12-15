@@ -7,46 +7,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use goodfetch_engine::EngineContext;
 use goodfetch_engine::notification::{EngineNotification, NotificationDispatcher};
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
-use goodfetch_engine::{Contribution, EngineContext};
-use goodfetch_protocol::notifications::{ChannelSettings, NOTIFICATIONS_CHANNELS};
 use url::Url;
 
 use crate::channels::{BuildInputs, BuildOutcome, ProviderEndpoints, build_channel};
+use crate::dispatch::channel_entries;
 use crate::message::{EventId, Message};
-use crate::rate_limit::RateLimit;
 
-/// What `goodfetch-notification` contributes to an engine composition: its
-/// [`NotificationDispatcher`], wired into Collie and Foxhound from the
-/// composition root (ADR 0087).
-#[must_use]
-pub fn contribution() -> Contribution {
-    Contribution::new("goodfetch-notification").with_notification_dispatcher(new_dispatcher())
-}
-
-pub(crate) fn new_dispatcher() -> Arc<dyn NotificationDispatcher> {
-    Arc::new(Dispatcher::new(ProviderEndpoints::default()))
-}
-
-pub(crate) fn new_dispatcher_with_endpoints(
-    endpoints: ProviderEndpoints,
-) -> Arc<dyn NotificationDispatcher> {
-    Arc::new(Dispatcher::new(endpoints))
+pub(crate) fn new_dispatcher(endpoints: ProviderEndpoints) -> Arc<dyn NotificationDispatcher> {
+    Arc::new(Dispatcher { endpoints })
 }
 
 struct Dispatcher {
     endpoints: ProviderEndpoints,
-    rate_limit: std::sync::OnceLock<Arc<RateLimit>>,
-}
-
-impl Dispatcher {
-    fn new(endpoints: ProviderEndpoints) -> Self {
-        Self {
-            endpoints,
-            rate_limit: std::sync::OnceLock::new(),
-        }
-    }
 }
 
 impl NotificationDispatcher for Dispatcher {
@@ -55,20 +30,13 @@ impl NotificationDispatcher for Dispatcher {
         context: EngineContext,
         notification: EngineNotification,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let rate_limit = Arc::clone(
-            self.rate_limit
-                .get_or_init(|| Arc::new(RateLimit::new(context.clock()))),
-        );
         let endpoints = self.endpoints.clone();
-        Box::pin(async move {
-            deliver_to_channels(&context, &rate_limit, &endpoints, notification).await
-        })
+        Box::pin(async move { deliver_to_channels(&context, &endpoints, notification).await })
     }
 }
 
 async fn deliver_to_channels(
     context: &EngineContext,
-    rate_limit: &RateLimit,
     endpoints: &ProviderEndpoints,
     notification: EngineNotification,
 ) -> bool {
@@ -77,10 +45,8 @@ async fn deliver_to_channels(
         tracing::warn!("the machine's settings could not be resolved for Notification delivery");
         return false;
     };
-    let Some(channels) = resolved.value(&NOTIFICATIONS_CHANNELS).as_object() else {
-        return true;
-    };
-    if channels.is_empty() {
+    let mut channels = channel_entries(resolved).peekable();
+    if channels.peek().is_none() {
         return true;
     }
     let Ok(event_id) = EventId::new(notification.event_id) else {
@@ -117,7 +83,7 @@ async fn deliver_to_channels(
     };
     let mut all_ok = true;
     for (name, entry) in channels {
-        let Ok(settings) = ChannelSettings::read(entry) else {
+        let Some(settings) = entry else {
             tracing::warn!(
                 channel = name,
                 "skipping unreadable Notification channel entry"
@@ -132,7 +98,10 @@ async fn deliver_to_channels(
         }
         match build_channel(name, &settings, &inputs).await {
             BuildOutcome::Built(channel) => {
-                if !channel.send_once(&message, rate_limit).await {
+                if !channel
+                    .send_once(&message, context.notification_rate_limit())
+                    .await
+                {
                     all_ok = false;
                 }
             }

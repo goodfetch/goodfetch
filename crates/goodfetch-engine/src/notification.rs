@@ -14,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clock::Clock;
 use crate::engine_context::EngineContext;
-pub use crate::engine_context::{EngineNotification, NotificationDispatcher};
+pub use crate::engine_context::{
+    EngineNotification, NotificationDispatcher, notification_rate_limit as rate_limit,
+};
 use crate::ledger::{ThresholdCrossing, point_in_time};
 use crate::saved_identities::CookieExpiryEntry;
 

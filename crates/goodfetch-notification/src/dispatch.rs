@@ -176,17 +176,22 @@ pub fn deterministic_event_id(prefix: &str, parts: &[&str], event: &str) -> Even
 /// `settings`.
 #[must_use]
 pub fn configured_channels(settings: &Resolved) -> Vec<(String, ChannelSettings)> {
+    channel_entries(settings)
+        .filter_map(|(name, entry)| entry.map(|channel| (name.to_owned(), channel)))
+        .collect()
+}
+
+/// Retain unreadable entries so the engine dispatcher can warn by name.
+/// Only an empty configuration bypasses its event and Secret checks.
+pub(crate) fn channel_entries(
+    settings: &Resolved,
+) -> impl Iterator<Item = (&str, Option<ChannelSettings>)> {
     settings
         .value(&NOTIFICATIONS_CHANNELS)
         .as_object()
         .into_iter()
         .flatten()
-        .filter_map(|(name, value)| {
-            ChannelSettings::read(value)
-                .ok()
-                .map(|channel| (name.clone(), channel))
-        })
-        .collect()
+        .map(|(name, value)| (name.as_str(), ChannelSettings::read(value).ok()))
 }
 
 /// Runtime dependencies for delivering a Notification to configured channels.

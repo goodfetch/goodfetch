@@ -178,6 +178,7 @@ impl CrawlRun {
         own_sinks: &BTreeSet<String>,
     ) -> Arc<Self> {
         let host = goodfetch_sink::DeliveryHost {
+            notification_rate_limit: Arc::clone(context.engine().notification_rate_limit()),
             daemon: context
                 .is_daemon()
                 .then(|| Arc::clone(context.engine().owner())),

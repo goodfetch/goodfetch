@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use data_encoding::BASE64;
+use futures_util::FutureExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -244,13 +245,26 @@ async fn run_engine_session_with_clock<F, Fut>(
             endpoints,
         ))
         .with(test_driver_contribution(reject_run_id));
+    run_composed_session(env, environment, &composition, clock, client_fn).await;
+}
+
+async fn run_composed_session<F, Fut>(
+    env: &TestEnv,
+    environment: BTreeMap<OsString, OsString>,
+    composition: &Composition,
+    clock: Clock,
+    client_fn: F,
+) where
+    F: FnOnce(transport::Connection) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let engine = Engine::new(
         Identity {
             product: Product::Collie,
             product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             channel: goodfetch_engine::Channel::CratesIo,
         },
-        &composition,
+        composition,
     )
     .unwrap();
     let (network, dialer) = transport::in_memory();
@@ -692,6 +706,9 @@ events = ["run_failed"]
 async fn drive_sdk_notification_client(
     conn: goodfetch_engine::transport::Connection,
     sdk_capture: Arc<Mutex<Vec<Value>>>,
+) -> (
+    BufReader<transport::ConnectionReader>,
+    transport::ConnectionWriter,
 ) {
     let (read, mut write) = conn.split();
     let mut reader = BufReader::new(read);
@@ -736,9 +753,174 @@ async fn drive_sdk_notification_client(
             write.write_all(&reply_line).await.unwrap();
             write.flush().await.unwrap();
         } else if msg.get("id") == Some(&json!(31)) {
-            break;
+            assert!(msg.get("result").is_some(), "{msg}");
+            return (reader, write);
         }
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the engine advances to a Notification destination's next turn on a paused Clock (ADR 0059)"
+)]
+fn notification_clock(env: &TestEnv) -> Clock {
+    Clock::paused(env.start_time())
+}
+
+/// A real Run-end delivery takes one of the destination's five turns.
+/// Building a second engine from the same composition gives it a fresh burst.
+///
+/// Covers: `story:11-270`
+#[test]
+fn run_end_spends_one_engine_turn_even_when_two_engines_share_a_composition() {
+    const TURNS: Operation = Operation {
+        name: "test.notification_turns",
+        description: "Counts remaining turns for the SDK handler before the first refill.",
+        ..TEST_END_RUN
+    };
+    let driver = test_driver_contribution(None).with_handler(Handler::new(
+        &TURNS,
+        |_: Value, context: CallContext| async move {
+            let engine = context.engine();
+            let clock = engine.clock();
+            let until = clock.now() + Duration::from_millis(500);
+            let mut turns = 0;
+            for _ in 0..5 {
+                tokio::select! {
+                    () = engine.notification_rate_limit().wait_turn("sdk:custom_sdk") => turns += 1,
+                    () = clock.sleep_until(until) => break,
+                }
+            }
+            Ok::<Value, CallError>(json!({ "turns": turns }))
+        },
+    ));
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_notification::contribution())
+        .with(driver);
+
+    goodfetch_test_support::runtime().block_on(async {
+        for _ in 0..2 {
+            let env = TestEnv::new();
+            env.user_configuration(
+                r#"
+[settings.notifications.channels.custom_sdk]
+events = ["run_failed"]
+"#,
+            );
+            run_composed_session(
+                &env,
+                BTreeMap::new(),
+                &composition,
+                notification_clock(&env),
+                |conn| async move {
+                    let capture = Arc::new(Mutex::new(Vec::new()));
+                    let (mut reader, mut writer) =
+                        drive_sdk_notification_client(conn, Arc::clone(&capture)).await;
+                    assert_eq!(capture.lock().unwrap().len(), 1);
+                    let reply = send_rpc(
+                        &mut reader,
+                        &mut writer,
+                        json!({ "jsonrpc": "2.0", "id": 32, "method": TURNS.name, "params": {} }),
+                    )
+                    .await;
+                    assert_eq!(reply["result"]["turns"], 4, "{reply}");
+                },
+            )
+            .await;
+        }
+    });
+}
+
+/// A Limit's threshold Notification waits behind the turns the engine already
+/// gave to its destination, as a Run-end delivery does.
+///
+/// Covers: `story:11-270`
+#[test]
+fn a_limit_threshold_waits_for_its_destinations_engine_turn() {
+    /// Enough that the next turn comes long after a send's own timeout.
+    const BOOKED: u64 = 600;
+    const CHARGE: Operation = Operation {
+        name: "test.charge_behind_booked_turns",
+        description: "Books a destination's next turns, then crosses a Limit's threshold.",
+        ..TEST_END_RUN
+    };
+    let driver = test_driver_contribution(None).with_handler(Handler::new(
+        &CHARGE,
+        |_: Value, context: CallContext| async move {
+            let run_id = RunId::parse("threshold-run").unwrap();
+            let run = context.runs().live(run_id).await.unwrap();
+            let engine = context.engine();
+            for _ in 0..BOOKED {
+                // A sender that leaves keeps the turn it took.
+                let _ = engine
+                    .notification_rate_limit()
+                    .wait_turn("127.0.0.1")
+                    .now_or_never();
+            }
+            let asked = engine.clock().now();
+            run.charging.charge("requests", 1).await.unwrap();
+            let waited = engine.clock().now() - asked;
+            Ok::<Value, CallError>(json!({ "waited": waited.as_secs() }))
+        },
+    ));
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_notification::contribution())
+        .with(driver);
+    let env = TestEnv::new();
+    env.user_configuration(
+        r#"
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:HOOK_URL"
+events = ["limit_threshold"]
+
+[settings.notifications.channels.ops.webhook]
+secret = "env:HOOK_SECRET"
+"#,
+    );
+    let secret = format!("whsec_{}", BASE64.encode(&[0x33u8; 32]));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let url = server.url("/ops");
+        run_composed_session(
+            &env,
+            env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]),
+            &composition,
+            notification_clock(&env),
+            |conn| async move {
+                let (read, mut write) = conn.split();
+                let mut reader = BufReader::new(read);
+                hello(&mut reader, &mut write, None).await;
+                let calls = [
+                    (
+                        "usage.set",
+                        json!({ "scope": "install", "usage_kind": "requests", "amount": 2 }),
+                    ),
+                    ("run.start", json!({ "run_id": "threshold-run" })),
+                    (CHARGE.name, json!({})),
+                ];
+                let mut reply = Value::Null;
+                for (id, (method, params)) in (40..).zip(calls) {
+                    reply = send_rpc(
+                        &mut reader,
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                    )
+                    .await;
+                    assert!(reply.get("result").is_some(), "{method}: {reply}");
+                }
+                let waited = reply["result"]["waited"].as_u64().unwrap();
+                assert!(
+                    waited >= BOOKED - 5,
+                    "the send took a turn of its own after {waited} s"
+                );
+            },
+        )
+        .await;
+    });
 }
 
 /// AC 3: `slack`, `teams`, `discord`, `telegram`, `sns`, and an SDK
@@ -791,7 +973,9 @@ fn chat_sns_and_sdk_handler_channels_deliver_run_failure_to_stand_in() {
             ]),
             endpoints,
             None,
-            |conn| drive_sdk_notification_client(conn, sdk_capture),
+            |conn| async move {
+                let _ = drive_sdk_notification_client(conn, sdk_capture).await;
+            },
         )
         .await;
 

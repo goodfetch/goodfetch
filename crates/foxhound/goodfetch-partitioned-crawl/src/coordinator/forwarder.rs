@@ -21,6 +21,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_frontier::{DomainKeys, host_of};
+use goodfetch_protocol::connection::StoppedBy;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES, DEFAULT_REPORT_DOMAIN_BYTES, MAX_REPORT_DOMAIN_BYTES,
     PARTITION_FORWARD_INCOMPLETE,
@@ -306,15 +307,19 @@ impl StartAdmission {
     async fn wait(&self, run: &RunIdentity) -> Option<StopReason> {
         let mut decision = self.decision.subscribe();
         let clock = run.clock();
+        let abandoned = StopReason::Abort {
+            by: StoppedBy::Program,
+            person: None,
+        };
         tokio::select! {
             biased;
             reason = run.stopping() => return Some(reason),
-            () = run.owner().cancelled() => return Some(StopReason::LeadUnreachable),
+            () = run.owner().cancelled() => return Some(run.stop_reason().unwrap_or(abandoned)),
             _ = decision.wait_for(|&value| value != AdmissionDecision::Waiting) => {}
             () = clock.sleep_until(self.deadline) => {}
         }
         (self.decide(AdmissionDecision::Cancelled) != AdmissionDecision::Released)
-            .then_some(StopReason::LeadUnreachable)
+            .then(|| run.stop_reason().unwrap_or(abandoned))
     }
 }
 
@@ -481,9 +486,16 @@ impl ForwarderHandle {
             .state
             .lock()
             .admission
-            .clone()
+            .take()
             .filter(|start| *start.decision.borrow() == AdmissionDecision::Waiting);
         self.state.lock().admission = pending;
+    }
+
+    pub(super) fn cancel_start(&self, ticket: &StartTicket) -> bool {
+        self.state.lock().admission.as_ref().is_some_and(|start| {
+            start.ticket == *ticket
+                && start.decide(AdmissionDecision::Cancelled) == AdmissionDecision::Cancelled
+        })
     }
 
     pub(super) fn release_start(&self, ticket: &StartTicket, now: tokio::time::Instant) -> bool {
@@ -598,6 +610,10 @@ impl ForwarderHandle {
         if let Some(start) = &self.state.lock().admission {
             start.decide(AdmissionDecision::Cancelled);
         }
+        self.stop_forwarding();
+    }
+
+    pub(super) fn stop_forwarding(&self) {
         let _ = self.stop_tx.send_if_modified(|stop| {
             if *stop == ForwarderStop::Running {
                 *stop = ForwarderStop::Cancelled;
@@ -870,9 +886,14 @@ impl PartitionRouter for LivePartitionRouter {
     ) -> std::pin::Pin<Box<dyn Future<Output = Option<StopReason>> + Send + 'a>> {
         Box::pin(async move {
             let admission = self.handle.state.lock().admission.clone()?;
-            let reason = admission.wait(run).await?;
-            self.handle.cancel();
-            Some(reason)
+            let reason = admission.wait(run).await;
+            // Routers can outlive their Runs. The bounded preparation table
+            // owns replay receipts, so the router can forget its watch here.
+            self.handle.state.lock().admission = None;
+            if reason.is_some() {
+                self.handle.cancel();
+            }
+            reason
         })
     }
 

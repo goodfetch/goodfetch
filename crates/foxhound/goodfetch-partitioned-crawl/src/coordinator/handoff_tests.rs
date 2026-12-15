@@ -67,6 +67,7 @@ type Answer = Arc<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync
 pub(super) struct ScriptedPeer {
     member: String,
     eligible: Vec<MemberRoute>,
+    workers: BTreeMap<String, tokio::sync::mpsc::Sender<MemberCall>>,
     on_extension: Answer,
     on_lead_extension: Answer,
     on_rpc: Answer,
@@ -95,6 +96,7 @@ impl ScriptedPeer {
         Self {
             member: member.to_owned(),
             eligible: Vec::new(),
+            workers: BTreeMap::new(),
             on_extension: Arc::new(on_extension),
             on_lead_extension: Arc::new(on_lead_extension),
             on_rpc: Arc::new(on_rpc),
@@ -178,22 +180,39 @@ impl GroupPeer for ScriptedPeer {
 
     fn call_member_extension(
         &self,
-        _member: String,
-        _peer_address: String,
+        member: String,
+        peer_address: String,
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        if self.workers.contains_key(&member) {
+            return self.call_member_rpc(member, peer_address, extension_method, payload);
+        }
         let answer = Arc::clone(&self.on_extension);
         Box::pin(async move { answer(&extension_method, &payload) })
     }
 
     fn call_member_rpc(
         &self,
-        _member: String,
+        member: String,
         _peer_address: String,
         method: String,
         params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        if let Some(worker) = self.workers.get(&member).cloned() {
+            return Box::pin(async move {
+                let (answer, response) = tokio::sync::oneshot::channel();
+                worker
+                    .send(MemberCall {
+                        method,
+                        params,
+                        answer,
+                    })
+                    .await
+                    .unwrap();
+                response.await.unwrap()
+            });
+        }
         let answer = Arc::clone(&self.on_rpc);
         Box::pin(async move { answer(&method, &params) })
     }
@@ -407,6 +426,16 @@ impl AdmissionClient {
     }
 
     async fn prepare(&self, slot: &PartitionSlot, map: &PartitionMap, token: &str) {
+        let response = self.try_prepare(slot, map, token).await.unwrap();
+        assert_eq!(response["admission"], true);
+    }
+
+    async fn try_prepare(
+        &self,
+        slot: &PartitionSlot,
+        map: &PartitionMap,
+        token: &str,
+    ) -> Result<Value, CallError> {
         let prepared = PreparedPartition {
             crawl_id: RunId::parse("binding").unwrap(),
             partition: slot.partition,
@@ -427,11 +456,9 @@ impl AdmissionClient {
             admission: Some(token.to_owned()),
         })
         .unwrap();
-        let response = self.extensions[super::PEER_PREPARE_MEMBER]
+        self.extensions[super::PEER_PREPARE_MEMBER]
             .handle("lead".to_owned(), LeadEpoch::new(1), payload)
             .await
-            .unwrap();
-        assert_eq!(response["admission"], true);
     }
 
     async fn release(&self, id: &RunId, token: &str) -> Result<Value, CallError> {
@@ -489,7 +516,10 @@ async fn the_coordinator_releases_only_after_every_partition_starts(#[case] laun
                 }
                 return Ok(json!({"ok":true, "prepared_marker":true, "admission":true}));
             }
-            if method == super::PEER_RELEASE_MEMBER {
+            if matches!(
+                method,
+                super::PEER_RELEASE_MEMBER | super::PEER_UNPREPARE_MEMBER
+            ) {
                 releases.lock().push((
                     method.to_owned(),
                     run_id.to_owned(),
@@ -545,23 +575,26 @@ async fn the_coordinator_releases_only_after_every_partition_starts(#[case] laun
         .map(|(op, id, _)| (op.as_str(), id.as_str()))
         .collect();
     if launch == Launch::Rejected {
-        assert_eq!(
-            launched.unwrap_err().code(),
-            ProtocolFailure::InvalidParams.name()
-        );
+        let super::LaunchFailure::Rejected(error) = launched.unwrap_err() else {
+            panic!("a held Partition never received permission to work");
+        };
+        assert_eq!(error.code(), ProtocolFailure::InvalidParams.name());
         assert_eq!(
             observed,
             [
                 ("crawl.start", "binding-p0"),
                 ("crawl.start", "binding-p1"),
-                ("run.abort", "binding-p0")
+                ("partition.unprepare_member", "binding-p0"),
+                ("partition.unprepare_member", "binding-p1")
             ]
         );
+        assert_eq!(calls[0].2, calls[2].2);
+        assert_eq!(calls[1].2, calls[3].2);
     } else if launch == Launch::LostReleaseReply {
-        assert_eq!(
-            launched.unwrap_err().code(),
-            ProtocolFailure::InternalError.name()
-        );
+        let super::LaunchFailure::Unconfirmed(error) = launched.unwrap_err() else {
+            panic!("a released Partition can already have incurred Usage");
+        };
+        assert_eq!(error.code(), ProtocolFailure::InternalError.name());
         assert_eq!(
             observed,
             [
@@ -569,10 +602,12 @@ async fn the_coordinator_releases_only_after_every_partition_starts(#[case] laun
                 ("crawl.start", "binding-p1"),
                 ("partition.release_member", "binding-p0"),
                 ("partition.release_member", "binding-p1"),
-                ("run.abort", "binding-p0"),
-                ("run.abort", "binding-p1")
+                ("partition.unprepare_member", "binding-p0"),
+                ("partition.unprepare_member", "binding-p1")
             ]
         );
+        assert_eq!(calls[0].2, calls[4].2);
+        assert_eq!(calls[1].2, calls[5].2);
     } else {
         let started = launched.unwrap();
         assert_eq!(started[0].run_id, map.slots[0].run_id);
@@ -711,6 +746,7 @@ async fn an_aborted_partition_restart_ignores_the_previous_start_and_release() {
         let aborted = client.call("run.abort", json!({"run_id":id})).await;
         assert_eq!(aborted["result"]["usage"]["requests"], 0, "{aborted}");
         assert_eq!(aborted["result"]["lifecycle"], "stopped", "{aborted}");
+        assert_eq!(aborted["result"]["stop_reason"], json!({"kind":"abort","by":"client"}), "{aborted}");
         client.prepare(first, &map, "new").await;
         let late = client.call("crawl.start", admission_params(id, "old")).await;
         assert_eq!(late["error"]["data"]["code"], "run_busy", "{late}");
@@ -748,6 +784,460 @@ async fn a_partition_without_a_release_stops_and_refuses_a_late_release() {
             .await;
         assert_eq!(report["result"]["lifecycle"], "stopped", "{report}");
         assert_eq!(report["result"]["usage"]["requests"], 0, "{report}");
+        assert_eq!(
+            report["result"]["stop_reason"],
+            json!({"kind":"abort","by":"program"}),
+            "{report}"
+        );
+        let id = &slot.run_id;
+        client.prepare(slot, &map, "fresh").await;
+        let resumed = client
+            .call("crawl.start", admission_params(id, "fresh"))
+            .await;
+        assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+        assert_eq!(
+            client.release(id, "lost").await.unwrap_err().code(),
+            "run_busy"
+        );
+        client.release(id, "fresh").await.unwrap();
+        let reply = client.call("run.report", json!({"run_id":id})).await;
+        assert_eq!(reply["result"]["usage"]["requests"], 2, "{reply}");
+        client.prepare(slot, &map, "finished").await;
+        let ended = client
+            .call("crawl.start", admission_params(id, "finished"))
+            .await;
+        assert_eq!(ended["result"]["started_as"], "ended", "{ended}");
+        assert_eq!(
+            client.release(id, "finished").await.unwrap_err().code(),
+            "run_busy"
+        );
+        let unchanged = client.call("run.report", json!({"run_id":id})).await;
+        assert_eq!(unchanged["result"]["usage"]["requests"], 2, "{unchanged}");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partition_waiting_for_admission_preserves_a_requested_pause() {
+    with_admission_client(|mut client, map| async move {
+        let slot = &map.slots[0];
+        client.prepare(slot, &map, "pause").await;
+        let start = client
+            .call("crawl.start", admission_params(&slot.run_id, "pause"))
+            .await;
+        assert_eq!(start["result"]["started_as"], "new", "{start}");
+        let report = client
+            .call("run.pause", json!({"run_id":slot.run_id}))
+            .await;
+        assert_eq!(report["result"]["stop_reason"]["kind"], "pause", "{report}");
+        assert_eq!(report["result"]["usage"]["requests"], 0, "{report}");
+        assert_eq!(
+            client
+                .release(&slot.run_id, "pause")
+                .await
+                .unwrap_err()
+                .code(),
+            "run_busy"
+        );
+    })
+    .await;
+}
+
+struct MemberCall {
+    method: String,
+    params: Value,
+    answer: tokio::sync::oneshot::Sender<Result<Value, CallError>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartReply {
+    Confirmed,
+    LostRelease,
+    LostOlderStart,
+    LimitReached,
+    Replaced,
+}
+
+async fn has_binding(env: &TestEnv) -> bool {
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let record = crate::store::load_record(&store, &RunId::parse("binding").unwrap())
+        .await
+        .unwrap();
+    owner.stop().await;
+    record.is_some()
+}
+
+async fn member_answer(
+    client: &mut AdmissionClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallError> {
+    if let Some(handler) = client.extensions.get(method) {
+        return handler
+            .handle("lead".to_owned(), LeadEpoch::new(1), params)
+            .await;
+    }
+    let reply = client.call(method, params).await;
+    if let Some(error) = reply.get("error") {
+        return Err(CallError::from_wire(
+            serde_json::from_value(error.clone()).unwrap(),
+        ));
+    }
+    Ok(reply["result"].clone())
+}
+
+async fn serve_admission_member(
+    member: &str,
+    mut requests: tokio::sync::mpsc::Receiver<MemberCall>,
+    reply: Option<StartReply>,
+) -> (bool, Value, Value) {
+    let env = TestEnv::new();
+    let fetched = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::clone(&fetched);
+    let site = MemorySite::new(move |_: &Url| {
+        observed.notify_one();
+        Page::html("<html><body>local</body></html>")
+    });
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let (engine, mut dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::new(ScriptedPeer::ok(member)), 778);
+    dependencies.clock = Clock::paused(env.start_time());
+    let (network, dialer) = transport::in_memory();
+    let driver = async {
+        let (writer, lines) = connect_and_hello(dialer).await;
+        let mut client = AdmissionClient {
+            writer,
+            lines,
+            extensions,
+            fetched,
+        };
+        if let Some(reply) = reply {
+            let amount = u64::from(reply != StartReply::LimitReached);
+            let limit = client.call("usage.set", json!({
+                "scope":"partitioned_crawl", "scope_id":"binding", "usage_kind":"requests", "amount":amount
+            })).await;
+            assert!(limit.get("result").is_some(), "{limit}");
+        }
+        let mut delivered = false;
+        let legacy = reply == Some(StartReply::LostOlderStart);
+        let activation = if legacy {
+            CRAWL_START.name
+        } else {
+            super::PEER_RELEASE_MEMBER
+        };
+        let id = if reply.is_some() {
+            "binding-p1"
+        } else {
+            "binding-p0"
+        };
+        let mut prepared = Value::Null;
+        while let Some(MemberCall {
+            method,
+            mut params,
+            answer,
+        }) = requests.recv().await
+        {
+            if legacy && method == super::PEER_PREPARE_MEMBER {
+                // An earlier member ignores the admission offer and starts immediately.
+                params.as_object_mut().unwrap().remove("admission");
+            }
+            if reply == Some(StartReply::Replaced) {
+                if method == super::PEER_PREPARE_MEMBER {
+                    prepared = params.clone();
+                } else if method == activation {
+                    let paused = client.call("run.pause", json!({"run_id":id})).await;
+                    assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+                    prepared["admission"] = json!("next");
+                    member_answer(&mut client, super::PEER_PREPARE_MEMBER, prepared.take())
+                        .await
+                        .unwrap();
+                    let resumed = client
+                        .call(
+                            "crawl.start",
+                            admission_params(&RunId::parse(id).unwrap(), "next"),
+                        )
+                        .await;
+                    assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+                }
+            }
+            let mut response = member_answer(&mut client, &method, params).await;
+            if reply == Some(StartReply::Replaced)
+                && matches!(method.as_str(), "run.abort" | super::PEER_UNPREPARE_MEMBER)
+            {
+                // Release directly after the stale rollback. Waiting for the
+                // aggregate report would first wait for this driver to finish.
+                let id = RunId::parse(id).unwrap();
+                client.release(&id, "next").await.unwrap();
+                assert_eq!(response.as_ref().unwrap()["removed"], false);
+                delivered = true;
+            }
+            if method == activation
+                && reply.is_some_and(|r| r != StartReply::Replaced)
+                && !delivered
+            {
+                assert!(response.is_ok(), "{response:?}");
+                let report = client.call("run.report", json!({"run_id":id})).await;
+                assert_eq!(report["result"]["usage"]["requests"], 1, "{report}");
+                assert!(has_binding(&env).await);
+                client.fetched.notified().await;
+                delivered = true;
+                if reply != Some(StartReply::Confirmed) {
+                    response = Err(CallError::new(
+                        &goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE,
+                        "link closed before its answer",
+                        &(),
+                    ));
+                }
+            }
+            answer.send(response).unwrap();
+        }
+        assert_eq!(
+            delivered,
+            reply.is_some_and(|r| r != StartReply::LimitReached)
+        );
+        let report = client.call("run.report", json!({"run_id":id})).await;
+        let ledger = client.call("usage.list", json!({})).await;
+        (report, ledger)
+    };
+    let (served, (report, ledger)) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+    (has_binding(&env).await, report, ledger)
+}
+
+async fn read_binding(lead: &TestEnv, peer: Arc<dyn GroupPeer>, start: bool) -> (Value, Value) {
+    let (engine, mut dependencies, _) =
+        build_test_engine(lead, &CrawlRuntime::default(), peer, 779);
+    dependencies.clock = Clock::paused(lead.start_time());
+    let (network, dialer) = transport::in_memory();
+    let driver = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let mut started = Value::Null;
+        if start {
+            let mut params = admission_params(&RunId::parse("binding").unwrap(), "unused");
+            params["settings"]
+                .as_object_mut()
+                .unwrap()
+                .remove(super::PARTITION_MEMBER_START_MARKER);
+            params["partitions"] = json!(2);
+            started = send_rpc(&mut writer, &mut lines, "start", "crawl.start", params).await;
+        }
+        let report = send_rpc(
+            &mut writer,
+            &mut lines,
+            "report",
+            "run.report",
+            json!({"run_id":"binding"}),
+        )
+        .await;
+        (started, report)
+    };
+    let (served, result) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+    result
+}
+
+#[rstest::rstest]
+#[case::confirmed(StartReply::Confirmed)]
+#[case::unconfirmed(StartReply::LostRelease)]
+#[case::older_member(StartReply::LostOlderStart)]
+#[case::exhausted(StartReply::LimitReached)]
+#[case::replacement(StartReply::Replaced)]
+#[tokio::test(start_paused = true)]
+async fn spent_partition_usage_survives_the_release_reply(#[case] reply: StartReply) {
+    let lead = TestEnv::new();
+    let (a, receiver_a) = tokio::sync::mpsc::channel(8);
+    let (b, receiver_b) = tokio::sync::mpsc::channel(8);
+    let workers = BTreeMap::from([("worker-a".to_owned(), a), ("worker-b".to_owned(), b)]);
+    let mut topology = ScriptedPeer::ok("lead").with_eligible(
+        workers
+            .keys()
+            .map(|member| MemberRoute {
+                member: member.clone(),
+                peer_address: format!("{member}:9671"),
+                advertise_url: None,
+            })
+            .collect(),
+    );
+    topology.workers = workers;
+    let peer: Arc<dyn GroupPeer> = Arc::new(topology);
+    let coordinator = async {
+        let (start, report) = read_binding(&lead, Arc::clone(&peer), true).await;
+        let saved = has_binding(&lead).await;
+        let (_, reopened) = read_binding(&lead, peer, false).await;
+        (start, saved, report, reopened)
+    };
+    let ((start, saved, report, reopened), (saved_a, sibling, _), (saved_b, member, ledger)) = tokio::join!(
+        coordinator,
+        serve_admission_member("worker-a", receiver_a, None),
+        serve_admission_member("worker-b", receiver_b, Some(reply))
+    );
+    if reply == StartReply::LimitReached {
+        assert_eq!(start["error"]["data"]["code"], "limit_reached", "{start}");
+        assert_eq!(
+            sibling["result"]["stop_reason"],
+            json!({"kind":"abort","by":"program"})
+        );
+        assert_eq!(sibling["result"]["usage"]["requests"], 0);
+        assert!(!saved && !saved_a && !saved_b);
+        assert_eq!(ledger["result"]["limits"][0]["charged"], 0, "{ledger}");
+        assert_eq!(report["error"]["data"]["code"], "run_not_found", "{report}");
+        assert_eq!(
+            reopened["error"]["data"]["code"], "run_not_found",
+            "{reopened}"
+        );
+        return;
+    }
+    assert_eq!(member["result"]["usage"]["requests"], 1, "{member}");
+    assert_eq!(ledger["result"]["limits"][0]["charged"], 1, "{ledger}");
+    assert_eq!(ledger["result"]["limits"][0]["held"], 0, "{ledger}");
+    assert_eq!(ledger["result"]["limits"][0]["left"], 0, "{ledger}");
+    if reply == StartReply::Replaced {
+        assert_eq!(start["error"]["data"]["code"], "run_busy", "{start}");
+    } else if reply != StartReply::Confirmed {
+        assert_eq!(
+            start["error"]["data"]["code"], "group_member_unreachable",
+            "{start}"
+        );
+        assert_eq!(start["error"]["data"]["run_id"], "binding", "{start}");
+        assert_eq!(start["error"]["data"]["retryable"], false, "{start}");
+    } else {
+        assert_eq!(start["result"]["run_id"], "binding", "{start}");
+    }
+    assert!(
+        saved && saved_a && saved_b,
+        "saved lead={saved} A={saved_a} B={saved_b}, usage={}, ledger={ledger}, start={start}, report={report}, reopened={reopened}",
+        member["result"]["usage"]["requests"]
+    );
+    assert_eq!(report["result"]["usage"]["requests"], 1, "{report}");
+    assert_eq!(reopened["result"]["usage"]["requests"], 1, "{reopened}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_start_cannot_retire_a_running_partitions_forwarder() {
+    with_admission_client(|mut client, map| async move {
+        let slot = &map.slots[0];
+        let id = &slot.run_id;
+        client.prepare(slot, &map, "original").await;
+        let mut params = admission_params(id, "original");
+        params["settings"]["politeness"]["domain"]["delay"] = json!(10000);
+        let start = client.call("crawl.start", params.clone()).await;
+        assert_eq!(start["result"]["started_as"], "new", "{start}");
+        client.release(id, "original").await.unwrap();
+        client.fetched.notified().await;
+        let status = |client: &AdmissionClient| {
+            client.extensions[super::PEER_FORWARD_STATUS].handle(
+                "lead".to_owned(), LeadEpoch::new(1), json!({"run_id":id})
+            )
+        };
+        status(&client).await.unwrap();
+        client.release(id, "original").await.unwrap();
+        let before = client.call("run.progress", json!({"run_id":id})).await;
+        assert_eq!(before["result"]["lifecycle"], "running", "{before}");
+
+        let prepare = client.try_prepare(slot, &map, "contender").await;
+        params["settings"][super::PARTITION_MEMBER_START_MARKER] = json!("contender");
+        let duplicate = client.call("crawl.start", params).await;
+        let live = client.call("run.progress", json!({"run_id":id})).await;
+        let forwarder = status(&client).await;
+        let replay = client.release(id, "original").await;
+        let end = client.call("run.report", json!({"run_id":id})).await;
+        assert_eq!(live["result"]["lifecycle"], "running", "{live}");
+        assert!(forwarder.is_ok() && replay.is_ok(),
+            "duplicate={duplicate}, live={}, forward status={forwarder:?}, original release={replay:?}, final requests={}",
+            live["result"]["lifecycle"], end["result"]["usage"]["requests"]);
+        assert_eq!(end["result"]["usage"]["requests"], 2, "{end}");
+        assert_eq!(prepare.unwrap_err().code(), "run_in_use");
+        assert_eq!(duplicate["error"]["data"]["code"], "run_busy", "{duplicate}");
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_check_cannot_authorize_overwriting_a_later_start() {
+    let state = State::new(CrawlRuntime::default());
+    let map = admission_map();
+    let id = map.slots[0].run_id.clone();
+    let prepared = PreparedPartition {
+        crawl_id: RunId::parse("binding").unwrap(),
+        partition: 0,
+        run_id: id.clone(),
+        map,
+        initial_seeds: Vec::new(),
+        initial_held_domains: Vec::new(),
+    };
+    let ticket = |token: &str| {
+        Some(super::StartTicket {
+            sender: "lead".to_owned(),
+            epoch: LeadEpoch::new(1),
+            token: token.to_owned(),
+        })
+    };
+    // The contender's folder read completed before the other start opened.
+    let previous = state.admitted_ticket(&id);
+    assert!(state.live_folder(&id).await.is_none());
+    state
+        .insert_prepared(prepared.clone(), ticket("owner"), None)
+        .unwrap();
+    let (_, _, opening) = state.take_prepared(&id, Some("owner")).unwrap();
+    tokio::time::advance(super::PREPARED_TTL).await;
+    let contend = || state.insert_prepared(prepared.clone(), ticket("stale"), previous.as_ref());
+    assert_eq!(contend().unwrap_err().code(), "run_busy");
+    opening.admitted(state.monotonic_now());
+    assert_eq!(contend().unwrap_err().code(), "run_busy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_cleanup_cannot_cancel_another_accepted_preparation() {
+    with_admission_client(|mut client, map| async move {
+        let slot = &map.slots[0];
+        let id = &slot.run_id;
+        client.prepare(slot, &map, "old").await;
+        let contender = client.try_prepare(slot, &map, "fresh").await;
+        let cleanup = |ticket: &str| {
+            client.extensions[super::PEER_UNPREPARE_MEMBER].handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                json!({"run_id":id, "admission":ticket}),
+            )
+        };
+        assert_eq!(cleanup("old").await.unwrap()["removed"], true);
+        client.prepare(slot, &map, "fresh").await;
+        let wrong_epoch = client.extensions[super::PEER_UNPREPARE_MEMBER]
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(2),
+                json!({"run_id":id, "admission":"fresh"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_epoch["removed"], false);
+        let wrong_sender = client.extensions[super::PEER_UNPREPARE_MEMBER]
+            .handle(
+                "another".to_owned(),
+                LeadEpoch::new(1),
+                json!({"run_id":id, "admission":"fresh"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_sender["removed"], false);
+        let cleanup = cleanup("old").await.unwrap();
+        let reply = client
+            .call("crawl.start", admission_params(id, "fresh"))
+            .await;
+        assert_eq!(
+            reply["result"]["started_as"], "new",
+            "cleanup={cleanup}, start={reply}"
+        );
+        assert_eq!(cleanup["removed"], false);
+        assert_eq!(contender.unwrap_err().code(), "run_busy");
+        client.release(id, "fresh").await.unwrap();
+        let report = client.call("run.report", json!({"run_id":id})).await;
+        assert_eq!(report["result"]["usage"]["requests"], 2, "{report}");
     })
     .await;
 }

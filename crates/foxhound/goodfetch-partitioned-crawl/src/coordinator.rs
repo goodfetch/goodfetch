@@ -32,7 +32,7 @@ use goodfetch_engine::{
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
 };
 use goodfetch_frontier::{DomainKeys, host_of};
-use goodfetch_protocol::catalog::{Operation, Product};
+use goodfetch_protocol::catalog::{ErrorGroup, Operation, Product};
 use goodfetch_protocol::checkpoint::{
     RUN_CHECKPOINT, RUN_PAUSE, RunCheckpointParams, RunResumeParams,
 };
@@ -53,9 +53,9 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::run::{
     AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope, RUN_ABORT, RUN_BUSY,
-    RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams, RunDetails,
-    RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted, RunStopParams,
-    RunUsage, StartedAs,
+    RUN_IN_USE, RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams,
+    RunDetails, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted,
+    RunStopParams, RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
@@ -215,14 +215,47 @@ struct PreparedPartition {
     initial_held_domains: Vec<String>,
 }
 
-/// Time-bounded [`PreparedPartition`] entry stored in `CrawlRegistry::prepared`
-/// until consumed by Phase 2 `crawl.start`, removed by
-/// `partition.unprepare_member`, or swept past `expires_at` (#4426).
-#[derive(Clone, Debug)]
-struct PreparedEntry {
-    prepared: PreparedPartition,
+/// One slot owns the Run from preparation through the Engine's open. A
+/// confirmed release keeps only a short-lived receipt for a lost reply.
+struct MemberStart {
+    crawl_id: RunId,
     admission: Option<StartTicket>,
-    expires_at: tokio::time::Instant,
+    phase: StartPhase,
+}
+
+enum StartPhase {
+    Prepared(PreparedPartition, tokio::time::Instant),
+    Opening,
+    Waiting(tokio::time::Instant),
+    Released(tokio::time::Instant),
+}
+
+struct OpeningPartition {
+    registry: Arc<RwLock<CrawlRegistry>>,
+    run_id: RunId,
+    waiting_until: Option<tokio::time::Instant>,
+}
+
+impl OpeningPartition {
+    fn admitted(mut self, now: tokio::time::Instant) {
+        self.waiting_until = Some(now + PREPARED_TTL);
+    }
+}
+
+impl Drop for OpeningPartition {
+    fn drop(&mut self) {
+        let Some(mut registry) = self.registry.write_if_live() else {
+            return;
+        };
+        if let Some(deadline) = self.waiting_until
+            && let Some(entry) = registry.prepared.get_mut(&self.run_id)
+            && entry.admission.is_some()
+        {
+            entry.phase = StartPhase::Waiting(deadline);
+        } else {
+            registry.prepared.remove(&self.run_id);
+        }
+    }
 }
 
 /// A delayed start or release must never consume a later preparation of the
@@ -266,6 +299,8 @@ struct PendingPartitionStart {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnprepareMemberRequest {
     run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<String>,
 }
 
 /// Request payload for `partition.unregister` (#4426).
@@ -469,7 +504,7 @@ struct CrawlRegistry {
     forwarding_sources: forwarder::ForwardingSources,
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
-    prepared: BTreeMap<RunId, PreparedEntry>,
+    prepared: BTreeMap<RunId, MemberStart>,
     /// Short-lived fail-closed markers for freshly registered Partition Run
     /// IDs awaiting Phase 2 `crawl.start`, bounded by
     /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
@@ -582,8 +617,9 @@ impl CrawlRegistry {
                 true
             }
         });
-        self.prepared
-            .retain(|_, entry| entry.prepared.crawl_id != *crawl_id);
+        self.prepared.retain(|_, entry| {
+            entry.crawl_id != *crawl_id || matches!(entry.phase, StartPhase::Opening)
+        });
         self.pending_partition_starts
             .retain(|_, entry| entry.crawl_id != *crawl_id);
         for part_id in &part_ids {
@@ -633,7 +669,7 @@ impl CrawlRegistry {
 
         let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
         for entry in self.prepared.values() {
-            registry_protected.insert(entry.prepared.crawl_id.clone());
+            registry_protected.insert(entry.crawl_id.clone());
         }
         for entry in self.pending_partition_starts.values() {
             registry_protected.insert(entry.crawl_id.clone());
@@ -1064,7 +1100,9 @@ impl State {
         let guard = self.active_forwarders.lock();
         for slot in &record.map.slots {
             if let Some(handle) = guard.get(&slot.run_id) {
-                handle.cancel();
+                // The following stop or abort supplies the actual stop reason
+                // to any driver still waiting for its coordinator.
+                handle.stop_forwarding();
             }
         }
     }
@@ -3020,10 +3058,15 @@ impl State {
     }
 
     fn sweep_expired_prepared(
-        prepared: &mut BTreeMap<RunId, PreparedEntry>,
+        prepared: &mut BTreeMap<RunId, MemberStart>,
         now: tokio::time::Instant,
     ) {
-        prepared.retain(|_, entry| entry.expires_at > now);
+        prepared.retain(|_, entry| match entry.phase {
+            StartPhase::Prepared(_, deadline)
+            | StartPhase::Waiting(deadline)
+            | StartPhase::Released(deadline) => deadline > now,
+            StartPhase::Opening => true,
+        });
     }
 
     fn sweep_expired_pending_partition_starts(
@@ -3114,15 +3157,51 @@ impl State {
             .is_some_and(|entry| entry.member == local_member)
     }
 
+    // A folder read can race a complete open. Only replace the admitted
+    // ticket observed before that read, never one published in the meantime.
+    fn admitted_ticket(&self, id: &RunId) -> Option<StartTicket> {
+        let registry = self.registry.read();
+        let entry = registry.prepared.get(id)?;
+        match entry.phase {
+            StartPhase::Waiting(_) | StartPhase::Released(_) => entry.admission.clone(),
+            StartPhase::Prepared(..) | StartPhase::Opening => None,
+        }
+    }
+
     fn insert_prepared(
         &self,
         prepared: PreparedPartition,
         admission: Option<StartTicket>,
+        previous: Option<&StartTicket>,
     ) -> Result<(), CallError> {
         let now = self.monotonic_now();
         let expires_at = now + PREPARED_TTL;
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
+        if let Some(existing) = registry.prepared.get(&prepared.run_id) {
+            // Retransmission never changes the seeds or extends the first deadline.
+            if admission.is_some() && existing.admission == admission {
+                return Ok(());
+            }
+            let replaceable = match existing.phase {
+                StartPhase::Opening => false,
+                StartPhase::Prepared(..) => admission.is_none() && existing.admission.is_none(),
+                StartPhase::Waiting(_) | StartPhase::Released(_) => {
+                    previous.is_some() && existing.admission.as_ref() == previous
+                }
+            };
+            if !replaceable {
+                return Err(start_conflict(
+                    prepared.run_id,
+                    "Partition is already prepared",
+                ));
+            }
+        } else if registry.prepared.len() >= MAX_PREPARED_ENTRIES {
+            // Completed decisions must never occupy an active preparation's place.
+            registry
+                .prepared
+                .retain(|_, entry| !matches!(entry.phase, StartPhase::Released(_)));
+        }
         if !registry.prepared.contains_key(&prepared.run_id)
             && registry.prepared.len() >= MAX_PREPARED_ENTRIES
         {
@@ -3139,16 +3218,44 @@ impl State {
         }
         registry.prepared.insert(
             prepared.run_id.clone(),
-            PreparedEntry {
-                prepared,
+            MemberStart {
+                crawl_id: prepared.crawl_id.clone(),
                 admission,
-                expires_at,
+                phase: StartPhase::Prepared(prepared, expires_at),
             },
         );
         Ok(())
     }
 
-    fn take_prepared(&self, run_id: &RunId, token: Option<&str>) -> Option<PreparedEntry> {
+    fn release_start(&self, run_id: &RunId, ticket: &StartTicket) -> bool {
+        let now = self.monotonic_now();
+        let forwarders = self.active_forwarders.lock();
+        let mut registry = self.registry.write();
+        let Some(entry) = registry.prepared.get_mut(run_id) else {
+            return false;
+        };
+        if entry.admission.as_ref() != Some(ticket) {
+            return false;
+        }
+        match entry.phase {
+            StartPhase::Released(deadline) => now < deadline,
+            StartPhase::Waiting(_)
+                if forwarders
+                    .get(run_id)
+                    .is_some_and(|handle| handle.release_start(ticket, now)) =>
+            {
+                entry.phase = StartPhase::Released(now + PREPARED_TTL);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take_prepared(
+        &self,
+        run_id: &RunId,
+        token: Option<&str>,
+    ) -> Option<(PreparedPartition, Option<StartTicket>, OpeningPartition)> {
         if self.registry.read().prepared.is_empty() {
             return None;
         }
@@ -3156,15 +3263,31 @@ impl State {
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
-        let entry = registry.prepared.get(run_id)?;
-        if entry.admission.as_ref().map(|ticket| ticket.token.as_str()) != token {
+        let entry = registry.prepared.get_mut(run_id)?;
+        if entry.admission.as_ref().map(|ticket| ticket.token.as_str()) != token
+            || !matches!(entry.phase, StartPhase::Prepared(..))
+        {
             return None;
         }
+        let StartPhase::Prepared(prepared, _) =
+            std::mem::replace(&mut entry.phase, StartPhase::Opening)
+        else {
+            unreachable!("invariant: the preparation is held under the registry write lock")
+        };
+        let admission = entry.admission.clone();
         registry.pending_partition_starts.remove(run_id);
-        registry.prepared.remove(run_id)
+        Some((
+            prepared,
+            admission,
+            OpeningPartition {
+                registry: Arc::clone(&self.registry),
+                run_id: run_id.clone(),
+                waiting_until: None,
+            },
+        ))
     }
 
-    fn remove_prepared(&self, run_id: &RunId) -> bool {
+    fn remove_prepared(&self, run_id: &RunId, ticket: Option<&StartTicket>) -> bool {
         {
             let registry = self.registry.read();
             if registry.prepared.is_empty() && registry.pending_partition_starts.is_empty() {
@@ -3172,9 +3295,25 @@ impl State {
             }
         }
         let now = self.monotonic_now();
+        let forwarders = self.active_forwarders.lock();
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        match registry.prepared.get(run_id) {
+            Some(entry) if entry.admission.as_ref() != ticket => return false,
+            Some(entry) if matches!(entry.phase, StartPhase::Waiting(_)) => {
+                if !ticket.is_some_and(|ticket| {
+                    forwarders
+                        .get(run_id)
+                        .is_some_and(|handle| handle.cancel_start(ticket))
+                }) {
+                    return false;
+                }
+            }
+            Some(entry) if !matches!(entry.phase, StartPhase::Prepared(..)) => return false,
+            None if ticket.is_some() => return false,
+            _ => {}
+        }
         let removed_prepared = registry.prepared.remove(run_id).is_some();
         let removed_pending = registry.pending_partition_starts.remove(run_id).is_some();
         removed_prepared || removed_pending
@@ -3479,7 +3618,7 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
         if let Some(id_str) = params.run_id.as_deref()
             && let Ok(parsed_id) = RunId::parse(id_str)
         {
-            if let Some(prepared) =
+            if let Some((prepared, ticket, opening)) =
                 crawl_start_state.take_prepared(&parsed_id, marker.as_ref().and_then(Value::as_str))
             {
                 let state = Arc::clone(&crawl_start_state);
@@ -3488,10 +3627,14 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
                     let started = Box::pin(start_prepared_partition(
                         state,
                         prepared,
+                        ticket,
                         params,
                         context.clone(),
                     ))
                     .await?;
+                    if started.started_as != StartedAs::Ended {
+                        opening.admitted(context.engine().clock().now());
+                    }
                     Answered::encode(&context, &started)
                 }));
             }
@@ -3762,7 +3905,22 @@ impl PeerExtensionHandler for PrepareMemberHandler {
                     token,
                 }
             });
-            state.insert_prepared(request.prepared, ticket)?;
+            let id = &request.prepared.run_id;
+            let previous = state.admitted_ticket(id);
+            if let Some(path) = state.live_folder(id).await {
+                if ticket.is_some()
+                    && state
+                        .registry
+                        .read()
+                        .prepared
+                        .get(id)
+                        .is_some_and(|entry| entry.admission == ticket)
+                {
+                    return Ok(answer);
+                }
+                return Err(partition_in_use(id, &path));
+            }
+            state.insert_prepared(request.prepared, ticket, previous.as_ref())?;
             Ok(answer)
         })
     }
@@ -3770,6 +3928,17 @@ impl PeerExtensionHandler for PrepareMemberHandler {
 
 fn start_conflict(run_id: RunId, reason: &'static str) -> CallError {
     CallError::new(&RUN_BUSY, reason, &RunDetails { run_id, path: None })
+}
+
+fn partition_in_use(run_id: &RunId, path: &Path) -> CallError {
+    CallError::new(
+        &RUN_IN_USE,
+        format!("Partition `{run_id}` is already running"),
+        &RunDetails {
+            run_id: run_id.clone(),
+            path: Some(path.display().to_string()),
+        },
+    )
 }
 
 struct ReleaseMemberHandler(Arc<State>);
@@ -3790,8 +3959,7 @@ impl PeerExtensionHandler for ReleaseMemberHandler {
                 epoch,
                 token: request.admission,
             };
-            let handle = state.active_forwarders.lock().get(&request.run_id).cloned();
-            if handle.is_some_and(|handle| handle.release_start(&ticket, state.monotonic_now())) {
+            if state.release_start(&request.run_id, &ticket) {
                 return Ok(json!({"ok": true}));
             }
             Err(start_conflict(
@@ -3805,12 +3973,7 @@ impl PeerExtensionHandler for ReleaseMemberHandler {
 struct UnprepareMemberHandler(Arc<State>);
 
 impl PeerExtensionHandler for UnprepareMemberHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: UnprepareMemberRequest = serde_json::from_value(payload).map_err(|error| {
@@ -3819,7 +3982,12 @@ impl PeerExtensionHandler for UnprepareMemberHandler {
                     format!("invalid `partition.unprepare_member` payload: {error}"),
                 )
             })?;
-            let removed = state.remove_prepared(&req.run_id);
+            let ticket = req.admission.map(|token| StartTicket {
+                sender,
+                epoch,
+                token,
+            });
+            let removed = state.remove_prepared(&req.run_id, ticket.as_ref());
             Ok(json!({ "ok": true, "removed": removed }))
         })
     }
@@ -4013,11 +4181,16 @@ impl PeerExtensionHandler for ReadRecordsHandler {
 /// Starts one prepared Partition Run on the local Group member.
 async fn start_prepared_partition(
     state: Arc<State>,
-    entry: PreparedEntry,
+    prepared: PreparedPartition,
+    admission: Option<StartTicket>,
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
-    let prepared = entry.prepared;
+    // The reservation excludes a second opener until the Engine owns this
+    // Run. Check again in case a writer appeared after preparation.
+    if let Some(path) = state.live_folder(&prepared.run_id).await {
+        return Err(partition_in_use(&prepared.run_id, &path));
+    }
     state.remember_engine(context.engine());
     let resolved_settings = open_run_settings(
         Product::Foxhound,
@@ -4060,7 +4233,7 @@ async fn start_prepared_partition(
             },
             peer,
             &context,
-            ForwarderFor::Start(entry.admission),
+            ForwarderFor::Start(admission),
         )
         .ok_or_else(|| {
             start_conflict(prepared.run_id.clone(), "Partition start already admitted")
@@ -4284,11 +4457,23 @@ async fn register_and_launch_partitioned_crawl(
     let seeds_by_partition = distribute_initial_seeds(params, map, &domain_keys);
     match launch_partitions(peer, crawl_id, map, params, seeds_by_partition, &token).await {
         Ok(started) => Ok(started),
-        Err(error) => {
+        Err(LaunchFailure::Rejected(error)) => {
             if !existed_before {
                 unregister_failed_start(state, peer, &record).await;
             }
             Err(error)
+        }
+        Err(LaunchFailure::Unconfirmed(error)) => {
+            // Stopping the writers cannot undo a request. Keep the route to
+            // their reports, including when the caller supplied no Run ID.
+            let mut answer = error.to_error_object();
+            answer
+                .data
+                .details
+                .entry("run_id")
+                .or_insert_with(|| json!(crawl_id));
+            answer.message = format!("Partitioned crawl `{crawl_id}`: {}", answer.message);
+            Err(CallError::from_wire(answer).non_retryable())
         }
     }
 }
@@ -4564,8 +4749,13 @@ pub(super) fn build_member_start_params(
 }
 
 pub(super) async fn best_effort_unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot) {
+    unprepare_slot(peer, slot, None).await;
+}
+
+async fn unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot, admission: Option<&str>) {
     let payload = serde_json::to_value(UnprepareMemberRequest {
         run_id: slot.run_id.clone(),
+        admission: admission.map(str::to_owned),
     })
     .expect("invariant: UnprepareMemberRequest encodes");
     if let Err(error) = peer
@@ -4594,13 +4784,17 @@ pub(super) async fn best_effort_unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: 
     }
 }
 
-async fn best_effort_unprepare_slots(peer: &Arc<dyn GroupPeer>, slots: &[&PartitionSlot]) {
+async fn best_effort_unprepare_slots(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[&PartitionSlot],
+    admission: Option<&str>,
+) {
     if slots.is_empty() {
         return;
     }
     let pending: Vec<_> = slots
         .iter()
-        .map(|slot| Box::pin(best_effort_unprepare_slot(peer, slot)))
+        .map(|slot| Box::pin(unprepare_slot(peer, slot, admission)))
         .collect();
     let _ = join_all_slots(pending).await;
 }
@@ -4644,10 +4838,16 @@ async fn prepare_partitions(
         Ok(results) => Ok(results),
         Err(error) => {
             let all_slots: Vec<&PartitionSlot> = map.slots.iter().collect();
-            best_effort_unprepare_slots(peer, &all_slots).await;
+            best_effort_unprepare_slots(peer, &all_slots, admission).await;
             Err(error)
         }
     }
+}
+
+#[derive(Debug)]
+enum LaunchFailure {
+    Rejected(CallError),
+    Unconfirmed(CallError),
 }
 
 async fn launch_partitions(
@@ -4657,15 +4857,17 @@ async fn launch_partitions(
     params: &CrawlStartParams,
     seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
     token: &str,
-) -> Result<Vec<StartedPartition>, CallError> {
+) -> Result<Vec<StartedPartition>, LaunchFailure> {
     // Older coordinators omit the offer. Older members ignore it and return
     // their existing marker capability (ADR 0055). No wait for a single slot.
     let admission = (map.slots.len() > 1).then_some(token);
-    let prepare_results =
-        prepare_partitions(peer, crawl_id, map, seeds_by_partition, admission).await?;
-    let mut started = BTreeSet::new();
+    let prepare_results = prepare_partitions(peer, crawl_id, map, seeds_by_partition, admission)
+        .await
+        .map_err(LaunchFailure::Rejected)?;
+    let mut unticketed = BTreeSet::new();
     let mut waiting = Vec::with_capacity(map.slots.len());
     let mut first_error = None;
+    let mut may_have_worked = false;
     // Admit the members which can wait first. Older peers can still race
     // each other, but cannot spend a Limit before a current peer opens.
     for held in [true, false] {
@@ -4697,13 +4899,27 @@ async fn launch_partitions(
             .collect();
         for ((slot, _), result) in members.zip(join_all_slots(pending).await) {
             match result.and_then(|reply| member_started(slot, reply, held)) {
-                Ok(running) => {
-                    if held && running {
-                        waiting.push(slot);
+                Ok(started_as) => {
+                    // An interrupted or finished Partition can already have
+                    // Usage. An older member can work as soon as it starts.
+                    may_have_worked |= !held || started_as != StartedAs::New;
+                    if started_as == StartedAs::Ended {
+                        continue;
                     }
-                    started.insert(slot.partition);
+                    if held {
+                        waiting.push(slot);
+                    } else {
+                        unticketed.insert(slot.partition);
+                    }
                 }
                 Err(error) => {
+                    if !held
+                        && goodfetch_protocol::entries::error_code(error.code()).is_none_or(
+                            |code| !matches!(code.group, ErrorGroup::Refused | ErrorGroup::Program),
+                        )
+                    {
+                        may_have_worked = true;
+                    }
                     first_error.get_or_insert(error);
                 }
             }
@@ -4712,7 +4928,8 @@ async fn launch_partitions(
             break;
         }
     }
-    if first_error.is_none() {
+    if first_error.is_none() && !waiting.is_empty() {
+        may_have_worked = true;
         let releases = waiting
             .into_iter()
             .map(|slot| Box::pin(release_partition(peer, slot, token)))
@@ -4723,8 +4940,12 @@ async fn launch_partitions(
             .find_map(Result::err);
     }
     if let Some(error) = first_error {
-        rollback_partition_starts(peer, &map.slots, &started).await;
-        return Err(error);
+        rollback_partition_starts(peer, &map.slots, &unticketed, admission).await;
+        return Err(if may_have_worked {
+            LaunchFailure::Unconfirmed(error)
+        } else {
+            LaunchFailure::Rejected(error)
+        });
     }
     Ok(map
         .slots
@@ -4737,9 +4958,9 @@ async fn launch_partitions(
         .collect())
 }
 
-fn member_started(slot: &PartitionSlot, reply: Value, held: bool) -> Result<bool, CallError> {
+fn member_started(slot: &PartitionSlot, reply: Value, held: bool) -> Result<StartedAs, CallError> {
     if !held {
-        return Ok(true);
+        return Ok(serde_json::from_value(reply["started_as"].clone()).unwrap_or(StartedAs::New));
     }
     let started: RunStarted = serde_json::from_value(reply).map_err(|error| {
         CallError::protocol(
@@ -4753,7 +4974,7 @@ fn member_started(slot: &PartitionSlot, reply: Value, held: bool) -> Result<bool
             "Partition start returned a different Run ID",
         ));
     }
-    Ok(started.started_as != StartedAs::Ended)
+    Ok(started.started_as)
 }
 
 async fn release_partition(
@@ -4785,11 +5006,15 @@ async fn release_partition(
 async fn rollback_partition_starts(
     peer: &Arc<dyn GroupPeer>,
     slots: &[PartitionSlot],
-    started: &BTreeSet<u32>,
+    unticketed: &BTreeSet<u32>,
+    admission: Option<&str>,
 ) {
+    // Only earlier peers need an abort by Run ID. A ticketed member can
+    // discard its preparation or stop its waiting driver without touching a
+    // released Run or a later start that already owns the same ID.
     let (active, remaining): (Vec<_>, Vec<_>) = slots
         .iter()
-        .partition(|slot| started.contains(&slot.partition));
+        .partition(|slot| unticketed.contains(&slot.partition));
     let aborts = active
         .into_iter()
         .map(|slot| {
@@ -4806,7 +5031,7 @@ async fn rollback_partition_starts(
         })
         .collect();
     let _ = join_all_slots(aborts).await;
-    best_effort_unprepare_slots(peer, &remaining).await;
+    best_effort_unprepare_slots(peer, &remaining, admission).await;
 }
 
 async fn query_slot_forward_status(
@@ -6456,6 +6681,7 @@ mod tests {
                 LeadEpoch::new(1),
                 serde_json::to_value(UnprepareMemberRequest {
                     run_id: run_id.clone(),
+                    admission: None,
                 })
                 .unwrap(),
             )
@@ -6468,7 +6694,11 @@ mod tests {
             .handle(
                 "lead".to_owned(),
                 LeadEpoch::new(1),
-                serde_json::to_value(UnprepareMemberRequest { run_id }).unwrap(),
+                serde_json::to_value(UnprepareMemberRequest {
+                    run_id,
+                    admission: None,
+                })
+                .unwrap(),
             )
             .await
             .unwrap();
@@ -6539,7 +6769,7 @@ mod tests {
             },
             |_, _| Ok(json!({ "ok": true })),
         ));
-        let err_p1 = launch_partitions(
+        let LaunchFailure::Rejected(err_p1) = launch_partitions(
             &peer_p1,
             &crawl_id,
             &map,
@@ -6548,7 +6778,9 @@ mod tests {
             "phase-one",
         )
         .await
-        .expect_err("phase 1 failure must fail launch_partitions");
+        .expect_err("phase 1 failure must fail launch_partitions") else {
+            panic!("a failed preparation cannot have started work");
+        };
         assert_eq!(err_p1.code(), RUN_BUSY.name);
         assert!(err_p1.retryable());
         let p1_unpreps = unprepared_p1.lock().clone();
@@ -7188,6 +7420,7 @@ mod tests {
                         initial_held_domains: vec!["stay.test".to_owned()],
                     },
                     None,
+                    None,
                 )
                 .unwrap();
 
@@ -7630,6 +7863,7 @@ mod tests {
                     initial_held_domains: Vec::new(),
                 },
                 None,
+                None,
             )
             .unwrap();
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
@@ -7648,6 +7882,7 @@ mod tests {
                     initial_seeds: Vec::new(),
                     initial_held_domains: Vec::new(),
                 },
+                None,
                 None,
             )
             .unwrap();
@@ -8386,6 +8621,7 @@ mod tests {
                     LeadEpoch::new(1),
                     serde_json::to_value(UnprepareMemberRequest {
                         run_id: unprep_local.run_id.clone(),
+                        admission: None,
                     })
                     .unwrap(),
                 )
@@ -8743,6 +8979,7 @@ mod tests {
                         ],
                         initial_held_domains: vec!["hold.test".to_owned()],
                     },
+                    None,
                     None,
                 )
                 .unwrap();

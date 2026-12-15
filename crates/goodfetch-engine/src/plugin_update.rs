@@ -8,6 +8,8 @@
 //!   store, lockfile and Operator policy stay untouched.
 //! - Approval covers only the additions and widenings shown. Other rights
 //!   carry forward only if the Operator policy still grants them.
+//! - If the Operator withdraws an exact digest allowance before the policy
+//!   edit, the store and lockfile update stands with no approval recorded.
 //! - A release whose verified signer differs from the previously recorded
 //!   signer is refused with `plugin_signer_changed` until explicitly approved
 //!   (`approve_signer_change: true`).
@@ -92,19 +94,18 @@ async fn update_operation(
         let changes: BTreeSet<_> = approval_statements(&updated.diff)
             .map(|item| item.permission.clone())
             .collect();
-        if changes.is_empty() && provenance.allows_exact_digest(&updated.name, &updated.digest) {
+        let pinned = provenance.allows_exact_digest(&updated.name, &updated.digest);
+        if changes.is_empty() && pinned {
             return Ok(updated);
         }
-        updated.approval = Some(
-            plugin_add::approve_permissions(
-                updated.name.clone(),
-                updated.digest.clone(),
-                target_permissions,
-                plugin_add::ApprovalScope::Update(changes),
-                &context,
-            )
-            .await?,
-        );
+        updated.approval = plugin_add::approve_permissions(
+            updated.name.clone(),
+            updated.digest.clone(),
+            target_permissions,
+            plugin_add::ApprovalScope::Update { changes, pinned },
+            &context,
+        )
+        .await?;
     }
     Ok(updated)
 }

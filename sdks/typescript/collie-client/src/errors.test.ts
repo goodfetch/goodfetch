@@ -314,6 +314,33 @@ describe("errorOfReply", () => {
     });
   });
 
+  const counts = usageSent.by_model["local/qwen3_coder"];
+  test.for([
+    {
+      order: "before",
+      total: { inputTokens: 99, ...usageSent },
+      model: { outputTokens: 99, ...counts },
+    },
+    {
+      order: "after",
+      total: { ...usageSent, inputTokens: 99 },
+      model: { ...counts, outputTokens: 99 },
+    },
+  ])("reads the wire counts when extensions come $order them", ({ total, model }) => {
+    const usage = {
+      ...total,
+      by_model: { ...usageSent.by_model, "local/qwen3_coder": model },
+      provider_data: { inputTokens: 42 },
+    };
+
+    const error = errorOfReply(
+      { ...refusal, data: { ...refusal.data, usage } },
+      collieErrorClasses,
+    );
+
+    expect(error.usage).toEqual({ ...usageRead, provider_data: { inputTokens: 42 } });
+  });
+
   // A code's own details may use a common field's name for something else,
   // such as `response_limit_exceeded`'s byte count or a redirect cap's
   // `{kind, name, count}`: a value without the field's shape stays there.
@@ -545,6 +572,11 @@ describe("errorOfReply", () => {
   // another shape, it stays in the code's details, as sent.
   test.for([
     { flaw: "that holds no counts", value: { kind: "proxy_bytes", amount: 12 } },
+    { flaw: "with only camelCase counts", value: usageRead },
+    {
+      flaw: "with only camelCase counts for a model",
+      value: { ...usageSent, by_model: usageRead.byModel },
+    },
     {
       flaw: "lacking a count",
       value: Object.fromEntries(
@@ -552,7 +584,16 @@ describe("errorOfReply", () => {
       ),
     },
     { flaw: "whose count is no number", value: { ...usageSent, input_tokens: "3600" } },
+    { flaw: "with a negative count", value: { ...usageSent, input_tokens: -1 } },
+    {
+      flaw: "with a fractional count for a model",
+      value: { ...usageSent, by_model: { "local/qwen3_coder": { ...counts, calls: 1.5 } } },
+    },
     { flaw: "whose price is no amount", value: { ...usageSent, price: "free" } },
+    {
+      flaw: "whose price is a fraction of a millionth",
+      value: { ...usageSent, price: { currency: "USD", amount: 0.5 } },
+    },
     { flaw: "whose price lacks its amount", value: { ...usageSent, price: { currency: "USD" } } },
     {
       flaw: "whose price's currency is no text",

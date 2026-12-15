@@ -66,14 +66,18 @@ const COUNT_FIELDS: Readonly<Record<CountField, true>> = {
   reasoningTokens: true,
 };
 
+/** Model calls, tokens and millionths of a currency are all whole counts. */
+function isCount(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
 function isUsageAmount(value: unknown): value is UsageAmount {
   if (!isRecord(value)) {
     return false;
   }
   const { amount, currency } = value;
   return (
-    typeof amount === "number" &&
-    (currency === undefined || currency === null || typeof currency === "string")
+    isCount(amount) && (currency === undefined || currency === null || typeof currency === "string")
   );
 }
 
@@ -83,7 +87,7 @@ function isModelCounts(value: unknown): value is ModelCounts {
   }
   const { price } = value;
   return (
-    Object.keys(COUNT_FIELDS).every((count) => typeof value[count] === "number") &&
+    Object.keys(COUNT_FIELDS).every((count) => isCount(value[count])) &&
     (price === undefined || price === null || isUsageAmount(price))
   );
 }

@@ -131,7 +131,7 @@ pub fn update_retried(
     expected_attempts: u64,
     masks: &Masks,
 ) -> rusqlite::Result<bool> {
-    if !has_table(connection)? {
+    if !has_table(connection, "sink_dead_letters")? {
         return Ok(false);
     }
     let reason = masks.apply(&entry.reason, Scope::Kept);

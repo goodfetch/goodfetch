@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation};
+use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::pinned_download::Digest;
 use goodfetch_engine::plugin_add::{self, ProvenancePolicy};
 use goodfetch_engine::plugin_index::PluginIndexStore;
@@ -24,24 +25,36 @@ use goodfetch_engine::plugin_provenance::AttestationSigner;
 use goodfetch_engine::plugin_runtime::RuntimeCatalog;
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::plugin_update::{self, UpdateOptions};
-use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::settings::{Resolved, SettingsFiles};
 use goodfetch_engine::signed_set::SignedSetSigner;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity, wire};
+use goodfetch_protocol::audit::{AUDIT_EXPORT, AuditExportParams, AuditExported};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{HelloParams, ProductVersion, Surface};
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::PluginKindName;
-use goodfetch_protocol::plugin::add::{AttestationFailureReason, PluginAttestationInvalidDetails};
-use goodfetch_protocol::plugin::approvals::{Origin, Permission};
+use goodfetch_protocol::plugin::add::{
+    AttestationFailureReason, PLUGIN_ADD, PluginAddParams, PluginAdded, PluginApproval,
+    PluginAttestationInvalidDetails,
+};
+use goodfetch_protocol::plugin::approvals::{Approvals, Origin, Permission, stated};
 use goodfetch_protocol::plugin::index::{
     IndexEntry, PluginIndex, ProvenanceAttestation, ProvenanceStatement, SignerIdentity,
 };
 use goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME;
-use goodfetch_test_support::TestEnv;
+use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
+use goodfetch_protocol::plugin::update::{PLUGIN_UPDATE, PluginUpdateParams, PluginUpdated};
+use goodfetch_test_support::{OciRegistryStandIn, TestEnv};
 use hyper::{HeaderMap, StatusCode};
 use jiff::Timestamp;
 use rstest::rstest;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::downloads::StandIn;
-use crate::plugin_install::store;
+use crate::plugin_install::{REPOSITORY, store};
 use crate::plugin_provenance::policy_allowing;
 
 const ATT_KEY_ID: &str = "sigstore-update-key-1";
@@ -282,6 +295,248 @@ fn v3_narrower_manifest() -> Value {
             "grants": ["effects"],
         },
     })
+}
+
+/// Run the person-only RPC through the same handler that edits Operator policy.
+fn cli_call<R: DeserializeOwned>(env: &TestEnv, method: &str, params: &impl Serialize) -> R {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let version = ProductVersion::parse("0.0.0").unwrap();
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default().with(goodfetch_engine::contribution());
+    let engine = Engine::new(identity, &composition).unwrap();
+    let dependencies = Dependencies {
+        home: Home::new(env.home().to_owned()),
+        environment: BTreeMap::new(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        clock: goodfetch_engine::clock::Clock::system(),
+        entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let serve = engine.run_attached(Network::InMemory(network), dependencies);
+    let client = async {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut replies = BufReader::new(reader).lines();
+        let hello = HelloParams {
+            needs: Some(Product::Collie),
+            ..HelloParams::new(Surface::Cli, version)
+        };
+        let mut call = async |id, name: &str, input: Value| {
+            let request = wire::request_line(&RequestId::Number(id), name, &input).unwrap();
+            writer.write_all(&request).await.unwrap();
+            loop {
+                let line = replies.next_line().await.unwrap().unwrap();
+                let mut message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == id {
+                    assert!(message.get("result").is_some(), "{name}: {message}");
+                    break message["result"].take();
+                }
+            }
+        };
+        call(0, "hello", json!(hello)).await;
+        let result = call(1, method, json!(params)).await;
+        writer.shutdown().await.unwrap();
+        serde_json::from_value(result).unwrap()
+    };
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let (served, result) = tokio::join!(serve, client);
+            served.unwrap();
+            result
+        })
+        .await
+        .expect("the attached engine and Client finish")
+    })
+}
+
+/// Two unsigned releases admitted only by their exact Operator policy digests.
+struct DigestUpdate {
+    env: TestEnv,
+    files: SettingsFiles,
+    _registry: OciRegistryStandIn,
+    params: PluginUpdateParams,
+}
+
+impl DigestUpdate {
+    fn new(target: &Value, policy: &str) -> Self {
+        let env = TestEnv::new();
+        let home = Home::new(env.home().to_owned());
+        let files = SettingsFiles::of(&home, &ProductVersion::parse("0.0.0").unwrap());
+        let path = files.operator_policy();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let host = "registry.test";
+        let registry = OciRegistryStandIn::start(&[host]);
+        let ca = env.folder().join("registry-ca.pem");
+        registry.write_authority(&ca);
+        let pin = |manifest: &Value, extra: &str| {
+            let manifest = manifest.to_string();
+            let bundle = [
+                ("goodfetch-plugin.json", manifest.as_bytes(), 0o644),
+                ("kettle", b"#!/bin/sh\nexit 0\n", 0o755),
+            ];
+            let digest = registry.publish_plugin_bundle(REPOSITORY, &bundle);
+            let text = format!(
+                r#"version = "0.1"
+[settings]
+network.resolve."registry.test" = ["127.0.0.1"]
+tls.trusted_cas."registry.test" = ['{}']
+egress.private_ranges = ["registry.test"]
+[settings.plugins.kettle]
+allow = true
+digest = "{digest}"
+{extra}
+"#,
+                ca.display()
+            );
+            std::fs::write(path, text).unwrap();
+            format!("{}/{REPOSITORY}@{digest}", registry.origin(host))
+        };
+        let add = PluginAddParams {
+            reference: pin(&v1_manifest(), ""),
+            project: None,
+            approve: false,
+        };
+        let added: PluginAdded = cli_call(&env, PLUGIN_ADD.name, &add);
+        assert_eq!(added.approval, None);
+        let params = PluginUpdateParams {
+            reference: pin(target, policy),
+            project: None,
+            preview: false,
+            approve: true,
+            approve_signer_change: false,
+        };
+        Self {
+            env,
+            files,
+            _registry: registry,
+            params,
+        }
+    }
+
+    fn entry(&self) -> PluginEntry {
+        let settings = self.files.machine_settings(Product::Collie).unwrap();
+        PluginEntry::read(&settings.value(&PLUGINS)["kettle"]).unwrap()
+    }
+
+    fn update(&self) -> PluginUpdated {
+        cli_call(&self.env, PLUGIN_UPDATE.name, &self.params)
+    }
+
+    fn approvals(&self) -> Vec<Value> {
+        let audit: AuditExported = cli_call(&self.env, AUDIT_EXPORT.name, &AuditExportParams {});
+        audit
+            .entries
+            .into_iter()
+            .filter(|item| item.entry.kind == "plugin_approved")
+            .map(|item| item.entry.details)
+            .collect()
+    }
+}
+
+#[rstest]
+#[case::without_approval(false)]
+#[case::ordinary_cli_confirmation(true)]
+fn digest_update_keeps_unchanged_permissions_withheld(#[case] approve: bool) {
+    let mut target = v1_manifest();
+    target["version"] = json!("2.0.0");
+    let mut update = DigestUpdate::new(&target, "");
+    let policy = update.files.operator_policy();
+    let before = std::fs::read(policy).unwrap();
+    assert!(update.entry().approved.is_empty());
+    update.params.preview = true;
+    update.params.approve = false;
+    let preview = update.update();
+    assert!(!preview.applied && !preview.diff.requires_approval && preview.diff.is_empty());
+    update.params.preview = false;
+    update.params.approve = approve;
+
+    let applied = update.update();
+
+    assert!(applied.applied && applied.diff.is_empty());
+    assert_eq!(applied.signer, None);
+    let locked = read_lockfile_entry(Path::new(&applied.lockfile), "kettle").unwrap();
+    assert_eq!(locked.digest, applied.digest);
+    assert_eq!(locked.signer, None);
+    assert!(update.entry().approved.is_empty(), "{applied:?}");
+    assert_eq!(applied.approval, None);
+    assert_eq!(std::fs::read(policy).unwrap(), before);
+    assert_eq!(update.approvals(), Vec::<Value>::new());
+}
+
+fn mixed_update(policy: &str) -> DigestUpdate {
+    let mut target = v1_manifest();
+    target["version"] = json!("2.0.0");
+    target["permissions"]["domains"] = json!(["*.shop.test", "old.example", "new.example"]);
+    let grants = r#"approved.effects = ["api.shop.test", "old.example"]"#;
+    DigestUpdate::new(&target, &format!("{grants}\n{policy}"))
+}
+
+fn assert_approved_effects(plugin: &PluginEntry, digest: &str) {
+    let domains = ["*.shop.test", "old.example", "new.example"];
+    assert_eq!(plugin.allow, Some(true));
+    assert_eq!(plugin.digest.as_deref(), Some(digest));
+    let expected = Approvals {
+        effects: domains.map(str::to_owned).into(),
+        ..Approvals::default()
+    };
+    assert_eq!(plugin.approved, expected);
+}
+
+#[test]
+fn digest_update_records_only_prior_grants_and_approved_changes() {
+    let update = mixed_update("");
+
+    let applied = update.update();
+
+    assert!(applied.applied && applied.diff.requires_approval);
+    let policy = update.files.operator_policy().display().to_string();
+    assert_eq!(applied.approval, Some(PluginApproval::Written { policy }));
+    assert_approved_effects(&update.entry(), &applied.digest);
+    let effect = |domain: &str| {
+        stated(Permission::Effects {
+            domain: domain.to_owned(),
+        })
+    };
+    assert_eq!(
+        update.approvals(),
+        [json!({
+            "plugin": "kettle",
+            "digest": applied.digest,
+            "permissions": [effect("*.shop.test"), effect("old.example"), effect("new.example")],
+        })]
+    );
+}
+
+#[test]
+fn digest_update_leaves_managed_policy_intact_and_proposes_only_approved_rights() {
+    let update = mixed_update("[managed]");
+    let policy = update.files.operator_policy();
+    let before = std::fs::read(policy).unwrap();
+
+    let applied = update.update();
+
+    let Some(PluginApproval::Managed { entry }) = applied.approval else {
+        panic!("expected a managed policy entry");
+    };
+    let proposed = goodfetch_engine::settings::operator_policy(
+        &format!("version = \"0.1\"\n{entry}"),
+        Product::Collie,
+        &ProductVersion::parse("0.0.0").unwrap(),
+    )
+    .unwrap();
+    let plugin =
+        PluginEntry::read(&proposed.settings.get(PLUGINS.name).unwrap()["kettle"]).unwrap();
+    assert_approved_effects(&plugin, &applied.digest);
+    assert_eq!(std::fs::read(policy).unwrap(), before);
+    assert_eq!(update.approvals(), Vec::<Value>::new());
 }
 
 struct UpdateHarness {

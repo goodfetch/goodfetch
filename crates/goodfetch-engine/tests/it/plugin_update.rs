@@ -297,8 +297,16 @@ fn v3_narrower_manifest() -> Value {
     })
 }
 
-/// Run the person-only RPC through the same handler that edits Operator policy.
 fn cli_call<R: DeserializeOwned>(env: &TestEnv, method: &str, params: &impl Serialize) -> R {
+    goodfetch_test_support::real_time_runtime().block_on(attached_call(env, method, params))
+}
+
+/// Run the person-only RPC through the same handler that edits Operator policy.
+async fn attached_call<R: DeserializeOwned>(
+    env: &TestEnv,
+    method: &str,
+    params: &impl Serialize,
+) -> R {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     let version = ProductVersion::parse("0.0.0").unwrap();
@@ -346,15 +354,13 @@ fn cli_call<R: DeserializeOwned>(env: &TestEnv, method: &str, params: &impl Seri
         writer.shutdown().await.unwrap();
         serde_json::from_value(result).unwrap()
     };
-    goodfetch_test_support::real_time_runtime().block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let (served, result) = tokio::join!(serve, client);
-            served.unwrap();
-            result
-        })
-        .await
-        .expect("the attached engine and Client finish")
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let (served, result) = tokio::join!(serve, client);
+        served.unwrap();
+        result
     })
+    .await
+    .expect("the attached engine and Client finish")
 }
 
 /// Two unsigned releases admitted only by their exact Operator policy digests.
@@ -367,6 +373,10 @@ struct DigestUpdate {
 
 impl DigestUpdate {
     fn new(target: &Value, policy: &str) -> Self {
+        Self::between(&v1_manifest(), target, policy)
+    }
+
+    fn between(installed: &Value, target: &Value, policy: &str) -> Self {
         let env = TestEnv::new();
         let home = Home::new(env.home().to_owned());
         let files = SettingsFiles::of(&home, &ProductVersion::parse("0.0.0").unwrap());
@@ -400,7 +410,7 @@ digest = "{digest}"
             format!("{}/{REPOSITORY}@{digest}", registry.origin(host))
         };
         let add = PluginAddParams {
-            reference: pin(&v1_manifest(), ""),
+            reference: pin(installed, ""),
             project: None,
             approve: false,
         };
@@ -471,6 +481,80 @@ fn digest_update_keeps_unchanged_permissions_withheld(#[case] approve: bool) {
     assert_eq!(update.approvals(), Vec::<Value>::new());
 }
 
+fn domain_update(policy: &str) -> DigestUpdate {
+    let mut installed = v1_manifest();
+    installed["network_level"] = json!("direct");
+    installed["permissions"]["grants"] = json!(["effects", "page_script", "session_credentials"]);
+    installed["permissions"]["domains"] = json!([
+        "api.shop.test",
+        "old.example",
+        "ship.old.example",
+        "api.other.example"
+    ]);
+    let mut target = installed.clone();
+    target["version"] = json!("2.0.0");
+    target["permissions"]["secrets"] = json!(["env:TOKEN", "env:EXTRA"]);
+    let grants = r#"
+approved.effects = ["shop.test", "orders.ship.old.example", "*.other.example"]
+approved.page_script = ["API.SHOP.TEST", "cart.old.example"]
+approved.session_credentials = ["shop.test", "old.example"]
+approved.direct = true"#;
+    DigestUpdate::between(&installed, &target, &format!("{grants}\n{policy}"))
+}
+
+fn approved_domains() -> Approvals {
+    Approvals {
+        effects: ["api.shop.test", "orders.ship.old.example"]
+            .map(str::to_owned)
+            .into(),
+        page_script: ["api.shop.test", "cart.old.example"]
+            .map(str::to_owned)
+            .into(),
+        session_credentials: ["old.example".to_owned()].into(),
+        secrets: ["env:EXTRA".to_owned()].into(),
+        direct: true,
+        ..Approvals::default()
+    }
+}
+
+#[test]
+fn digest_update_preserves_effective_domains_in_policy_and_audit() {
+    let mut update = domain_update("");
+    let extra = stated(Permission::Secret {
+        reference: "env:EXTRA".to_owned(),
+    });
+    update.params.preview = true;
+    update.params.approve = false;
+    let preview = update.update();
+    assert!(!preview.applied && preview.diff.requires_approval);
+    assert_eq!(preview.diff.added, std::slice::from_ref(&extra));
+    assert!(preview.diff.widened.is_empty() && preview.diff.removed.is_empty());
+    update.params.preview = false;
+    update.params.approve = true;
+
+    let applied = update.update();
+
+    assert!(applied.applied);
+    assert_eq!(applied.diff, preview.diff);
+    assert_eq!(update.entry().approved, approved_domains());
+    assert_eq!(
+        update.approvals(),
+        [json!({
+            "plugin": "kettle",
+            "digest": applied.digest,
+            "permissions": [
+                stated(Permission::Effects { domain: "api.shop.test".to_owned() }),
+                stated(Permission::Effects { domain: "orders.ship.old.example".to_owned() }),
+                stated(Permission::PageScript { domain: "api.shop.test".to_owned() }),
+                stated(Permission::PageScript { domain: "cart.old.example".to_owned() }),
+                stated(Permission::SessionCredentials { domain: "old.example".to_owned() }),
+                extra,
+                stated(Permission::Direct),
+            ],
+        })]
+    );
+}
+
 fn mixed_update(policy: &str) -> DigestUpdate {
     let mut target = v1_manifest();
     target["version"] = json!("2.0.0");
@@ -516,6 +600,61 @@ fn digest_update_records_only_prior_grants_and_approved_changes() {
 }
 
 #[test]
+fn digest_update_preserves_an_operator_pin_changed_before_the_approval_write() {
+    let update = mixed_update("");
+    let path = update.files.operator_policy().to_owned();
+    let lockfile = update
+        .files
+        .user_configuration()
+        .with_file_name(LOCKFILE_NAME);
+    let previous = read_lockfile_entry(&lockfile, "kettle").unwrap();
+    let target = update.entry().digest.unwrap();
+    assert_ne!(previous.digest, target);
+    // Another writer holds the settings lock (ADR 0031) while the release
+    // is installed. Restore the original Operator pin before letting go.
+    let lock = std::fs::File::create(path.with_file_name("operator-policy.lock")).unwrap();
+    lock.lock().unwrap();
+    let changed = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(&target, &previous.digest);
+    let writer = move || {
+        let clock = goodfetch_engine::clock::Clock::system();
+        let deadline = clock.now() + std::time::Duration::from_secs(30);
+        while read_lockfile_entry(&lockfile, "kettle").is_none_or(|pin| pin.digest != target) {
+            assert!(clock.now() < deadline, "waiting for the new Plugin pin");
+            std::thread::yield_now();
+        }
+        std::fs::write(path, &changed).unwrap();
+        drop(lock);
+        changed
+    };
+
+    let (changed, applied) = goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let apply = attached_call::<PluginUpdated>(&update.env, PLUGIN_UPDATE.name, &update.params);
+        let result = tokio::join!(biased; owner.blocking(writer), apply);
+        owner.wait().await;
+        result
+    });
+
+    assert!(applied.applied && applied.diff.requires_approval);
+    let pinned = read_lockfile_entry(Path::new(&applied.lockfile), "kettle").unwrap();
+    assert_eq!(pinned.digest, applied.digest);
+    let store = PluginStore::new(Home::new(update.env.home().to_owned()).plugins());
+    assert_eq!(
+        store.installed("kettle").unwrap().digest.as_ref(),
+        Some(&applied.digest)
+    );
+    assert_eq!(update.entry().digest, Some(previous.digest));
+    assert_eq!(
+        std::fs::read_to_string(update.files.operator_policy()).unwrap(),
+        changed
+    );
+    assert_eq!(applied.approval, None);
+    assert_eq!(update.approvals(), Vec::<Value>::new());
+}
+
+#[test]
 fn digest_update_leaves_managed_policy_intact_and_proposes_only_approved_rights() {
     let update = mixed_update("[managed]");
     let policy = update.files.operator_policy();
@@ -526,15 +665,34 @@ fn digest_update_leaves_managed_policy_intact_and_proposes_only_approved_rights(
     let Some(PluginApproval::Managed { entry }) = applied.approval else {
         panic!("expected a managed policy entry");
     };
+    let plugin = proposed_plugin(&entry);
+    assert_approved_effects(&plugin, &applied.digest);
+    assert_eq!(std::fs::read(policy).unwrap(), before);
+    assert_eq!(update.approvals(), Vec::<Value>::new());
+}
+
+fn proposed_plugin(entry: &str) -> PluginEntry {
     let proposed = goodfetch_engine::settings::operator_policy(
         &format!("version = \"0.1\"\n{entry}"),
         Product::Collie,
         &ProductVersion::parse("0.0.0").unwrap(),
     )
     .unwrap();
-    let plugin =
-        PluginEntry::read(&proposed.settings.get(PLUGINS.name).unwrap()["kettle"]).unwrap();
-    assert_approved_effects(&plugin, &applied.digest);
+    PluginEntry::read(&proposed.settings.get(PLUGINS.name).unwrap()["kettle"]).unwrap()
+}
+
+#[test]
+fn digest_update_proposes_only_effective_domains_under_managed_policy() {
+    let update = domain_update("[managed]");
+    let policy = update.files.operator_policy();
+    let before = std::fs::read(policy).unwrap();
+
+    let applied = update.update();
+
+    let Some(PluginApproval::Managed { entry }) = applied.approval else {
+        panic!("expected a managed policy entry");
+    };
+    assert_eq!(proposed_plugin(&entry).approved, approved_domains());
     assert_eq!(std::fs::read(policy).unwrap(), before);
     assert_eq!(update.approvals(), Vec::<Value>::new());
 }

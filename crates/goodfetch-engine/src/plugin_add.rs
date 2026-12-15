@@ -41,6 +41,7 @@ use goodfetch_protocol::plugin::lockfile::LockedPlugin;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_saved_file::{os_code, reason_of};
+use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 
 use crate::browser_cache::{BrowserCache, CacheLocation, VerifyMode};
@@ -56,6 +57,7 @@ use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict, R
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::run::settings_error;
+use crate::secrets;
 use crate::settings::{Opening, Resolved, rewrite};
 use crate::settings_editor::{self, Change, SettingsEditor};
 use crate::tasks::BlockingThreads;
@@ -177,7 +179,7 @@ async fn add_operation(
     )
     .await?;
     if params.approve {
-        added.approval = Some(approve(&added, &context).await?);
+        added.approval = approve(&added, &context).await?;
     }
     Ok(added)
 }
@@ -194,7 +196,10 @@ async fn add_operation(
 /// The settings editor's refusals: `setting_invalid` for a policy that
 /// does not read, and an internal error for a file that cannot be read or
 /// written, or an approval written that the Audit log cannot record.
-async fn approve(added: &PluginAdded, context: &CallContext) -> Result<PluginApproval, CallError> {
+async fn approve(
+    added: &PluginAdded,
+    context: &CallContext,
+) -> Result<Option<PluginApproval>, CallError> {
     approve_permissions(
         added.name.clone(),
         added.digest.clone(),
@@ -209,18 +214,77 @@ async fn approve(added: &PluginAdded, context: &CallContext) -> Result<PluginApp
 /// only the permissions added or widened in the diff (ADR 0033).
 pub(crate) enum ApprovalScope {
     Add,
-    Update(BTreeSet<Permission>),
+    Update {
+        changes: BTreeSet<Permission>,
+        pinned: bool,
+    },
+}
+
+/// Intersect unchanged requests with the current grants. Overlapping domains
+/// can name the same narrower grant, so record it once in declaration order.
+fn approved_update(
+    requested: Vec<StatedPermission>,
+    previous: &Approvals,
+    changes: &BTreeSet<Permission>,
+) -> Vec<StatedPermission> {
+    let mut granted = IndexSet::new();
+    for item in requested {
+        let permission = item.permission;
+        if changes.contains(&permission) || previous.covers(&permission) {
+            granted.insert(permission);
+            continue;
+        }
+        // Only these two permissions use the domain matcher at call time.
+        match permission {
+            Permission::Effects { domain } => {
+                retain_domain(&mut granted, domain, &previous.effects, |domain| {
+                    Permission::Effects { domain }
+                });
+            }
+            Permission::PageScript { domain } => {
+                retain_domain(&mut granted, domain, &previous.page_script, |domain| {
+                    Permission::PageScript { domain }
+                });
+            }
+            _ => {}
+        }
+    }
+    granted.into_iter().map(stated).collect()
+}
+
+fn retain_domain(
+    granted: &mut IndexSet<Permission>,
+    domain: String,
+    previous: &BTreeSet<String>,
+    permission: fn(String) -> Permission,
+) {
+    if previous
+        .iter()
+        .any(|entry| secrets::allowed(&domain, std::slice::from_ref(entry)))
+    {
+        granted.insert(permission(domain));
+    } else {
+        // A grant for a subdomain cannot authorize its parent.
+        granted.extend(
+            previous
+                .iter()
+                .filter(|entry| secrets::allowed(entry, std::slice::from_ref(&domain)))
+                .cloned()
+                .map(permission),
+        );
+    }
 }
 
 /// Writes or proposes the approved subset of the target permissions,
-/// recording that same subset in the Audit log when written.
+/// recording that same subset in the Audit log when written. Returns
+/// `None` if the Operator withdrew the target's exact digest allowance.
 pub(crate) async fn approve_permissions(
     name: String,
     digest: String,
     mut permissions: Vec<StatedPermission>,
     scope: ApprovalScope,
     context: &CallContext,
-) -> Result<PluginApproval, CallError> {
+) -> Result<Option<PluginApproval>, CallError> {
     let path = context.engine().settings().files().operator_policy();
     let policy = path.display().to_string();
     SettingsEditor::of(context)
@@ -239,11 +303,16 @@ pub(crate) async fn approve_permissions(
             // restore a permission revoked while the artifact downloaded.
             let allow = match scope {
                 ApprovalScope::Add => Some(true),
-                ApprovalScope::Update(changes) => {
-                    permissions.retain(|item| {
-                        existing.approved.covers(&item.permission)
-                            || changes.contains(&item.permission)
-                    });
+                ApprovalScope::Update { changes, pinned } => {
+                    if pinned
+                        && (existing.allow != Some(true)
+                            || existing.digest.as_ref() != Some(&digest))
+                    {
+                        // The store and lockfile already changed. Leave the
+                        // Operator's later decision and the Audit log intact.
+                        return Ok(Change::Kept(None));
+                    }
+                    permissions = approved_update(permissions, &existing.approved, &changes);
                     existing.allow
                 }
             };
@@ -266,14 +335,14 @@ pub(crate) async fn approve_permissions(
                 .expect("invariant: a Plugin's entry serializes to JSON");
             if held.managed.is_some() {
                 let key = format!("{}.{name}", PLUGINS.name);
-                return Ok(Change::Kept(PluginApproval::Managed {
+                return Ok(Change::Kept(Some(PluginApproval::Managed {
                     entry: rewrite("", "settings", &key, &entry)?,
-                }));
+                })));
             }
             plugins.insert(name, entry);
             draft.set(layer, "settings", PLUGINS.name, &Value::Object(plugins))?;
             Ok::<_, settings_editor::Refused>(Change::Made {
-                answer: PluginApproval::Written { policy },
+                answer: Some(PluginApproval::Written { policy }),
                 layer,
                 kind: &PLUGIN_APPROVED,
                 details,

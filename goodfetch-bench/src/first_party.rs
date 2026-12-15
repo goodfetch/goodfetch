@@ -36,6 +36,7 @@ use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::formats::USER_CONFIGURATION;
 use goodfetch_protocol::settings::{BROWSERS_PATH_VARIABLE, DEPLOYMENT_PREFIX, HOME_VARIABLE};
 use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
@@ -811,9 +812,25 @@ fn requested_viewport_from_spec(spec: &AdapterTrialSpec) -> ViewportSize {
         .unwrap_or(DEFAULT_RENDERED_VIEWPORT)
 }
 
-fn write_home_browser_sandbox_config(
+/// A warm engine can reuse its temporary home only while both settings agree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrowserHomeSettings {
+    sandbox: bool,
+    cache_verify: BrowserCacheVerifyMode,
+}
+
+impl From<&RenderedIdentityEffectiveSettings> for BrowserHomeSettings {
+    fn from(identity: &RenderedIdentityEffectiveSettings) -> Self {
+        Self {
+            sandbox: identity.security_browser_sandbox,
+            cache_verify: identity.browser_cache_verify,
+        }
+    }
+}
+
+fn write_home_browser_config(
     home_dir: &Path,
-    browser_sandbox: bool,
+    settings: BrowserHomeSettings,
 ) -> Result<(), MicroError> {
     let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
     let home = Home::new(home_dir.to_owned());
@@ -828,20 +845,34 @@ fn write_home_browser_sandbox_config(
             source,
         })?;
     }
-    let toml = goodfetch_engine::settings::set(
-        "",
-        "settings",
-        goodfetch_protocol::security::SECURITY_BROWSER_SANDBOX.name,
-        &Value::Bool(browser_sandbox),
-        &goodfetch_protocol::formats::USER_CONFIGURATION,
-        &version,
-        goodfetch_protocol::security::SECURITY_BROWSER_SANDBOX.arrived_in,
-    )
-    .map_err(|err| {
-        MicroError::InvalidArgument(format!(
-            "writing `security.browser_sandbox={browser_sandbox}` user configuration failed: {err}"
-        ))
-    })?;
+    // As in the settings editor, start a new file with its format version.
+    let mut toml = format!("version = \"{}\"\n", USER_CONFIGURATION.version);
+    for (setting, value) in [
+        (
+            &goodfetch_protocol::security::SECURITY_BROWSER_SANDBOX,
+            Value::Bool(settings.sandbox),
+        ),
+        (
+            &goodfetch_protocol::browser_cache::VERIFY,
+            json!(settings.cache_verify.as_str()),
+        ),
+    ] {
+        toml = goodfetch_engine::settings::set(
+            &toml,
+            "settings",
+            setting.name,
+            &value,
+            &USER_CONFIGURATION,
+            &version,
+            setting.arrived_in,
+        )
+        .map_err(|err| {
+            MicroError::InvalidArgument(format!(
+                "writing `{}={value}` user configuration failed: {err}",
+                setting.name
+            ))
+        })?;
+    }
     std::fs::write(path, toml).map_err(|source| MicroError::Io {
         context: format!("writing Goodfetch user configuration `{}`", path.display()),
         source,
@@ -906,10 +937,6 @@ fn merge_rendered_identity_settings(
             }),
         );
     }
-    root.insert(
-        "browser_cache".to_owned(),
-        json!({ "verify": effective.browser_cache_verify.as_str() }),
-    );
 }
 
 fn configured_rendered_account_from_spec(spec: &AdapterTrialSpec) -> String {
@@ -983,7 +1010,7 @@ pub struct FoxhoundWarmRunner {
 
 struct PersistentLinkedFoxhound {
     browsers_path: Option<PathBuf>,
-    browser_sandbox: Option<bool>,
+    browser_settings: Option<BrowserHomeSettings>,
     _home: TempDir,
     _vfs: CountingVfs,
     work: CountedWork,
@@ -998,7 +1025,7 @@ struct PersistentLinkedFoxhound {
 impl PersistentLinkedFoxhound {
     fn open(
         browsers_path: Option<&Path>,
-        browser_sandbox: Option<bool>,
+        browser_settings: Option<BrowserHomeSettings>,
         label: &str,
     ) -> Result<(Self, f64, Option<f64>), MicroError> {
         let open_start = Instant::now();
@@ -1007,8 +1034,8 @@ impl PersistentLinkedFoxhound {
             context: "creating persistent temp home for warm Foxhound engine".to_owned(),
             source,
         })?;
-        if let Some(sandbox) = browser_sandbox {
-            write_home_browser_sandbox_config(home.path(), sandbox)?;
+        if let Some(settings) = browser_settings {
+            write_home_browser_config(home.path(), settings)?;
         }
         let metrics = Metrics::default();
         let work = metrics.counted_work().clone();
@@ -1054,7 +1081,7 @@ impl PersistentLinkedFoxhound {
         Ok((
             Self {
                 browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_sandbox,
+                browser_settings,
                 _home: home,
                 _vfs: vfs,
                 work,
@@ -1086,7 +1113,7 @@ impl Drop for PersistentLinkedFoxhound {
 struct PersistentAttachedFoxhound {
     bin_path: PathBuf,
     browsers_path: Option<PathBuf>,
-    browser_sandbox: Option<bool>,
+    browser_settings: Option<BrowserHomeSettings>,
     _home: TempDir,
     runtime: tokio::runtime::Runtime,
     child: tokio::process::Child,
@@ -1102,7 +1129,7 @@ impl PersistentAttachedFoxhound {
     fn open(
         bin: &Path,
         browsers_path: Option<&Path>,
-        browser_sandbox: Option<bool>,
+        browser_settings: Option<BrowserHomeSettings>,
         label: &str,
     ) -> Result<(Self, f64, Option<f64>), MicroError> {
         let open_start = Instant::now();
@@ -1110,8 +1137,8 @@ impl PersistentAttachedFoxhound {
             context: "creating persistent temp home for warm attached Foxhound".to_owned(),
             source,
         })?;
-        if let Some(sandbox) = browser_sandbox {
-            write_home_browser_sandbox_config(home.path(), sandbox)?;
+        if let Some(settings) = browser_settings {
+            write_home_browser_config(home.path(), settings)?;
         }
         let runtime = build_foxhound_runtime(label)?;
         let (child, engine_process, lines, writer, next_rpc_id, stderr_tasks) =
@@ -1144,7 +1171,7 @@ impl PersistentAttachedFoxhound {
             Self {
                 bin_path: bin.to_path_buf(),
                 browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_sandbox,
+                browser_settings,
                 _home: home,
                 runtime,
                 child,
@@ -1456,21 +1483,18 @@ impl FoxhoundWarmRunner {
         seed_url: &str,
         started: Instant,
     ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
-        let browser_sandbox = prep
-            .rendered_identity
-            .as_ref()
-            .map(|s| s.security_browser_sandbox);
+        let browser_settings = prep.rendered_identity.as_ref().map(Into::into);
         let needs_reopen = self.attached.as_ref().is_none_or(|a| {
             a.bin_path != bin
                 || a.browsers_path.as_deref() != prep.browsers_path.as_deref()
-                || a.browser_sandbox != browser_sandbox
+                || a.browser_settings != browser_settings
         });
         let (opening_elapsed_ms, opening_cpu_seconds, opened_fresh) = if needs_reopen {
             self.attached = None;
             let (opened, open_ms, open_cpu) = PersistentAttachedFoxhound::open(
                 bin,
                 prep.browsers_path.as_deref(),
-                browser_sandbox,
+                browser_settings,
                 &prep.label,
             )?;
             self.attached = Some(opened);
@@ -1529,19 +1553,16 @@ impl FoxhoundWarmRunner {
         seed_url: &str,
         started: Instant,
     ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
-        let browser_sandbox = prep
-            .rendered_identity
-            .as_ref()
-            .map(|s| s.security_browser_sandbox);
+        let browser_settings = prep.rendered_identity.as_ref().map(Into::into);
         let needs_reopen = self.linked.as_ref().is_none_or(|l| {
             l.browsers_path.as_deref() != prep.browsers_path.as_deref()
-                || l.browser_sandbox != browser_sandbox
+                || l.browser_settings != browser_settings
         });
         let (opening_elapsed_ms, opening_cpu_seconds) = if needs_reopen {
             self.linked = None;
             let (opened, open_ms, open_cpu) = PersistentLinkedFoxhound::open(
                 prep.browsers_path.as_deref(),
-                browser_sandbox,
+                browser_settings,
                 &prep.label,
             )?;
             self.linked = Some(opened);
@@ -1783,7 +1804,7 @@ impl FoxhoundWarmRunner {
             let needs_reopen = self.attached.as_ref().is_none_or(|a| {
                 a.bin_path != bin
                     || a.browsers_path.as_deref() != browsers_path.as_deref()
-                    || a.browser_sandbox.is_some()
+                    || a.browser_settings.is_some()
             });
             if needs_reopen {
                 self.attached = None;
@@ -1814,7 +1835,7 @@ impl FoxhoundWarmRunner {
         } else {
             let needs_reopen = self.linked.as_ref().is_none_or(|l| {
                 l.browsers_path.as_deref() != browsers_path.as_deref()
-                    || l.browser_sandbox.is_some()
+                    || l.browser_settings.is_some()
             });
             if needs_reopen {
                 self.linked = None;
@@ -1966,7 +1987,7 @@ fn run_foxhound_cold_transport(
     started: Instant,
 ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
     if let Some(identity) = &prep.rendered_identity {
-        write_home_browser_sandbox_config(home_dir, identity.security_browser_sandbox)?;
+        write_home_browser_config(home_dir, identity.into())?;
     }
     match (prep.shipped_bin.as_deref(), prep.cfg.transport) {
         (Some(_), _) | (None, EngineTransportMode::Attached) => {
@@ -4805,19 +4826,26 @@ mod tests {
 
     #[test]
     fn foxhound_rendered_settings_and_page_evidence_never_echo_expected_fields() {
-        let spec = rendered_spec_with_mismatched_expectations();
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.extra
+            .insert("browser_cache_verify".to_owned(), json!("every_launch"));
 
         // `merge_rendered_identity_settings` forwards configured `browser.viewport`
         // (default 1280x720 here, NOT `expected_viewport`).
         let mut settings = json!({ "crawl": {} });
-        let _effective =
+        let effective =
             rendered_identity_from_spec(&spec, &mut settings).expect("identity settings");
         assert_eq!(settings["browser"]["viewport"]["width"], json!(1280));
         assert_eq!(settings["browser"]["viewport"]["height"], json!(720));
 
-        // `write_home_browser_sandbox_config` writes valid configuration.toml for `security.browser_sandbox`.
+        // Only the machine's configuration may set Browser cache verification.
+        assert!(settings.pointer("/browser_cache/verify").is_none());
         let tmp = TempDir::new().expect("tempdir");
-        write_home_browser_sandbox_config(tmp.path(), false).expect("write sandbox config");
+        let browser_settings = BrowserHomeSettings {
+            sandbox: false,
+            ..BrowserHomeSettings::from(&effective)
+        };
+        write_home_browser_config(tmp.path(), browser_settings).expect("write browser config");
         let version = ProductVersion::parse("0.0.0").expect("version");
         let cfg_path = goodfetch_engine::settings::SettingsFiles::of(
             &Home::new(tmp.path().to_owned()),
@@ -4826,7 +4854,21 @@ mod tests {
         .user_configuration()
         .to_path_buf();
         let cfg_text = std::fs::read_to_string(&cfg_path).expect("read configuration.toml");
-        assert!(cfg_text.contains("browser_sandbox = false"));
+        let configured = goodfetch_engine::settings::user_configuration(
+            goodfetch_protocol::settings::SettingsLayer::UserConfiguration,
+            &cfg_text,
+            Product::Foxhound,
+            &version,
+        )
+        .expect("Foxhound reads the rendered trial's user configuration");
+        assert_eq!(
+            configured.get("security.browser_sandbox"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            configured.get("browser_cache.verify"),
+            Some(&json!("every_launch"))
+        );
 
         // `sandbox_condition_from_run_report` derives Disabled from `report["weakened"]`.
         let weakened_report = json!({

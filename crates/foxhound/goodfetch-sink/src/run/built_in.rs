@@ -20,7 +20,10 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
 use goodfetch_protocol::egress::EGRESS_NO_PRIVATE_ENDPOINTS;
-use goodfetch_protocol::foxhound::sink::{SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode};
+use goodfetch_protocol::foxhound::sink::{
+    SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode, is_credential_property,
+    is_credential_query_key,
+};
 use goodfetch_protocol::plugin::approvals::{
     NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails, fix as plugin_fix,
 };
@@ -1309,62 +1312,27 @@ fn join_secret_variants(mask: &Mask, placeholder: &str, raw: &str) {
     }
 }
 
-fn is_credential_query_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "token"
-            | "secret"
-            | "key"
-            | "api_key"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "pass"
-            | "pwd"
-            | "access_token"
-            | "auth"
-            | "sig"
-            | "signature"
-            | "sas"
-            | "secret_access_key"
-            | "aws_secret_access_key"
-            | "aws_session_token"
-            | "client_secret"
-            | "credentials"
-            | "service_account_key"
-            | "tlscertificatekeyfilepassword"
-            | "proxypassword"
-    )
-}
-
 fn mask_query_secret(mask: &Mask, placeholder: &str, raw_key: &str, raw_value: &str) {
     if raw_value.is_empty() {
         return;
     }
-    let lower = crate::contract::percent_decode(raw_key).to_ascii_lowercase();
-    if lower == "authmechanismproperties" {
+    let key = crate::contract::percent_decode(raw_key);
+    if key.eq_ignore_ascii_case("authMechanismProperties") {
         for candidate in [
             raw_value.to_owned(),
             crate::contract::percent_decode(raw_value),
         ] {
             for prop in candidate.split(',') {
-                if let Some((prop_key, prop_val)) = prop.split_once(':') {
-                    let prop_lower = prop_key.trim().to_ascii_lowercase();
-                    if prop_lower == "aws_session_token"
-                        || prop_lower.contains("token")
-                        || prop_lower.contains("secret")
-                        || prop_lower.contains("password")
-                        || prop_lower.contains("credential")
-                        || prop_lower.contains("key")
-                    {
-                        join_secret_variants(mask, placeholder, prop_val.trim());
-                    }
+                if let Some((prop_key, prop_val)) = prop.split_once(':')
+                    && is_credential_property(prop_key)
+                {
+                    join_secret_variants(mask, placeholder, prop_val.trim());
                 }
             }
         }
         return;
     }
-    if is_credential_query_key(&lower) {
+    if is_credential_query_key(&key) {
         join_secret_variants(mask, placeholder, raw_value);
     }
 }

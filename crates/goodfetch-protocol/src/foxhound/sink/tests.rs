@@ -1,6 +1,9 @@
 use serde_json::json;
 
-use super::{SINK_SHAPE, SinkSettings, SinkType, WriteMode};
+use super::{
+    GuaranteeClass, SINK_SHAPE, SinkSettings, SinkType, WriteMode, is_credential_property,
+    is_credential_query_key,
+};
 
 /// Covers: setting:sinks
 #[test]
@@ -101,4 +104,44 @@ fn every_example_is_of_the_shape() {
         .collect();
 
     assert_eq!(refused, Vec::<String>::new());
+}
+
+/// The name code writes for a class, in a run file or an error, is the one
+/// the contract serializes.
+///
+/// Covers: `setting:crawl.min_sink_guarantee`
+#[rstest::rstest]
+#[case::fenced(GuaranteeClass::Fenced)]
+#[case::record_fenced(GuaranteeClass::RecordFenced)]
+#[case::keyed(GuaranteeClass::Keyed)]
+#[case::at_least_once(GuaranteeClass::AtLeastOnce)]
+fn a_guarantee_class_names_itself_as_it_is_written_on_the_wire(#[case] class: GuaranteeClass) {
+    assert_eq!(json!(class), json!(class.as_str()));
+}
+
+/// Covers: setting:sinks
+#[rstest::rstest]
+#[case::exact("password", true)]
+#[case::another_case("tlsCertificateKeyFilePassword", true)]
+#[case::only_contains_one("monkey", false)]
+#[case::a_plain_option("retryWrites", false)]
+#[case::empty("", false)]
+fn a_destinations_query_parameter_is_a_credential_by_its_whole_name(
+    #[case] name: &str,
+    #[case] credential: bool,
+) {
+    assert_eq!(is_credential_query_key(name), credential, "{name}");
+}
+
+/// Covers: setting:sinks
+#[rstest::rstest]
+#[case::session_token("AWS_SESSION_TOKEN", true)]
+#[case::blanks_around(" aws_session_token ", true)]
+#[case::a_plain_property("SERVICE_NAME", false)]
+#[case::empty("", false)]
+fn a_mechanism_property_is_a_credential_by_a_word_in_its_name(
+    #[case] name: &str,
+    #[case] credential: bool,
+) {
+    assert_eq!(is_credential_property(name), credential, "{name}");
 }

@@ -36,7 +36,7 @@ pub fn require(
         Ok(proved) => (
             Some(proved),
             None,
-            format!("its probe proved `{}`", wire_name(proved)),
+            format!("its probe proved `{}`", proved.as_str()),
         ),
         Err(cause) => {
             let found = format!("its probe failed: {cause}");
@@ -48,8 +48,8 @@ pub fn require(
         format!(
             "The Sink `{sink}` cannot meet `{}`'s `{}`, so the Run was not started: {found}. Deliver to a destination that proves `{}`, or lower `{}`.",
             named::setting(CRAWL_MIN_SINK_GUARANTEE.name),
-            wire_name(required),
-            wire_name(required),
+            required.as_str(),
+            required.as_str(),
             named::setting(CRAWL_MIN_SINK_GUARANTEE.name),
         ),
         &SinkGuaranteeUnmetDetails {
@@ -68,16 +68,6 @@ fn strength(class: GuaranteeClass) -> u8 {
         GuaranteeClass::Keyed => 1,
         GuaranteeClass::RecordFenced => 2,
         GuaranteeClass::Fenced => 3,
-    }
-}
-
-/// The wire name of `class`.
-fn wire_name(class: GuaranteeClass) -> &'static str {
-    match class {
-        GuaranteeClass::Fenced => "fenced",
-        GuaranteeClass::RecordFenced => "record_fenced",
-        GuaranteeClass::Keyed => "keyed",
-        GuaranteeClass::AtLeastOnce => "at_least_once",
     }
 }
 

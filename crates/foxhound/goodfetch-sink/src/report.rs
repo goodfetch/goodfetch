@@ -12,7 +12,7 @@ use goodfetch_protocol::settings::SettingsExplanation;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::contract::GuaranteeClass;
-use crate::dead_letters;
+use crate::dead_letters::{self, has_table};
 use crate::schedule::PauseReason;
 pub use crate::schedule::{SinkNotification, SinkNotificationEvent};
 
@@ -77,7 +77,7 @@ pub fn ensure_tables(connection: &Connection) -> rusqlite::Result<()> {
 ///
 /// SQLite's, when the write fails.
 pub fn record_state(connection: &Connection, row: &SinkStateRow) -> rusqlite::Result<()> {
-    let class = guarantee_str(row.guarantee_class);
+    let class = row.guarantee_class.as_str();
     let status = status_str(row.status);
     let paused = row.paused_reason.map(PauseReason::as_str);
     let outside = i64::try_from(row.outside_dedup_window).unwrap_or(i64::MAX);
@@ -286,23 +286,6 @@ pub(crate) fn refresh_stored_report(connection: &Connection) -> rusqlite::Result
         .prepare_cached("UPDATE run SET report = ?1 WHERE ended_at IS NOT NULL")?
         .execute([updated])?;
     Ok(())
-}
-
-fn has_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        )?
-        .query_row([table], |row| row.get(0))
-}
-
-const fn guarantee_str(class: GuaranteeClass) -> &'static str {
-    match class {
-        GuaranteeClass::Fenced => "fenced",
-        GuaranteeClass::RecordFenced => "record_fenced",
-        GuaranteeClass::Keyed => "keyed",
-        GuaranteeClass::AtLeastOnce => "at_least_once",
-    }
 }
 
 fn parse_guarantee(text: &str) -> GuaranteeClass {

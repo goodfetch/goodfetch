@@ -1692,3 +1692,336 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         "Scripted engine record must contain $/cancel: {recorded}"
     );
 }
+
+/// An agent using the MCP server reads the same formats (`markdown`, `text`,
+/// `links`, `tables`, `metadata`, `html`) from one `page_formats` tool on the
+/// page it holds, without a second tool (ADR 0011).
+///
+/// Covers: `story:6-13`
+#[test]
+fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
+    use goodfetch_protocol::page::{MainContent, PageFormats};
+    use goodfetch_test_support::{ProvingGround, browser_cache_in_home};
+
+    const SEED: u64 = 613;
+
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+
+    let article_url = proving_ground.url("extraction.test", "/markdown/mixed/article");
+    let nav_only_url = proving_ground.url("extraction.test", "/markdown/none/navigation-only");
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mut command = tokio::process::Command::new(COLLIE);
+        command
+            .env_clear()
+            .envs(env.env_os())
+            .args(["mcp", "--attached"]);
+
+        let transport = TokioChildProcess::new(command).expect("spawn goodfetch-collie mcp");
+        let client = ().serve(transport).await.expect("rmcp initialized");
+
+        // 1. Default `browser` profile exposes `page_formats` as a single read-only tool.
+        let tools = client.list_all_tools().await.expect("list_all_tools");
+        let formats_tool = tools
+            .iter()
+            .find(|tool| tool.name == "page_formats")
+            .expect("browser profile must expose `page_formats`");
+        let annotations = formats_tool
+            .annotations
+            .as_ref()
+            .expect("page_formats must carry tool annotations");
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.open_world_hint, Some(false));
+        let props = formats_tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("page_formats input schema must declare properties");
+        assert!(props.contains_key("page_id"), "{props:?}");
+        assert!(props.contains_key("formats"), "{props:?}");
+
+        let call_ok = |result: rmcp::model::CallToolResult, label: &str| -> Value {
+            assert_ne!(result.is_error, Some(true), "{label} failed: {result:?}");
+            let structured = result
+                .structured_content
+                .clone()
+                .unwrap_or_else(|| panic!("{label} missing structuredContent: {result:?}"));
+            let text_block = result
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .map_or_else(
+                    || panic!("{label} missing text block: {result:?}"),
+                    |text| text.text.as_str(),
+                );
+            let parsed_text: Value = serde_json::from_str(text_block).unwrap_or_else(|err| {
+                panic!("{label} text block is not JSON ({err}): {text_block}")
+            });
+            assert_eq!(
+                parsed_text, structured,
+                "{label} JSON text block must match structuredContent"
+            );
+            structured
+        };
+
+        let obj = |value: Value| -> Map<String, Value> {
+            match value {
+                Value::Object(map) => map,
+                other => panic!("expected JSON object arguments, got {other}"),
+            }
+        };
+
+        // 2. Open and hold a page on the Proving ground's mixed article fixture.
+        let run = call_ok(
+            client
+                .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+                .await
+                .expect("run_start"),
+            "run_start",
+        );
+        let run_id = run["run_id"].as_str().expect("run_id").to_owned();
+
+        let session = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("run_new_session")
+                        .with_arguments(obj(json!({ "run_id": run_id }))),
+                )
+                .await
+                .expect("run_new_session"),
+            "run_new_session",
+        );
+        let session_id = session["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+
+        let page = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("session_new_page")
+                        .with_arguments(obj(json!({ "session_id": session_id }))),
+                )
+                .await
+                .expect("session_new_page"),
+            "session_new_page",
+        );
+        let page_id = page["page_id"].as_str().expect("page_id").to_owned();
+
+        let _ = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("page_goto")
+                        .with_arguments(obj(json!({ "page_id": page_id, "url": article_url }))),
+                )
+                .await
+                .expect("page_goto article"),
+            "page_goto article",
+        );
+
+        // 3. Invoke the single `page_formats` tool on the held page for Markdown
+        //    plus text, links, tables, metadata, and main HTML together.
+        let multi_raw = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("page_formats").with_arguments(obj(json!({
+                        "page_id": page_id,
+                        "formats": {
+                            "markdown": true,
+                            "text": true,
+                            "links": true,
+                            "tables": true,
+                            "metadata": true,
+                            "html": { "kind": "main" }
+                        }
+                    }))),
+                )
+                .await
+                .expect("page_formats multi"),
+            "page_formats multi",
+        );
+        let multi_obj = multi_raw.as_object().expect("PageFormats JSON object");
+        for omitted in ["images", "media", "contacts"] {
+            assert!(
+                !multi_obj.contains_key(omitted),
+                "unrequested format `{omitted}` must be omitted: {multi_raw}"
+            );
+        }
+
+        let multi: PageFormats = serde_json::from_value(multi_raw.clone())
+            .expect("page_formats result must deserialize as PageFormats");
+        assert_eq!(multi.url, article_url);
+        assert_eq!(multi.base_url, article_url);
+        assert_eq!(multi.main_content, Some(MainContent::Found));
+
+        let markdown = multi.markdown.as_deref().expect("markdown format present");
+        assert!(markdown.contains("# Guide"), "markdown: {markdown}");
+        assert!(
+            markdown.contains("[reference](https://example.test/ref)"),
+            "markdown: {markdown}"
+        );
+        assert!(markdown.contains("## Install"), "markdown: {markdown}");
+        assert!(markdown.contains("`setup`"), "markdown: {markdown}");
+        assert!(markdown.contains("./setup --all"), "markdown: {markdown}");
+        assert!(markdown.contains("## Options"), "markdown: {markdown}");
+        assert!(
+            markdown.contains("| Flag | Effect |"),
+            "markdown: {markdown}"
+        );
+        assert!(
+            markdown.contains("| --all | everything |"),
+            "markdown: {markdown}"
+        );
+
+        let text = multi.text.as_deref().expect("text format present");
+        assert!(text.contains("Guide"), "text: {text}");
+        assert!(text.contains("Short intro"), "text: {text}");
+        assert!(text.contains("Download"), "text: {text}");
+        assert!(text.contains("everything"), "text: {text}");
+
+        let links = multi.links.as_ref().expect("links format present");
+        assert!(
+            links.iter().any(
+                |link| link.url.as_deref() == Some("https://example.test/ref")
+                    && link.text == "reference"
+            ),
+            "expected resolved reference link: {links:?}"
+        );
+
+        let tables = multi.tables.as_ref().expect("tables format present");
+        assert_eq!(tables.len(), 1, "tables: {tables:?}");
+        assert_eq!(tables[0].header_rows, vec![vec!["Flag", "Effect"]]);
+        assert_eq!(tables[0].body_rows, vec![vec!["--all", "everything"]]);
+
+        let metadata = multi.metadata.as_ref().expect("metadata format present");
+        assert_eq!(metadata.title.as_deref(), Some("mixed: article"));
+        assert_eq!(metadata.lang.as_deref(), Some("en"));
+
+        let html = multi.html.as_deref().expect("html format present");
+        assert!(html.contains("Guide"), "html: {html}");
+        assert!(html.contains("<table"), "html: {html}");
+
+        assert!(multi.images.is_none());
+        assert!(multi.media.is_none());
+        assert!(multi.contacts.is_none());
+
+        // 4. Ask the same held page for Markdown alone (`content: "full"`),
+        //    proving options work and unrequested formats stay absent.
+        let markdown_only_raw = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("page_formats").with_arguments(obj(json!({
+                        "page_id": page_id,
+                        "formats": {
+                            "markdown": { "content": "full" }
+                        }
+                    }))),
+                )
+                .await
+                .expect("page_formats markdown full"),
+            "page_formats markdown full",
+        );
+        let markdown_only_obj = markdown_only_raw
+            .as_object()
+            .expect("markdown-only JSON object");
+        for omitted in [
+            "main_content",
+            "html",
+            "text",
+            "links",
+            "images",
+            "media",
+            "tables",
+            "metadata",
+            "contacts",
+        ] {
+            assert!(
+                !markdown_only_obj.contains_key(omitted),
+                "unexpected key `{omitted}` in markdown-only response: {markdown_only_raw}"
+            );
+        }
+        let markdown_only: PageFormats =
+            serde_json::from_value(markdown_only_raw).expect("PageFormats");
+        assert!(
+            markdown_only
+                .markdown
+                .as_deref()
+                .is_some_and(|md| md.contains("# Guide") && md.contains("everything")),
+            "full markdown missing expected content: {:?}",
+            markdown_only.markdown
+        );
+
+        // 5. On a page with no main content, `page_formats` still succeeds as a
+        //    value (`main_content: "none"`, empty `markdown` and `text`).
+        let _ = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("page_goto")
+                        .with_arguments(obj(json!({ "page_id": page_id, "url": nav_only_url }))),
+                )
+                .await
+                .expect("page_goto nav-only"),
+            "page_goto nav-only",
+        );
+        let empty_raw = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("page_formats").with_arguments(obj(json!({
+                        "page_id": page_id,
+                        "formats": { "markdown": true, "text": true }
+                    }))),
+                )
+                .await
+                .expect("page_formats nav-only"),
+            "page_formats nav-only",
+        );
+        let empty: PageFormats = serde_json::from_value(empty_raw).expect("PageFormats");
+        assert_eq!(empty.main_content, Some(MainContent::None));
+        assert_eq!(empty.markdown.as_deref(), Some(""));
+        assert_eq!(empty.text.as_deref(), Some(""));
+
+        // 6. Clean teardown of the Run and MCP client.
+        let finished = call_ok(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("run_finish")
+                        .with_arguments(obj(json!({ "run_id": run_id }))),
+                )
+                .await
+                .expect("run_finish"),
+            "run_finish",
+        );
+        assert_eq!(finished["lifecycle"], "finished");
+
+        let _ = client.cancel().await;
+    });
+
+    // Confirm the real Proving ground served both pages.
+    let observations = proving_ground
+        .observations()
+        .expect("proving ground observations");
+    let requests = observations["requests"]
+        .as_array()
+        .expect("requests array in observations");
+    assert!(
+        requests
+            .iter()
+            .any(|req| req["target"].as_str() == Some("/markdown/mixed/article")),
+        "Proving ground must record /markdown/mixed/article request: {observations}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|req| req["target"].as_str() == Some("/markdown/none/navigation-only")),
+        "Proving ground must record /markdown/none/navigation-only request: {observations}"
+    );
+}

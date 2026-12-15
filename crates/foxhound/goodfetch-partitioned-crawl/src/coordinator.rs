@@ -24,8 +24,7 @@ use goodfetch_crawl::CrawlRuntime;
 use goodfetch_crawl::partition::{DomainHandoffSnapshot, PartitionRouter, PartitionStartOptions};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_engine::run::{run_id, run_layer, settings_error};
-use goodfetch_engine::settings::Opening;
+use goodfetch_engine::run::{open_run_settings, run_id};
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
@@ -59,7 +58,7 @@ use goodfetch_protocol::run::{
     RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
-use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
+use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -3478,7 +3477,13 @@ async fn start_prepared_partition(
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
     state.remember_engine(context.engine());
-    let resolved_settings = open_settings_for_check(&params, &context).await?;
+    let resolved_settings = open_run_settings(
+        Product::Foxhound,
+        &params.settings,
+        params.project.clone(),
+        &context,
+    )
+    .await?;
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
     let durability = ForwardDurabilityPolicy::from_resolved(resolved_settings.resolved());
     state.set_domain_keys(prepared.run_id.clone(), Arc::clone(&domain_keys));
@@ -3581,7 +3586,13 @@ async fn start_partitioned_crawl(
     }
     let peer = context.engine().group_peer();
 
-    let resolved = open_settings_for_check(&params, &context).await?;
+    let resolved = open_run_settings(
+        Product::Foxhound,
+        &params.settings,
+        params.project.clone(),
+        &context,
+    )
+    .await?;
     let session_source: Option<SessionSource> = resolved
         .resolved()
         .effective(&SESSION_SOURCE)
@@ -4818,28 +4829,6 @@ fn require_peer(context: &CallContext) -> Result<Arc<dyn GroupPeer>, CallError> 
             "Partitioned crawl operation requires an active Daemon group peer link",
         )
     })
-}
-
-async fn open_settings_for_check(
-    params: &CrawlStartParams,
-    context: &CallContext,
-) -> Result<goodfetch_engine::settings::RunSettings, CallError> {
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Foxhound),
-            project: params.project.clone(),
-            recipe: None,
-            settings: run_layer(&params.settings, context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, context))?;
-    Ok(settings)
 }
 
 fn epoch_millis(now: SystemTime) -> i64 {

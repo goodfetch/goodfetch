@@ -450,6 +450,36 @@ pub fn run_layer(
     beneath_connection(context.connection_settings(), own, engine).map_err(refused)
 }
 
+/// Opens a Run's settings without a Recipe, with the supplied run layer
+/// over the Connection's settings and the Client's project configuration.
+///
+/// # Errors
+///
+/// Returns the setting refusal for the caller's Product and surface.
+pub async fn open_run_settings(
+    product: Product,
+    settings: &Map<String, Value>,
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    context: &CallContext,
+) -> Result<RunSettings, CallError> {
+    let (opened, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(product),
+            project,
+            recipe: None,
+            settings: run_layer(settings, context)?,
+            origin: Some(RunOrigin::Settings),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+    Ok(opened)
+}
+
 /// The failure a command of the executable itself answers with for a
 /// refused setting, outside any Connection: no gateway relays it, so a
 /// setting the engine's Product lacks names the install that carries it.

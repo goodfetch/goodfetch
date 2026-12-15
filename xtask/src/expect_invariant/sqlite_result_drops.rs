@@ -11,8 +11,13 @@
 //! skipping test/bench/example/fuzz/generated/test-only crates, `#[cfg(test)]`
 //! / `#[cfg(all(test, ...))]` items/expressions/arms, and out-of-line test
 //! modules).
+//!
+//! Size: one concern, the `CD-04` / `BUG-04` SQLite and run-state `Result`
+//! drop checker (file-level signal scan, lexical scope and type-alias AST
+//! visitor, macro-body fallback, and shrink-only ratchet all share one
+//! `Checker` state).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -154,7 +159,8 @@ fn check_parsed_file(path: &str, file: &syn::File, findings: &mut Vec<Finding>) 
         uses_rusqlite: signals.uses_rusqlite,
         uses_run_state: signals.uses_run_state,
         aliases: UseAliases::default(),
-        non_rusqlite_vars: Vec::new(),
+        type_aliases: Vec::new(),
+        scopes: Vec::new(),
         in_run_state_closure_depth: 0,
         findings,
     };
@@ -283,8 +289,24 @@ fn scan_file_signals(file: &syn::File) -> FileSignals {
 fn is_run_state_ident(ident: &str) -> bool {
     matches!(
         ident,
-        "RunState" | "EngineRunState" | "CrawlRun" | "run_state" | "RunStateError"
+        "RunState" | "EngineRunState" | "CrawlRun" | "BrowserRun" | "run_state" | "RunStateError"
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VarKind {
+    Unknown,
+    KnownNonRusqlite,
+    Closure,
+    RunState,
+}
+
+enum TypeAliasTarget {
+    Path {
+        segments: Vec<String>,
+        absolute: bool,
+    },
+    Other,
 }
 
 struct Checker<'a> {
@@ -292,7 +314,8 @@ struct Checker<'a> {
     uses_rusqlite: bool,
     uses_run_state: bool,
     aliases: UseAliases,
-    non_rusqlite_vars: Vec<BTreeSet<String>>,
+    type_aliases: Vec<BTreeMap<String, TypeAliasTarget>>,
+    scopes: Vec<BTreeMap<String, VarKind>>,
     in_run_state_closure_depth: usize,
     findings: &'a mut Vec<Finding>,
 }
@@ -303,9 +326,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
             return;
         }
         self.aliases.push_items(&file.items);
-        self.non_rusqlite_vars.push(BTreeSet::new());
+        self.push_type_aliases_items(&file.items);
+        self.scopes.push(BTreeMap::new());
         visit::visit_file(self, file);
-        self.non_rusqlite_vars.pop();
+        self.scopes.pop();
+        self.type_aliases.pop();
         self.aliases.pop();
     }
 
@@ -324,9 +349,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         }
         if let Some((_, items)) = &item.content {
             self.aliases.push_items(items);
-            self.non_rusqlite_vars.push(BTreeSet::new());
+            self.push_type_aliases_items(items);
+            self.scopes.push(BTreeMap::new());
             visit::visit_item_mod(self, item);
-            self.non_rusqlite_vars.pop();
+            self.scopes.pop();
+            self.type_aliases.pop();
             self.aliases.pop();
         }
     }
@@ -348,26 +375,28 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         self.push_fn_param_types(&item.sig);
         visit::visit_item_fn(self, item);
-        self.non_rusqlite_vars.pop();
+        self.scopes.pop();
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         self.push_fn_param_types(&item.sig);
         visit::visit_impl_item_fn(self, item);
-        self.non_rusqlite_vars.pop();
+        self.scopes.pop();
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
         self.push_fn_param_types(&item.sig);
         visit::visit_trait_item_fn(self, item);
-        self.non_rusqlite_vars.pop();
+        self.scopes.pop();
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         self.aliases.push_stmts(&block.stmts);
-        self.non_rusqlite_vars.push(BTreeSet::new());
+        self.push_type_aliases_stmts(&block.stmts);
+        self.scopes.push(BTreeMap::new());
         visit::visit_block(self, block);
-        self.non_rusqlite_vars.pop();
+        self.scopes.pop();
+        self.type_aliases.pop();
         self.aliases.pop();
     }
 
@@ -386,7 +415,6 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         if has_cfg_test(&local.attrs) {
             return;
         }
-        self.record_local_var_kind(local);
         if is_discard_pat(&local.pat)
             && let Some(init) = &local.init
             && init.diverge.is_none()
@@ -394,7 +422,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         {
             self.push_finding(line, description);
         }
+        let kind = self.local_var_kind(local);
         visit::visit_local(self, local);
+        if let Some(scope) = self.scopes.last_mut() {
+            insert_pat_idents(&local.pat, kind, scope);
+        }
     }
 
     fn visit_stmt_macro(&mut self, mac: &'ast syn::StmtMacro) {
@@ -408,7 +440,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         if has_cfg_test(&arm.attrs) {
             return;
         }
+        let mut scope = BTreeMap::new();
+        insert_pat_idents(&arm.pat, VarKind::Unknown, &mut scope);
+        self.scopes.push(scope);
         visit::visit_arm(self, arm);
+        self.scopes.pop();
     }
 
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
@@ -418,11 +454,44 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         visit::visit_expr(self, expr);
     }
 
-    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
-        if expr.else_branch.is_none() {
-            self.check_if_let_discards(&expr.cond);
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        let mut scope = BTreeMap::new();
+        for input in &closure.inputs {
+            let kind = match input {
+                syn::Pat::Type(typed) => self.type_var_kind(&typed.ty),
+                _ => VarKind::Unknown,
+            };
+            insert_pat_idents(input, kind, &mut scope);
         }
-        visit::visit_expr_if(self, expr);
+        self.scopes.push(scope);
+        visit::visit_expr_closure(self, closure);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.scopes.push(BTreeMap::new());
+        self.visit_cond_expr(&expr.cond, expr.else_branch.is_none());
+        self.visit_block(&expr.then_branch);
+        self.scopes.pop();
+        if let Some((_, else_expr)) = &expr.else_branch {
+            self.visit_expr(else_expr);
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        self.scopes.push(BTreeMap::new());
+        self.visit_cond_expr(&expr.cond, false);
+        self.visit_block(&expr.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+        self.visit_expr(&expr.expr);
+        let mut scope = BTreeMap::new();
+        insert_pat_idents(&expr.pat, VarKind::Unknown, &mut scope);
+        self.scopes.push(scope);
+        self.visit_block(&expr.body);
+        self.scopes.pop();
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -473,102 +542,233 @@ impl Checker<'_> {
         ));
     }
 
-    fn push_fn_param_types(&mut self, sig: &syn::Signature) {
-        let mut non_rusqlite = BTreeSet::new();
-        for input in &sig.inputs {
-            if let syn::FnArg::Typed(pat_type) = input
-                && self.type_is_definitely_non_rusqlite(&pat_type.ty)
+    fn push_type_aliases_items(&mut self, items: &[syn::Item]) {
+        let mut aliases = BTreeMap::new();
+        for item in items {
+            if let syn::Item::Type(item_type) = item
+                && !has_cfg_test(&item_type.attrs)
             {
-                collect_pat_idents(&pat_type.pat, &mut non_rusqlite);
+                aliases.insert(
+                    item_type.ident.to_string(),
+                    type_alias_target(&item_type.ty),
+                );
             }
         }
-        self.non_rusqlite_vars.push(non_rusqlite);
+        self.type_aliases.push(aliases);
     }
 
-    fn record_local_var_kind(&mut self, local: &syn::Local) {
-        let mut is_non_rusqlite = matches!(
-            &local.pat,
-            syn::Pat::Type(typed) if self.type_is_definitely_non_rusqlite(&typed.ty)
-        );
-        if !is_non_rusqlite && let Some(init) = &local.init {
-            is_non_rusqlite = self.expr_is_definitely_non_rusqlite(&init.expr);
-        }
-        if is_non_rusqlite && let Some(scope) = self.non_rusqlite_vars.last_mut() {
-            collect_pat_idents(&local.pat, scope);
-        }
-    }
-
-    fn type_is_definitely_non_rusqlite(&self, ty: &syn::Type) -> bool {
-        let mut current = ty;
-        loop {
-            match current {
-                syn::Type::Reference(reference) => current = &reference.elem,
-                syn::Type::Paren(paren) => current = &paren.elem,
-                syn::Type::Group(group) => current = &group.elem,
-                _ => break,
+    fn push_type_aliases_stmts(&mut self, stmts: &[syn::Stmt]) {
+        let mut aliases = BTreeMap::new();
+        for stmt in stmts {
+            if let syn::Stmt::Item(syn::Item::Type(item_type)) = stmt
+                && !has_cfg_test(&item_type.attrs)
+            {
+                aliases.insert(
+                    item_type.ident.to_string(),
+                    type_alias_target(&item_type.ty),
+                );
             }
         }
-        let syn::Type::Path(type_path) = current else {
+        self.type_aliases.push(aliases);
+    }
+
+    fn lookup_type_alias(&self, name: &str) -> Option<&TypeAliasTarget> {
+        self.type_aliases
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+    }
+
+    fn expand_type_alias_segments(
+        &self,
+        mut segments: Vec<String>,
+        mut absolute: bool,
+    ) -> Option<Vec<String>> {
+        for _ in 0..4 {
+            if absolute || segments.len() != 1 {
+                break;
+            }
+            let Some(target) = self.lookup_type_alias(&segments[0]) else {
+                break;
+            };
+            match target {
+                TypeAliasTarget::Path {
+                    segments: next,
+                    absolute: next_abs,
+                } => {
+                    segments = next.clone();
+                    absolute = *next_abs;
+                }
+                TypeAliasTarget::Other => return None,
+            }
+        }
+        Some(segments)
+    }
+
+    fn lookup_var(&self, name: &str) -> VarKind {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+            .unwrap_or(VarKind::Unknown)
+    }
+
+    fn path_var_kind(&self, path: &syn::ExprPath) -> VarKind {
+        if path.qself.is_none()
+            && let Some(ident) = path.path.get_ident()
+        {
+            self.lookup_var(&ident.to_string())
+        } else {
+            VarKind::Unknown
+        }
+    }
+
+    fn push_fn_param_types(&mut self, sig: &syn::Signature) {
+        let mut scope = BTreeMap::new();
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(pat_type) = input {
+                let kind = self.type_var_kind(&pat_type.ty);
+                insert_pat_idents(&pat_type.pat, kind, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    fn local_var_kind(&self, local: &syn::Local) -> VarKind {
+        if let syn::Pat::Type(typed) = &local.pat {
+            let kind = self.type_var_kind(&typed.ty);
+            if matches!(kind, VarKind::KnownNonRusqlite | VarKind::RunState) {
+                return kind;
+            }
+        }
+        local
+            .init
+            .as_ref()
+            .map_or(VarKind::Unknown, |init| self.expr_var_kind(&init.expr))
+    }
+
+    fn type_var_kind(&self, ty: &syn::Type) -> VarKind {
+        let syn::Type::Path(type_path) = peel_type_wrappers(ty) else {
+            return VarKind::Unknown;
+        };
+        let candidates = if let Some(qself) = &type_path.qself {
+            self.aliases
+                .resolve_qself_candidates(Some(qself), &type_path.path)
+        } else {
+            let raw_segments: Vec<String> = type_path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let Some(expanded) = self
+                .expand_type_alias_segments(raw_segments, type_path.path.leading_colon.is_some())
+            else {
+                return VarKind::Unknown;
+            };
+            self.aliases.resolve_candidates(&expanded)
+        };
+        if candidates.is_empty() {
+            return VarKind::Unknown;
+        }
+        if candidates
+            .iter()
+            .all(|segments| segments_are_known_non_rusqlite(segments))
+        {
+            return VarKind::KnownNonRusqlite;
+        }
+        if candidates
+            .iter()
+            .all(|segments| segments_are_run_state(segments))
+        {
+            return VarKind::RunState;
+        }
+        VarKind::Unknown
+    }
+
+    fn call_is_known_non_rusqlite_ctor(&self, call: &syn::ExprCall) -> bool {
+        let syn::Expr::Path(path) = peel_expr_wrappers(&call.func) else {
             return false;
         };
-        let candidates = self
-            .aliases
-            .resolve_qself_candidates(type_path.qself.as_ref(), &type_path.path);
-        if candidates.is_empty() {
+        if let Some(qself) = &path.qself {
+            return self.type_var_kind(&qself.ty) == VarKind::KnownNonRusqlite;
+        }
+        let raw_segments: Vec<String> = path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if raw_segments.len() < 2 {
             return false;
         }
-        candidates
-            .iter()
-            .all(|segments| segments_are_definitely_non_rusqlite_type(segments))
+        let prefix = &raw_segments[..raw_segments.len() - 1];
+        let Some(expanded_prefix) =
+            self.expand_type_alias_segments(prefix.to_vec(), path.path.leading_colon.is_some())
+        else {
+            return false;
+        };
+        let candidates = self.aliases.resolve_candidates(&expanded_prefix);
+        !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|segments| segments_are_known_non_rusqlite(segments))
     }
 
-    fn expr_is_definitely_non_rusqlite(&self, expr: &syn::Expr) -> bool {
-        match unwrap_parens_and_try(expr) {
+    fn expr_var_kind(&self, expr: &syn::Expr) -> VarKind {
+        let inner = peel_expr_wrappers(expr);
+        match inner {
+            syn::Expr::Closure(_) => VarKind::Closure,
+            syn::Expr::Path(path) => self.path_var_kind(path),
             syn::Expr::Call(call) => {
-                if let syn::Expr::Path(path) = unwrap_parens_and_try(&call.func) {
-                    let candidates = self
-                        .aliases
-                        .resolve_qself_candidates(path.qself.as_ref(), &path.path);
-                    if !candidates.is_empty()
-                        && candidates.iter().all(|segments| {
-                            segments.len() >= 2
-                                && segments_are_definitely_non_rusqlite_type(
-                                    &segments[..segments.len() - 1],
-                                )
-                        })
-                    {
-                        return true;
-                    }
+                if self.call_is_known_non_rusqlite_ctor(call) {
+                    VarKind::KnownNonRusqlite
+                } else {
+                    VarKind::Unknown
                 }
-                false
             }
-            syn::Expr::MethodCall(call) => self.receiver_is_known_non_rusqlite(&call.receiver),
-            syn::Expr::Path(path) => self.path_is_known_non_rusqlite(path),
+            syn::Expr::MethodCall(call) => {
+                if self.receiver_is_state_accessor(inner) {
+                    return VarKind::RunState;
+                }
+                let method = call.method.to_string();
+                if is_non_rusqlite_propagating_method(&method)
+                    && self.expr_var_kind(&call.receiver) == VarKind::KnownNonRusqlite
+                {
+                    VarKind::KnownNonRusqlite
+                } else {
+                    VarKind::Unknown
+                }
+            }
+            _ if self.receiver_is_state_accessor(inner) => VarKind::RunState,
+            _ => VarKind::Unknown,
+        }
+    }
+
+    fn receiver_is_state_accessor(&self, expr: &syn::Expr) -> bool {
+        match peel_receiver_wrappers(expr) {
+            syn::Expr::MethodCall(call) => {
+                (call.method == "state" || call.method == "run_state") && call.args.is_empty()
+            }
+            syn::Expr::Field(field) => matches!(
+                &field.member,
+                syn::Member::Named(ident) if ident == "state" || ident == "run_state"
+            ),
+            syn::Expr::Path(path) => self.path_var_kind(path) == VarKind::RunState,
             _ => false,
         }
     }
 
-    fn receiver_is_known_non_rusqlite(&self, expr: &syn::Expr) -> bool {
-        match unwrap_parens_and_try(expr) {
-            syn::Expr::Path(path) => self.path_is_known_non_rusqlite(path),
-            syn::Expr::Reference(reference) => self.receiver_is_known_non_rusqlite(&reference.expr),
+    fn expr_is_closure_arg(&self, expr: &syn::Expr) -> bool {
+        match unwrap_parens_only(expr) {
+            syn::Expr::Closure(_) => true,
+            syn::Expr::Path(path) => self.path_var_kind(path) == VarKind::Closure,
             _ => false,
         }
-    }
-
-    fn path_is_known_non_rusqlite(&self, path: &syn::ExprPath) -> bool {
-        path.qself.is_none()
-            && path.path.get_ident().is_some_and(|ident| {
-                let name = ident.to_string();
-                self.non_rusqlite_vars
-                    .iter()
-                    .rev()
-                    .any(|scope| scope.contains(&name))
-            })
     }
 
     fn expr_is_drop_fn(&self, expr: &syn::Expr) -> bool {
-        let syn::Expr::Path(path) = unwrap_parens_and_try(expr) else {
+        let syn::Expr::Path(path) = peel_expr_wrappers(expr) else {
             return false;
         };
         self.aliases
@@ -580,21 +780,34 @@ impl Checker<'_> {
             })
     }
 
-    fn check_if_let_discards(&mut self, cond: &syn::Expr) {
-        match unwrap_parens_only(cond) {
+    fn visit_cond_expr(&mut self, cond: &syn::Expr, check_if_let_discards: bool) {
+        if has_cfg_test(expr_attributes(cond)) {
+            return;
+        }
+        let inner = unwrap_parens_only(cond);
+        if has_cfg_test(expr_attributes(inner)) {
+            return;
+        }
+        match inner {
             syn::Expr::Let(let_expr) => {
-                if is_ok_discard_pat(&let_expr.pat)
+                if check_if_let_discards
+                    && is_ok_discard_pat(&let_expr.pat)
                     && let Some((line, description)) =
                         self.dropped_persistence_call(&let_expr.expr, false)
                 {
                     self.push_finding(line, description);
                 }
+                let kind = self.expr_var_kind(&let_expr.expr);
+                self.visit_expr(&let_expr.expr);
+                if let Some(scope) = self.scopes.last_mut() {
+                    insert_pat_idents(&let_expr.pat, kind, scope);
+                }
             }
             syn::Expr::Binary(bin) if matches!(bin.op, syn::BinOp::And(_)) => {
-                self.check_if_let_discards(&bin.left);
-                self.check_if_let_discards(&bin.right);
+                self.visit_cond_expr(&bin.left, check_if_let_discards);
+                self.visit_cond_expr(&bin.right, check_if_let_discards);
             }
-            _ => {}
+            _ => self.visit_expr(cond),
         }
     }
 
@@ -603,7 +816,7 @@ impl Checker<'_> {
         if !RUN_STATE_CLOSURE_METHODS.contains(&method.as_str()) {
             return None;
         }
-        let is_state_receiver = receiver_is_state_call(&call.receiver);
+        let is_state_receiver = self.receiver_is_state_accessor(&call.receiver);
         if !is_state_receiver && !self.uses_run_state {
             return None;
         }
@@ -633,7 +846,8 @@ impl Checker<'_> {
         }
 
         if self.rusqlite_active()
-            && !self.receiver_is_known_non_rusqlite(&call.receiver)
+            && self.expr_var_kind(&call.receiver) != VarKind::KnownNonRusqlite
+            && rusqlite_arity_ok(&method, call.args.len())
             && let Some(&matched) = RUSQLITE_WRITE_METHODS
                 .iter()
                 .find(|&&name| name == method.as_str())
@@ -651,7 +865,7 @@ impl Checker<'_> {
         awaited: bool,
         require_awaited: bool,
     ) -> Option<&'static str> {
-        let is_state_receiver = receiver_is_state_call(&call.receiver);
+        let is_state_receiver = self.receiver_is_state_accessor(&call.receiver);
         if RUN_STATE_ONE_ARG_WRITE_METHODS.contains(&method) {
             if call.args.len() != 1 {
                 return None;
@@ -659,8 +873,8 @@ impl Checker<'_> {
             if require_awaited && !awaited {
                 return None;
             }
-            let has_closure = expr_is_closure(&call.args[0]);
-            if is_state_receiver && (has_closure || self.uses_run_state) {
+            let has_closure = self.expr_is_closure_arg(&call.args[0]);
+            if is_state_receiver && (has_closure || (self.uses_run_state && awaited)) {
                 return Some(match method {
                     "write_one_off" => "state().write_one_off",
                     "write_deferred" => "state().write_deferred",
@@ -678,16 +892,16 @@ impl Checker<'_> {
             }
         }
         if RUN_STATE_TWO_ARG_WRITE_METHODS.contains(&method) {
-            if call.args.len() != 2 || !expr_is_closure(&call.args[1]) {
+            if call.args.len() != 2 || !awaited {
                 return None;
             }
             // `ReservedWrite::write_with` / `write_counting` are synchronous
             // fire-and-forget enqueue helpers (e.g. `drop(place.write_with(...))`);
             // only `.await`ed `RunState::write_with` / `write_counting` return a `Result`.
-            if !awaited {
-                return None;
-            }
-            if is_state_receiver || self.uses_run_state {
+            let has_closure = self.expr_is_closure_arg(&call.args[1]);
+            if (is_state_receiver || self.uses_run_state)
+                && (has_closure || (is_state_receiver && self.uses_run_state))
+            {
                 return Some(match method {
                     "write_counting" => "RunState::write_counting",
                     _ => "RunState::write_with",
@@ -700,11 +914,13 @@ impl Checker<'_> {
     fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream) {
         if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
             self.aliases.push_stmts(&stmts);
-            self.non_rusqlite_vars.push(BTreeSet::new());
+            self.push_type_aliases_stmts(&stmts);
+            self.scopes.push(BTreeMap::new());
             for stmt in &stmts {
                 self.visit_stmt(stmt);
             }
-            self.non_rusqlite_vars.pop();
+            self.scopes.pop();
+            self.type_aliases.pop();
             self.aliases.pop();
             return;
         }
@@ -732,34 +948,135 @@ impl Checker<'_> {
     }
 }
 
-fn segments_are_definitely_non_rusqlite_type(segments: &[String]) -> bool {
+fn segments_are_known_non_rusqlite(segments: &[String]) -> bool {
     let slices: Vec<&str> = segments.iter().map(String::as_str).collect();
-    if slices.is_empty() {
-        return false;
-    }
-    if slices.first() == Some(&"rusqlite") {
-        return false;
-    }
-    // Any explicit non-rusqlite crate/module prefix (e.g. `duckdb::Connection`,
-    // `postgres::Transaction`, `mysql::Conn`) is definitively not rusqlite.
-    if slices.len() >= 2 {
+    if matches!(
+        slices.first().copied(),
+        Some(
+            "duckdb"
+                | "postgres"
+                | "tokio_postgres"
+                | "mysql"
+                | "mysql_async"
+                | "sqlx"
+                | "diesel"
+                | "sea_orm"
+                | "libsql"
+                | "turso"
+        )
+    ) {
         return true;
     }
-    // Single-segment type name: only SQLite handle names may refer to rusqlite.
-    !matches!(
-        slices[0],
-        "Connection" | "Transaction" | "Statement" | "CachedStatement" | "Savepoint" | "Self"
+    matches!(
+        slices.as_slice(),
+        ["Command" | "GitRepo"]
+            | ["std" | "tokio" | "async_process", "process", "Command"]
+            | ["git2", "Repository"]
     )
 }
 
-fn collect_pat_idents(pat: &syn::Pat, out: &mut BTreeSet<String>) {
+fn segments_are_run_state(segments: &[String]) -> bool {
+    matches!(
+        segments.last().map(String::as_str),
+        Some("RunState" | "EngineRunState")
+    )
+}
+
+fn is_non_rusqlite_propagating_method(method: &str) -> bool {
+    matches!(
+        method,
+        "transaction"
+            | "transaction_with_behavior"
+            | "unchecked_transaction"
+            | "prepare"
+            | "prepare_cached"
+            | "savepoint"
+            | "savepoint_with_name"
+            | "clone"
+            | "as_ref"
+            | "as_mut"
+    )
+}
+
+fn rusqlite_arity_ok(method: &str, arity: usize) -> bool {
+    match method {
+        "execute" => matches!(arity, 1 | 2),
+        "execute_batch" | "transaction_with_behavior" | "savepoint_with_name" => arity == 1,
+        "commit" | "transaction" | "unchecked_transaction" | "savepoint" => arity == 0,
+        _ => false,
+    }
+}
+
+fn type_alias_target(ty: &syn::Type) -> TypeAliasTarget {
+    let syn::Type::Path(type_path) = peel_type_wrappers(ty) else {
+        return TypeAliasTarget::Other;
+    };
+    if type_path.qself.is_some() {
+        return TypeAliasTarget::Other;
+    }
+    let segments: Vec<String> = type_path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    if segments.is_empty() {
+        return TypeAliasTarget::Other;
+    }
+    TypeAliasTarget::Path {
+        segments,
+        absolute: type_path.path.leading_colon.is_some(),
+    }
+}
+
+fn peel_type_wrappers(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Reference(reference) => ty = &reference.elem,
+            syn::Type::Paren(paren) => ty = &paren.elem,
+            syn::Type::Group(group) => ty = &group.elem,
+            _ => break,
+        }
+    }
+    ty
+}
+
+fn insert_pat_idents(pat: &syn::Pat, kind: VarKind, out: &mut BTreeMap<String, VarKind>) {
     match pat {
         syn::Pat::Ident(ident) => {
-            out.insert(ident.ident.to_string());
+            out.insert(ident.ident.to_string(), kind);
+            if let Some((_, subpat)) = &ident.subpat {
+                insert_pat_idents(subpat, kind, out);
+            }
         }
-        syn::Pat::Type(typed) => collect_pat_idents(&typed.pat, out),
-        syn::Pat::Paren(paren) => collect_pat_idents(&paren.pat, out),
-        syn::Pat::Reference(reference) => collect_pat_idents(&reference.pat, out),
+        syn::Pat::Type(typed) => insert_pat_idents(&typed.pat, kind, out),
+        syn::Pat::Paren(paren) => insert_pat_idents(&paren.pat, kind, out),
+        syn::Pat::Reference(reference) => insert_pat_idents(&reference.pat, kind, out),
+        syn::Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                insert_pat_idents(elem, kind, out);
+            }
+        }
+        syn::Pat::TupleStruct(ts) => {
+            for elem in &ts.elems {
+                insert_pat_idents(elem, kind, out);
+            }
+        }
+        syn::Pat::Struct(pat_struct) => {
+            for field in &pat_struct.fields {
+                insert_pat_idents(&field.pat, kind, out);
+            }
+        }
+        syn::Pat::Slice(slice) => {
+            for elem in &slice.elems {
+                insert_pat_idents(elem, kind, out);
+            }
+        }
+        syn::Pat::Or(or_pat) => {
+            for case in &or_pat.cases {
+                insert_pat_idents(case, kind, out);
+            }
+        }
         _ => {}
     }
 }
@@ -785,11 +1102,20 @@ fn is_ok_discard_pat(pat: &syn::Pat) -> bool {
                 .segments
                 .last()
                 .is_some_and(|segment| segment.ident == "Ok");
-            is_ok && ts.elems.len() == 1 && is_discard_pat(&ts.elems[0])
+            is_ok && ts.elems.len() == 1 && is_ok_inner_discard_pat(&ts.elems[0])
         }
         syn::Pat::Paren(paren) => is_ok_discard_pat(&paren.pat),
         syn::Pat::Reference(reference) => is_ok_discard_pat(&reference.pat),
         _ => false,
+    }
+}
+
+fn is_ok_inner_discard_pat(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Tuple(tuple) if tuple.elems.is_empty() => true,
+        syn::Pat::Paren(paren) => is_ok_inner_discard_pat(&paren.pat),
+        syn::Pat::Reference(reference) => is_ok_inner_discard_pat(&reference.pat),
+        _ => is_discard_pat(pat),
     }
 }
 
@@ -804,12 +1130,27 @@ fn unwrap_parens_only(mut expr: &syn::Expr) -> &syn::Expr {
     expr
 }
 
-fn unwrap_parens_and_try(mut expr: &syn::Expr) -> &syn::Expr {
+fn peel_expr_wrappers(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         match expr {
             syn::Expr::Paren(paren) => expr = &paren.expr,
             syn::Expr::Group(group) => expr = &group.expr,
             syn::Expr::Try(tried) => expr = &tried.expr,
+            syn::Expr::Reference(reference) => expr = &reference.expr,
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn peel_receiver_wrappers(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        match expr {
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            syn::Expr::Group(group) => expr = &group.expr,
+            syn::Expr::Reference(reference) => expr = &reference.expr,
+            syn::Expr::Try(tried) => expr = &tried.expr,
+            syn::Expr::Await(awaited) => expr = &awaited.base,
             _ => break,
         }
     }
@@ -859,14 +1200,6 @@ fn unwrap_discard_expr(mut expr: &syn::Expr) -> (&syn::Expr, bool) {
         }
     }
     (expr, awaited)
-}
-
-fn receiver_is_state_call(expr: &syn::Expr) -> bool {
-    let (inner, _) = unwrap_discard_expr(expr);
-    let syn::Expr::MethodCall(call) = inner else {
-        return false;
-    };
-    call.method == "state" && call.args.is_empty()
 }
 
 fn find_statement_end(trees: &[proc_macro2::TokenTree], start: usize) -> usize {
@@ -1185,6 +1518,196 @@ mod tests {
             findings.is_empty(),
             "unexpected findings: {:?}",
             subjects(&findings)
+        );
+    }
+
+    #[test]
+    fn flags_rusqlite_drops_through_factories_wrappers_aliases_and_shadowing() {
+        let source = r#"
+            use parking_lot::Mutex;
+            use rusqlite::Connection;
+
+            type DbConn = rusqlite::Connection;
+
+            fn via_factory() -> rusqlite::Result<()> {
+                let conn = db::open()?;
+                let _ = conn.execute("DELETE FROM t", []);
+                let conn2 = crate::sqlite_store::open_connection()?;
+                let _ = conn2.execute("DELETE FROM t", []);
+                Ok(())
+            }
+
+            fn via_mutex(db: &Mutex<Connection>) {
+                let conn = db.lock();
+                let _ = conn.execute("DELETE FROM t", []);
+            }
+
+            fn via_store(store: &mut Store) -> rusqlite::Result<()> {
+                let conn = store.conn();
+                let tx = conn.transaction()?;
+                let _ = tx.execute("DELETE FROM t", []);
+                let _ = tx.commit();
+                Ok(())
+            }
+
+            fn via_sqlite_store_file(path: &std::path::Path) -> rusqlite::Result<()> {
+                let file = crate::sqlite_store::File::new(path, None);
+                let conn = file.connect(Access::ReadWrite)?;
+                let tx = conn.transaction()?;
+                let _ = tx.execute("DELETE FROM t", []);
+                let _ = tx.commit();
+                Ok(())
+            }
+
+            fn via_alias(conn: &mut DbConn) {
+                let _ = conn.execute("DELETE FROM t", []);
+            }
+
+            fn via_shadow_let(tx: &GitRepo, conn: &mut Connection) -> rusqlite::Result<()> {
+                let tx = conn.transaction()?;
+                let _ = tx.commit();
+                Ok(())
+            }
+
+            fn via_shadow_if_let(tx: &GitRepo, conn: &mut Connection) {
+                if let Ok(tx) = conn.transaction() {
+                    let _ = tx.commit();
+                }
+                let _ = tx.commit();
+            }
+
+            async fn via_shadow_closure(conn: &duckdb::Connection, run_state: &RunState) -> Result<(), RunStateError> {
+                let _ = conn.execute_batch("ROLLBACK");
+                run_state
+                    .write(|conn| {
+                        let _ = conn.execute("DELETE FROM t", []);
+                        Ok(())
+                    })
+                    .await
+            }
+        "#;
+        let mut findings = Vec::new();
+        check_file("crates/example/src/r2_b1.rs", source, &mut findings).expect("parse");
+        assert_eq!(
+            findings.len(),
+            11,
+            "unexpected findings: {:?}",
+            subjects(&findings)
+        );
+    }
+
+    #[test]
+    fn ignores_known_non_rusqlite_aliases_chains_and_non_rusqlite_arities() {
+        let source = r#"
+            use rusqlite::Connection;
+
+            type DuckAlias = duckdb::Connection;
+
+            fn mixed_non_rusqlite(
+                duck: &mut DuckAlias,
+                cmd: &CustomCmd,
+                state: &CustomState,
+                conn: &mut Connection,
+            ) -> rusqlite::Result<()> {
+                let _ = duck.execute_batch("ROLLBACK");
+                let dtx = duck.transaction()?;
+                let _ = dtx.execute("DELETE FROM t", []);
+                let _ = dtx.commit();
+                let owned = DuckAlias::open_in_memory()?;
+                let _ = owned.execute_batch("VACUUM");
+                let _ = cmd.execute();
+                let _ = state.commit(|s| s.flush());
+                let _ = conn.execute("DELETE FROM t", [])?;
+                Ok(())
+            }
+        "#;
+        let mut findings = Vec::new();
+        check_file("crates/example/src/r2_b1_ok.rs", source, &mut findings).expect("parse");
+        assert!(
+            findings.is_empty(),
+            "unexpected findings: {:?}",
+            subjects(&findings)
+        );
+    }
+
+    #[test]
+    fn flags_state_field_bound_closure_writes_and_unit_ok_discards() {
+        let field_without_import = r#"
+            async fn flush_live(live: &LiveRun) {
+                let _ = live
+                    .state
+                    .write(move |connection| recorder.flush_staged(connection))
+                    .await;
+                let _ = live
+                    .state
+                    .write(|connection| {
+                        let _ = connection.execute("DELETE FROM t", []);
+                        Ok(())
+                    })
+                    .await;
+            }
+        "#;
+        let mut field_findings = Vec::new();
+        check_file(
+            "crates/example/src/run_files_operations.rs",
+            field_without_import,
+            &mut field_findings,
+        )
+        .expect("parse");
+        assert_eq!(
+            field_findings.len(),
+            3,
+            "unexpected findings: {:?}",
+            subjects(&field_findings)
+        );
+
+        let bound_closure = r#"
+            async fn persist_session(open: &Session, run: &BrowserRun) {
+                let update = move |connection: &rusqlite::Connection| {
+                    connection.execute("UPDATE t SET x = 1", []).map(drop)
+                };
+                let _ = open.run.state.write_deferred(update).await;
+                let _ = open.run.state.write(update).await;
+                let _ = run.state.write_with(syncing, update).await;
+                if let Ok(()) = tx.commit() {}
+                if let Ok(()) = tx.commit() {} else {
+                    tracing::warn!("handled");
+                }
+            }
+        "#;
+        let mut bound_findings = Vec::new();
+        check_file(
+            "crates/example/src/sessions.rs",
+            bound_closure,
+            &mut bound_findings,
+        )
+        .expect("parse");
+        assert_eq!(
+            bound_findings.len(),
+            4,
+            "unexpected findings: {:?}",
+            subjects(&bound_findings)
+        );
+
+        let benign_state_fields = r"
+            fn benign_io_and_rwlock(self_lock: &Mask, writer: &Writer, bytes: &[u8], run: &BrowserRun) {
+                let _ = run;
+                let _ = self_lock.0.state.write();
+                let _ = writer.state.write(bytes);
+                let _ = writer.state.write(&bytes);
+            }
+        ";
+        let mut benign_findings = Vec::new();
+        check_file(
+            "crates/example/src/mask.rs",
+            benign_state_fields,
+            &mut benign_findings,
+        )
+        .expect("parse");
+        assert!(
+            benign_findings.is_empty(),
+            "unexpected findings: {:?}",
+            subjects(&benign_findings)
         );
     }
 }

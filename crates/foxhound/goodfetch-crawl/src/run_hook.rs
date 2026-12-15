@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use goodfetch_dataset::Datasets;
@@ -51,18 +50,14 @@ use crate::delivery::{
     AttemptFailure, hook_raised_failure, invalid_hook_change_failure, unexpected_ending_failure,
     validate_before_request_headers,
 };
-use crate::run_handler::{
-    EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, SYNTHETIC_LEASE_EPOCH,
-    StartedEphemeral, build_ephemeral_hand_over, decode_saved_response, handle_ask,
-    open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+use crate::ephemeral::{
+    EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
+    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
+    handle_ask, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "const static monotonic fallback request ID counter is outside loom"
-)]
-static NEXT_HOOK_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static REQUEST_IDS: RequestIds = RequestIds::new("run-hook");
 
 type DocParts = (u16, Vec<(String, String)>, Bytes, Option<ResponseOrigin>);
 
@@ -85,7 +80,7 @@ async fn run_hook(
 ) -> Result<CrawlRunHookResult, CallError> {
     let hook_decl = find_hook(&params)?;
     let label_decl = validate_label(&params, &hook_decl)?;
-    let request_id = resolve_request_id(params.request_id.as_deref())?;
+    let request_id = REQUEST_IDS.resolve(params.request_id.as_deref())?;
     let EphemeralSetup {
         parsed_url,
         settings,
@@ -303,20 +298,6 @@ fn validate_label<'a>(
         ));
     }
     Ok(label_decl)
-}
-
-fn resolve_request_id(request_id: Option<&str>) -> Result<String, CallError> {
-    match request_id {
-        Some("") => Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "`request_id` must not be empty",
-        )),
-        Some(id) => Ok(id.to_owned()),
-        None => Ok(format!(
-            "run-hook-{}",
-            NEXT_HOOK_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-        )),
-    }
 }
 
 fn validate_record_stage(

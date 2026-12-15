@@ -20,9 +20,11 @@
 // The runtimes are the job's set of `ci/runtimes.toml`, named by
 // `GOODFETCH_RUNTIME_SET` (host-tools sets it; `pre-merge` otherwise): the
 // Node that runs Vitest, which cell.sh runs once per Node line, and Bun and
-// Deno from `PATH` when the set holds them. The edge runtimes, `workerd` and
-// Vercel's edge runtime, run the scripts against a Daemon only, once #1421
-// gives them a runner and an installer.
+// Deno from `PATH` when the set holds them (on the primary Node line only
+// when `cell.sh` sets `GOODFETCH_SMOKE_PRIMARY_NODE=0` on secondary Node
+// lines, so each Release cell runs Bun and Deno once). The edge runtimes,
+// `workerd` and Vercel's edge runtime, run the scripts against a Daemon only,
+// once #1421 gives them a runner and an installer.
 import { accessSync, constants, readdirSync, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { parse } from "smol-toml";
@@ -120,17 +122,26 @@ export interface SmokeRuntimeOptions {
   readonly path?: string | undefined;
   /** The runtime matrix; the repository's when absent. */
   readonly matrix?: string | URL | undefined;
+  /**
+   * Whether the set's non-Node runtimes (Bun and Deno) run beside Node;
+   * `true` when absent. Secondary Node lines in a multi-Node Release cell
+   * pass `false` so Bun and Deno run once per cell (ADR 0069).
+   */
+  readonly includeNonNode?: boolean | undefined;
 }
 
 /**
  * The runtimes the smoke scripts run on for `set`: the running Node, then
- * Bun and Deno when the set holds them. `runtime_set_unknown` when the
- * matrix holds no such set, and `runtime_missing` when the set's Bun or Deno
- * is not on the path.
+ * Bun and Deno when the set holds them and `includeNonNode` is not `false`.
+ * `runtime_set_unknown` when the matrix holds no such set, and
+ * `runtime_missing` when the set's Bun or Deno is not on the path.
  */
 export function smokeRuntimes(options: SmokeRuntimeOptions): SmokeRuntime[] {
   const ids = setIds(options.matrix ?? MATRIX, options.set);
   const node: SmokeRuntime = { id: hostRuntime(), command: process.execPath, args: [] };
+  if (options.includeNonNode === false) {
+    return [node];
+  }
   const others = ids.flatMap((id): SmokeRuntime[] => {
     if (id.startsWith("bun-")) {
       return [{ id, command: onPath("bun", options.path, options.set), args: ["run"] }];
@@ -219,6 +230,7 @@ export function smokeTests(options: SmokeTestOptions): void {
   const runtimes = smokeRuntimes({
     set: process.env["GOODFETCH_RUNTIME_SET"] ?? "pre-merge",
     path: process.env["PATH"],
+    includeNonNode: process.env["GOODFETCH_SMOKE_PRIMARY_NODE"] !== "0",
   });
   const product = options.product ?? "collie";
   const local = scripts.filter(({ remoteDaemon }) => remoteDaemon === undefined);

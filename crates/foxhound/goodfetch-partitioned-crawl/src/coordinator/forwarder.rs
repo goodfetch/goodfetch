@@ -805,6 +805,12 @@ struct OutboxDb {
     path: PathBuf,
     sync_writes: bool,
     conn: Option<Connection>,
+    /// Only this worker skips rows accepted before a failed delete. Its
+    /// successor starts at zero and offers every durable row again.
+    first_eligible_seq: u64,
+    /// A failed delete with work outstanding ends the drain. Keep just that
+    /// final admission, which can straddle pending rows, for settlement.
+    accepted_at_stop: Vec<u64>,
 }
 
 impl OutboxDb {
@@ -813,6 +819,8 @@ impl OutboxDb {
             path,
             sync_writes,
             conn: None,
+            first_eligible_seq: 0,
+            accepted_at_stop: Vec::new(),
         }
     }
 
@@ -915,17 +923,35 @@ impl OutboxDb {
             .map_err(|e| format!("commit forward outbox delete: {e}"))
     }
 
+    fn forget_accepted(
+        &mut self,
+        mut seqs: Vec<u64>,
+        next_if_drained: Option<u64>,
+    ) -> Result<(), DeleteFailure> {
+        let Err(error) = self.delete_seqs(&seqs) else {
+            return Ok(());
+        };
+        let links = seqs.len();
+        tracing::warn!(%error, links, "accepted forwarded links stay in the outbox");
+        if let Some(next_seq) = next_if_drained {
+            self.first_eligible_seq = next_seq;
+            return Ok(());
+        }
+        seqs.sort_unstable();
+        self.accepted_at_stop = seqs;
+        let detail =
+            format!("failed deleting {links} accepted forwarded link(s) from outbox: {error}");
+        Err(DeleteFailure { detail })
+    }
+
     fn read_unloaded(
         &mut self,
         loaded_seqs: &BTreeSet<u64>,
         limit: usize,
     ) -> Result<Vec<(u64, ForwardedLink)>, String> {
         self.ensure_open()?;
-        let Some(conn) = self.conn.as_ref() else {
-            return Ok(Vec::new());
-        };
         let mut out = Vec::with_capacity(limit);
-        for_each_row(conn, |seq, json| {
+        self.for_each_pending(|seq, json| {
             if loaded_seqs.contains(&seq) {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -939,21 +965,13 @@ impl OutboxDb {
         Ok(out)
     }
 
-    /// Domain keys of the rows still to deliver. `accepted` names rows a
-    /// failed delete kept although a live owner holds their links.
+    /// Domain keys of the rows still to deliver.
     fn scan_domains(
         &self,
         target_filter: Option<(u32, &PartitionMap)>,
-        accepted: &BTreeSet<u64>,
     ) -> Result<BTreeSet<String>, String> {
         let mut domains = BTreeSet::new();
-        let Some(conn) = self.conn.as_ref() else {
-            return Ok(domains);
-        };
-        for_each_row(conn, |seq, json| {
-            if accepted.contains(&seq) {
-                return Ok(ControlFlow::Continue(()));
-            }
+        self.for_each_pending(|seq, json| {
             let link = decode_row(seq, json)?;
             if target_filter
                 .is_none_or(|(target, map)| map.owner_of(&link.domain_key).partition == target)
@@ -964,29 +982,41 @@ impl OutboxDb {
         })?;
         Ok(domains)
     }
-}
 
-/// Visits each stored link in seq order until `visit` breaks.
-fn for_each_row(
-    conn: &Connection,
-    mut visit: impl FnMut(u64, &str) -> Result<ControlFlow<()>, String>,
-) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
-        .map_err(|e| format!("prepare forward outbox scan: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("query forward outbox scan: {e}"))?;
-    for row in rows {
-        let (seq, json) = row.map_err(|e| format!("read forward outbox row: {e}"))?;
-        let seq = u64::try_from(seq).map_err(|_| format!("invalid negative outbox seq `{seq}`"))?;
-        if visit(seq, &json)?.is_break() {
-            break;
+    fn for_each_pending(
+        &self,
+        mut visit: impl FnMut(u64, &str) -> Result<ControlFlow<()>, String>,
+    ) -> Result<(), String> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(());
+        };
+        // Two primary-key ranges expose corrupt negative keys without
+        // walking the accepted prefix on every refill or domain scan.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, link_json FROM pending_forwards WHERE seq < 0
+                 UNION ALL
+                 SELECT seq, link_json FROM pending_forwards WHERE seq >= ?1
+                 ORDER BY seq",
+            )
+            .map_err(|e| format!("prepare forward outbox scan: {e}"))?;
+        let first = i64::try_from(self.first_eligible_seq)
+            .map_err(|_| "forward outbox sequence exceeds SQLite integer range".to_owned())?;
+        let rows = stmt
+            .query_map([first], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("query forward outbox scan: {e}"))?;
+        for row in rows {
+            let (seq, json) = row.map_err(|e| format!("read forward outbox row: {e}"))?;
+            let seq =
+                u64::try_from(seq).map_err(|_| format!("invalid negative outbox seq `{seq}`"))?;
+            if self.accepted_at_stop.binary_search(&seq).is_err() && visit(seq, &json)?.is_break() {
+                break;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn decode_row(seq: u64, json: &str) -> Result<ForwardedLink, String> {
@@ -1025,13 +1055,14 @@ impl OutboxStore {
             .await
     }
 
-    async fn delete_seqs(&self, seqs: Vec<u64>) -> Result<(), String> {
-        if seqs.is_empty() {
-            return Ok(());
-        }
+    async fn forget_accepted(
+        &self,
+        seqs: Vec<u64>,
+        next_if_drained: Option<u64>,
+    ) -> Result<(), DeleteFailure> {
         let db = Arc::clone(&self.db);
         self.blocking
-            .run(move || db.lock().delete_seqs(&seqs))
+            .run(move || db.lock().forget_accepted(seqs, next_if_drained))
             .await
     }
 
@@ -1049,13 +1080,12 @@ impl OutboxStore {
     async fn scan_domains(
         &self,
         target_filter: Option<(u32, PartitionMap)>,
-        accepted: BTreeSet<u64>,
     ) -> Result<BTreeSet<String>, String> {
         let db = Arc::clone(&self.db);
         self.blocking
             .run(move || {
                 let filter = target_filter.as_ref().map(|(target, map)| (*target, map));
-                db.lock().scan_domains(filter, &accepted)
+                db.lock().scan_domains(filter)
             })
             .await
     }
@@ -1104,11 +1134,6 @@ pub(super) struct ForwardOutbox {
     spilled_count: usize,
     /// Domain keys currently represented in in-memory windows per target.
     in_memory_domains: BTreeMap<u64, String>,
-    /// Seqs of accepted links whose rows a failed delete kept in SQLite.
-    /// This worker neither offers nor counts them again. The set lives in
-    /// memory, so a successor counts those rows as pending until it has
-    /// offered them once more.
-    accepted_rows_kept: BTreeSet<u64>,
 }
 
 impl ForwardOutbox {
@@ -1134,7 +1159,6 @@ impl ForwardOutbox {
             unpersisted_loaded: BTreeSet::new(),
             spilled_count: 0,
             in_memory_domains: BTreeMap::new(),
-            accepted_rows_kept: BTreeSet::new(),
         }
     }
 
@@ -1182,18 +1206,11 @@ impl ForwardOutbox {
         let Some(store) = self.store.as_ref() else {
             return Ok(());
         };
-        let Err(error) = store.delete_seqs(seqs.clone()).await else {
-            return Ok(());
-        };
-        let links = seqs.len();
-        tracing::warn!(%error, links, "accepted forwarded links stay in the outbox");
-        self.accepted_rows_kept.extend(seqs);
-        if !self.has_unacked() {
-            return Ok(());
-        }
-        let detail =
-            format!("failed deleting {links} accepted forwarded link(s) from outbox: {error}");
-        Err(DeleteFailure { detail })
+        // Loaded sequences include local admissions outside the target windows.
+        let drained = self.loaded_seqs.is_empty() && !self.has_spilled();
+        store
+            .forget_accepted(seqs, drained.then_some(self.next_seq))
+            .await
     }
 
     /// Persists any unpersisted `overflow` items to SQLite (even under
@@ -1362,9 +1379,8 @@ impl ForwardOutbox {
         } else {
             MAX_BATCH_LINKS * 4
         };
-        let skipped = self.loaded_seqs.union(&self.accepted_rows_kept);
         let rows = store
-            .read_unloaded(skipped.copied().collect(), limit)
+            .read_unloaded(self.loaded_seqs.clone(), limit)
             .await
             .map_err(|error| SpillFailure {
                 reason: ForwardingIncompleteReason::OutboxSpillFailed,
@@ -1582,12 +1598,7 @@ impl ForwardOutbox {
         if self.spilled_count > 0
             && let Some(store) = self.store.as_ref()
         {
-            let accepted = self.accepted_rows_kept.clone();
-            domains.extend(
-                store
-                    .scan_domains(Some((target, map.clone())), accepted)
-                    .await?,
-            );
+            domains.extend(store.scan_domains(Some((target, map.clone()))).await?);
         }
         Ok(domains.into_iter().collect())
     }
@@ -1602,8 +1613,7 @@ impl ForwardOutbox {
         if self.spilled_count > 0
             && let Some(store) = self.store.as_ref()
         {
-            let accepted = self.accepted_rows_kept.clone();
-            domains.extend(store.scan_domains(None, accepted).await?);
+            domains.extend(store.scan_domains(None).await?);
         }
         Ok(())
     }
@@ -4249,6 +4259,161 @@ mod tests {
         assert_eq!(handle.terminal_error(), None);
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
         fixture.store_owner.stop().await;
+    }
+
+    async fn refuse_second_delete_in_each_window(env: &TestEnv, owner: &TaskStarter) {
+        edit_outbox(
+            env,
+            owner,
+            "DROP TRIGGER IF EXISTS refuse_delete;
+             CREATE TRIGGER refuse_delete BEFORE DELETE ON pending_forwards
+             WHEN OLD.seq % 64 = 2 BEGIN SELECT RAISE(ABORT, 'delete refused'); END;",
+        )
+        .await;
+    }
+
+    // Neither a refill nor a domain scan should fetch an accepted row.
+    // Prefix it with an invalid UTF-8 byte so a TEXT read would fail.
+    async fn make_first_row_unreadable(env: &TestEnv, owner: &TaskStarter) {
+        edit_outbox(
+            env,
+            owner,
+            "UPDATE pending_forwards SET link_json = CAST(x'ff' AS TEXT) || link_json WHERE seq = 1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_deletes_leave_accepted_rows_unread_until_replacement() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let first = forwarded_items(64, "beta.test", 1);
+        let exited =
+            durable_links_with_refused_delete(env.folder(), &owner, fixture.prepared, first).await;
+        refuse_second_delete_in_each_window(&env, &owner).await;
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let peer = deduplicating_owner(
+            "part-0",
+            Arc::clone(&exchanges),
+            Arc::clone(&fixture.reports),
+        );
+        let worker = prepare_successor(&env, &owner, &fixture.state, &peer);
+        let handle = Arc::clone(worker.handle());
+        let router = Arc::clone(worker.router());
+        worker.spawn(Some(exited));
+        let mut pages = forwarded_items(960, "gamma.test", 1).into_iter();
+        for _ in 1..16 {
+            while handle.pending_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+            router.forward(pages.by_ref().take(64).collect());
+        }
+        while handle.pending_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*exchanges.lock(), [(64, 64); 16]);
+        assert_eq!(recoverable_links(&env, &owner).await, 1024);
+
+        make_first_row_unreadable(&env, &owner).await;
+        let mut links = forwarded_items(64, "delta.test", 1);
+        links.extend(forwarded_items(1, "zeta.test", 1));
+        router.forward(links);
+        drop(router);
+        owner.wait().await;
+
+        assert_eq!(*exchanges.lock(), [(64, 64); 17]);
+        let reason = ForwardingIncompleteReason::OutboxSpillFailed;
+        assert_single_report(&fixture.reports, reason, 1, &["zeta.test"]);
+        edit_outbox(
+            &env,
+            &owner,
+            "DROP TRIGGER refuse_delete;
+             UPDATE pending_forwards SET link_json = CAST(substr(CAST(link_json AS BLOB), 2) AS TEXT)
+             WHERE seq = 1",
+        )
+        .await;
+        let exited = handle.cancel_for_replacement();
+        let successor = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
+        assert_eq!(successor.terminal_error(), None);
+        let replay = exchanges.lock().split_off(17);
+        assert_eq!(replay[..17], [(64, 0); 17]);
+        assert_eq!(replay[17..], [(1, 1)]);
+        assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
+        fixture.store_owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn failed_local_delete_keeps_the_spilled_links_between_admissions() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let mut map = (**stopping_target(&env).map.read()).clone();
+        map.domain_overrides.insert("local.test".to_owned(), 0);
+        map.domain_overrides.insert("gamma.test".to_owned(), 1);
+        let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
+        let mut outbox = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
+        let mut local = forwarded_items(129, "local.test", 0).into_iter();
+        let first = outbox
+            .enqueue(local.by_ref().take(64).collect(), &map, 0)
+            .await
+            .unwrap();
+        refuse_second_delete_in_each_window(&env, &owner).await;
+        let admitted: Vec<_> = first.into_iter().map(|(seq, _)| seq).collect();
+        outbox.mark_local_admitted(&admitted).await.unwrap();
+        make_first_row_unreadable(&env, &owner).await;
+
+        // A single local admission can combine more than one batch. The two
+        // remote links remain spilled on opposite sides of the second batch.
+        let mut batch = local.by_ref().take(2).collect::<Vec<_>>();
+        batch.extend(forwarded_items(1, "beta.test", 1));
+        let mut pending = outbox.enqueue(batch, &map, 0).await.unwrap();
+        let mut batch = local.collect::<Vec<_>>();
+        batch.extend(forwarded_items(1, "gamma.test", 1));
+        pending.extend(outbox.enqueue(batch, &map, 0).await.unwrap());
+        let admitted: Vec<_> = pending.into_iter().map(|(seq, _)| seq).collect();
+        assert_eq!(admitted.len(), 65);
+
+        outbox.mark_local_admitted(&admitted).await.unwrap_err();
+
+        assert_eq!(outbox.total_unacked_count(), 2);
+        assert_eq!(
+            outbox.domains_for_target(1, &map).await.unwrap(),
+            ["beta.test", "gamma.test"]
+        );
+        let mut domains = BTreeSet::new();
+        outbox.collect_unacked_domains(&mut domains).await.unwrap();
+        assert_eq!(
+            domains.into_iter().collect::<Vec<_>>(),
+            ["beta.test", "gamma.test"]
+        );
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_negative_sequence_invalidates_the_spill_even_with_readable_links_after_it() {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let map = Arc::clone(&stopping_target(&env).map.read());
+        let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
+        let mut outbox = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
+        let remote = forwarded_items(2, "beta.test", 1);
+        assert_eq!(outbox.enqueue(remote, &map, 0).await.unwrap(), []);
+        edit_outbox(
+            &env,
+            &owner,
+            "UPDATE pending_forwards SET seq = -1 WHERE seq = 1",
+        )
+        .await;
+
+        let failure = outbox.refill_from_spill(&map, 0).await.unwrap_err();
+
+        assert_eq!(
+            failure.reason,
+            ForwardingIncompleteReason::OutboxSpillFailed
+        );
+        assert!(outbox.domains_for_target(1, &map).await.is_err());
+        assert_eq!(outbox.total_unacked_count(), 2);
+        owner.stop().await;
     }
 
     #[tokio::test]

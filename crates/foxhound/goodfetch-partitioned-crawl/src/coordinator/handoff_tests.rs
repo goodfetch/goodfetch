@@ -1556,6 +1556,18 @@ async fn report_failure(
         .await
 }
 
+pub(super) async fn refuse_forwarding_commit(store: &UserStore) {
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
+                 BEGIN SELECT RAISE(ABORT, 'report refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_retry() {
     use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
@@ -1586,15 +1598,7 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
         domains_truncated: false,
         reason: ForwardingIncompleteReason::NoLiveOwner,
     };
-    store
-        .write(|db| {
-            db.execute_batch(
-                "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
-                 BEGIN SELECT RAISE(ABORT, 'report refused'); END;",
-            )
-        })
-        .await
-        .unwrap();
+    refuse_forwarding_commit(&store).await;
     assert_eq!(
         report_failure(&state, &crawl_id, failure.clone())
             .await
@@ -1729,18 +1733,21 @@ async fn query_forwarding_report(
     runtime: &CrawlRuntime,
     peer: ScriptedPeer,
     crawl: &str,
-    resume: Option<u64>,
+    resume: Option<(u64, Result<(), &'static str>)>,
 ) -> Value {
     let (engine, dependencies, _) = build_test_engine(env, runtime, Arc::new(peer), 4478);
     let (network, dialer) = transport::in_memory();
     let request = async {
         let (mut writer, mut lines) = connect_and_hello(dialer).await;
-        if let Some(bytes) = resume {
+        if let Some((bytes, expected)) = resume {
             let reply = send_rpc(
                 &mut writer, &mut lines, "resume", "run.resume",
                 json!({"run_id":crawl, "settings":{"crawl":{"forwarding":{"max_report_domain_bytes":bytes}}}}),
             ).await;
-            assert_eq!(reply["result"]["started_as"], "resumed", "{reply}");
+            match expected {
+                Ok(()) => assert_eq!(reply["result"]["started_as"], "resumed", "{reply}"),
+                Err(code) => assert_eq!(reply["error"]["data"]["code"], code, "{reply}"),
+            }
         }
         let progress = send_rpc(
             &mut writer,
@@ -1776,13 +1783,26 @@ pub(super) async fn report_from_store(
     status: impl Fn() -> Result<Value, CallError> + Send + Sync + 'static,
     resume: Option<u64>,
 ) -> Value {
-    use goodfetch_protocol::run::{Lifecycle, RunUsage};
     let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
     crate::store::save_record(&store, crawl.clone())
         .await
         .unwrap();
     owner.stop().await;
-    let peer = ScriptedPeer::new(
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        forwarding_peer(status),
+        crawl.crawl_id.as_str(),
+        resume.map(|bytes| (bytes, Ok(()))),
+    )
+    .await
+}
+
+fn forwarding_peer(
+    status: impl Fn() -> Result<Value, CallError> + Send + Sync + 'static,
+) -> ScriptedPeer {
+    use goodfetch_protocol::run::{Lifecycle, RunUsage};
+    ScriptedPeer::new(
         "other",
         move |method, _| {
             assert_eq!(method, crate::handoff::PEER_FORWARD_STATUS);
@@ -1812,15 +1832,132 @@ pub(super) async fn report_from_store(
                 _ => panic!("unexpected RPC {method}"),
             }
         },
-    );
-    query_forwarding_report(
-        env,
-        &CrawlRuntime::default(),
-        peer,
-        crawl.crawl_id.as_str(),
-        resume,
     )
-    .await
+}
+
+fn pending_crawl() -> PartitionedCrawlRecord {
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "pending");
+    crawl.report_domain_bytes = Some(17);
+    crawl.incomplete_forwards.push(
+        serde_json::from_value(json!({
+            "code":"partition_forward_incomplete", "source_partition":0,
+            "source_run_id":"pending-p0", "reason":"cancelled", "undelivered_count":4,
+            "domains":["beta.test"], "message":"cannot deliver beta.test"
+        }))
+        .unwrap(),
+    );
+    crawl.forwarding_settlements.push(
+        serde_json::from_value(json!({
+            "source_partition":0, "source_run_id":"pending-p0", "revision":2,
+            "recovered":false, "lost_domains":[false]
+        }))
+        .unwrap(),
+    );
+    crawl
+}
+
+fn recovered_status(revision: u64, pending: u64) -> Value {
+    json!({"pending":pending, "settlement":{
+        "source_partition":0, "source_run_id":"pending-p0", "revision":revision, "recovered":true
+    }})
+}
+
+#[tokio::test]
+async fn recovery_notice_cannot_clear_a_legacy_failure_of_unknown_origin() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    let mut crawl = pending_crawl();
+    crawl.forwarding_settlements.clear();
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    lead.bind_store(store.clone());
+    super::handoff::ForwardRecoveredHandler(lead)
+        .handle(
+            "part-0".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
+        )
+        .await
+        .unwrap();
+    let saved = crate::store::load_record(&store, &crawl.crawl_id)
+        .await
+        .unwrap();
+    owner.stop().await;
+    assert_eq!(saved, Some(crawl));
+}
+
+#[tokio::test]
+async fn pending_then_stale_observations_cannot_certify_recovery() {
+    let env = TestEnv::new();
+    let replies = Mutex::new(
+        [
+            json!({"pending":0}),
+            recovered_status(3, 1),
+            recovered_status(1, 0),
+        ]
+        .into_iter(),
+    );
+    let reply = report_from_store(
+        &env,
+        &pending_crawl(),
+        move || Ok(replies.lock().next().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
+}
+
+#[rstest::rstest]
+#[case::narrowing(Some((0,Err("internal_error"))))]
+#[case::recovery(None)]
+#[tokio::test]
+async fn refused_lead_commit_cannot_publish_recovery_or_leak_names(
+    #[case] resume: Option<(u64, Result<(), &'static str>)>,
+) {
+    let env = TestEnv::new();
+    let path = env.home().join("0.1").join(crate::store::STORE.file());
+    let (owner, store) = inline_store_at(path.clone());
+    let crawl = pending_crawl();
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    refuse_forwarding_commit(&store).await;
+    owner.stop().await;
+    let peer = forwarding_peer(move || {
+        if resume.is_some() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "offline",
+            ));
+        }
+        Ok(recovered_status(3, 0))
+    });
+    let reply =
+        query_forwarding_report(&env, &CrawlRuntime::default(), peer, "pending", resume).await;
+    assert_eq!(
+        reply["result"]["error"]["details"]["undelivered_count"], 4,
+        "{reply}"
+    );
+    if resume.is_some() {
+        assert!(!reply.to_string().contains("beta.test"));
+        assert_eq!(
+            reply["result"]["error"]["details"]["domains_truncated"],
+            true
+        );
+    }
+    let (reader, reopened) = inline_store_at(path);
+    assert_eq!(
+        crate::store::load_record(&reopened, &crawl.crawl_id)
+            .await
+            .unwrap(),
+        Some(crawl)
+    );
+    reader.stop().await;
 }
 
 #[rstest::rstest]
@@ -4396,11 +4533,20 @@ pub(super) fn deduplicating_owner(
     exchanges: Arc<Mutex<Vec<(usize, usize)>>>,
     reports: Arc<Mutex<Vec<Value>>>,
 ) -> Arc<dyn GroupPeer> {
+    observing_owner(member, exchanges, reports).0
+}
+
+pub(super) fn observing_owner(
+    member: &str,
+    exchanges: Arc<Mutex<Vec<(usize, usize)>>>,
+    reports: Arc<Mutex<Vec<Value>>>,
+) -> (Arc<dyn GroupPeer>, tokio::sync::watch::Receiver<usize>) {
     use crate::forwarding::{ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS};
     use crate::handoff::PEER_REPORT_INCOMPLETE_FORWARD;
 
+    let (observed, acknowledgements) = tokio::sync::watch::channel(0);
     let held = Mutex::new(BTreeSet::new());
-    Arc::new(ScriptedPeer::with_lead(
+    let peer = ScriptedPeer::with_lead(
         member,
         move |method, payload| {
             assert_eq!(method, PEER_FORWARD_LINKS);
@@ -4411,6 +4557,7 @@ pub(super) fn deduplicating_owner(
             held.extend(request.links.into_iter().map(|link| link.url));
             let accepted = held.len() - before;
             exchanges.lock().push((offered, accepted));
+            observed.send_modify(|count| *count += 1);
             Ok(serde_json::to_value(ForwardLinksResponse {
                 accepted,
                 rerouted: 0,
@@ -4428,7 +4575,8 @@ pub(super) fn deduplicating_owner(
             Ok(json!({ "ok": true }))
         },
         |_, _| unreachable!("forwarding uses only peer extensions"),
-    ))
+    );
+    (Arc::new(peer), acknowledgements)
 }
 
 /// Leaves `links` durable in the forward outbox of `folder` the way a

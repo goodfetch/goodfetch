@@ -2103,7 +2103,9 @@ pub async fn resume_run(
                 lifecycle: Lifecycle::Running,
                 needs,
             };
-            if let Some(driver) = context.driver(kind) {
+            if let Some(driver) =
+                prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?
+            {
                 identity.spawn(driver(*run.clone(), context.clone(), settings));
             }
             Ok(started)
@@ -2121,6 +2123,43 @@ pub async fn resume_run(
             needs,
         }),
     }
+}
+
+/// Prepare the newly activated Run before spawning its driver or re-admitting
+/// failed work. The calling program drives a Collie Run itself.
+///
+/// # Errors
+///
+/// A refused Group member update stops the Run for another resume.
+/// Activation has already taken the new epoch.
+///
+/// # Cancel safety
+///
+/// Call only from a non-cancellable opener or retry. A queued write or stop
+/// may finish after a dropped future, without starting the driver.
+pub async fn prepare_resumed_driver(
+    context: &CallContext,
+    run_id: &RunId,
+    kind: RunKind,
+    settings: &Resolved,
+) -> Result<Option<crate::Driver>, CallError> {
+    let driver = context.driver(kind);
+    if driver.is_none() {
+        return Ok(driver);
+    }
+    for hook in context.engine().group_membership_hooks().iter() {
+        if let Err(refusal) = hook.prepare_resume(run_id, settings).await {
+            if let Err(error) = context
+                .runs()
+                .stop(run_id.clone(), StopReason::Pause, None)
+                .await
+            {
+                tracing::error!(%run_id, %error, "could not stop a Run after resume preparation failed");
+            }
+            return Err(refusal);
+        }
+    }
+    Ok(driver)
 }
 
 async fn abort(params: RunAbortParams, context: CallContext) -> Result<RunReport, CallError> {

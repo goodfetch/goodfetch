@@ -414,6 +414,14 @@ struct HeldIncomingFence {
     snapshot_installed_epoch: Option<u64>,
 }
 
+/// While a Lead fans out a resume it may also resume its own Partition.
+/// Keep the stricter limit through both commits and any partial failure.
+struct ReportLimit {
+    bytes: u64,
+    pending: usize,
+    failed: bool,
+}
+
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
 /// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
 /// queries observe a single consistent snapshot without nested locks.
@@ -421,6 +429,8 @@ struct HeldIncomingFence {
 struct CrawlRegistry {
     /// Known Partitioned crawls keyed by Partitioned crawl ID.
     known: BTreeMap<RunId, PartitionedCrawlRecord>,
+    /// Ephemeral restrictions on known crawls, separate from committed settings.
+    report_limits: BTreeMap<RunId, ReportLimit>,
     /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
     by_partition_run: BTreeMap<RunId, (RunId, u32)>,
     /// Old routers can still refuse links after a replacement starts.
@@ -494,6 +504,17 @@ struct CrawlRegistry {
 }
 
 impl CrawlRegistry {
+    fn report_limit(&self, id: &RunId) -> Option<u64> {
+        let stored = self
+            .known
+            .get(id)
+            .and_then(|record| record.report_domain_bytes);
+        stored
+            .into_iter()
+            .chain(self.report_limits.get(id).map(|limit| limit.bytes))
+            .min()
+    }
+
     /// Removes all in-memory state associated with `crawl_id`. When `guard` is
     /// `Some`, refuses to remove any record failing
     /// [`PartitionedCrawlRecord::matches_failed_start`] so failed-start cleanup
@@ -511,6 +532,7 @@ impl CrawlRegistry {
             }
         }
         let removed_record = self.known.remove(crawl_id);
+        self.report_limits.remove(crawl_id);
         let mut part_ids = BTreeSet::new();
         if let Some(ref record) = removed_record {
             for slot in &record.map.slots {
@@ -903,7 +925,29 @@ impl State {
         policy
     }
 
+    fn report_limit(&self, id: &RunId) -> Option<u64> {
+        self.registry.read().report_limit(id)
+    }
+
     fn forwarder_status(&self, run_id: &RunId) -> Option<ForwardStatusResponse> {
+        let mut status = self.sample_forwarder(run_id)?;
+        let registry = self.registry.read();
+        let limit = registry
+            .by_partition_run
+            .get(run_id)
+            .and_then(|(id, _)| registry.report_limit(id));
+        if let Some(bytes) = limit {
+            if let Some(failure) = &mut status.incomplete {
+                Self::trim_diagnostic(failure, status.settlement.as_mut(), bytes);
+            }
+            if let Some(failure) = &mut status.refused {
+                Self::trim_diagnostic(failure, None, bytes);
+            }
+        }
+        Some(status)
+    }
+
+    fn sample_forwarder(&self, run_id: &RunId) -> Option<ForwardStatusResponse> {
         // A replacement must not retire this handle between lookup and sampling.
         let forwarders = self.active_forwarders.lock();
         let live = forwarders.get(run_id).map(|handle| handle.status());
@@ -958,28 +1002,85 @@ impl State {
         }
     }
 
+    async fn restrict_reports<R>(
+        &self,
+        id: &RunId,
+        bytes: u64,
+        change: impl Future<Output = Result<R, CallError>>,
+    ) -> Result<R, CallError> {
+        {
+            let mut registry = self.registry.write();
+            if registry.known.contains_key(id) {
+                let limit = registry
+                    .report_limits
+                    .entry(id.clone())
+                    .or_insert(ReportLimit {
+                        bytes,
+                        pending: 0,
+                        failed: false,
+                    });
+                if limit.pending == 0 {
+                    limit.failed = false;
+                }
+                limit.bytes = limit.bytes.min(bytes);
+                limit.pending += 1;
+            }
+        }
+        let result = change.await;
+        let mut registry = self.registry.write();
+        if let Some(limit) = registry.report_limits.get_mut(id) {
+            limit.failed |= result.is_err();
+            limit.pending -= 1;
+            if !limit.failed && limit.pending == 0 {
+                registry.report_limits.remove(id);
+            }
+        }
+        result
+    }
+
     async fn commit_report_budget(
         self: &Arc<Self>,
         crawl_id: &RunId,
         bytes: u64,
+        source: Option<PartitionSlot>,
     ) -> Result<(), CallError> {
-        self.commit_known_record(crawl_id, move |record, _| {
-            if record.report_domain_bytes != Some(bytes) {
-                record.report_domain_bytes = Some(bytes);
-                record.report_budget_revision = record.report_budget_revision.saturating_add(1);
-                Self::trim_forwarding(record, bytes);
+        self.restrict_reports(crawl_id, bytes, async {
+            let (current, _) = self
+                .commit_known_record(crawl_id, move |record, _| {
+                    if let Some(slot) = source
+                        && record.map.slot(slot.partition).is_none_or(|current| {
+                            current.run_id != slot.run_id || current.member != slot.member
+                        })
+                    {
+                        return false;
+                    }
+                    if record.report_domain_bytes != Some(bytes) {
+                        record.report_domain_bytes = Some(bytes);
+                        record.report_budget_revision =
+                            record.report_budget_revision.saturating_add(1);
+                        Self::trim_forwarding(record, bytes);
+                    }
+                    true
+                })
+                .await?;
+            if !current {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "the resumed Partition changed owners",
+                ));
             }
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
+    /// Returns true only if this write advanced the source settlement.
     async fn record_forwarding(
         self: &Arc<Self>,
         crawl_id: &RunId,
         entry: Option<ForwardingIncompleteRecord>,
         settlement: Option<ForwardingSettlement>,
-    ) -> Result<(), CallError> {
+    ) -> Result<bool, CallError> {
         if settlement
             .as_ref()
             .is_some_and(|worker| !worker.matches(entry.as_ref()))
@@ -992,23 +1093,22 @@ impl State {
         let error_code = entry.as_ref().map(|e| e.code.clone());
         // A report may outlive registration. Only the writer can tell whether
         // the crawl still exists when the report reaches its turn.
-        let (known, _) = self
+        let (advanced, _) = self
             .commit_known_record(crawl_id, move |record, _| {
                 if settlement.as_ref().is_some_and(|s| !s.belongs_to(record)) {
-                    return false;
+                    return None;
                 }
-                Self::merge_forwarding(record, entry, settlement);
-                true
+                Some(Self::merge_forwarding(record, entry, settlement))
             })
             .await?;
-        if !known {
+        let Some(advanced) = advanced else {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 "unknown forwarding source",
             ));
-        }
+        };
         let Some(error_code) = error_code else {
-            return Ok(());
+            return Ok(advanced);
         };
         tracing::trace!(
             target: goodfetch_engine::runs::outcome::OUTCOME_TARGET,
@@ -1016,14 +1116,14 @@ impl State {
             error_code = error_code.as_str(),
             "the run recorded an error code"
         );
-        Ok(())
+        Ok(advanced)
     }
 
     fn merge_forwarding(
         record: &mut PartitionedCrawlRecord,
         incoming: impl IntoIterator<Item = ForwardingIncompleteRecord>,
         settlements: impl IntoIterator<Item = ForwardingSettlement>,
-    ) {
+    ) -> bool {
         use store::ForwardingIncompleteReason::ForwarderClosed;
 
         let domain_bytes = ForwardDurabilityPolicy::for_record(record).report_domain_bytes;
@@ -1034,15 +1134,27 @@ impl State {
             if !next.belongs_to(record) {
                 continue;
             }
-            if record.forwarding_settlements.iter().any(|prev| {
-                prev.source_run_id == *run
-                    && prev.source_partition == source
-                    && (prev.revision >= next.revision
-                        || prev
-                            .lost
-                            .iter()
-                            .any(|(reason, count)| next.lost.get(reason) < Some(count)))
-            }) {
+            if let Some(prev) = record
+                .forwarding_settlements
+                .iter()
+                .find(|prev| prev.source_run_id == *run && prev.source_partition == source)
+            {
+                if prev.revision >= next.revision
+                    || prev
+                        .lost
+                        .iter()
+                        .any(|(reason, count)| next.lost.get(reason) < Some(count))
+                {
+                    continue;
+                }
+            } else if next.recovered
+                && record.incomplete_forwards.iter().any(|entry| {
+                    entry.source_run_id == *run
+                        && entry.source_partition == source
+                        && entry.reason != ForwarderClosed
+                })
+            {
+                // A legacy failure may include lost links, even after a drain.
                 continue;
             }
             // Replace the previous worker outcome atomically, even when
@@ -1090,6 +1202,7 @@ impl State {
             }
         }
         Self::trim_forwarding(record, domain_bytes);
+        !newer.is_empty()
     }
 
     fn trim_forwarding(record: &mut PartitionedCrawlRecord, domain_bytes: u64) {
@@ -1097,36 +1210,57 @@ impl State {
         // Keeping a key in one snapshot cannot make its other copies free.
         let mut budget = DomainBudget::new(domain_bytes);
         for failure in &mut record.incomplete_forwards {
-            let before = failure.domains.len();
-            let mut settlement = record.forwarding_settlements.iter_mut().find(|s| {
+            let settlement = record.forwarding_settlements.iter_mut().find(|s| {
                 failure.reason != store::ForwardingIncompleteReason::ForwarderClosed
                     && s.source_partition == failure.source_partition
                     && s.source_run_id == failure.source_run_id
             });
-            let mut index = 0;
-            let mut retained = 0;
-            failure.domains.retain(|key| {
-                let keep = budget.take(key);
-                if let Some(worker) = settlement.as_mut()
-                    && let Some(lost) = worker.lost_domains.get(index).copied()
-                {
-                    if keep {
-                        worker.lost_domains[retained] = lost;
-                        retained += 1;
-                    } else {
-                        worker.lost_domains_truncated |= lost;
-                    }
+            Self::trim_failure(failure, settlement, &mut budget);
+            if domain_bytes == 0 {
+                failure.message = format!("Forwarding ended with reason {}", failure.reason);
+            }
+        }
+    }
+
+    fn trim_diagnostic(
+        failure: &mut ForwardingIncompleteRecord,
+        settlement: Option<&mut ForwardingSettlement>,
+        bytes: u64,
+    ) {
+        // A previous peer's free-form text can carry names outside the array.
+        failure.message = format!("Forwarding ended with reason {}", failure.reason);
+        Self::trim_failure(failure, settlement, &mut DomainBudget::new(bytes));
+    }
+
+    fn trim_failure(
+        failure: &mut ForwardingIncompleteRecord,
+        mut settlement: Option<&mut ForwardingSettlement>,
+        budget: &mut DomainBudget,
+    ) {
+        let before = failure.domains.len();
+        let mut index = 0;
+        let mut retained = 0;
+        failure.domains.retain(|key| {
+            let keep = budget.take(key);
+            if let Some(worker) = settlement.as_mut()
+                && let Some(lost) = worker.lost_domains.get(index).copied()
+            {
+                if keep {
+                    worker.lost_domains[retained] = lost;
+                    retained += 1;
+                } else {
+                    worker.lost_domains_truncated |= lost;
                 }
-                index += 1;
-                keep
-            });
-            if let Some(worker) = settlement {
-                worker.lost_domains.truncate(retained);
             }
-            if before != failure.domains.len() {
-                failure.domains_truncated = true;
-                failure.domains.shrink_to_fit();
-            }
+            index += 1;
+            keep
+        });
+        if let Some(worker) = settlement {
+            worker.lost_domains.truncate(retained);
+        }
+        if before != failure.domains.len() {
+            failure.domains_truncated = true;
+            failure.domains.shrink_to_fit();
         }
     }
 
@@ -2983,16 +3117,25 @@ fn store_error(error: &impl std::fmt::Display) -> CallError {
 }
 
 fn register_resume_context_observer(state: &Arc<State>) {
-    let resume_state = Arc::clone(state);
+    let resume_state = Arc::downgrade(state);
     state
         .runtime
         .on_call_context(Arc::new(move |run_id, context| {
+            let Some(resume_state) = resume_state.upgrade() else {
+                return;
+            };
             resume_state.remember_engine(context.engine());
             if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
                 && let Some(peer) = context.engine().group_peer()
             {
                 let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
-                let durability = resume_state.durability_policy_for(&record, run_id, &Map::new());
+                // A concurrent refused request can update the guard's cache.
+                // Only the accepted resume can change the stored budget.
+                let durability = ForwardDurabilityPolicy {
+                    report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
+                        .report_domain_bytes,
+                    ..resume_state.durability_policy_for(&record, run_id, &Map::new())
+                };
                 let run_folder = resume_state.run_folder(run_id).or_else(|| {
                     resume_state
                         .per_major()
@@ -4355,6 +4498,7 @@ async fn poll_forwarders(
         };
         if status.pending > 0 {
             progress = ForwardingProgress::Pending;
+            continue;
         }
         State::merge_forwarding(
             observed,
@@ -4453,7 +4597,7 @@ fn apply_incomplete_forwards_to_report(report: &mut RunReport, current: &Partiti
 }
 
 async fn wait_for_partitions(
-    state: &State,
+    state: &Arc<State>,
     record: &PartitionedCrawlRecord,
     context: &CallContext,
     peer: &Arc<dyn GroupPeer>,
@@ -4490,6 +4634,8 @@ async fn wait_for_partitions(
             }
         }
         if !any_running {
+            observed.incomplete_forwards.clear();
+            observed.forwarding_settlements.clear();
             observed.report_domain_bytes =
                 Some(ForwardDurabilityPolicy::for_record(&current).report_domain_bytes);
             observed.map = current.map;
@@ -4510,6 +4656,34 @@ async fn wait_for_partitions(
         }
     };
 
+    // A poll can repair a lost notification. A transient answer cannot
+    // retire a committed failure unless the Lead also commits the repair.
+    for recovery in observed
+        .forwarding_settlements
+        .iter()
+        .filter(|s| s.recovered)
+    {
+        let needs_update = state
+            .registry
+            .read()
+            .known
+            .get(&record.crawl_id)
+            .is_some_and(|known| {
+                known.forwarding_settlements.iter().any(|previous| {
+                    previous.source_run_id == recovery.source_run_id
+                        && previous.source_partition == recovery.source_partition
+                        && previous.revision < recovery.revision
+                })
+            });
+        if needs_update
+            && let Err(error) = state
+                .record_forwarding(&record.crawl_id, None, Some(recovery.clone()))
+                .await
+        {
+            tracing::warn!(%error, "could not confirm forwarding recovery on the Lead");
+        }
+    }
+    observed.forwarding_settlements.retain(|s| !s.recovered);
     let mut current = state
         .get_known(&record.crawl_id)
         .unwrap_or_else(|| record.clone());
@@ -4522,7 +4696,7 @@ async fn wait_for_partitions(
 }
 
 async fn handle_report(
-    state: &State,
+    state: &Arc<State>,
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
@@ -4579,6 +4753,10 @@ async fn handle_report(
             count: None,
             call_id: None,
         });
+    }
+    let mut current = current;
+    if let Some(limit) = state.report_limit(&record.crawl_id) {
+        current.report_domain_bytes = Some(limit);
     }
     apply_incomplete_forwards_to_report(&mut aggregated, &current);
     Ok(aggregated)
@@ -4805,43 +4983,48 @@ async fn handle_resume(
     )
     .await?;
     let budget = ForwardDurabilityPolicy::from_resolved(resolved.resolved()).report_domain_bytes;
-    let mut lifecycles = Vec::with_capacity(record.map.slots.len());
-    let mut any_resumed = false;
-    for slot in &record.map.slots {
-        let mut p = params.clone();
-        p.run_id = slot.run_id.clone();
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                "run.resume".to_owned(),
-                serde_json::to_value(&p).expect("invariant: RunResumeParams encodes"),
-            )
-            .await?;
-        let started: RunStarted = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition resume failed: {error}"),
-            )
-        })?;
-        if started.started_as == StartedAs::Resumed {
-            any_resumed = true;
+    Box::pin(state.restrict_reports(&record.crawl_id, budget, async {
+        let mut lifecycles = Vec::with_capacity(record.map.slots.len());
+        let mut any_resumed = false;
+        for slot in &record.map.slots {
+            let mut p = params.clone();
+            p.run_id = slot.run_id.clone();
+            let val = peer
+                .call_member_rpc(
+                    slot.member.clone(),
+                    slot.peer_address.clone(),
+                    "run.resume".to_owned(),
+                    serde_json::to_value(&p).expect("invariant: RunResumeParams encodes"),
+                )
+                .await?;
+            let started: RunStarted = serde_json::from_value(val).map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("decoding Partition resume failed: {error}"),
+                )
+            })?;
+            if started.started_as == StartedAs::Resumed {
+                any_resumed = true;
+            }
+            lifecycles.push(started.lifecycle);
         }
-        lifecycles.push(started.lifecycle);
-    }
-    if any_resumed {
-        state.commit_report_budget(&record.crawl_id, budget).await?;
-    }
-    Ok(RunStarted {
-        run_id: record.crawl_id.clone(),
-        started_as: if any_resumed {
-            StartedAs::Resumed
-        } else {
-            StartedAs::Ended
-        },
-        lifecycle: aggregate_lifecycle(lifecycles),
-        needs: Product::Foxhound,
-    })
+        if any_resumed {
+            state
+                .commit_report_budget(&record.crawl_id, budget, None)
+                .await?;
+        }
+        Ok(RunStarted {
+            run_id: record.crawl_id.clone(),
+            started_as: if any_resumed {
+                StartedAs::Resumed
+            } else {
+                StartedAs::Ended
+            },
+            lifecycle: aggregate_lifecycle(lifecycles),
+            needs: Product::Foxhound,
+        })
+    }))
+    .await
 }
 
 async fn fetch_union_records(
@@ -6190,6 +6373,27 @@ mod tests {
         (engine, dependencies)
     }
 
+    async fn assert_resumed_budget(state: &Arc<super::State>, id: &super::RunId, bytes: u64) {
+        let committed = crate::store::load_record(&state.bound_store().unwrap(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.report_domain_bytes, Some(bytes));
+        assert_eq!(state.get_known(id), Some(committed));
+    }
+
+    async fn assert_reopened_budget(env: &goodfetch_test_support::TestEnv, id: &str, bytes: u64) {
+        let (owner, store) = super::handoff_tests::inline_store_at(
+            env.home().join("0.1").join(crate::store::STORE.file()),
+        );
+        let reopened = crate::store::load_record(&store, &super::RunId::parse(id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.report_domain_bytes, Some(bytes));
+        owner.stop().await;
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -6315,7 +6519,7 @@ mod tests {
                 created_at: 200,
                 start_token: None,
                 domain_keys: BTreeMap::from([("stay.test".to_owned(), "stay-group".to_owned())]),
-                report_domain_bytes: None,
+                report_domain_bytes: Some(0),
                 start_params: None,
                 known_domains: BTreeSet::new(),
                 departed: Vec::new(),
@@ -6324,6 +6528,7 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(live_record.clone());
+            state_driver.persist_record(&live_crawl).await.unwrap();
             state_driver
                 .insert_prepared(PreparedPartition {
                     crawl_id: live_crawl,
@@ -6372,6 +6577,15 @@ mod tests {
                 .cloned()
                 .expect("start_prepared_partition must attach initial forwarder");
             assert!(!first_handle.is_finished());
+            let rejected = send_rpc(
+                &mut writer, &mut lines, "busy", "run.resume",
+                json!({"run_id":live_part, "settings":{"crawl":{"forwarding":{"max_report_domain_bytes":99}}}}),
+            ).await;
+            assert_eq!(
+                rejected["error"]["data"]["code"], "run_in_use",
+                "{rejected}"
+            );
+            assert_resumed_budget(&state_driver, &live_record.crawl_id, 0).await;
 
             let pause = send_rpc(
                 &mut writer,
@@ -6390,6 +6604,10 @@ mod tests {
                 "run.resume",
                 json!({
                     "run_id": live_part.as_str(),
+                    "project": {
+                        "path": "/project/configuration.toml",
+                        "settings": {"crawl":{"forwarding":{"max_report_domain_bytes":17}}}
+                    },
                     "settings": {
                         "crawl": { "domain_keys": { "extra.test": "extra-group" } }
                     }
@@ -6401,6 +6619,7 @@ mod tests {
                 "run.resume failed: {resume}"
             );
 
+            assert_resumed_budget(&state_driver, &live_record.crawl_id, 17).await;
             // Prior forwarder MUST have been cancelled by `attach_forwarder` on resume.
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !first_handle.is_finished() {
@@ -6432,7 +6651,7 @@ mod tests {
                 "resumed partition must keep explicit domain_keys override"
             );
 
-            let _ = send_rpc(
+            let aborted = send_rpc(
                 &mut writer,
                 &mut lines,
                 "6",
@@ -6440,6 +6659,10 @@ mod tests {
                 json!({ "run_id": live_part.as_str() }),
             )
             .await;
+            assert!(
+                aborted.get("result").is_some(),
+                "run.abort failed: {aborted}"
+            );
         };
 
         let (served, ()) = tokio::join!(
@@ -6447,6 +6670,7 @@ mod tests {
             driver
         );
         served.unwrap();
+        assert_reopened_budget(&env, "resume-live", 17).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -7830,7 +8054,7 @@ mod tests {
                 created_at: 300,
                 start_token: None,
                 domain_keys: BTreeMap::new(),
-                report_domain_bytes: None,
+                report_domain_bytes: Some(17),
                 start_params: None,
                 known_domains: BTreeSet::new(),
                 departed: Vec::new(),
@@ -7839,6 +8063,7 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(record);
+            state_driver.persist_record(&crawl_id).await.unwrap();
             state_driver
                 .insert_prepared(PreparedPartition {
                     crawl_id: crawl_id.clone(),
@@ -7931,18 +8156,47 @@ mod tests {
             .await;
             assert!(pause.get("result").is_some(), "run.pause failed: {pause}");
 
-            let resume = send_rpc(
+            let store = state_driver.bound_store().unwrap();
+            handoff_tests::refuse_forwarding_commit(&store).await;
+            let params = json!({"run_id": p0, "settings":{"crawl":{"forwarding":{"max_report_domain_bytes":0}}}});
+            let failed = send_rpc(
                 &mut writer,
                 &mut lines,
-                "3",
+                "refused",
                 "run.resume",
-                json!({ "run_id": p0.as_str() }),
+                params.clone(),
             )
             .await;
+            assert_eq!(
+                failed["error"]["data"]["code"], "internal_error",
+                "{failed}"
+            );
+            let stopped = send_rpc(
+                &mut writer,
+                &mut lines,
+                "stopped",
+                "run.report",
+                json!({"run_id":p0}),
+            )
+            .await;
+            assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+            assert!(Arc::ptr_eq(
+                &state_driver.active_forwarders.lock()[&p0],
+                &first_handle
+            ));
+            assert!(delivered.lock().is_empty());
+            assert_resumed_budget(&state_driver, &crawl_id, 17).await;
+            store
+                .write(|db| db.execute_batch("DROP TRIGGER refuse_report"))
+                .await
+                .unwrap();
+
+            let resume = send_rpc(&mut writer, &mut lines, "3", "run.resume", params).await;
             assert!(
                 resume.get("result").is_some(),
                 "run.resume failed: {resume}"
             );
+            assert_resumed_budget(&state_driver, &crawl_id, 0).await;
 
             tokio::time::timeout(Duration::from_secs(3), async {
                 while !first_handle.is_finished() {
@@ -7993,7 +8247,7 @@ mod tests {
                 stored.incomplete_forwards
             );
 
-            let _ = send_rpc(
+            let aborted = send_rpc(
                 &mut writer,
                 &mut lines,
                 "4",
@@ -8001,6 +8255,10 @@ mod tests {
                 json!({ "run_id": p0.as_str() }),
             )
             .await;
+            assert!(
+                aborted.get("result").is_some(),
+                "run.abort failed: {aborted}"
+            );
         };
 
         let (served, ()) = tokio::join!(
@@ -8008,5 +8266,6 @@ mod tests {
             driver
         );
         served.unwrap();
+        assert_reopened_budget(&env, "resume-replace", 0).await;
     }
 }

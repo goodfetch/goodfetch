@@ -3363,6 +3363,46 @@ pub(super) fn resume_publications(state: &Arc<State>) {
 }
 
 impl GroupMembershipHook for PartitionMembershipHook {
+    fn prepare_resume(
+        &self,
+        run_id: &RunId,
+        settings: &goodfetch_engine::settings::Resolved,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
+        let state = Arc::clone(&self.0);
+        let run_id = run_id.clone();
+        let policy = super::ForwardDurabilityPolicy::from_resolved(settings);
+        Box::pin(async move {
+            state.hydrate().await?;
+            let Some((crawl, index)) = state.partition_of(&run_id) else {
+                return Ok(());
+            };
+            let slot = crawl
+                .map
+                .slot(index)
+                .filter(|slot| {
+                    slot.run_id == run_id
+                        && state
+                            .peer()
+                            .is_some_and(|peer| peer.member_name() == slot.member)
+                })
+                .ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        "the Partition has no local owner",
+                    )
+                })?;
+            state
+                .commit_report_budget(
+                    &crawl.crawl_id,
+                    policy.report_domain_bytes,
+                    Some(slot.clone()),
+                )
+                .await?;
+            state.set_durability_policy(run_id, policy);
+            Ok(())
+        })
+    }
+
     fn bind_peer(&self, peer: Option<std::sync::Weak<dyn GroupPeer>>) {
         self.0.host.lock().peer_weak = peer;
         if self.0.hydrated.initialized() {

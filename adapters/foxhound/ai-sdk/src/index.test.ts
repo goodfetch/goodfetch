@@ -2,12 +2,13 @@
 // verifies converted AI SDK tool snapshots per profile, zero kept-off
 // operations, and `run_records` forwarding `through` and `wall` with failing
 // `GoodfetchError` formatting.
-import { ProgramError, type RawParams } from "@goodfetch/foxhound";
 import {
   FOXHOUND_MCP_PROFILES,
   type FoxhoundMcpProfile,
   KEPT_OFF_OPERATIONS,
 } from "@goodfetch/foxhound/mcp-tools";
+import { connectOver } from "@goodfetch/foxhound/testing";
+import { playScript } from "@goodfetch/test-support";
 import { asSchema, generateText, stepCountIs } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
@@ -23,12 +24,48 @@ const ALL_PROFILES: readonly FoxhoundMcpProfile[] = [
   "full",
 ];
 
-const NOOP_CONNECTION = {
-  call: async (_op: string, _params?: RawParams) => ({}),
+type Turn = Awaited<ReturnType<MockLanguageModelV4["doGenerate"]>>;
+
+const usage = {
+  inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 5, text: 0, reasoning: 0 },
 };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function call(toolName: string, input: object): Turn {
+  return {
+    content: [{ type: "tool-call", toolName, toolCallId: toolName, input: JSON.stringify(input) }],
+    finishReason: { unified: "tool-calls", raw: "tool-calls" },
+    usage,
+    warnings: [],
+  };
+}
+
+async function runAgent(script: string, ...turns: Turn[]): Promise<MockLanguageModelV4> {
+  const played = playScript(script);
+  const model = new MockLanguageModelV4({
+    doGenerate: [
+      ...turns,
+      {
+        content: [{ type: "text", text: "done" }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage,
+        warnings: [],
+      },
+    ],
+  });
+  {
+    await using connection = await connectOver(played.transport);
+    const out = await generateText({
+      model,
+      tools: foxhoundTools(connection, { profile: "crawl" }),
+      prompt: "Read the remaining Dataset Records.",
+      maxRetries: 0,
+      stopWhen: stepCountIs(turns.length + 1),
+    });
+    expect(out.text).toBe("done");
+  }
+  expect(played.done()).toEqual({ kind: "finished" });
+  return model;
 }
 
 describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
@@ -36,6 +73,8 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
     "snapshots converted AI SDK tools per profile with no kept-off operations",
     { tags: ["adapter:ai-sdk", "story:11-1137"] },
     async () => {
+      const played = playScript("connect/foxhound-accepted.json");
+      await using connection = await connectOver(played.transport);
       const forbiddenToolNames = new Set(
         KEPT_OFF_OPERATIONS.map((operation) => operation.replaceAll(".", "_")),
       );
@@ -51,7 +90,7 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
       > = {};
 
       for (const profile of ALL_PROFILES) {
-        const tools = foxhoundTools(NOOP_CONNECTION, { profile });
+        const tools = foxhoundTools(connection, { profile });
         const entries = [];
         for (const [name, definition] of Object.entries(tools)) {
           expect(forbiddenToolNames.has(name), `${profile} must not expose ${name}`).toBe(false);
@@ -69,162 +108,110 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
       }
 
       // Default profile matches `crawl`, and Collie's `browser` tools are included.
-      expect(Object.keys(foxhoundTools(NOOP_CONNECTION))).toEqual(
-        Object.keys(foxhoundTools(NOOP_CONNECTION, { profile: "crawl" })),
+      expect(Object.keys(foxhoundTools(connection))).toEqual(
+        Object.keys(foxhoundTools(connection, { profile: "crawl" })),
       );
       expect(FOXHOUND_MCP_PROFILES.crawl).toContain("crawl_start");
       expect(FOXHOUND_MCP_PROFILES.browser).toContain("page_goto");
       expect(summary).toMatchSnapshot("foxhound-ai-sdk-converted-tools");
+      await connection.close();
+      expect(played.done()).toEqual({ kind: "finished" });
     },
   );
 
   it.for([
-    { source: "explicit", through: 2, calls: ["run.report"] },
-    { source: "dataset.page", through: undefined, calls: ["dataset.page", "run.report"] },
+    { source: "explicit", through: 2, script: "run/foxhound-tool-records-explicit.json" },
+    {
+      source: "dataset.page",
+      through: undefined,
+      script: "run/foxhound-tool-records-implicit.json",
+    },
   ])(
     "bounds run_records by $source, preserves commit times and formats failing calls",
     { tags: ["adapter:ai-sdk", "story:11-1137"] },
-    async ({ through, calls }) => {
-      const operations: string[] = [];
-      const observedOptions: {
-        after?: number | undefined;
-        through?: number | undefined;
-        wall?: boolean | undefined;
-      }[] = [];
-      const connection = {
-        call: async (operation: string, _params?: RawParams) => {
-          operations.push(operation);
-          if (operation === "run.report") {
-            throw new ProgramError("Unknown run id", {
-              code: "run_not_found",
-              group: "program",
-              retryable: false,
-              operation,
-              fix: "Start or open a valid run_id.",
-            });
-          }
-          return { through: 2 };
-        },
-        openCrawlRun: async (_runId: string) => ({
-          records: (
-            _dataset: { readonly name: string },
-            options?: {
-              readonly after?: number | undefined;
-              readonly through?: number | undefined;
-              readonly wall?: boolean | undefined;
-            },
-          ) => {
-            observedOptions.push({
-              after: options?.after,
-              through: options?.through,
-              wall: options?.wall,
-            });
-            return (async function* () {
-              yield {
-                number: 1,
-                committedAt: new Date("2026-03-04T05:06:07.123Z"),
-                value: { id: "a" },
-              };
-              yield { number: 2, value: { id: "b" } };
-            })();
-          },
-          close: async () => {},
+    async ({ through, script }) => {
+      const model = await runAgent(
+        script,
+        call("run_records", {
+          run_id: "read-run",
+          dataset: "catalog",
+          after: 0,
+          through,
+          wall: false,
         }),
-      };
+        call("run_report", { run_id: "missing-run" }),
+      );
 
-      const tools = foxhoundTools(connection, { profile: "crawl" });
-      let step = 0;
-      let observedRecords: unknown;
-      let observedError: unknown;
-      const model = new MockLanguageModelV4({
-        doGenerate: async ({ prompt }) => {
-          step += 1;
-          const lastToolMsg = [...prompt].toReversed().find((m) => m.role === "tool");
-          const lastPart =
-            lastToolMsg && Array.isArray(lastToolMsg.content) ? lastToolMsg.content[0] : undefined;
-          if (step === 1) {
-            return {
-              content: [
-                {
-                  type: "tool-call",
-                  toolCallId: "t1",
-                  toolName: "run_records",
-                  input: JSON.stringify({
-                    run_id: "r1",
-                    dataset: "pages",
-                    after: 0,
-                    through,
-                    wall: false,
-                  }),
-                },
-              ],
-              finishReason: { unified: "tool-calls", raw: "tool-calls" },
-              usage: {
-                inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-                outputTokens: { total: 5, text: 0, reasoning: 0 },
+      expect(model.doGenerateCalls[1]?.prompt.at(-1)).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            toolName: "run_records",
+            output: {
+              type: "json",
+              value: {
+                count: 2,
+                records: [
+                  { number: 1, committedAt: "2026-03-04T05:06:07.123Z", value: { id: "a" } },
+                  { number: 2, committedAt: "2026-03-04T05:06:08.000Z", value: { id: "b" } },
+                ],
               },
-              warnings: [],
-            };
-          }
-          if (step === 2) {
-            observedRecords = isPlainObject(lastPart) ? lastPart["output"] : undefined;
-            return {
-              content: [
-                {
-                  type: "tool-call",
-                  toolCallId: "t2",
-                  toolName: "run_report",
-                  input: JSON.stringify({ run_id: "missing" }),
-                },
-              ],
-              finishReason: { unified: "tool-calls", raw: "tool-calls" },
-              usage: {
-                inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-                outputTokens: { total: 5, text: 0, reasoning: 0 },
-              },
-              warnings: [],
-            };
-          }
-          observedError = isPlainObject(lastPart) ? lastPart["output"] : undefined;
-          return {
-            content: [{ type: "text", text: "done" }],
-            finishReason: { unified: "stop", raw: "stop" },
-            usage: {
-              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-              outputTokens: { total: 5, text: 5, reasoning: 0 },
             },
-            warnings: [],
-          };
-        },
+          },
+        ],
       });
+      expect(model.doGenerateCalls[2]?.prompt.at(-1)).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            toolName: "run_report",
+            output: {
+              type: "error-json",
+              value: {
+                code: "run_not_found",
+                group: "program",
+                retryable: false,
+                fix: "Pass a Run ID listed by `run.list`.",
+              },
+            },
+          },
+        ],
+      });
+    },
+  );
 
-      const out = await generateText({
-        model,
-        tools,
-        prompt: "Read bounded records and handle a failing report call.",
-        stopWhen: stepCountIs(5),
-      });
-      expect(out.text).toBe("done");
-      expect(operations).toEqual(calls);
-      expect(observedRecords).toMatchObject({
-        type: "json",
-        value: {
-          count: 2,
-          records: [
-            { number: 1, committedAt: "2026-03-04T05:06:07.123Z", value: { id: "a" } },
-            { number: 2, value: { id: "b" } },
-          ],
-        },
-      });
-      expect(observedOptions).toEqual([{ after: 0, through: 2, wall: false }]);
-      expect(observedError).toMatchObject({
-        type: "error-json",
-        value: {
-          code: "run_not_found",
-          group: "program",
-          retryable: false,
-          fix: "Start or open a valid run_id.",
-        },
+  it.for([
+    { name: "empty", script: "run/foxhound-tool-empty.json", options: {} },
+    { name: "caught up", script: "run/foxhound-tool-caught-up.json", options: { after: 10 } },
+    { name: "beyond", script: "run/foxhound-tool-caught-up.json", options: { after: 11 } },
+    { name: "explicit zero", script: "connect/foxhound-accepted.json", options: { through: 0 } },
+    {
+      name: "explicit equality",
+      script: "connect/foxhound-accepted.json",
+      options: { after: 10, through: 10 },
+    },
+    {
+      name: "explicit beyond",
+      script: "connect/foxhound-accepted.json",
+      options: { after: 11, through: 10 },
+    },
+  ])(
+    "run_records opens no stream for an exhausted Dataset ($name)",
+    { tags: ["adapter:ai-sdk", "story:11-1137"] },
+    async ({ script, options }) => {
+      const model = await runAgent(
+        script,
+        call("run_records", { run_id: "lazy-run", dataset: "catalog", ...options }),
+      );
+
+      expect(model.doGenerateCalls[1]?.prompt.at(-1)).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            toolName: "run_records",
+            output: { type: "json", value: { count: 0, records: [] } },
+          },
+        ],
       });
     },
   );

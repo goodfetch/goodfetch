@@ -27,7 +27,7 @@ use goodfetch_test_support::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::handler_request::is_handler_request;
+use crate::exchange::{handler_reply, reply_id, reply_to};
 use crate::hello::Hello;
 
 /// The operation that starts a crawl, which [`Attached::send`] declares its
@@ -157,8 +157,9 @@ impl Attached {
     ///
     /// When the engine closes before replying.
     pub fn open(&mut self, hello: &Hello) -> Value {
-        self.send(&hello.message());
-        let reply = self.next().expect("the engine replies to hello");
+        let message = hello.message();
+        self.send(&message);
+        let reply = reply_to(&message["id"], || self.next()).expect("the engine replies to hello");
         self.engine_instance = reply["result"]["engine_instance"].clone();
         reply
     }
@@ -270,7 +271,9 @@ impl Attached {
         let mut replies = BTreeMap::new();
         while replies.len() < calls.len() {
             let message = self.next().expect("the engine answers every call");
-            if let Some(id) = message["id"].as_i64() {
+            if let Some(id) = reply_id(&message).and_then(Value::as_i64)
+                && calls.iter().any(|(call_id, ..)| *call_id == id)
+            {
                 replies.insert(id, message);
             }
         }
@@ -280,9 +283,10 @@ impl Attached {
             .collect()
     }
 
-    /// Sends the call `id`, answers each `crawl_request.handle` request
-    /// with what `handler` makes of its params (none when it gives none),
-    /// skips every other message, and answers the call's reply.
+    /// Sends the call `id`, answers each `crawl_request.handle` or
+    /// `crawl_hook.handle` request with what `handler` makes of its params
+    /// (none when it gives none), skips every other message, and answers the
+    /// call's reply.
     ///
     /// # Panics
     ///
@@ -297,13 +301,9 @@ impl Attached {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
             let message = self.next().expect("the engine closed before replying");
-            if is_handler_request(&message) {
-                if let Some(mut reply) = handler(&message["params"]) {
-                    reply["jsonrpc"] = json!("2.0");
-                    reply["id"] = message["id"].clone();
-                    self.send(&reply);
-                }
-            } else if message["id"] == id {
+            if let Some(reply) = handler_reply(&message, handler) {
+                self.send(&reply);
+            } else if reply_id(&message).and_then(Value::as_str) == Some(id) {
                 return message;
             }
         }
@@ -401,12 +401,7 @@ impl Attached {
             "method": "$/cancel",
             "params": { "id": id },
         }));
-        loop {
-            let reply = self.next().expect("the engine answers the cancel");
-            if reply["id"] == json!(id) {
-                break;
-            }
-        }
+        reply_to(&json!(id), || self.next()).expect("the engine answers the cancel");
     }
 
     /// The engine's process ID, which names its log file.

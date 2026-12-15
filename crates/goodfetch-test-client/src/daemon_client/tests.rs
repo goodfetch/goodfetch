@@ -75,6 +75,38 @@ fn bytes_that_are_no_text_read_as_no_refusal() {
     let _ = DaemonClient::refuses(&endpoint, &hello());
 }
 
+#[test]
+fn only_a_handler_request_gets_an_answer_with_its_own_id() {
+    let endpoint = engine(|stream| {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        reader.get_mut().write_all(br#"{"jsonrpc":"2.0","method":"crawl_request.handle","params":{"item":"notification"}}
+{"jsonrpc":"2.0","id":42,"method":"route.handle","params":{}}
+{"jsonrpc":"2.0","id":"handler","method":"crawl_hook.handle","params":{"item":"request"}}
+"#).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let reply = json!({ "jsonrpc": "2.0", "id": 42, "result": answer });
+        writeln!(reader.get_mut(), "{reply}").unwrap();
+        let _ = reader.read_to_end(&mut Vec::new());
+    });
+    let mut client =
+        DaemonClient::connect_within(&endpoint, goodfetch_test_support::MESSAGE_DEADLINE);
+    let mut seen = Vec::new();
+    let reply = client.call_handling(42, "daemon.health", &json!({}), &mut |params| {
+        seen.push(params.clone());
+        Some(json!({ "result": true }))
+    });
+
+    assert_eq!(seen, [json!({ "item": "request" })]);
+    assert_eq!(
+        reply["result"],
+        json!({ "jsonrpc": "2.0", "id": "handler", "result": true })
+    );
+}
+
 /// When the engine closes before replying to an RPC, the panic names both
 /// the request's `method` and `id` so a test failure shows which call lost
 /// its connection.

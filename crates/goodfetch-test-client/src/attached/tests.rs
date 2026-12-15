@@ -104,6 +104,82 @@ fn ends_a_refusing_engine_with(end: fn(Attached) -> (Vec<Value>, bool), recorded
     assert_eq!(answer_record(&env), vec![expected; recorded]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_request_from_the_engine_may_share_the_call_id() {
+    let env = TestEnv::new();
+    let mut command = env.process_command("sh");
+    command.args([
+        "-c",
+        r#"read call
+echo '{"jsonrpc":"2.0","id":"shared","method":"route.handle","params":{}}'
+echo '{"jsonrpc":"2.0","id":"shared","result":{"ok":true}}'
+cat > /dev/null"#,
+    ]);
+    let mut engine = Attached::spawned(&env, MESSAGE_DEADLINE, &mut command);
+
+    let reply = engine.call("shared", "engine.info", &json!({}), &mut |_| None);
+
+    let (rest, exited) = engine.finish();
+    assert_eq!(reply["result"], json!({ "ok": true }));
+    assert!(exited && rest.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn hello_and_cancellation_wait_for_replies_even_when_the_engine_reuses_their_ids() {
+    let env = TestEnv::new();
+    let mut command = env.process_command("sh");
+    command.args([
+        "-c",
+        r#"read hello
+echo '{"jsonrpc":"2.0","id":0,"method":"route.handle","params":{}}'
+echo '{"jsonrpc":"2.0","id":0,"result":{"engine_instance":"instance"}}'
+read subscribe
+read credit
+echo '{"jsonrpc":"2.0","method":"$/events","params":{"events":[{"event":"engine.system_info"}]}}'
+read cancel
+echo '{"jsonrpc":"2.0","id":"watch","method":"route.handle","params":{}}'
+echo '{"jsonrpc":"2.0","id":"watch","result":null}'
+cat > /dev/null"#,
+    ]);
+    let mut engine = Attached::spawned(&env, MESSAGE_DEADLINE, &mut command);
+
+    let opened = engine.open(&Hello::needing(
+        goodfetch_protocol::catalog::Product::Collie,
+    ));
+    engine.wait_for_governor_samples("watch", 1);
+
+    let (rest, exited) = engine.finish();
+    assert_eq!(opened["result"]["engine_instance"], "instance");
+    assert!(exited && rest.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_calls_collect_only_their_own_replies_in_call_order() {
+    let env = TestEnv::new();
+    let mut command = env.process_command("sh");
+    command.args([
+        "-c",
+        r#"read first
+read second
+echo '{"jsonrpc":"2.0","id":1,"method":"route.handle","params":{}}'
+echo '{"jsonrpc":"2.0","id":99,"result":"unrelated"}'
+echo '{"jsonrpc":"2.0","id":2,"result":"second"}'
+echo '{"jsonrpc":"2.0","id":1,"result":"first"}'
+cat > /dev/null"#,
+    ]);
+    let mut engine = Attached::spawned(&env, MESSAGE_DEADLINE, &mut command);
+
+    let replies = engine.at_once(&[(1, "engine.info", json!({})), (2, "engine.info", json!({}))]);
+
+    let (rest, exited) = engine.finish();
+    assert_eq!(replies[0]["result"], "first");
+    assert_eq!(replies[1]["result"], "second");
+    assert!(exited && rest.is_empty());
+}
+
 /// An engine a test drops while it runs ends at the end of its input, and
 /// the drop waits for it to exit: the test's teardown, which fails a test
 /// whose process is still alive (ADR 0069), finds it gone, where under load

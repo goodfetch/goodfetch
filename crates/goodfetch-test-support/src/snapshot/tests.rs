@@ -137,10 +137,6 @@ fn a_lowercase_run_id_redacts_under_the_shared_settings() {
 /// backslash, which JSON escapes.
 #[test]
 #[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test makes and canonicalizes its own folders outside any async worker"
-)]
 fn the_tests_folder_redacts_in_each_form_an_output_prints_it() {
     let env = TestEnv::new();
     let real = env.folder().join(r#"real "q" \b"#);
@@ -174,10 +170,6 @@ fn the_tests_folder_redacts_in_each_form_an_output_prints_it() {
 /// names by its canonical path when the OS resolves the link for it.
 #[test]
 #[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test makes and canonicalizes its own folders outside any async worker"
-)]
 fn a_named_path_redacts_in_each_form_an_output_prints_it() {
     let env = TestEnv::new();
     let real = env.folder().join("volume");

@@ -242,10 +242,6 @@ fn write_fault_around(bytes: &str) -> Result<()> {
 }
 
 /// The touched pages' size in MiB, which `refresh` prints.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "an image's bytes are far below 2^52"
-)]
 pub(crate) fn mebibytes(touched: &BTreeMap<u64, u32>) -> f64 {
     (touched.len() as u64 * PAGE) as f64 / f64::from(1 << 20)
 }

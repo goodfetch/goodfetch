@@ -5,10 +5,6 @@
 //! every host name it serves to loopback, the file of its certificate
 //! authority, and its network fixtures (the forward proxies, the DNS fixture,
 //! the watched target and the connection record).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support writes the certificate authority's file and stops its process outside any async worker (ADR 0062)"
-)]
 
 use std::collections::BTreeMap;
 use std::io;

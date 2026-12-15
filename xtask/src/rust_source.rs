@@ -300,7 +300,7 @@ pub(crate) fn test_builds_only(attributes: &[syn::Attribute]) -> bool {
 }
 
 /// Whether the `cfg` predicate holds only when `test` does.
-fn needs_test(predicate: &syn::Meta) -> bool {
+pub(crate) fn needs_test(predicate: &syn::Meta) -> bool {
     match predicate {
         syn::Meta::Path(path) => path.is_ident("test"),
         syn::Meta::List(list) => {

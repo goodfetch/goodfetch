@@ -13,10 +13,6 @@
 //! refused at their first use rather than run. A manifest with no record,
 //! as a test writes for stand-in programs, describes no build and is read
 //! as it is.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads the manifest outside any async worker (ADR 0062)"
-)]
 
 use std::fmt;
 use std::io;

@@ -128,8 +128,13 @@ fn each_kind_plants_a_value_of_its_shape(#[case] kind: SecretKind, #[case] shape
 
     let canary = canaries.plant(kind);
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test compiles a shape regex outside any Shared path (ADR 0140)"
+    )]
+    let pattern = regex::Regex::new(shape).unwrap();
     assert!(
-        regex::Regex::new(shape).unwrap().is_match(canary.value()),
+        pattern.is_match(canary.value()),
         "{} does not have the shape {shape}",
         canary.id()
     );
@@ -287,8 +292,13 @@ fn a_short_canary_has_seven_characters_of_its_kinds_alphabet(
 
     let canary = canaries.plant_short(kind);
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test compiles a shape regex outside any Shared path (ADR 0140)"
+    )]
+    let pattern = regex::Regex::new(shape).unwrap();
     assert!(
-        regex::Regex::new(shape).unwrap().is_match(canary.value()),
+        pattern.is_match(canary.value()),
         "{} does not have the shape {shape}",
         canary.id()
     );

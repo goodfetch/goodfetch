@@ -12,6 +12,8 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+pub(crate) mod disallowed_methods;
+
 use std::path::Path;
 
 use anyhow::{Context as _, Result};

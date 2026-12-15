@@ -96,10 +96,6 @@ pub fn poll_at_once<F: IntoFuture>(future: F) -> F::Output {
 ///
 /// Panics if `fork` or `waitpid` fails, the child exits non-zero or via a
 /// signal, the child exceeds [`FORK_PATIENCE`], or `report` cannot be read.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the child writes its report, and the parent reads it, outside any async worker"
-)]
 pub fn in_a_forked_child(report: &Path, child: impl FnOnce() -> Value) -> Value {
     // SAFETY: the child runs only `child`, catching panics, then calls
     // `_exit` so it never returns past the fork into the test harness.

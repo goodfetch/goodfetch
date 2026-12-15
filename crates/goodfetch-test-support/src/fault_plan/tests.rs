@@ -412,6 +412,10 @@ fn a_plan_with_an_unknown_action_or_field_is_refused(#[case] plan: serde_json::V
     assert!(matches!(error, FaultPlanError::Invalid { .. }), "{error}");
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test builds a JSON Schema validator outside any Shared path (ADR 0140)"
+)]
 fn assert_valid(file: &std::path::Path) {
     let schema: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(SCHEMA).unwrap()).unwrap();

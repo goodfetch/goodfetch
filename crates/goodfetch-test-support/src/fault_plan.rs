@@ -7,10 +7,6 @@
 //! scenario, with its `.source.toml`, and still replays after the code
 //! changes, where a bare seed replays only on its own commit: the
 //! scenario's generator runs every committed plan before generating.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test support reads and writes a plan outside any async worker (ADR 0062)"
-)]
 
 use std::fmt;
 use std::io;

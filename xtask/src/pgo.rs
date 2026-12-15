@@ -297,12 +297,7 @@ fn matched(order: &[String], built: &HashSet<&str>, target: &str) -> Vec<Finding
     let share = if total == 0 {
         100.0
     } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a share of symbol counts, printed to a tenth of a percent"
-        )]
-        let share = matched as f64 * 100.0 / total as f64;
-        share
+        matched as f64 * 100.0 / total as f64
     };
     let message =
         format!("{matched} of the order file's {total} symbols ({share:.1}%) are in the build");

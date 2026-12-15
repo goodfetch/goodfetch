@@ -482,7 +482,11 @@ impl ForwarderHandle {
         if self.is_finished() || *self.stop_tx.borrow() != ForwarderStop::Running {
             return false;
         }
-        match self.state.lock().admission.as_ref() {
+        let guard = self.state.lock();
+        if self.is_finished() || *self.stop_tx.borrow() != ForwarderStop::Running {
+            return false;
+        }
+        match guard.admission.as_ref() {
             // Live released, resumed, or unticketed running forwarder.
             None => true,
             Some(start) => match *start.decision.borrow() {
@@ -959,12 +963,15 @@ impl PartitionRouter for LivePartitionRouter {
         Box::pin(async move {
             let admission = self.handle.state.lock().admission.clone()?;
             let reason = admission.wait(run).await;
-            // Routers can outlive their Runs. The bounded preparation table
-            // owns replay receipts, so the router can forget its watch here.
-            self.handle.state.lock().admission = None;
+            // Cancel before clearing `admission` so `stop_tx` and the
+            // admission decision transition to `Cancelled` before `admission`
+            // becomes `None` (preventing a `blocks_failed_start_removal` TOCTOU).
             if reason.is_some() {
                 self.handle.cancel();
             }
+            // Routers can outlive their Runs. The bounded preparation table
+            // owns replay receipts, so the router can forget its watch here.
+            self.handle.state.lock().admission = None;
             reason
         })
     }
@@ -7959,5 +7966,85 @@ mod tests {
         assert!(handle1.status().incomplete.is_none());
         assert!(handle2.status().incomplete.is_none());
         assert!(incomplete_reports.lock().is_empty());
+    }
+
+    /// Regression for R4c Defect 2: when a waiting Partition's `wait_for_start`
+    /// exits with `Some(StopReason)` (e.g., cancelled or aborted before
+    /// release), `LivePartitionRouter::wait_for_start` must call
+    /// `self.handle.cancel()` BEFORE clearing `admission = None` so both
+    /// `stop_tx` and `admission.decision` transition to `Cancelled` before
+    /// `admission` clears (eliminating the `blocks_failed_start_removal` TOCTOU).
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_start_cancels_admission_and_forwarder_before_clearing_admission() {
+        use super::super::handoff_tests::{admission_params, with_state_admission_client};
+        use crate::coordinator::UnregisterOutcome;
+        use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
+
+        with_state_admission_client(|mut client, state, map| async move {
+            let slot = &map.slots[0];
+            let id = &slot.run_id;
+            let crawl_id = RunId::parse("binding").unwrap();
+            let mut rec = PartitionedCrawlRecord::from_map(crawl_id.clone(), map.clone(), 900);
+            rec.start_token = Some("tok-e".to_owned());
+            let _ = state.unregister(&crawl_id, None).await.unwrap();
+            state
+                .commit_registration(rec.clone(), Some("lead".to_owned()), false)
+                .await
+                .unwrap();
+
+            client.prepare(slot, &map, "tok-e").await;
+            let started = client
+                .call("crawl.start", admission_params(id, "tok-e"))
+                .await;
+            assert_eq!(started["result"]["started_as"], "new", "{started}");
+
+            let handle = Arc::clone(
+                state
+                    .active_forwarders
+                    .lock()
+                    .get(id)
+                    .expect("waiting start forwarder must be attached"),
+            );
+            let decision_rx = handle
+                .state
+                .lock()
+                .admission
+                .as_ref()
+                .expect("waiting start admission must be present")
+                .decision
+                .subscribe();
+            let mut stop_rx = handle.stop_tx.subscribe();
+
+            // Aborting the waiting Run wakes `StartAdmission::wait` via
+            // `run.stopping()` while `decision` is still `Waiting`, so only
+            // calling `self.handle.cancel()` BEFORE clearing `admission = None`
+            // transitions `decision` to `Cancelled`.
+            let aborted = client
+                .call("run.abort", json!({ "run_id": id.as_str() }))
+                .await;
+            assert!(
+                aborted.get("error").is_none(),
+                "aborting waiting partition must succeed: {aborted}"
+            );
+            let _ = stop_rx
+                .wait_for(|&stop| stop == ForwarderStop::Cancelled)
+                .await;
+
+            assert_eq!(
+                *decision_rx.borrow(),
+                AdmissionDecision::Cancelled,
+                "wait_for_start must call handle.cancel() BEFORE clearing admission = None"
+            );
+            assert!(
+                !handle.blocks_failed_start_removal(Some("tok-e"), state.monotonic_now()),
+                "cancelled 0-work forwarder must not block failed-start removal"
+            );
+            let outcome = state
+                .unregister(&crawl_id, Some(&FailedStartGuard::for_record(&rec)))
+                .await
+                .unwrap();
+            assert_eq!(outcome, UnregisterOutcome::Deleted);
+        })
+        .await;
     }
 }

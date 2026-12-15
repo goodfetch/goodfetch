@@ -599,7 +599,8 @@ unreachable_pub = "warn"
 # inlined so that Callgrind names them. `goodfetch_without_opentelemetry` is
 # set by `just feature-combinations` alone, on the build of the Rust SDK's
 # tests without its `opentelemetry` feature.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(goodfetch_callgrind_names)", "cfg(goodfetch_loom)", "cfg(goodfetch_without_opentelemetry)", "cfg(tokio_unstable)"] }
+# `fuzzing` is set by `cargo-fuzz` when building fuzz targets (ADR 0067).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(goodfetch_callgrind_names)", "cfg(goodfetch_loom)", "cfg(goodfetch_without_opentelemetry)", "cfg(tokio_unstable)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

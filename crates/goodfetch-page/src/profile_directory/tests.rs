@@ -113,6 +113,20 @@ fn chrome_uses_a_nonempty_config_home_before_the_home_directory(
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_recognizes_the_supplied_mixed_case_installation_folders() {
+    let roots = BrowserRoots::from_environment(&BTreeMap::from([
+        ("ProgramFiles".into(), "programs".into()),
+        ("ProgramFiles(x86)".into(), "x86".into()),
+    ]));
+
+    assert_eq!(
+        roots.windows_executable_bases().collect::<Vec<_>>(),
+        ["programs", "x86"].map(std::path::Path::new),
+    );
+}
+
 #[test]
 fn windows_checks_the_users_install_before_the_machine_installs() {
     let roots = BrowserRoots::from_environment(&BTreeMap::from([

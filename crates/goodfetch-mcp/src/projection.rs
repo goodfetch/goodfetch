@@ -52,6 +52,10 @@ pub struct ProjectedTool {
     pub class: OperationClass,
     /// Whether the engine cancels an in-flight call on `$/cancel`.
     pub cancellable: bool,
+    /// The `timeout.*` setting key governing this call's own wait timeout,
+    /// or `None` for operations without a call-wait timeout and Run-lifetime
+    /// openers (`OperationKind::Opener`, ADR 0080).
+    pub timeout_setting: Option<&'static str>,
     /// The MCP tool definition exposed by `tools/list`.
     pub tool: Tool,
 }
@@ -101,6 +105,7 @@ pub fn project_operation(operation: &'static Operation) -> ProjectedTool {
         operation: spec.operation,
         class: spec.class,
         cancellable: spec.cancellable,
+        timeout_setting: spec.timeout_setting,
         tool,
     }
 }

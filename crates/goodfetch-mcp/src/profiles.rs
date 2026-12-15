@@ -164,6 +164,7 @@ fn code_mode_projected_tool() -> ProjectedTool {
         operation: CODE_MODE_OPERATION,
         class: OperationClass::Effect,
         cancellable: true,
+        timeout_setting: None,
         tool,
     }
 }

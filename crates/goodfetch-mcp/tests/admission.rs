@@ -1,0 +1,1752 @@
+//! Paused-clock integration tests for MCP engine admission, concurrency caps,
+//! `events.subscribe` cap sharing, queued call deadlines, local overload bounds,
+//! cancellation races, `engine_panicked`, link loss, and reconnect cap changes
+//! (spec #4870, ticket #4908; ADRs 0038, 0079, 0080, 0095).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use goodfetch_mcp::engine::{
+    CallMeta, EngineConnector, EngineLink, EngineLinkBounds, EngineLinkConfig, EngineLinkError,
+    SharedEngineConnector,
+};
+use goodfetch_mcp::profiles::{ProfileName, ResolvedProfile};
+use goodfetch_mcp::resources::ResourceStore;
+use goodfetch_mcp::server::{McpServer, ServerOptions};
+use goodfetch_mcp::transports;
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, TraceContext};
+use goodfetch_sync::Mutex;
+use rmcp::handler::client::ClientHandler;
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
+    ProgressNotificationParam, ServerResult,
+};
+use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient, ServiceExt};
+use serde_json::{Map, Value, json};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+fn paused_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("paused runtime builds")
+}
+
+/// Polls a future once without advancing a paused Tokio clock.
+async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match Pin::new(&mut fut).poll(cx) {
+        Poll::Ready(val) => Poll::Ready(Some(val)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+/// Yields the current task `turns` times without advancing the paused clock.
+async fn pump(turns: usize) {
+    for _ in 0..turns {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Awaits a `JoinHandle` by yielding on a paused clock without triggering
+/// Tokio timer auto-advance.
+async fn await_handle<T>(handle: &mut JoinHandle<T>, label: &str) -> T {
+    for _ in 0..600 {
+        if handle.is_finished() {
+            return handle.await.expect("spawned task should not panic");
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed out waiting (600 yields) for {label}");
+}
+
+#[derive(Clone, Default)]
+struct RecordingClient {
+    progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
+}
+
+impl ClientHandler for RecordingClient {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.progress.lock().push(params);
+    }
+}
+
+/// Controlled JSON-RPC engine peer speaking directly over an in-memory duplex.
+struct FakeEngine {
+    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+    write: WriteHalf<DuplexStream>,
+}
+
+impl FakeEngine {
+    fn new(stream: DuplexStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
+            lines: BufReader::new(read).lines(),
+            write,
+        }
+    }
+
+    async fn read_message(&mut self) -> Message {
+        for _ in 0..600 {
+            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
+                let line = outcome
+                    .expect("engine read error")
+                    .expect("engine stream closed unexpectedly");
+                return serde_json::from_str(&line).expect("valid JSON-RPC message");
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("expected a JSON-RPC message from MCP server, but none arrived within 600 yields");
+    }
+
+    async fn read_request(&mut self) -> Request {
+        match self.read_message().await {
+            Message::Request(req) => req,
+            other => panic!("expected JSON-RPC request, got {other:?}"),
+        }
+    }
+
+    async fn try_read_message(&mut self) -> Option<Message> {
+        for _ in 0..32 {
+            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
+                return outcome.expect("engine read error").map(|line| {
+                    serde_json::from_str::<Message>(&line).expect("valid JSON-RPC message")
+                });
+            }
+            tokio::task::yield_now().await;
+        }
+        None
+    }
+
+    async fn assert_no_message(&mut self, context: &str) {
+        if let Some(msg) = self.try_read_message().await {
+            panic!("expected no engine message ({context}), but received: {msg:?}");
+        }
+    }
+
+    async fn write_json(&mut self, value: &Value) {
+        let mut bytes = serde_json::to_vec(value).expect("JSON value serializes");
+        bytes.push(b'\n');
+        self.write
+            .write_all(&bytes)
+            .await
+            .expect("write to duplex succeeds");
+        self.write.flush().await.expect("flush duplex succeeds");
+    }
+
+    async fn reply_hello(
+        &mut self,
+        id: &RequestId,
+        product: Product,
+        max_calls_in_flight: Option<u64>,
+        timeouts: Vec<Value>,
+    ) {
+        let mut result = Map::new();
+        result.insert("protocol_version".to_owned(), json!("0.1"));
+        result.insert("product".to_owned(), json!(product.as_str()));
+        result.insert("product_version".to_owned(), json!("0.1.0"));
+        result.insert(
+            "engine_instance".to_owned(),
+            json!("01testengineinstance000000"),
+        );
+        if let Some(cap) = max_calls_in_flight {
+            result.insert("max_calls_in_flight".to_owned(), json!(cap));
+        }
+        if !timeouts.is_empty() {
+            result.insert("timeouts".to_owned(), Value::Array(timeouts));
+        }
+        self.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": Value::Object(result),
+        }))
+        .await;
+    }
+
+    async fn reply_ok(&mut self, id: &RequestId, result: Value) {
+        self.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }))
+        .await;
+    }
+
+    async fn reply_error(
+        &mut self,
+        id: &RequestId,
+        code: i32,
+        error_code: &str,
+        retryable: bool,
+        message: &str,
+        details: &Value,
+    ) {
+        let mut data = details.as_object().cloned().unwrap_or_default();
+        data.insert("code".to_owned(), json!(error_code));
+        data.insert("retryable".to_owned(), json!(retryable));
+        self.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+                "data": Value::Object(data),
+            }
+        }))
+        .await;
+    }
+}
+
+struct Harness {
+    client: rmcp::service::RunningService<RoleClient, RecordingClient>,
+    engine: FakeEngine,
+    recorder: RecordingClient,
+    tasks: TaskTracker,
+}
+
+impl Harness {
+    async fn start(
+        product: Product,
+        profile: ProfileName,
+        bounds: EngineLinkBounds,
+        max_calls_in_flight: Option<u64>,
+        hello_timeouts: Vec<Value>,
+    ) -> Self {
+        let tasks = TaskTracker::new();
+        let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
+        let mut engine = FakeEngine::new(fake_engine_side);
+
+        let config = EngineLinkConfig {
+            product,
+            product_version: ProductVersion::parse("0.1.0").expect("valid version"),
+            token: None,
+            live_view_base_url: None,
+        };
+
+        let mut connect_handle = tasks.spawn(async move {
+            EngineLink::connect_with_bounds(mcp_engine_side, config, bounds).await
+        });
+
+        let hello_req = engine.read_request().await;
+        assert_eq!(hello_req.method, "hello");
+        engine
+            .reply_hello(&hello_req.id, product, max_calls_in_flight, hello_timeouts)
+            .await;
+
+        let (link, _hello) = await_handle(&mut connect_handle, "EngineLink::connect_with_bounds")
+            .await
+            .expect("hello handshake succeeded");
+
+        let server = McpServer::new(
+            ServerOptions {
+                product,
+                version: "0.1.0".to_owned(),
+                profile: ResolvedProfile::for_product(product, profile),
+                resources: ResourceStore::default(),
+            },
+            link,
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        tasks.spawn(async move {
+            let _ = transports::serve_io(server, server_read, server_write).await;
+        });
+
+        let recorder = RecordingClient::default();
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let client = recorder
+            .clone()
+            .serve((client_read, client_write))
+            .await
+            .expect("rmcp client initialized");
+
+        Self {
+            client,
+            engine,
+            recorder,
+            tasks,
+        }
+    }
+
+    fn spawn_tool(&self, name: &'static str, args: &Value) -> JoinHandle<CallToolResult> {
+        let peer = self.client.peer().clone();
+        let map = args.as_object().cloned().expect("args must be JSON object");
+        self.tasks.spawn(async move {
+            peer.call_tool(CallToolRequestParams::new(name).with_arguments(map))
+                .await
+                .expect("MCP tools/call transport succeeded")
+        })
+    }
+
+    async fn start_cancellable_tool(
+        &self,
+        name: &'static str,
+        args: &Value,
+    ) -> rmcp::service::RequestHandle<RoleClient> {
+        let map = args.as_object().cloned().expect("args must be JSON object");
+        self.client
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(
+                    CallToolRequestParams::new(name).with_arguments(map),
+                )),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .expect("cancellable tools/call sent")
+    }
+
+    async fn shutdown(self) {
+        let _ = self.client.cancel().await;
+        drop(self.engine);
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
+
+fn unwrap_call_tool_result(result: ServerResult) -> CallToolResult {
+    match result {
+        ServerResult::CallToolResult(outcome) => outcome,
+        other => panic!("expected CallToolResult, got {other:?}"),
+    }
+}
+
+fn expect_error_code(outcome: &CallToolResult, expected_code: &str) -> Value {
+    assert_eq!(
+        outcome.is_error,
+        Some(true),
+        "expected isError=true for {expected_code}, got: {outcome:?}"
+    );
+    let structured = outcome
+        .structured_content
+        .clone()
+        .expect("error CallToolResult carries structuredContent");
+    assert_eq!(
+        structured["code"], expected_code,
+        "unexpected error code in {structured}"
+    );
+    structured
+}
+
+fn page_goto_args(page: &str, url: &str, timeout: Option<Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("page_id".to_owned(), json!(page));
+    map.insert("url".to_owned(), json!(url));
+    if let Some(ms) = timeout {
+        map.insert("timeout".to_owned(), ms);
+    }
+    Value::Object(map)
+}
+
+fn hello_timeouts_fixture() -> Vec<Value> {
+    vec![
+        json!({
+            "key": "timeout.navigation",
+            "value": 800,
+            "layer": "project_configuration"
+        }),
+        json!({
+            "key": "timeout.run",
+            "value": 600,
+            "layer": "user_configuration"
+        }),
+    ]
+}
+
+#[test]
+fn cap_one_interleaves_tools_skips_subscription_and_keeps_cancel_control_available() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        // Tool 1 carries a progressToken; under cap == 1, MCP skips persistent
+        // `events.subscribe` (D1) so the single slot is not deadlocked.
+        let handle1 = harness
+            .start_cancellable_tool("run_finish", &json!({ "run_id": "r1" }))
+            .await;
+
+        let req1 = harness.engine.read_request().await;
+        assert_eq!(req1.method, "run.finish");
+
+        let mut call2 = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/2", None),
+        );
+        let mut call3 = harness.spawn_tool("run_report", &json!({ "run_id": "r1" }));
+
+        harness
+            .engine
+            .assert_no_message("cap 1 full: no events.subscribe and no queued tool sent")
+            .await;
+
+        // Control traffic (`$/cancel`) stays operable while cap 1 is full.
+        handle1
+            .cancel(Some("abort tool 1".to_owned()))
+            .await
+            .expect("cancel notification sent");
+
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => {
+                assert_eq!(notif.method, "$/cancel");
+                assert_eq!(
+                    RequestId::Number(notif.params.unwrap()["id"].as_i64().unwrap()),
+                    req1.id
+                );
+            }
+            other => panic!("expected $/cancel notification, got {other:?}"),
+        }
+
+        harness
+            .engine
+            .assert_no_message("cancelled in-flight Tool 1 still holds cap 1 until reply")
+            .await;
+
+        harness
+            .engine
+            .reply_error(
+                &req1.id,
+                -32004,
+                "call_cancelled",
+                false,
+                "cancelled",
+                &json!({ "by": "client" }),
+            )
+            .await;
+
+        // Tool 2 dispatches next in strict FIFO order; Tool 3 still waits.
+        let req2 = harness.engine.read_request().await;
+        assert_eq!(req2.method, "page.goto");
+        harness
+            .engine
+            .assert_no_message("Tool 3 must stay queued behind Tool 2")
+            .await;
+
+        harness
+            .engine
+            .reply_ok(
+                &req2.id,
+                json!({ "url": "https://example.com/2", "status": 200 }),
+            )
+            .await;
+        let out2 = await_handle(&mut call2, "Tool 2").await;
+        assert_ne!(out2.is_error, Some(true));
+
+        let req3 = harness.engine.read_request().await;
+        assert_eq!(req3.method, "run.report");
+        harness
+            .engine
+            .reply_ok(&req3.id, json!({ "run_id": "r1", "status": "finished" }))
+            .await;
+        let out3 = await_handle(&mut call3, "Tool 3").await;
+        assert_eq!(out3.structured_content.unwrap()["run_id"], "r1");
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn cap_one_keeps_sequence_credit_control_traffic_available() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Foxhound,
+            ProfileName::Crawl,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let mut records_call = harness.spawn_tool("run_records", &json!({ "run_id": "r1" }));
+        let records_req = harness.engine.read_request().await;
+        assert_eq!(records_req.method, "run.records");
+
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => {
+                assert_eq!(notif.method, "$/credit");
+                assert_eq!(
+                    RequestId::Number(notif.params.unwrap()["id"].as_i64().unwrap()),
+                    records_req.id
+                );
+            }
+            other => panic!("expected initial $/credit notification, got {other:?}"),
+        }
+
+        let mut waiting_call = harness.spawn_tool("run_report", &json!({ "run_id": "r1" }));
+        harness
+            .engine
+            .assert_no_message("waiting_call must wait while run.records holds cap 1")
+            .await;
+
+        harness
+            .engine
+            .write_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/record",
+                "params": { "id": records_req.id, "record": { "title": "one" } }
+            }))
+            .await;
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected replenish $/credit notification, got {other:?}"),
+        }
+
+        harness.engine.reply_ok(&records_req.id, json!({})).await;
+        let records_out = await_handle(&mut records_call, "run_records").await;
+        assert_eq!(records_out.structured_content.unwrap()["count"], 1);
+
+        let waiting_req = harness.engine.read_request().await;
+        assert_eq!(waiting_req.method, "run.report");
+        harness
+            .engine
+            .reply_ok(&waiting_req.id, json!({ "run_id": "r1" }))
+            .await;
+        let _ = await_handle(&mut waiting_call, "waiting_call").await;
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn cap_two_shares_slot_with_events_subscribe_and_handles_out_of_order_replies() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(2),
+            Vec::new(),
+        )
+        .await;
+
+        // Tool 1 opens `events.subscribe` (place 1/2) AND `run.finish` (place 2/2).
+        let handle1 = harness
+            .start_cancellable_tool("run_finish", &json!({ "run_id": "r2" }))
+            .await;
+        let mut call1 = harness
+            .tasks
+            .spawn(async move { unwrap_call_tool_result(handle1.await_response().await.unwrap()) });
+
+        let sub_req = harness.engine.read_request().await;
+        assert_eq!(sub_req.method, "events.subscribe");
+        let sub_id = sub_req.id.clone();
+
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit for events.subscribe, got {other:?}"),
+        }
+
+        let first_req = harness.engine.read_request().await;
+        assert_eq!(first_req.method, "run.finish");
+
+        // Tool 2 MUST queue because `events.subscribe` + `run.finish` occupy both places.
+        let mut call2 = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/wait", None),
+        );
+        harness
+            .engine
+            .assert_no_message("cap 2 occupied by events.subscribe + Tool 1")
+            .await;
+
+        // Progress forwarding + `$/credit` control replenishment stay available at cap 2.
+        harness
+            .engine
+            .write_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/events",
+                "params": {
+                    "id": sub_id,
+                    "events": [{
+                        "position": 1,
+                        "event": "warning",
+                        "data": { "run_id": "r2", "message": "cap-2 progress" }
+                    }]
+                }
+            }))
+            .await;
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit replenishment, got {other:?}"),
+        }
+        pump(16).await;
+        assert!(
+            harness
+                .recorder
+                .progress
+                .lock()
+                .iter()
+                .any(|p| p.message.as_deref() == Some("warning: cap-2 progress")),
+            "progress update forwarded over Subscription while cap 2 is full"
+        );
+
+        // Ending `events.subscribe` frees 1 place -> Tool 2 dispatches while Tool 1 is active.
+        harness.engine.reply_ok(&sub_id, json!({})).await;
+        let second_req = harness.engine.read_request().await;
+        assert_eq!(second_req.method, "page.goto");
+
+        let mut call3 = harness.spawn_tool("run_report", &json!({ "run_id": "r2" }));
+        harness
+            .engine
+            .assert_no_message("cap 2 full with Tool 1 + Tool 2")
+            .await;
+
+        // Out-of-order replies: answer Tool 2 -> dispatches Tool 3 -> answer Tool 3 -> Tool 1.
+        harness
+            .engine
+            .reply_ok(&second_req.id, json!({ "status": 201 }))
+            .await;
+        let out2 = await_handle(&mut call2, "Tool 2 out-of-order").await;
+        assert_eq!(out2.structured_content.unwrap()["status"], 201);
+
+        let third_req = harness.engine.read_request().await;
+        assert_eq!(third_req.method, "run.report");
+        harness
+            .engine
+            .reply_ok(&third_req.id, json!({ "status": "ok-3" }))
+            .await;
+        let out3 = await_handle(&mut call3, "Tool 3 out-of-order").await;
+        assert_eq!(out3.structured_content.unwrap()["status"], "ok-3");
+
+        harness
+            .engine
+            .reply_ok(&first_req.id, json!({ "status": "finished-1" }))
+            .await;
+        let out1 = await_handle(&mut call1, "Tool 1").await;
+        assert_eq!(out1.structured_content.unwrap()["status"], "finished-1");
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn uncapped_hello_dispatches_concurrent_tools_and_subscription_without_queueing() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            None,
+            Vec::new(),
+        )
+        .await;
+
+        let handle1 = harness
+            .start_cancellable_tool("run_finish", &json!({ "run_id": "ru" }))
+            .await;
+        let mut call1 = harness
+            .tasks
+            .spawn(async move { unwrap_call_tool_result(handle1.await_response().await.unwrap()) });
+        let mut call2 = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/a", None),
+        );
+        let mut call3 = harness.spawn_tool("run_report", &json!({ "run_id": "ru" }));
+
+        let mut req_ids: BTreeMap<String, RequestId> = BTreeMap::new();
+        for _ in 0..5 {
+            match harness.engine.read_message().await {
+                Message::Request(req) => {
+                    req_ids.insert(req.method, req.id);
+                }
+                Message::Notification(notif) if notif.method == "$/credit" => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+            if req_ids.len() == 4 {
+                break;
+            }
+        }
+        assert!(req_ids.contains_key("events.subscribe"));
+        assert!(req_ids.contains_key("run.finish"));
+        assert!(req_ids.contains_key("page.goto"));
+        assert!(req_ids.contains_key("run.report"));
+
+        harness
+            .engine
+            .reply_ok(&req_ids["run.report"], json!({ "which": 3 }))
+            .await;
+        harness
+            .engine
+            .reply_ok(&req_ids["run.finish"], json!({ "which": 1 }))
+            .await;
+        harness
+            .engine
+            .reply_ok(&req_ids["page.goto"], json!({ "which": 2 }))
+            .await;
+
+        assert_eq!(
+            await_handle(&mut call3, "call3")
+                .await
+                .structured_content
+                .unwrap()["which"],
+            3
+        );
+        assert_eq!(
+            await_handle(&mut call1, "call1")
+                .await
+                .structured_content
+                .unwrap()["which"],
+            1
+        );
+        assert_eq!(
+            await_handle(&mut call2, "call2")
+                .await
+                .structured_content
+                .unwrap()["which"],
+            2
+        );
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn queued_deadline_expiry_and_late_timer_dispatch_guard() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let mut holder = harness.spawn_tool("run_report", &json!({ "run_id": "hold" }));
+        let holder_req = harness.engine.read_request().await;
+
+        // Part A: normal queued expiry before dispatch.
+        let mut queued_expire = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/expire", Some(json!(500))),
+        );
+        pump(16).await;
+        harness
+            .engine
+            .assert_no_message("queued call must not dispatch while holder occupies cap 1")
+            .await;
+
+        tokio::time::advance(Duration::from_millis(499)).await;
+        pump(16).await;
+        assert!(
+            !queued_expire.is_finished(),
+            "call must not expire 1 ms early"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let expired_out = await_handle(&mut queued_expire, "queued deadline expiry").await;
+        let err = expect_error_code(&expired_out, "deadline_exceeded");
+        assert_eq!(err["waited_for"], "calls_in_flight");
+        assert_eq!(err["limit"]["key"], "timeout.navigation");
+        assert_eq!(err["limit"]["value"], 500);
+        assert_eq!(err["limit"]["layer"], "run");
+        assert_eq!(err["limit"]["origin"], "argument");
+        assert!(err["elapsed"].as_u64().unwrap() >= 500);
+        assert!(err["fix"].as_str().is_some());
+        harness
+            .engine
+            .assert_no_message("expired call must never be sent to engine")
+            .await;
+
+        // Part B: late-timer dispatch-time guard when slot frees right across expiry.
+        let mut late_expire = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/late", Some(json!(400))),
+        );
+        pump(8).await;
+        let mut survivor = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/survivor", Some(json!(5000))),
+        );
+        pump(16).await;
+
+        tokio::time::advance(Duration::from_millis(399)).await;
+        pump(8).await;
+        assert!(!late_expire.is_finished());
+
+        harness
+            .engine
+            .reply_ok(&holder_req.id, json!({ "run_id": "hold" }))
+            .await;
+        tokio::time::advance(Duration::from_millis(2)).await;
+
+        let late_out = await_handle(&mut late_expire, "late-timer expired call").await;
+        let late_err = expect_error_code(&late_out, "deadline_exceeded");
+        assert_eq!(late_err["waited_for"], "calls_in_flight");
+
+        let survivor_req = harness.engine.read_request().await;
+        assert_eq!(survivor_req.method, "page.goto");
+        let survivor_params = survivor_req.params.unwrap();
+        assert_eq!(survivor_params["url"], "https://example.com/survivor");
+        assert_eq!(survivor_params["timeout"], 4599);
+
+        harness
+            .engine
+            .reply_ok(&survivor_req.id, json!({ "status": 200 }))
+            .await;
+        let _ = await_handle(&mut holder, "holder").await;
+        let survivor_out = await_handle(&mut survivor, "survivor").await;
+        assert_ne!(survivor_out.is_error, Some(true));
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn explicit_timeout_subtracts_queue_wait_and_enforces_one_ms_floor() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let mut call1 = harness.spawn_tool("run_report", &json!({ "run_id": "r1" }));
+        let first_req = harness.engine.read_request().await;
+
+        // 1000 ms explicit timeout waits 400 ms in queue -> dispatches with 600 ms.
+        let mut call2 = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/sub", Some(json!(1000))),
+        );
+        pump(16).await;
+        tokio::time::advance(Duration::from_millis(400)).await;
+        pump(8).await;
+
+        harness
+            .engine
+            .reply_ok(&first_req.id, json!({ "ok": 1 }))
+            .await;
+        let _ = await_handle(&mut call1, "call1").await;
+
+        let second_req = harness.engine.read_request().await;
+        assert_eq!(second_req.method, "page.goto");
+        assert_eq!(second_req.params.unwrap()["timeout"], 600);
+
+        // 500 ms explicit timeout waits 499.6 ms (0.4 ms left while eligible) -> 1 ms floor.
+        let mut call3 = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/floor", Some(json!(500))),
+        );
+        pump(16).await;
+        tokio::time::advance(Duration::from_micros(499_600)).await;
+        pump(8).await;
+        assert!(!call3.is_finished(), "0.4 ms left is still eligible");
+
+        harness
+            .engine
+            .reply_ok(&second_req.id, json!({ "ok": 2 }))
+            .await;
+        let _ = await_handle(&mut call2, "call2").await;
+
+        let third_req = harness.engine.read_request().await;
+        assert_eq!(third_req.method, "page.goto");
+        assert_eq!(third_req.params.unwrap()["timeout"], 1);
+
+        harness
+            .engine
+            .reply_ok(&third_req.id, json!({ "ok": 3 }))
+            .await;
+        let out3 = await_handle(&mut call3, "call3").await;
+        assert_ne!(out3.is_error, Some(true));
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn hello_timeouts_defaults_preserve_layer_and_pass_through_null_zero_invalid() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            hello_timeouts_fixture(),
+        )
+        .await;
+
+        let mut holder = harness.spawn_tool("run_report", &json!({ "run_id": "h1" }));
+        let holder_req = harness.engine.read_request().await;
+
+        // Resolved default expires in queue preserving `layer` and absent `origin`.
+        let mut default_expire = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/def-exp", None),
+        );
+        pump(16).await;
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let exp_out = await_handle(&mut default_expire, "resolved default expiry").await;
+        let exp_err = expect_error_code(&exp_out, "deadline_exceeded");
+        assert_eq!(exp_err["waited_for"], "calls_in_flight");
+        assert_eq!(exp_err["limit"]["key"], "timeout.navigation");
+        assert_eq!(exp_err["limit"]["value"], 800);
+        assert_eq!(exp_err["limit"]["layer"], "project_configuration");
+        assert!(exp_err["limit"].get("origin").is_none());
+
+        // Resolved default dispatches before expiry WITHOUT injecting `timeout` on wire.
+        let mut default_dispatch = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/def-ok", None),
+        );
+        pump(16).await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        harness.engine.reply_ok(&holder_req.id, json!({})).await;
+        let _ = await_handle(&mut holder, "holder").await;
+
+        let def_req = harness.engine.read_request().await;
+        assert_eq!(def_req.method, "page.goto");
+        assert!(def_req.params.as_ref().unwrap().get("timeout").is_none());
+
+        // `null`, `0`, and invalid timeout pass through untouched past hello.timeouts.
+        let mut pt_null = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/null", Some(Value::Null)),
+        );
+        pump(8).await;
+        let mut pt_zero = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/zero", Some(json!(0))),
+        );
+        pump(8).await;
+        let mut pt_bad = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/bad", Some(json!("nope"))),
+        );
+        pump(16).await;
+
+        tokio::time::advance(Duration::from_millis(2000)).await;
+        pump(16).await;
+        assert!(!pt_null.is_finished());
+        assert!(!pt_zero.is_finished());
+        assert!(!pt_bad.is_finished());
+
+        harness.engine.reply_ok(&def_req.id, json!({})).await;
+        let _ = await_handle(&mut default_dispatch, "default_dispatch").await;
+
+        let null_req = harness.engine.read_request().await;
+        assert_eq!(null_req.params.unwrap()["timeout"], Value::Null);
+        harness.engine.reply_ok(&null_req.id, json!({})).await;
+        let _ = await_handle(&mut pt_null, "pt_null").await;
+
+        let zero_req = harness.engine.read_request().await;
+        assert_eq!(zero_req.params.unwrap()["timeout"], json!(0));
+        harness
+            .engine
+            .reply_error(
+                &zero_req.id,
+                -32001,
+                "setting_invalid",
+                false,
+                "timeout must be >= 1",
+                &json!({ "key": "timeout.navigation" }),
+            )
+            .await;
+        let zero_out = await_handle(&mut pt_zero, "pt_zero").await;
+        expect_error_code(&zero_out, "setting_invalid");
+
+        let bad_req = harness.engine.read_request().await;
+        assert_eq!(bad_req.params.unwrap()["timeout"], json!("nope"));
+        harness
+            .engine
+            .reply_error(
+                &bad_req.id,
+                -32001,
+                "setting_invalid",
+                false,
+                "invalid timeout",
+                &json!({ "key": "timeout.navigation" }),
+            )
+            .await;
+        let bad_out = await_handle(&mut pt_bad, "pt_bad").await;
+        expect_error_code(&bad_out, "setting_invalid");
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn opener_lifetime_preserved_vs_run_finish_bounded_and_absent_setting() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            hello_timeouts_fixture(),
+        )
+        .await;
+
+        let mut hold = harness.spawn_tool("run_report", &json!({ "run_id": "h" }));
+        let hold_req = harness.engine.read_request().await;
+
+        // `run_start` opener preserves Run lifetime timeout (never expires/rewrites in queue).
+        let mut opener_run = harness.spawn_tool("run_start", &json!({ "timeout": 200 }));
+        pump(16).await;
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        pump(16).await;
+        assert!(!opener_run.is_finished());
+
+        harness.engine.reply_ok(&hold_req.id, json!({})).await;
+        let _ = await_handle(&mut hold, "hold").await;
+        let start_req = harness.engine.read_request().await;
+        assert_eq!(start_req.method, "run.start");
+        assert_eq!(start_req.params.unwrap()["timeout"], json!(200));
+
+        // `run_finish` IS bounded: explicit subtracts, omitted uses hello.timeouts.
+        let mut finish_explicit =
+            harness.spawn_tool("run_finish", &json!({ "run_id": "r1", "timeout": 1000 }));
+        pump(8).await;
+        let mut finish_default = harness.spawn_tool("run_finish", &json!({ "run_id": "r1" }));
+        pump(16).await;
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        harness
+            .engine
+            .reply_ok(&start_req.id, json!({ "run_id": "r1" }))
+            .await;
+        let _ = await_handle(&mut opener_run, "opener_run").await;
+
+        let fin_req = harness.engine.read_request().await;
+        assert_eq!(fin_req.method, "run.finish");
+        assert_eq!(fin_req.params.unwrap()["timeout"], json!(600));
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let fin_def_out = await_handle(&mut finish_default, "finish_default expiry").await;
+        let fin_def_err = expect_error_code(&fin_def_out, "deadline_exceeded");
+        assert_eq!(fin_def_err["waited_for"], "calls_in_flight");
+        assert_eq!(fin_def_err["limit"]["key"], "timeout.run");
+        assert_eq!(fin_def_err["limit"]["layer"], "user_configuration");
+
+        harness.engine.reply_ok(&fin_req.id, json!({})).await;
+        let _ = await_handle(&mut finish_explicit, "finish_explicit").await;
+        harness.shutdown().await;
+
+        // Foxhound `crawl_start` opener preserves Run lifetime timeout untouched.
+        let mut fox = Harness::start(
+            Product::Foxhound,
+            ProfileName::Crawl,
+            EngineLinkBounds::default(),
+            Some(1),
+            hello_timeouts_fixture(),
+        )
+        .await;
+        let mut fox_hold = fox.spawn_tool("run_report", &json!({ "run_id": "fh" }));
+        let fox_hold_req = fox.engine.read_request().await;
+
+        let mut crawl_open =
+            fox.spawn_tool("crawl_start", &json!({ "declaration": {}, "timeout": 200 }));
+        pump(16).await;
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        pump(16).await;
+        assert!(!crawl_open.is_finished());
+        fox.engine.reply_ok(&fox_hold_req.id, json!({})).await;
+        let _ = await_handle(&mut fox_hold, "fox_hold").await;
+
+        let crawl_req = fox.engine.read_request().await;
+        assert_eq!(crawl_req.method, "crawl.start");
+        assert_eq!(crawl_req.params.unwrap()["timeout"], json!(200));
+        fox.engine
+            .reply_ok(&crawl_req.id, json!({ "run_id": "c1" }))
+            .await;
+        let _ = await_handle(&mut crawl_open, "crawl_open").await;
+        fox.shutdown().await;
+
+        // Absent setting in hello.timeouts invents no queue timer.
+        let mut no_setting = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+        let mut unbounded_hold = no_setting.spawn_tool("run_report", &json!({ "run_id": "ns" }));
+        let unbounded_hold_req = no_setting.engine.read_request().await;
+        let mut unbounded_goto = no_setting.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/no-setting", None),
+        );
+        pump(16).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        pump(16).await;
+        assert!(!unbounded_goto.is_finished());
+        no_setting
+            .engine
+            .reply_ok(&unbounded_hold_req.id, json!({}))
+            .await;
+        let _ = await_handle(&mut unbounded_hold, "unbounded_hold").await;
+        let goto_req = no_setting.engine.read_request().await;
+        no_setting.engine.reply_ok(&goto_req.id, json!({})).await;
+        let _ = await_handle(&mut unbounded_goto, "unbounded_goto").await;
+        no_setting.shutdown().await;
+    });
+}
+
+#[test]
+fn invalid_bounds_rejected_with_setting_invalid() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let base_config = || EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+        };
+
+        let (a, _b) = tokio::io::duplex(1024);
+        let err_pending = EngineLink::connect_with_bounds(
+            a,
+            base_config(),
+            EngineLinkBounds {
+                max_pending_calls: Some(0),
+                max_queued_write_bytes: None,
+            },
+        )
+        .await
+        .expect_err("zero max_pending_calls must fail");
+        match err_pending {
+            EngineLinkError::Refused(obj) => {
+                assert_eq!(obj.data.code, "setting_invalid");
+                assert_eq!(obj.data.details["key"], "connection.max_pending_calls");
+            }
+            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+        }
+
+        let (a, _b) = tokio::io::duplex(1024);
+        let err_bytes = EngineLink::connect_with_bounds(
+            a,
+            base_config(),
+            EngineLinkBounds {
+                max_pending_calls: None,
+                max_queued_write_bytes: Some(0),
+            },
+        )
+        .await
+        .expect_err("zero max_queued_write_bytes must fail");
+        match err_bytes {
+            EngineLinkError::Refused(obj) => {
+                assert_eq!(obj.data.code, "setting_invalid");
+                assert_eq!(obj.data.details["key"], "connection.max_queued_write_bytes");
+            }
+            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn pending_calls_overload_distinct_from_too_many_calls_without_retry() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        // `pending_calls` overload bound.
+        let mut pending_h = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds {
+                max_pending_calls: Some(2),
+                max_queued_write_bytes: None,
+            },
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let mut p1 = pending_h.spawn_tool("run_report", &json!({ "run_id": "p1" }));
+        let p1_req = pending_h.engine.read_request().await;
+        let mut p2 = pending_h.spawn_tool("run_report", &json!({ "run_id": "p2" }));
+        pump(16).await;
+
+        let mut p3 = pending_h.spawn_tool("run_report", &json!({ "run_id": "p3" }));
+        let p3_out = await_handle(&mut p3, "p3 overload").await;
+        let p3_err = expect_error_code(&p3_out, "connection_overloaded");
+        assert_eq!(p3_err["bound"], "pending_calls");
+        assert_eq!(p3_err["value"], 2);
+        assert_eq!(p3_err["retryable"], true);
+        pending_h
+            .engine
+            .assert_no_message("overloaded p3 must never reach engine")
+            .await;
+
+        pending_h.engine.reply_ok(&p1_req.id, json!({})).await;
+        let _ = await_handle(&mut p1, "p1").await;
+        let p2_req = pending_h.engine.read_request().await;
+        let mut p4 = pending_h.spawn_tool("run_report", &json!({ "run_id": "p4" }));
+        pending_h.engine.reply_ok(&p2_req.id, json!({})).await;
+        let _ = await_handle(&mut p2, "p2").await;
+        let p4_req = pending_h.engine.read_request().await;
+        pending_h.engine.reply_ok(&p4_req.id, json!({})).await;
+        let p4_out = await_handle(&mut p4, "p4").await;
+        assert_ne!(p4_out.is_error, Some(true));
+        pending_h.shutdown().await;
+
+        // Engine `too_many_calls` distinct from `connection_overloaded` and NEVER retried.
+        let mut tmc_h = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            None,
+            Vec::new(),
+        )
+        .await;
+        let mut tmc_call = tmc_h.spawn_tool("run_report", &json!({ "run_id": "tmc" }));
+        let tmc_req = loop {
+            match tmc_h.engine.read_message().await {
+                Message::Request(req) if req.method == "events.subscribe" => {}
+                Message::Notification(notif) if notif.method == "$/credit" => {}
+                Message::Request(req) => break req,
+                other => panic!("unexpected engine message: {other:?}"),
+            }
+        };
+        assert_eq!(tmc_req.method, "run.report");
+        tmc_h
+            .engine
+            .reply_error(
+                &tmc_req.id,
+                -32005,
+                "too_many_calls",
+                true,
+                "engine cap reached",
+                &json!({ "max": 1 }),
+            )
+            .await;
+        let tmc_out = await_handle(&mut tmc_call, "too_many_calls").await;
+        let tmc_err = expect_error_code(&tmc_out, "too_many_calls");
+        assert_eq!(tmc_err["max"], 1);
+        tmc_h
+            .engine
+            .assert_no_message("too_many_calls must never be retried automatically")
+            .await;
+        tmc_h.shutdown().await;
+    });
+}
+
+#[test]
+fn queued_write_bytes_overload_and_oversized_when_empty() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut bytes_h = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds {
+                max_pending_calls: None,
+                max_queued_write_bytes: Some(120),
+            },
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let long_url = format!("https://example.com/{}", "x".repeat(180));
+        // Waiting bytes == 0 -> single oversized message (> 120 bytes) IS admitted.
+        let mut b1 = bytes_h.spawn_tool("page_goto", &page_goto_args("p1", &long_url, None));
+        let b1_req = bytes_h.engine.read_request().await;
+        pump(16).await;
+
+        // Waiting bytes == 0 again -> oversized b2 is admitted and stays queued (> 120 bytes).
+        let mut b2 = bytes_h.spawn_tool("page_goto", &page_goto_args("p1", &long_url, None));
+        pump(16).await;
+
+        // Waiting > 0 and waiting + len > 120 -> refused unsent with `queued_write_bytes`.
+        let mut b3 = bytes_h.spawn_tool("run_report", &json!({ "run_id": "b3" }));
+        let b3_out = await_handle(&mut b3, "b3 queued_write_bytes overload").await;
+        let b3_err = expect_error_code(&b3_out, "connection_overloaded");
+        assert_eq!(b3_err["bound"], "queued_write_bytes");
+        assert_eq!(b3_err["value"], 120);
+        bytes_h
+            .engine
+            .assert_no_message("b3 must never reach engine")
+            .await;
+
+        bytes_h.engine.reply_ok(&b1_req.id, json!({})).await;
+        let _ = await_handle(&mut b1, "b1").await;
+        let b2_req = bytes_h.engine.read_request().await;
+        bytes_h.engine.reply_ok(&b2_req.id, json!({})).await;
+        let _ = await_handle(&mut b2, "b2").await;
+
+        let mut b4 = bytes_h.spawn_tool("run_report", &json!({ "run_id": "b4" }));
+        let b4_req = bytes_h.engine.read_request().await;
+        bytes_h.engine.reply_ok(&b4_req.id, json!({})).await;
+        let b4_out = await_handle(&mut b4, "b4").await;
+        assert_ne!(b4_out.is_error, Some(true));
+        bytes_h.shutdown().await;
+    });
+}
+
+#[test]
+fn queued_cancel_drops_unsent_without_cancel_notification() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        let mut hold = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/hold", None),
+        );
+        let hold_req = harness.engine.read_request().await;
+
+        let queued_handle = harness
+            .start_cancellable_tool(
+                "page_goto",
+                &page_goto_args("p1", "https://example.com/queued-cancel", None),
+            )
+            .await;
+        pump(16).await;
+        let mut after_cancel = harness.spawn_tool("run_report", &json!({ "run_id": "after" }));
+        pump(16).await;
+
+        queued_handle
+            .cancel(Some("never send".to_owned()))
+            .await
+            .expect("cancel queued tool");
+        harness
+            .engine
+            .assert_no_message("queued cancel must send NO $/cancel")
+            .await;
+
+        harness.engine.reply_ok(&hold_req.id, json!({})).await;
+        let _ = await_handle(&mut hold, "hold").await;
+        let after_req = harness.engine.read_request().await;
+        assert_eq!(after_req.method, "run.report");
+        harness.engine.reply_ok(&after_req.id, json!({})).await;
+        let _ = await_handle(&mut after_cancel, "after_cancel").await;
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn direct_link_queued_cancel_returns_call_cancelled() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let (mcp_io, engine_io) = tokio::io::duplex(16 * 1024);
+        let mut engine = FakeEngine::new(engine_io);
+        let config = EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+        };
+        let mut conn = tasks.spawn(EngineLink::connect(mcp_io, config));
+        let hello = engine.read_request().await;
+        engine
+            .reply_hello(&hello.id, Product::Collie, Some(1), Vec::new())
+            .await;
+        let (link, _) = await_handle(&mut conn, "direct link connect")
+            .await
+            .expect("connected");
+
+        let link1 = link.clone();
+        let mut direct1 = tasks.spawn(async move {
+            link1
+                .call(
+                    "run.report",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta {
+                        cancellable: false,
+                        timeout_setting: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        let d1_req = engine.read_request().await;
+
+        let cancel2 = CancellationToken::new();
+        let cancel2_child = cancel2.clone();
+        let link2 = link.clone();
+        let mut direct2 = tasks.spawn(async move {
+            link2
+                .call(
+                    "page.goto",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: Some("timeout.navigation"),
+                    },
+                    cancel2_child,
+                )
+                .await
+        });
+        pump(16).await;
+
+        cancel2.cancel();
+        let err2 = await_handle(&mut direct2, "direct queued cancel")
+            .await
+            .expect_err("cancelled call must return Err");
+        assert_eq!(err2.data.code, "call_cancelled");
+        assert_eq!(err2.data.details["by"], "client");
+        engine
+            .assert_no_message("direct queued cancel sends no $/cancel and no request")
+            .await;
+
+        engine.reply_ok(&d1_req.id, json!({})).await;
+        let _ = await_handle(&mut direct1, "direct1").await.unwrap();
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn inflight_cancellable_vs_non_cancellable_cancel_holds_slot_and_isolates_sibling() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        // (a) Cancellable in-flight cancel: sends `$/cancel`, holds slot until reply,
+        // and lets an ordinary Ok answer win cleanly.
+        let inflight_cancellable = harness
+            .start_cancellable_tool(
+                "page_goto",
+                &page_goto_args("p1", "https://example.com/inflight-cancel", None),
+            )
+            .await;
+        let cancel_req = harness.engine.read_request().await;
+        let mut waiter = harness.spawn_tool("run_report", &json!({ "run_id": "wb" }));
+        pump(16).await;
+
+        inflight_cancellable
+            .cancel(Some("cancel in flight".to_owned()))
+            .await
+            .expect("cancel in-flight");
+        match harness.engine.read_message().await {
+            Message::Notification(notif) => {
+                assert_eq!(notif.method, "$/cancel");
+                assert_eq!(
+                    RequestId::Number(notif.params.unwrap()["id"].as_i64().unwrap()),
+                    cancel_req.id
+                );
+            }
+            other => panic!("expected $/cancel for cancellable in-flight tool, got {other:?}"),
+        }
+        harness
+            .engine
+            .assert_no_message("waiter must wait until cancelled call gets its reply")
+            .await;
+
+        harness
+            .engine
+            .reply_ok(&cancel_req.id, json!({ "status": 200 }))
+            .await;
+        let wb_req = harness.engine.read_request().await;
+        assert_eq!(wb_req.method, "run.report");
+        harness.engine.reply_ok(&wb_req.id, json!({})).await;
+        let wb_out = await_handle(&mut waiter, "waiter").await;
+        assert_ne!(wb_out.is_error, Some(true));
+
+        // (b) Non-cancellable in-flight cancel (`run_start`): NO `$/cancel`, slot held
+        // until reply, sibling queued tool stays isolated & succeeds.
+        let non_cancellable = harness
+            .start_cancellable_tool("run_start", &json!({}))
+            .await;
+        let nc_req = harness.engine.read_request().await;
+        assert_eq!(nc_req.method, "run.start");
+
+        let mut sibling = harness.spawn_tool("run_report", &json!({ "run_id": "sib" }));
+        pump(16).await;
+
+        non_cancellable
+            .cancel(Some("caller gave up on non-cancellable".to_owned()))
+            .await
+            .expect("cancel non-cancellable");
+        harness
+            .engine
+            .assert_no_message("non-cancellable cancel sends NO $/cancel and holds slot")
+            .await;
+
+        harness
+            .engine
+            .reply_ok(&nc_req.id, json!({ "run_id": "nc1" }))
+            .await;
+        let sib_req = harness.engine.read_request().await;
+        harness
+            .engine
+            .reply_ok(&sib_req.id, json!({ "run_id": "sib", "ok": true }))
+            .await;
+        let sib_out = await_handle(&mut sibling, "isolated sibling").await;
+        assert_eq!(sib_out.structured_content.unwrap()["ok"], true);
+
+        harness.shutdown().await;
+    });
+}
+
+#[test]
+fn engine_panicked_and_shared_link_loss_without_prohibited_replay() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        // (a) `engine_panicked`: fails Tool 1 and releases slot for Tool 2.
+        let mut panicking = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/panic", None),
+        );
+        let panic_req = harness.engine.read_request().await;
+        let mut after_panic = harness.spawn_tool("run_report", &json!({ "run_id": "after-panic" }));
+        pump(16).await;
+
+        harness
+            .engine
+            .reply_error(
+                &panic_req.id,
+                -32603,
+                "engine_panicked",
+                false,
+                "engine task panicked",
+                &json!({}),
+            )
+            .await;
+        let panic_out = await_handle(&mut panicking, "engine_panicked call").await;
+        expect_error_code(&panic_out, "engine_panicked");
+
+        let ap_req = harness.engine.read_request().await;
+        assert_eq!(ap_req.method, "run.report");
+        harness
+            .engine
+            .reply_ok(&ap_req.id, json!({ "run_id": "after-panic", "ok": true }))
+            .await;
+        let ap_out = await_handle(&mut after_panic, "after_panic").await;
+        assert_eq!(ap_out.structured_content.unwrap()["ok"], true);
+
+        // (b) Shared link loss (`connection_lost`, zero prohibited replay of `run.start`).
+        let mut in_flight_start = harness.spawn_tool("run_start", &json!({}));
+        let start_req = harness.engine.read_request().await;
+        assert_eq!(start_req.method, "run.start");
+        let mut queued_goto = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/lost", None),
+        );
+        pump(16).await;
+
+        let after_loss_peer = harness.client.peer().clone();
+        drop(harness.engine);
+        let start_out = await_handle(&mut in_flight_start, "in-flight run_start").await;
+        expect_error_code(&start_out, "connection_lost");
+        let goto_out = await_handle(&mut queued_goto, "queued page_goto").await;
+        expect_error_code(&goto_out, "connection_lost");
+
+        let mut after_loss =
+            harness.tasks.spawn(async move {
+                after_loss_peer
+                    .call_tool(CallToolRequestParams::new("run_report").with_arguments(
+                        json!({ "run_id": "closed" }).as_object().cloned().unwrap(),
+                    ))
+                    .await
+                    .expect("MCP tools/call transport succeeded")
+            });
+        let after_loss_out = await_handle(&mut after_loss, "post-loss call").await;
+        expect_error_code(&after_loss_out, "connection_lost");
+
+        let _ = harness.client.cancel().await;
+        harness.tasks.close();
+        harness.tasks.wait().await;
+    });
+}
+
+/// Connector opening a fresh `EngineLink` per MCP session with a caller-supplied
+/// cap per connection so reconnect / new-session cap changes are exercised.
+struct ScriptedConnector {
+    caps: Mutex<VecDeque<Option<u64>>>,
+    engines: Mutex<Vec<FakeEngine>>,
+    tasks: TaskTracker,
+}
+
+impl EngineConnector for ScriptedConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        Box::pin(async move {
+            let cap = self.caps.lock().pop_front().flatten();
+            let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+            let mut engine = FakeEngine::new(engine_io);
+            let config = EngineLinkConfig {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.1.0").expect("valid version"),
+                token: None,
+                live_view_base_url: None,
+            };
+            let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
+            let hello = engine.read_request().await;
+            engine
+                .reply_hello(&hello.id, Product::Collie, cap, Vec::new())
+                .await;
+            let (link, _) = await_handle(&mut handle, "scripted connect").await?;
+            self.engines.lock().push(engine);
+            Ok(link)
+        })
+    }
+}
+
+struct ArcConnector(Arc<ScriptedConnector>);
+
+impl EngineConnector for ArcConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        self.0.connect()
+    }
+}
+
+async fn open_scripted_session(
+    shared: SharedEngineConnector,
+    tasks: &TaskTracker,
+) -> rmcp::service::RunningService<RoleClient, RecordingClient> {
+    let server = McpServer::with_connector(
+        ServerOptions {
+            product: Product::Collie,
+            version: "0.1.0".to_owned(),
+            profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+            resources: ResourceStore::default(),
+        },
+        shared,
+    );
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    tasks.spawn(async move {
+        let _ = transports::serve_io(server, server_r, server_w).await;
+    });
+    let (client_r, client_w) = tokio::io::split(client_io);
+    RecordingClient::default()
+        .serve((client_r, client_w))
+        .await
+        .expect("scripted MCP client initialized")
+}
+
+fn spawn_report(
+    client: &rmcp::service::RunningService<RoleClient, RecordingClient>,
+    tasks: &TaskTracker,
+) -> JoinHandle<CallToolResult> {
+    let peer = client.peer().clone();
+    tasks.spawn(async move {
+        peer.call_tool(CallToolRequestParams::new("run_report").with_arguments(Map::new()))
+            .await
+            .expect("run_report call succeeded")
+    })
+}
+
+#[test]
+fn reconnect_observes_new_connection_cap() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let connector = Arc::new(ScriptedConnector {
+            caps: Mutex::new(VecDeque::from([Some(1), Some(2)])),
+            engines: Mutex::new(Vec::new()),
+            tasks: tasks.clone(),
+        });
+        let shared = SharedEngineConnector::new(ArcConnector(Arc::clone(&connector)));
+
+        // Session 1 connects to an engine announcing cap 1.
+        let client1 = open_scripted_session(shared.clone(), &tasks).await;
+        let mut s1_a = spawn_report(&client1, &tasks);
+        pump(32).await;
+        let mut engine1 = connector.engines.lock().remove(0);
+        let r1_a = engine1.read_request().await;
+
+        let mut s1_b = spawn_report(&client1, &tasks);
+        engine1
+            .assert_no_message("session 1 cap 1 queues second call")
+            .await;
+
+        engine1.reply_ok(&r1_a.id, json!({})).await;
+        let _ = await_handle(&mut s1_a, "s1_a").await;
+        let r1_b = engine1.read_request().await;
+        engine1.reply_ok(&r1_b.id, json!({})).await;
+        let _ = await_handle(&mut s1_b, "s1_b").await;
+        let _ = client1.cancel().await;
+        drop(engine1);
+
+        // Session 2 reconnects to an engine announcing cap 2: opens `events.subscribe`
+        // + first call, and after ending the Subscription serves 2 tools concurrently.
+        let client2 = open_scripted_session(shared, &tasks).await;
+        let mut s2_a = spawn_report(&client2, &tasks);
+        pump(32).await;
+        let mut engine2 = connector.engines.lock().remove(0);
+        let sub_req = engine2.read_request().await;
+        assert_eq!(sub_req.method, "events.subscribe");
+        match engine2.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit for events.subscribe, got {other:?}"),
+        }
+        let r2_a = engine2.read_request().await;
+        engine2.reply_ok(&sub_req.id, json!({})).await;
+
+        let mut s2_b = spawn_report(&client2, &tasks);
+        let r2_b = engine2.read_request().await;
+        let mut s2_c = spawn_report(&client2, &tasks);
+        engine2
+            .assert_no_message("session 2 cap 2 queues third call")
+            .await;
+
+        engine2.reply_ok(&r2_b.id, json!({})).await;
+        let _ = await_handle(&mut s2_b, "s2_b").await;
+        let r2_c = engine2.read_request().await;
+        engine2.reply_ok(&r2_a.id, json!({})).await;
+        engine2.reply_ok(&r2_c.id, json!({})).await;
+        let _ = await_handle(&mut s2_a, "s2_a").await;
+        let _ = await_handle(&mut s2_c, "s2_c").await;
+
+        let _ = client2.cancel().await;
+        drop(engine2);
+        tasks.close();
+        tasks.wait().await;
+    });
+}

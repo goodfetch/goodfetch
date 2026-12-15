@@ -1,0 +1,155 @@
+//! Non-blocking outbound write queue with RAII byte accounting for MCP engine
+//! connections (ADR 0038; #4908).
+//!
+//! Call frames charge [`Unwritten`] upon admission and release their exact byte
+//! count when dropped (either unsent on cancel/expiry or after the writer task
+//! finishes writing and flushing the line). Control traffic (`$/cancel`,
+//! `$/credit`, `events.subscribe`) bypasses admission refusal so cancellation
+//! and credit pacing remain available even under write backpressure.
+
+use std::sync::Arc;
+
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+
+use crate::sync::{AtomicUsize, Ordering};
+
+/// Shared counter of queued/unwritten bytes for admitted user tool calls.
+#[derive(Clone, Debug)]
+pub(super) struct Unwritten(Arc<AtomicUsize>);
+
+impl Unwritten {
+    /// Creates an empty byte counter.
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// Returns the number of admitted user-call bytes not yet written.
+    pub(super) fn bytes(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Charges `line.len()` bytes and returns an RAII [`Frame`] that releases
+    /// its current byte length on drop.
+    pub(super) fn charge(&self, line: Vec<u8>) -> Frame {
+        self.0.fetch_add(line.len(), Ordering::AcqRel);
+        Frame {
+            line,
+            unwritten: Arc::clone(&self.0),
+        }
+    }
+}
+
+/// An admitted JSON-RPC request line whose byte length is tracked in
+/// [`Unwritten`] for its entire lifetime.
+#[derive(Debug)]
+pub(super) struct Frame {
+    line: Vec<u8>,
+    unwritten: Arc<AtomicUsize>,
+}
+
+impl Frame {
+    /// Returns the encoded wire bytes (newline-terminated JSON-RPC line).
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.line
+    }
+
+    /// Replaces the wire line (for example after subtracting queued wait from
+    /// an explicit `timeout`), updating [`Unwritten`] by the exact signed byte
+    /// delta.
+    pub(super) fn replace_line(&mut self, new_line: Vec<u8>) {
+        let old_len = self.line.len();
+        let new_len = new_line.len();
+        if new_len >= old_len {
+            self.unwritten
+                .fetch_add(new_len - old_len, Ordering::AcqRel);
+        } else {
+            self.unwritten
+                .fetch_sub(old_len - new_len, Ordering::AcqRel);
+        }
+        self.line = new_line;
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.unwritten.fetch_sub(self.line.len(), Ordering::AcqRel);
+    }
+}
+
+/// One outbound wire message consumed by the writer task.
+#[derive(Debug)]
+pub(super) enum WriteItem {
+    /// An admitted user call frame accounted in [`Unwritten`].
+    Call(Frame),
+    /// Actor-initiated control traffic (`$/cancel`, `$/credit`,
+    /// `events.subscribe`) that stays available under admission pressure.
+    Control(Vec<u8>),
+}
+
+/// Non-blocking sender feeding the dedicated writer task.
+#[derive(Clone, Debug)]
+pub(super) struct WriteQueue {
+    sender: mpsc::UnboundedSender<WriteItem>,
+}
+
+/// Receiver owned exclusively by the dedicated writer task.
+#[derive(Debug)]
+pub(super) struct WriterRx {
+    receiver: mpsc::UnboundedReceiver<WriteItem>,
+}
+
+/// Builds a linked [`WriteQueue`] and [`WriterRx`].
+///
+/// The channel is externally governed (STYLE.md): admitted [`WriteItem::Call`]
+/// items are bounded by `Admission`'s `max_pending_calls` and
+/// `max_queued_write_bytes`, and [`WriteItem::Control`] items are bounded by
+/// active calls and at most one `events.subscribe` stream.
+pub(super) fn channel() -> (WriteQueue, WriterRx) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    (WriteQueue { sender }, WriterRx { receiver })
+}
+
+impl WriteQueue {
+    /// Queues an admitted call [`Frame`] for the writer task.
+    pub(super) fn send_frame(&self, frame: Frame) -> Result<(), Frame> {
+        self.sender
+            .send(WriteItem::Call(frame))
+            .map_err(|err| match err.0 {
+                WriteItem::Call(frame) => frame,
+                WriteItem::Control(_) => unreachable!("sent Call variant"),
+            })
+    }
+
+    /// Queues a control line (`$/cancel`, `$/credit`, `events.subscribe`).
+    pub(super) fn send_control(&self, line: Vec<u8>) -> bool {
+        self.sender.send(WriteItem::Control(line)).is_ok()
+    }
+
+    /// Resolves once the writer task has stopped and dropped its receiver.
+    pub(super) async fn closed(&self) {
+        self.sender.closed().await;
+    }
+}
+
+/// Drains [`WriterRx`] to `write_half` in FIFO order until all senders drop or
+/// an I/O error occurs.
+pub(super) async fn run_writer<W: AsyncWrite + Unpin>(mut rx: WriterRx, mut write_half: W) {
+    while let Some(item) = rx.receiver.recv().await {
+        let bytes = match &item {
+            WriteItem::Call(frame) => frame.as_bytes(),
+            WriteItem::Control(bytes) => bytes.as_slice(),
+        };
+        if let Err(error) = write_half.write_all(bytes).await {
+            tracing::debug!(%error, "engine write failed");
+            return;
+        }
+        if let Err(error) = write_half.flush().await {
+            tracing::debug!(%error, "engine flush failed");
+            return;
+        }
+        // `item` drops here, releasing `Frame` bytes from `Unwritten`.
+        drop(item);
+    }
+    let _ = write_half.shutdown().await;
+}

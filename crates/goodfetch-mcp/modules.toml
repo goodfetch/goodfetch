@@ -1,6 +1,6 @@
 # Which of goodfetch-mcp's top-level modules may import which (ADR 0126).
 [modules]
-engine = []
+engine = ["sync"]
 oauth = ["sync"]
 profiles = ["projection"]
 projection = []

@@ -26,7 +26,8 @@ use tokio_postgres::{Client, Statement, Transaction};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
+    SwappedRecords, Written,
 };
 use crate::schema::{ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
 
@@ -86,6 +87,7 @@ pub struct PostgresSink {
     dsn: SecretString,
     target: String,
     mode: WriteMode,
+    swaps: SwappedRecords,
     contract: SchemaContract,
     flatten: bool,
     client: Option<Client>,
@@ -140,6 +142,7 @@ impl PostgresSink {
             dsn,
             target: table,
             mode,
+            swaps: SwappedRecords::default(),
             contract,
             flatten,
             client: None,
@@ -560,7 +563,7 @@ impl PostgresSink {
         let col_list = col_names.join(", ");
 
         tx.execute(&format!("DELETE FROM {target_q}"), &[]).await?;
-        tx.execute(
+        let inserted = tx.execute(
             &format!(
                 "INSERT INTO {target_q} ({col_list}) SELECT {col_list} FROM {staging_q} WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch = $2"
             ),
@@ -579,12 +582,17 @@ impl PostgresSink {
         )
         .await?;
         tx.commit().await?;
+        self.swaps.committed(inserted);
         Ok(Written::Delivered)
     }
 }
 
 impl Primitives for PostgresSink {
     type Error = PostgresError;
+
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
+    }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| PostgresError::NoRuntime)?;

@@ -9,7 +9,7 @@
 //! the reserved `.pgo-train.invalid` host namespace, `/pgo-train/` path prefix,
 //! and `PGO_TRAINING_SEED_BASE` seed space, mechanically verified disjoint from
 //! every Layer 3 scenario manifest and every entry of
-//! [`crate::workloads::LAYER3_RESERVED_HOSTS`].
+//! [`crate::workloads::layer3_exclusions`].
 #![expect(
     clippy::disallowed_methods,
     reason = "goodfetch-bench reads committed PGO manifests and profdata archives synchronously (STYLE.md)"
@@ -23,7 +23,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::competitor::{CompileAxis, PgoPolicy, ProfileMapping, default_workspace_root};
 use crate::types::{OptimizationFlag, PgoDisclosure};
-use crate::workloads::{LAYER3_RESERVED_HOSTS, LAYER3_RESERVED_PATHS};
+use crate::workloads::layer3_exclusions;
 
 /// Reserved seed namespace (`"PGO\0..."`) for held-out PGO training workloads.
 pub const PGO_TRAINING_SEED_BASE: u64 = 0x5047_4F00_0000_0000;
@@ -168,9 +168,8 @@ pub fn layer3_scenario_manifests() -> Vec<Layer3ScenarioManifest> {
 }
 
 /// Mechanically verifies that every PGO training workload is strictly disjoint
-/// from every evaluated Layer 3 scenario manifest and every entry of
-/// [`LAYER3_RESERVED_HOSTS`] and [`LAYER3_RESERVED_PATHS`] in host, path
-/// prefix, and seed.
+/// from every evaluated Layer 3 scenario manifest and the published
+/// [`layer3_exclusions`] in host, path prefix, and seed.
 ///
 /// # Errors
 ///
@@ -181,6 +180,7 @@ pub fn verify_pgo_held_out_disjoint(
     training: &[PgoTrainingWorkload],
     scenarios: &[Layer3ScenarioManifest],
 ) -> Result<(), Vec<String>> {
+    let exclusions = layer3_exclusions()?;
     let mut violations = Vec::new();
     if training.is_empty() {
         violations.push("PGO training workload list must not be empty".to_owned());
@@ -239,7 +239,7 @@ pub fn verify_pgo_held_out_disjoint(
             ));
         }
 
-        for reserved in LAYER3_RESERVED_HOSTS {
+        for &reserved in &exclusions.hosts {
             if host_overlaps_reserved(&workload.host, reserved) {
                 violations.push(format!(
                     "PGO workload `{}` host `{}` overlaps reserved Layer 3 host `{reserved}`",
@@ -247,7 +247,7 @@ pub fn verify_pgo_held_out_disjoint(
                 ));
             }
         }
-        for reserved_path in LAYER3_RESERVED_PATHS {
+        for &reserved_path in &exclusions.paths {
             if paths_overlap(&workload.path_prefix, reserved_path) {
                 violations.push(format!(
                     "PGO workload `{}` path `{}` overlaps reserved Layer 3 path `{reserved_path}`",
@@ -649,7 +649,7 @@ mod tests {
             Ok(())
         );
 
-        for reserved in LAYER3_RESERVED_HOSTS {
+        for &reserved in &layer3_exclusions().unwrap().hosts {
             let direct = PgoTrainingWorkload {
                 id: "leaking-direct".to_owned(),
                 product: "foxhound".to_owned(),

@@ -3652,7 +3652,7 @@ mod native {
             } else if self.saw_cgroup_cpu {
                 Metric::Measured(self.cpu_stat.to_cpu_usage())
             } else {
-                Metric::Missing(MissingReason::ProcessExitedBeforeSample)
+                Metric::Missing(MissingReason::ProcessExitedBeforeSample {})
             };
 
             let wrap_smaps = |val: Option<u64>| match (val, &self.smaps_partial_reason) {
@@ -3662,13 +3662,13 @@ mod native {
                 },
                 (Some(v), None) => Metric::Measured(v),
                 (None, _) if self.smaps_denied => Metric::Denied,
-                (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+                (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
             };
 
             let cgroup_metric = |val: Option<u64>| {
                 if self.has_cgroup {
                     val.map_or(
-                        Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+                        Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
                         Metric::Measured,
                     )
                 } else {
@@ -3692,7 +3692,7 @@ mod native {
                 if self.smaps_denied && !self.has_cgroup {
                     Metric::Denied
                 } else {
-                    Metric::Missing(MissingReason::NoSamplesCollected)
+                    Metric::Missing(MissingReason::NoSamplesCollected {})
                 },
                 Metric::Measured,
             );
@@ -3702,7 +3702,7 @@ mod native {
             } else if self.smaps_denied && !self.has_cgroup {
                 Metric::Denied
             } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
+                Metric::Missing(MissingReason::NoSamplesCollected {})
             };
 
             ProcessTreeUsage {

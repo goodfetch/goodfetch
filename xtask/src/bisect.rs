@@ -2219,17 +2219,11 @@ fn facf_posteriors(
     (step_probs, null_probs, null_total)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "FACF commit selector operates on explicit posterior and probe arrays"
-)]
 fn select_next_facf_commit(
-    commit_count: usize,
     step_probs: &[f64],
     null_probs: &[f64; FACF_NULL_RATES.len()],
     null_total: f64,
-    skipped: &[bool],
-    probes_at: &[usize],
+    evidence: &[FacfEvidence],
     p0: f64,
     p1: f64,
 ) -> Option<usize> {
@@ -2249,13 +2243,13 @@ fn select_next_facf_commit(
         0.5
     };
 
-    let midpoint = commit_count / 2;
+    let midpoint = evidence.len() / 2;
     let mut best_choice: Option<(usize, f64)> = None;
     let mut post_bad = vec![0.0_f64; step_count + 1];
     let mut post_good = vec![0.0_f64; step_count + 1];
 
-    for j in 0..commit_count {
-        if skipped[j] {
+    for (j, entry) in evidence.iter().enumerate() {
+        if entry.skipped() {
             continue;
         }
         let p_bad_null = null_total * null_bad_rate;
@@ -2293,8 +2287,8 @@ fn select_next_facf_commit(
             Some((prev_j, prev_gain)) => {
                 if (info_gain - prev_gain).abs() > 1e-12 {
                     info_gain > prev_gain
-                } else if probes_at[j] != probes_at[prev_j] {
-                    probes_at[j] < probes_at[prev_j]
+                } else if entry.count != evidence[prev_j].count {
+                    entry.count < evidence[prev_j].count
                 } else {
                     j.abs_diff(midpoint) < prev_j.abs_diff(midpoint)
                 }
@@ -2333,61 +2327,119 @@ fn update_facf_log_weights(
     }
 }
 
-/// Adaptive sampling can visit the same two commits on opposite turns of
-/// an alternating failure. Confirm at least one side of a proposed boundary
-/// with consecutive observations on the same checkout.
+/// Support for one checkout survives unrelated probes. A contradiction
+/// invalidates that checkout's evidence without discarding its probe count.
+#[derive(Clone, Copy, Default)]
+struct FacfEvidence {
+    count: usize,
+    last_probe: usize,
+    outcome: Option<FacfObservation>,
+    paired: bool,
+    returned_via: Option<usize>,
+}
+
+impl FacfEvidence {
+    fn skipped(self) -> bool {
+        self.outcome == Some(FacfObservation::Skip)
+    }
+
+    fn confirms(self, outcome: FacfObservation) -> bool {
+        self.paired && self.outcome == Some(outcome)
+    }
+}
+
 struct FacfProbes {
-    skipped: Vec<bool>,
-    counts: Vec<usize>,
+    evidence: Vec<FacfEvidence>,
     total: usize,
     last: Option<(usize, FacfObservation)>,
-    repeated: Option<(usize, FacfObservation)>,
-    confirming: Option<usize>,
 }
 
 impl FacfProbes {
     fn new(commit_count: usize) -> Self {
         Self {
-            skipped: vec![false; commit_count],
-            counts: vec![0; commit_count],
+            evidence: vec![FacfEvidence::default(); commit_count],
             total: 0,
             last: None,
-            repeated: None,
-            confirming: None,
         }
-    }
-
-    fn supports(&self, left: usize, right: usize) -> bool {
-        self.repeated == Some((left, FacfObservation::Good))
-            || self.repeated == Some((right, FacfObservation::Bad))
     }
 
     fn record(&mut self, index: usize, observation: FacfObservation) {
         self.total += 1;
-        let current = Some((index, observation));
-        if observation == FacfObservation::Skip {
-            self.skipped[index] = true;
-            self.confirming = None;
-        } else {
-            self.counts[index] += 1;
-        }
-        if self.last == current {
-            self.repeated = current;
-            self.confirming = None;
-        } else if self
-            .repeated
-            .is_some_and(|(idx, outcome)| idx == index && outcome != observation)
+        let evidence = &mut self.evidence[index];
+        let interval = self.total - evidence.last_probe;
+        if evidence.outcome != Some(observation) || observation == FacfObservation::Skip {
+            evidence.paired = false;
+            evidence.returned_via = None;
+        } else if interval == 1 {
+            evidence.paired = true;
+        } else if interval == 2
+            && let Some((via, other)) = self.last
+            && other != FacfObservation::Skip
+            && other != observation
         {
-            self.repeated = None;
+            evidence.returned_via = Some(via);
         }
-        self.last = current;
+        evidence.last_probe = self.total;
+        evidence.outcome = Some(observation);
+        evidence.count += usize::from(observation != FacfObservation::Skip);
+        self.last = Some((index, observation));
+    }
+
+    /// Consecutive agreement rules out strict alternation. Require a return
+    /// to each checkout through the other one so a short streak on either
+    /// side cannot stand in for repeated evidence across the boundary.
+    fn supports(&self, left: usize, right: usize, minimum: usize) -> bool {
+        let good = self.evidence[left];
+        let bad = self.evidence[right];
+        good.count >= minimum
+            && bad.count >= minimum
+            && good.confirms(FacfObservation::Good)
+            && bad.confirms(FacfObservation::Bad)
+            && good.returned_via == Some(right)
+            && bad.returned_via == Some(left)
+    }
+
+    /// Re-evaluate the current boundary after every observation. Before
+    /// reaching confidence, only spend one extra probe to test a supporting
+    /// observation on the same checkout. A contradiction ends that sequence.
+    fn boundary_probe(
+        &self,
+        left: usize,
+        right: usize,
+        minimum: usize,
+        confident: bool,
+    ) -> Option<usize> {
+        let good = self.evidence[left];
+        let bad = self.evidence[right];
+        if bad.count < minimum {
+            return confident.then_some(right);
+        }
+        if good.count < minimum {
+            return confident.then_some(left);
+        }
+        if !confident {
+            return match self.last {
+                Some((idx, FacfObservation::Good)) if idx == left && !good.paired => Some(left),
+                Some((idx, FacfObservation::Bad)) if idx == right && !bad.paired => Some(right),
+                _ => None,
+            };
+        }
+
+        if !bad.confirms(FacfObservation::Bad) {
+            Some(right)
+        } else if !good.confirms(FacfObservation::Good)
+            || self.last == Some((right, FacfObservation::Bad))
+        {
+            Some(left)
+        } else {
+            Some(right)
+        }
     }
 }
 
 enum FacfStepAction {
     Done(FacfDecision),
     Probe(usize),
-    Confirm(usize),
 }
 
 fn next_facf_step(
@@ -2398,8 +2450,6 @@ fn next_facf_step(
     null_total: f64,
     probes: &FacfProbes,
 ) -> FacfStepAction {
-    let skipped = &probes.skipped;
-    let probes_at = &probes.counts;
     let total_probes = probes.total;
     let commit_count = commits.len();
     let (best_step_idx, best_step_prob) =
@@ -2414,14 +2464,16 @@ fn next_facf_step(
                 },
             );
     let best_commit_idx = best_step_idx + 1;
-    let left_boundary_idx = (0..best_commit_idx).rev().find(|&idx| !skipped[idx]);
+    let left_boundary_idx = (0..best_commit_idx)
+        .rev()
+        .find(|&idx| !probes.evidence[idx].skipped());
+    let confident = best_step_prob >= config.confidence_threshold;
+    let available = !probes.evidence[best_commit_idx].skipped();
 
-    if best_step_prob >= config.confidence_threshold
-        && !skipped[best_commit_idx]
-        && probes_at[best_commit_idx] >= config.min_boundary_probes
-        && left_boundary_idx.is_some_and(|left| {
-            probes_at[left] >= config.min_boundary_probes && probes.supports(left, best_commit_idx)
-        })
+    if confident
+        && available
+        && left_boundary_idx
+            .is_some_and(|left| probes.supports(left, best_commit_idx, config.min_boundary_probes))
     {
         return FacfStepAction::Done(FacfDecision::Culprit {
             commit_index: best_commit_idx,
@@ -2455,31 +2507,19 @@ fn next_facf_step(
         });
     }
 
-    // Hold the checkout until two outcomes agree or it becomes unbuildable.
-    // Every probe still updates the posterior and counts toward both stops above.
-    if let Some(idx) = probes.confirming {
-        return FacfStepAction::Probe(idx);
-    }
-
-    if best_step_prob >= config.confidence_threshold && !skipped[best_commit_idx] {
-        if probes_at[best_commit_idx] < config.min_boundary_probes {
-            return FacfStepAction::Probe(best_commit_idx);
-        }
-        if let Some(left) = left_boundary_idx {
-            if probes_at[left] < config.min_boundary_probes {
-                return FacfStepAction::Probe(left);
-            }
-            return FacfStepAction::Confirm(best_commit_idx);
-        }
+    if available
+        && let Some(left) = left_boundary_idx
+        && let Some(next) =
+            probes.boundary_probe(left, best_commit_idx, config.min_boundary_probes, confident)
+    {
+        return FacfStepAction::Probe(next);
     }
 
     if let Some(chosen) = select_next_facf_commit(
-        commit_count,
         step_probs,
         null_probs,
         null_total,
-        skipped,
-        probes_at,
+        &probes.evidence,
         config.error_rate,
         1.0 - config.error_rate,
     ) {
@@ -2541,10 +2581,6 @@ where
         ) {
             FacfStepAction::Done(decision) => return Ok(decision),
             FacfStepAction::Probe(idx) => idx,
-            FacfStepAction::Confirm(idx) => {
-                probes.confirming = Some(idx);
-                idx
-            }
         };
 
         let probe_num = u32::try_from(probes.total + 1).unwrap_or(u32::MAX);
@@ -3453,6 +3489,10 @@ mod tests {
     #[case::middle_culprit(16, 9, 0.18, 0x5555_6666_7777_8888)]
     #[case::late_culprit(16, 16, 0.15, 0x9999_aaaa_bbbb_cccc)]
     #[case::longer_history(32, 23, 0.15, 0xdead_beef_cafe_babe)]
+    // The same early noise makes the wrong boundary look convincing in
+    // either direction. A return across just one side would implicate it.
+    #[case::false_passes_at_the_first_bad_commit(2, 1, 0.15, 1_191)]
+    #[case::false_failures_at_the_last_good_commit(2, 2, 0.15, 1_191)]
     fn facf_isolates_planted_noisy_step_regression_without_false_early_stop(
         #[case] commit_count: usize,
         #[case] planted_culprit: usize,
@@ -3595,6 +3635,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn facf_leaves_a_refuted_boundary_and_finds_the_earlier_regression() {
+        let commits = synthetic_commits(8);
+        let config = super::FacfConfig::default();
+        let mut visits = vec![0_u32; commits.len()];
+        let decision = super::run_facf_bisect(&commits, config, |idx, _, _| {
+            visits[idx] += 1;
+            // Early passes at 2 suggest a boundary at 3. That checkout
+            // subsequently alternates, so holding it can never confirm it.
+            let passes = match idx {
+                0 => true,
+                2 => visits[idx] <= 3,
+                3 => visits[idx] > 3 && visits[idx].is_multiple_of(2),
+                _ => false,
+            };
+            Ok(if passes {
+                super::FacfObservation::Good
+            } else {
+                super::FacfObservation::Bad
+            })
+        })
+        .expect("run_facf_bisect");
+
+        assert!(
+            matches!(decision, super::FacfDecision::Culprit { commit_index: 1, posterior, .. }
+                if posterior >= config.confidence_threshold),
+            "{decision:?}, visits {visits:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::pairs_offset_0(2, 2, 0)]
+    #[case::pairs_offset_1(2, 2, 1)]
+    #[case::pairs_offset_2(2, 2, 2)]
+    #[case::pairs_offset_3(2, 2, 3)]
+    #[case::isolated_failure_offset_0(3, 1, 0)]
+    #[case::isolated_failure_offset_1(3, 1, 1)]
+    #[case::isolated_failure_offset_2(3, 1, 2)]
+    #[case::isolated_failure_offset_3(3, 1, 3)]
+    #[case::isolated_pass_offset_0(1, 3, 0)]
+    #[case::isolated_pass_offset_1(1, 3, 1)]
+    #[case::isolated_pass_offset_2(1, 3, 2)]
+    #[case::isolated_pass_offset_3(1, 3, 3)]
+    #[case::unequal_runs_offset_0(2, 3, 0)]
+    #[case::unequal_runs_offset_1(2, 3, 1)]
+    #[case::unequal_runs_offset_2(2, 3, 2)]
+    #[case::unequal_runs_offset_3(2, 3, 3)]
+    #[case::unequal_runs_offset_4(2, 3, 4)]
+    #[case::long_runs_offset_0(5, 5, 0)]
+    #[case::long_runs_offset_1(5, 5, 1)]
+    #[case::long_runs_offset_2(5, 5, 2)]
+    #[case::long_runs_offset_3(5, 5, 3)]
+    #[case::long_runs_offset_4(5, 5, 4)]
+    #[case::long_runs_offset_5(5, 5, 5)]
+    #[case::long_runs_offset_6(5, 5, 6)]
+    #[case::long_runs_offset_7(5, 5, 7)]
+    #[case::long_runs_offset_8(5, 5, 8)]
+    #[case::long_runs_offset_9(5, 5, 9)]
+    fn facf_rejects_periodic_outcomes_independent_of_the_checkout(
+        #[case] passing: u32,
+        #[case] failing: u32,
+        #[case] offset: u32,
+        #[values(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)] changes: usize,
+    ) {
+        let config = super::FacfConfig::default();
+        let period = passing + failing;
+        let commits = synthetic_commits(changes);
+        let mut calls = 0;
+        let decision = super::run_facf_bisect(&commits, config, |_, _, probe| {
+            calls += 1;
+            Ok(if (probe - 1 + offset) % period < passing {
+                super::FacfObservation::Good
+            } else {
+                super::FacfObservation::Bad
+            })
+        })
+        .expect("run_facf_bisect");
+
+        assert!(
+            matches!(decision, super::FacfDecision::Inconclusive { probes, .. }
+                if probes == calls && probes <= config.max_probes),
+            "{changes} changes, offset {offset}, {calls} probes: {decision:?}"
+        );
+    }
+
     fn alternating_outcome(probe: u32) -> super::FacfObservation {
         if probe.is_multiple_of(2) {
             super::FacfObservation::Good
@@ -3610,7 +3735,7 @@ mod tests {
             max_probes: 8,
             ..super::FacfConfig::default()
         };
-        // The same first seven answers as alternating noise, then a second failure at 3.
+        // A clean step at 3 must still fit in the eight-probe budget.
         let decision = super::run_facf_bisect(&commits, config, |idx, _, _| {
             Ok(if idx >= 3 {
                 super::FacfObservation::Bad
@@ -3637,7 +3762,7 @@ mod tests {
         let decision =
             super::run_facf_bisect(&commits, super::FacfConfig::default(), |idx, _, probe| {
                 assert_ne!(skipped, Some(idx));
-                // Seven alternating probes first put the apparent culprit above the threshold.
+                // A failed checkout cannot confirm a boundary or be selected again.
                 Ok(if probe == 8 {
                     skipped = Some(idx);
                     super::FacfObservation::Skip

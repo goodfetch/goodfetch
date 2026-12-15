@@ -97,6 +97,9 @@ pub const PEER_RESOLVE_FORWARD_OWNER: &str = "partition.resolve_owner";
 /// structured error details (ADR 0054, Q22, #4478).
 pub const PEER_REPORT_INCOMPLETE_FORWARD: &str = "partition.report_incomplete_forward";
 
+/// A successful drain never sends a zero-count failure to an older Lead.
+pub const PEER_FORWARD_RECOVERED: &str = "partition.forward_recovered";
+
 /// Peer extension method querying a Partition member's active link forwarder
 /// for pending outbound count and any terminal incomplete error (#4478).
 pub const PEER_FORWARD_STATUS: &str = "partition.forward_status";
@@ -393,17 +396,10 @@ pub struct RerouteAdoptedDomainRequest {
     /// Partition indices already tried and known closed for this domain.
     #[serde(default)]
     pub excluded_partitions: Vec<u32>,
-}
-
-/// The machine running `runs adopt` can differ from the member whose
-/// volume it reads. Share the source with the Lead without changing the
-/// public request type. Older peers omit this field (ADR 0055).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct AdoptionReroute {
-    #[serde(flatten)]
-    pub(crate) request: RerouteAdoptedDomainRequest,
+    /// Departed member whose volume `runs adopt` reads. When an older
+    /// peer omits it, the Lead uses the previous owner (ADR 0055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) from_member: Option<String>,
+    pub from_member: Option<String>,
 }
 
 /// Response for `partition.reroute_adopted_domain` (#4501).
@@ -481,6 +477,18 @@ pub struct ReportIncompleteForwardRequest {
     pub crawl_id: RunId,
     /// Structured terminal forwarding failure to persist on the crawl record.
     pub record: crate::store::ForwardingIncompleteRecord,
+    /// Absent for refused links and earlier peer minors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<crate::store::ForwardingSettlement>,
+}
+
+/// Successful recovery of the previous outbox.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardRecoveredRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// The revision that supersedes earlier reports from this source.
+    pub settlement: crate::store::ForwardingSettlement,
 }
 
 /// Payload for `partition.forward_status` (#4478).
@@ -491,7 +499,7 @@ pub struct ForwardStatusRequest {
 }
 
 /// Response for `partition.forward_status` (#4478).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ForwardStatusResponse {
     /// Number of unacked forwarded links currently queued, in flight, or spilled.
     pub pending: u64,
@@ -499,6 +507,17 @@ pub struct ForwardStatusResponse {
     /// undelivered links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<crate::store::ForwardingIncompleteRecord>,
+    /// Additional cumulative refusals when the worker also lost accepted links.
+    /// A single failure stays in `incomplete` for earlier peer minors (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<crate::store::ForwardingIncompleteRecord>,
+    /// A zero pending count alone does not establish recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<crate::store::ForwardingSettlement>,
+    /// An independent recovery when `incomplete` still holds an unversioned
+    /// loss. Earlier minors must see that loss without a paired settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::store::ForwardingSettlement>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.
@@ -1099,15 +1118,13 @@ async fn adopt_one_domain_snapshot(
             .peer
             .call_lead_extension(
                 PEER_REROUTE_ADOPTED_DOMAIN.to_owned(),
-                serde_json::to_value(AdoptionReroute {
-                    request: RerouteAdoptedDomainRequest {
-                        crawl_id: target.crawl_id.clone(),
-                        domain_key: domain_key.clone(),
-                        excluded_partitions: excluded_partitions.clone(),
-                    },
+                serde_json::to_value(RerouteAdoptedDomainRequest {
+                    crawl_id: target.crawl_id.clone(),
+                    domain_key: domain_key.clone(),
+                    excluded_partitions: excluded_partitions.clone(),
                     from_member: Some(target.departed.to_owned()),
                 })
-                .expect("invariant: AdoptionReroute encodes"),
+                .expect("invariant: RerouteAdoptedDomainRequest encodes"),
             )
             .await?;
         let reroute: RerouteAdoptedDomainResponse =
@@ -1309,11 +1326,31 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        attach_domain_state, compute_moves, map_with_added_member, map_without_member,
-        read_domain_state,
+        RerouteAdoptedDomainRequest, attach_domain_state, compute_moves, map_with_added_member,
+        map_without_member, read_domain_state,
     };
     use crate::rendezvous::{PartitionMap, PartitionSlot};
     use crate::store::RUN_STATE_TABLES;
+
+    #[rstest::rstest]
+    #[case::departed_member(json!({
+        "crawl_id": "crawl-1",
+        "domain_key": "alpha.test",
+        "excluded_partitions": [0],
+        "from_member": "worker-a",
+    }))]
+    #[case::older_peer(json!({
+        "crawl_id": "crawl-1",
+        "domain_key": "alpha.test",
+        "excluded_partitions": [0],
+    }))]
+    fn adopted_domain_reroutes_preserve_the_optional_source_on_the_wire(
+        #[case] payload: serde_json::Value,
+    ) {
+        let request: RerouteAdoptedDomainRequest = serde_json::from_value(payload.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(request).unwrap(), payload);
+    }
 
     fn sample_map() -> PartitionMap {
         PartitionMap::new(

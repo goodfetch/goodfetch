@@ -685,7 +685,7 @@ impl<'read> ReadParams<'read> {
     }
 }
 
-/// A call started by [`Handler::call`]: its boxed answer future, and whether
+/// A call started by [`PreparedHandler::call`]: its boxed answer future, and whether
 /// a guard opted into cooperative cancellation settlement before returning.
 pub(crate) struct StartedCall {
     pub(crate) answer: Answer,
@@ -698,7 +698,19 @@ pub(crate) struct StartedCall {
 #[derive(Clone)]
 struct GuardEntry {
     guard: Guard,
+    prepare: Option<PrepareGuard>,
     settles_cancellation: bool,
+}
+
+type Preparation = Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
+type PrepareGuard = Arc<dyn Fn() -> Option<Preparation> + Send + Sync>;
+
+/// Only guards ahead of a failed prerequisite get to answer. Keep the
+/// refusal on this call, after the metadata check and inside its enclosures.
+pub(crate) struct PreparedHandler<'a> {
+    handler: &'a Handler,
+    guards: &'a [GuardEntry],
+    refusal: Option<CallError>,
 }
 
 /// A handler's call, given the call's params, its context and the guards
@@ -706,7 +718,12 @@ struct GuardEntry {
 /// dispatch finds what it takes of them, then each guard, then the handler.
 /// It fails, before any guard is asked, only with what refuses the request
 /// before its call starts: a `_meta` dispatch does not take.
-type Call = dyn for<'params> Fn(Params<'params>, CallContext, &[GuardEntry]) -> Result<StartedCall, CallError>
+type Call = dyn for<'params> Fn(
+        Params<'params>,
+        CallContext,
+        &[GuardEntry],
+        Option<CallError>,
+    ) -> Result<StartedCall, CallError>
     + Send
     + Sync;
 
@@ -752,7 +769,8 @@ impl Handler {
     {
         let call = move |params: Params<'_>,
                          context: CallContext,
-                         guards: &[GuardEntry]|
+                         guards: &[GuardEntry],
+                         refusal: Option<CallError>|
               -> Result<StartedCall, CallError> {
             // The one read of the params (ADR 0140's E1): into `P`, and in
             // the same pass what dispatch takes of them. It changes
@@ -768,6 +786,12 @@ impl Handler {
                         settles_cancellation: entry.settles_cancellation,
                     });
                 }
+            }
+            if let Some(error) = refusal {
+                return Ok(StartedCall {
+                    answer: Box::pin(std::future::ready(Err(error))),
+                    settles_cancellation: false,
+                });
             }
             // `handle` runs when the request arrives, before the next one
             // is read, so what it does before its future (arming a route or
@@ -834,6 +858,7 @@ impl Handler {
     fn push_guard(&mut self, guard: &Guard) {
         self.push_guard_entry(GuardEntry {
             guard: Arc::clone(guard),
+            prepare: None,
             settles_cancellation: false,
         });
     }
@@ -843,6 +868,7 @@ impl Handler {
     fn push_settling_guard(&mut self, guard: &Guard) {
         self.push_guard_entry(GuardEntry {
             guard: Arc::clone(guard),
+            prepare: None,
             settles_cancellation: true,
         });
     }
@@ -856,6 +882,30 @@ impl Handler {
         self.encloses = self.encloses.iter().chain([enclose]).cloned().collect();
     }
 
+    /// Finish local prerequisites in arrival order, before borrowing
+    /// the request's params. Only cold guards need a future.
+    pub(crate) async fn prepare(&self) -> PreparedHandler<'_> {
+        for (index, entry) in self.guards.iter().enumerate().rev() {
+            if let Some(prepare) = &entry.prepare
+                && let Some(pending) = prepare()
+                && let Err(error) = pending.await
+            {
+                return PreparedHandler {
+                    handler: self,
+                    guards: &self.guards[index + 1..],
+                    refusal: Some(error),
+                };
+            }
+        }
+        PreparedHandler {
+            handler: self,
+            guards: &self.guards,
+            refusal: None,
+        }
+    }
+}
+
+impl PreparedHandler<'_> {
     /// Starts its call on `params`: the guards it asks, then the handler,
     /// which reads `params` before this returns, its answer ended at an
     /// enclosing call's end when its operation is cancellable.
@@ -865,20 +915,21 @@ impl Handler {
     /// `invalid_params` for a `_meta` dispatch refuses: the call does not
     /// start, and neither a guard nor the handler ran.
     pub(crate) fn call(
-        &self,
+        self,
         params: Params<'_>,
         context: CallContext,
     ) -> Result<StartedCall, CallError> {
-        if self.encloses.is_empty() || !self.operation.cancellable {
-            return (self.call)(params, context, &self.guards);
+        let handler = self.handler;
+        if handler.encloses.is_empty() || !handler.operation.cancellable {
+            return (handler.call)(params, context, self.guards, self.refusal);
         }
         let enclosed = context.clone();
-        let started = (self.call)(params, context, &self.guards)?;
-        let answer = self
+        let started = (handler.call)(params, context, self.guards, self.refusal)?;
+        let answer = handler
             .encloses
             .iter()
             .fold(started.answer, |answer, enclose| {
-                (enclose.0)(self.operation, params, &enclosed, answer)
+                (enclose.0)(handler.operation, params, &enclosed, answer)
             });
         Ok(StartedCall {
             answer,
@@ -901,7 +952,7 @@ pub use crate::runs::{SampledFolderResolver, StorageHolds};
 pub struct Contribution {
     name: &'static str,
     handlers: Vec<Handler>,
-    operation_guards: Vec<(&'static [&'static str], Guard)>,
+    operation_guards: Vec<(&'static [&'static str], GuardEntry)>,
     peer_extensions: Vec<(&'static str, Arc<dyn PeerExtensionHandler>)>,
     group_membership_hooks: Vec<Arc<dyn GroupMembershipHook>>,
     run_adopt_hooks: Vec<Arc<dyn RunAdoptHook>>,
@@ -966,14 +1017,28 @@ impl Contribution {
 
     /// Attaches `guard` to each named catalog operation across the composition,
     /// allowing this contribution to intercept calls before the operation's own
-    /// handler runs (ADR 0087).
+    /// handler runs (ADR 0087). `prepare` returns `None` when ready, otherwise
+    /// local work whose failure refuses this call in the guard's place.
+    /// The reader waits for it in arrival order, so it must never wait for
+    /// another request or a peer.
     #[must_use]
-    pub fn with_operation_guard(
+    pub fn with_operation_guard<F>(
         mut self,
         operations: &'static [&'static str],
         guard: Guard,
-    ) -> Self {
-        self.operation_guards.push((operations, guard));
+        prepare: impl Fn() -> Option<F> + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(), CallError>> + Send + 'static,
+    {
+        let entry = GuardEntry {
+            guard,
+            prepare: Some(Arc::new(move || {
+                prepare().map(|future| Box::pin(future) as Preparation)
+            })),
+            settles_cancellation: false,
+        };
+        self.operation_guards.push((operations, entry));
         self
     }
 
@@ -1617,7 +1682,7 @@ impl Composition {
             for (operations, guard) in &contribution.operation_guards {
                 for &operation in *operations {
                     if let Some(handler) = handlers.get_mut(operation) {
-                        handler.push_guard(guard);
+                        handler.push_guard_entry(guard.clone());
                     }
                 }
             }

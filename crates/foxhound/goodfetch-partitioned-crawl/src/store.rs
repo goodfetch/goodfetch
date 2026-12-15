@@ -114,7 +114,7 @@ pub struct ArchivedPartition {
 /// Machine-readable terminal reason recorded in [`ForwardingIncompleteRecord`]
 /// when forwarded links cannot be durably accepted by a live owner Partition
 /// (ADR 0054, Q22, #4478).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForwardingIncompleteReason {
     /// No live Partition remains in the crawl to accept forwarded links.
@@ -127,7 +127,8 @@ pub enum ForwardingIncompleteReason {
     ForwarderClosed,
     /// The bounded overflow inbox exceeded its capacity while the channel was full.
     OverflowInboxFull,
-    /// Persisting or recovering spilled links in `forward-outbox.sqlite` failed.
+    /// Persisting or recovering spilled links in `forward-outbox.sqlite`
+    /// failed, or deleting accepted ones failed while other links were pending.
     OutboxSpillFailed,
 }
 
@@ -167,11 +168,156 @@ pub struct ForwardingIncompleteRecord {
     pub source_run_id: RunId,
     /// Number of forwarded links left undelivered (in-flight + pending + spilled).
     pub undelivered_count: u64,
-    /// Distinct domain keys whose forwarded links could not be delivered.
+    /// Distinct domain keys retained within the report budget.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    /// Some keys were omitted. Earlier peer minors always sent the whole list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub domains_truncated: bool,
     /// Machine-readable terminal reason.
     pub reason: ForwardingIncompleteReason,
+}
+
+/// One source's latest settlement, including a successful recovery. The
+/// revision survives a zero balance so a delayed failure cannot revive it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingSettlement {
+    /// Partition index on this crawl.
+    pub source_partition: u32,
+    /// Run that owned this Partition when forwarding stopped.
+    pub source_run_id: RunId,
+    /// Increasing outcome number within this source, starting at one.
+    pub revision: u64,
+    /// Only an explicit recovery supersedes a failure without replacing it.
+    pub recovered: bool,
+    /// Irrecoverable counts by cause. The remainder of the reported total
+    /// is still held by the outbox and can change on the next attempt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lost: BTreeMap<ForwardingIncompleteReason, u64>,
+    /// One flag per retained domain avoids keeping any name twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_domains: Vec<bool>,
+    /// At least one key for irrecoverable work exceeded the budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost_domains_truncated: bool,
+    /// The total is a lower bound when even COUNT(*) was unavailable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_unknown: bool,
+    /// An older peer may have reported this source without saying which
+    /// links were durable. Keep one such total beside a typed failure.
+    /// On a typed drain it becomes the sole remaining failure again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclassified: Option<Box<ForwardingIncompleteRecord>>,
+    /// Lead-only. The latest source outcome when the reported balance must
+    /// still include earlier pending work. Permanent totals are in `lost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred: Option<ForwardingOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ForwardingOutcome {
+    Recovered,
+    Incomplete {
+        pending: u64,
+        count_unknown: bool,
+        reason: ForwardingIncompleteReason,
+    },
+}
+
+impl ForwardingSettlement {
+    pub(crate) fn outcome(
+        &self,
+        failure: Option<&ForwardingIncompleteRecord>,
+    ) -> ForwardingOutcome {
+        if let Some(deferred) = self.deferred {
+            return deferred;
+        }
+        match failure {
+            None => ForwardingOutcome::Recovered,
+            Some(entry) => ForwardingOutcome::Incomplete {
+                pending: self.pending(entry),
+                count_unknown: self.count_unknown,
+                reason: entry.reason,
+            },
+        }
+    }
+
+    pub(crate) fn confirms(
+        &self,
+        previous: &Self,
+        failure: Option<&ForwardingIncompleteRecord>,
+    ) -> bool {
+        self.revision == previous.revision
+            && self.deferred.is_none()
+            && self.lost == previous.lost
+            && previous.deferred == Some(self.outcome(failure))
+    }
+
+    pub(crate) fn lost_count(&self) -> u64 {
+        self.lost.values().copied().fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn pending(&self, failure: &ForwardingIncompleteRecord) -> u64 {
+        failure.undelivered_count.saturating_sub(self.lost_count())
+    }
+
+    pub(crate) fn same_worker(&self, entry: &ForwardingIncompleteRecord) -> bool {
+        entry.source_run_id == self.source_run_id
+            && entry.source_partition == self.source_partition
+            && entry.reason != ForwardingIncompleteReason::ForwarderClosed
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        self.source_run_id == other.source_run_id && self.source_partition == other.source_partition
+    }
+
+    pub(crate) fn advances(&self, previous: &Self) -> bool {
+        self.revision > previous.revision && self.preserves_losses(previous)
+    }
+
+    pub(crate) fn preserves_losses(&self, previous: &Self) -> bool {
+        previous
+            .lost
+            .iter()
+            .all(|(reason, count)| self.lost.get(reason) >= Some(count))
+    }
+
+    pub(crate) fn belongs_to(&self, record: &PartitionedCrawlRecord) -> bool {
+        record.has_source(&self.source_run_id, self.source_partition)
+    }
+
+    /// Validate the two halves of the worker snapshot before allowing it to
+    /// replace anything. In particular only an explicit recovery can erase
+    /// the previous terminal outcome.
+    pub(crate) fn matches(&self, failure: Option<&ForwardingIncompleteRecord>) -> bool {
+        if self.revision == 0
+            || self
+                .lost
+                .contains_key(&ForwardingIncompleteReason::ForwarderClosed)
+        {
+            return false;
+        }
+        let Some(entry) = failure else {
+            return self.recovered
+                && self.lost.is_empty()
+                && self.lost_domains.is_empty()
+                && self.unclassified.is_none()
+                && !self.count_unknown;
+        };
+        !self.recovered
+            && self.same_worker(entry)
+            && self
+                .unclassified
+                .as_ref()
+                .is_none_or(|legacy| self.same_worker(legacy))
+            && self.lost_domains.len() == entry.domains.len()
+            && self
+                .lost
+                .values()
+                .copied()
+                .try_fold(0u64, u64::checked_add)
+                .is_some_and(|lost| lost <= entry.undelivered_count)
+    }
 }
 
 /// Durable record of one Partitioned crawl on the Lead Daemon.
@@ -193,6 +339,10 @@ pub struct PartitionedCrawlRecord {
     /// Daemon restarts and `run.resume` (ADR 0004 and ADR 0054).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domain_keys: BTreeMap<String, String>,
+    /// Effective forwarding diagnostic budget. A map can arrive before full
+    /// registration, and earlier peer minors send only the original settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_domain_bytes: Option<u64>,
     /// Original `crawl.start` parameters replicated to Lead so member-join
     /// rebalancing works regardless of which member received `crawl.start` or
     /// across Lead restarts (ADR 0054).
@@ -210,6 +360,12 @@ pub struct PartitionedCrawlRecord {
     /// Q22, #4478).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incomplete_forwards: Vec<ForwardingIncompleteRecord>,
+    /// At most one per current or departed source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding_settlements: Vec<ForwardingSettlement>,
+    /// Changes independently of the partition map when a resume succeeds.
+    #[serde(default)]
+    pub report_budget_revision: u64,
 }
 
 /// Guard criteria scoping failed-start cleanup (`partition.unregister` and
@@ -262,6 +418,35 @@ impl FailedStartGuard {
 }
 
 impl PartitionedCrawlRecord {
+    pub(crate) fn has_source(&self, run_id: &RunId, partition: u32) -> bool {
+        self.map
+            .slots
+            .iter()
+            .any(|slot| slot.run_id == *run_id && slot.partition == partition)
+            || self
+                .departed
+                .iter()
+                .any(|slot| slot.run_id == *run_id && slot.partition == partition)
+    }
+
+    /// A map can reach a member before the full crawl registration.
+    pub(crate) fn from_map(crawl_id: RunId, map: PartitionMap, created_at: i64) -> Self {
+        Self {
+            crawl_id,
+            map,
+            created_at,
+            start_token: None,
+            domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+            forwarding_settlements: Vec::new(),
+            report_budget_revision: 0,
+        }
+    }
+
     /// Canonical predicate checking whether this record still represents the
     /// exact unmodified `map_epoch == 1` start attempt described by `guard`
     /// (#4426).
@@ -840,10 +1025,13 @@ mod tests {
             created_at: 42,
             start_token: None,
             domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
             departed: Vec::new(),
             incomplete_forwards: Vec::new(),
+            forwarding_settlements: Vec::new(),
+            report_budget_revision: 0,
         };
 
         save_record(&store, record.clone()).await.unwrap();
@@ -877,10 +1065,13 @@ mod tests {
             created_at: 1000,
             start_token: Some("tok-a".to_owned()),
             domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
             start_params: None,
             known_domains: BTreeSet::new(),
             departed: Vec::new(),
             incomplete_forwards: Vec::new(),
+            forwarding_settlements: Vec::new(),
+            report_budget_revision: 0,
         };
         save_record(&store, record.clone()).await.unwrap();
 

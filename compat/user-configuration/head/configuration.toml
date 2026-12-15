@@ -508,6 +508,9 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.forwarding]
+max_report_domain_bytes = 4
+
 [settings.crawl.analysis]
 max_pending_bytes = 4
 budget_scope = "waiting"

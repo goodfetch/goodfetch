@@ -486,6 +486,28 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.forwarding.*` settings.
+    pub mod forwarding {
+
+        /// Byte limit for domain keys in Partitioned crawl forwarding errors.
+        /// The default is 64 KiB and the maximum is 4 MiB. Zero omits all names.
+        /// The limit counts a compact JSON array in UTF-8, including brackets, commas,
+        /// quotes and escapes. Each failure retains distinct keys that fit. The combined
+        /// record counts every copy retained across sources. The report lists each key
+        /// once and sets `domains_truncated` to true if any keys were omitted.
+        /// The undelivered link count is independent of this setting.
+        ///
+        /// `crawl.forwarding.max_report_domain_bytes`.
+        pub const MAX_REPORT_DOMAIN_BYTES: crate::settings::Setting<u64> =
+            crate::settings::Setting::new(
+                "crawl.forwarding.max_report_domain_bytes",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+    }
+
     /// The `crawl.handler.*` settings.
     pub mod handler {
 

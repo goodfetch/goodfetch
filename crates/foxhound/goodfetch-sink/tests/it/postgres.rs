@@ -296,7 +296,9 @@ async fn check_replace_and_fencing(
         .with_masks(masks.clone())
         .keyed(Some(vec!["item".to_owned()]));
         assert_eq!(driver_e1.deliver(&records_e1).unwrap(), Status::Complete);
+        assert_eq!(driver_e1.delivered_count(), 0);
         assert_eq!(driver_e1.finish(), Status::Complete);
+        assert_eq!(driver_e1.delivered_count(), 2);
 
         // Epoch 2 takes over the same (target, run_id) and replaces table contents.
         let sink_e2 = PostgresSink::new(
@@ -321,7 +323,9 @@ async fn check_replace_and_fencing(
         .with_masks(masks)
         .keyed(Some(vec!["item".to_owned()]));
         assert_eq!(driver_e2.deliver(&records_e2).unwrap(), Status::Complete);
+        assert_eq!(driver_e2.delivered_count(), 0);
         assert_eq!(driver_e2.finish(), Status::Complete);
+        assert_eq!(driver_e2.delivered_count(), 3);
 
         // Zombie Epoch 1 is fenced out.
         let zombie = PostgresSink::new(
@@ -1411,7 +1415,9 @@ async fn verify_mongo_replace(harness: &MongoSinkHarness, db: &mongodb::Database
             .with_masks(masks.clone())
             .keyed(Some(vec!["item".to_owned()]));
             assert_eq!(driver_e1.deliver(&records_e1).unwrap(), Status::Complete);
+            assert_eq!(driver_e1.delivered_count(), 0);
             assert_eq!(driver_e1.finish(), Status::Complete);
+            assert_eq!(driver_e1.delivered_count(), 2);
 
             let records_e2 = run_file(&[("products", items("r", 3))]);
             let mut driver_e2 = Driver::new(
@@ -1427,7 +1433,9 @@ async fn verify_mongo_replace(harness: &MongoSinkHarness, db: &mongodb::Database
             .with_masks(masks)
             .keyed(Some(vec!["item".to_owned()]));
             assert_eq!(driver_e2.deliver(&records_e2).unwrap(), Status::Complete);
+            assert_eq!(driver_e2.delivered_count(), 0);
             assert_eq!(driver_e2.finish(), Status::Complete);
+            assert_eq!(driver_e2.delivered_count(), 3);
 
             let mut z_driver = Driver::new(
                 "mongo_replace",
@@ -1780,6 +1788,8 @@ async fn verify_mongo_replace_fence(harness: &MongoSinkHarness, db: &mongodb::Da
             assert_eq!(d2.finish(), Status::Complete);
 
             // Stale epoch 1 finish must return Superseded and NEVER wipe/overwrite target.
+            assert_eq!(d1.finish(), Status::Superseded { run_epoch: 2 });
+            assert_eq!(d1.delivered_count(), 0);
             assert_eq!(
                 rf_stale_finish
                     .finish(&RunCopy {

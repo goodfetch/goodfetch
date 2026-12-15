@@ -23,7 +23,8 @@
 //! before it reopens (ADR 0104's note of #2912).
 
 use goodfetch_engine::run::{
-    checkpoint_interval, run_error, run_layer, settings_error, through_owner,
+    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
+    through_owner,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
@@ -175,8 +176,11 @@ async fn reopened(
     match resumed {
         Resumed::New { run, kind, .. } => {
             let identity = &run.identity;
+            // Until delivery the claim restores its declarations on drop.
+            let driver =
+                prepare_resumed_driver(&context, identity.id(), kind, settings.resolved()).await?;
             let readmitted = readmit(identity, &run.state, blocked).await;
-            if let Some(driver) = context.driver(kind) {
+            if let Some(driver) = driver {
                 if let Some(claim) = claim {
                     claim.deliver();
                 }

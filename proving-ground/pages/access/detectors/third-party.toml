@@ -13,6 +13,7 @@ set = "proving-ground-detectors"
 # `3a974c234805746f81791a2ec320db541829221c8035146706c44ec744c85e5d`).
 [[input]]
 name = "fpscanner"
+bundle = "fpscanner.es.js"
 version = "1.0.8"
 license = "MIT"
 source = "https://registry.npmjs.org/fpscanner/-/fpscanner-1.0.8.tgz"
@@ -24,21 +25,20 @@ use = "unmodified"
 # `0f22da29dfa428166c0bc7c952ea2e3e5a32d8effd1bbedae61d68a0316339d2`).
 [[input]]
 name = "FingerprintJS"
+bundle = "fingerprintjs.umd.min.js"
 version = "5.3.0"
 license = "MIT"
 source = "https://registry.npmjs.org/@fingerprintjs/fingerprintjs/-/fingerprintjs-5.3.0.tgz"
 sha256 = "d0f995ec254a44b9e297155f082028024fc236bf8dd1d601388440cd8bef8538"
 use = "unmodified"
 
-# `creepjs.js` and `vendor/LICENSE.creepjs` from
+# `vendor/creepjs.js` and `vendor/LICENSE.creepjs` from
 # `abrahamjuliot/creepjs` commit `10aa6724cd33a1015db1574211890518cd04f0cc`
 # (2026-06-11, archive sha256
 # `e6e177d2d8487169a7a0d03674f12c8657fff13ad5616cc092ce7e2d66e476ab`).
-# To keep each file under 256 KiB (ADR 0062), run
-# `split -l 3300 creepjs.js vendor/creepjs.js.` on the pinned bundle.
-# The digest covers `cat vendor/creepjs.js.{aa,ab,ac}`, the exact bytes served.
 [[input]]
 name = "CreepJS"
+bundle = "creepjs.js"
 version = "10aa6724cd33a1015db1574211890518cd04f0cc"
 license = "MIT"
 source = "https://github.com/abrahamjuliot/creepjs/tree/10aa6724cd33a1015db1574211890518cd04f0cc"
@@ -50,6 +50,7 @@ use = "unmodified"
 # `0bd58c59ee27d9bd6e355a2803a76b81bcdb7683b031ac7b6200346ee4a84af7`).
 [[input]]
 name = "BotD"
+bundle = "botd.esm.js"
 version = "2.0.0"
 license = "MIT"
 source = "https://registry.npmjs.org/@fingerprintjs/botd/-/botd-2.0.0.tgz"
@@ -61,6 +62,7 @@ use = "unmodified"
 # `c31236c7c43292cba03066978c2fdc2da16270ed702f2524c0f36e9f89decd80`).
 [[input]]
 name = "ThumbmarkJS"
+bundle = "thumbmarkjs.esm.js"
 version = "1.13.0"
 license = "MIT"
 source = "https://registry.npmjs.org/@thumbmarkjs/thumbmarkjs/-/thumbmarkjs-1.13.0.tgz"

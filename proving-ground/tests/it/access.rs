@@ -18,7 +18,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::clients::{self, Http2Settings};
-use crate::proving_ground::{ProvingGround, submission};
+use crate::proving_ground::{ProvingGround, submission, verify_detector_bundle};
 
 const SEED: u64 = 167;
 
@@ -846,8 +846,6 @@ fn vendored_mit_detectors_are_served_hermetically_with_pinned_sha256(
     #[case] page_path: &str,
     #[case] asset_path: &str,
 ) {
-    use sha2::{Digest as _, Sha256};
-
     let proving_ground = ProvingGround::start(SEED);
     let url = start_url(&proving_ground, task_id);
     assert!(
@@ -869,22 +867,17 @@ fn vendored_mit_detectors_are_served_hermetically_with_pinned_sha256(
     );
 
     let asset_url = format!("{}{asset_path}", origin(&url));
-    let asset = proving_ground.get(&asset_url);
+    let asset = proving_ground.get_raw(&asset_url);
     assert_eq!(asset.status, 200);
     assert!(
         asset.body.len() > 10_000,
         "expected real vendored bundle for {manifest_name}"
     );
 
-    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(asset.body.as_bytes()));
-    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("pages/access/detectors/third-party.toml");
-    let manifest = std::fs::read_to_string(&manifest_path).expect("read third-party.toml");
-    assert!(
-        manifest.contains(&format!("name = \"{manifest_name}\""))
-            && manifest.contains(&format!("sha256 = \"{digest}\"")),
-        "third-party.toml must pin {manifest_name} with sha256 {digest}"
-    );
+    let bundle = asset_path
+        .strip_prefix("/detectors/assets/")
+        .expect("detector asset");
+    assert_eq!(verify_detector_bundle(bundle, &asset.body), manifest_name);
 }
 
 /// Negative control for deterministic automation detectors (`fpscanner`, `BotD`):
@@ -1988,13 +1981,7 @@ fn detector_runner_executes_real_vendored_bundles_and_reports_valid_payloads(
     let env = goodfetch_test_support::TestEnv::new();
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let runner_js = manifest_dir.join("pages/access/detector-runner.js");
-    let asset = proving_ground.get(&format!("{base}/detectors/assets/{asset_file}"));
-    assert_eq!(asset.status, 200);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "this synchronous test gives Node the exact bundle the Proving ground served"
-    )]
-    std::fs::write(env.folder().join(asset_file), asset.body).expect("write the served bundle");
+    let vendor_dir = manifest_dir.join("pages/access/detectors/vendor");
 
     let output = env
         .process_command("node")
@@ -2002,7 +1989,7 @@ fn detector_runner_executes_real_vendored_bundles_and_reports_valid_payloads(
         .arg("-e")
         .arg(DETECTOR_RUNNER_HARNESS)
         .arg(&runner_js)
-        .arg(env.folder())
+        .arg(&vendor_dir)
         .arg(slug)
         .arg(asset_file)
         .arg(mount_id)

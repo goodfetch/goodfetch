@@ -508,6 +508,9 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.forwarding]
+max_report_domain_bytes = 4
+
 [settings.crawl.analysis]
 max_pending_bytes = 4
 budget_scope = "waiting"
@@ -1149,6 +1152,9 @@ engine_panicked = true
 [lock.crawl.handler]
 concurrency = 4
 
+[lock.crawl.forwarding]
+max_report_domain_bytes = 4
+
 [lock.crawl.analysis]
 max_pending_bytes = 4
 budget_scope = "waiting"
@@ -1466,6 +1472,9 @@ max = 4
 
 [cap.crawl.handler]
 concurrency = 4
+
+[cap.crawl.forwarding]
+max_report_domain_bytes = 4
 
 [cap.crawl.analysis]
 max_pending_bytes = 4

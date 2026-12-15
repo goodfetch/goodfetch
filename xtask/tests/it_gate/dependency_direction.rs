@@ -101,9 +101,9 @@ fn runtime_depending_on_a_goodfetch_crate_fails() {
 #[test]
 fn sync_depending_on_a_goodfetch_crate_fails() {
     let workspace = Workspace::from_fixture("dependency-direction");
-    workspace.write(
+    workspace.add_fixture_file(
+        "dependency-direction-cases/sync-depends-on-engine.toml",
         "crates/goodfetch-sync/Cargo.toml",
-        b"[package]\nname = \"goodfetch-sync\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\ngoodfetch-engine = { path = \"../goodfetch-engine\" }\ngoodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n\n[dev-dependencies]\ngoodfetch-dev-workspace-hack = { path = \"../goodfetch-dev-workspace-hack\" }\n",
     );
     workspace.write("crates/goodfetch-sync/src/lib.rs", b"");
 

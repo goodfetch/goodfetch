@@ -17,8 +17,9 @@ use quick_xml::escape::escape;
 
 use crate::perf::{Figure, Figures, Recorded};
 
+use super::RssMetric;
 use super::ceilings::{self, Ceilings};
-use super::peaks::Peak;
+use super::peaks::{Peak, primary};
 use super::platform::Platform;
 use super::scenario::Scenario;
 
@@ -33,15 +34,20 @@ pub(crate) struct Row {
     pub(crate) scenario: Scenario,
     pub(crate) peak: u64,
     pub(crate) ceiling: Option<u64>,
-    pub(crate) metric: Option<String>,
+    /// Trials left out of the comparison because another trial has PSS.
+    pub(crate) trials_without_pss: usize,
+    pub(crate) metric: Option<RssMetric>,
     pub(crate) working_set_bytes: Option<u64>,
+    /// Kernel high-water mark of the run that supplied the primary peak.
     pub(crate) cgroup_peak_bytes: Option<u64>,
+    /// Highest kernel reading across all runs, independent of the ceiling.
+    pub(crate) max_cgroup_peak_bytes: Option<u64>,
     pub(crate) child_peak_bytes: Option<u64>,
     pub(crate) first_exchange_bytes: Option<u64>,
     pub(crate) first_delivered_result_bytes: Option<u64>,
     pub(crate) idle_bytes: Option<u64>,
     pub(crate) workload_peak_bytes: Option<u64>,
-    pub(crate) fallback_metric: Option<String>,
+    pub(crate) fallback_metric: Option<RssMetric>,
     pub(crate) fallback_reason: Option<String>,
     pub(crate) invalid_samples: Option<u64>,
     pub(crate) invalid_sample_reason: Option<String>,
@@ -58,7 +64,9 @@ impl Row {
 
     fn has_disclosures(&self) -> bool {
         self.metric.is_some()
+            || self.trials_without_pss > 0
             || self.working_set_bytes.is_some()
+            || self.max_cgroup_peak_bytes.is_some()
             || self.fallback_metric.is_some()
             || self.fallback_reason.is_some()
             || self.invalid_samples.is_some_and(|n| n > 0)
@@ -66,41 +74,62 @@ impl Row {
     }
 }
 
-/// A row per Product, platform and scenario, holding the highest of its
-/// peaks alongside that peak's additive metric and disclosure metadata.
+/// The trials of one Product, platform and scenario.
+struct Trials<'a> {
+    /// The compared trial with the highest peak.
+    highest: &'a Peak,
+    compared: usize,
+    total: usize,
+    max_cgroup_peak_bytes: Option<u64>,
+}
+
+/// A row per Product, platform and scenario. A short burst between PSS
+/// samples can set the kernel high-water mark on a different run.
 pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
-    let mut highest: BTreeMap<ceilings::Key, &Peak> = BTreeMap::new();
-    for peak in peaks {
-        let key = (peak.product, peak.platform, peak.scenario);
-        highest
-            .entry(key)
-            .and_modify(|existing| {
-                if peak.bytes > existing.bytes {
-                    *existing = peak;
-                }
-            })
-            .or_insert(peak);
+    let mut groups = BTreeMap::new();
+    for peak in primary(peaks) {
+        let trials = groups.entry(peak.key()).or_insert(Trials {
+            highest: peak,
+            compared: 0,
+            total: 0,
+            max_cgroup_peak_bytes: None,
+        });
+        trials.compared += 1;
+        if peak.bytes > trials.highest.bytes {
+            trials.highest = peak;
+        }
     }
-    highest
+    for peak in peaks {
+        if let Some(trials) = groups.get_mut(&peak.key()) {
+            trials.total += 1;
+            trials.max_cgroup_peak_bytes = trials.max_cgroup_peak_bytes.max(peak.cgroup_peak_bytes);
+        }
+    }
+    groups
         .into_iter()
-        .map(|(key, peak)| Row {
-            product: key.0,
-            platform: key.1,
-            scenario: key.2,
-            peak: peak.bytes,
-            ceiling: ceilings.and_then(|ceilings| ceilings.get(key)),
-            metric: peak.metric.clone(),
-            working_set_bytes: peak.working_set_bytes,
-            cgroup_peak_bytes: peak.cgroup_peak_bytes,
-            child_peak_bytes: peak.child_peak_bytes,
-            first_exchange_bytes: peak.first_exchange_bytes,
-            first_delivered_result_bytes: peak.first_delivered_result_bytes,
-            idle_bytes: peak.idle_bytes,
-            workload_peak_bytes: peak.workload_peak_bytes,
-            fallback_metric: peak.fallback_metric.clone(),
-            fallback_reason: peak.fallback_reason.clone(),
-            invalid_samples: peak.invalid_samples,
-            invalid_sample_reason: peak.invalid_sample_reason.clone(),
+        .map(|(key, trials)| {
+            let peak = trials.highest;
+            Row {
+                product: key.0,
+                platform: key.1,
+                scenario: key.2,
+                peak: peak.bytes,
+                ceiling: ceilings.and_then(|ceilings| ceilings.get(key)),
+                trials_without_pss: trials.total - trials.compared,
+                metric: peak.metric,
+                working_set_bytes: peak.working_set_bytes,
+                cgroup_peak_bytes: peak.cgroup_peak_bytes,
+                max_cgroup_peak_bytes: trials.max_cgroup_peak_bytes,
+                child_peak_bytes: peak.child_peak_bytes,
+                first_exchange_bytes: peak.first_exchange_bytes,
+                first_delivered_result_bytes: peak.first_delivered_result_bytes,
+                idle_bytes: peak.idle_bytes,
+                workload_peak_bytes: peak.workload_peak_bytes,
+                fallback_metric: peak.fallback_metric,
+                fallback_reason: peak.fallback_reason.clone(),
+                invalid_samples: peak.invalid_samples,
+                invalid_sample_reason: peak.invalid_sample_reason.clone(),
+            }
         })
         .collect()
 }
@@ -154,14 +183,26 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
         text.push_str("\n### Probe metrics and disclosures\n\n");
         for row in rows.iter().filter(|row| row.has_disclosures()) {
             let mut parts = Vec::new();
-            if let Some(metric) = &row.metric {
-                parts.push(format!("metric=`{metric}`"));
+            if let Some(metric) = row.metric {
+                parts.push(format!("metric=`{}`", metric.as_str()));
+            }
+            if row.trials_without_pss > 0 {
+                parts.push(format!(
+                    "trials-without-pss={} (not compared)",
+                    row.trials_without_pss
+                ));
             }
             if let Some(ws) = row.working_set_bytes {
                 parts.push(format!("working-set={}", mebibytes(ws)));
             }
             if let Some(cg_peak) = row.cgroup_peak_bytes {
                 parts.push(format!("cgroup-peak={}", mebibytes(cg_peak)));
+            }
+            if let Some(maximum) = row.max_cgroup_peak_bytes {
+                parts.push(format!(
+                    "max-cgroup-peak={} across runs",
+                    mebibytes(maximum)
+                ));
             }
             if let Some(child_peak) = row.child_peak_bytes {
                 parts.push(format!("child-peak={}", mebibytes(child_peak)));
@@ -178,9 +219,10 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
             if let Some(bytes) = row.workload_peak_bytes {
                 parts.push(format!("workload-peak={}", mebibytes(bytes)));
             }
-            if let Some(fb) = &row.fallback_metric {
+            if let Some(fallback) = row.fallback_metric {
                 parts.push(format!(
-                    "fallback=`{fb}` ({})",
+                    "fallback=`{}` ({})",
+                    fallback.as_str(),
                     row.fallback_reason.as_deref().unwrap_or("disclosed")
                 ));
             } else if let Some(reason) = &row.fallback_reason {
@@ -257,16 +299,24 @@ fn write_junit_properties(xml: &mut String, row: &Row) {
         "        <property name=\"peak-bytes\" value=\"{}\"/>",
         row.peak
     );
-    if let Some(metric) = &row.metric {
+    if let Some(metric) = row.metric {
         let _ = writeln!(
             xml,
             "        <property name=\"metric\" value=\"{}\"/>",
-            escape(metric)
+            metric.as_str()
+        );
+    }
+    if row.trials_without_pss > 0 {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"trials-without-pss\" value=\"{}\"/>",
+            row.trials_without_pss
         );
     }
     for (name, value) in [
         ("working-set-bytes", row.working_set_bytes),
         ("cgroup-peak-bytes", row.cgroup_peak_bytes),
+        ("max-cgroup-peak-bytes", row.max_cgroup_peak_bytes),
         ("child-peak-bytes", row.child_peak_bytes),
         ("first-exchange-bytes", row.first_exchange_bytes),
         (
@@ -280,11 +330,11 @@ fn write_junit_properties(xml: &mut String, row: &Row) {
             let _ = writeln!(xml, "        <property name=\"{name}\" value=\"{bytes}\"/>");
         }
     }
-    if let Some(fallback) = &row.fallback_metric {
+    if let Some(fallback) = row.fallback_metric {
         let _ = writeln!(
             xml,
             "        <property name=\"fallback-metric\" value=\"{}\"/>",
-            escape(fallback)
+            fallback.as_str()
         );
     }
     if let Some(reason) = &row.fallback_reason {

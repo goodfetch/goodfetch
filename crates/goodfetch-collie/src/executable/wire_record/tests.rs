@@ -79,6 +79,53 @@ fn a_message_with_one_more_field_records_more_bytes() {
     );
 }
 
+#[rstest::rstest]
+#[case::one_digit("9", "counted", 76)]
+#[case::two_digits("10", "counted", 76)]
+#[case::three_digits("100", "counted", 76)]
+#[case::longer_run("10", "counted2", 77)]
+#[case::text(r#""other-client""#, "counted", 76)]
+fn a_request_counts_one_byte_for_its_envelope_id(
+    #[case] id: &str,
+    #[case] run: &str,
+    #[case] bytes: usize,
+) {
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"run.report","params":{{"run_id":"{run}"}}}}"#
+    );
+
+    let traced = recorded(LevelFilter::TRACE, &line);
+
+    assert!(
+        traced.trim_end().ends_with(&format!("bytes={bytes}")),
+        "{traced}"
+    );
+}
+
+#[rstest::rstest]
+#[case::response(
+    r#"{"jsonrpc":"2.0", "result":{"id":1200,"value":1.0e3},"id":1200}"#,
+    3
+)]
+#[case::method(r#"{"jsonrpc":"2.0","id":42,"method":"hello","params":{"id":42}}"#, 1)]
+#[case::error(
+    r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse"},"id":null}"#,
+    0
+)]
+#[case::notification(r#"{"jsonrpc":"2.0","method":"credit","params":{"id":1234}}"#, 0)]
+fn canonical_ids_leave_payload_bytes_and_missing_ids_intact(
+    #[case] line: &str,
+    #[case] extra_digits: usize,
+) {
+    let traced = recorded(LevelFilter::TRACE, line);
+
+    let expected = line.len() - extra_digits;
+    assert!(
+        traced.trim_end().ends_with(&format!("bytes={expected}")),
+        "{traced}"
+    );
+}
+
 /// At `trace`, a record names the message's direction, kind, method and
 /// bytes, and never its content: the Daemon's token in a `hello` appears
 /// in no record.

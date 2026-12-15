@@ -12,7 +12,8 @@ use duckdb::{Connection, appender_params_from_iter, params_from_iter};
 use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
+    SwappedRecords, Written,
 };
 use crate::schema::{ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
 
@@ -61,6 +62,7 @@ pub struct DuckDbSink {
     conn: Connection,
     target: String,
     mode: WriteMode,
+    swaps: SwappedRecords,
     contract: SchemaContract,
     flatten: bool,
     schema: Option<TableSchema>,
@@ -115,6 +117,7 @@ impl DuckDbSink {
             conn,
             target: table,
             mode,
+            swaps: SwappedRecords::default(),
             contract,
             flatten,
             schema: None,
@@ -313,6 +316,10 @@ fn create_duckdb_table(conn: &Connection, table: &str) -> Result<(), DuckDbError
 impl Primitives for DuckDbSink {
     type Error = DuckDbError;
 
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
+    }
+
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
         self.load_schema()?;
         self.conn.execute_batch("BEGIN TRANSACTION")?;
@@ -445,7 +452,7 @@ impl Primitives for DuckDbSink {
         self.conn.execute_batch("BEGIN TRANSACTION")?;
         let outcome = (|| {
             if let Some(newer) = self.check_and_bump_fence(run)? {
-                return Ok(Written::Superseded { run_epoch: newer });
+                return Ok((Written::Superseded { run_epoch: newer }, 0));
             }
             let prev: Option<i64> = self
                 .conn
@@ -454,7 +461,7 @@ impl Primitives for DuckDbSink {
                 .next()
                 .transpose()?;
             if prev.is_some_and(|p| p >= epoch_i64) {
-                return Ok(Written::Delivered);
+                return Ok((Written::Delivered, 0));
             }
             let mut stmt = self.conn.prepare(
                 "SELECT column_name, data_type
@@ -484,7 +491,7 @@ impl Primitives for DuckDbSink {
             }
             let col_list = col_names.join(", ");
             self.conn.execute(&format!("DELETE FROM {target_q}"), [])?;
-            self.conn.execute(
+            let inserted = self.conn.execute(
                 &format!(
                     "INSERT INTO {target_q} ({col_list}) SELECT {col_list} FROM {staging_q} WHERE _goodfetch_run_id = ? AND _goodfetch_run_epoch = ?"
                 ),
@@ -499,12 +506,13 @@ impl Primitives for DuckDbSink {
                  ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = excluded.run_epoch",
                 duckdb::params![&self.target, &run.run_id, epoch_i64],
             )?;
-            Ok::<_, DuckDbError>(Written::Delivered)
+            Ok::<_, DuckDbError>((Written::Delivered, inserted))
         })();
         match outcome {
-            Ok(w) => {
+            Ok((written, inserted)) => {
                 self.conn.execute_batch("COMMIT")?;
-                Ok(w)
+                self.swaps.committed(inserted);
+                Ok(written)
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");

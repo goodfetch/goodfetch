@@ -4,7 +4,8 @@ impl ErrorCode {
     /// `address_family_unavailable`, in the `unavailable` group, not retryable.
     ///
     /// The host has addresses only in an IP family the Session holds no local address of, such as IPv6 addresses for a Session bound to an IPv4 address. Add a local address of that family to the run's local addresses, or reach the host another way.
-    pub const ADDRESS_FAMILY_UNAVAILABLE: Self = ErrorCode::from_static("address_family_unavailable");
+    pub const ADDRESS_FAMILY_UNAVAILABLE: Self =
+        ErrorCode::from_static("address_family_unavailable");
 
     /// `artifact_download_failed`, in the `unavailable` group, retryable.
     ///
@@ -14,7 +15,8 @@ impl ErrorCode {
     /// `artifact_unavailable_offline`, in the `refused` group, not retryable.
     ///
     /// The `offline` setting refused a pinned download the call needed. Run the Product's `browser install` beforehand where the cache is writable, point `GOODFETCH_BROWSERS_PATH` at a prepared cache, or lift `offline` where it was set.
-    pub const ARTIFACT_UNAVAILABLE_OFFLINE: Self = ErrorCode::from_static("artifact_unavailable_offline");
+    pub const ARTIFACT_UNAVAILABLE_OFFLINE: Self =
+        ErrorCode::from_static("artifact_unavailable_offline");
 
     /// `authority_key_mismatch`, in the `refused` group, not retryable.
     ///
@@ -44,7 +46,8 @@ impl ErrorCode {
     /// `browser_backend_unavailable`, in the `unavailable` group, retryable.
     ///
     /// No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.
-    pub const BROWSER_BACKEND_UNAVAILABLE: Self = ErrorCode::from_static("browser_backend_unavailable");
+    pub const BROWSER_BACKEND_UNAVAILABLE: Self =
+        ErrorCode::from_static("browser_backend_unavailable");
 
     /// `browser_borrowed`, in the `refused` group, not retryable.
     ///
@@ -84,7 +87,8 @@ impl ErrorCode {
     /// `browser_sandbox_unavailable`, in the `unavailable` group, not retryable.
     ///
     /// Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.
-    pub const BROWSER_SANDBOX_UNAVAILABLE: Self = ErrorCode::from_static("browser_sandbox_unavailable");
+    pub const BROWSER_SANDBOX_UNAVAILABLE: Self =
+        ErrorCode::from_static("browser_sandbox_unavailable");
 
     /// `call_cancelled`, in the `unavailable` group, not retryable.
     ///
@@ -129,7 +133,8 @@ impl ErrorCode {
     /// `certificate_exception_unsupported`, in the `refused` group, not retryable.
     ///
     /// A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.
-    pub const CERTIFICATE_EXCEPTION_UNSUPPORTED: Self = ErrorCode::from_static("certificate_exception_unsupported");
+    pub const CERTIFICATE_EXCEPTION_UNSUPPORTED: Self =
+        ErrorCode::from_static("certificate_exception_unsupported");
 
     /// `certificate_invalid`, in the `page` group, not retryable.
     ///
@@ -144,7 +149,8 @@ impl ErrorCode {
     /// `challenge_solver_unavailable`, in the `unavailable` group, retryable.
     ///
     /// No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.
-    pub const CHALLENGE_SOLVER_UNAVAILABLE: Self = ErrorCode::from_static("challenge_solver_unavailable");
+    pub const CHALLENGE_SOLVER_UNAVAILABLE: Self =
+        ErrorCode::from_static("challenge_solver_unavailable");
 
     /// `challenge_unsolved`, in the `page` group, not retryable.
     ///
@@ -214,7 +220,8 @@ impl ErrorCode {
     /// `decision_provider_unavailable`, in the `unavailable` group, retryable.
     ///
     /// No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.
-    pub const DECISION_PROVIDER_UNAVAILABLE: Self = ErrorCode::from_static("decision_provider_unavailable");
+    pub const DECISION_PROVIDER_UNAVAILABLE: Self =
+        ErrorCode::from_static("decision_provider_unavailable");
 
     /// `detach_unsupported`, in the `program` group, not retryable.
     ///
@@ -289,7 +296,8 @@ impl ErrorCode {
     /// `executable_blocked_by_smart_app_control`, in the `refused` group, not retryable.
     ///
     /// Windows refused to start the file: Smart App Control, or another App Control policy, blocks executables without a signature or reputation it trusts. Goodfetch never re-signs a file it did not build. For a browser, use the Goodfetch Chromium or an installed Chrome by channel; otherwise turn Smart App Control off, or ask the device's administrator to allow the file.
-    pub const EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL: Self = ErrorCode::from_static("executable_blocked_by_smart_app_control");
+    pub const EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL: Self =
+        ErrorCode::from_static("executable_blocked_by_smart_app_control");
 
     /// `extract_handler_failed`, in the `program` group, not retryable.
     ///
@@ -309,7 +317,8 @@ impl ErrorCode {
     /// `format_version_unsupported`, in the `unavailable` group, not retryable.
     ///
     /// A file, such as a run state or a Checkpoint, is of a format version this engine cannot read: a newer minor or major, written by a newer engine, which `fix` says to upgrade to, or an older major, which `upgrade-files` upgrades. The file is left as it is.
-    pub const FORMAT_VERSION_UNSUPPORTED: Self = ErrorCode::from_static("format_version_unsupported");
+    pub const FORMAT_VERSION_UNSUPPORTED: Self =
+        ErrorCode::from_static("format_version_unsupported");
 
     /// `group_exists`, in the `refused` group, not retryable.
     ///
@@ -494,12 +503,14 @@ impl ErrorCode {
     /// `notification_channel_unavailable`, in the `unavailable` group, retryable.
     ///
     /// No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again.
-    pub const NOTIFICATION_CHANNEL_UNAVAILABLE: Self = ErrorCode::from_static("notification_channel_unavailable");
+    pub const NOTIFICATION_CHANNEL_UNAVAILABLE: Self =
+        ErrorCode::from_static("notification_channel_unavailable");
 
     /// `notification_handler_failed`, in the `program` group, not retryable.
     ///
     /// The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel.
-    pub const NOTIFICATION_HANDLER_FAILED: Self = ErrorCode::from_static("notification_handler_failed");
+    pub const NOTIFICATION_HANDLER_FAILED: Self =
+        ErrorCode::from_static("notification_handler_failed");
 
     /// `page_check_failed`, in the `page` group, not retryable.
     ///
@@ -534,7 +545,8 @@ impl ErrorCode {
     /// `page_navigated_during_call`, in the `page` group, retryable.
     ///
     /// The page's main frame committed a navigation to a new document while an `act`, `observe` or `extract` ran, between the call's first read of the page and its return (an `act` until its first input), and the call did not start it: the program's own driver, the page's script, a person or an extension may have. Nothing was acted on, and no Plan entry was written. The details name the document the call read, `url`, and the one that replaced it, `navigated_to`; the fix says to await the Collie call before the program's own driver acts on the page. A retry may find the page where the call needs it.
-    pub const PAGE_NAVIGATED_DURING_CALL: Self = ErrorCode::from_static("page_navigated_during_call");
+    pub const PAGE_NAVIGATED_DURING_CALL: Self =
+        ErrorCode::from_static("page_navigated_during_call");
 
     /// `page_value_invalid`, in the `program` group, not retryable.
     ///
@@ -569,7 +581,8 @@ impl ErrorCode {
     /// `plugin_attestation_invalid`, in the `refused` group, not retryable.
     ///
     /// A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation.
-    pub const PLUGIN_ATTESTATION_INVALID: Self = ErrorCode::from_static("plugin_attestation_invalid");
+    pub const PLUGIN_ATTESTATION_INVALID: Self =
+        ErrorCode::from_static("plugin_attestation_invalid");
 
     /// `plugin_call_back_refused`, in the `refused` group, not retryable.
     ///
@@ -644,7 +657,8 @@ impl ErrorCode {
     /// `plugin_protocol_unsupported`, in the `unavailable` group, not retryable.
     ///
     /// The Plugin and the engine share no plugin protocol version, which the reply to `hello` says before any other message. Upgrade the older side: the Plugin, or the engine.
-    pub const PLUGIN_PROTOCOL_UNSUPPORTED: Self = ErrorCode::from_static("plugin_protocol_unsupported");
+    pub const PLUGIN_PROTOCOL_UNSUPPORTED: Self =
+        ErrorCode::from_static("plugin_protocol_unsupported");
 
     /// `plugin_quarantined`, in the `unavailable` group, not retryable.
     ///
@@ -669,7 +683,8 @@ impl ErrorCode {
     /// `profile_directory_browser_mismatch`, in the `program` group, not retryable.
     ///
     /// The Profile directory was written by a different browser family than `session.source.browser` names, so launching on it would corrupt it (ADR 0056).
-    pub const PROFILE_DIRECTORY_BROWSER_MISMATCH: Self = ErrorCode::from_static("profile_directory_browser_mismatch");
+    pub const PROFILE_DIRECTORY_BROWSER_MISMATCH: Self =
+        ErrorCode::from_static("profile_directory_browser_mismatch");
 
     /// `profile_directory_in_use`, in the `refused` group, not retryable.
     ///
@@ -679,12 +694,14 @@ impl ErrorCode {
     /// `profile_directory_newer_than_browser`, in the `unavailable` group, not retryable.
     ///
     /// The Profile directory was last written by a newer browser version than the engine would launch, so opening it in place would downgrade and corrupt its databases (ADR 0056).
-    pub const PROFILE_DIRECTORY_NEWER_THAN_BROWSER: Self = ErrorCode::from_static("profile_directory_newer_than_browser");
+    pub const PROFILE_DIRECTORY_NEWER_THAN_BROWSER: Self =
+        ErrorCode::from_static("profile_directory_newer_than_browser");
 
     /// `protocol_version_unsupported`, in the `unavailable` group, not retryable.
     ///
     /// The engine does not speak the protocol version the Client's `hello` names: it accepts its own major with the same or an older minor. Upgrade the older side.
-    pub const PROTOCOL_VERSION_UNSUPPORTED: Self = ErrorCode::from_static("protocol_version_unsupported");
+    pub const PROTOCOL_VERSION_UNSUPPORTED: Self =
+        ErrorCode::from_static("protocol_version_unsupported");
 
     /// `proxy_auth_failed`, in the `refused` group, not retryable.
     ///
@@ -699,7 +716,8 @@ impl ErrorCode {
     /// `proxy_provider_unavailable`, in the `unavailable` group, retryable.
     ///
     /// The Session's Proxy provider answered through its proxy with a failure of its own: its traffic quota or balance is spent (`quota_exhausted`), the Session's sticky exit is gone (`sticky_session_expired`), or a failure Goodfetch does not recognize (`unrecognized`, whose text is logged, never returned). The details name the provider, the proxy and the failure, never the credentials. A provider's refusal of the credentials is `proxy_auth_failed` instead. Retry later, or open a new Session for a new exit.
-    pub const PROXY_PROVIDER_UNAVAILABLE: Self = ErrorCode::from_static("proxy_provider_unavailable");
+    pub const PROXY_PROVIDER_UNAVAILABLE: Self =
+        ErrorCode::from_static("proxy_provider_unavailable");
 
     /// `proxy_relay_unavailable`, in the `unavailable` group, retryable.
     ///
@@ -724,7 +742,8 @@ impl ErrorCode {
     /// `remote_debugging_disabled_by_policy`, in the `refused` group, not retryable.
     ///
     /// An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056).
-    pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: Self = ErrorCode::from_static("remote_debugging_disabled_by_policy");
+    pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: Self =
+        ErrorCode::from_static("remote_debugging_disabled_by_policy");
 
     /// `replay_not_allowed`, in the `program` group, not retryable.
     ///
@@ -819,7 +838,8 @@ impl ErrorCode {
     /// `run_state_filesystem_unsupported`, in the `unavailable` group, not retryable.
     ///
     /// The Run's folder is on a network filesystem (NFS, which EFS and Filestore are, or SMB, which Azure Files is) or on a FUSE mount of object storage, whose locking SQLite cannot rely on, so the engine keeps no run state there. The details name the Run, its folder, the `filesystem` and the `fix`: a `run_state.location` on a local disk or a block volume.
-    pub const RUN_STATE_FILESYSTEM_UNSUPPORTED: Self = ErrorCode::from_static("run_state_filesystem_unsupported");
+    pub const RUN_STATE_FILESYSTEM_UNSUPPORTED: Self =
+        ErrorCode::from_static("run_state_filesystem_unsupported");
 
     /// `run_state_unavailable`, in the `unavailable` group, not retryable.
     ///
@@ -834,7 +854,8 @@ impl ErrorCode {
     /// `running_browser_unsupported`, in the `program` group, not retryable.
     ///
     /// The named running browser does not implement consented remote debugging (for example Firefox, Safari, or Brave); use Chrome or Edge, or import cookies via `installed_browser` or `state_file` (ADR 0056).
-    pub const RUNNING_BROWSER_UNSUPPORTED: Self = ErrorCode::from_static("running_browser_unsupported");
+    pub const RUNNING_BROWSER_UNSUPPORTED: Self =
+        ErrorCode::from_static("running_browser_unsupported");
 
     /// `sample_refused`, in the `refused` group, not retryable.
     ///
@@ -884,7 +905,8 @@ impl ErrorCode {
     /// `search_provider_unavailable`, in the `unavailable` group, retryable.
     ///
     /// No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.
-    pub const SEARCH_PROVIDER_UNAVAILABLE: Self = ErrorCode::from_static("search_provider_unavailable");
+    pub const SEARCH_PROVIDER_UNAVAILABLE: Self =
+        ErrorCode::from_static("search_provider_unavailable");
 
     /// `secret_domain_not_allowed`, in the `refused` group, not retryable.
     ///
@@ -904,7 +926,8 @@ impl ErrorCode {
     /// `secret_provider_not_shared`, in the `refused` group, not retryable.
     ///
     /// A Daemon group refused a local-only Secret provider (`keychain:` or `secretfile:`) for `run_state.key_reference` or a rotating credential, because another Group member cannot reach it. The details name the placeholder or setting, the reference, the provider and the fix (a shared Secret provider such as Vault or `OpenBao`, a cloud secrets manager, or a Kubernetes Secret), never a value.
-    pub const SECRET_PROVIDER_NOT_SHARED: Self = ErrorCode::from_static("secret_provider_not_shared");
+    pub const SECRET_PROVIDER_NOT_SHARED: Self =
+        ErrorCode::from_static("secret_provider_not_shared");
 
     /// `secret_unavailable`, in the `unavailable` group, not retryable.
     ///
@@ -929,7 +952,8 @@ impl ErrorCode {
     /// `session_export_open_failed`, in the `program` group, not retryable.
     ///
     /// A session export bundle, encrypted with age to a public key or a passphrase, did not open under the Secret reference given as its `key`: the value opens none of its recipients, is no age identity where the bundle was sealed to a public key, or the file is no bundle, asks more scrypt work than an import does, or holds more than the engine reads. `failure` says which, and the details name the reference, never its value. Give the reference of the identity or passphrase the bundle was exported to, or export it again.
-    pub const SESSION_EXPORT_OPEN_FAILED: Self = ErrorCode::from_static("session_export_open_failed");
+    pub const SESSION_EXPORT_OPEN_FAILED: Self =
+        ErrorCode::from_static("session_export_open_failed");
 
     /// `session_not_savable`, in the `program` group, not retryable.
     ///
@@ -939,7 +963,8 @@ impl ErrorCode {
     /// `session_persistence_failed`, in the `unavailable` group, not retryable.
     ///
     /// Session state could not be captured, verified against consent scope, sealed, or written after an action or explicit save (ADRs 0048, 0092 and 0142). Recovery is unconfirmed; when input was already dispatched, do not automatically repeat the action.
-    pub const SESSION_PERSISTENCE_FAILED: Self = ErrorCode::from_static("session_persistence_failed");
+    pub const SESSION_PERSISTENCE_FAILED: Self =
+        ErrorCode::from_static("session_persistence_failed");
 
     /// `session_reserved`, in the `refused` group, not retryable.
     ///
@@ -1004,7 +1029,8 @@ impl ErrorCode {
     /// `upgrade_source_unsupported`, in the `refused` group, not retryable.
     ///
     /// `upgrade-files` does not upgrade from this major: one this release's upgrade paths do not list, whose message names the release to upgrade through first, or a newer major than the executable's, whose message says to upgrade. No file is changed.
-    pub const UPGRADE_SOURCE_UNSUPPORTED: Self = ErrorCode::from_static("upgrade_source_unsupported");
+    pub const UPGRADE_SOURCE_UNSUPPORTED: Self =
+        ErrorCode::from_static("upgrade_source_unsupported");
 
     /// `value_invalid`, in the `program` group, not retryable.
     ///
@@ -1017,5 +1043,209 @@ impl ErrorCode {
     pub const WEBHOOK_INVALID: Self = ErrorCode::from_static("webhook_invalid");
 
     /// Every Error code of Collie's catalog, in the catalog's order.
-    pub const COLLIE: &[Self] = &[Self::ADDRESS_FAMILY_UNAVAILABLE, Self::ARTIFACT_DOWNLOAD_FAILED, Self::ARTIFACT_UNAVAILABLE_OFFLINE, Self::AUTHORITY_KEY_MISMATCH, Self::BLOCKED, Self::BODY_NOT_FOUND, Self::BODY_UNAVAILABLE, Self::BORROW_REQUIRES_CDP, Self::BROWSER_BACKEND_UNAVAILABLE, Self::BROWSER_BORROWED, Self::BROWSER_HANDLER_FAILED, Self::BROWSER_HOST_OUTDATED, Self::BROWSER_HOST_UNREACHABLE, Self::BROWSER_LAUNCH_FAILED, Self::BROWSER_NEEDS_GUI_SESSION, Self::BROWSER_NOT_INSTALLED, Self::BROWSER_SANDBOX_UNAVAILABLE, Self::CALL_CANCELLED, Self::CAPABILITY_UNAVAILABLE, Self::CDP_COMMAND_REFUSED, Self::CDP_URL_NOT_ALLOWED, Self::CDP_URL_NOT_BROWSER, Self::CDP_URL_UNAUTHORIZED, Self::CDP_URL_UNREACHABLE, Self::CERTIFICATE_CHANGED, Self::CERTIFICATE_EXCEPTION_UNSUPPORTED, Self::CERTIFICATE_INVALID, Self::CHALLENGE_HANDLER_FAILED, Self::CHALLENGE_SOLVER_UNAVAILABLE, Self::CHALLENGE_UNSOLVED, Self::CHECKPOINT_BEHIND, Self::CLOSED, Self::CODE_HANDLER_FAILED, Self::CODE_SOURCE_UNAVAILABLE, Self::CONFINEMENT_UNAVAILABLE, Self::CONNECTION_FORKED, Self::CONNECTION_LOST, Self::CONNECTION_OVERLOADED, Self::DAEMON_DRAINING, Self::DAEMON_UNREACHABLE, Self::DEADLINE_EXCEEDED, Self::DECISION_HANDLER_FAILED, Self::DECISION_PROVIDER_UNAVAILABLE, Self::DETACH_UNSUPPORTED, Self::DIALOG_ALREADY_HANDLED, Self::DOMAIN_NOT_ALLOWED, Self::EDGE_HANDLERS_UNSUPPORTED, Self::EFFECT_KEY_INVALID, Self::EFFECT_KEY_REUSED, Self::EFFECT_OUTPUT_INVALID, Self::EFFECT_UNCERTAIN, Self::EGRESS_REFUSED, Self::ENGINE_EXITED, Self::ENGINE_NOT_FOUND, Self::ENGINE_OUTPUT_INVALID, Self::ENGINE_PANICKED, Self::EVENT_LOOP_MISMATCH, Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL, Self::EXTRACT_HANDLER_FAILED, Self::EXTRACTOR_UNAVAILABLE, Self::FILE_WRITE_FAILED, Self::FORMAT_VERSION_UNSUPPORTED, Self::GROUP_EXISTS, Self::GROUP_LEAD_UNREACHABLE, Self::GROUP_MEMBER_EXISTS, Self::GROUP_MEMBER_UNKNOWN, Self::GROUP_MEMBER_UNREACHABLE, Self::GROUP_POLITENESS_UNSHARED, Self::HEADER_FORBIDDEN, Self::HEADER_VALUE_INVALID, Self::HOOK_DUPLICATE, Self::HOOK_FAILED, Self::HUMAN_PAUSE_DECLINED, Self::INTERNAL, Self::JOIN_TOKEN_REFUSED, Self::LEAD_CANNOT_LEAVE, Self::LEAD_EPOCH_STALE, Self::LEAD_UNCONFIRMED, Self::LEAD_UNREACHABLE, Self::LIMIT_NOT_UNDERSTOOD, Self::LIMIT_RAISE_REFUSED, Self::LIMIT_REACHED, Self::LISTENER_EVENTS_LOST, Self::LISTENER_FAILED, Self::LIVE_VIEW_VIEWER_LIMIT, Self::LOCAL_ADDRESS_UNAVAILABLE, Self::LOGGED_OUT, Self::MODEL_HANDLER_FAILED, Self::MODEL_UNAVAILABLE, Self::NAME_LOOKUP_FAILED, Self::NAME_NOT_RESOLVED, Self::NAVIGATION_FAILED, Self::NAVIGATION_INTERRUPTED, Self::NOT_A_DAEMON, Self::NOT_IN_A_GROUP, Self::NOT_IN_PRODUCT, Self::NOT_LEAD_DAEMON, Self::NOT_VERIFIED, Self::NOTIFICATION_CHANNEL_UNAVAILABLE, Self::NOTIFICATION_HANDLER_FAILED, Self::PAGE_CHECK_FAILED, Self::PAGE_CRASHED, Self::PAGE_EVENTS_LOST, Self::PAGE_FUNCTION_FAILED, Self::PAGE_HANDLER_FAILED, Self::PAGE_MEMORY_EXCEEDED, Self::PAGE_NAVIGATED_DURING_CALL, Self::PAGE_VALUE_INVALID, Self::PATH_NOT_WRITABLE, Self::PATH_UNSAFE, Self::PATTERN_UNSUPPORTED, Self::PERSON_REQUIRED, Self::PLUGIN_ARTIFACT_REFUSED, Self::PLUGIN_ATTESTATION_INVALID, Self::PLUGIN_CALL_BACK_REFUSED, Self::PLUGIN_CHANGED, Self::PLUGIN_CRASHED, Self::PLUGIN_DIGEST_MISMATCH, Self::PLUGIN_FETCH_FAILED, Self::PLUGIN_INDEX_STALE, Self::PLUGIN_INSTALLED, Self::PLUGIN_LIMIT_EXCEEDED, Self::PLUGIN_LOCKFILE_INVALID, Self::PLUGIN_MANIFEST_MISMATCH, Self::PLUGIN_NAME_AMBIGUOUS, Self::PLUGIN_NOT_ALLOWED, Self::PLUGIN_PERMISSION_DENIED, Self::PLUGIN_PRICE_UNKNOWN, Self::PLUGIN_PROTOCOL_UNSUPPORTED, Self::PLUGIN_QUARANTINED, Self::PLUGIN_REVOKED, Self::PLUGIN_SIGNER_CHANGED, Self::POLICY_CONFLICT, Self::PROFILE_DIRECTORY_BROWSER_MISMATCH, Self::PROFILE_DIRECTORY_IN_USE, Self::PROFILE_DIRECTORY_NEWER_THAN_BROWSER, Self::PROTOCOL_VERSION_UNSUPPORTED, Self::PROXY_AUTH_FAILED, Self::PROXY_HANDLER_FAILED, Self::PROXY_PROVIDER_UNAVAILABLE, Self::PROXY_RELAY_UNAVAILABLE, Self::PROXY_UNAVAILABLE, Self::RECIPE_INVALID, Self::RECORDING_INVALID, Self::REMOTE_DEBUGGING_DISABLED_BY_POLICY, Self::REPLAY_NOT_ALLOWED, Self::RESOURCES_EXHAUSTED, Self::RESPONSE_LIMIT_EXCEEDED, Self::RESPONSE_NOT_JSON, Self::RESPONSE_NOT_RECORDED, Self::RESPONSE_TRUNCATED, Self::ROUTE_ALREADY_HANDLED, Self::RUN_BUSY, Self::RUN_CONFLICT, Self::RUN_ENDED, Self::RUN_ID_INVALID, Self::RUN_IN_USE, Self::RUN_INTERRUPTED, Self::RUN_KEY_MISMATCH, Self::RUN_LIVE, Self::RUN_MOVED, Self::RUN_NOT_FOUND, Self::RUN_NOT_OWNED, Self::RUN_STATE_FILESYSTEM_UNSUPPORTED, Self::RUN_STATE_UNAVAILABLE, Self::RUN_TARGET_UNBUILT, Self::RUNNING_BROWSER_UNSUPPORTED, Self::SAMPLE_REFUSED, Self::SAVED_IDENTITY_MISMATCH, Self::SAVED_IDENTITY_NOT_FOUND, Self::SCHEDULE_CAP_EXCEEDED, Self::SCHEDULE_EXISTS, Self::SCHEDULE_NOT_FOUND, Self::SCHEDULE_TRIGGER_INVALID, Self::SCHEMA_VALIDATOR_FAILED, Self::SEARCH_HANDLER_FAILED, Self::SEARCH_PROVIDER_UNAVAILABLE, Self::SECRET_DOMAIN_NOT_ALLOWED, Self::SECRET_HANDLER_FAILED, Self::SECRET_INPUT_REFUSED, Self::SECRET_PROVIDER_NOT_SHARED, Self::SECRET_UNAVAILABLE, Self::SECRET_UNBOUND, Self::SELECTOR_INVALID, Self::SESSION_BOUND_TO_MACHINE, Self::SESSION_EXPORT_OPEN_FAILED, Self::SESSION_NOT_SAVABLE, Self::SESSION_PERSISTENCE_FAILED, Self::SESSION_RESERVED, Self::SETTING_INVALID, Self::SETTING_LOCKED, Self::SETTING_NOT_APPLICABLE, Self::SETTING_UNKNOWN, Self::SETUP_REQUIRED, Self::SITE_PREFERENCES_REFUSED, Self::SKILL_INSTALL_REFUSED, Self::TARGET_NOT_UNIQUE, Self::TARGET_UNSUPPORTED, Self::TOO_MANY_CALLS, Self::TOO_MANY_REDIRECTS, Self::UPGRADE_SOURCE_UNSUPPORTED, Self::VALUE_INVALID, Self::WEBHOOK_INVALID];
+    pub const COLLIE: &[Self] = &[
+        Self::ADDRESS_FAMILY_UNAVAILABLE,
+        Self::ARTIFACT_DOWNLOAD_FAILED,
+        Self::ARTIFACT_UNAVAILABLE_OFFLINE,
+        Self::AUTHORITY_KEY_MISMATCH,
+        Self::BLOCKED,
+        Self::BODY_NOT_FOUND,
+        Self::BODY_UNAVAILABLE,
+        Self::BORROW_REQUIRES_CDP,
+        Self::BROWSER_BACKEND_UNAVAILABLE,
+        Self::BROWSER_BORROWED,
+        Self::BROWSER_HANDLER_FAILED,
+        Self::BROWSER_HOST_OUTDATED,
+        Self::BROWSER_HOST_UNREACHABLE,
+        Self::BROWSER_LAUNCH_FAILED,
+        Self::BROWSER_NEEDS_GUI_SESSION,
+        Self::BROWSER_NOT_INSTALLED,
+        Self::BROWSER_SANDBOX_UNAVAILABLE,
+        Self::CALL_CANCELLED,
+        Self::CAPABILITY_UNAVAILABLE,
+        Self::CDP_COMMAND_REFUSED,
+        Self::CDP_URL_NOT_ALLOWED,
+        Self::CDP_URL_NOT_BROWSER,
+        Self::CDP_URL_UNAUTHORIZED,
+        Self::CDP_URL_UNREACHABLE,
+        Self::CERTIFICATE_CHANGED,
+        Self::CERTIFICATE_EXCEPTION_UNSUPPORTED,
+        Self::CERTIFICATE_INVALID,
+        Self::CHALLENGE_HANDLER_FAILED,
+        Self::CHALLENGE_SOLVER_UNAVAILABLE,
+        Self::CHALLENGE_UNSOLVED,
+        Self::CHECKPOINT_BEHIND,
+        Self::CLOSED,
+        Self::CODE_HANDLER_FAILED,
+        Self::CODE_SOURCE_UNAVAILABLE,
+        Self::CONFINEMENT_UNAVAILABLE,
+        Self::CONNECTION_FORKED,
+        Self::CONNECTION_LOST,
+        Self::CONNECTION_OVERLOADED,
+        Self::DAEMON_DRAINING,
+        Self::DAEMON_UNREACHABLE,
+        Self::DEADLINE_EXCEEDED,
+        Self::DECISION_HANDLER_FAILED,
+        Self::DECISION_PROVIDER_UNAVAILABLE,
+        Self::DETACH_UNSUPPORTED,
+        Self::DIALOG_ALREADY_HANDLED,
+        Self::DOMAIN_NOT_ALLOWED,
+        Self::EDGE_HANDLERS_UNSUPPORTED,
+        Self::EFFECT_KEY_INVALID,
+        Self::EFFECT_KEY_REUSED,
+        Self::EFFECT_OUTPUT_INVALID,
+        Self::EFFECT_UNCERTAIN,
+        Self::EGRESS_REFUSED,
+        Self::ENGINE_EXITED,
+        Self::ENGINE_NOT_FOUND,
+        Self::ENGINE_OUTPUT_INVALID,
+        Self::ENGINE_PANICKED,
+        Self::EVENT_LOOP_MISMATCH,
+        Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL,
+        Self::EXTRACT_HANDLER_FAILED,
+        Self::EXTRACTOR_UNAVAILABLE,
+        Self::FILE_WRITE_FAILED,
+        Self::FORMAT_VERSION_UNSUPPORTED,
+        Self::GROUP_EXISTS,
+        Self::GROUP_LEAD_UNREACHABLE,
+        Self::GROUP_MEMBER_EXISTS,
+        Self::GROUP_MEMBER_UNKNOWN,
+        Self::GROUP_MEMBER_UNREACHABLE,
+        Self::GROUP_POLITENESS_UNSHARED,
+        Self::HEADER_FORBIDDEN,
+        Self::HEADER_VALUE_INVALID,
+        Self::HOOK_DUPLICATE,
+        Self::HOOK_FAILED,
+        Self::HUMAN_PAUSE_DECLINED,
+        Self::INTERNAL,
+        Self::JOIN_TOKEN_REFUSED,
+        Self::LEAD_CANNOT_LEAVE,
+        Self::LEAD_EPOCH_STALE,
+        Self::LEAD_UNCONFIRMED,
+        Self::LEAD_UNREACHABLE,
+        Self::LIMIT_NOT_UNDERSTOOD,
+        Self::LIMIT_RAISE_REFUSED,
+        Self::LIMIT_REACHED,
+        Self::LISTENER_EVENTS_LOST,
+        Self::LISTENER_FAILED,
+        Self::LIVE_VIEW_VIEWER_LIMIT,
+        Self::LOCAL_ADDRESS_UNAVAILABLE,
+        Self::LOGGED_OUT,
+        Self::MODEL_HANDLER_FAILED,
+        Self::MODEL_UNAVAILABLE,
+        Self::NAME_LOOKUP_FAILED,
+        Self::NAME_NOT_RESOLVED,
+        Self::NAVIGATION_FAILED,
+        Self::NAVIGATION_INTERRUPTED,
+        Self::NOT_A_DAEMON,
+        Self::NOT_IN_A_GROUP,
+        Self::NOT_IN_PRODUCT,
+        Self::NOT_LEAD_DAEMON,
+        Self::NOT_VERIFIED,
+        Self::NOTIFICATION_CHANNEL_UNAVAILABLE,
+        Self::NOTIFICATION_HANDLER_FAILED,
+        Self::PAGE_CHECK_FAILED,
+        Self::PAGE_CRASHED,
+        Self::PAGE_EVENTS_LOST,
+        Self::PAGE_FUNCTION_FAILED,
+        Self::PAGE_HANDLER_FAILED,
+        Self::PAGE_MEMORY_EXCEEDED,
+        Self::PAGE_NAVIGATED_DURING_CALL,
+        Self::PAGE_VALUE_INVALID,
+        Self::PATH_NOT_WRITABLE,
+        Self::PATH_UNSAFE,
+        Self::PATTERN_UNSUPPORTED,
+        Self::PERSON_REQUIRED,
+        Self::PLUGIN_ARTIFACT_REFUSED,
+        Self::PLUGIN_ATTESTATION_INVALID,
+        Self::PLUGIN_CALL_BACK_REFUSED,
+        Self::PLUGIN_CHANGED,
+        Self::PLUGIN_CRASHED,
+        Self::PLUGIN_DIGEST_MISMATCH,
+        Self::PLUGIN_FETCH_FAILED,
+        Self::PLUGIN_INDEX_STALE,
+        Self::PLUGIN_INSTALLED,
+        Self::PLUGIN_LIMIT_EXCEEDED,
+        Self::PLUGIN_LOCKFILE_INVALID,
+        Self::PLUGIN_MANIFEST_MISMATCH,
+        Self::PLUGIN_NAME_AMBIGUOUS,
+        Self::PLUGIN_NOT_ALLOWED,
+        Self::PLUGIN_PERMISSION_DENIED,
+        Self::PLUGIN_PRICE_UNKNOWN,
+        Self::PLUGIN_PROTOCOL_UNSUPPORTED,
+        Self::PLUGIN_QUARANTINED,
+        Self::PLUGIN_REVOKED,
+        Self::PLUGIN_SIGNER_CHANGED,
+        Self::POLICY_CONFLICT,
+        Self::PROFILE_DIRECTORY_BROWSER_MISMATCH,
+        Self::PROFILE_DIRECTORY_IN_USE,
+        Self::PROFILE_DIRECTORY_NEWER_THAN_BROWSER,
+        Self::PROTOCOL_VERSION_UNSUPPORTED,
+        Self::PROXY_AUTH_FAILED,
+        Self::PROXY_HANDLER_FAILED,
+        Self::PROXY_PROVIDER_UNAVAILABLE,
+        Self::PROXY_RELAY_UNAVAILABLE,
+        Self::PROXY_UNAVAILABLE,
+        Self::RECIPE_INVALID,
+        Self::RECORDING_INVALID,
+        Self::REMOTE_DEBUGGING_DISABLED_BY_POLICY,
+        Self::REPLAY_NOT_ALLOWED,
+        Self::RESOURCES_EXHAUSTED,
+        Self::RESPONSE_LIMIT_EXCEEDED,
+        Self::RESPONSE_NOT_JSON,
+        Self::RESPONSE_NOT_RECORDED,
+        Self::RESPONSE_TRUNCATED,
+        Self::ROUTE_ALREADY_HANDLED,
+        Self::RUN_BUSY,
+        Self::RUN_CONFLICT,
+        Self::RUN_ENDED,
+        Self::RUN_ID_INVALID,
+        Self::RUN_IN_USE,
+        Self::RUN_INTERRUPTED,
+        Self::RUN_KEY_MISMATCH,
+        Self::RUN_LIVE,
+        Self::RUN_MOVED,
+        Self::RUN_NOT_FOUND,
+        Self::RUN_NOT_OWNED,
+        Self::RUN_STATE_FILESYSTEM_UNSUPPORTED,
+        Self::RUN_STATE_UNAVAILABLE,
+        Self::RUN_TARGET_UNBUILT,
+        Self::RUNNING_BROWSER_UNSUPPORTED,
+        Self::SAMPLE_REFUSED,
+        Self::SAVED_IDENTITY_MISMATCH,
+        Self::SAVED_IDENTITY_NOT_FOUND,
+        Self::SCHEDULE_CAP_EXCEEDED,
+        Self::SCHEDULE_EXISTS,
+        Self::SCHEDULE_NOT_FOUND,
+        Self::SCHEDULE_TRIGGER_INVALID,
+        Self::SCHEMA_VALIDATOR_FAILED,
+        Self::SEARCH_HANDLER_FAILED,
+        Self::SEARCH_PROVIDER_UNAVAILABLE,
+        Self::SECRET_DOMAIN_NOT_ALLOWED,
+        Self::SECRET_HANDLER_FAILED,
+        Self::SECRET_INPUT_REFUSED,
+        Self::SECRET_PROVIDER_NOT_SHARED,
+        Self::SECRET_UNAVAILABLE,
+        Self::SECRET_UNBOUND,
+        Self::SELECTOR_INVALID,
+        Self::SESSION_BOUND_TO_MACHINE,
+        Self::SESSION_EXPORT_OPEN_FAILED,
+        Self::SESSION_NOT_SAVABLE,
+        Self::SESSION_PERSISTENCE_FAILED,
+        Self::SESSION_RESERVED,
+        Self::SETTING_INVALID,
+        Self::SETTING_LOCKED,
+        Self::SETTING_NOT_APPLICABLE,
+        Self::SETTING_UNKNOWN,
+        Self::SETUP_REQUIRED,
+        Self::SITE_PREFERENCES_REFUSED,
+        Self::SKILL_INSTALL_REFUSED,
+        Self::TARGET_NOT_UNIQUE,
+        Self::TARGET_UNSUPPORTED,
+        Self::TOO_MANY_CALLS,
+        Self::TOO_MANY_REDIRECTS,
+        Self::UPGRADE_SOURCE_UNSUPPORTED,
+        Self::VALUE_INVALID,
+        Self::WEBHOOK_INVALID,
+    ];
 }

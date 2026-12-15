@@ -1905,6 +1905,10 @@ fn build_sink_process_command(config: &SinkProcessRestartConfig, verified_file: 
 impl Primitives for SinkProcessSink {
     type Error = PluginSinkError;
 
+    fn published_records(&self) -> Option<u64> {
+        self.inner.published_records()
+    }
+
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
         self.inner.probe(run)
     }

@@ -163,10 +163,18 @@ impl Primitives for BuiltInSink {
 
     fn published_records(&self) -> Option<u64> {
         match self {
+            Self::Sqlite(sink) => sink.published_records(),
+            Self::Webhook(sink) => sink.published_records(),
             Self::ObjectStore(sink) => sink.published_records(),
+            Self::Postgres(sink) => sink.published_records(),
+            Self::MySql(sink) => sink.published_records(),
+            Self::DuckDb(sink) => sink.published_records(),
+            Self::Smtp(sink) => sink.published_records(),
             Self::Sftp(sink) => sink.published_records(),
             Self::Ftp(sink) => sink.published_records(),
-            _ => None,
+            Self::Plugin(sink) => sink.published_records(),
+            Self::Bridge(sink) => sink.published_records(),
+            Self::SinkProcess(sink) => sink.published_records(),
         }
     }
 

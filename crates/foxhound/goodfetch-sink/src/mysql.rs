@@ -14,7 +14,8 @@ use mysql_async::{Opts, Pool, TxOpts, Value as MySqlValue};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
+    SwappedRecords, Written,
 };
 use crate::schema::{ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
 
@@ -67,6 +68,7 @@ pub struct MySqlSink {
     dsn: SecretString,
     target: String,
     mode: WriteMode,
+    swaps: SwappedRecords,
     contract: SchemaContract,
     flatten: bool,
     pool: Option<Pool>,
@@ -135,6 +137,7 @@ impl MySqlSink {
             dsn,
             target: table,
             mode,
+            swaps: SwappedRecords::default(),
             contract,
             flatten,
             pool: None,
@@ -467,6 +470,7 @@ impl MySqlSink {
             (&run.run_id, epoch_i64),
         )
         .await?;
+        let inserted = tx.affected_rows();
         tx.exec_drop(
             format!("DELETE FROM {staging_q} WHERE `_goodfetch_run_id` = ?"),
             (&run.run_id,),
@@ -479,12 +483,17 @@ impl MySqlSink {
         )
         .await?;
         tx.commit().await?;
+        self.swaps.committed(inserted);
         Ok(Written::Delivered)
     }
 }
 
 impl Primitives for MySqlSink {
     type Error = MySqlError;
+
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
+    }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| MySqlError::NoRuntime)?;

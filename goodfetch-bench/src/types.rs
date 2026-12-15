@@ -408,15 +408,17 @@ pub struct HostCapabilities {
 }
 
 /// Reason why a telemetry [`Metric`] could not be measured.
+/// Empty struct variants enforce the exact fields of each tagged object.
+/// Serde discards extra fields on internally tagged unit variants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MissingReason {
     /// Telemetry was not instrumented or collected for this workload or brick.
-    NotInstrumented,
+    NotInstrumented {},
     /// Target process or cgroup exited before a sample could be read.
-    ProcessExitedBeforeSample,
+    ProcessExitedBeforeSample {},
     /// Zero telemetry samples were captured during execution.
-    NoSamplesCollected,
+    NoSamplesCollected {},
     /// OS or kernel telemetry source was unavailable.
     SourceUnavailable {
         /// Diagnostic detail explaining why the source was unavailable.
@@ -430,7 +432,12 @@ pub enum MissingReason {
 /// Missing, denied, unsupported, and not-applicable states carry no numeric
 /// payload and never serialize or round-trip as `0`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "status",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum Metric<T> {
     /// Complete measurement captured from the authoritative source.
     Measured(T),
@@ -646,9 +653,9 @@ pub struct ProcessTreeUsage {
 impl Default for ProcessTreeUsage {
     fn default() -> Self {
         Self {
-            cpu: Metric::Missing(MissingReason::NoSamplesCollected),
-            peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
-            ram_gb_seconds: Metric::Missing(MissingReason::NoSamplesCollected),
+            cpu: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            ram_gb_seconds: Metric::Missing(MissingReason::NoSamplesCollected {}),
             memory_samples: 0,
             memory_sample: MemorySample::not_applicable(),
             processes_observed: 0,

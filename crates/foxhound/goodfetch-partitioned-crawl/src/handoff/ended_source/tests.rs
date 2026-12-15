@@ -1354,7 +1354,9 @@ async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partiti
         peer_address: "worker-b:9671".to_owned(),
     };
     let two_surviving = PartitionMap::new(2, vec![lead_slot, worker_b_slot]);
-    let primary_alpha = two_surviving.owner_of("alpha.test").member.clone();
+    let closed = two_surviving.owner_of("alpha.test");
+    let closed_partition = closed.partition;
+    let primary_alpha = closed.member.clone();
     let backup_alpha = if primary_alpha == "lead" {
         "worker-b".to_owned()
     } else {
@@ -1400,9 +1402,15 @@ async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partiti
         )
         .await
         .expect("rerouted adopt succeeds");
-    let reroutes = peer.reroutes.lock().unwrap();
-    assert_eq!(reroutes.len(), 1);
-    assert_eq!(reroutes[0]["from_member"], "member-a");
+    assert_eq!(
+        *peer.reroutes.lock().unwrap(),
+        [json!({
+            "crawl_id": "adopt-crawl",
+            "domain_key": "alpha.test",
+            "excluded_partitions": [closed_partition],
+            "from_member": "member-a",
+        })]
+    );
     let AdoptHookOutcome::Handled { adopted, skipped } = outcome else {
         panic!("expected Handled outcome, got {outcome:?}");
     };

@@ -14,6 +14,49 @@ use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha1::Sha1;
 
+/// Checks the bytes of a committed or served detector against the pin for
+/// this exact bundle and returns the name of its upstream project.
+pub(crate) fn verify_detector_bundle(bundle: &str, bytes: &[u8]) -> String {
+    use serde::Deserialize;
+    use sha2::{Digest as _, Sha256};
+
+    #[derive(Deserialize)]
+    struct Manifest {
+        set: String,
+        input: Vec<Detector>,
+    }
+
+    #[derive(Deserialize)]
+    struct Detector {
+        name: String,
+        bundle: String,
+        sha256: String,
+        #[serde(rename = "use")]
+        usage: String,
+    }
+
+    let manifest: Manifest = toml::from_str(include_str!(
+        "../../pages/access/detectors/third-party.toml"
+    ))
+    .expect("detector declarations");
+    assert_eq!(manifest.set, "proving-ground-detectors");
+    let mut matching = manifest
+        .input
+        .into_iter()
+        .filter(|input| input.bundle == bundle);
+    let pin = matching
+        .next()
+        .unwrap_or_else(|| panic!("undeclared detector bundle {bundle}"));
+    assert!(matching.next().is_none(), "ambiguous pin for {bundle}");
+    assert_eq!(pin.usage, "unmodified", "{bundle}");
+    assert_eq!(
+        data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)),
+        pin.sha256,
+        "SHA-256 of {bundle}"
+    );
+    pin.name
+}
+
 /// The TOTP code (RFC 6238: HMAC-SHA-1, 30-second steps, 6 digits) of a
 /// base32 secret at `unix_seconds`, as a tool's authenticator computes it,
 /// apart from the Proving ground's own and held to the RFC's vectors

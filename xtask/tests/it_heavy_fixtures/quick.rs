@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 
-use crate::common::workspace::Workspace;
+use crate::common::workspace::{Workspace, repo_root};
 
 /// A stand-in `just` that appends its arguments to `calls` and fails with
 /// status 3 when they are `failing`'s content, and a stand-in `cargo` that
@@ -1105,9 +1105,43 @@ fn pre_commit_hook_formats_only_staged_files_and_exits_fast_when_none() {
         vec![
             "rustfmt --edition 2024 --check crates/a/src/lib.rs",
             "pnpm exec oxfmt --check --no-error-on-unmatched-pattern sdks/a/index.ts",
-            "uv run ruff format --check sdks/a/mod.py",
+            "uv run ruff format --check --force-exclude sdks/a/mod.py",
         ]
     );
+}
+
+#[rstest]
+#[case::generated_only(None, 0)]
+#[case::formatted_handwritten(Some("items = [1, 2]\n"), 0)]
+#[case::unformatted_handwritten(Some("items=[1,2]\n"), 1)]
+fn pre_commit_hook_respects_ruff_exclusions_for_staged_python(
+    #[case] handwritten: Option<&str>,
+    #[case] expected_code: i32,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.git(&["init", "--quiet", "--initial-branch=main"]);
+    std::fs::copy(
+        repo_root().join("pyproject.toml"),
+        workspace.path().join("pyproject.toml"),
+    )
+    .unwrap();
+    workspace.write("src/generated/settings.py", b"items=[1,2]\n");
+    if let Some(source) = handwritten {
+        workspace.write("src/handwritten.py", source.as_bytes());
+    }
+    workspace.git(&["add", "src"]);
+
+    // Use the checkout's installed Ruff without syncing the fixture's partial workspace.
+    let output = workspace
+        .command(repo_root().join(".githooks/pre-commit"))
+        .env("HOME", workspace.path())
+        .env("UV_PROJECT", repo_root())
+        .env("UV_NO_SYNC", "1")
+        .env("UV_OFFLINE", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
 }
 
 /// The checkout static checks read the checkout, so a push to `spec/<n>` of

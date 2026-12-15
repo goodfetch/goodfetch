@@ -142,7 +142,7 @@ use crate::crawl_run::CrawlRun;
 use crate::hooks::Hooks;
 use crate::lease::{CommitError, SoFar, WorkItemLease};
 use crate::progress::SharedInFlight;
-use crate::run_state::{Asking, Escalated};
+use crate::run_state::{Asking, Escalated, PoolStatus};
 use crate::tier_choice::weighing::{self, StagedRun};
 use crate::tier_choice::{
     AttemptPlan, Between, ForcedOutcome, ForcedSample, Replay, Sampled, Weighed,
@@ -321,9 +321,7 @@ pub(super) struct Handling {
 /// into an attempt's tiering.
 #[derive(Clone, Copy, Default)]
 struct SessionFlags {
-    /// Whether the attempt's pool Session is exempt from rotation and
-    /// retirement (ADR 0056).
-    exempt: bool,
+    status: PoolStatus,
     /// Whether the attempt's pool Session holds a login (from `session.source`,
     /// `session.pool.sources`, or a Label's `login` step).
     holds_login: bool,
@@ -343,7 +341,7 @@ pub(super) struct Tiering {
     second_copies: SecondCopies,
     /// The client the attempt's Session sends from.
     sends_from: SendsFrom,
-    /// Pool-session traits (`exempt`, `holds_login`).
+    /// Pool-session traits (`status`, `holds_login`).
     session_flags: SessionFlags,
     /// The Session a sample's `http` run, or a race's first request, is
     /// sent from when its Label sends its HTTP from the transport
@@ -473,11 +471,10 @@ impl Tiering {
         self
     }
 
-    /// Sets whether the attempt's pool Session is exempt from rotation and
-    /// whether its pool holds a login.
-    pub(super) fn session_flags(mut self, exempt: bool, holds_login: bool) -> Self {
+    /// Sets the Session's assignment status and whether its pool holds a login.
+    pub(super) fn session_flags(mut self, status: PoolStatus, holds_login: bool) -> Self {
         self.session_flags = SessionFlags {
-            exempt,
+            status,
             holds_login,
         };
         self
@@ -872,7 +869,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         in_browser: &args.in_browser,
         http: args.tiering.http.as_ref(),
         sends_from: args.tiering.sends_from,
-        exempt: args.tiering.session_flags.exempt,
+        exempt: args.tiering.session_flags.status == PoolStatus::Exempt,
         holds_login: args.tiering.session_flags.holds_login,
         lease: &args.lease,
         hand_over: &hand_over,
@@ -1313,6 +1310,9 @@ impl On<'_> {
         let mut sampled = None;
         let mut forced = None;
         let mut raced = (None, false);
+        if tiering.session_flags.status == PoolStatus::Reserved {
+            return (reserved_session(self.session), sampled, forced, raced);
+        }
         let answer = match (&tiering.plan, &tiering.http) {
             (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
             (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
@@ -1837,11 +1837,14 @@ impl On<'_> {
             ));
         };
         // An attempt escalates once, so nothing was set before.
-        let exempt = drawn.exempt;
+        let exempt = drawn.status == PoolStatus::Exempt;
         let holds_login = drawn.holds_login;
         let (session, in_browser) = self
             .escalated_to
             .get_or_init(|| (drawn.session, drawn.in_browser));
+        if drawn.status == PoolStatus::Reserved {
+            return reserved_session(session);
+        }
         On {
             session,
             in_browser,
@@ -4172,6 +4175,18 @@ fn failed(error: &CallError) -> Answer {
         error.retryable(),
         error.message().to_owned(),
         error.details().cloned().unwrap_or_default(),
+    ))
+}
+
+/// A pinned browser cannot rotate after an attach. Refuse the new work
+/// before sending a request or handing a page to the handler.
+fn reserved_session(session: &ServingSession) -> Answer {
+    failed(&CallError::new(
+        &goodfetch_protocol::page::lend::SESSION_RESERVED,
+        "A lent Session cannot serve another work item.",
+        &goodfetch_protocol::page::lend::SessionReservedDetails {
+            session_id: session.id.clone(),
+        },
     ))
 }
 

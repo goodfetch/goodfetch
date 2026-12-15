@@ -437,7 +437,8 @@ impl Pages {
 
         // Transition Session Open -> Lent (checks stealth.allow_runtime and
         // refuses second lend with `session_reserved`).
-        self.sessions.begin_lend(&page.session)?;
+        let starting = self.sessions.begin_lend(&page).await?;
+        check_lease(&page, PAGE_LEND.name)?;
         self.sessions.update_recorded_source(&page.session).await;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
@@ -460,11 +461,12 @@ impl Pages {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 self.lends.abort_uninserted(&cdp_endpoint_id);
-                self.sessions.abort_lend(&page.session);
                 return Err(error);
             }
         };
 
+        let handle = endpoint.handle();
+        starting.bound(async move { handle.close_and_wait("lease_released").await });
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
         let lend_shutdown = endpoint.cancelled();

@@ -108,6 +108,8 @@ const RUN_MARK: &str = "session-";
 /// Why a Session was retired, as run state keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Retirement {
+    /// An attach withdrew this Session from automatic assignment (ADR 0017).
+    Lent,
     /// Its error score reached `max_error_score`.
     ErrorScore,
     /// It served `max_uses` requests.
@@ -130,6 +132,7 @@ enum Retirement {
 impl Retirement {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Lent => "lent",
             Self::ErrorScore => "error_score",
             Self::MaxUses => "max_uses",
             Self::MaxAge => "max_age",
@@ -279,6 +282,8 @@ pub struct SessionPool {
     tiers: BTreeMap<String, StoredTier>,
     /// How many attempts each Session drawn serves now.
     serving: BTreeMap<SessionId, u64>,
+    /// Attach requests waiting for the other work items on their Session.
+    reservations: BTreeSet<SessionId>,
     /// The retired Sessions an attempt still holds, each with its rotation
     /// position (which a block one of those attempts meets still blocks)
     /// and whether it was retired by a block (so a second in-flight block
@@ -355,6 +360,7 @@ impl SessionPool {
             pools,
             tiers: stored.tiers,
             serving: BTreeMap::new(),
+            reservations: BTreeSet::new(),
             retiring: BTreeMap::new(),
             closable: Vec::new(),
             changed_sessions: BTreeMap::new(),
@@ -394,6 +400,75 @@ impl SessionPool {
     /// Session.
     fn is_exempt_session(&self, pool: &PoolKey, sends_from: SendsFrom) -> bool {
         sends_from == SendsFrom::Browser && self.exempt.contains(pool)
+    }
+
+    /// Reserves a serving Session immediately, including one already
+    /// retiring while its attempts finish. A second request never waits.
+    pub fn reserve_for_lend(&mut self, session: &SessionId) -> bool {
+        let (pool, position) = key(session);
+        self.serving.contains_key(session)
+            && (self.retiring.contains_key(session)
+                || self.open_mut(&pool, position).is_some_and(|open| {
+                    open.stored.sends_from == SendsFrom::Browser && !open.stored.was_lent
+                }))
+            && self.reservations.insert(session.clone())
+    }
+
+    /// Whether only the requesting attempt still holds the Session.
+    pub fn ready_to_lend(&self, session: &SessionId) -> bool {
+        self.serving.get(session) == Some(&1)
+    }
+
+    /// Releases an abandoned request, or withdraws a granted attach from
+    /// future draws. A pinned browser must stay open in place (ADR 0056).
+    pub fn finish_reservation(&mut self, session: &SessionId, granted: bool) {
+        if !self.reservations.remove(session) || !granted {
+            return;
+        }
+        let (pool, position) = key(session);
+        let Some(open) = self.open_mut(&pool, position) else {
+            return;
+        };
+        open.stored.was_lent = true;
+        let stored = open.stored.clone();
+        if self.is_exempt(&pool) {
+            self.changed_sessions.insert((pool, position), stored);
+        } else {
+            self.retire(&pool, position, Retirement::Lent);
+        }
+    }
+
+    /// A pinned browser that cannot serve a new request. The crawl reports
+    /// `session_reserved` for it instead of waiting for a browser-page place.
+    pub fn reserved_session(&self, pool: &PoolKey) -> Option<ServingSession> {
+        if !self.is_exempt(pool) {
+            return None;
+        }
+        self.pools
+            .get(pool)?
+            .open
+            .iter()
+            .find_map(|(&position, open)| {
+                if open.stored.sends_from != SendsFrom::Browser {
+                    return None;
+                }
+                let id = id(pool, position);
+                (open.stored.was_lent || self.reservations.contains(&id)).then_some(
+                    ServingSession {
+                        id,
+                        proxy_tier: open.stored.proxy_tier,
+                        revalidate: false,
+                    },
+                )
+            })
+    }
+
+    /// A refusal still goes through attempt settlement. Balance its release
+    /// without counting a use or letting it release a peer's hold instead.
+    pub fn hold_refusal(&mut self, pool: &PoolKey) -> Option<ServingSession> {
+        let session = self.reserved_session(pool)?;
+        *self.serving.entry(session.id.clone()).or_default() += 1;
+        Some(session)
     }
 
     /// The pools, climbing `ladder` on a 401, 403 or 429 without a
@@ -481,6 +556,9 @@ impl SessionPool {
         place: impl FnOnce() -> bool,
     ) -> Option<ServingSession> {
         if self.is_exempt_session(pool, wanted.sends_from) {
+            if self.reserved_session(pool).is_some() {
+                return None;
+            }
             let position = self.draw_exempt(pool, wanted, settings, now, place)?;
             return Some(self.serving(pool, position, Some(wanted.host)));
         }
@@ -693,6 +771,9 @@ impl SessionPool {
         settings: &PoolSettings,
         now: SystemTime,
     ) -> Option<ServingSession> {
+        if sends_from == SendsFrom::Browser && self.reserved_session(pool).is_some() {
+            return None;
+        }
         let Drawable {
             tier,
             room,
@@ -737,8 +818,11 @@ impl SessionPool {
         let at_tier = sessions
             .open
             .iter()
-            .filter(|(_, open)| {
-                open.stored.proxy_tier == tier && open.stored.sends_from == sends_from
+            .filter(|(position, open)| {
+                open.stored.proxy_tier == tier
+                    && open.stored.sends_from == sends_from
+                    && (self.reservations.is_empty()
+                        || !self.reservations.contains(&id(pool, **position)))
             })
             .map(|(position, _)| *position)
             .collect();
@@ -1112,6 +1196,7 @@ impl SessionPool {
             uses: 0,
             error_score: 0.0,
             retired_because: None,
+            was_lent: false,
             address_ordinal,
         };
         sessions

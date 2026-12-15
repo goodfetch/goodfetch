@@ -45,16 +45,19 @@
 //! nothing.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use goodfetch_engine::admission::PermitAnswer;
+use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_fetch_tier::{ChainHop, HopAnswer, HopChecks};
 use goodfetch_frontier::Hop;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, SeedAttempt};
+use goodfetch_protocol::page::SessionId;
 use goodfetch_session_pool::{PoolKey, PoolSettings};
 use tokio::sync::{mpsc, oneshot};
 
@@ -179,6 +182,12 @@ pub(crate) struct PermitAsk {
 /// an escalated attempt's draw, which memory answers. A stored question is
 /// boxed: it is the larger variant, more than twice the other on Windows.
 pub(crate) enum Question {
+    /// A request to lend a handler's Session once its peers finish.
+    Lend {
+        session: SessionId,
+        lease: Arc<dyn LeaseCheck>,
+        answer: oneshot::Sender<bool>,
+    },
     /// A question the run file answers.
     Stored(Box<Ask>),
     /// The draw of a Session for an escalated attempt.
@@ -610,6 +619,24 @@ impl Asking {
 }
 
 impl HopChecks for Asking {
+    fn reserve_for_lend(
+        &self,
+        session: SessionId,
+        lease: Arc<dyn LeaseCheck>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            self.work.count(Row::ActorRoundTrips);
+            let (answer, answered) = oneshot::channel();
+            let question = Question::Lend {
+                session,
+                lease,
+                answer,
+            };
+            self.mailbox.send(Message::Question(question)).await.is_ok()
+                && answered.await.unwrap_or(false)
+        })
+    }
+
     fn check(&self, hop: ChainHop) -> HopAnswer<'_> {
         Box::pin(self.hop(hop, HopAsk::Check))
     }

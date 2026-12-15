@@ -2403,6 +2403,7 @@ fn drive_lent_ws(
 #[derive(Default)]
 struct LentOutcome {
     held_ws: Option<(LoopbackWs, String)>,
+    sessions: Vec<goodfetch_protocol::page::SessionId>,
     nav_error: Option<String>,
     allowed_ok: bool,
     post_lease_stopped: bool,
@@ -2588,6 +2589,8 @@ async fn handle_lent_attempt(
     allowed: String,
     state: Arc<Mutex<LentOutcome>>,
 ) -> Result<(), goodfetch_foxhound::BoxError> {
+    let session = ctx.page()?.session();
+    state.lock().unwrap().sessions.push(session.id().clone());
     if ctx.attempt() == 1 {
         let opened = ctx.page()?.lend().await?;
         let auth = opened
@@ -2625,6 +2628,7 @@ async fn handle_lent_attempt(
 /// - The lent page's CDP client cannot navigate to a `robots.txt`-disallowed
 ///   URL (the navigation gate refuses it before it leaves);
 /// - Calls on the lent page stop once the attempt's lease ends;
+/// - The Engine restores the Session and the retry gets a different one;
 /// - A discarded attempt's Usage (`requests`) is counted in the Run report.
 ///
 /// Covers: `story:11-1039`
@@ -2713,6 +2717,91 @@ fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() 
         "discarded attempt's requests must be counted in report.usage: {:?}",
         report.report.usage
     );
+
+    let ended =
+        crate::fetch_tiers::provenance(&env, report.report.run_id.as_str(), "lent_page_ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["restoration"], "succeeded", "{ended:?}");
+    assert_eq!(ended[0]["quarantined"], false);
+    // The transport reading robots.txt holds position 2 throughout.
+    assert_eq!(
+        outcome
+            .sessions
+            .iter()
+            .map(|session| session.0.as_str())
+            .collect::<Vec<_>>(),
+        ["session-1", "session-3"]
+    );
+}
+
+/// A Profile directory in place permits lending (ADR 0089) but cannot
+/// rotate (ADR 0056). A retry must finish without touching that profile.
+#[test]
+fn lending_a_pinned_session_refuses_the_retry_before_another_handler_runs() {
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let profile = tempfile::tempdir().unwrap();
+    let prefs = profile.path().join("Default").join("Preferences");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
+    std::fs::write(profile.path().join("Last Version"), "135.0.0.0").unwrap();
+    let source = SessionSource::ProfileDirectory {
+        path: profile.path().display().to_string(),
+        browser: BrowserName::Chromium,
+        chromium_profile: None,
+        domains: vec!["access.test".to_owned()],
+    };
+    real_time_runtime().block_on(async {
+        let settings = Settings::new()
+            .set(fetch::TIER, fetch::Tier::Browser)
+            .set(crawl_settings::retry::MAX, 1_u64)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO));
+        let foxhound = Foxhound::connect(super::options(&env).settings(settings))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl
+            .label::<()>(LabelDeclaration::new("mine").settings(
+                Settings::new().set(goodfetch_foxhound::settings::session::SOURCE, Some(source)),
+            ))
+            .unwrap();
+        crawl
+            .handle(&page, |ctx: CrawlContext<()>| async move {
+                assert_eq!(ctx.attempt(), 1);
+                let _opened = ctx.page()?.lend().await?;
+                Err(ctx.retry("discard after lending the pinned browser"))
+            })
+            .unwrap();
+        let url = site.url("access.test", "/corpus/article");
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(url, &page, ())])
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let outcome = run.outcomes().next().await.unwrap().unwrap();
+        assert_eq!(outcome.attempts, 2);
+        let Ending::Failed { error } = outcome.ending else {
+            panic!(
+                "expected a terminal reservation refusal, got {:?}",
+                outcome.ending
+            );
+        };
+        assert_eq!(error.code, "session_reserved");
+        let requests = site.received_requests().unwrap();
+        assert_eq!(
+            requests
+                .of_the_case()
+                .filter(|request| request.target == "/corpus/article")
+                .count(),
+            1
+        );
+        foxhound.close().await.unwrap();
+    });
 }
 
 /// A permit's wait counts against neither `timeout.navigation` nor

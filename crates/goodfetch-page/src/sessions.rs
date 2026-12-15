@@ -92,7 +92,7 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::{Authority, SettingScope};
-use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue};
+use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue, WaitedFor};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -111,7 +111,7 @@ use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE, SettingLimit,
-    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
+    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_CLOSE, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
 use goodfetch_protocol::tls::{
     CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
@@ -482,6 +482,9 @@ struct Session {
     machine_binding: Option<String>,
     /// Whether this Session was ever lent via `page.lend()` (ADR 0089).
     was_lent: std::sync::OnceLock<()>,
+    /// The current pooled endpoint's revocation and cleanup, awaited before
+    /// retirement even if its owner already discarded the handler's Page.
+    close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
     /// Keeps the Run's Effect window aware when this Session runs on a shared
     /// Borrowed browser (`running_browser` or non-exclusive `cdp_url`; ADR 0106).
     external_driver: tokio::sync::OnceCell<goodfetch_engine::runs::ExternalDriverGuard>,
@@ -1233,6 +1236,31 @@ pub(crate) struct LendTeardownGate {
 /// cancellation.
 pub(crate) struct LendTeardownGuard {
     tx: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Roll back the transition if binding fails or is cancelled. Retirement
+/// waits for publication so it never races a half-open lending listener.
+pub(crate) struct StartingLend {
+    session: Arc<Session>,
+    publishing: Option<LendTeardownGuard>,
+    bound: bool,
+}
+
+impl StartingLend {
+    pub(crate) fn bound(mut self, close: impl Future<Output = ()> + Send + 'static) {
+        if self.publishing.is_some() {
+            *self.session.close_lend.lock() = Some(Box::pin(close));
+        }
+        self.bound = true;
+    }
+}
+
+impl Drop for StartingLend {
+    fn drop(&mut self) {
+        if !self.bound {
+            let _ = self.session.life.apply(SessionEvent::AttachEnded, None);
+        }
+    }
 }
 
 impl Drop for LendTeardownGuard {
@@ -2104,6 +2132,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
@@ -2600,6 +2629,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
@@ -2910,6 +2940,7 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
+                close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
@@ -4208,6 +4239,20 @@ impl Sessions {
         let Some(open) = self.index.session(&session) else {
             return Ok(());
         };
+        if open.was_lent.get().is_some() {
+            let run = &open.run.identity;
+            let deadline =
+                Deadline::of_resolved(run.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
+            deadline
+                .within(&run.clock(), WaitedFor::ANSWER, async {
+                    open.lend_teardown.wait().await;
+                    let close = open.close_lend.lock().take();
+                    if let Some(close) = close {
+                        close.await;
+                    }
+                })
+                .await?;
+        }
         let effect = open.life.apply(SessionEvent::Retire, None)?;
         self.end_session(&open, &session, effect, context).await
     }
@@ -4560,6 +4605,7 @@ impl Sessions {
         };
         let healthy = options.reuse
             && options.healthy
+            && open.was_lent.get().is_none()
             && page.life.open()
             && !page.driver.is_lost()
             && !page.in_browser.is_held()
@@ -4840,7 +4886,8 @@ impl Sessions {
     /// Session without `stealth.allow_runtime` with `capability_unavailable`,
     /// and a second concurrent lend on the same Session with
     /// `session_reserved`.
-    pub(crate) fn begin_lend(&self, session: &SessionId) -> Result<(), CallError> {
+    pub(crate) async fn begin_lend(&self, page: &OpenPage) -> Result<StartingLend, CallError> {
+        let session = &page.session;
         let open = self
             .index
             .session(session)
@@ -4853,17 +4900,49 @@ impl Sessions {
         {
             return Err(refusal);
         }
+        let pooled = open.life.pooled();
+        if pooled && open.was_lent.get().is_none() {
+            // The crawl's ServingSession ID differs from the browser's ID.
+            // Resolve it from the same binding that retirement uses.
+            let pooled_id = self
+                .state
+                .lock()
+                .await
+                .runs
+                .get(open.run.identity.id())
+                .and_then(|run| {
+                    run.pooled.iter().find_map(|(id, cell)| {
+                        (cell.get() == Some(&open.position)).then(|| id.clone())
+                    })
+                });
+            let value = page.driver.value();
+            let granted = match (value.gate(), pooled_id) {
+                (Some(gate), Some(id)) => gate.reserve_for_lend(id).await,
+                _ => false,
+            };
+            if let Some(lease) = value.lease()
+                && let Err(ended) = lease.check()
+            {
+                return Err(lease.withheld(ended, goodfetch_protocol::page::lend::PAGE_LEND.name));
+            }
+            if !granted {
+                return Err(CallError::new(
+                    &goodfetch_protocol::page::lend::SESSION_RESERVED,
+                    "The Session is unavailable for an exclusive attach.",
+                    &goodfetch_protocol::page::lend::SessionReservedDetails {
+                        session_id: session.clone(),
+                    },
+                ));
+            }
+        }
+        let publishing = pooled.then(|| open.lend_teardown.begin());
         open.life.apply(SessionEvent::Lend, None).map(drop)?;
         let _ = open.was_lent.set(());
-        Ok(())
-    }
-
-    /// Rolls back `Lent -> Open` when `lending::start` fails before a listener
-    /// ever binds (so no external attachment could have acted).
-    pub(crate) fn abort_lend(&self, session: &SessionId) {
-        if let Some(open) = self.index.session(session) {
-            let _ = open.life.apply(SessionEvent::AttachEnded, None);
-        }
+        Ok(StartingLend {
+            session: open,
+            publishing,
+            bound: false,
+        })
     }
 
     /// Re-applies `session`'s shared browser-context state (permissions) and
@@ -4938,7 +5017,21 @@ impl Sessions {
             page.map(|p| Arc::clone(&p.page_quarantine)),
         );
 
-        if let Some(failed) = self.reapply_shared_scope(open, session, page, cancel).await {
+        // The Engine owns restoration even after the attempt ends. Give only
+        // this cleanup a private request value. Replacing the shared value
+        // would also remove the lease check from the borrower's handles.
+        let restoration = page.map(|page| {
+            let driver = page
+                .driver
+                .clone()
+                .with_value(PageValue::empty(), open.run.identity.clock());
+            (page, driver)
+        });
+        let driver = restoration.as_ref().map(|(_, driver)| driver);
+        if let Some(failed) = self
+            .reapply_shared_scope(open, session, driver, cancel)
+            .await
+        {
             cancel_guard.disarm();
             return failed;
         }
@@ -4947,13 +5040,14 @@ impl Sessions {
         // Phase 2: Page-local restoration (emulation, identity locale, and
         // stealth Fingerprint overrides). If the lent page has already closed,
         // no live target remains to restore or reuse.
-        let Some(page) = page.filter(|_| self.index.page(page_id).is_some()) else {
+        let Some((page, driver)) = restoration.filter(|_| self.index.page(page_id).is_some())
+        else {
             cancel_guard.disarm();
             return LendRestorationOutcome::Restored;
         };
 
         let outcome = self
-            .reapply_page_local_scope(open, session, page_id, page, cancel)
+            .reapply_page_local_scope(open, session, page_id, page, &driver, cancel)
             .await;
         cancel_guard.disarm();
         outcome
@@ -4963,13 +5057,11 @@ impl Sessions {
         &self,
         open: &Session,
         session: &SessionId,
-        page: Option<&OpenPage>,
+        driver: Option<&PageDriver>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Option<LendRestorationOutcome> {
         let shared_result = {
-            let shared_fut = open
-                .seat
-                .reapply_shared_after_attach(page.map(|p| &p.driver));
+            let shared_fut = open.seat.reapply_shared_after_attach(driver);
             tokio::select! {
                 biased;
                 () = open.owner.cancelled() => None,
@@ -5030,15 +5122,14 @@ impl Sessions {
         session: &SessionId,
         page_id: &PageId,
         page: &OpenPage,
+        driver: &PageDriver,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> LendRestorationOutcome {
         let page_local_result = {
             let page_fut = async {
-                open.seat
-                    .reapply_page_local_after_attach(&page.driver)
-                    .await?;
+                open.seat.reapply_page_local_after_attach(driver).await?;
                 if let Some(fingerprint) = &open.fingerprint {
-                    let cdp_page = crate::cdp::CdpPage::of(&page.driver);
+                    let cdp_page = crate::cdp::CdpPage::of(driver);
                     let previous_script = page.fingerprint_script.lock().clone();
                     let new_script = fingerprint
                         .reapply(
@@ -6773,6 +6864,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent,
+        close_lend: crate::sync::Mutex::new(None),
         external_driver: tokio::sync::OnceCell::new(),
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),
         window,

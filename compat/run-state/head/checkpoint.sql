@@ -201,6 +201,7 @@ CREATE TABLE pool_sessions (
             error_score REAL NOT NULL,
             retired_because TEXT,
             address_ordinal INTEGER,
+            was_lent INTEGER NOT NULL,
             PRIMARY KEY (pool, position)
         ) STRICT;
 CREATE TABLE pool_tiers (

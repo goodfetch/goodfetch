@@ -246,12 +246,13 @@ CREATE TABLE pool_sessions (
             error_score REAL NOT NULL,
             retired_because TEXT,
             address_ordinal INTEGER,
+            was_lent INTEGER NOT NULL,
             PRIMARY KEY (pool, position)
         ) STRICT;
-INSERT INTO "pool_sessions" VALUES('',1,'none','transport',1767603600000,3,0.0,NULL,0);
-INSERT INTO "pool_sessions" VALUES('',2,'none','transport',1767603600000,2,0.0,NULL,1);
-INSERT INTO "pool_sessions" VALUES('',3,'none','transport',1767603600000,1,1.0,'blocked',2);
-INSERT INTO "pool_sessions" VALUES('',4,'none','transport',1767603600000,5,0.0,NULL,3);
+INSERT INTO "pool_sessions" VALUES('',1,'none','transport',1767603600000,3,0.0,NULL,0,0);
+INSERT INTO "pool_sessions" VALUES('',2,'none','transport',1767603600000,2,0.0,NULL,1,0);
+INSERT INTO "pool_sessions" VALUES('',3,'none','transport',1767603600000,1,1.0,'blocked',2,0);
+INSERT INTO "pool_sessions" VALUES('',4,'none','transport',1767603600000,5,0.0,NULL,3,0);
 CREATE TABLE pool_tiers (
             domain_key TEXT NOT NULL PRIMARY KEY,
             proxy_tier TEXT NOT NULL,

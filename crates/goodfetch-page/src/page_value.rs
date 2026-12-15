@@ -1030,6 +1030,12 @@ pub type DocumentJudgment<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>>
 /// counts against no timeout, and its page's [`LeaseCheck`] holds the lease
 /// through it.
 pub trait NavigationGate: Debug + Send + Sync {
+    /// Ask the attempt's owner to reserve its pool Session until all peer
+    /// work items have finished. Gates without a pool cannot grant a lend.
+    fn reserve_for_lend(&self, _session: SessionId) -> Opening<'_, bool> {
+        Box::pin(std::future::ready(false))
+    }
+
     /// Admits `navigation` with a permit, or refuses it: a refused request
     /// never leaves the browser.
     fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a>;

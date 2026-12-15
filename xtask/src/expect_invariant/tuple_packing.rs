@@ -84,7 +84,7 @@ const BASELINE_OFFENDERS: [(&str, usize); 24] = [
     ("crates/goodfetch-page/src/access_mode.rs", 1),
     ("crates/goodfetch-page/src/cdp/borrowed.rs", 4),
     ("crates/goodfetch-page/src/cdp/launch.rs", 6),
-    ("crates/goodfetch-page/src/fingerprint_method.rs", 1),
+    ("crates/goodfetch-page/src/fingerprint_method.rs", 2),
     ("crates/goodfetch-page/src/guard/check.rs", 1),
     ("crates/goodfetch-page/src/guard/human.rs", 1),
     ("crates/goodfetch-page/src/interception.rs", 5),

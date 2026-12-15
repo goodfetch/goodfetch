@@ -52,7 +52,7 @@ use crate::consent;
 use crate::consent_walls::Walls;
 use crate::dialogs::PageDialogs;
 use crate::errors::page_closed;
-use crate::fingerprint_method::{self, FingerprintPlan, MaskTarget};
+use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets, StartHiding};
 use crate::init_scripts::InitScripts;
@@ -1155,11 +1155,7 @@ async fn apply_opening_scripts(
     let fingerprint_script = if let Some(fingerprint) = &open.fingerprint {
         counted_as_stealth_setup(fingerprint.mask(
             &CdpPage::of(driver),
-            MaskTarget {
-                run: &open.run,
-                session,
-                page_id: page,
-            },
+            (&open.run, session, page),
             &open.injections,
         ))
         .await?

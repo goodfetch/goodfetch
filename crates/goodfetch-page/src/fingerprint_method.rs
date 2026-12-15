@@ -228,13 +228,6 @@ pub(crate) struct FingerprintPlan {
     window: Window,
 }
 
-/// Page and run identifiers passed to [`FingerprintPlan::mask`].
-pub(crate) struct MaskTarget<'a> {
-    pub(crate) run: &'a BrowserRun,
-    pub(crate) session: &'a SessionId,
-    pub(crate) page_id: &'a PageId,
-}
-
 impl FingerprintPlan {
     /// The plan of a Session that opens as `plan` says, showing `identity`:
     /// none for a Session that is not `stealth`, nor for a method this
@@ -475,8 +468,8 @@ impl FingerprintPlan {
         }
     }
 
-    /// Has the page `target.page_id` of the Session `target.session`, driven as
-    /// `page`, show this method's values before it runs anything of its own;
+    /// Has the page `page_id` of the Session `session`, driven as `page`,
+    /// show this method's values before it runs anything of its own;
     /// `js_injection`'s script is marked once in Provenance as the
     /// Session's main-world injection, in `injections`.
     ///
@@ -490,14 +483,9 @@ impl FingerprintPlan {
     pub(crate) async fn mask(
         &self,
         page: &CdpPage,
-        target: MaskTarget<'_>,
+        (run, session, page_id): (&BrowserRun, &SessionId, &PageId),
         injections: &Injections,
     ) -> Result<Option<String>, goodfetch_engine::CallError> {
-        let MaskTarget {
-            run,
-            session,
-            page_id,
-        } = target;
         let (values, script) = self.primitives(page.browser_product());
         if let Some(values) = values {
             page.emulate_opening(&values).await?;

@@ -1,11 +1,8 @@
-//! A person's write to the state of a Run no engine runs (ADR 0031), such
-//! as the erasing of one of its Datasets (spec #1937, story 214): it takes
-//! the Run's writer lock, retried as every writer retries a held lock, then
-//! the next run epoch, which fences any writer that held the file before,
-//! and writes under it, with `secure_delete` on so that the pages it frees
-//! are overwritten (ADR 0015). Its run file's WAL is then copied into it
-//! and truncated, and the Run's kept Exports, written from its state
-//! before, are deleted, before the lock is let go.
+//! A write to the state of a Run no engine runs (ADR 0031). The writer
+//! takes the Run's lock, checks any condition, then takes an epoch of its
+//! own. It writes with `secure_delete` on (ADR 0015) and truncates the WAL.
+//! Erasing a Dataset (spec #1937, story 214) also deletes kept Exports.
+//! Post-Run delivery bookkeeping leaves them intact.
 
 use std::path::PathBuf;
 
@@ -13,7 +10,7 @@ use goodfetch_protocol::run::RunId;
 use rusqlite::Connection;
 
 use super::discard::truncate_wal;
-use super::folder::read_recorded;
+use super::folder::{open_reader, read_recorded};
 use super::writer::{retried, try_lock};
 use super::{RUN_FILE, RunError};
 use crate::checkpoint::CHECKPOINT_FILE;
@@ -41,12 +38,14 @@ impl Editing {
     /// Runs `work` in one transaction of the Run's state, under its writer
     /// lock and a run epoch of its own, and answers what `work` answers,
     /// forgetting any kept Exports since `work` may erase Records.
-    pub(super) async fn edit<T, F>(self, work: F) -> Result<T, RunError>
+    pub(super) async fn edit<T, F>(mut self, work: F) -> Result<T, RunError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
+        let lock = self.lock().await?;
         self.run(
+            lock,
             true,
             work,
             None::<fn(&Connection, &mut T) -> rusqlite::Result<u64>>,
@@ -62,7 +61,7 @@ impl Editing {
     /// `VACUUM`, and verified WAL truncation, forgetting kept Exports, and
     /// answers both results (ADR 0016).
     pub(super) async fn edit_with_checkpoint<T, F, C, D>(
-        self,
+        mut self,
         work: F,
         checkpoint_work: C,
         folder_work: D,
@@ -73,7 +72,8 @@ impl Editing {
         C: FnOnce(&Connection, &mut T) -> rusqlite::Result<u64> + Send + 'static,
         D: FnOnce(&std::path::Path, &mut T) -> std::io::Result<()> + Send + 'static,
     {
-        self.run(true, work, Some(checkpoint_work), Some(folder_work))
+        let lock = self.lock().await?;
+        self.run(lock, true, work, Some(checkpoint_work), Some(folder_work))
             .await
     }
 
@@ -81,12 +81,53 @@ impl Editing {
     /// lock and a run epoch of its own, keeping the Run's Exports intact:
     /// for post-Run delivery bookkeeping such as removing delivered dead
     /// letters.
-    pub(super) async fn update<T, F>(self, work: F) -> Result<T, RunError>
+    pub(super) async fn update<T, F>(mut self, work: F) -> Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let lock = self.lock().await?;
+        self.update_locked(lock, work).await
+    }
+
+    pub(super) async fn update_if<T, F, P>(
+        mut self,
+        current: P,
+        work: F,
+    ) -> Result<Option<T>, RunError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let lock = self.lock().await?;
+        // The Run ID may have been reused while we waited. Open the file
+        // afresh under the lock, before even the epoch write.
+        let file = self.folder.join(RUN_FILE);
+        let vfs = self.run_state.vfs.clone();
+        let lock = self
+            .owner
+            .blocking(move || {
+                let Some(reader) = open_reader(&file, vfs.as_deref())? else {
+                    return Ok(None);
+                };
+                current(&reader).map(|allowed| allowed.then_some(lock))
+            })
+            .await
+            .map_err(|error| self.unavailable(&error))?;
+        let Some(lock) = lock else {
+            return Ok(None);
+        };
+        self.update_locked(lock, work).await.map(Some)
+    }
+
+    async fn update_locked<T, F>(self, lock: std::fs::File, work: F) -> Result<T, RunError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         self.run(
+            lock,
             false,
             work,
             None::<fn(&Connection, &mut T) -> rusqlite::Result<u64>>,
@@ -96,28 +137,16 @@ impl Editing {
         .map(|(value, _)| value)
     }
 
-    async fn run<T, F, C, D>(
-        mut self,
-        forget_exports: bool,
-        work: F,
-        checkpoint_work: Option<C>,
-        folder_work: Option<D>,
-    ) -> Result<(T, u64), RunError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
-        C: FnOnce(&Connection, &mut T) -> rusqlite::Result<u64> + Send + 'static,
-        D: FnOnce(&std::path::Path, &mut T) -> std::io::Result<()> + Send + 'static,
-    {
+    async fn lock(&mut self) -> Result<std::fs::File, RunError> {
         let file = self.folder.join(RUN_FILE);
-        let (at, vfs) = (file.clone(), self.run_state.vfs.clone());
+        let vfs = self.run_state.vfs.clone();
         let recorded = self
             .owner
-            .blocking(move || read_recorded(&at, vfs.as_deref()))
+            .blocking(move || read_recorded(&file, vfs.as_deref()))
             .await
             .map_err(|error| self.unavailable(&error))?;
         if recorded.is_none() {
-            return Err(RunError::NotFound(self.run_id));
+            return Err(RunError::NotFound(self.run_id.clone()));
         }
         let (owner, folder) = (&self.owner, &self.folder);
         let lock = match try_lock(owner, folder).await {
@@ -133,13 +162,31 @@ impl Editing {
             }
             Err(error) => Err(error),
         };
-        let Some(lock) = lock.map_err(|error| self.unavailable(&error))? else {
-            return Err(self.in_use());
-        };
+        lock.map_err(|error| self.unavailable(&error))?
+            .ok_or_else(|| self.in_use())
+    }
+
+    async fn run<T, F, C, D>(
+        mut self,
+        lock: std::fs::File,
+        forget_exports: bool,
+        work: F,
+        checkpoint_work: Option<C>,
+        folder_work: Option<D>,
+    ) -> Result<(T, u64), RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        C: FnOnce(&Connection, &mut T) -> rusqlite::Result<u64> + Send + 'static,
+        D: FnOnce(&std::path::Path, &mut T) -> std::io::Result<()> + Send + 'static,
+    {
+        let file = self.folder.join(RUN_FILE);
         let (options, tables, next) = (self.run_state.clone(), self.tables.clone(), file.clone());
-        let epoch = self
+        let (epoch, lock) = self
             .owner
-            .blocking(move || run_state::next_epoch(&next, &options, &tables, 0))
+            .blocking(move || {
+                run_state::next_epoch(&next, &options, &tables, 0).map(|epoch| (epoch, lock))
+            })
             .await
             .map_err(|error| self.of_state(error))?;
         tracing::info!(

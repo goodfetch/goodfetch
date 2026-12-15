@@ -27,10 +27,11 @@ use data_encoding::BASE64;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::politeness::PolitenessOptions;
-use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_state::{RunStateError, RunStateOptions};
 use goodfetch_engine::run_trace::NotificationFailure;
-use goodfetch_engine::runs::{CompletenessReason, Ending, ReportPart};
+use goodfetch_engine::runs::{CompletenessReason, Ending, ReportPart, Runs};
 use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
@@ -38,7 +39,15 @@ use goodfetch_engine::webhook_signing::{Received, Verifier, VerifyingKey};
 use goodfetch_engine::{
     CallContext, CallError, Composition, Contribution, Dependencies, Engine, Handler, Identity,
 };
-use goodfetch_notification::channels::ProviderEndpoints;
+use goodfetch_notification::channels::{
+    BuildInputs, BuildOutcome, BuiltChannel, ProviderEndpoints, build_channel,
+};
+use goodfetch_notification::dispatch::{
+    configured_channels, deterministic_event_id, queue_webhook_channels,
+};
+use goodfetch_notification::driver::Driver;
+use goodfetch_notification::ledger::{Entry, Ledger, SinkOwner};
+use goodfetch_notification::message::Message;
 use goodfetch_notification::rate_limit::{BURST, INTERVAL, RateLimit};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
@@ -376,6 +385,163 @@ fn verify_signatures(
             .expect("every webhook delivery must carry a valid Standard Webhooks signature");
         serde_json::from_str(&delivery.body).unwrap()
     })
+}
+
+struct QueuedAlert {
+    runs: Runs,
+    ledger: Ledger,
+    driver: Driver,
+    channel: Box<BuiltChannel>,
+}
+
+async fn queue_sink_alert(context: &CallContext, message: Message) -> QueuedAlert {
+    let runs = context.runs();
+    let id = message.run_id.clone().unwrap();
+    let run = runs.live(id.clone()).await.unwrap();
+    let owner = SinkOwner::activate(&run.state, &run.entropy)
+        .await
+        .unwrap()
+        .unwrap();
+    let reader = runs.reader(id.clone()).await.unwrap();
+    let ledger = Ledger::new(run.state.clone())
+        .with_daemon(
+            runs.clone(),
+            id.clone(),
+            Arc::new(goodfetch_sync::AsyncMutex::new(reader)),
+        )
+        .for_sink(owner, 1);
+    let engine = context.engine();
+    let settings = engine.settings().snapshot().await;
+    let resolved = settings.resolved().unwrap();
+    let channels = configured_channels(resolved);
+    let clock = engine.clock();
+    let inputs = BuildInputs {
+        run_id: Some(&id),
+        secrets: run.keys.secrets(),
+        endpoint: &NotificationEndpoint::of(resolved, clock, engine.blocking_threads()),
+        clock,
+        overrides: &ProviderEndpoints::default(),
+        plugin: None,
+    };
+    let (name, config) = &channels[0];
+    let BuildOutcome::Built(channel) = build_channel(name, config, &inputs).await else {
+        panic!("the configured webhook must resolve")
+    };
+    let limiter = RateLimit::shared(engine.notification_turns(), resolved);
+    let queued = run
+        .state
+        .write(move |db| queue_webhook_channels(db, owner, 1, &channels, &message, &[]))
+        .await
+        .unwrap();
+    assert!(queued);
+    run.end.end(Ending::Finished(Vec::new())).await;
+    runs.ended(id).await.unwrap();
+    QueuedAlert {
+        runs: runs.clone(),
+        driver: Driver::new(ledger.clone(), limiter, clock),
+        ledger,
+        channel,
+    }
+}
+
+/// Covers: `story:11-268`
+#[test]
+fn a_pending_sink_claim_cannot_take_an_epoch_from_a_replacement_run() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        r#"
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:HOOK_URL"
+webhook.secret = "env:HOOK_SECRET"
+"#,
+    );
+    runtime().block_on(async {
+        let clock = Clock::system();
+        let server = MockServer::start_async().await;
+        let receipts = mock_capture(&server, 200, "ok").await;
+        let secret = format!("whsec_{}", BASE64.encode(&[0x33u8; 32]));
+        let url = server.url("/hook");
+        let id = RunId::parse("orders-run").unwrap();
+        let message = Message {
+            event: goodfetch_protocol::notifications::NotificationEvent::from_static("sink_failed"),
+            event_id: deterministic_event_id("sink", &[id.as_str(), "orders", "1"], "sink_failed"),
+            run_id: Some(id.clone()),
+            schedule_id: None,
+            product: Product::Foxhound,
+            title: "Sink `orders` failed".to_owned(),
+            text: "The destination refused the batch.".to_owned(),
+            link: None,
+            occurred_at: clock.wall(),
+        };
+        let (send, mut queued) = tokio::sync::mpsc::channel(1);
+        let alert = message.clone();
+        let end = Handler::new(&TEST_END_RUN, move |_: Value, context: CallContext| {
+            let (send, alert) = (send.clone(), alert.clone());
+            async move {
+                send.try_send(queue_sink_alert(&context, alert).await)
+                    .unwrap();
+                Ok::<_, CallError>(json!({}))
+            }
+        });
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_notification::contribution())
+            .with(Contribution::new("sink-alert").with_handler(end));
+        let environment = env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]);
+        run_composed_session(&env, environment, &composition, clock, |conn| async {
+            let (read, mut write) = conn.split();
+            let mut reader = BufReader::new(read);
+            hello(&mut reader, &mut write, None).await;
+            let mut finish = async |first| {
+                for (n, method) in [(first, "run.start"), (first + 1, TEST_END_RUN.name)] {
+                    let request = json!({
+                        "jsonrpc": "2.0", "id": n, "method": method,
+                        "params": {"run_id": id.as_str()}
+                    });
+                    let response = send_rpc(&mut reader, &mut write, request).await;
+                    assert!(response.get("result").is_some(), "{response}");
+                }
+                queued.try_recv().unwrap()
+            };
+            let old = finish(2).await;
+            let runs = &old.runs;
+            // Inline reads finish in this poll. Leave the claim waiting for
+            // the registry, then discard through that same registry.
+            let mut pending = std::pin::pin!(old.ledger.claim(&message.event_id, "ops", 0));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            runs.discard(id.clone()).await.unwrap();
+            let replacement = finish(4).await;
+            let epoch = runs.progress(id.clone(), None).await.unwrap().epoch;
+            let result = pending.await;
+            assert_eq!(runs.progress(id.clone(), None).await.unwrap().epoch, epoch);
+            assert_eq!(result, Err(RunStateError::Closed));
+            let delivered = replacement
+                .channel
+                .deliver_now(&replacement.driver, &message)
+                .await
+                .unwrap();
+            assert_eq!(delivered, Entry::Delivered { attempt: 0 });
+            assert_eq!(
+                replacement
+                    .ledger
+                    .entry(&message.event_id, "ops")
+                    .await
+                    .unwrap(),
+                Some(delivered)
+            );
+        })
+        .await;
+        let now =
+            i64::try_from(clock.wall().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+        assert_eq!(
+            verify_signed_events(&receipts.lock().unwrap(), &secret, now),
+            [(
+                "orders-run".to_owned(),
+                "notification.sink_failed".to_owned()
+            )]
+        );
+    });
 }
 
 /// AC 1: A `webhook` channel with no `.events` receives verified signed

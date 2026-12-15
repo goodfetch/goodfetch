@@ -305,37 +305,31 @@ impl Ledger {
         while reader.is_live().await {
             reader.changed().await;
         }
-        // Once the original writer ends, this reader opens the file now at
-        // the Run's path. Even taking a maintenance writer advances its epoch.
-        // Avoid that for stale tasks, then check again inside the transaction.
+        // The reader follows the original writer. Only the writer lock
+        // prevents discard and reuse between this check and the epoch write.
         let check = attempt.clone();
-        let current = reader
-            .read(move |db| {
-                Ok(read(db, check.event.as_str(), &check.channel)?.is_some_and(|row| {
-                    row.sink == Some(source)
-                        && matches!(
-                            row.entry,
-                            Entry::Waiting { attempt, .. } | Entry::Sending { attempt, .. }
-                                if attempt == check.number
-                        )
-                }))
-            })
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, run_id = %daemon.id, "could not read the ended Run's Notification ledger");
-                RunStateError::Closed
-            })?;
-        if !current {
-            return Err(RunStateError::Closed);
-        }
         daemon
             .runs
-            .update_ended(daemon.id.clone(), move |db| work(db, attempt))
+            .update_ended_if(
+                daemon.id.clone(),
+                move |db| {
+                    Ok(read(db, check.event.as_str(), &check.channel)?.is_some_and(|row| {
+                        row.sink == Some(source)
+                            && matches!(
+                                row.entry,
+                                Entry::Waiting { attempt, .. } | Entry::Sending { attempt, .. }
+                                    if attempt == check.number
+                            )
+                    }))
+                },
+                move |db| work(db, attempt),
+            )
             .await
             .map_err(|error| {
                 tracing::warn!(%error, run_id = %daemon.id, "could not update the ended Run's Notification ledger");
                 RunStateError::Closed
-            })
+            })?
+            .ok_or(RunStateError::Closed)
     }
 
     /// What it holds of `event` on `channel`.

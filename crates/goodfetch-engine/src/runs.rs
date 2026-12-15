@@ -4135,6 +4135,34 @@ impl Runs {
         result
     }
 
+    /// Like [`Runs::update_ended`], but first checks `current` on a fresh
+    /// read-only connection under the writer lock. A false answer skips
+    /// both the new epoch and `work`, returning `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::update_ended`], including `Unavailable` if the check fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Runs::update_ended`].
+    pub async fn update_ended_if<T, F, P>(
+        &self,
+        run_id: RunId,
+        current: P,
+        work: F,
+    ) -> Result<Option<T>, RunError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&rusqlite::Connection) -> rusqlite::Result<bool> + Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.update_if(current, work).await;
+        self.invalidate_if_unavailable(&result);
+        result
+    }
+
     /// The same Runs, each Run started through them belonging to the
     /// Daemon's Connection `connection`.
     pub(crate) fn on_connection(&self, connection: ConnectionId) -> Self {

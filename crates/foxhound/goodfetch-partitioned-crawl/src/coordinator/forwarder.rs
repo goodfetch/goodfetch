@@ -473,6 +473,27 @@ impl ForwarderHandle {
         })
     }
 
+    pub(super) fn blocks_failed_start_removal(
+        &self,
+        failed_token: Option<&str>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.is_finished() || *self.stop_tx.borrow() != ForwarderStop::Running {
+            return false;
+        }
+        match self.state.lock().admission.as_ref() {
+            // Live released, resumed, or unticketed running forwarder.
+            None => true,
+            Some(start) => match *start.decision.borrow() {
+                AdmissionDecision::Released => true,
+                AdmissionDecision::Cancelled => false,
+                AdmissionDecision::Waiting => {
+                    now < start.deadline && Some(start.ticket.token.as_str()) != failed_token
+                }
+            },
+        }
+    }
+
     pub(super) fn hold_start(&self, ticket: StartTicket, clock: Clock) {
         self.state.lock().admission = Some(StartAdmission {
             ticket,
@@ -481,14 +502,46 @@ impl ForwarderHandle {
         });
     }
 
-    pub(super) fn inherit_start(&self, previous: &Self) {
+    pub(super) fn has_start_ticket(&self, ticket: &StartTicket) -> bool {
+        self.state
+            .lock()
+            .admission
+            .as_ref()
+            .is_some_and(|start| start.ticket == *ticket)
+    }
+
+    pub(super) fn clear_start_admission(&self) {
+        self.state.lock().admission = None;
+    }
+
+    pub(super) fn inherit_opening_start(
+        &self,
+        previous: &Self,
+        ticket: &StartTicket,
+        cancelled: bool,
+        now: tokio::time::Instant,
+    ) {
         let pending = previous
             .state
             .lock()
             .admission
             .take()
-            .filter(|start| *start.decision.borrow() == AdmissionDecision::Waiting);
-        self.state.lock().admission = pending;
+            .filter(|start| start.ticket == *ticket);
+        if let Some(start) = pending {
+            if cancelled || now >= start.deadline {
+                start.decide(AdmissionDecision::Cancelled);
+            }
+            self.state.lock().admission = Some(start);
+        }
+    }
+
+    pub(super) fn cancel_start_on_drop(&self, ticket: &StartTicket) {
+        if let Some(guard) = self.state.lock_on_drop()
+            && let Some(start) = guard.admission.as_ref()
+            && start.ticket == *ticket
+        {
+            start.decide(AdmissionDecision::Cancelled);
+        }
     }
 
     pub(super) fn cancel_start(&self, ticket: &StartTicket) -> bool {

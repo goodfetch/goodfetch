@@ -331,18 +331,15 @@ class FoxhoundTool(BaseTool):
             raise ToolException(msg)
         return required[0]
 
-    def _parse_input(
+    def _to_args_and_kwargs(
         self, tool_input: str | dict[str, Any], tool_call_id: str | None
-    ) -> str | dict[str, Any]:
+    ) -> tuple[tuple[str, ...], dict[str, Any]]:
         if isinstance(tool_input, str):
-            # LangChain would pass a string positionally. The engine takes named
-            # arguments only.
+            # Name the argument before LangChain skips parsing for empty schemas.
             tool_input = {self._sole_required_argument(): tool_input}
-        parsed = super()._parse_input(tool_input, tool_call_id)
-        if isinstance(parsed, dict):
-            # LangChain adds None defaults. Only an explicit null disables a timeout.
-            return {key: value for key, value in parsed.items() if key in tool_input}
-        return parsed
+        args, kwargs = super()._to_args_and_kwargs(tool_input, tool_call_id)
+        # LangChain adds None defaults. Only an explicit null disables a timeout.
+        return args, {key: value for key, value in kwargs.items() if key in tool_input}
 
     def _run(
         self,

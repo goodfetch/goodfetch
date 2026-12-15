@@ -294,6 +294,26 @@ def test_string_input_without_one_required_argument_calls_nothing() -> None:
 
 @pytest.mark.covers("adapter:langchain", "story:11-242")
 @pytest.mark.parametrize("dispatch", ["invoke", "ainvoke", "offload"])
+def test_string_input_cannot_stop_the_daemon(dispatch: Dispatch) -> None:
+    """Reject stray text before LangChain can treat it as an empty argument list."""
+
+    def stop(client: Collie | AsyncCollie) -> CollieTool:
+        tools = collie_tools(client, profile="full")
+        return next(tool for tool in tools if tool.name == "daemon_stop")
+
+    with pytest.raises(ToolException):
+        invoke_scripted(
+            "sdk-python/connect/reached-attached.json",
+            dispatch,
+            connect_over,
+            async_connect_over,
+            stop,
+            "arbitrary",
+        )
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+@pytest.mark.parametrize("dispatch", ["invoke", "ainvoke", "offload"])
 def test_run_start_preserves_nested_null_timeout(dispatch: Dispatch) -> None:
     """Keep nested timeouts and a nullable project while omitting null tags."""
     result = _call(

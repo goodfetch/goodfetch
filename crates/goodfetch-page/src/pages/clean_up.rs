@@ -172,25 +172,45 @@ impl CleanUp for Matcher<'_> {
 
 /// The formats `request` names, read from `document`, serialized as
 /// `serialization` says, its main content found by `extractor`, the
-/// cosmetic rules `cosmetic` holds and the runner's rules of the selectors
-/// `hidden` applied before its main content, and what they did; when
-/// `measure` is `Some`, its share is measured as `measure` says and
-/// Provenance details are kept; when `measure` is `None` (`provenance.log`
-/// off), cosmetic removal still runs and `removed_fields` is still tracked
-/// while share measurement (including `ShareMeasure::Exact`'s extra
-/// untouched-page read) and Provenance capture are skipped. Returns `None`
-/// for the [`FormatsRead`] when the request reads nothing of the cleaned
-/// page, so that no rule ran and Provenance has no line of it (ADR 0138).
-/// A served page whose handler's reads keep its untouched tree, `kept`,
-/// reads a copy of it, never a parse of its HTML, and leaves it as it was.
-pub(super) fn read(
-    (document, kept): (&SerializedDocument, Option<&ParsedHtml>),
-    serialization: Serialization,
-    request: FormatsRequest,
-    (extractor, measure): (&dyn Extractor, Option<ShareMeasure>),
-    (cosmetic, hidden): (Option<&Cosmetic>, &[String]),
-    work: &CountedWork,
-) -> (PageFormats, Option<FormatsRead>) {
+/// Parameters for reading and cleaning a page's formats via [`read`].
+#[derive(Clone, Copy)]
+pub(super) struct ReadRequest<'a> {
+    pub(super) document: &'a SerializedDocument,
+    pub(super) kept: Option<&'a ParsedHtml>,
+    pub(super) serialization: Serialization,
+    pub(super) request: FormatsRequest,
+    pub(super) extractor: &'a dyn Extractor,
+    pub(super) measure: Option<ShareMeasure>,
+    pub(super) cosmetic: Option<&'a Cosmetic>,
+    pub(super) hidden: &'a [String],
+    pub(super) work: &'a CountedWork,
+}
+
+/// The formats `req.request` asks of `req.document` (parsed in
+/// `req.serialization`), with the cosmetic rules `req.cosmetic` holds and the
+/// runner's rules of the selectors `req.hidden` applied before its main
+/// content, and what they did; when `req.measure` is `Some`, its share is
+/// measured as `req.measure` says and Provenance details are kept; when
+/// `req.measure` is `None` (`provenance.log` off), cosmetic removal still runs
+/// and `removed_fields` is still tracked while share measurement (including
+/// `ShareMeasure::Exact`'s extra untouched-page read) and Provenance capture
+/// are skipped. Returns `None` for the [`FormatsRead`] when the request reads
+/// nothing of the cleaned page, so that no rule ran and Provenance has no line
+/// of it (ADR 0138). A served page whose handler's reads keep its untouched
+/// tree, `req.kept`, reads a copy of it, never a parse of its HTML, and leaves
+/// it as it was.
+pub(super) fn read(req: ReadRequest<'_>) -> (PageFormats, Option<FormatsRead>) {
+    let ReadRequest {
+        document,
+        kept,
+        serialization,
+        request,
+        extractor,
+        measure,
+        cosmetic,
+        hidden,
+        work,
+    } = req;
     let of = |html| Document {
         html,
         url: &document.url,

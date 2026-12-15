@@ -2651,19 +2651,36 @@ pub(crate) struct LocalBrowser {
     user_agent: Option<String>,
 }
 
+/// Configuration required to construct a [`LocalBrowser`].
+pub(crate) struct LocalBrowserConfig {
+    pub(crate) run: Arc<BrowserRun>,
+    pub(crate) launcher: Launcher,
+    pub(crate) home: Home,
+    pub(crate) pins: Pins,
+    pub(crate) number: u64,
+    pub(crate) window: Window,
+    pub(crate) mode: LaunchMode,
+    pub(crate) authority: Option<Arc<Authority>>,
+    pub(crate) gpc: bool,
+    pub(crate) profile: Option<crate::profile_directory::ProfileDirectory>,
+    pub(crate) user_agent: Option<String>,
+}
+
 impl LocalBrowser {
-    pub(crate) fn new(
-        (run, launcher): (Arc<BrowserRun>, Launcher),
-        home: Home,
-        pins: Pins,
-        (number, window, mode): (u64, Window, LaunchMode),
-        authority: Option<Arc<Authority>>,
-        (gpc, profile, user_agent): (
-            bool,
-            Option<crate::profile_directory::ProfileDirectory>,
-            Option<String>,
-        ),
-    ) -> Self {
+    pub(crate) fn new(config: LocalBrowserConfig) -> Self {
+        let LocalBrowserConfig {
+            run,
+            launcher,
+            home,
+            pins,
+            number,
+            window,
+            mode,
+            authority,
+            gpc,
+            profile,
+            user_agent,
+        } = config;
         let owner = run.identity.owner().child();
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {

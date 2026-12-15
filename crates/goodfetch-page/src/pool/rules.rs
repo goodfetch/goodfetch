@@ -293,15 +293,28 @@ pub(crate) struct Seats {
     pub(crate) mode: LaunchMode,
 }
 
+/// Session placement criteria matched against pooled browsers by [`place`].
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementQuery {
+    pub(crate) placement: Placement,
+    pub(crate) window: Window,
+    pub(crate) mode: LaunchMode,
+}
+
 /// The browser, among `browsers` by their number in order, a Session goes
-/// to under `placement`, showing its pages as `window` says and matching
-/// `mode` (`standard` vs `stealth` launch switches); `None` when it needs
-/// a new one.
+/// to under `query.placement`, showing its pages as `query.window` says and
+/// matching `query.mode` (`standard` vs `stealth` launch switches); `None`
+/// when it needs a new one.
 pub(crate) fn place(
     browsers: impl IntoIterator<Item = (u64, Seats)>,
-    (placement, window, mode): (Placement, Window, LaunchMode),
+    query: PlacementQuery,
     limits: &Limits,
 ) -> Option<u64> {
+    let PlacementQuery {
+        placement,
+        window,
+        mode,
+    } = query;
     if placement == Placement::OwnProcess {
         return None;
     }

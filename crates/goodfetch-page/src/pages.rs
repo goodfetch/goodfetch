@@ -1177,7 +1177,10 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Url(&params.url), Navigating::Program),
+                            NavigateTarget {
+                                destination: Destination::Url(&params.url),
+                                navigating: Navigating::Program,
+                            },
                             params.wait_until.unwrap_or_default(),
                             params.timeout,
                             Charge::OneRequest,
@@ -1195,7 +1198,10 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Reload, Navigating::Program),
+                            NavigateTarget {
+                                destination: Destination::Reload,
+                                navigating: Navigating::Program,
+                            },
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1213,7 +1219,10 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Back, Navigating::Program),
+                            NavigateTarget {
+                                destination: Destination::Back,
+                                navigating: Navigating::Program,
+                            },
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1231,7 +1240,10 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Forward, Navigating::Program),
+                            NavigateTarget {
+                                destination: Destination::Forward,
+                                navigating: Navigating::Program,
+                            },
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1241,6 +1253,61 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                 }
             },
         ))
+}
+
+/// Destination and caller role passed to [`Pages::navigate`].
+struct NavigateTarget<'a> {
+    destination: Destination<'a>,
+    navigating: Navigating,
+}
+
+/// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
+struct FinishNavTarget<'a> {
+    destination: Destination<'a>,
+    wait_until: WaitUntil,
+    #[expect(
+        clippy::option_option,
+        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
+    )]
+    timeout: Option<Option<u64>>,
+}
+
+/// Arrived document and navigation state passed to [`Pages::finish_navigation`].
+struct FinishNavOutcome {
+    arrived: crate::cdp::driver::ArrivedDocument,
+    read_encoding: bool,
+    blocked_before: u64,
+    run_hooks: bool,
+    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
+}
+
+/// Navigation target and call context passed to [`Pages::finish_blocked_navigation`].
+struct BlockedNavContext<'a> {
+    destination: Destination<'a>,
+    wait_until: WaitUntil,
+    events: &'a goodfetch_engine::events::Events,
+    context: &'a CallContext,
+}
+
+/// Classified blocked response passed to [`Pages::finish_blocked_navigation`].
+struct BlockedNavDocument {
+    response: PageResponse,
+    block: Block,
+    touched: bool,
+    received: std::time::SystemTime,
+}
+
+/// Filter-list and scriptlet provenance captured across navigation settlement.
+struct NavProvenance {
+    blocked_before: u64,
+    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
+}
+
+/// Settled navigation outcome passed to [`Pages::complete_settled_navigation`].
+struct SettledNav {
+    operation: &'static str,
+    navigated: Navigated,
+    consent_observed: ConsentObserved,
 }
 
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
@@ -2196,7 +2263,7 @@ impl Pages {
     /// network serves is charged as one `requests` Usage to the page's Run
     /// before the navigation is sent (issue 3416). A program's navigation
     /// marks the page's send window before it goes out (ADR 0106).
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = target.destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
     #[expect(
         clippy::option_option,
         reason = "the param's three states as the protocol carries them (ADR 0080)"
@@ -2204,12 +2271,16 @@ impl Pages {
     async fn navigate(
         &self,
         page_id: &PageId,
-        (destination, navigating): (Destination<'_>, Navigating),
+        target: NavigateTarget<'_>,
         wait_until: WaitUntil,
         timeout: Option<Option<u64>>,
         charge: Charge,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        let NavigateTarget {
+            destination,
+            navigating,
+        } = target;
         self.navigate_with_before(
             page_id,
             (destination, navigating),
@@ -2323,44 +2394,35 @@ impl Pages {
         Box::pin(self.finish_navigation(
             page_id,
             &page,
-            (destination, wait_until, timeout),
-            (
+            FinishNavTarget {
+                destination,
+                wait_until,
+                timeout,
+            },
+            FinishNavOutcome {
                 arrived,
                 read_encoding,
                 blocked_before,
                 run_hooks,
                 applied_scriptlets,
-            ),
+            },
             events,
             context,
         ))
         .await
     }
 
-    #[expect(
-        clippy::option_option,
-        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
-    )]
     async fn finish_navigation(
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until, timeout): (Destination<'_>, WaitUntil, Option<Option<u64>>),
-        (arrived, read_encoding, blocked_before, run_hooks, applied_scriptlets): (
-            crate::cdp::driver::ArrivedDocument,
-            bool,
-            u64,
-            bool,
-            Option<crate::interception::AppliedScriptlets>,
-        ),
+        target: FinishNavTarget<'_>,
+        outcome: FinishNavOutcome,
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
-        let crate::cdp::driver::ArrivedDocument {
-            mut response,
-            loader,
-        } = arrived;
-        if run_hooks {
+        let mut response = outcome.arrived.response;
+        if outcome.run_hooks {
             hooks::dispatch(
                 page_id,
                 page,
@@ -2382,7 +2444,7 @@ impl Pages {
         let mut received = page_events
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
-        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let judging = arrival::judging(page, page_id, target.destination, self.blocks.as_ref());
         let DetectedNavigation {
             mut block,
             mut consent_observed,
@@ -2392,63 +2454,62 @@ impl Pages {
                 page,
                 &judging,
                 &mut response,
-                loader.as_deref(),
-                read_encoding,
+                outcome.arrived.loader.as_deref(),
+                outcome.read_encoding,
             )
             .await?;
         if block.is_none() {
-            let initial_request_id = response.request_id.clone();
             block = self
-                .reclassify_replaced_document(
+                .reclassify_replaced_navigation(
                     page,
                     &page_events,
                     &mut response,
                     &mut received,
-                    read.markers(),
+                    &mut read,
+                    &mut consent_observed,
                 )
                 .await;
-            if response.request_id != initial_request_id {
-                let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
-                read.set_loader(replacement_loader.clone());
-                if let ConsentObserved::Detected { loader } = &mut consent_observed {
-                    *loader = Some(replacement_loader);
-                }
-            }
         }
-        let touched = page.owner.interception().lists_blocked() > blocked_before;
+        let touched = page.owner.interception().lists_blocked() > outcome.blocked_before;
+        let provenance = NavProvenance {
+            blocked_before: outcome.blocked_before,
+            applied_scriptlets: outcome.applied_scriptlets,
+        };
         let navigated = if let Some(block) = block {
             self.finish_blocked_navigation(
                 page_id,
                 page,
-                (destination, wait_until),
-                (response, block, touched, received),
-                (blocked_before, applied_scriptlets),
-                (events, context),
+                BlockedNavContext {
+                    destination: target.destination,
+                    wait_until: target.wait_until,
+                    events,
+                    context,
+                },
+                BlockedNavDocument {
+                    response,
+                    block,
+                    touched,
+                    received,
+                },
+                provenance,
             )
             .await?
         } else {
             let judged = recovery::judge_with_read(&judging, &response, read).await;
             let first = blocking_off::FirstLoad {
-                destination,
-                wait_until,
-                timeout,
+                destination: target.destination,
+                wait_until: target.wait_until,
+                timeout: target.timeout,
                 response,
                 judged,
                 block: None,
                 touched,
                 consent_observed,
             };
-            Box::pin(self.settle_navigation(
-                page_id,
-                page,
-                first,
-                (blocked_before, applied_scriptlets),
-                events,
-                context,
-            ))
-            .await?
+            Box::pin(self.settle_navigation(page_id, page, first, provenance, events, context))
+                .await?
         };
-        if run_hooks {
+        if outcome.run_hooks {
             hooks::dispatch(
                 page_id,
                 page,
@@ -2464,11 +2525,22 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until): (Destination<'_>, WaitUntil),
-        (response, block, touched, received): (PageResponse, Block, bool, std::time::SystemTime),
-        provenance: (u64, Option<crate::interception::AppliedScriptlets>),
-        (events, context): (&goodfetch_engine::events::Events, &CallContext),
+        nav: BlockedNavContext<'_>,
+        doc: BlockedNavDocument,
+        provenance: NavProvenance,
     ) -> Result<Navigated, CallError> {
+        let BlockedNavContext {
+            destination,
+            wait_until,
+            events,
+            context,
+        } = nav;
+        let BlockedNavDocument {
+            response,
+            block,
+            touched,
+            received,
+        } = doc;
         stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
         if !block.checks_the_browser() {
             page.owner.interception().discard_cached_navigation();
@@ -2492,11 +2564,40 @@ impl Pages {
         self.complete_settled_navigation(
             page_id,
             page,
-            (destination.operation(), navigated, consent_observed),
+            SettledNav {
+                operation: destination.operation(),
+                navigated,
+                consent_observed,
+            },
             provenance,
             context,
         )
         .await
+    }
+
+    /// Reclassifies a replaced document and updates `read` / `consent_observed`
+    /// loaders when `response` advanced to a replacement document.
+    async fn reclassify_replaced_navigation(
+        &self,
+        page: &OpenPage,
+        page_events: &PageEvents,
+        response: &mut PageResponse,
+        received: &mut std::time::SystemTime,
+        read: &mut recovery::NavigationRead,
+        consent_observed: &mut ConsentObserved,
+    ) -> Option<Block> {
+        let initial_request_id = response.request_id.clone();
+        let block = self
+            .reclassify_replaced_document(page, page_events, response, received, read.markers())
+            .await;
+        if response.request_id != initial_request_id {
+            let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
+            read.set_loader(replacement_loader.clone());
+            if let ConsentObserved::Detected { loader } = consent_observed {
+                *loader = Some(replacement_loader);
+            }
+        }
+        block
     }
 
     /// When a fast inline JS redirect or challenge clearance script commits a
@@ -2563,10 +2664,19 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (operation, navigated, consent_observed): (&'static str, Navigated, ConsentObserved),
-        (blocked_before, applied_scriptlets): (u64, Option<crate::interception::AppliedScriptlets>),
+        settled: SettledNav,
+        provenance: NavProvenance,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        let SettledNav {
+            operation,
+            navigated,
+            consent_observed,
+        } = settled;
+        let NavProvenance {
+            blocked_before,
+            applied_scriptlets,
+        } = provenance;
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
@@ -2629,7 +2739,7 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         first: blocking_off::FirstLoad<'_>,
-        provenance: (u64, Option<crate::interception::AppliedScriptlets>),
+        provenance: NavProvenance,
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
@@ -2658,7 +2768,11 @@ impl Pages {
         self.complete_settled_navigation(
             page_id,
             page,
-            (destination.operation(), navigated, consent_observed),
+            SettledNav {
+                operation: destination.operation(),
+                navigated,
+                consent_observed,
+            },
             provenance,
             context,
         )
@@ -2787,7 +2901,11 @@ impl Pages {
                 .expect("invariant: the Session's own settings opened beneath its Run's")
         });
         crate::placeholders::BoundSecret::bind(
-            (&page.run.identity, &page.run.engine, &page.run.keys),
+            crate::placeholders::BindRun {
+                run: &page.run.identity,
+                engine: &page.run.engine,
+                keys: &page.run.keys,
+            },
             settings.as_ref(),
             placeholder,
             &self.code_sources,
@@ -3677,14 +3795,17 @@ impl Pages {
             .owner()
             .analysis(page.run.identity.metrics().counted_work(), move || {
                 let raw = raw.then(|| Serialization::Dom.as_content(&document.html));
-                let read = clean_up::read(
-                    (&document, None),
-                    Serialization::Dom,
-                    read_request,
-                    (extractor.extractor(), measure),
-                    (cosmetic.as_ref(), &hidden),
-                    &work,
-                );
+                let read = clean_up::read(clean_up::ReadRequest {
+                    document: &document,
+                    kept: None,
+                    serialization: Serialization::Dom,
+                    request: read_request,
+                    extractor: extractor.extractor(),
+                    measure,
+                    cosmetic: cosmetic.as_ref(),
+                    hidden: &hidden,
+                    work: &work,
+                });
                 (read, raw)
             })
             .await;
@@ -3745,14 +3866,17 @@ impl Pages {
         };
         let work = identity.metrics().counted_work().clone();
         let read = move |kept: Option<&ParsedHtml>| {
-            clean_up::read(
-                (&document, kept),
-                Serialization::Served,
+            clean_up::read(clean_up::ReadRequest {
+                document: &document,
+                kept,
+                serialization: Serialization::Served,
                 request,
-                (extractor.extractor(), measure),
-                (cosmetic.as_ref(), &[]),
-                &work,
-            )
+                extractor: extractor.extractor(),
+                measure,
+                cosmetic: cosmetic.as_ref(),
+                hidden: &[],
+                work: &work,
+            })
         };
         // A page whose handler's reads keep its untouched tree reads a
         // copy of it, on its owner (ADR 0138); any other parses it.

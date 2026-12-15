@@ -65,7 +65,10 @@ use self::check::{
     TAP_EVENTS, Target, TargetIdentity,
 };
 use crate::cdp::driver::{GestureSettled, GestureWatch, PageDriver};
-use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
+use crate::cdp::{
+    CdpPage, ExecutionContextId, KeyPress, MouseButtonAction, MouseClick, MouseMove, Press,
+    SyncMode, TargetSession, keys,
+};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
@@ -1166,7 +1169,11 @@ async fn attempt(
             &mut turn,
             &argument,
             &mut budget,
-            (clock, progress.as_ref(), remaining),
+            CheckTiming {
+                clock,
+                progress: progress.as_ref(),
+                remaining,
+            },
             &mut answered_any,
         )
         .await
@@ -1215,7 +1222,10 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
-                    (probe_slice, sync_mode),
+                    IsolatedProbeConfig {
+                        slice: probe_slice,
+                        sync_mode,
+                    },
                     &mut tracker,
                 )))
                 .await
@@ -1305,8 +1315,15 @@ async fn attempt(
                         page,
                         &mut turn,
                         &request,
-                        (target, viewport, forced),
-                        (clock, step_end),
+                        PointerTarget {
+                            target,
+                            viewport,
+                            forced,
+                        },
+                        ActionTiming {
+                            clock,
+                            end: step_end,
+                        },
                         &mut tracker,
                     ))
                     .await
@@ -1350,9 +1367,15 @@ async fn attempt(
                         page,
                         &mut turn,
                         &request,
-                        (set_value, password),
-                        frame_url,
-                        (clock, step_end),
+                        FocusedField {
+                            set_value,
+                            password,
+                            frame_url,
+                        },
+                        ActionTiming {
+                            clock,
+                            end: step_end,
+                        },
                         &mut tracker,
                     )))
                     .await
@@ -1446,6 +1469,13 @@ pub(super) enum CheckOutcome {
     TimedOut,
 }
 
+/// Timing context for a single `check.js` poll.
+pub(super) struct CheckTiming<'a> {
+    pub(super) clock: &'a Clock,
+    pub(super) progress: Option<&'a Progress>,
+    pub(super) remaining: Duration,
+}
+
 /// Runs one `check.js` check against `turn`, enforcing the grace timer once
 /// `answered` is `true` so a hanging follow-up check preserves the last seen
 /// waiting step.
@@ -1453,9 +1483,14 @@ pub(super) async fn check_once<A: Serialize + Sync>(
     turn: &mut Turn,
     argument: &A,
     budget: &mut ActionBudget,
-    (clock, progress, remaining): (&Clock, Option<&Progress>, Duration),
+    timing: CheckTiming<'_>,
     answered: &mut bool,
 ) -> Result<CheckOutcome, CallError> {
+    let CheckTiming {
+        clock,
+        progress,
+        remaining,
+    } = timing;
     let check_result = if *answered {
         let grace = remaining.saturating_add(CHECK_GRACE);
         tokio::select! {
@@ -1529,37 +1564,69 @@ enum FocusedOutcome {
     Settle(Box<crate::cdp::driver::GestureWatch>),
 }
 
+/// Clock and step deadline shared across focused and pointer dispatch helpers.
+#[derive(Clone, Copy)]
+struct ActionTiming<'a> {
+    clock: &'a Clock,
+    end: tokio::time::Instant,
+}
+
+/// Focused field properties observed when an input control is ready.
+struct FocusedField<'a> {
+    set_value: bool,
+    password: bool,
+    frame_url: &'a str,
+}
+
+/// Flags controlling how [`perform_fill`] mutates a focused control.
+#[derive(Clone, Copy)]
+struct FillFlags {
+    set_value: bool,
+    password: bool,
+}
+
+/// Key sequence and hold delay for [`dispatch_press`].
+struct PressDispatch<'a> {
+    keys: &'a [keys::Key],
+    events: &'a KeyPress,
+    delay: Duration,
+}
+
+/// Target point, viewport dimensions, and force flag for [`perform_pointer`].
+#[derive(Clone, Copy)]
+struct PointerTarget {
+    target: Point,
+    viewport: Viewport,
+    forced: bool,
+}
+
 /// Runs a ready `Fill`, `FillSecret`, `Clear`, `Press`, `PressSequentially`,
 /// or `PressSequentiallySecret` action on a focused field.
 async fn perform_focused(
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
-    (set_value, password): (bool, bool),
-    frame_url: &str,
-    timing: (&Clock, tokio::time::Instant),
+    field: FocusedField<'_>,
+    timing: ActionTiming<'_>,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
+    let FocusedField {
+        set_value,
+        password,
+        frame_url,
+    } = field;
+    let flags = FillFlags {
+        set_value,
+        password,
+    };
     match &request.action {
-        Action::Fill(value) => {
-            perform_fill(turn, request, value, (set_value, password), timing, tracker).await
-        }
-        Action::Clear => {
-            perform_fill(turn, request, "", (set_value, password), timing, tracker).await
-        }
+        Action::Fill(value) => perform_fill(turn, request, value, flags, timing, tracker).await,
+        Action::Clear => perform_fill(turn, request, "", flags, timing, tracker).await,
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
                 ResolvedSecret::Value(value) => {
-                    perform_fill(
-                        turn,
-                        request,
-                        value.expose_secret(),
-                        (set_value, password),
-                        timing,
-                        tracker,
-                    )
-                    .await
+                    perform_fill(turn, request, value.expose_secret(), flags, timing, tracker).await
                 }
                 ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
                     password_filled: false,
@@ -1577,14 +1644,28 @@ async fn perform_focused(
                 page,
                 turn,
                 request,
-                (keys, events, *delay),
-                timing.0,
+                PressDispatch {
+                    keys,
+                    events,
+                    delay: *delay,
+                },
+                timing.clock,
                 tracker,
             )
             .await
         }
         Action::PressSequentially { text, delay } => {
-            type_sequentially(page, turn, request, text, *delay, password, timing, tracker).await
+            type_sequentially(
+                page,
+                turn,
+                request,
+                text,
+                *delay,
+                password,
+                (timing.clock, timing.end),
+                tracker,
+            )
+            .await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
@@ -1597,7 +1678,7 @@ async fn perform_focused(
                         value.expose_secret(),
                         *delay,
                         password,
-                        timing,
+                        (timing.clock, timing.end),
                         tracker,
                     )
                     .await
@@ -1620,10 +1701,15 @@ async fn dispatch_press(
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
-    (keys, events, delay): (&[keys::Key], &KeyPress, Duration),
+    press: PressDispatch<'_>,
     clock: &Clock,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
+    let PressDispatch {
+        keys,
+        events,
+        delay,
+    } = press;
     request.sent.mark(request.operation).await?;
     tracker.mark_irrevocable();
     let mut watch = page.watch_gesture();
@@ -1735,10 +1821,14 @@ async fn perform_fill(
     turn: &mut Turn,
     request: &Request<'_>,
     value: &str,
-    (set_value, password): (bool, bool),
-    timing: (&Clock, tokio::time::Instant),
+    flags: FillFlags,
+    timing: ActionTiming<'_>,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
+    let FillFlags {
+        set_value,
+        password,
+    } = flags;
     request.sent.mark(request.operation).await?;
     if set_value {
         tracker.mark_tentative();
@@ -1757,7 +1847,7 @@ async fn perform_fill(
     tracker.mark_irrevocable();
     match &request.human_input {
         Some(input) if !value.is_empty() && !request.force => {
-            human::fill(turn, input, value, timing).await?;
+            human::fill(turn, input, value, (timing.clock, timing.end)).await?;
         }
         _ => fill(turn, value).await?,
     }
@@ -1811,10 +1901,15 @@ async fn perform_pointer(
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
-    (target, viewport, forced): (Point, Viewport, bool),
-    timing: (&Clock, tokio::time::Instant),
+    pointer: PointerTarget,
+    timing: ActionTiming<'_>,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<PointerOutcome, CallError> {
+    let PointerTarget {
+        target,
+        viewport,
+        forced,
+    } = pointer;
     let call = Call::Action {
         operation: request.operation,
     };
@@ -1836,20 +1931,25 @@ async fn perform_pointer(
                 && let Some(input) = &request.human_input
             {
                 if opts.delay.is_zero() {
-                    let clicked = human::click(turn, input, (target, viewport), timing);
+                    let clicked =
+                        human::click(turn, input, (target, viewport), (timing.clock, timing.end));
                     Box::pin(watch.during(clicked)).await?;
                 } else {
                     let held = human::press_and_hold(
                         turn,
                         Some(input),
-                        (target, viewport, opts.delay),
-                        timing,
+                        human::HoldTarget {
+                            target,
+                            viewport,
+                            hold: opts.delay,
+                        },
+                        (timing.clock, timing.end),
                     );
                     Box::pin(watch.during(held)).await?;
                 }
             } else {
                 let clicked =
-                    dispatch_click(page, turn, (target.x, target.y), *opts, timing.0, &call);
+                    dispatch_click(page, turn, (target.x, target.y), *opts, timing.clock, &call);
                 Box::pin(watch.during(clicked)).await?;
             }
             let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
@@ -1864,7 +1964,7 @@ async fn perform_pointer(
                 turn,
                 (target.x, target.y),
                 ClickOptions::default(),
-                timing.0,
+                timing.clock,
                 &call,
             );
             Box::pin(watch.during(clicked)).await?;
@@ -1899,7 +1999,14 @@ async fn perform_pointer(
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let cdp = CdpPage::of(page);
-            let hovered = cdp.mouse_move(((target.x, target.y), 1), turn.devices(), &call);
+            let hovered = cdp.mouse_move(
+                MouseMove {
+                    to: (target.x, target.y),
+                    steps: 1,
+                },
+                turn.devices(),
+                &call,
+            );
             Box::pin(watch.during(hovered)).await?;
             let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, false)
@@ -1911,8 +2018,12 @@ async fn perform_pointer(
             let action = human::press_and_hold(
                 turn,
                 request.human_input.as_ref(),
-                (target, viewport, *hold),
-                timing,
+                human::HoldTarget {
+                    target,
+                    viewport,
+                    hold: *hold,
+                },
+                (timing.clock, timing.end),
             );
             Box::pin(watch.during(action)).await?;
             let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
@@ -1964,23 +2075,51 @@ async fn dispatch_click(
     } else if opts.delay.is_zero() {
         CdpPage::of(page)
             .mouse_click(
-                ((x, y), opts.button, opts.click_count),
+                MouseClick {
+                    to: (x, y),
+                    button: opts.button,
+                    click_count: opts.click_count,
+                },
                 turn.devices(),
                 call,
             )
             .await?;
     } else {
         let cdp = CdpPage::of(page);
-        cdp.mouse_move(((x, y), 1), turn.devices(), call).await?;
+        cdp.mouse_move(
+            MouseMove {
+                to: (x, y),
+                steps: 1,
+            },
+            turn.devices(),
+            call,
+        )
+        .await?;
         for count in 1..=opts.click_count {
             if count > 1 {
                 clock.sleep(opts.delay).await;
             }
-            cdp.mouse_button((Press::Down, opts.button, count), turn.devices(), call)
-                .await?;
+            cdp.mouse_button(
+                MouseButtonAction {
+                    press: Press::Down,
+                    button: opts.button,
+                    click_count: count,
+                },
+                turn.devices(),
+                call,
+            )
+            .await?;
             clock.sleep(opts.delay).await;
-            cdp.mouse_button((Press::Up, opts.button, count), turn.devices(), call)
-                .await?;
+            cdp.mouse_button(
+                MouseButtonAction {
+                    press: Press::Up,
+                    button: opts.button,
+                    click_count: count,
+                },
+                turn.devices(),
+                call,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -2243,6 +2382,26 @@ pub(crate) struct Wait<'a> {
     pub(crate) test_id_attribute: &'a str,
 }
 
+impl Wait<'_> {
+    fn argument(
+        &self,
+        step: Step,
+        bounds: (Option<u64>, Option<u64>),
+        slice: Duration,
+    ) -> check::WaitArgument<'_> {
+        check::wait_argument(check::WaitArgs {
+            selector: self.locator.selector,
+            by: self.locator.by,
+            steps: self.locator.steps,
+            state: step.as_str(),
+            min: bounds.0,
+            max: bounds.1,
+            slice,
+            test_id_attribute: self.test_id_attribute,
+        })
+    }
+}
+
 /// Waits on `page` until the matches of `wait`'s locator are as it waits
 /// for, checking them in the guard's world once a frame, outside any
 /// gesture's turn, timed by `clock`; answers what it reached, for a count
@@ -2292,13 +2451,7 @@ pub(crate) async fn wait(
         if window_left.is_some_and(|left| left.is_zero()) {
             return Err(wait_deadline_error(&wait, last));
         }
-        let argument = check::wait_argument(
-            (wait.locator.selector, wait.locator.by, wait.locator.steps),
-            step.as_str(),
-            bounds,
-            slice,
-            wait.test_id_attribute,
-        );
+        let argument = wait.argument(step, bounds, slice);
         // Each wait check invokes the guard bundle kept once per document in
         // the guard's isolated world, sending no script source (ADR 0140's C3,
         // #1893, C3-2).
@@ -2411,13 +2564,16 @@ pub(crate) async fn ask(
     question: Question,
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
-    let argument = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
-        question.action_name(),
-        (None, None),
-        Duration::ZERO,
+    let argument = check::wait_argument(check::WaitArgs {
+        selector: locator.selector,
+        by: locator.by,
+        steps: locator.steps,
+        state: question.action_name(),
+        min: None,
+        max: None,
+        slice: Duration::ZERO,
         test_id_attribute,
-    );
+    });
     let reads = owner.reads(CdpPage::of(page)).await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
@@ -2455,13 +2611,16 @@ pub(crate) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
-    let argument = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
-        "count_now",
-        (None, None),
-        Duration::ZERO,
+    let argument = check::wait_argument(check::WaitArgs {
+        selector: locator.selector,
+        by: locator.by,
+        steps: locator.steps,
+        state: "count_now",
+        min: None,
+        max: None,
+        slice: Duration::ZERO,
         test_id_attribute,
-    );
+    });
     let reads = owner.reads(CdpPage::of(page)).await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
@@ -2530,18 +2689,52 @@ fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
     at_deadline(asked, last, window.duration)
 }
 
-/// Invokes `CHECK_SCRIPT` once on child frame `(session, frame_id, ctx)`,
-/// updating `tracker` when `mutates_in_check` is true so `WorldGone`,
-/// `Unanswered::Failed`, and missing replies latch irrevocable dispatch while
-/// proved pre-mutation `Seen` answers clear tentative dispatch (#4783).
+/// Target frame session, frame ID, and execution context for
+/// [`call_child_frame_action`].
+struct ChildFrameContext<'a> {
+    session: &'a TargetSession,
+    frame_id: &'a str,
+    ctx: ExecutionContextId,
+}
+
+/// Child frame identity and ancestor chain for [`probe_child_frame_action`].
+struct ChildFrameTarget<'a> {
+    session: TargetSession,
+    frame_id: String,
+    owner_chain: &'a [(TargetSession, String)],
+}
+
+/// Shadow-sync mode and mutation flag for [`probe_child_frame_action`].
+#[derive(Clone, Copy)]
+struct ChildProbeMode {
+    sync_mode: SyncMode,
+    mutates_in_check: bool,
+}
+
+/// Slice budget and shadow-sync mode for [`probe_isolated_action`].
+#[derive(Clone, Copy)]
+struct IsolatedProbeConfig {
+    slice: Duration,
+    sync_mode: SyncMode,
+}
+
+/// Invokes `CHECK_SCRIPT` once on child frame `frame`, updating `tracker` when
+/// `mutates_in_check` is true so `WorldGone`, `Unanswered::Failed`, and
+/// missing replies latch irrevocable dispatch while proved pre-mutation `Seen`
+/// answers clear tentative dispatch (#4783).
 async fn call_child_frame_action<A: Serialize + Sync>(
     page: &PageDriver,
     cdp: &CdpPage,
-    (session, frame_id, ctx): (&TargetSession, &str, ExecutionContextId),
+    frame: ChildFrameContext<'_>,
     probe_arg: &A,
     mutates_in_check: bool,
     tracker: &mut DispatchTracker<'_>,
 ) -> Option<Seen> {
+    let ChildFrameContext {
+        session,
+        frame_id,
+        ctx,
+    } = frame;
     if mutates_in_check {
         tracker.mark_tentative();
     }
@@ -2577,19 +2770,32 @@ async fn call_child_frame_action<A: Serialize + Sync>(
 async fn probe_child_frame_action<A: Serialize + Sync>(
     page: &PageDriver,
     cdp: &CdpPage,
-    (session, frame_id, owner_chain): (TargetSession, String, &[(TargetSession, String)]),
+    frame: ChildFrameTarget<'_>,
     turn: &mut Turn,
     probe_arg: &A,
-    (sync_mode, mutates_in_check): (SyncMode, bool),
+    mode: ChildProbeMode,
     tracker: &mut DispatchTracker<'_>,
 ) -> Option<Seen> {
+    let ChildFrameTarget {
+        session,
+        frame_id,
+        owner_chain,
+    } = frame;
+    let ChildProbeMode {
+        sync_mode,
+        mutates_in_check,
+    } = mode;
     let Ok(ctx) = cdp.guard_world_on((&session, &frame_id)).await else {
         return None;
     };
     let mut child_seen = call_child_frame_action(
         page,
         cdp,
-        (&session, &frame_id, ctx),
+        ChildFrameContext {
+            session: &session,
+            frame_id: &frame_id,
+            ctx,
+        },
         probe_arg,
         mutates_in_check,
         tracker,
@@ -2606,7 +2812,11 @@ async fn probe_child_frame_action<A: Serialize + Sync>(
         child_seen = call_child_frame_action(
             page,
             cdp,
-            (&session, &frame_id, ctx),
+            ChildFrameContext {
+                session: &session,
+                frame_id: &frame_id,
+                ctx,
+            },
             probe_arg,
             mutates_in_check,
             tracker,
@@ -2653,9 +2863,10 @@ async fn probe_isolated_action(
     request: &Request<'_>,
     human_scroll: bool,
     mut extras: CheckExtras<'_>,
-    (slice, sync_mode): (Duration, SyncMode),
+    config: IsolatedProbeConfig,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<Option<Seen>, CallError> {
+    let IsolatedProbeConfig { slice, sync_mode } = config;
     let cdp = CdpPage::of(page);
     let mutates_in_check = request.action.mutates_in_check();
     let target = Target::Locator(
@@ -2722,10 +2933,17 @@ async fn probe_isolated_action(
         if let Some(seen) = probe_child_frame_action(
             page,
             &cdp,
-            (child.session, child.frame_id, &child.owner_chain),
+            ChildFrameTarget {
+                session: child.session,
+                frame_id: child.frame_id,
+                owner_chain: &child.owner_chain,
+            },
             turn,
             &probe_arg,
-            (sync_mode, mutates_in_check),
+            ChildProbeMode {
+                sync_mode,
+                mutates_in_check,
+            },
             tracker,
         )
         .await
@@ -2796,13 +3014,16 @@ async fn probe_isolated_wait(
     let cdp = CdpPage::of(page);
 
     if step == Step::Count {
-        let count_arg = check::wait_argument(
-            (wait.locator.selector, wait.locator.by, wait.locator.steps),
-            Step::Count.as_str(),
-            (None, None),
-            Duration::ZERO,
-            wait.test_id_attribute,
-        );
+        let count_arg = check::wait_argument(check::WaitArgs {
+            selector: wait.locator.selector,
+            by: wait.locator.by,
+            steps: wait.locator.steps,
+            state: Step::Count.as_str(),
+            min: None,
+            max: None,
+            slice: Duration::ZERO,
+            test_id_attribute: wait.test_id_attribute,
+        });
         let main_synced = if let Ok(main_ctx) = cdp.main_guard_world().await {
             cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         } else {
@@ -2855,13 +3076,16 @@ async fn probe_isolated_wait(
         });
     }
 
-    let probe_arg = check::wait_argument(
-        (wait.locator.selector, wait.locator.by, wait.locator.steps),
-        step.as_str(),
-        bounds,
-        Duration::ZERO,
-        wait.test_id_attribute,
-    );
+    let probe_arg = check::wait_argument(check::WaitArgs {
+        selector: wait.locator.selector,
+        by: wait.locator.by,
+        steps: wait.locator.steps,
+        state: step.as_str(),
+        min: bounds.0,
+        max: bounds.1,
+        slice: Duration::ZERO,
+        test_id_attribute: wait.test_id_attribute,
+    });
 
     if matches!(step, Step::Hidden | Step::Detached) {
         if let Ok(main_ctx) = cdp.main_guard_world().await

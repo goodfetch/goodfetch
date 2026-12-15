@@ -15,8 +15,9 @@ use goodfetch_protocol::page::input::MouseButton;
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::keys::{self, Key};
-use crate::cdp::{CdpPage, Press};
+use crate::cdp::{CdpPage, MouseButtonAction, MouseClick, MouseMove, Press};
 use crate::errors::Call;
+use crate::gesture_order::Devices;
 use crate::guard::SentMark;
 use crate::page_owner::PageOwner;
 
@@ -62,6 +63,21 @@ pub(crate) enum Input {
 ///
 /// # Errors
 ///
+/// Arguments for dispatching an unguarded page input gesture via [`send`].
+pub(crate) struct SendInputArgs<'a> {
+    pub(crate) page: &'a PageDriver,
+    pub(crate) owner: &'a PageOwner,
+    pub(crate) sent: SentMark<'a>,
+    pub(crate) operation: &'static str,
+    pub(crate) input: Input,
+    pub(crate) clock: &'a Clock,
+}
+
+/// Sends `args.input` to `args.page` on its turn in `args.owner`, marking its
+/// send window first.
+///
+/// # Errors
+///
 /// The page's owner's failure while it waits its turn, a failed mark, or
 /// the browser's failure as the call's code.
 ///
@@ -70,11 +86,15 @@ pub(crate) enum Input {
 /// Dropping the future between two of a delayed input's sends leaves what
 /// went out so: a key or a button pressed down stays down, as the page's
 /// keyboard and mouse record.
-pub(crate) async fn send(
-    (page, owner, sent): (&PageDriver, &PageOwner, SentMark<'_>),
-    (operation, input): (&'static str, Input),
-    clock: &Clock,
-) -> Result<(), CallError> {
+pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
+    let SendInputArgs {
+        page,
+        owner,
+        sent,
+        operation,
+        input,
+        clock,
+    } = args;
     let mut turn = owner.turn().await?;
     sent.mark(operation).await?;
     let cdp = CdpPage::of(page);
@@ -91,52 +111,27 @@ pub(crate) async fn send(
             keys.reverse();
             cdp.keys_going((Press::Up, &keys), devices, &call).await
         }
-        Input::Type { text, delay } if delay.is_zero() => {
-            // The keys of each run of characters a key types go out as
-            // one burst; any other character is inserted between two.
-            let mut run = Vec::new();
-            for character in text.chars() {
-                if let Some(key) = keys::typed(character) {
-                    run.push(key);
-                    continue;
-                }
-                if !run.is_empty() {
-                    cdp.press_each(&run, devices, &call).await?;
-                    run.clear();
-                }
-                cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                    .await?;
-            }
-            if run.is_empty() {
-                Ok(())
-            } else {
-                cdp.press_each(&run, devices, &call).await
-            }
-        }
-        Input::Type { text, delay } => {
-            for character in text.chars() {
-                if let Some(key) = keys::typed(character) {
-                    let key = std::slice::from_ref(&key);
-                    cdp.keys_going((Press::Down, key), devices, &call).await?;
-                    clock.sleep(delay).await;
-                    cdp.keys_going((Press::Up, key), devices, &call).await?;
-                } else {
-                    clock.sleep(delay).await;
-                    cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
+        Input::Type { text, delay } => send_typed(&cdp, &text, delay, devices, clock, &call).await,
         Input::InsertText(text) => cdp.insert_text(&text, &call).await,
-        Input::Move { to, steps } => cdp.mouse_move((to, steps), devices, &call).await,
+        Input::Move { to, steps } => {
+            cdp.mouse_move(MouseMove { to, steps }, devices, &call)
+                .await
+        }
         Input::Button {
             press,
             button,
             click_count,
         } => {
-            cdp.mouse_button((press, button, click_count), devices, &call)
-                .await
+            cdp.mouse_button(
+                MouseButtonAction {
+                    press,
+                    button,
+                    click_count,
+                },
+                devices,
+                &call,
+            )
+            .await
         }
         Input::Click {
             at,
@@ -144,8 +139,16 @@ pub(crate) async fn send(
             click_count,
             delay,
         } if delay.is_zero() => {
-            cdp.mouse_click((at, button, click_count), devices, &call)
-                .await
+            cdp.mouse_click(
+                MouseClick {
+                    to: at,
+                    button,
+                    click_count,
+                },
+                devices,
+                &call,
+            )
+            .await
         }
         Input::Click {
             at,
@@ -153,20 +156,120 @@ pub(crate) async fn send(
             click_count,
             delay,
         } => {
-            cdp.mouse_move((at, 1), devices, &call).await?;
-            for count in 1..=click_count {
-                if count > 1 {
-                    clock.sleep(delay).await;
-                }
-                cdp.mouse_button((Press::Down, button, count), devices, &call)
-                    .await?;
-                clock.sleep(delay).await;
-                cdp.mouse_button((Press::Up, button, count), devices, &call)
-                    .await?;
-            }
-            Ok(())
+            send_delayed_click(
+                &cdp,
+                DelayedClick {
+                    at,
+                    button,
+                    click_count,
+                    delay,
+                },
+                devices,
+                clock,
+                &call,
+            )
+            .await
         }
         Input::Wheel(delta) => cdp.mouse_wheel(delta, devices, &call).await,
         Input::Tap(at) => cdp.touch_tap(at, devices, &call).await,
     }
+}
+
+/// Parameters for a multi-click sequence with non-zero inter-event delay.
+struct DelayedClick {
+    at: (f64, f64),
+    button: MouseButton,
+    click_count: u32,
+    delay: Duration,
+}
+
+async fn send_typed(
+    cdp: &CdpPage,
+    text: &str,
+    delay: Duration,
+    devices: &mut Devices,
+    clock: &Clock,
+    call: &Call,
+) -> Result<(), CallError> {
+    if delay.is_zero() {
+        // The keys of each run of characters a key types go out as
+        // one burst; any other character is inserted between two.
+        let mut run = Vec::new();
+        for character in text.chars() {
+            if let Some(key) = keys::typed(character) {
+                run.push(key);
+                continue;
+            }
+            if !run.is_empty() {
+                cdp.press_each(&run, devices, call).await?;
+                run.clear();
+            }
+            cdp.insert_text(character.encode_utf8(&mut [0; 4]), call)
+                .await?;
+        }
+        if run.is_empty() {
+            Ok(())
+        } else {
+            cdp.press_each(&run, devices, call).await
+        }
+    } else {
+        for character in text.chars() {
+            if let Some(key) = keys::typed(character) {
+                let key = std::slice::from_ref(&key);
+                cdp.keys_going((Press::Down, key), devices, call).await?;
+                clock.sleep(delay).await;
+                cdp.keys_going((Press::Up, key), devices, call).await?;
+            } else {
+                clock.sleep(delay).await;
+                cdp.insert_text(character.encode_utf8(&mut [0; 4]), call)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn send_delayed_click(
+    cdp: &CdpPage,
+    action: DelayedClick,
+    devices: &mut Devices,
+    clock: &Clock,
+    call: &Call,
+) -> Result<(), CallError> {
+    cdp.mouse_move(
+        MouseMove {
+            to: action.at,
+            steps: 1,
+        },
+        devices,
+        call,
+    )
+    .await?;
+    for count in 1..=action.click_count {
+        if count > 1 {
+            clock.sleep(action.delay).await;
+        }
+        cdp.mouse_button(
+            MouseButtonAction {
+                press: Press::Down,
+                button: action.button,
+                click_count: count,
+            },
+            devices,
+            call,
+        )
+        .await?;
+        clock.sleep(action.delay).await;
+        cdp.mouse_button(
+            MouseButtonAction {
+                press: Press::Up,
+                button: action.button,
+                click_count: count,
+            },
+            devices,
+            call,
+        )
+        .await?;
+    }
+    Ok(())
 }

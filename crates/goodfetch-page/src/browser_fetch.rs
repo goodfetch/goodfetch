@@ -882,9 +882,18 @@ pub(crate) async fn open(
         page.isolate_opening(request.limits.max_body_size).await?;
         *isolated = true;
     }
-    let outcome = Load::new((driver, &page, document_continued), sender, request, true)
-        .follow(&mut events)
-        .await?;
+    let outcome = Load::new(
+        LoadTarget {
+            driver,
+            page: &page,
+            document_continued,
+        },
+        sender,
+        request,
+        true,
+    )
+    .follow(&mut events)
+    .await?;
     match outcome {
         FollowOutcome::Ready(fetched) => {
             let forwarded = is_forwarded(driver, &fetched.response);
@@ -968,8 +977,17 @@ pub(crate) async fn send(
     let outcome = driver
         .within_navigation_deadline(
             WaitedFor::RESPONSE,
-            Load::new((driver, &page, document_continued), sender, request, false)
-                .follow(&mut events),
+            Load::new(
+                LoadTarget {
+                    driver,
+                    page: &page,
+                    document_continued,
+                },
+                sender,
+                request,
+                false,
+            )
+            .follow(&mut events),
         )
         .await??;
     match outcome {
@@ -1055,13 +1073,32 @@ struct Load<'a> {
     sent_at: Option<tokio::time::Instant>,
 }
 
+/// The page target state passed when constructing a [`Load`].
+struct LoadTarget<'a> {
+    driver: &'a PageDriver,
+    page: &'a CdpPage,
+    document_continued: &'a mut bool,
+}
+
+/// Mutable request fields updated in place when following a replay redirect.
+struct ReplayRequest<'a> {
+    method: &'a mut String,
+    headers: &'a mut Vec<(String, String)>,
+    body: &'a mut Vec<u8>,
+}
+
 impl<'a> Load<'a> {
     fn new(
-        (driver, page, document_continued): (&'a PageDriver, &'a CdpPage, &'a mut bool),
+        target: LoadTarget<'a>,
         sender: &'a EngineRequests,
         request: &'a Request<'a>,
         pause_at_head: bool,
     ) -> Self {
+        let LoadTarget {
+            driver,
+            page,
+            document_continued,
+        } = target;
         Self {
             driver,
             page,
@@ -1462,7 +1499,11 @@ impl<'a> Load<'a> {
                             paused.id(),
                             &response,
                             &current_url,
-                            (&mut method, &mut headers, &mut body),
+                            ReplayRequest {
+                                method: &mut method,
+                                headers: &mut headers,
+                                body: &mut body,
+                            },
                         )
                         .await?
                     {
@@ -1493,8 +1534,13 @@ impl<'a> Load<'a> {
         id: &PausedId,
         response: &PageResponse,
         current_url: &url::Url,
-        (method, headers, body): (&mut String, &mut Vec<(String, String)>, &mut Vec<u8>),
+        request: ReplayRequest<'_>,
     ) -> Result<Option<ReplayStep>, CallError> {
+        let ReplayRequest {
+            method,
+            headers,
+            body,
+        } = request;
         let Some(location) = redirects(response.status)
             .then(|| response.headers.get("location").cloned())
             .flatten()

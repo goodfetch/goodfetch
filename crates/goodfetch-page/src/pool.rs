@@ -73,8 +73,8 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::CdpUrl;
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, Origins, PageDriver,
-    SessionDriver, SessionEgress, Visibility,
+    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, LocalBrowserConfig, Lost,
+    Origins, PageDriver, SessionDriver, SessionEgress, Visibility,
 };
 use crate::cdp::launch::{LaunchMode, Launcher, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
@@ -83,7 +83,7 @@ use crate::egress_relay::{Local, RelayTls};
 use crate::emulation::SessionEmulation;
 use crate::errors::browser_panicked;
 pub(crate) use rules::Placement;
-use rules::{Limits, Opens, Seats, Stage, Use};
+use rules::{Limits, Opens, PlacementQuery, Seats, Stage, Use};
 
 /// How a Session's seat is placed in its Run's browser pool: shared with
 /// other Sessions of the Run, or in a browser process of its own, which
@@ -708,7 +708,11 @@ impl Pool {
                     },
                 )
             }),
-            (placement.rule(), window, mode),
+            PlacementQuery {
+                placement: placement.rule(),
+                window,
+                mode,
+            },
             &self.shared.limits,
         );
         let number = found.unwrap_or_else(|| {
@@ -717,18 +721,19 @@ impl Pool {
             browsers.list.insert(
                 number,
                 Pooled {
-                    browser: Arc::new(LocalBrowser::new(
-                        (Arc::clone(&self.shared.run), self.shared.launcher.clone()),
-                        self.shared.home.clone(),
-                        self.shared.pins.clone(),
-                        (number, window, mode),
-                        self.shared.authority.clone(),
-                        (
-                            placement.gpc(),
-                            placement.profile().cloned(),
-                            placement.user_agent().map(str::to_owned),
-                        ),
-                    )),
+                    browser: Arc::new(LocalBrowser::new(LocalBrowserConfig {
+                        run: Arc::clone(&self.shared.run),
+                        launcher: self.shared.launcher.clone(),
+                        home: self.shared.home.clone(),
+                        pins: self.shared.pins.clone(),
+                        number,
+                        window,
+                        mode,
+                        authority: self.shared.authority.clone(),
+                        gpc: placement.gpc(),
+                        profile: placement.profile().cloned(),
+                        user_agent: placement.user_agent().map(str::to_owned),
+                    })),
                     own: placement.rule() == Placement::OwnProcess,
                     window,
                     mode,
@@ -1505,6 +1510,15 @@ fn place_closed() -> CallError {
     )
 }
 
+/// Placement, egress, and emulation configuration for [`Seat::of`].
+struct SeatSpec {
+    placement: BrowserPlacement,
+    window: Window,
+    mode: LaunchMode,
+    egress: SessionEgress,
+    emulation: SessionEmulation,
+}
+
 impl Seat {
     /// A seat for a Session whose requests leave through `egress`, its
     /// proxy and its egress relay, and whose pages run under `emulation` in
@@ -1518,9 +1532,16 @@ impl Seat {
         emulation: SessionEmulation,
         tasks: TaskStarter,
     ) -> Self {
+        let (placement, window, mode) = placement;
         Self::of(
             pool,
-            (placement, egress, emulation),
+            SeatSpec {
+                placement,
+                window,
+                mode,
+                egress,
+                emulation,
+            },
             None,
             Carried::default(),
             tasks,
@@ -1538,7 +1559,20 @@ impl Seat {
         carried: Carried,
         tasks: TaskStarter,
     ) -> Self {
-        Self::of(pool, (placement, egress, emulation), None, carried, tasks)
+        let (placement, window, mode) = placement;
+        Self::of(
+            pool,
+            SeatSpec {
+                placement,
+                window,
+                mode,
+                egress,
+                emulation,
+            },
+            None,
+            carried,
+            tasks,
+        )
     }
 
     /// A seat for a Session on an engine-managed loopback CDP server (such
@@ -1550,15 +1584,13 @@ impl Seat {
         pool.register_borrowed(Arc::clone(&browser));
         Self::of(
             pool,
-            (
-                (
-                    BrowserPlacement::Shared,
-                    Window::Headless,
-                    LaunchMode::Standard,
-                ),
-                SessionEgress::default(),
-                SessionEmulation::borrowed(),
-            ),
+            SeatSpec {
+                placement: BrowserPlacement::Shared,
+                window: Window::Headless,
+                mode: LaunchMode::Standard,
+                egress: SessionEgress::default(),
+                emulation: SessionEmulation::borrowed(),
+            },
             Some(BorrowedSeat {
                 browser,
                 context: None,
@@ -1586,15 +1618,13 @@ impl Seat {
         // is never asked for.
         Self::of(
             pool,
-            (
-                (
-                    BrowserPlacement::Shared,
-                    Window::Headless,
-                    LaunchMode::Standard,
-                ),
+            SeatSpec {
+                placement: BrowserPlacement::Shared,
+                window: Window::Headless,
+                mode: LaunchMode::Standard,
                 egress,
-                SessionEmulation::borrowed(),
-            ),
+                emulation: SessionEmulation::borrowed(),
+            },
             Some(BorrowedSeat {
                 browser,
                 context: None,
@@ -1617,15 +1647,13 @@ impl Seat {
         let browser = pool.get_or_register_running(data_dir, cdp_url);
         Self::of(
             pool,
-            (
-                (
-                    BrowserPlacement::Shared,
-                    Window::Headless,
-                    LaunchMode::Standard,
-                ),
+            SeatSpec {
+                placement: BrowserPlacement::Shared,
+                window: Window::Headless,
+                mode: LaunchMode::Standard,
                 egress,
-                SessionEmulation::borrowed(),
-            ),
+                emulation: SessionEmulation::borrowed(),
+            },
             Some(BorrowedSeat {
                 browser,
                 context: None,
@@ -1647,15 +1675,13 @@ impl Seat {
         pool.register_borrowed(Arc::clone(&browser));
         Self::of(
             pool,
-            (
-                (
-                    BrowserPlacement::Shared,
-                    Window::Headless,
-                    LaunchMode::Standard,
-                ),
+            SeatSpec {
+                placement: BrowserPlacement::Shared,
+                window: Window::Headless,
+                mode: LaunchMode::Standard,
                 egress,
-                SessionEmulation::borrowed(),
-            ),
+                emulation: SessionEmulation::borrowed(),
+            },
             Some(BorrowedSeat {
                 browser,
                 context: borrowed_context,
@@ -1667,15 +1693,18 @@ impl Seat {
 
     fn of(
         pool: &Pool,
-        ((placement, window, mode), egress, emulation): (
-            (BrowserPlacement, Window, LaunchMode),
-            SessionEgress,
-            SessionEmulation,
-        ),
+        spec: SeatSpec,
         borrowed: Option<BorrowedSeat>,
         carried: Carried,
         tasks: TaskStarter,
     ) -> Self {
+        let SeatSpec {
+            placement,
+            window,
+            mode,
+            egress,
+            emulation,
+        } = spec;
         let number = pool.allocate_seat();
         let origins = Origins::default();
         origins.seed(carried.origins());

@@ -114,15 +114,29 @@ pub(super) async fn scroll(
     Ok(())
 }
 
-/// Presses and holds `target` for `hold`, using human-like approach and
-/// correlated Ornstein–Uhlenbeck micro-tremors when `input` is present,
-/// releasing at the final tremor coordinate without snap-back.
+/// Target geometry and hold duration for [`press_and_hold`].
+#[derive(Clone, Copy)]
+pub(super) struct HoldTarget {
+    pub(super) target: Point,
+    pub(super) viewport: Viewport,
+    pub(super) hold: Duration,
+}
+
+/// Presses and holds `hold_target.target` for `hold_target.hold`, using
+/// human-like approach and correlated Ornstein–Uhlenbeck micro-tremors when
+/// `input` is present, releasing at the final tremor coordinate without
+/// snap-back.
 pub(super) async fn press_and_hold(
     turn: &mut Turn,
     input: Option<&PageHumanInput>,
-    (target, viewport, hold): (Point, Viewport, Duration),
+    hold_target: HoldTarget,
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<(), CallError> {
+    let HoldTarget {
+        target,
+        viewport,
+        hold,
+    } = hold_target;
     let remaining = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_HOLD_CAP);

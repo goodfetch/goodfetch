@@ -531,3 +531,63 @@ async def test_cancel_while_waiting_on_stream_write_lock_wakes_queued_follower()
         assert channel._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
     finally:
         await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_interrupted_while_waiting_on_write_lock_never_calls_sent() -> None:
+    """Interrupted while waiting on `_write_lock`, it never writes or tells `sent`."""
+    engine = _BlockingWriteEngine()
+    channel = Channel(engine, _Owner(), {})
+    channel.cap_calls_in_flight(2)
+    interruption = Interruption()
+    told: list[int] = []
+    errors: list[CallCancelledError] = []
+    answers: dict[str, object] = {}
+
+    async def call_a() -> None:
+        answers["a"] = await channel.call("call.a", {})
+
+    async def stream_b() -> None:
+        interruption.govern()
+        try:
+            await channel.stream("stream.b", {}, lambda _m, _p: None, sent=told.append)
+        except CallCancelledError as err:
+            errors.append(err)
+
+    async def call_c() -> None:
+        answers["c"] = await channel.call("call.c", {})
+
+    try:
+        with anyio.fail_after(2.0):
+            async with anyio.create_task_group() as calls:
+                calls.start_soon(call_a)
+                await engine.wait_write_started()
+
+                calls.start_soon(stream_b)
+                await anyio.wait_all_tasks_blocked()
+
+                calls.start_soon(call_c)
+                await anyio.wait_all_tasks_blocked()
+
+                interruption.interrupt()
+                engine.release_write()
+                while len(engine.writes_started) < 2:
+                    await anyio.lowlevel.checkpoint()
+
+                written = [
+                    cast("Mapping[str, object]", json.loads(raw.decode()))
+                    for raw in engine.writes_started
+                ]
+                assert [msg.get("method") for msg in written] == ["call.a", "call.c"]
+                for msg in written:
+                    await engine.reply(msg["id"], msg["method"])
+
+        assert told == []
+        assert len(errors) == 1
+        assert errors[0].code == "call_cancelled"
+        assert errors[0].operation == "stream.b"
+        assert errors[0].details == {"by": "client"}
+        assert answers == {"a": "call.a", "c": "call.c"}
+        assert channel._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await engine.aclose()

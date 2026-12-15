@@ -34,6 +34,7 @@ from goodfetch_collie import (
 )
 from goodfetch_collie.testing import async_connect_over, connect_over
 from goodfetch_collie_client._relink import Reconnect
+from goodfetch_collie_client._rpc import Channel
 from goodfetch_collie_client.connection import ClientConnection
 from goodfetch_collie_client.generated.connection import (
     DEFAULT_MAX_LISTENER_QUEUE,
@@ -357,11 +358,13 @@ async def test_starts_300_calls_at_once_and_gets_every_answer_sent_in_order() ->
 
 
 @pytest.mark.covers("error:deadline_exceeded")
-@pytest.mark.anyio
-async def test_fails_a_raw_call_that_waits_past_its_timeout_for_a_place() -> None:
+@three_ways
+async def test_fails_a_raw_call_that_waits_past_its_timeout_for_a_place(
+    way: Way,
+) -> None:
     """`deadline_exceeded`, waited for `calls_in_flight`; the call is never sent."""
     engine = HandPlayedEngine(1)
-    collie = await async_connect_over(engine)
+    collie = await _open_way(way, engine)
     errors: list[GoodfetchError] = []
 
     async with anyio.create_task_group() as calls:
@@ -379,25 +382,23 @@ async def test_fails_a_raw_call_that_waits_past_its_timeout_for_a_place() -> Non
     assert error.code == "deadline_exceeded"
     assert error.operation == "run.list"
     assert error.limit is not None
-    assert error.limit.model_dump(mode="json", exclude_none=True) == {
-        "key": "timeout",
-        "value": 5,
-        "layer": "run",
-        "origin": "argument",
-    }
+    assert error.limit.key == "timeout"
+    assert error.limit.value == 5
+    assert error.limit.layer == "run"
+    assert error.limit.origin == "argument"
     assert error.details is not None
     assert error.details["waited_for"] == "calls_in_flight"
     assert engine.methods() == ["run.list"]
 
 
 @pytest.mark.covers("error:deadline_exceeded", "setting:timeout.navigation")
-@pytest.mark.anyio
-async def test_fails_a_page_call_that_waits_past_its_timeout_naming_its_setting() -> (
-    None
-):
+@three_ways
+async def test_fails_a_page_call_that_waits_past_its_timeout_naming_its_setting(
+    way: Way,
+) -> None:
     """A page's `goto` names `timeout.navigation`, the setting its `timeout` sets."""
     engine = HandPlayedEngine(1)
-    collie = await async_connect_over(engine)
+    collie = await _open_way(way, engine)
     started = {
         "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
         "lifecycle": "running",
@@ -426,6 +427,7 @@ async def test_fails_a_page_call_that_waits_past_its_timeout_naming_its_setting(
     assert error.details is not None
     assert error.details["waited_for"] == "calls_in_flight"
     assert engine.methods() == ["run.start", "run.new_page", "run.list"]
+    await answering(engine, 3, {}, collie.close)
 
 
 @pytest.mark.anyio
@@ -446,28 +448,54 @@ async def test_drops_a_queued_call_cancelled_with_its_task_never_sending_it() ->
     assert engine.notified == []
 
 
-@pytest.mark.anyio
-async def test_sends_a_queued_raw_call_whose_timeout_the_engine_refuses() -> None:
+@three_ways
+async def test_sends_a_queued_raw_call_whose_timeout_the_engine_refuses(
+    way: Way,
+) -> None:
     """A `timeout` of 0 bounds no wait: the call is sent in its turn, as given."""
     engine = HandPlayedEngine(1)
-    collie = await async_connect_over(engine)
+    collie = await _open_way(way, engine)
+    channel = _channel_of(collie)
     answers: list[JSONValue] = []
 
-    async def refused_by_the_engine() -> None:
+    async def refused_timedelta() -> None:
         answers.append(await collie.call("run.list", {}, timeout=timedelta(0)))
+
+    async def refused_raw_int() -> None:
+        answers.append(await collie.call("run.list", {"timeout": 0}))
 
     async with anyio.create_task_group() as calls:
         calls.start_soon(collie.call, "run.list", _NO_PARAMS)
         await engine.until(lambda: len(engine.calls) == 1)
-        calls.start_soon(refused_by_the_engine)
-        await anyio.wait_all_tasks_blocked()
+        calls.start_soon(refused_timedelta)
+        await until(
+            lambda: len(channel._queued) == 1,  # pyright: ignore[reportPrivateUsage]
+            "timedelta(0) queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
         engine.answer(0, {"runs": []})
         await engine.answer_once_sent(1, {"runs": []})
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 3)
+        calls.start_soon(refused_raw_int)
+        await until(
+            lambda: len(channel._queued) == 1,  # pyright: ignore[reportPrivateUsage]
+            "raw timeout=0 queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
+        engine.answer(2, {"runs": []})
+        await engine.answer_once_sent(3, {"runs": []})
     await collie.close()
 
-    sent = cast("Mapping[str, object]", engine.calls[1]["params"])
-    assert sent["timeout"] == 0
-    assert answers == [{"runs": []}]
+    sent_td = cast("Mapping[str, object]", engine.calls[1]["params"])
+    sent_int = cast("Mapping[str, object]", engine.calls[3]["params"])
+    assert sent_td["timeout"] == 0
+    assert sent_int["timeout"] == 0
+    assert answers == [{"runs": []}, {"runs": []}]
 
 
 @pytest.mark.anyio
@@ -647,6 +675,11 @@ def _jump_ms(ms: float) -> None:
     clock.jump(ms / 1000)
 
 
+def _channel_of(collie: AsyncCollie) -> Channel:
+    """The underlying RPC channel, on both async `AsyncCollie` and sync proxy."""
+    return collie._connection._channel  # pyright: ignore[reportPrivateUsage]
+
+
 async def _open_way(
     way: Way,
     engine: HandPlayedEngine,
@@ -679,6 +712,7 @@ async def test_out_of_order_replies_and_uncapped_greeting_with_control_traffic(
     """Out-of-order replies free FIFO queued calls; uncapped peer queues none."""
     capped = HandPlayedEngine(2)
     collie = await _open_way(way, capped)
+    channel = _channel_of(collie)
     answers: dict[str, JSONValue] = {}
 
     async def send(label: str, method: str) -> None:
@@ -690,8 +724,19 @@ async def test_out_of_order_replies_and_uncapped_greeting_with_control_traffic(
         calls.start_soon(send, "b", "config.explain")
         await capped.until(lambda: len(capped.calls) == 2)
         calls.start_soon(send, "c", "run.list")
+        await until(
+            lambda: len(channel._queued) == 1,  # pyright: ignore[reportPrivateUsage]
+            "c queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
         calls.start_soon(send, "d", "config.explain")
-        await anyio.sleep(0.01)
+        await until(
+            lambda: len(channel._queued) == 2,  # pyright: ignore[reportPrivateUsage]
+            "d queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
         assert len(capped.calls) == 2
         # Answer out of order (second call before first); queued calls still drain FIFO.
         capped.answer(1, {"second": True})
@@ -763,12 +808,10 @@ async def test_fails_queued_typed_call_at_hello_timeout_preserving_layer_and_ori
     assert expired.code == "deadline_exceeded"
     assert expired.operation == "page.goto"
     assert expired.limit is not None
-    assert expired.limit.model_dump(mode="json", exclude_none=True) == {
-        "key": "timeout.navigation",
-        "value": 60,
-        "layer": "run",
-        "origin": "environment",
-    }
+    assert expired.limit.key == "timeout.navigation"
+    assert expired.limit.value == 60
+    assert expired.limit.layer == "run"
+    assert expired.limit.origin == "environment"
     assert expired.details is not None
     assert expired.details["waited_for"] == "calls_in_flight"
     assert engine.methods() == ["run.start", "run.new_page", "run.list"]
@@ -827,6 +870,7 @@ async def test_subtracts_queued_wait_from_explicit_timeout_with_1_ms_floor() -> 
 
     params_600 = cast("Mapping[str, object]", engine.calls[1]["params"])
     assert params_600["timeout"] == 600
+    assert _channel_of(collie)._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
 
     async with anyio.create_task_group() as calls:
         calls.start_soon(collie.call, "run.list", _NO_PARAMS)
@@ -846,13 +890,14 @@ async def test_subtracts_queued_wait_from_explicit_timeout_with_1_ms_floor() -> 
 
     params_floor = cast("Mapping[str, object]", engine.calls[3]["params"])
     assert params_floor["timeout"] == 1
+    assert _channel_of(collie)._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.covers("error:deadline_exceeded")
 @pytest.mark.anyio
 @_trio_mock_clock()
 async def test_dispatch_time_expiry_prevents_stale_send_on_late_timer() -> None:
-    """When clock passes deadline before timer fires, drain expires unsent."""
+    """At exact 0 ms and past deadline before timer fires, drain expires unsent."""
     engine = HandPlayedEngine(1)
     collie = await async_connect_over(engine)
     errors: list[GoodfetchError] = []
@@ -868,6 +913,7 @@ async def test_dispatch_time_expiry_prevents_stale_send_on_late_timer() -> None:
     async def survivor_call() -> None:
         survivor_answers.append(await collie.call("run.list", {}))
 
+    # 1. Exact 0 ms boundary (`_jump_ms(500)`): expires unsent, survivor dispatches.
     async with anyio.create_task_group() as calls:
         calls.start_soon(collie.call, "run.list", _NO_PARAMS)
         await engine.until(lambda: len(engine.calls) == 1)
@@ -875,20 +921,32 @@ async def test_dispatch_time_expiry_prevents_stale_send_on_late_timer() -> None:
         await anyio.wait_all_tasks_blocked()
         calls.start_soon(survivor_call)
         await anyio.wait_all_tasks_blocked()
-        # Deliver call A's reply in the same tick after jumping past 500 ms so
-        # drain runs before the queued task's timer callback cancels it.
-        _jump_ms(550)
+        _jump_ms(500)
         engine.answer(0, {"runs": []})
         await engine.answer_once_sent(1, {"runs": []})
+
+    # 2. Past boundary (`_jump_ms(550)`): drain runs before timer callback cancels it.
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 3)
+        calls.start_soon(expired_call)
+        await anyio.wait_all_tasks_blocked()
+        calls.start_soon(survivor_call)
+        await anyio.wait_all_tasks_blocked()
+        _jump_ms(550)
+        engine.answer(2, {"runs": []})
+        await engine.answer_once_sent(3, {"runs": []})
     await collie.close()
 
-    [error] = errors
-    assert error.code == "deadline_exceeded"
-    assert error.operation == "config.explain"
-    assert error.details is not None
-    assert error.details["waited_for"] == "calls_in_flight"
-    assert engine.methods() == ["run.list", "run.list"]
-    assert survivor_answers == [{"runs": []}]
+    assert len(errors) == 2
+    for error in errors:
+        assert error.code == "deadline_exceeded"
+        assert error.operation == "config.explain"
+        assert error.details is not None
+        assert error.details["waited_for"] == "calls_in_flight"
+    assert engine.methods() == ["run.list", "run.list", "run.list", "run.list"]
+    assert survivor_answers == [{"runs": []}, {"runs": []}]
+    assert _channel_of(collie)._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.anyio

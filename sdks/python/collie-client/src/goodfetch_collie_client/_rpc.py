@@ -734,6 +734,21 @@ class Channel:
                                 and message_id not in self._queued
                             ):
                                 self._in_flight.discard(message_id)
+                            if (
+                                waiter.interrupted
+                                and waiter.outcome is None
+                                and message_id not in self._queued
+                            ):
+                                self._waiting.pop(message_id, None)
+                                waiter.settle(
+                                    _Raised(
+                                        CallCancelledError(
+                                            "the call was interrupted before it was"
+                                            " sent",
+                                            details={"by": "client"},
+                                        )
+                                    )
+                                )
                         else:
                             await self._send_request_locked(message_id, waiter, request)
                         await self._drain_locked()

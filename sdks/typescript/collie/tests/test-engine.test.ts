@@ -8,9 +8,10 @@
 // With a Daemon running in the caller's home, the code under test runs
 // unchanged on the Daemon's connection and on the test engine's, which
 // reaches its own Attached engine. The kit's sample test, under
-// `fixtures/kit-sample/`, runs under Vitest and `node:test` with no plugin of
-// Goodfetch's (issue 3399). Rust's `tests/it/sdk/test_engine.rs` and
-// Python's `test_test_engine.py` are its twins.
+// `fixtures/kit-sample/`, runs under Vitest, Jest and `node:test` with no
+// plugin of Goodfetch's (issues 3399 and 3560). Rust's
+// `tests/it/sdk/test_engine.rs` and Python's `test_test_engine.py` are its
+// twins.
 import { readFile, lstat, readdir, stat } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -212,6 +213,31 @@ describe("a test engine", () => {
           "--config",
           join(KIT_SAMPLE, "vitest.config.ts"),
           "--reporter=json",
+          `--outputFile=${report}`,
+        ]);
+
+        // The received output shows in the diff when the run failed.
+        expect({ ...ran, report: JSON.parse(await readFile(report, "utf8")) }).toMatchObject({
+          exit: { code: 0, signal: null },
+          report: { numTotalTests: 1, numPassedTests: 1 },
+        });
+      },
+    );
+
+    test(
+      "passes under Jest with no plugin of Goodfetch's",
+      { tags: ["attached", "story:11-156", "story:11-171"] },
+      async ({ env, testEnv, processes }) => {
+        const report = join(testEnv.folder, "jest.json");
+
+        // Jest runs ES modules only with Node's VM modules.
+        const ran = await runSample(processes, env, [
+          "--experimental-vm-modules",
+          runner("jest", "bin/jest.js"),
+          "--config",
+          join(KIT_SAMPLE, "jest.config.mjs"),
+          "--ci",
+          "--json",
           `--outputFile=${report}`,
         ]);
 

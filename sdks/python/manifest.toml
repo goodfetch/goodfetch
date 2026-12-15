@@ -973,7 +973,7 @@ entries = [
   "route.fulfill",
   "session.route",
 ]
-reason = "Routes, dialogs and init scripts take a handler or script the program registers, which the generators do not write; issues 1297 and 2266 add their members."
+reason = "Routes, dialogs and init scripts take a handler or script the program registers, which the generators do not write; issue 1297 adds their members."
 
 [[unreached]]
 entries = ["download.save_as"]
@@ -1093,7 +1093,7 @@ reason = "No member reads a Run's Datasets yet."
 
 [[unreached]]
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
-reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
+reason = "The engine operation is built; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
 
 [[unreached]]
 entries = ["plugin.search", "plugin.list"]

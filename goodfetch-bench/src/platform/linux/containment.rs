@@ -1,0 +1,1012 @@
+//! Contain a Linux workload from launch through its final sample and reap.
+//!
+//! Size: placement, accounting and cleanup must follow the same process
+//! tree when a persistent cgroup, systemd scope or process group is used.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::parse::{
+    CgroupCpuStat, ProcPidCpuTicks, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
+    parse_proc_pid_stat_cpu_ticks, parse_psi_some_metrics, parse_smaps_rollup,
+};
+use super::proc_metrics::{accounting_ticks_per_second, is_zombie};
+use super::psi::{
+    BASELINE_ADVANCE_MIN_INTERVAL, MidBlockPsiStateLock, record_sut_scope_completion,
+    refresh_sliding_psi_snapshot,
+};
+use super::{
+    ConmonContainerTracker, LinuxSmapsAggregate, collect_proc_children_in_root,
+    compute_cgroup_working_set_bytes, parse_cgroup_memory_stat_inactive_file,
+};
+use crate::platform::accumulate_ram_gb_seconds;
+use crate::platform::unix::{
+    is_pid_alive, isolate_process_group, send_sigkill, send_sigkill_pgroup, workload_pid,
+};
+use crate::types::{
+    CommandSpec, CpuUsage, HostError, MemorySample, Metric, MissingReason, OptionalCapabilityState,
+    ProcessTreeUsage, RunTermination, WorkloadRun,
+};
+
+#[derive(Default)]
+struct SampleAccumulator {
+    cpu_stat: CgroupCpuStat,
+    saw_cgroup_cpu: bool,
+    per_pid_cpu: BTreeMap<u32, ProcPidCpuTicks>,
+    root_pid: u32,
+    has_cgroup: bool,
+    peak_memory_bytes: Option<u64>,
+    cgroup_peak_bytes: Option<u64>,
+    cgroup_working_set_bytes: Option<u64>,
+    ram_gb_seconds: f64,
+    memory_samples: u64,
+    peak_pss_bytes: Option<u64>,
+    peak_uss_bytes: Option<u64>,
+    peak_anon_bytes: Option<u64>,
+    smaps_denied: bool,
+    smaps_partial_reason: Option<String>,
+    max_processes: u32,
+    max_cgroup_cpu_psi_total: u64,
+    max_cgroup_io_psi_total: u64,
+    conmon_containers: ConmonContainerTracker,
+}
+
+impl SampleAccumulator {
+    fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
+        let cpu = if self.saw_cgroup_cpu && self.cpu_stat.usage_usec > 0 {
+            Metric::Measured(self.cpu_stat.to_cpu_usage())
+        } else if !self.per_pid_cpu.is_empty() {
+            Metric::Measured(fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid))
+        } else if self.saw_cgroup_cpu {
+            Metric::Measured(self.cpu_stat.to_cpu_usage())
+        } else {
+            Metric::Missing(MissingReason::ProcessExitedBeforeSample {})
+        };
+
+        let wrap_smaps = |val: Option<u64>| match (val, &self.smaps_partial_reason) {
+            (Some(v), Some(reason)) => Metric::Partial {
+                value: v,
+                reason: reason.clone(),
+            },
+            (Some(v), None) => Metric::Measured(v),
+            (None, _) if self.smaps_denied => Metric::Denied,
+            (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
+        };
+
+        let cgroup_metric = |val: Option<u64>| {
+            if self.has_cgroup {
+                val.map_or(
+                    Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
+                    Metric::Measured,
+                )
+            } else {
+                Metric::Unsupported
+            }
+        };
+
+        let memory_sample = MemorySample {
+            sum_pss_bytes: wrap_smaps(self.peak_pss_bytes),
+            sum_uss_bytes: wrap_smaps(self.peak_uss_bytes),
+            rss_anon_bytes: wrap_smaps(self.peak_anon_bytes),
+            cgroup_working_set_bytes: cgroup_metric(self.cgroup_working_set_bytes),
+            cgroup_peak_bytes: cgroup_metric(self.cgroup_peak_bytes),
+            phys_footprint_bytes: Metric::Unsupported,
+            private_working_set_bytes: Metric::Unsupported,
+            max_rss_bytes: Metric::NotApplicable,
+            idle_memory_bytes: Metric::NotApplicable,
+        };
+
+        let peak_memory_bytes = self.peak_memory_bytes.map_or(
+            if self.smaps_denied && !self.has_cgroup {
+                Metric::Denied
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected {})
+            },
+            Metric::Measured,
+        );
+
+        let ram_gb_seconds = if self.memory_samples > 0 {
+            Metric::Measured(self.ram_gb_seconds)
+        } else if self.smaps_denied && !self.has_cgroup {
+            Metric::Denied
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected {})
+        };
+
+        ProcessTreeUsage {
+            cpu,
+            peak_memory_bytes,
+            ram_gb_seconds,
+            memory_samples: self.memory_samples,
+            memory_sample,
+            processes_observed: self.max_processes.max(1),
+            wall_seconds,
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "clock tick counts convert cleanly to CPU seconds as f64"
+)]
+fn fallback_proc_cpu_usage(per_pid: &BTreeMap<u32, ProcPidCpuTicks>, root_pid: u32) -> CpuUsage {
+    let ticks_per_sec = accounting_ticks_per_second();
+    let sum_user: u64 = per_pid.values().map(|t| t.utime).sum();
+    let sum_sys: u64 = per_pid.values().map(|t| t.stime).sum();
+    let (root_user, root_sys) = per_pid.get(&root_pid).map_or((0, 0), |r| {
+        (
+            r.utime.saturating_add(r.cutime),
+            r.stime.saturating_add(r.cstime),
+        )
+    });
+    CpuUsage {
+        user_seconds: sum_user.max(root_user) as f64 / ticks_per_sec,
+        system_seconds: sum_sys.max(root_sys) as f64 / ticks_per_sec,
+    }
+}
+
+/// Guard guaranteeing atomic termination of the entire process tree and
+/// cgroup scope on timeout, cancellation, error, or panic drop.
+struct ScopeGuard {
+    child: Child,
+    cgroup_dir: Option<PathBuf>,
+    /// Direct persistent leaf cgroup v2 directory created by this runner (removed on drop).
+    owned_cgroup_dir: Option<PathBuf>,
+    use_systemd_scope: bool,
+    unit_name: String,
+    seen_pids: BTreeSet<u32>,
+    reaped: bool,
+}
+
+impl ScopeGuard {
+    fn send_kill_signals(&mut self) {
+        if let Some(cg) = &self.cgroup_dir {
+            let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+            for pid in read_cgroup_pids(cg) {
+                self.seen_pids.insert(pid);
+                send_sigkill(pid);
+            }
+        }
+        send_sigkill_pgroup(self.child.id());
+        let _ = self.child.kill();
+        for &pid in &self.seen_pids {
+            send_sigkill(pid);
+        }
+    }
+
+    fn terminate_tree(&mut self) -> u32 {
+        self.send_kill_signals();
+        if !self.reaped {
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        let settle_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let alive = self.count_surviving_pids();
+            if alive == 0 || Instant::now() >= settle_deadline {
+                return alive;
+            }
+            if let Some(cg) = &self.cgroup_dir {
+                let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+            }
+            for &pid in &self.seen_pids {
+                send_sigkill(pid);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn count_surviving_pids(&self) -> u32 {
+        let mut survivors = BTreeSet::new();
+        if let Some(cg) = &self.cgroup_dir {
+            for pid in read_cgroup_pids(cg) {
+                if is_pid_alive_not_zombie(pid) {
+                    survivors.insert(pid);
+                }
+            }
+        }
+        for &pid in &self.seen_pids {
+            if is_pid_alive_not_zombie(pid) {
+                survivors.insert(pid);
+            }
+        }
+        u32::try_from(survivors.len()).unwrap_or(u32::MAX)
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.terminate_tree();
+        }
+        if let Some(dir) = self.owned_cgroup_dir.take() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "blocking process-exit wait without reaping requires libc::waitid(P_PID, WEXITED | WNOWAIT) (STYLE.md)"
+)]
+fn wait_for_child_blocking(root_pid: u32) -> Result<Instant, std::io::Error> {
+    let id = libc::id_t::from(root_pid);
+    loop {
+        // SAFETY: zeroed `siginfo_t` is valid for `waitid` output.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `WNOWAIT` blocks until `root_pid` exits without reaping it so
+        // the parent reads final cgroup/proc counters before calling `child.wait()`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(Instant::now());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+struct ContainedLaunch {
+    child: Child,
+    cgroup_dir: Option<PathBuf>,
+    owned_cgroup_dir: Option<PathBuf>,
+    use_systemd_scope: bool,
+}
+
+fn launch_contained_child(
+    spec: &CommandSpec,
+    leaf_name: &str,
+    unit_name: &str,
+) -> Result<ContainedLaunch, HostError> {
+    if let Some((dir, procs_file)) = try_create_persistent_cgroup(spec, leaf_name) {
+        return match spawn_in_persistent_cgroup(spec, procs_file) {
+            Ok(child) => Ok(ContainedLaunch {
+                child,
+                cgroup_dir: Some(dir.clone()),
+                owned_cgroup_dir: Some(dir),
+                use_systemd_scope: false,
+            }),
+            Err(err) => {
+                let _ = std::fs::remove_dir(&dir);
+                Err(err)
+            }
+        };
+    }
+    let use_systemd_scope = matches!(probe_cgroup_v2(), OptionalCapabilityState::Available { .. });
+    if !use_systemd_scope && !spec.pinned_cores.is_empty() {
+        return Err(HostError::UnsupportedOnOs {
+            capability: "core pinning (AllowedCPUs)".to_owned(),
+            os: "linux".to_owned(),
+            detail: "rootless cgroup v2 scope is unavailable, so hard core pinning cannot be enforced; enable user cgroup v2 delegation or run without pinned cores".to_owned(),
+        });
+    }
+    let child = if use_systemd_scope {
+        spawn_in_systemd_scope(spec, unit_name)?
+    } else {
+        spawn_in_process_group(spec)?
+    };
+    Ok(ContainedLaunch {
+        child,
+        cgroup_dir: None,
+        owned_cgroup_dir: None,
+        use_systemd_scope,
+    })
+}
+
+pub(super) fn run_in_rootless_cgroup(
+    spec: &CommandSpec,
+    psi_state: &MidBlockPsiStateLock,
+) -> Result<WorkloadRun, HostError> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let leaf_name = format!("goodfetch-bench-{}-{stamp}", std::process::id());
+    let unit_name = format!("{leaf_name}.scope");
+    let launch = launch_contained_child(spec, &leaf_name, &unit_name)?;
+
+    let started = Instant::now();
+    let root_pid = launch.child.id();
+    let mut guard = ScopeGuard {
+        child: launch.child,
+        cgroup_dir: launch.cgroup_dir,
+        owned_cgroup_dir: launch.owned_cgroup_dir,
+        use_systemd_scope: launch.use_systemd_scope,
+        unit_name,
+        seen_pids: BTreeSet::from([root_pid]),
+        reaped: false,
+    };
+
+    let deadline = started + spec.timeout;
+    let sample_interval = spec
+        .sample_interval
+        .clamp(Duration::from_millis(5), Duration::from_millis(250));
+    let mut last_tick = started;
+    let mut last_psi_refresh = started;
+    let mut acc = SampleAccumulator {
+        root_pid,
+        has_cgroup: guard.cgroup_dir.is_some(),
+        ..SampleAccumulator::default()
+    };
+
+    // Decouple wall-clock exit detection (blocking `waitid(WNOWAIT)` on a
+    // dedicated waiter thread) from the periodic memory-sampler loop so
+    // sub-25ms workloads are never quantized to `sample_interval` (#4697).
+    let (wait_tx, wait_rx) = mpsc::sync_channel::<Result<Instant, std::io::Error>>(1);
+    let mut wait_result: Option<Result<Instant, std::io::Error>> = None;
+    let mut timed_out = false;
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = wait_tx.send(wait_for_child_blocking(root_pid));
+        });
+
+        loop {
+            if guard.use_systemd_scope && guard.cgroup_dir.is_none() {
+                guard.cgroup_dir = discover_scope_cgroup(root_pid, &guard.unit_name);
+            }
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
+            last_tick = now;
+            sample_linux_tree(&mut guard, dt, &mut acc);
+            if now.saturating_duration_since(last_psi_refresh) >= BASELINE_ADVANCE_MIN_INTERVAL {
+                last_psi_refresh = now;
+                acc.conmon_containers.flush_exited(|dir, cpu, io| {
+                    record_sut_scope_completion(
+                        psi_state,
+                        Some(dir),
+                        guard.use_systemd_scope,
+                        cpu,
+                        io,
+                    );
+                });
+                refresh_sliding_psi_snapshot(psi_state);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                guard.send_kill_signals();
+                break;
+            }
+            let sleep_for = sample_interval.min(deadline.saturating_duration_since(now));
+            match wait_rx.recv_timeout(sleep_for) {
+                Ok(res) => {
+                    wait_result = Some(res);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    finalize_linux_run(
+        &mut guard,
+        &mut acc,
+        started,
+        timed_out,
+        wait_result,
+        psi_state,
+    )
+}
+
+fn finalize_linux_run(
+    guard: &mut ScopeGuard,
+    acc: &mut SampleAccumulator,
+    started: Instant,
+    timed_out: bool,
+    wait_result: Option<Result<Instant, std::io::Error>>,
+    psi_state: &MidBlockPsiStateLock,
+) -> Result<WorkloadRun, HostError> {
+    if guard.use_systemd_scope && guard.cgroup_dir.is_none() {
+        // Retry scope discovery right before reaping (`waitid(WNOWAIT)` keeps
+        // `/proc/<root_pid>/cgroup` readable even for fast `<25ms` runs).
+        guard.cgroup_dir = discover_scope_cgroup(acc.root_pid, &guard.unit_name);
+    }
+
+    if timed_out {
+        let surviving_children = guard.terminate_tree();
+        read_final_cgroup_counters(guard, acc);
+        let wall_seconds = started.elapsed().as_secs_f64();
+        record_sut_scope_completion(
+            psi_state,
+            guard.cgroup_dir.as_deref(),
+            guard.use_systemd_scope,
+            acc.max_cgroup_cpu_psi_total,
+            acc.max_cgroup_io_psi_total,
+        );
+        acc.conmon_containers.drain_all(|dir, cpu, io| {
+            record_sut_scope_completion(psi_state, Some(dir), guard.use_systemd_scope, cpu, io);
+        });
+        return Ok(WorkloadRun {
+            termination: RunTermination::TimedOut,
+            usage: std::mem::take(acc).into_usage(wall_seconds),
+            surviving_children,
+        });
+    }
+
+    let finished_at = match wait_result {
+        Some(Ok(ts)) => ts,
+        Some(Err(source)) => {
+            return Err(HostError::Io {
+                context: "waiting for workload exit status via waitid".to_owned(),
+                source,
+            });
+        }
+        None => Instant::now(),
+    };
+
+    let root_pid = acc.root_pid;
+    if let Ok(raw) = std::fs::read_to_string(format!("/proc/{root_pid}/stat"))
+        && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+    {
+        acc.per_pid_cpu
+            .entry(root_pid)
+            .and_modify(|prev| {
+                prev.utime = prev.utime.max(ticks.utime);
+                prev.stime = prev.stime.max(ticks.stime);
+                prev.cutime = prev.cutime.max(ticks.cutime);
+                prev.cstime = prev.cstime.max(ticks.cstime);
+            })
+            .or_insert(ticks);
+    }
+    read_final_cgroup_counters(guard, acc);
+
+    let status = guard.child.wait().map_err(|source| HostError::Io {
+        context: "reaping exited workload child".to_owned(),
+        source,
+    })?;
+    guard.reaped = true;
+    read_final_cgroup_counters(guard, acc);
+
+    let surviving_children = if guard.count_surviving_pids() > 0 {
+        guard.terminate_tree()
+    } else {
+        0
+    };
+    let wall_seconds = finished_at.saturating_duration_since(started).as_secs_f64();
+    record_sut_scope_completion(
+        psi_state,
+        guard.cgroup_dir.as_deref(),
+        guard.use_systemd_scope,
+        acc.max_cgroup_cpu_psi_total,
+        acc.max_cgroup_io_psi_total,
+    );
+    acc.conmon_containers.drain_all(|dir, cpu, io| {
+        record_sut_scope_completion(psi_state, Some(dir), guard.use_systemd_scope, cpu, io);
+    });
+    Ok(WorkloadRun {
+        termination: RunTermination::Exited {
+            code: status.code(),
+        },
+        usage: std::mem::take(acc).into_usage(wall_seconds),
+        surviving_children,
+    })
+}
+
+fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
+    if let Some(cg) = &guard.cgroup_dir {
+        acc.has_cgroup = true;
+        if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.stat")) {
+            let parsed = parse_cpu_stat(&raw);
+            acc.saw_cgroup_cpu = true;
+            if parsed.usage_usec >= acc.cpu_stat.usage_usec {
+                acc.cpu_stat = parsed;
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(cg.join("memory.peak"))
+            && let Ok(peak) = raw.trim().parse::<u64>()
+        {
+            acc.cgroup_peak_bytes = Some(acc.cgroup_peak_bytes.map_or(peak, |p| p.max(peak)));
+            acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(peak, |p| p.max(peak)));
+        }
+        if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.pressure"))
+            && let Some(m) = parse_psi_some_metrics(&raw)
+        {
+            acc.max_cgroup_cpu_psi_total = acc.max_cgroup_cpu_psi_total.max(m.total_usec);
+        }
+        if let Ok(raw) = std::fs::read_to_string(cg.join("io.pressure"))
+            && let Some(m) = parse_psi_some_metrics(&raw)
+        {
+            acc.max_cgroup_io_psi_total = acc.max_cgroup_io_psi_total.max(m.total_usec);
+        }
+    }
+    acc.conmon_containers.sample_totals();
+}
+
+fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulator) {
+    let pids: Vec<u32> = if let Some(cg) = &guard.cgroup_dir {
+        acc.has_cgroup = true;
+        if let Ok(raw) = std::fs::read_to_string(cg.join("memory.current"))
+            && let Ok(current) = raw.trim().parse::<u64>()
+        {
+            acc.cgroup_working_set_bytes = Some(
+                acc.cgroup_working_set_bytes
+                    .map_or(current, |prev| prev.max(current)),
+            );
+            acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(current, |p| p.max(current)));
+            acc.ram_gb_seconds += accumulate_ram_gb_seconds(current, dt);
+            acc.memory_samples = acc.memory_samples.saturating_add(1);
+        }
+        let cg_pids = read_cgroup_pids(cg);
+        guard.seen_pids.extend(cg_pids.iter().copied());
+        acc.conmon_containers.track_pids(cg, &cg_pids);
+        read_final_cgroup_counters(guard, acc);
+        cg_pids
+    } else {
+        let tree = collect_proc_descendants(guard.child.id());
+        for &pid in &tree {
+            guard.seen_pids.insert(pid);
+        }
+        tree
+    };
+
+    let proc_count = u32::try_from(pids.len()).unwrap_or(u32::MAX);
+    acc.max_processes = acc.max_processes.max(proc_count);
+
+    for &pid in &pids {
+        if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+        {
+            acc.per_pid_cpu
+                .entry(pid)
+                .and_modify(|prev| {
+                    prev.utime = prev.utime.max(ticks.utime);
+                    prev.stime = prev.stime.max(ticks.stime);
+                    prev.cutime = prev.cutime.max(ticks.cutime);
+                    prev.cstime = prev.cstime.max(ticks.cstime);
+                })
+                .or_insert(ticks);
+        }
+    }
+
+    let mut total_pss = 0u64;
+    let mut unique_set_total = 0u64;
+    let mut total_anon = 0u64;
+    let mut saw_any = false;
+    let mut denied_in_sample = 0usize;
+    for pid in &pids {
+        match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            Ok(raw) => {
+                let sample = parse_smaps_rollup(&raw);
+                if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                    total_pss = total_pss.saturating_add(pss);
+                    saw_any = true;
+                }
+                if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                    unique_set_total = unique_set_total.saturating_add(uss);
+                }
+                if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                    total_anon = total_anon.saturating_add(anon);
+                }
+            }
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    acc.smaps_denied = true;
+                    denied_in_sample += 1;
+                }
+            }
+        }
+    }
+    if saw_any {
+        if guard.cgroup_dir.is_none() {
+            acc.peak_memory_bytes = Some(
+                acc.peak_memory_bytes
+                    .map_or(total_pss, |p| p.max(total_pss)),
+            );
+            acc.ram_gb_seconds += accumulate_ram_gb_seconds(total_pss, dt);
+            acc.memory_samples = acc.memory_samples.saturating_add(1);
+        }
+        if total_pss >= acc.peak_pss_bytes.unwrap_or(0) {
+            acc.peak_pss_bytes = Some(total_pss);
+            acc.peak_uss_bytes = Some(unique_set_total);
+            acc.peak_anon_bytes = Some(total_anon);
+            acc.smaps_partial_reason = (denied_in_sample > 0)
+                .then(|| format!("{denied_in_sample} child process(es) denied smaps_rollup read"));
+        }
+    }
+}
+
+/// Attempts to create a persistent rootless leaf cgroup v2 directory under
+/// the current process's delegated cgroup so cold trials run without
+/// `systemd-run` wrapper startup latency and counters remain readable after
+/// child exit until `ScopeGuard` drops.
+fn try_create_persistent_cgroup(spec: &CommandSpec, leaf_name: &str) -> Option<(PathBuf, File)> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = parse_cgroup_v2_path(&raw)?;
+    let parent = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+    let subtree = std::fs::read_to_string(parent.join("cgroup.subtree_control")).ok()?;
+    let has_cpu = subtree.split_whitespace().any(|c| c == "cpu");
+    let has_memory = subtree.split_whitespace().any(|c| c == "memory");
+    let has_cpuset = subtree.split_whitespace().any(|c| c == "cpuset");
+    if !has_cpu || !has_memory {
+        return None;
+    }
+    if !spec.pinned_cores.is_empty() && !has_cpuset {
+        return None;
+    }
+    let leaf = parent.join(leaf_name);
+    std::fs::create_dir(&leaf).ok()?;
+    if !spec.pinned_cores.is_empty() {
+        let cpus = format_allowed_cpus(&spec.pinned_cores);
+        if std::fs::write(leaf.join("cpuset.cpus"), cpus.as_bytes()).is_err() {
+            let _ = std::fs::remove_dir(&leaf);
+            return None;
+        }
+    }
+    if let Ok(procs_file) = OpenOptions::new()
+        .write(true)
+        .open(leaf.join("cgroup.procs"))
+    {
+        Some((leaf, procs_file))
+    } else {
+        let _ = std::fs::remove_dir(&leaf);
+        None
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "placing a child directly into a persistent leaf cgroup v2 and dedicated process group requires setpgid and write(cgroup.procs) in pre_exec (STYLE.md)"
+)]
+fn spawn_in_persistent_cgroup(spec: &CommandSpec, procs_file: File) -> Result<Child, HostError> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let procs_fd = procs_file.as_raw_fd();
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.envs(&spec.env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setpgid(0, 0)` and `write(procs_fd, "0\n", 2)` are both
+    // async-signal-safe POSIX syscalls; `procs_file` stays open across `spawn`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let self_pid = b"0\n";
+            let written = libc::write(
+                procs_fd,
+                self_pid.as_ptr().cast::<libc::c_void>(),
+                self_pid.len(),
+            );
+            if written < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|source| HostError::Io {
+        context: format!("spawning `{}` in persistent cgroup", spec.program.display()),
+        source,
+    })?;
+    drop(procs_file);
+    Ok(child)
+}
+
+fn spawn_in_systemd_scope(spec: &CommandSpec, unit_name: &str) -> Result<Child, HostError> {
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        &format!("--unit={unit_name}"),
+        "-p",
+        "MemoryAccounting=yes",
+    ]);
+    if !spec.pinned_cores.is_empty() {
+        cmd.args([
+            "-p",
+            &format!("AllowedCPUs={}", format_allowed_cpus(&spec.pinned_cores)),
+        ]);
+    }
+    cmd.arg("--").arg(&spec.program).args(&spec.args);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.envs(&spec.env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|source| HostError::Io {
+        context: format!(
+            "spawning `{}` in rootless cgroup v2 scope `{unit_name}`",
+            spec.program.display()
+        ),
+        source,
+    })
+}
+
+fn spawn_in_process_group(spec: &CommandSpec) -> Result<Child, HostError> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.envs(&spec.env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    isolate_process_group(&mut cmd);
+    cmd.spawn().map_err(|source| HostError::Io {
+        context: format!("spawning `{}`", spec.program.display()),
+        source,
+    })
+}
+
+pub(crate) fn read_cgroup_cpu_stat(cg: &Path) -> Option<CgroupCpuStat> {
+    std::fs::read_to_string(cg.join("cpu.stat"))
+        .ok()
+        .map(|raw| parse_cpu_stat(&raw))
+}
+
+pub(crate) fn read_cgroup_working_set_bytes(cg: &Path) -> Option<u64> {
+    let current = std::fs::read_to_string(cg.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let inactive_file = std::fs::read_to_string(cg.join("memory.stat"))
+        .ok()
+        .and_then(|raw| parse_cgroup_memory_stat_inactive_file(&raw));
+    Some(compute_cgroup_working_set_bytes(current, inactive_file))
+}
+
+pub(crate) fn read_cgroup_memory_peak_bytes(cg: &Path) -> Option<u64> {
+    std::fs::read_to_string(cg.join("memory.peak"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+pub(crate) fn kill_cgroup_unit(cg: &Path) {
+    let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+    for pid in read_cgroup_pids(cg) {
+        send_sigkill(pid);
+    }
+}
+
+pub(crate) fn sample_pids_smaps(pids: &[u32]) -> LinuxSmapsAggregate {
+    let mut agg = LinuxSmapsAggregate::default();
+    for &pid in pids {
+        match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            Ok(raw) => {
+                let sample = parse_smaps_rollup(&raw);
+                if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                    agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
+                    agg.saw_any = true;
+                }
+                if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                    agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
+                }
+                if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                    agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
+                }
+            }
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    agg.denied_count += 1;
+                }
+            }
+        }
+    }
+    agg
+}
+
+pub(crate) fn sample_pids_cpu_ticks(pids: &[u32]) -> BTreeMap<u32, ProcPidCpuTicks> {
+    let mut out = BTreeMap::new();
+    for &pid in pids {
+        if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+        {
+            out.insert(pid, ticks);
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "clock tick deltas convert cleanly to CPU seconds as f64"
+)]
+pub(crate) fn proc_ticks_delta_to_cpu_usage(
+    before: &BTreeMap<u32, ProcPidCpuTicks>,
+    after: &BTreeMap<u32, ProcPidCpuTicks>,
+    root_pid: u32,
+) -> CpuUsage {
+    let ticks_per_sec = accounting_ticks_per_second();
+    let mut sum_user = 0u64;
+    let mut sum_sys = 0u64;
+    for (&pid, &aft) in after {
+        let bef = before.get(&pid).copied().unwrap_or_default();
+        sum_user = sum_user.saturating_add(aft.utime.saturating_sub(bef.utime));
+        sum_sys = sum_sys.saturating_add(aft.stime.saturating_sub(bef.stime));
+    }
+    let bef_root = before.get(&root_pid).copied().unwrap_or_default();
+    let aft_root = after.get(&root_pid).copied().unwrap_or_default();
+    let root_user = aft_root
+        .utime
+        .saturating_add(aft_root.cutime)
+        .saturating_sub(bef_root.utime.saturating_add(bef_root.cutime));
+    let root_sys = aft_root
+        .stime
+        .saturating_add(aft_root.cstime)
+        .saturating_sub(bef_root.stime.saturating_add(bef_root.cstime));
+    CpuUsage {
+        user_seconds: sum_user.max(root_user) as f64 / ticks_per_sec,
+        system_seconds: sum_sys.max(root_sys) as f64 / ticks_per_sec,
+    }
+}
+
+pub(crate) fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
+    if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        && let Some(rel) = parse_cgroup_v2_path(&raw)
+        && rel.ends_with(unit_name)
+    {
+        let full = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+        if full.is_dir() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+pub(crate) fn read_cgroup_pids(cg: &Path) -> Vec<u32> {
+    std::fs::read_to_string(cg.join("cgroup.procs"))
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn collect_proc_descendants(root: u32) -> Vec<u32> {
+    collect_proc_children_in_root(Path::new("/proc"), root)
+        .into_iter()
+        .filter(|&pid| is_pid_alive_not_zombie(pid))
+        .collect()
+}
+
+pub(crate) fn is_pid_alive_not_zombie(pid: u32) -> bool {
+    is_pid_alive(pid)
+        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| is_zombie(&stat))
+}
+
+pub(super) fn probe_cgroup_v2() -> OptionalCapabilityState {
+    if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+        return OptionalCapabilityState::Unavailable {
+            reason: "cgroup v2 unified hierarchy not mounted".to_owned(),
+        };
+    }
+    match Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "-p",
+            "MemoryAccounting=yes",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => OptionalCapabilityState::Available {
+            detail: "rootless systemd-run user scope".to_owned(),
+        },
+        Ok(status) => OptionalCapabilityState::Unavailable {
+            reason: format!("systemd-run --user --scope exited {status}"),
+        },
+        Err(err) => OptionalCapabilityState::Unavailable {
+            reason: format!("systemd-run unavailable: {err}"),
+        },
+    }
+}
+
+// Pre-exec pinning rejects invalid cores. The explicitly partial
+// dev-isolated fallback applies the representable subset after spawn.
+#[derive(Clone, Copy)]
+enum Affinity {
+    Required,
+    BestEffort,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "initialize the native Linux CPU bitset after checking libc's bitset bounds (STYLE.md)"
+)]
+fn affinity_set(pinned_cores: &[u32], policy: Affinity) -> std::io::Result<libc::cpu_set_t> {
+    // SAFETY: Linux cpu_set_t is an integer bitset. All-zero bits
+    // represent a valid empty set.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+    for &core in pinned_cores {
+        let Some(idx) = usize::try_from(core).ok().filter(|&idx| idx < max_cpus) else {
+            if matches!(policy, Affinity::BestEffort) {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("core index {core} exceeds Linux CPU_SETSIZE ({max_cpus})"),
+            ));
+        };
+        // SAFETY: the initialized set is exclusively borrowed and the
+        // index is strictly below this target's CPU_SETSIZE.
+        unsafe { libc::CPU_SET(idx, &mut set) };
+    }
+    Ok(set)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Linux sched_setaffinity requires a native CPU bitset (STYLE.md)"
+)]
+fn set_affinity(pid: libc::pid_t, set: &libc::cpu_set_t) -> std::io::Result<()> {
+    // SAFETY: the initialized mask stays readable for exactly the
+    // supplied byte count. The kernel copies it during this call.
+    if unsafe { libc::sched_setaffinity(pid, std::mem::size_of_val(set), set) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_warm_child_affinity(pid: u32, pinned_cores: &[u32]) {
+    if let Some(raw_pid) = workload_pid(pid)
+        && let Ok(set) = affinity_set(pinned_cores, Affinity::BestEffort)
+    {
+        let _ = set_affinity(raw_pid, &set);
+    }
+}
+
+/// Applies hard Linux CPU affinity (`sched_setaffinity`) to `cmd` via
+/// `CommandExt::pre_exec` so the spawned child and all of its worker
+/// threads execute strictly on `pinned_cores`.
+///
+/// # Errors
+///
+/// Returns an `InvalidInput` I/O error if any core index exceeds `CPU_SETSIZE`.
+#[expect(
+    unsafe_code,
+    reason = "hard Linux CPU affinity for spawned benchmark processes requires libc::sched_setaffinity in pre_exec (STYLE.md)"
+)]
+pub fn apply_linux_core_affinity_pre_exec(
+    cmd: &mut Command,
+    pinned_cores: &[u32],
+) -> Result<(), std::io::Error> {
+    use std::os::unix::process::CommandExt as _;
+
+    if pinned_cores.is_empty() {
+        return Ok(());
+    }
+
+    let set = affinity_set(pinned_cores, Affinity::Required)?;
+    // SAFETY: the closure owns its initialized mask. Between fork and
+    // exec it only asks the kernel to pin the child itself (PID 0)
+    // and reads errno on failure.
+    unsafe { cmd.pre_exec(move || set_affinity(0, &set)) };
+    Ok(())
+}

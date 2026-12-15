@@ -26,6 +26,10 @@ use serde_json::{Value, json};
 use crate::adapter::{AdapterItem, AdapterTrialSpec};
 use crate::competitor::LifecycleKind;
 use crate::gate::QuietThresholds;
+pub use crate::platform::linux::proc_metrics::{
+    parse_linux_proc_io_bytes_read, parse_linux_proc_stat_cpu_ticks,
+    parse_linux_proc_stat_start_time,
+};
 use crate::types::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, ExecutionClass, HostProbe, PageCacheMode,
     ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
@@ -93,33 +97,6 @@ pub fn parse_rendered_site_path(target: &str) -> Option<(u64, u64)> {
     Some((size, page))
 }
 
-/// Parses field 22 (`starttime`, clock ticks since boot) from a Linux
-/// `/proc/<pid>/stat` line, safely skipping arbitrary spaces or parentheses in
-/// the process `comm` field.
-#[must_use]
-pub fn parse_linux_proc_stat_start_time(stat: &str) -> Option<u64> {
-    let rparen = stat.rfind(')')?;
-    let after_comm = stat.get(rparen + 1..)?.trim_start();
-    // Fields after `)` begin at field 3 (`state`). Field 22 (`starttime`) is
-    // index 19 (0-based) within the whitespace-separated tokens after `)`.
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
-}
-
-/// Parses fields 14+15 (`utime + stime`, process CPU clock ticks) from a Linux
-/// `/proc/<pid>/stat` line, safely skipping arbitrary spaces or parentheses in
-/// the process `comm` field.
-#[must_use]
-pub fn parse_linux_proc_stat_cpu_ticks(stat: &str) -> Option<u64> {
-    let rparen = stat.rfind(')')?;
-    let after_comm = stat.get(rparen + 1..)?.trim_start();
-    let mut iter = after_comm.split_whitespace();
-    // Fields after `)` start at field 3 (`state`), so field 14 (`utime`) is
-    // index 11 and field 15 (`stime`) is index 12.
-    let utime: u64 = iter.nth(11)?.parse().ok()?;
-    let stime: u64 = iter.next()?.parse().ok()?;
-    Some(utime.saturating_add(stime))
-}
-
 /// Reads cumulative CPU time in seconds for `pid` from Linux `/proc/<pid>/stat`,
 /// returning `None` on non-Linux hosts or if the process has already exited.
 #[must_use]
@@ -131,16 +108,8 @@ pub fn parse_linux_proc_stat_cpu_ticks(stat: &str) -> Option<u64> {
 pub fn read_process_cpu_seconds(pid: u32) -> Option<f64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let ticks = parse_linux_proc_stat_cpu_ticks(&stat)?;
-    #[expect(
-        unsafe_code,
-        reason = "converting /proc/<pid>/stat ticks to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
-    )]
-    // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if hz <= 0 {
-        return None;
-    }
-    Some(ticks as f64 / hz as f64)
+    let hz = crate::platform::linux::proc_metrics::linux_clk_tck()?;
+    Some(ticks as f64 / hz)
 }
 
 /// Reads cumulative CPU time in seconds for `pid` (Linux-only; returns `None` elsewhere).
@@ -148,27 +117,6 @@ pub fn read_process_cpu_seconds(pid: u32) -> Option<f64> {
 #[cfg(not(target_os = "linux"))]
 pub const fn read_process_cpu_seconds(_pid: u32) -> Option<f64> {
     None
-}
-
-/// Parses read bytes from a Linux `/proc/<pid>/io` snapshot, preferring the
-/// maximum of `rchar` (all VFS bytes read, including page-cached browser cache
-/// digests) and `read_bytes` (physical storage bytes read).
-#[must_use]
-pub fn parse_linux_proc_io_bytes_read(io_text: &str) -> Option<u64> {
-    let mut rchar: Option<u64> = None;
-    let mut read_bytes: Option<u64> = None;
-    for line in io_text.lines() {
-        if let Some(raw) = line.strip_prefix("rchar:") {
-            rchar = raw.trim().parse::<u64>().ok();
-        } else if let Some(raw) = line.strip_prefix("read_bytes:") {
-            read_bytes = raw.trim().parse::<u64>().ok();
-        }
-    }
-    match (rchar, read_bytes) {
-        (Some(r), Some(b)) => Some(r.max(b)),
-        (Some(v), None) | (None, Some(v)) => Some(v),
-        (None, None) => None,
-    }
 }
 
 /// Reads the live OS [`ProcessStartIdentity`] for `pid` (Linux `/proc/<pid>/stat`
@@ -1491,6 +1439,29 @@ mod tests {
     fn proc_stat_parser_handles_spaces_and_parentheses_in_comm() {
         let line = "12345 (chrome (GPU) main) S 1 12345 12345 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 8 0 987654321 123456 789";
         assert_eq!(parse_linux_proc_stat_start_time(line), Some(987_654_321));
+    }
+
+    #[rstest::rstest]
+    #[case::only_self_ticks("17 23", Some(40))]
+    #[case::excludes_waited_children("17 23 10 5 0 0 0 0 700", Some(40))]
+    #[case::saturates("18446744073709551615 1", Some(u64::MAX))]
+    #[case::missing_system_ticks("17", None)]
+    fn opening_cpu_uses_only_the_process_ticks(#[case] ticks: &str, #[case] expected: Option<u64>) {
+        let stat = format!("42 (a) (b)) S 1 1 1 0 -1 0 0 0 0 0 {ticks}");
+
+        assert_eq!(parse_linux_proc_stat_cpu_ticks(&stat), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::physical_exceeds_cached("read_bytes: 4096\nrchar: 500\n", Some(4096))]
+    #[case::malformed_physical("rchar: 500\nread_bytes: ?\n", Some(500))]
+    #[case::zero_is_measured("read_bytes: 0\n", Some(0))]
+    #[case::no_read_counter("wchar: 1\nwrite_bytes: 4096\n", None)]
+    fn opening_io_uses_the_larger_available_read_counter(
+        #[case] raw: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(parse_linux_proc_io_bytes_read(raw), expected);
     }
 
     #[test]

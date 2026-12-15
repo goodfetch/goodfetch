@@ -38,6 +38,7 @@ async function runSmoke(
   set: string,
   bin: string,
   log: string,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): Promise<number | null> {
   const run = processes.spawn(
     process.execPath,
@@ -48,6 +49,7 @@ async function runSmoke(
         GOODFETCH_CASE_LOG: log,
         GOODFETCH_RUNTIME_SET: set,
         PATH: `${bin}${delimiter}${process.env["PATH"] ?? ""}`,
+        ...extraEnv,
       },
       cwd: FIXTURE,
     },
@@ -122,6 +124,47 @@ describe.skipIf(process.platform === "win32")(
         ].toSorted(),
       );
     });
+
+    test("runs Bun and Deno once across a multi-Node cell when secondary Node lines set GOODFETCH_SMOKE_PRIMARY_NODE=0", async ({
+      processes,
+      testEnv,
+    }) => {
+      const primaryLog = join(testEnv.folder, "primary-case-log.jsonl");
+      const secondaryLog = join(testEnv.folder, "secondary-case-log.jsonl");
+      const bin = standIns(testEnv.folder);
+
+      const primaryExit = await runSmoke(processes, "release-other", bin, primaryLog, {
+        GOODFETCH_SMOKE_PRIMARY_NODE: "1",
+      });
+      const secondaryExit = await runSmoke(processes, "release-other", bin, secondaryLog, {
+        GOODFETCH_SMOKE_PRIMARY_NODE: "0",
+      });
+
+      expect(primaryExit).toBe(1);
+      expect(secondaryExit).toBe(1);
+      const primaryEntries = entries(primaryLog);
+      const secondaryEntries = entries(secondaryLog);
+      expect(primaryEntries.some((entry) => entry.includes(" bun-1 "))).toBe(true);
+      expect(primaryEntries.some((entry) => entry.includes(" deno-2 "))).toBe(true);
+      expect(secondaryEntries).toEqual(
+        [
+          ...[
+            ["cancel-mid-run", false],
+            ["hello-refused", true],
+          ].flatMap(([id, passed]) =>
+            ["attached", "daemon"].map(
+              (mode) =>
+                `${String(id)} ${hostRuntime()} ${mode} ${checks(hostRuntime(), passed === true)}`,
+            ),
+          ),
+          `credits-released ${hostRuntime()} daemon ${remoteChecks(hostRuntime())}`,
+        ].toSorted(),
+      );
+      const nonNodeEntries = [...primaryEntries, ...secondaryEntries].filter(
+        (entry) => entry.includes(" bun-1 ") || entry.includes(" deno-2 "),
+      );
+      expect(nonNodeEntries).toHaveLength(new Set(nonNodeEntries).size);
+    });
   },
 );
 
@@ -170,6 +213,15 @@ describe("the smoke-script runner", { tags: ["hermetic"] }, () => {
     expect(smokeRuntimes({ set: "pre-merge", path: bin }).map(({ id }) => id)).toEqual([
       hostRuntime(),
     ]);
+  });
+
+  test("omits Bun and Deno when includeNonNode is false while still validating the set", () => {
+    expect(smokeRuntimes({ set: "release-linux", path: "", includeNonNode: false })).toEqual([
+      { id: hostRuntime(), command: process.execPath, args: [] },
+    ]);
+    expect(() => smokeRuntimes({ set: "ends", path: "", includeNonNode: false })).toThrow(
+      expect.objectContaining({ code: "runtime_set_unknown" }),
+    );
   });
 
   test("refuses a set whose Bun is not on PATH", () => {

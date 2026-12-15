@@ -76,7 +76,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 
 use self::limits::{Account, ProxyLimits};
 pub(crate) use self::limits::{
-    AdaptiveCeiling, ProxyPermit, TABLES, taken as take_politeness_permit,
+    AdaptiveCeiling, ProxyPermit, TABLES, taken as take_politeness_permit, whole_key_state,
 };
 pub use self::party::{Answer, Party, party};
 pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};

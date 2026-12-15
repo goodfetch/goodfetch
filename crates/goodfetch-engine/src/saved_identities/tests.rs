@@ -57,6 +57,73 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
     }
 }
 
+/// Same fixture key and owner name as the Run fixture, under the Saved
+/// identity domains. The layout-1 nonces are bytes 80..104 and 104..128.
+#[tokio::test]
+async fn stored_identity_key_and_payload_open_only_as_a_saved_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let path = home.saved_identities(&version);
+    let store = SavedIdentityStore::of(
+        path.clone(),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .save(
+            sample_identity("portal", "initial"),
+            "env:KEK".to_owned(),
+            kek("vector-kek"),
+            now,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let wrapped = data_encoding::BASE64
+        .decode(
+            b"AVBRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ5SoOBSl6W5WsRHTKsa/wbL/\
+              /4bsEIf8+qyjVyiFnj8/AN+dM5HgNYu7hPdMIskZFQ==",
+        )
+        .unwrap();
+    let payload = data_encoding::BASE64
+        .decode(
+            b"AWhpamtsbW5vcHFyc3R1dnd4eXp7fH1+f7gR+bzSYZKSI9wdlxpsQ8Am\
+              GXOfxI8Mij/U/OL5+so7yZ+3cgIZ+YLTGuXmzC9YzAqwZYgxXDWnXPii+fuU",
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let updated = conn
+        .prepare_cached(
+            "UPDATE saved_identities SET wrapped_key = ?1, sealed_payload = ?2 WHERE name = 'portal'",
+        )
+        .unwrap()
+        .execute((&wrapped, &payload))
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let (sealed, _) = store
+        .load_sealed("portal".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    let loaded = sealed.unwrap().open(&kek("vector-kek")).unwrap();
+    assert_eq!(
+        loaded.payload_plaintext.as_slice(),
+        br#"{"cookies":[{"name":"sid","value":"fixture"}]}"#
+    );
+    let run_id = goodfetch_protocol::run::RunId::parse("portal").unwrap();
+    let wrapped = crate::run_key::Wrapped::from_bytes(wrapped);
+    assert!(matches!(
+        crate::run_key::RunKey::unwrap(run_id, &wrapped, &kek("vector-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
+}
+
 #[tokio::test]
 async fn saved_identity_is_encrypted_on_disk_and_mode_0600() {
     let dir = tempfile::tempdir().unwrap();

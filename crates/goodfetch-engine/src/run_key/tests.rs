@@ -15,6 +15,34 @@ fn run(name: &str) -> RunId {
     RunId::parse(name).unwrap()
 }
 
+/// Layout 1. The fixture data key is bytes 0..32, the nonces 32..56 and
+/// 56..80. The row contains a non-ASCII character to exercise byte lengths.
+///
+/// Covers: `story:4-64`
+#[test]
+fn stored_run_key_and_field_open_at_the_original_place() {
+    let wrapped = Wrapped::from_bytes(
+        data_encoding::BASE64
+            .decode(
+                b"ASAhIiMkJSYnKCkqKywtLi8wMTIzNDU2N6A5ru1VlcFzpc0zzaIv7A02\
+              mwdfxAds8QzFdkas4fKwj57pyp2i4Dc3K2O41Cpc0g==",
+            )
+            .unwrap(),
+    );
+    let field = data_encoding::BASE64
+        .decode(
+            b"ATg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT2jPnNFIDmQqUMeW+tvtcIlt\
+              5i6/uZSM45lbgVg=",
+        )
+        .unwrap();
+    let key = RunKey::unwrap(run("portal"), &wrapped, &SecretString::from("vector-kek")).unwrap();
+    let opened = key
+        .open("sessions", "storage_state", "profile-π", &field)
+        .unwrap();
+
+    assert_eq!(opened.as_slice(), b"fixture\0data");
+}
+
 /// Whether `haystack` holds `needle` anywhere.
 fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()

@@ -49,37 +49,37 @@ mod extension {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClientHello {
     /// Its cipher suites, in order.
-    pub(crate) cipher_suites: Vec<u16>,
+    pub(super) cipher_suites: Vec<u16>,
     /// The types of its extensions, in the order sent.
-    pub(crate) extensions: Vec<u16>,
+    pub(super) extensions: Vec<u16>,
     /// Whether it carried any GREASE value.
-    pub(crate) grease: bool,
+    pub(super) grease: bool,
     /// The host name it named (SNI).
-    pub(crate) server_name: Option<String>,
+    pub(super) server_name: Option<String>,
     /// Its supported groups, in order.
-    pub(crate) groups: Vec<u16>,
+    pub(super) groups: Vec<u16>,
     /// The groups it sent a key share for, in order.
-    pub(crate) key_shares: Vec<u16>,
+    pub(super) key_shares: Vec<u16>,
     /// Its signature algorithms, in order.
-    pub(crate) signature_algorithms: Vec<u16>,
+    pub(super) signature_algorithms: Vec<u16>,
     /// Its ALPN protocols, in order.
-    pub(crate) alpn: Vec<Vec<u8>>,
+    pub(super) alpn: Vec<Vec<u8>>,
     /// The protocols of its ALPS extension, and whether it used the new
     /// codepoint.
-    pub(crate) alps: Vec<Vec<u8>>,
-    pub(crate) alps_new_codepoint: bool,
+    pub(super) alps: Vec<Vec<u8>>,
+    pub(super) alps_new_codepoint: bool,
     /// The certificate compression algorithms it accepts (RFC 8879).
-    pub(crate) certificate_compression: Vec<u16>,
+    pub(super) certificate_compression: Vec<u16>,
     /// The protocol versions it supports, in order.
-    pub(crate) versions: Vec<u16>,
+    pub(super) versions: Vec<u16>,
     /// Its `record_size_limit` (RFC 8449).
-    pub(crate) record_size_limit: Option<u16>,
+    pub(super) record_size_limit: Option<u16>,
     /// The signature algorithms of its `delegated_credential` extension.
-    pub(crate) delegated_credentials: Vec<u16>,
+    pub(super) delegated_credentials: Vec<u16>,
     /// The trust anchor IDs of its `trust_anchors` extension (Chromium's
     /// codepoint of draft-ietf-tls-trust-anchor-ids), each behind its
     /// one-byte length as the extension lists them.
-    pub(crate) trust_anchors: Option<Vec<u8>>,
+    pub(super) trust_anchors: Option<Vec<u8>>,
 }
 
 impl ClientHello {

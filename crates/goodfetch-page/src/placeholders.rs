@@ -405,6 +405,14 @@ pub(crate) struct BoundSecret {
     target: SecretTarget,
 }
 
+/// Run identity, engine context, and key store passed to [`BoundSecret::bind`].
+#[derive(Clone, Copy)]
+pub(crate) struct BindRun<'a> {
+    pub(crate) run: &'a RunIdentity,
+    pub(crate) engine: &'a EngineContext,
+    pub(crate) keys: &'a RunKeys,
+}
+
 impl BoundSecret {
     /// Binds `placeholder` for typing through `settings`, the page's Session's
     /// beneath its Run's.
@@ -414,11 +422,12 @@ impl BoundSecret {
     /// `secret_unbound` when no scope binds `placeholder`; `secret_unavailable`
     /// when `placeholder` names a `code_source` not configured in `code_sources`.
     pub(crate) fn bind(
-        (run, engine, keys): (&RunIdentity, &EngineContext, &RunKeys),
+        run_ctx: BindRun<'_>,
         settings: Option<&Resolved>,
         placeholder: &str,
         sources: &CodeSources,
     ) -> Result<Self, CallError> {
+        let BindRun { run, engine, keys } = run_ctx;
         let Some(settings) = settings else {
             return Err(secret_error(&SecretError::Unbound {
                 placeholder: placeholder.to_owned(),

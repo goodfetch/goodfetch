@@ -9,7 +9,7 @@ use goodfetch_protocol::page::{FormatsRequest, PageId};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{ShareMeasure, read};
+use super::{ReadRequest, ShareMeasure, read};
 use crate::cdp::SerializedDocument;
 
 /// An article with an ad the Consent prompt runner's selector hides.
@@ -46,14 +46,17 @@ fn read_measured(request: Value, measure: ShareMeasure) -> (usize, Option<Value>
     let request: FormatsRequest = serde_json::from_value(request).unwrap();
     let hidden = [".ad-slot".to_owned()];
 
-    let (_, done) = read(
-        (&document, None),
-        Serialization::Served,
+    let (_, done) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (&counted, Some(measure)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+        extractor: &counted,
+        measure: Some(measure),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
 
     (
         reported.try_iter().count(),
@@ -173,14 +176,17 @@ fn a_browser_pages_formats_read_parses_its_serialization_once_with_every_format(
     .unwrap();
     let hidden = [".ad-slot".to_owned()];
 
-    let (formats, done) = read(
-        (&document, None),
-        Serialization::Dom,
+    let (formats, done) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Dom,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::default())),
-        (None, &hidden),
-        &work,
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &work,
+    });
 
     assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 1);
     assert!(!formats.html.unwrap().contains("ad-slot"));
@@ -220,25 +226,31 @@ fn removal_report_lists_cleaned_fields_only_when_elements_were_removed() {
             .unwrap();
     let hidden = [".ad-slot".to_owned()];
 
-    let (_, removed) = read(
-        (&document, None),
-        Serialization::Dom,
+    let (_, removed) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Dom,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::default())),
-        (None, &hidden),
-        &work,
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &work,
+    });
     let removed_names: Vec<&str> = removed.unwrap().removed_fields().names().collect();
     assert_eq!(removed_names, vec!["main_content", "text"]);
 
-    let (_, untouched) = read(
-        (&document, None),
-        Serialization::Dom,
+    let (_, untouched) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Dom,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::default())),
-        (None, &[]),
-        &work,
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &[],
+        work: &work,
+    });
     assert!(untouched.unwrap().removed_fields().is_empty());
 }
 
@@ -310,14 +322,17 @@ fn estimate_default_misses_loss_from_removed_shadow_slot_hiding_article() {
     let est_work = goodfetch_counted_work::CountedWork::default();
     let (est_runs_tx, est_runs_rx) = mpsc::channel();
     let est_extractor = Counted { runs: est_runs_tx };
-    let (est_formats, est_read) = read(
-        (&document, None),
-        Serialization::Dom,
+    let (est_formats, est_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Dom,
         request,
-        (&est_extractor, Some(ShareMeasure::default())),
-        (None, &hidden),
-        &est_work,
-    );
+        extractor: &est_extractor,
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &est_work,
+    });
     let est_entry = est_read
         .unwrap()
         .entry(&PageId("page-slot-est".to_owned()), None)
@@ -352,14 +367,17 @@ fn estimate_default_misses_loss_from_removed_shadow_slot_hiding_article() {
     let exact_extractor = Counted {
         runs: exact_runs_tx,
     };
-    let (_, exact_read) = read(
-        (&document, None),
-        Serialization::Dom,
+    let (_, exact_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Dom,
         request,
-        (&exact_extractor, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &exact_work,
-    );
+        extractor: &exact_extractor,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &exact_work,
+    });
     let exact_entry = exact_read
         .unwrap()
         .entry(&PageId("page-slot-exact".to_owned()), None)
@@ -399,14 +417,17 @@ fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
     let request: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
     let hidden = [".ad-slot".to_owned()];
 
-    let (_, est_read) = read(
-        (&document, None),
-        Serialization::Served,
+    let (_, est_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::default())),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let est_entry = est_read
         .unwrap()
         .entry(&PageId("page-banner-est".to_owned()), None)
@@ -418,14 +439,17 @@ fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
     );
     assert_eq!(est_entry["flagged"], json!(true), "{est_entry}");
 
-    let (_, exact_read) = read(
-        (&document, None),
-        Serialization::Served,
+    let (_, exact_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let exact_entry = exact_read
         .unwrap()
         .entry(&PageId("page-banner-exact".to_owned()), None)
@@ -468,14 +492,17 @@ fn exact_compares_selected_extractor_lengths_at_the_twenty_percent_boundary() {
         cleaned: Some(format!("<p>{}</p>", "a".repeat(80))),
         runs: tx,
     };
-    let (_, read_20) = read(
-        (&page, None),
-        Serialization::Served,
-        text_req,
-        (&exact_20, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+    let (_, read_20) = read(ReadRequest {
+        document: &page,
+        kept: None,
+        serialization: Serialization::Served,
+        request: text_req,
+        extractor: &exact_20,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry_20 = read_20
         .unwrap()
         .entry(&PageId("p-20".to_owned()), None)
@@ -502,14 +529,17 @@ fn exact_compares_selected_extractor_lengths_at_the_twenty_percent_boundary() {
         cleaned: Some(format!("<p>{}</p>", "b".repeat(399))),
         runs: tx,
     };
-    let (_, read_over) = read(
-        (&page, None),
-        Serialization::Served,
-        text_req,
-        (&over_20, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+    let (_, read_over) = read(ReadRequest {
+        document: &page,
+        kept: None,
+        serialization: Serialization::Served,
+        request: text_req,
+        extractor: &over_20,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry_over = read_over
         .unwrap()
         .entry(&PageId("p-over".to_owned()), None)
@@ -545,14 +575,17 @@ fn exact_keeps_no_removal_and_missing_main_content_unflagged() {
         cleaned: Some("<p>cleaned</p>".to_owned()),
         runs: tx,
     };
-    let (_, read_none) = read(
-        (&page, None),
-        Serialization::Served,
-        text_req,
-        (&no_removal, Some(ShareMeasure::Exact)),
-        (None, &[]),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+    let (_, read_none) = read(ReadRequest {
+        document: &page,
+        kept: None,
+        serialization: Serialization::Served,
+        request: text_req,
+        extractor: &no_removal,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &[],
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry_none = read_none
         .unwrap()
         .entry(&PageId("p-none".to_owned()), None)
@@ -582,14 +615,17 @@ fn exact_keeps_no_removal_and_missing_main_content_unflagged() {
         cleaned: None,
         runs: tx,
     };
-    let (_, read_missing) = read(
-        (&empty_doc, None),
-        Serialization::Served,
-        text_req,
-        (&missing_mc, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+    let (_, read_missing) = read(ReadRequest {
+        document: &empty_doc,
+        kept: None,
+        serialization: Serialization::Served,
+        request: text_req,
+        extractor: &missing_mc,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry_missing = read_missing
         .unwrap()
         .entry(&PageId("p-missing".to_owned()), None)
@@ -629,14 +665,17 @@ fn exact_equal_length_different_words_measures_zero_loss() {
         cleaned: Some("<p>delta epsil zeta</p>".to_owned()),
         runs: tx,
     };
-    let (formats_eq, read_eq) = read(
-        (&page, None),
-        Serialization::Served,
-        text_req,
-        (&equal_len, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+    let (formats_eq, read_eq) = read(ReadRequest {
+        document: &page,
+        kept: None,
+        serialization: Serialization::Served,
+        request: text_req,
+        extractor: &equal_len,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry_eq = read_eq
         .unwrap()
         .entry(&PageId("p-eq".to_owned()), None)
@@ -671,14 +710,17 @@ fn cleaned_reads_emit_formats_entry_even_without_removal(#[case] req_json: Value
         base_url: "https://kites.test/journal/lines".to_owned(),
     };
     let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
-    let (_, done) = read(
-        (&document, None),
-        Serialization::Served,
+    let (_, done) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::default())),
-        (None, &[]),
-        &goodfetch_counted_work::CountedWork::default(),
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::default()),
+        cosmetic: None,
+        hidden: &[],
+        work: &goodfetch_counted_work::CountedWork::default(),
+    });
     let entry = done
         .unwrap_or_else(|| panic!("expected formats entry for {req_json}"))
         .entry(&PageId("p-clean".to_owned()), None)
@@ -719,14 +761,17 @@ fn uncleaned_reads_emit_no_formats_entry(#[case] req_json: Value) {
     let hidden = [".ad-slot".to_owned()];
     let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
     let work = goodfetch_counted_work::CountedWork::default();
-    let (_, done) = read(
-        (&document, None),
-        Serialization::Served,
+    let (_, done) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &work,
-    );
+        extractor: Chosen::default().extractor(),
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &work,
+    });
     assert!(done.is_none(), "expected no formats entry for {req_json}");
     assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 0);
     assert_eq!(
@@ -760,14 +805,17 @@ fn preserves_reader_order_landmark_fallback_and_f1_counts_over_three_units() {
             url: format!("https://kites.test/page/{index}"),
             base_url: format!("https://kites.test/page/{index}"),
         };
-        let (formats, done) = read(
-            (&document, None),
-            Serialization::Served,
+        let (formats, done) = read(ReadRequest {
+            document: &document,
+            kept: None,
+            serialization: Serialization::Served,
             request,
-            (&NoMainContent, Some(ShareMeasure::default())),
-            (None, &hidden),
-            &work,
-        );
+            extractor: &NoMainContent,
+            measure: Some(ShareMeasure::default()),
+            cosmetic: None,
+            hidden: &hidden,
+            work: &work,
+        });
         assert!(done.is_some());
         // Reader order: raw HTML sees untouched ad; cleaned text removes ad and landmarks.
         assert!(formats.html.as_deref().unwrap().contains("Ad banner"));
@@ -812,14 +860,17 @@ fn logging_off_delivers_cleaned_formats_and_removed_fields_without_exact_share_o
     let on_work = goodfetch_counted_work::CountedWork::default();
     let (on_tx, on_rx) = mpsc::channel();
     let on_extractor = Counted { runs: on_tx };
-    let (on_formats, on_read) = read(
-        (&document, None),
-        Serialization::Served,
+    let (on_formats, on_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (&on_extractor, Some(ShareMeasure::Exact)),
-        (None, &hidden),
-        &on_work,
-    );
+        extractor: &on_extractor,
+        measure: Some(ShareMeasure::Exact),
+        cosmetic: None,
+        hidden: &hidden,
+        work: &on_work,
+    });
     let on_read = on_read.unwrap();
     let on_entry = on_read
         .entry(&PageId("p-on".to_owned()), None)
@@ -828,14 +879,17 @@ fn logging_off_delivers_cleaned_formats_and_removed_fields_without_exact_share_o
     let off_work = goodfetch_counted_work::CountedWork::default();
     let (off_tx, off_rx) = mpsc::channel();
     let off_extractor = Counted { runs: off_tx };
-    let (off_formats, off_read) = read(
-        (&document, None),
-        Serialization::Served,
+    let (off_formats, off_read) = read(ReadRequest {
+        document: &document,
+        kept: None,
+        serialization: Serialization::Served,
         request,
-        (&off_extractor, None),
-        (None, &hidden),
-        &off_work,
-    );
+        extractor: &off_extractor,
+        measure: None,
+        cosmetic: None,
+        hidden: &hidden,
+        work: &off_work,
+    });
     let off_read = off_read.unwrap();
 
     assert_eq!(off_formats, on_formats);
@@ -904,22 +958,28 @@ fn logging_off_with_kept_tree_skips_exact_share_tree_copy_over_three_units() {
         let on_kept = on_work.parse_html(goodfetch_counted_work::Row::PageParses, &document.html);
         let off_kept = off_work.parse_html(goodfetch_counted_work::Row::PageParses, &document.html);
 
-        let (on_formats, on_read) = read(
-            (&document, Some(&on_kept)),
-            Serialization::Served,
+        let (on_formats, on_read) = read(ReadRequest {
+            document: &document,
+            kept: Some(&on_kept),
+            serialization: Serialization::Served,
             request,
-            (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
-            (None, &hidden),
-            &on_work,
-        );
-        let (off_formats, off_read) = read(
-            (&document, Some(&off_kept)),
-            Serialization::Served,
+            extractor: Chosen::default().extractor(),
+            measure: Some(ShareMeasure::Exact),
+            cosmetic: None,
+            hidden: &hidden,
+            work: &on_work,
+        });
+        let (off_formats, off_read) = read(ReadRequest {
+            document: &document,
+            kept: Some(&off_kept),
+            serialization: Serialization::Served,
             request,
-            (Chosen::default().extractor(), None),
-            (None, &hidden),
-            &off_work,
-        );
+            extractor: Chosen::default().extractor(),
+            measure: None,
+            cosmetic: None,
+            hidden: &hidden,
+            work: &off_work,
+        });
         let on_read = on_read.unwrap();
         let off_read = off_read.unwrap();
         assert_eq!(off_formats, on_formats);

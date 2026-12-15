@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use bytestring::ByteString;
 use goodfetch_counted_work::{CountedWork, ParsedHtml};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
@@ -15,11 +14,11 @@ use goodfetch_extractor::{BuiltIn, Chosen, Serialization};
 use goodfetch_protocol::page::{FormatsRequest, PageFormats, PageId};
 use serde_json::Value;
 
-use super::clean_up::{self, FormatsRead, ShareMeasure};
+use super::clean_up::{self, FormatsRead, ReadRequest, ShareMeasure};
 use crate::cdp::SerializedDocument;
 use crate::extractor;
 use crate::interception::Cosmetic;
-use crate::page_value::{FormatsReadAhead, RemovedFields, ServedFormatsAhead};
+use crate::page_value::{FormatsReadAhead, RemovedFields, ServedDocumentSlice, ServedFormatsAhead};
 
 /// How the formats of a Run's served documents are read ahead, as
 /// `page.formats` reads them: the request, the main-content step, the
@@ -67,23 +66,26 @@ impl ServedFormatsReader {
 impl ServedFormatsAhead for ServedFormatsReader {
     fn read(
         &self,
-        (html, url, base_url): (&ByteString, &str, &str),
+        slice: ServedDocumentSlice<'_>,
         kept: Option<&ParsedHtml>,
         work: &CountedWork,
     ) -> Arc<dyn FormatsReadAhead> {
         let document = SerializedDocument {
-            html: html.clone(),
-            url: url.to_owned(),
-            base_url: base_url.to_owned(),
+            html: slice.html.clone(),
+            url: slice.url.to_owned(),
+            base_url: slice.base_url.to_owned(),
         };
-        let (formats, read) = clean_up::read(
-            (&document, kept),
-            Serialization::Served,
-            self.request,
-            (self.extractor.extractor(), self.measure),
-            (self.cosmetic.as_ref(), &[]),
+        let (formats, read) = clean_up::read(ReadRequest {
+            document: &document,
+            kept,
+            serialization: Serialization::Served,
+            request: self.request,
+            extractor: self.extractor.extractor(),
+            measure: self.measure,
+            cosmetic: self.cosmetic.as_ref(),
+            hidden: &[],
             work,
-        );
+        });
         Arc::new(ServedFormats {
             request: self.request,
             formats,

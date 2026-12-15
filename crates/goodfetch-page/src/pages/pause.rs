@@ -220,14 +220,29 @@ const fn needs_you_step(raised_by: &PauseOrigin) -> Option<&'static str> {
     }
 }
 
-fn pause_needs_you_item(
+/// Fields assembled into a [`NeedsYouItem`] for a Human pause.
+struct PauseItemArgs<'a> {
     id: String,
-    page: &OpenPage,
-    page_id: &PageId,
-    (reason, until): (Option<&str>, Option<&str>),
-    raised_by: &PauseOrigin,
-    (since, deadline): (SystemTime, Option<SystemTime>),
-) -> NeedsYouItem {
+    page: &'a OpenPage,
+    page_id: &'a PageId,
+    reason: Option<&'a str>,
+    until: Option<&'a str>,
+    raised_by: &'a PauseOrigin,
+    since: SystemTime,
+    deadline: Option<SystemTime>,
+}
+
+fn pause_needs_you_item(args: PauseItemArgs<'_>) -> NeedsYouItem {
+    let PauseItemArgs {
+        id,
+        page,
+        page_id,
+        reason,
+        until,
+        raised_by,
+        since,
+        deadline,
+    } = args;
     let summary = reason.map_or_else(
         || {
             format!(
@@ -892,14 +907,16 @@ async fn wait_for_resolution(
     let since = page.run.identity.point_in_time();
     let pause_started = page.clock.now();
     let deadline_at = deadline.map(|limit| since + limit.duration());
-    let needs_you_item = pause_needs_you_item(
-        String::new(),
+    let needs_you_item = pause_needs_you_item(PauseItemArgs {
+        id: String::new(),
         page,
         page_id,
-        (reason.as_deref(), until_for_progress.as_deref()),
-        &raised_by,
-        (since, deadline_at),
-    );
+        reason: reason.as_deref(),
+        until: until_for_progress.as_deref(),
+        raised_by: &raised_by,
+        since,
+        deadline: deadline_at,
+    });
     let _progress_held = page.run.progress.pause(HumanPause {
         session: page.session.0.clone(),
         page: page_id.0.clone(),

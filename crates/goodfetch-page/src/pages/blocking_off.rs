@@ -66,6 +66,13 @@ struct RetriedLoad {
     consent_observed: ConsentObserved,
 }
 
+/// Navigation destination and wait condition for [`Pages::retry_challenge_without_lists`].
+#[derive(Clone, Copy)]
+pub(super) struct RetryTarget<'a> {
+    pub(super) destination: Destination<'a>,
+    pub(super) wait_until: WaitUntil,
+}
+
 impl Pages {
     /// Answers the navigation of the page `page_id` whose first load is
     /// `first`: loaded once more with blocking off when blocking may have
@@ -138,11 +145,15 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until): (Destination<'_>, WaitUntil),
+        target: RetryTarget<'_>,
         first_url: &str,
         block: &Block,
         events: Option<&Events>,
     ) -> Result<ChallengeRetryResult, CallError> {
+        let RetryTarget {
+            destination,
+            wait_until,
+        } = target;
         let again = match destination {
             Destination::Url(url) => Destination::Url(url),
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,

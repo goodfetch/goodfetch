@@ -879,7 +879,9 @@ impl RunCharging {
                 (self.0.storage_failed)(folder).await;
                 Refusal::Ledger(LedgerError::Storage { path, message }).into()
             }
-            refusal => refusal.into(),
+            refusal @ Refusal::Ledger(LedgerError::Sqlite { .. } | LedgerError::Format { .. }) => {
+                refusal.into()
+            }
         }
     }
 }

@@ -193,15 +193,6 @@ impl ObjectStoreDestination {
         }
     }
 
-    fn run_async<F, T>(future: F) -> Result<T, ObjectStoreError>
-    where
-        F: std::future::Future<Output = Result<T, ObjectStoreError>>,
-    {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| ObjectStoreError::NoRuntime)?;
-        handle.block_on(future)
-    }
-
     async fn read_fence(
         &self,
         path: &ObjectPath,
@@ -350,51 +341,36 @@ impl FileDestination for ObjectStoreDestination {
     type Error = ObjectStoreError;
 
     fn probe(&mut self, run: &RunCopy) -> Result<FileProbe, Self::Error> {
-        let run_cloned = run.clone();
-        let store = Arc::clone(&self.store);
-        let prefix = self.prefix.clone();
-        let sink_name = self.sink_name.clone();
-        let list_prefix = self.run_prefix(&run_cloned);
-
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| ObjectStoreError::NoRuntime)?;
-        let (class, superseded_by) = handle.block_on(self.ensure_fence(&run_cloned))?;
-        if let Some(newer) = superseded_by {
-            return Ok(FileProbe {
-                class,
-                delivered: BTreeMap::new(),
-                next_parts: BTreeMap::new(),
-                superseded_by: Some(newer),
-            });
-        }
-
-        let (delivered, next_parts) = handle.block_on(async move {
+        crate::contract::block_on_current(ObjectStoreError::NoRuntime, async {
+            let (class, superseded_by) = self.ensure_fence(run).await?;
             let mut delivered = BTreeMap::<String, u64>::new();
             let mut next_parts = BTreeMap::<String, u64>::new();
-            let mut stream = store.list(Some(&list_prefix));
-            while let Some(meta) = stream.try_next().await? {
-                let key = meta.location.as_ref();
-                if let Some(parsed) = parse_part_key(&prefix, &run_cloned.run_id, &sink_name, key)
-                    && parsed.run_epoch == run_cloned.run_epoch
-                {
-                    delivered
-                        .entry(parsed.dataset.clone())
-                        .and_modify(|max| *max = (*max).max(parsed.through))
-                        .or_insert(parsed.through);
-                    next_parts
-                        .entry(parsed.dataset)
-                        .and_modify(|next| *next = (*next).max(parsed.part_number + 1))
-                        .or_insert(parsed.part_number + 1);
+            if superseded_by.is_none() {
+                let list_prefix = self.run_prefix(run);
+                let mut stream = self.store.list(Some(&list_prefix));
+                while let Some(meta) = stream.try_next().await? {
+                    let key = meta.location.as_ref();
+                    if let Some(parsed) =
+                        parse_part_key(&self.prefix, &run.run_id, &self.sink_name, key)
+                        && parsed.run_epoch == run.run_epoch
+                    {
+                        delivered
+                            .entry(parsed.dataset.clone())
+                            .and_modify(|max| *max = (*max).max(parsed.through))
+                            .or_insert(parsed.through);
+                        next_parts
+                            .entry(parsed.dataset)
+                            .and_modify(|next| *next = (*next).max(parsed.part_number + 1))
+                            .or_insert(parsed.part_number + 1);
+                    }
                 }
             }
-            Ok::<_, ObjectStoreError>((delivered, next_parts))
-        })?;
-
-        Ok(FileProbe {
-            class,
-            delivered,
-            next_parts,
-            superseded_by: None,
+            Ok(FileProbe {
+                class,
+                delivered,
+                next_parts,
+                superseded_by,
+            })
         })
     }
 
@@ -404,18 +380,12 @@ impl FileDestination for ObjectStoreDestination {
         chunks: Vec<Bytes>,
         run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
-        let run_cloned = run.clone();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| ObjectStoreError::NoRuntime)?;
-        if let Some(newer) = handle.block_on(self.check_fence_before_put(&run_cloned))? {
-            return Ok(PutOutcome::Superseded { run_epoch: newer });
-        }
-
-        let store = Arc::clone(&self.store);
-        let path = ObjectPath::from(key);
-        let payload = PutPayload::from_iter(chunks);
-        Self::run_async(async move {
-            store.put(&path, payload).await?;
+        crate::contract::block_on_current(ObjectStoreError::NoRuntime, async {
+            if let Some(newer) = self.check_fence_before_put(run).await? {
+                return Ok(PutOutcome::Superseded { run_epoch: newer });
+            }
+            let path = ObjectPath::from(key);
+            self.store.put(&path, PutPayload::from_iter(chunks)).await?;
             Ok(PutOutcome::Written)
         })
     }

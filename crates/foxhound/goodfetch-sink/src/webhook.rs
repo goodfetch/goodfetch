@@ -409,10 +409,11 @@ impl Primitives for WebhookSink {
         batch: &Batch,
         timeout: Duration,
     ) -> Result<Written, WebhookError> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| WebhookError::NoRuntime)?;
-        handle
-            .block_on(self.send_batch(batch, timeout))
-            .map_err(WebhookError::Delivery)
+        crate::contract::block_on_current(WebhookError::NoRuntime, async {
+            self.send_batch(batch, timeout)
+                .await
+                .map_err(WebhookError::Delivery)
+        })
     }
 
     fn map_failure(&self, error: WebhookError) -> Failure {

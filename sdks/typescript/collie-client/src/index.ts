@@ -10,7 +10,7 @@
 // Programs import it through their Product's package; a library serving both
 // Products imports it directly. Importing it reads, patches and logs nothing
 // (ADR 0078).
-export type { Connection } from "./connection.ts";
+export { BaseConnection, type Connection } from "./connection.ts";
 export type { EngineInfo, HandlerlessStartOptions, StartOptions } from "./client-connection.ts";
 export type { ConnectOptions, ConnectOverOptions } from "./product-connection.ts";
 export type { EngineChoice, RemoteDaemon } from "./engine-choice.ts";

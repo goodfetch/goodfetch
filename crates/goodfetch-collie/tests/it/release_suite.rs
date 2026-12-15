@@ -15,10 +15,6 @@ pub(crate) fn skipped_outside_the_release_suite(what: &str) -> bool {
     if suite == Suite::Release {
         return false;
     }
-    #[expect(
-        clippy::print_stderr,
-        reason = "a skipped test says why in its own output, which the test harness keeps"
-    )]
     {
         eprintln!("skipped outside the Release suite: {what}");
     }

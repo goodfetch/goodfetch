@@ -16,10 +16,6 @@
     clippy::disallowed_methods,
     reason = "integration tests read Run trace files, start a real Collie Daemon, and poll on the test thread, never an async worker (ADR 0060)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each real-Chrome Daemon test drives a full multi-step Challenge ladder scenario end to end"
-)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

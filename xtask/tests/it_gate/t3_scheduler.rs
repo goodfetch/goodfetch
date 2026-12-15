@@ -1867,10 +1867,6 @@ fn constrained_t3_enforced_happy_paths_record_effective_limits_and_mode() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end systemd-run/systemctl fixture setup and lifecycle assertions"
-)]
 fn post_phase_scope_reaping_and_parent_bindsto_lifecycle() {
     let fx = setup_scheduler_fixture();
     let systemd_log = fx.root.join("systemd-run.log");

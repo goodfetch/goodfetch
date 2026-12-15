@@ -814,10 +814,6 @@ fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
 /// `hook_failed`, and skips via `ctx.skip(message)`.
 ///
 /// Covers: `story:11-1043`, `story:11-1044`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Proving Ground test covering before_request URL rewrite, headers, secrets, forbidden headers, and skip"
-)]
 #[test]
 fn before_request_changes_headers_secret_url_scope_forbidden_and_skip() {
     let env = TestEnv::new();
@@ -1028,10 +1024,6 @@ fn before_request_changes_headers_secret_url_scope_forbidden_and_skip() {
 /// `retry(message)`.
 ///
 /// Covers: `story:11-1043`, `story:11-1044`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Proving Ground test covering after_response body replacement, block, and retry"
-)]
 #[test]
 fn after_response_replaces_body_blocks_and_retries() {
     let env = TestEnv::new();
@@ -1182,10 +1174,6 @@ fn after_response_replaces_body_blocks_and_retries() {
 /// metadata, and discards everything staged when a Record-stage Hook raises.
 ///
 /// Covers: `story:11-1043`, `story:11-1044`, `story:11-1061`
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Proving Ground test covering before_record_commit edits, schema re-check, drop, reject, and raise rollback"
-)]
 #[test]
 fn before_record_commit_changes_revalidates_drops_rejects_and_discards_on_raise() {
     let env = TestEnv::new();

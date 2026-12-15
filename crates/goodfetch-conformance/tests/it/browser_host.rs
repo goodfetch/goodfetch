@@ -232,10 +232,6 @@ fn proxy_one_session(
 
 /// Drives a short JSON-RPC session against an Attached engine executable and
 /// returns the title/text evaluated on the Proving ground's home page.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential JSON-RPC session round-trip helper for local vs remote comparison"
-)]
 fn run_same_program(env: &TestEnv, browsers: &Path, page_url: &str) -> Value {
     let collie = std::env::var_os("GOODFETCH_TEST_OLDER_ENGINE").map_or_else(
         || tools().unwrap().path(Tool::Collie).unwrap().to_path_buf(),
@@ -377,10 +373,6 @@ fn tcp_exchange(stream: &mut TcpStream, message: &Value) -> Option<Value> {
 ///
 /// Covers: `story:5-108`, `setting:browser.host`, `command:browser-host`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "lists all applicable Page API conformance capabilities driven through browser-host"
-)]
 fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
     let seed_env = TestEnv::new();
     let browsers = browser_cache(&seed_env).unwrap();
@@ -916,10 +908,6 @@ fn browser_host_session_refuses_egress_local_addresses() {
 ///
 /// Covers: `story:5-109`, `command:browser-host`, `operation:page.lend`, `error:egress_refused`, `error:capability_unavailable`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Browser host proof exercises both default and --allow-raw-cdp instances"
-)]
 fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     let host_env = TestEnv::new();
     let engine_env = TestEnv::new();
@@ -1266,10 +1254,6 @@ fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
 ///
 /// Covers: `story:4-42`, `story:5-109`, `error:certificate_changed`, `setting:tls.accept_invalid_certs`, `operation:certs.list`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end two-host certificate pin sync and rotation test"
-)]
 fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
     let engine_env = TestEnv::new();
     let host1_env = TestEnv::new();
@@ -1426,10 +1410,6 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
 ///
 /// Covers: `story:5-111`, `command:browser-host`, `setting:browser.host`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end personal --connect, offline pause, reconnect, and non-wiping proof"
-)]
 fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothing() {
     let engine_env = TestEnv::new();
     let person_env = TestEnv::new();

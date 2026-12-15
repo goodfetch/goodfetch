@@ -15,10 +15,6 @@
 //! - with default `consent.handling: "answer"`, every navigation holds
 //!   `C4.detection_reads <= 2` and `C4.compilations == 0` /
 //!   `C4.script_compilations == 0`.
-#![expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP server handles Fetch request/response pauses and redirect chains for 200, 402, 302->tollbit, and 403 challenge pages"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

@@ -244,10 +244,6 @@ async fn crawl_listing_page<P>(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "declares the Journey's single web-service Crawl with every category branch"
-)]
 fn build_books_crawl(
     hooks: ServiceHooks,
 ) -> (Crawl<'static>, Label<HomePayload>, Label<()>, Dataset<Book>) {
@@ -421,10 +417,6 @@ async fn wait_for_client_disconnect(reader: &mut tokio::net::tcp::ReadHalf<'_>) 
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles each /books?category=<name> route and maps typed crawl outcomes to HTTP status codes"
-)]
 async fn handle_http_connection(
     mut stream: TcpStream,
     foxhound: Arc<Foxhound>,
@@ -783,10 +775,6 @@ pub(super) fn run_plain_script_crawl_host() {
 #[expect(
     clippy::disallowed_methods,
     reason = "reads the plain-script host test's JSON output file"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Journey test drives all four declared steps and six checks in sequence"
 )]
 fn sdk_rust() {
     let mut run = JourneyRun::start(

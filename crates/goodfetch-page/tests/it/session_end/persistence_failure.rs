@@ -15,14 +15,6 @@
     clippy::disallowed_types,
     reason = "integration test shares fake CDP state across its WS server thread outside production lock order (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
-)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

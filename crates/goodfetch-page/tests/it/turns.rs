@@ -10,14 +10,6 @@
     clippy::disallowed_methods,
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "exercises live TurnWatch across engine-only, CDP session, and Lent page categories in one scenario"
-)]
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};

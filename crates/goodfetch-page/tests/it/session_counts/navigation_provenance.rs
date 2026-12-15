@@ -30,10 +30,6 @@
 //!   `E5.file_opens == 0`, `E5.spawns == 0`, while `AuditLog`
 //!   (`CONSENT_WALL_ACCEPTED`) and `RunIndex` (`needs_you.list`) remain intact.
 #![expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP browser state machine drives Fetch interception, multi-frame consent runner messages, guard clicks, main-world evals, and cookie snapshots"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "test harness shares witness telemetry between the scripted CDP browser task and assertions"
 )]

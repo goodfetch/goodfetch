@@ -2210,10 +2210,6 @@ fn start_single_slot_cdp_proxy(chrome_cdp_url: &str) -> (u16, Arc<AtomicUsize>) 
 /// `run.start`.
 ///
 /// Covers: `story:5-71`, `error:cdp_url_unreachable`, `error:cdp_url_not_browser`, `error:cdp_url_unauthorized`, `error:cdp_url_not_allowed`, `error:deadline_exceeded`, `error:secret_unavailable`, `operation:run.new_session`, `operation:run.new_page`
-#[expect(
-    clippy::too_many_lines,
-    reason = "single Chromium fixture exercises every ADR 0115 probe error code and call-timing invariant together"
-)]
 #[test]
 fn cdp_url_probe_error_codes_and_call_timing() {
     let env = TestEnv::new();
@@ -2470,10 +2466,6 @@ fn cdp_url_probe_error_codes_and_call_timing() {
 /// `cdp_url_is_exclusive`).
 ///
 /// Covers: `story:5-71`, `operation:run.new_session`, `operation:locator.fill`, `error:secret_input_refused`
-#[expect(
-    clippy::too_many_lines,
-    reason = "single Chromium fixture checks HTTP discovery, guarded fill, shared secret refusal, exclusive secret typing, and model loopback refusal together"
-)]
 #[test]
 fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
     let env = TestEnv::new();

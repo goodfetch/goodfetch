@@ -254,10 +254,6 @@ fn extract_one_on_attached(
 
 /// Covers: story:3-73
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn cli() {
     let mut run = JourneyRun::start("J-016", "cli", Path::new(COLLIE), ResultDocument::journey)
         .expect("J-016's cli variant starts");

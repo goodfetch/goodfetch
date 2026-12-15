@@ -793,10 +793,6 @@ pub(super) async fn resume_and_serve_member_crawl_rpc(
     Ok(resumed_result)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single simulation handler loop driving enqueue, push, and response framing on one connection"
-)]
 fn spawn_crawl_handle_loop(
     owner: &TaskOwner,
     member_owned: String,

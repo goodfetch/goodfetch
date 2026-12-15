@@ -1,8 +1,4 @@
 //! Foxhound's testing kit (`TestEngine` and `run_handler`, issue #1501, ADR 0105).
-#![expect(
-    clippy::too_many_lines,
-    reason = "integration tests cover related acceptance cases in one shared TestEngine"
-)]
 
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};

@@ -222,10 +222,6 @@ fn code_free_start_params(
 ///
 /// Covers: `story:3-116`, `story:3-120`, `error:partitions_need_group`, `error:partitions_exceed_group_members`, `error:session_bound_to_machine`, `error:browser_borrowed`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end live multi-Daemon refusal matrix and auto placement test"
-)]
 /// Covers: `story:3-36`
 fn partitioned_crawl_refusals_and_auto_placement() {
     let solo = TestEnv::new();

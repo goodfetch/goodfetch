@@ -26,10 +26,6 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
     dead_code,
     reason = "integration test exercises build.rs PGO, symbol-ordering, and SHA-256 helpers directly"
 )]
-#[expect(
-    clippy::print_stdout,
-    reason = "build.rs emits Cargo directives on stdout"
-)]
 mod build_script;
 
 /// Both executables' command lines, which `xtask codegen` commits.

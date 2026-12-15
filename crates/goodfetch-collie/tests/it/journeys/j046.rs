@@ -115,10 +115,6 @@ fn total_requests<C>(run: &JourneyRun<C>) -> usize {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn sdk_rust() {
     let manifest = tools().expect("test tools manifest is set");
     let engine = manifest

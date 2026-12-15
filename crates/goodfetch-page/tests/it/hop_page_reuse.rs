@@ -201,10 +201,6 @@ fn base_settings() -> Map<String, Value> {
     )])
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "scripted CDP browser mock handles visible pages, hidden hop pages, and held concurrent hops"
-)]
 async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     spy.browsers_launched.fetch_add(1, Ordering::SeqCst);
     let mut fake = CertifiedFakeCdp::new();

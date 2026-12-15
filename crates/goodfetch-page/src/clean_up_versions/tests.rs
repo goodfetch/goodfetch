@@ -314,10 +314,6 @@ async fn versions_no_run_holds_are_kept_within_their_bound() {
 /// entries and reading the new version's generic set so no page mixes versions,
 /// while throttling repeated refresh checks within `REFRESH_CHECK_INTERVAL`
 /// (spec #2164 story 11, #1873).
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end test exercises Interception, Versions::refresh_run, HostCaches::clear_run, served cosmetic eviction, and refresh throttling"
-)]
 #[tokio::test(start_paused = true)]
 async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
     use goodfetch_clean_up_rules::removal::{self, Rules};

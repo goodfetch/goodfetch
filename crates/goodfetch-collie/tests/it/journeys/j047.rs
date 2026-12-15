@@ -20,10 +20,6 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
 /// Covers: story:11-220
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn mcp_http() {
     let mut run = JourneyRun::start(
         "J-047",

@@ -36,10 +36,6 @@ const SEED: u64 = 1291;
     clippy::disallowed_methods,
     reason = "test fixture setup and file assertions in an integration test"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential live recording, replay, TestEngine, resume, failed-write and invalid-file checks share one Proving ground"
-)]
 #[test]
 fn response_recordings_record_replay_test_engine_resume_and_save_again() {
     let mut case = ClientCaseRun::start(

@@ -515,10 +515,6 @@ async fn check_third_start_already_ended(
 }
 
 #[expect(
-    clippy::too_many_lines,
-    reason = "sets up one catalog crawl, runs its initial pass with one failure, retries failed requests and verifies counts and Records"
-)]
-#[expect(
     clippy::disallowed_types,
     reason = "integration tests count handler invocations on the real runtime, not under loom"
 )]
@@ -753,10 +749,6 @@ async fn check_stop_within_timeout_close(
 
 /// Covers: `story:3-23`, `story:6-306`, `story:11-1088`, `row:RT-10`, `row:RT-11`, `row:durability-resume`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant reads as its file: each step, then each check, in order"
-)]
 fn sdk_rust() {
     use futures_util::TryStreamExt as _;
     use goodfetch_foxhound::{

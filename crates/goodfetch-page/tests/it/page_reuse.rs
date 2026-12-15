@@ -24,10 +24,6 @@
     clippy::disallowed_methods,
     reason = "integration tests read Run trace files and stand-in /proc files on the test thread"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Spare-page integration scenarios assert full lifecycles in sequence"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

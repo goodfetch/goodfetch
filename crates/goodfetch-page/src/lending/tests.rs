@@ -106,10 +106,6 @@ fn handshake_requires_valid_host_origin_and_token() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "tests the complete ADR 0089 command classification table in one case"
-)]
 fn command_classification_enforces_adr_0089_table() {
     let ctx = "ctx-1";
 

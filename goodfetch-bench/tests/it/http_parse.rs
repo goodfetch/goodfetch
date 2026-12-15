@@ -196,10 +196,6 @@ fn parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end live Linux kernel test verifies MTU 1500, symmetric egress/IFB netem, shared DNS resolution, HTTP RTT, and clean Drop teardown on one ephemeral veth pair"
-)]
 fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
     use std::net::IpAddr;
     use std::path::Path;

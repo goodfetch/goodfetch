@@ -962,10 +962,6 @@ struct ProvingGroundLocatorsOutcome {
 /// `count`/`all` on `actionability/34`, and checks `target_unsupported` and
 /// `selector_invalid` on `actionability/35`.
 /// Covers: `story:11-78`, `story:11-79`, `story:11-80`, `operation:locator.select_option`, `operation:locator.fill`, `operation:locator.click`, `operation:locator.count`, `operation:locator.is_visible`, `operation:locator.is_hidden`, `error:target_not_unique`, `error:target_unsupported`, `error:selector_invalid`
-#[expect(
-    clippy::too_many_lines,
-    reason = "single client conformance case combining quotes/1, actionability/34, and actionability/35 on one Run"
-)]
 #[test]
 fn locators_on_proving_ground_pages() {
     let mut case = ClientCaseRun::start(

@@ -345,10 +345,6 @@ fn delivery_sinks_settings() -> Settings {
 ///
 /// Covers: `story:11-1065`, `setting:sinks`, `setting:datasets`, `setting:crawl.on_sink_failure`, `setting:crawl.min_sink_guarantee`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end delivery test sets up files-mode S3 and webhook Sinks, runs a crawl, and checks both outputs plus report.sinks"
-)]
 fn a_crawl_delivers_to_files_and_webhook_sinks_and_reports_status_class_and_dead_letters() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
@@ -732,10 +728,6 @@ fn inherited_sink_with_no_matching_dataset_is_inactive_in_explain_settings_and_r
 ///
 /// Covers: `story:11-1065`, `setting:sinks`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "stop-and-resume test sets up both the initial crawl and resumed crawl to verify inherited inactive Sink preservation"
-)]
 fn resumed_crawl_keeps_inherited_inactive_sink_inactive() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();

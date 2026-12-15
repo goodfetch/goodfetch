@@ -491,10 +491,6 @@ fn proving_ground_serve_args_wire_netem_and_userspace_shaper_profiles() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end calibrate-aa dry-run test verifies pre-check, 0/299 Standing A/A, variance, fixed D1 ROPE/MDE, self-check, and config round-trip together"
-)]
 fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
     let backend = MockHostBackend::quiet_linux(true);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -784,10 +780,6 @@ fn variance_decomposition_separates_exec_build_and_env_components() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Baseline 0 dry-run test verifies plan, self-check, release-gate, archive, checkpoint, reproduction command, and Innovation Brief together"
-)]
 fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_brief() {
     let backend = MockHostBackend::quiet_linux(true);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2548,10 +2540,6 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end strict-exclusive Baseline 0 Layer 3 IT verifies split Foxhound + Collie execution, per-product shipped_bin routing, provenance audit, release-gate, and self-checks"
-    )]
     fn baseline_0_strict_exclusive_layer3_runs_split_foxhound_and_collie_cells_cleanly() {
         if resolve_canonical_chrome(None, None).is_err() {
             crate::skip_or_fail_missing_tool(

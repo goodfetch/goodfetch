@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "multi-process tests write settings files, inspect the Usage ledger and kill the test Daemon process"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "the multi-process seeded-kill scenario verifies join, kill, fail-closed, restart and leave in sequence"
-)]
 
 use std::time::{Duration, Instant};
 

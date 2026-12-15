@@ -80,10 +80,6 @@ fn base_crawl_settings(sink_entry: SinkSettings) -> Settings {
 
 /// Covers: story:7-209, story:7-216
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Journey J-115 drives all three sequential steps in one run"
-)]
 fn sdk_rust() {
     let mut run = JourneyRun::start(
         "J-115",

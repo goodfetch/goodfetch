@@ -69,10 +69,6 @@ impl FakeBrowser {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single scripted CDP command dispatcher for world-cache and guard-handle tests"
-    )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();

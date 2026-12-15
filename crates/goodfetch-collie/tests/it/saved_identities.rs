@@ -2,10 +2,6 @@
 //! ground, plus the `identity list|import|delete|export` CLI commands (ADRs
 //! 0015, 0035 and 0056; ticket #736).
 #![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Proving ground scenario walks login, save, canary scan, and headless reuse in one flow"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "synchronous CLI integration test reads and writes its temp files directly"
 )]

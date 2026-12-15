@@ -8,10 +8,6 @@
     clippy::disallowed_types,
     reason = "conformance test connects directly to local loopback CDP WebSockets (ADR 0060)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "parameterized dual-target CDP conformance suite exercises the protocol end to end"
-)]
 
 use std::collections::BTreeMap;
 use std::net::TcpStream;

@@ -13,10 +13,6 @@
     clippy::disallowed_methods,
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
-)]
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::session_bundle::{self, To};

@@ -144,10 +144,6 @@ impl AttachedRpc {
 
 /// Covers: `story:5-109`, `row:V3-05`, `row:SA-08`, `command:browser-host`
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn foxhound_cli() {
     let mut run = JourneyRun::start(
         "J-057",

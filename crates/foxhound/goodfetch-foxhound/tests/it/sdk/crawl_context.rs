@@ -1129,10 +1129,6 @@ struct AttemptItem {
 /// ending `failed` (ADR 0093, ADR 0109; ticket #1477).
 ///
 /// Covers: `story:11-1033`, `story:11-1034`
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercises skip, retry, stale context across attempts and verifies committed records and outcomes in one live crawl"
-)]
 #[test]
 fn attempt_endings_skip_retry_and_stale_context_discard_staged_outputs() {
     let env = TestEnv::new();
@@ -1400,10 +1396,6 @@ fn attempt_endings_skip_retry_and_stale_context_discard_staged_outputs() {
 /// keeps its own code and retryable flag (ADRs 0079, 0093, 0109; ticket #1477).
 ///
 /// Covers: `story:11-1035`
-#[expect(
-    clippy::too_many_lines,
-    reason = "runs live crawls with crawl.retry.handler_failed off and on for plain errors and retryable/non-retryable GoodfetchErrors"
-)]
 #[test]
 fn handler_failed_respects_retry_setting_and_preserves_goodfetch_error() {
     let env = TestEnv::new();
@@ -1655,10 +1647,6 @@ type LatePushError = Arc<Mutex<Option<(String, Option<String>)>>>;
 /// is the one that counts (#217's case through `CrawlContext`; ticket #1477).
 ///
 /// Covers: `story:11-1033`, `story:11-1035`
-#[expect(
-    clippy::too_many_lines,
-    reason = "runs a live timeout-and-retry crawl verifying staged record discard, late push refusal, and winning retry commit"
-)]
 #[test]
 fn handler_past_timeout_ends_attempt_and_retried_commit_counts() {
     let env = TestEnv::new();

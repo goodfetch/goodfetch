@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "synchronous integration test prepares profile directories and inspects files on disk"
 )]
-#![expect(
-    clippy::too_many_lines,
-    reason = "end-to-end Proving ground flows walk setup, browser execution, reset gate, and assertions together"
-)]
 
 use goodfetch_test_support::{
     Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache, cli,

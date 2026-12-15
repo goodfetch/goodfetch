@@ -604,7 +604,7 @@ pub fn main(start: &Start) -> ExitCode {
         &log_events,
         ObserveConfig {
             home: home.as_ref(),
-            settings: settings.as_ref().and_then(|read| read.as_ref().ok()),
+            settings: read,
             masks: &masks,
             keys: &keys,
         },
@@ -612,16 +612,9 @@ pub fn main(start: &Start) -> ExitCode {
         Ok(installed) => installed,
         Err(exit) => return exit,
     };
-    let identity = match identity(start, &environment) {
+    let identity = match resolve_identity(start, &environment, &human) {
         Ok(identity) => identity,
-        Err(Refused::Setting(error)) => return identity::refused_setting(start, &error, &human),
-        Err(Refused::Version) => {
-            tracing::error!(
-                version = start.version,
-                "the executable's version is no Product version"
-            );
-            return ExitCode::FAILURE;
-        }
+        Err(exit) => return exit,
     };
     let Ok(engine) = build_engine(
         start,
@@ -673,6 +666,24 @@ pub fn main(start: &Start) -> ExitCode {
         &environment,
         &human,
     )
+}
+
+fn resolve_identity(
+    start: &Start,
+    environment: &BTreeMap<OsString, OsString>,
+    human: &Human,
+) -> Result<Identity, ExitCode> {
+    match identity(start, environment) {
+        Ok(identity) => Ok(identity),
+        Err(Refused::Setting(error)) => Err(identity::refused_setting(start, &error, human)),
+        Err(Refused::Version) => {
+            tracing::error!(
+                version = start.version,
+                "the executable's version is no Product version"
+            );
+            Err(ExitCode::FAILURE)
+        }
+    }
 }
 
 /// Builds the process's [`Engine`], choosing the minimal Browser host

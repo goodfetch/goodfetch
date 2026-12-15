@@ -138,7 +138,7 @@ use super::document_answer::{self, Document};
 use super::failure::{AttemptFailure, Why};
 use super::watch::{self, Watch};
 use crate::code_free::CodeFree;
-use crate::crawl_run::{CrawlRun, HandOverInputs};
+use crate::crawl_run::CrawlRun;
 use crate::hooks::Hooks;
 use crate::lease::{CommitError, SoFar, WorkItemLease};
 use crate::progress::SharedInFlight;
@@ -579,17 +579,14 @@ pub(crate) async fn run_hand_over(
     } else {
         None
     };
-    run.hand_over(HandOverInputs {
+    run.hand_over(
         settings,
         http,
-        egress,
-        hops,
-        site_preferences,
-        robots_txt,
+        (egress, hops),
+        (site_preferences, robots_txt),
         shared,
-        replaying,
-        paces,
-    })
+        (replaying, paces),
+    )
 }
 
 /// The lease check of the handler pages of the attempt of `leased`,

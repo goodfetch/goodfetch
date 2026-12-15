@@ -92,9 +92,8 @@ pub(crate) enum CompileScope {
     /// crates (plus transitive reverse dependants and dep-info/literal readers),
     /// with explicit booleans gating each `ExclusiveTarget` check.
     Crates {
-        /// Sorted affected workspace crates (`changed_crates ∪ transitive
-        /// reverse dependants across normal, build, and dev dependencies ∪
-        /// dep-info/literal-reader crates`).
+        /// Changed crates and readers, their reverse dependants across all
+        /// dependency kinds, and the workspace build helpers they require.
         crates: BTreeSet<String>,
         /// True iff at least one crate in `crates` declares a `bench` or
         /// `example` target.
@@ -222,7 +221,7 @@ pub(crate) fn classify(
     }
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
-    let affected = with_dependants(
+    let mut pending = with_dependants(
         &members,
         &scan.seed_crates,
         |krate| krate.name.as_str(),
@@ -231,14 +230,24 @@ pub(crate) fn classify(
 
     let mut crates = BTreeSet::new();
     let mut include_benches_examples = false;
-    for krate in affected {
+    while let Some(krate) = pending.pop() {
+        if !crates.insert(krate.name.clone()) {
+            continue;
+        }
         if let Some(reason) = workspace_crate_trigger(krate) {
             return CompileScope::Workspace { reason };
         }
         if !krate.benches.is_empty() || !krate.examples.is_empty() {
             include_benches_examples = true;
         }
-        crates.insert(krate.name.clone());
+        // Resolver 3 separates build-script features from a helper's own
+        // targets. Select those targets for parity without treating the
+        // helper as changed and pulling in its other users.
+        for name in &krate.build_dependencies {
+            if let Some(&helper) = crates_by_name.get(name.as_str()) {
+                pending.push(helper);
+            }
+        }
     }
 
     if crates.contains("goodfetch-protocol")
@@ -646,6 +655,7 @@ mod tests {
             folder: RepoPath::new(folder),
             dependencies: names(dependencies),
             built_from: names(dependencies),
+            build_dependencies: BTreeSet::new(),
             benches: BTreeSet::new(),
             examples: BTreeSet::new(),
             executable: false,
@@ -816,6 +826,38 @@ mod tests {
                 run_clippy_excluded: false,
                 run_codegen: false,
                 run_compat: true,
+            }
+        );
+    }
+
+    #[test]
+    fn compile_scope_follows_build_helpers_without_selecting_their_other_users() {
+        let mut ws = workspace_fixture();
+        let mut generator = crate_entry("generator", "crates/generator", &["schema"]);
+        generator.build_dependencies = names(&["schema"]);
+        let mut app = crate_entry("app", "crates/app", &["generator", "goodfetch-engine"]);
+        app.build_dependencies = names(&["generator"]);
+        ws.crates.extend([
+            app,
+            generator,
+            crate_entry("schema", "crates/schema", &[]),
+            crate_entry("other", "crates/other", &["generator"]),
+        ]);
+
+        let scope = classify(
+            &ws,
+            &paths(&["crates/app/src/lib.rs"]),
+            &ScopeEvidence::default(),
+        );
+
+        assert_eq!(
+            scope,
+            CompileScope::Crates {
+                crates: names(&["app", "generator", "schema"]),
+                include_benches_examples: false,
+                run_clippy_excluded: false,
+                run_codegen: false,
+                run_compat: false,
             }
         );
     }

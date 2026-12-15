@@ -67,6 +67,8 @@ pub(crate) struct Crate {
     /// The workspace members its build depends on (normal and build
     /// dependencies, not dev): a change to one changes its executable.
     pub(crate) built_from: BTreeSet<String>,
+    /// Workspace members used as build dependencies by its build script.
+    pub(crate) build_dependencies: BTreeSet<String>,
     /// Its bench targets' names.
     pub(crate) benches: BTreeSet<String>,
     /// Its example targets' names (used by `compile_scope` for
@@ -317,22 +319,24 @@ fn crates(root: &Path, packages: &[metadata::Package], non_rust: &[Package]) -> 
                     );
                 }
             }
+            let dependencies = package
+                .dependencies
+                .iter()
+                .filter(|dependency| members.contains(dependency.name.as_str()));
             Ok(Crate {
                 name: package.name.clone(),
                 folder: relative(root, folder)?,
-                dependencies: package
-                    .dependencies
-                    .iter()
-                    .filter(|dependency| members.contains(dependency.name.as_str()))
+                dependencies: dependencies
+                    .clone()
                     .map(|dependency| dependency.name.clone())
                     .collect(),
-                built_from: package
-                    .dependencies
-                    .iter()
-                    .filter(|dependency| {
-                        members.contains(dependency.name.as_str())
-                            && dependency.kind.as_deref() != Some("dev")
-                    })
+                built_from: dependencies
+                    .clone()
+                    .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
+                    .map(|dependency| dependency.name.clone())
+                    .collect(),
+                build_dependencies: dependencies
+                    .filter(|dependency| dependency.kind.as_deref() == Some("build"))
                     .map(|dependency| dependency.name.clone())
                     .collect(),
                 benches: package

@@ -305,7 +305,9 @@ pub(crate) async fn approve_permissions(
 /// `artifact_unavailable_offline` and `artifact_download_failed` for a
 /// pull that did not happen or failed, `plugin_artifact_refused` for an
 /// artifact the engine refuses, and `file_write_failed` when the store or
-/// the lockfile cannot be written. The lockfile is then left as it was.
+/// the lockfile cannot be written. A failure before the rename leaves the
+/// lockfile unchanged. If syncing its folder fails after the rename, the
+/// new pin may already be visible.
 ///
 /// # Cancel safety
 ///

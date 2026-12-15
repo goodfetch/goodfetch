@@ -118,6 +118,7 @@ fn lending_withdraws_only_the_browser_session_across_resume() {
     let first = pool.drawn(&key, "loan.test", SendsFrom::Browser, &ONE, start());
     assert!(pool.reserve_for_lend(&first.id));
     assert!(pool.ready_to_lend(&first.id));
+    pool.lend_changes(&first.id).unwrap().write(&file).unwrap();
     pool.finish_reservation(&first.id, true);
     assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
     pool.settle(&first, "loan.test", Effect::Neutral, &ONE, start());
@@ -132,7 +133,31 @@ fn lending_withdraws_only_the_browser_session_across_resume() {
 }
 
 #[test]
-fn lending_a_pinned_session_prevents_draws_without_retiring_it_even_after_resume() {
+fn a_delayed_score_cannot_restore_an_already_lent_session() {
+    let file = run_file();
+    let mut pool = pool(1);
+    let key = PoolKey::Run;
+    let first = pool.drawn(&key, "loan.test", SendsFrom::Browser, &ONE, start());
+    let peer = pool.drawn(&key, "loan.test", SendsFrom::Browser, &ONE, start());
+    assert!(pool.reserve_for_lend(&first.id));
+    pool.settle(&peer, "loan.test", Effect::Success, &ONE, start());
+    let delayed = pool.changes();
+    pool.lend_changes(&first.id).unwrap().write(&file).unwrap();
+    pool.finish_reservation(&first.id, true);
+    pool.changes().write(&file).unwrap();
+    delayed.write(&file).unwrap();
+
+    let mut resumed = SessionPool::open(&file, Entropy::seeded(2)).unwrap();
+    let next = resumed.drawn(&key, "loan.test", SendsFrom::Browser, &ONE, start());
+    assert_ne!(next.id, first.id);
+}
+
+#[rstest]
+#[case::live(false)]
+#[case::resumed(true)]
+fn lending_a_pinned_session_prevents_draws_without_retiring_it_even_after_resume(
+    #[case] resume: bool,
+) {
     let file = run_file();
     let key = PoolKey::Run;
     let mut pool = pool(1).with_exempt_pools([key.clone()].into());
@@ -141,35 +166,38 @@ fn lending_a_pinned_session_prevents_draws_without_retiring_it_even_after_resume
     let refused = pool.hold_refusal(&key).unwrap();
     pool.settle(&refused, "loan.test", Effect::Neutral, &ONE, start());
     assert!(pool.ready_to_lend(&first.id));
+    pool.lend_changes(&first.id).unwrap().write(&file).unwrap();
     pool.finish_reservation(&first.id, true);
     pool.settle(&first, "loan.test", Effect::Neutral, &ONE, start());
     assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
     pool.changes().write(&file).unwrap();
-    let mut resumed = SessionPool::open(&file, Entropy::seeded(2))
-        .unwrap()
-        .with_exempt_pools([key.clone()].into());
-    for sessions in [&mut pool, &mut resumed] {
-        let wanted = Wanted {
-            domain_key: "loan.test",
-            host: "loan.test",
-            sends_from: SendsFrom::Browser,
-        };
-        assert!(
-            sessions
-                .draw(&key, &wanted, &ONE, start(), || true)
-                .is_none()
-        );
-        assert!(
-            sessions
-                .draw_reusing(&key, "loan.test", SendsFrom::Browser, &ONE, start())
-                .is_none()
-        );
-        assert_eq!(sessions.reserved_session(&key).unwrap().id, first.id);
-        let transport = sessions.drawn(&key, "loan.test", SendsFrom::Transport, &ONE, start());
-        assert!(!sessions.reserve_for_lend(&transport.id));
-        assert_ne!(transport.id, first.id);
-        assert_eq!(sessions.drain_notices().closable, Vec::<SessionId>::new());
-    }
+    let mut sessions = if resume {
+        SessionPool::open(&file, Entropy::seeded(2))
+            .unwrap()
+            .with_exempt_pools([key.clone()].into())
+    } else {
+        pool
+    };
+    let wanted = Wanted {
+        domain_key: "loan.test",
+        host: "loan.test",
+        sends_from: SendsFrom::Browser,
+    };
+    assert!(
+        sessions
+            .draw(&key, &wanted, &ONE, start(), || true)
+            .is_none()
+    );
+    assert!(
+        sessions
+            .draw_reusing(&key, "loan.test", SendsFrom::Browser, &ONE, start())
+            .is_none()
+    );
+    assert_eq!(sessions.reserved_session(&key).unwrap().id, first.id);
+    let transport = sessions.drawn(&key, "loan.test", SendsFrom::Transport, &ONE, start());
+    assert!(!sessions.reserve_for_lend(&transport.id));
+    assert_ne!(transport.id, first.id);
+    assert_eq!(sessions.drain_notices().closable, Vec::<SessionId>::new());
 }
 
 fn serving(id: &str, proxy_tier: ProxyTier, revalidate: bool) -> ServingSession {

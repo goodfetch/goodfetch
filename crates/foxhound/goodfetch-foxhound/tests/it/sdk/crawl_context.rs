@@ -2403,6 +2403,7 @@ fn drive_lent_ws(
 #[derive(Default)]
 struct LentOutcome {
     held_ws: Option<(LoopbackWs, String)>,
+    attempts: Vec<(String, u32)>,
     sessions: Vec<goodfetch_protocol::page::SessionId>,
     nav_error: Option<String>,
     allowed_ok: bool,
@@ -2590,7 +2591,11 @@ async fn handle_lent_attempt(
     state: Arc<Mutex<LentOutcome>>,
 ) -> Result<(), goodfetch_foxhound::BoxError> {
     let session = ctx.page()?.session();
-    state.lock().unwrap().sessions.push(session.id().clone());
+    {
+        let mut outcome = state.lock().unwrap();
+        outcome.attempts.push((ctx.id().to_owned(), ctx.attempt()));
+        outcome.sessions.push(session.id().clone());
+    }
     if ctx.attempt() == 1 {
         let opened = ctx.page()?.lend().await?;
         let auth = opened
@@ -2712,8 +2717,14 @@ fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() 
         outcome.post_lease_stopped,
         "calls on the lent page must stop once its attempt's lease ends"
     );
-    assert!(
-        report.report.usage.requests >= 2,
+    // Admission charges one request per attempt. Lending and navigating
+    // within the handler do not admit another crawl request.
+    let [(first, 1), (retry, 2)] = outcome.attempts.as_slice() else {
+        panic!("expected exactly two attempts, got {:?}", outcome.attempts);
+    };
+    assert_eq!(first, retry);
+    assert_eq!(
+        report.report.usage.requests, 2,
         "discarded attempt's requests must be counted in report.usage: {:?}",
         report.report.usage
     );
@@ -2732,6 +2743,120 @@ fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() 
             .collect::<Vec<_>>(),
         ["session-1", "session-3"]
     );
+}
+
+/// A separate reader must see the reservation before the handler returns.
+/// Covers: `operation:page.lend`, `operation:run.checkpoint`
+#[test]
+fn a_checkpoint_during_a_loan_never_assigns_the_lent_session_again() {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let host = "1.access-policy.test";
+    let first = site.url(host, "/catalog/2");
+    let next = site.url(host, "/catalog/1");
+    let checkpoint = env.folder().join("lent-checkpoint.sqlite");
+    real_time_runtime().block_on(async {
+        let settings = Settings::new()
+            .set(fetch::TIER, fetch::Tier::Browser)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO));
+        let foxhound = Foxhound::connect(super::options(&env).settings(settings))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let label = page.clone();
+        let opened = Arc::new(tokio::sync::Notify::new());
+        let saved = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&opened);
+        let resume = Arc::clone(&saved);
+        let seed = Seed::new(&first, &page, ());
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let initial = ctx.url() == first;
+                let (next, label) = (next.clone(), label.clone());
+                let (signal, resume) = (Arc::clone(&signal), Arc::clone(&resume));
+                async move {
+                    assert_eq!(ctx.page()?.session().id().0, "session-1");
+                    if initial {
+                        // Persist a normal draw before the next request lends it.
+                        ctx.enqueue(next, &label, ()).await?;
+                    } else {
+                        let _loan = ctx.page()?.lend().await?;
+                        signal.notify_one();
+                        resume.notified().await;
+                    }
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let run = foxhound.start_crawl(&crawl, [seed]).await.unwrap();
+        let mut serving = std::pin::pin!(crawl.serve(&run));
+        tokio::select! {
+            done = &mut serving => panic!("serve finished before loan: {done:?}"),
+            () = opened.notified() => {}
+        }
+        run.run()
+            .checkpoint()
+            .await
+            .unwrap()
+            .save_as(&checkpoint)
+            .await
+            .unwrap();
+        saved.notify_one();
+        assert_eq!(serving.await.unwrap().report.lifecycle, Lifecycle::Finished);
+        foxhound.close().await.unwrap();
+    });
+    assert_checkpoint_draws_another_session(&env, &checkpoint, host);
+}
+
+fn assert_checkpoint_draws_another_session(
+    env: &TestEnv,
+    checkpoint: &std::path::Path,
+    host: &str,
+) {
+    use goodfetch_session_pool::{PoolKey, PoolSettings, SendsFrom, SessionPool, Wanted};
+    let file = rusqlite::Connection::open_with_flags(
+        checkpoint,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (was_lent, retired_because, opened_at): (bool, Option<String>, i64) = file
+        .query_row(
+            "SELECT was_lent, retired_because, opened_at FROM pool_sessions WHERE pool = '' AND position = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+    let mut pool = SessionPool::open(
+        &file,
+        goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+    )
+    .unwrap();
+    let next = pool
+        .draw(
+            &PoolKey::Run,
+            &Wanted {
+                domain_key: "access-policy.test",
+                host,
+                sends_from: SendsFrom::Browser,
+            },
+            &PoolSettings {
+                max_size: 4,
+                max_uses: 50,
+                max_age: Duration::from_hours(1),
+                max_error_score: 3,
+                growth: goodfetch_session_pool::Growth::OnDemand,
+                session_concurrency: None,
+                affinity: goodfetch_session_pool::Affinity::Host,
+                trial_interval: None,
+            },
+            std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(opened_at).unwrap()),
+            || true,
+        )
+        .unwrap();
+    assert_ne!(next.id.0, "session-1");
+    assert!(was_lent);
+    assert_eq!(retired_because.as_deref(), Some("lent"));
 }
 
 /// A Profile directory in place permits lending (ADR 0089) but cannot

@@ -92,6 +92,10 @@ pub enum CosmeticSelectors {
 /// A boxed future of [`BrowserPages`]'s.
 pub type Opening<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Poll only after binding the endpoint. Dropping this reservation before
+/// then cancels it. A write already submitted can still commit on cancellation.
+pub type LendCommit = Opening<'static, Result<(), goodfetch_engine::run_state::RunStateError>>;
+
 /// Who is opening a page or Session in `goodfetch-page` (ADR 0087; #2288).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageOpening<'a> {
@@ -1032,8 +1036,8 @@ pub type DocumentJudgment<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>>
 pub trait NavigationGate: Debug + Send + Sync {
     /// Ask the attempt's owner to reserve its pool Session until all peer
     /// work items have finished. Gates without a pool cannot grant a lend.
-    fn reserve_for_lend(&self, _session: SessionId) -> Opening<'_, bool> {
-        Box::pin(std::future::ready(false))
+    fn reserve_for_lend(&self, _session: SessionId) -> Opening<'_, Option<LendCommit>> {
+        Box::pin(std::future::ready(None))
     }
 
     /// Admits `navigation` with a permit, or refuses it: a refused request

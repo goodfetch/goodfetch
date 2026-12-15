@@ -100,8 +100,9 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
-    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, LendCommit, Navigation,
+    NavigationGate, NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse,
+    Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -314,8 +315,8 @@ pub trait HopChecks: Send + Sync {
         &self,
         _session: SessionId,
         _lease: Arc<dyn LeaseCheck>,
-    ) -> Gating<'_, bool> {
-        Box::pin(std::future::ready(false))
+    ) -> Gating<'_, Option<LendCommit>> {
+        Box::pin(std::future::ready(None))
     }
 
     /// Where `hop` leads its request, as the Frontier judges a redirect
@@ -1100,7 +1101,7 @@ impl LeaseCheck for EndedLease {
 }
 
 impl NavigationGate for Gate {
-    fn reserve_for_lend(&self, session: SessionId) -> Gating<'_, bool> {
+    fn reserve_for_lend(&self, session: SessionId) -> Gating<'_, Option<LendCommit>> {
         self.0
             .of_run
             .hops

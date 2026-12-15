@@ -82,15 +82,18 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::{Durability, RunStateOptions, RunStateTables, Syncing, run_row};
 use goodfetch_engine::runs::lifecycle::{self, Next, RunEvent};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_fetch_tier::{HeldPlace, HopChecks};
 use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
 use goodfetch_protocol::foxhound::frontier::{
     CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLink,
     EnqueuedLinks, HttpMethod, NotAddedReason,
 };
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
+use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::{Locator, PageId};
 use goodfetch_protocol::run::durability::BatchThreshold;
 use goodfetch_protocol::run::{Lifecycle, RunId};
+use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SessionPool};
 use goodfetch_test_support::{CrashKind, CrashVfs, TestEnv, after_crash};
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -106,7 +109,8 @@ use crate::policy::CrawlPolicy;
 use crate::run_state::admission::{Enqueue, Link, LinksBatch, LinksRequest};
 use crate::run_state::asks::{Ask, Queued, Staged};
 use crate::run_state::{
-    Asked, Asking, Message, Question, RunState, StateError, Stored, Tally, Unkeyed, Within, mailbox,
+    Asked, Asking, AttemptSessions, Escalated, Message, PoolStatus, Question, RunState, StateError,
+    Stored, Tally, Unkeyed, Within, mailbox,
 };
 use crate::staging::Staging;
 use crate::tier_choice::TierChoices;
@@ -2670,6 +2674,233 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     assert_eq!(subject.crawl().state.undrawn(), 0);
     drop(drawn0);
     assert_eq!(pending.read(), 0);
+}
+
+/// A real Run writer, live leases and one shared browser Session.
+/// Settle the Session separately from the work item's eventual outcome.
+fn loan_subject() -> Subject {
+    let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0, 1, 2]);
+    assert_eq!(subject.seal().len(), 2);
+    assert_eq!(subject.seal().len(), 1);
+    assert_eq!(subject.lease(3).len(), 3);
+    let pool = SessionPool::open(&subject.reader(), Entropy::seeded(subject.env.seed())).unwrap();
+    subject.crawl().state.pool = pool.with_exempt_pools([PoolKey::Run].into());
+    subject
+}
+
+fn browser_draw(leased: &Leased) -> Escalated {
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    Escalated {
+        attempt: leased.attempt_key().owned(),
+        labels: Arc::new(crate::labels::Declared::none(&resolved)),
+        pool: PoolKey::Run,
+        domain_key: KEY.to_owned(),
+        host: "shop.test".to_owned(),
+        settings: PoolSettings::of(&resolved),
+        now: ended_at(),
+        place: HeldPlace::default(),
+    }
+}
+
+impl Crawl {
+    async fn draw_browser(&mut self, index: usize) -> ServingSession {
+        let asking = self.asking.clone();
+        let drawn = self
+            .asks(asking.escalated(browser_draw(&self.attempts[index].leased)))
+            .await;
+        assert!(drawn.status == PoolStatus::Exempt);
+        drawn.session
+    }
+
+    fn settle_browser(&mut self, index: usize, session: &ServingSession) {
+        self.state.settle_sessions(
+            AttemptSessions {
+                session,
+                escalated: None,
+                transport: None,
+                site_files: None,
+                transport_answered: false,
+            },
+            &self.attempts[index].leased,
+            Effect::Neutral,
+            &browser_draw(&self.attempts[index].leased).settings,
+            ended_at(),
+        );
+    }
+
+    async fn reserve_browser(
+        &mut self,
+        session: &ServingSession,
+    ) -> goodfetch_fetch_tier::Gating<'static, Result<(), goodfetch_engine::run_state::RunStateError>>
+    {
+        let asking = self.asking.clone();
+        let lend =
+            asking.reserve_for_lend(session.id.clone(), Arc::new(self.attempts[0].lease.clone()));
+        let (reserved, ()) = tokio::join!(lend, self.answer_next());
+        reserved.expect("an exclusive holder can bind")
+    }
+
+    async fn answer_next(&mut self) {
+        let Some(Message::Question(question)) = self.asked.next().await else {
+            panic!("expected a Session loan question");
+        };
+        self.state.answer(question).await;
+    }
+}
+
+#[rstest]
+#[case::requester_settles_first(0, false)]
+#[case::peer_settles_first(1, true)]
+fn lending_requires_the_requester_to_keep_its_hold(#[case] settled: usize, #[case] granted: bool) {
+    use futures_util::FutureExt as _;
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        let peer = crawl.draw_browser(1).await;
+        assert_eq!(session.id, peer.id);
+        let asking = crawl.asking.clone();
+        let mut lend = asking.reserve_for_lend(
+            session.id.clone(),
+            Arc::new(crawl.attempts[0].lease.clone()),
+        );
+        assert!((&mut lend).now_or_never().is_none());
+        crawl.answer_next().await;
+        assert!((&mut lend).now_or_never().is_none());
+        crawl.settle_browser(settled, &session);
+        assert_eq!(
+            lend.now_or_never().map(|reserved| reserved.is_some()),
+            Some(granted)
+        );
+    });
+    subject.close();
+}
+
+#[test]
+fn lending_an_earlier_attempt_cannot_use_the_hold_of_its_retry() {
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        let asking = crawl.asking.clone();
+        let late = asking.reserve_for_lend(
+            session.id.clone(),
+            Arc::new(crawl.attempts[0].lease.clone()),
+        );
+        crawl.settle_browser(0, &session);
+        let retry = crawl.attempts[0]
+            .leased
+            .clone()
+            .after(Again::Retried)
+            .unwrap();
+        let drawn = crawl.asks(asking.escalated(browser_draw(&retry))).await;
+        assert_eq!(drawn.session.id, session.id);
+        let (reserved, ()) = tokio::join!(late, crawl.answer_next());
+        assert!(reserved.is_none());
+    });
+    subject.close();
+}
+
+#[test]
+fn lending_cancelled_after_binding_discards_the_queued_grant() {
+    use futures_util::FutureExt as _;
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        let mut commit = crawl.reserve_browser(&session).await;
+        assert!((&mut commit).now_or_never().is_none());
+        drop(commit);
+        crawl.answer_next().await;
+        assert_eq!(crawl.draw_browser(1).await.id, session.id);
+    });
+    subject.close();
+}
+
+#[test]
+fn lending_cancelled_while_waiting_does_not_refuse_the_next_draw() {
+    use futures_util::FutureExt as _;
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        let peer = crawl.draw_browser(1).await;
+        let asking = crawl.asking.clone();
+        let mut lend = asking.reserve_for_lend(
+            session.id.clone(),
+            Arc::new(crawl.attempts[0].lease.clone()),
+        );
+        assert!((&mut lend).now_or_never().is_none());
+        crawl.answer_next().await;
+        drop(lend);
+        assert_eq!(crawl.draw_browser(2).await.id, peer.id);
+    });
+    subject.close();
+}
+
+#[test]
+fn lending_cancelled_before_binding_releases_the_pinned_session() {
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        drop(crawl.reserve_browser(&session).await);
+        assert_eq!(crawl.draw_browser(1).await.id, session.id);
+    });
+    subject.close();
+}
+
+#[test]
+fn lending_requires_the_writer_to_commit_the_first_pinned_draw() {
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    let session = subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        let commit = crawl.reserve_browser(&session).await;
+        let (granted, ()) = tokio::join!(commit, crawl.answer_next());
+        granted.unwrap();
+        session
+    });
+    let reopened = SessionPool::open(&subject.reader(), Entropy::seeded(subject.env.seed()))
+        .unwrap()
+        .with_exempt_pools([PoolKey::Run].into());
+    assert_eq!(
+        reopened.reserved_session(&PoolKey::Run).unwrap().id,
+        session.id
+    );
+    subject.close();
+}
+
+#[test]
+fn lending_never_grants_a_session_when_its_write_is_refused() {
+    let mut subject = loan_subject();
+    let crawl = subject.crawl.as_mut().unwrap();
+    subject.runtime.block_on(async {
+        let session = crawl.draw_browser(0).await;
+        crawl
+            .writer
+            .write(|file| {
+                file.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_loan BEFORE INSERT ON pool_sessions
+             WHEN NEW.was_lent BEGIN SELECT RAISE(ABORT, 'loan rejected'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let commit = crawl.reserve_browser(&session).await;
+        let (granted, ()) = tokio::join!(commit, crawl.answer_next());
+        assert!(matches!(
+            granted,
+            Err(goodfetch_engine::run_state::RunStateError::Sqlite { .. })
+        ));
+        assert_eq!(crawl.draw_browser(1).await.id, session.id);
+    });
+    subject.close();
 }
 
 /// Regression proof for F1(b) against the real [`RunState`] actor:

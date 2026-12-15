@@ -45,7 +45,7 @@
 //! nothing.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -53,7 +53,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::admission::PermitAnswer;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_state::RunStateError;
-use goodfetch_fetch_tier::{ChainHop, HopAnswer, HopChecks};
+use goodfetch_fetch_tier::{ChainHop, Gating, HopAnswer, HopChecks};
 use goodfetch_frontier::Hop;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, SeedAttempt};
@@ -65,6 +65,7 @@ use super::admission::{Enqueue, LinksBatch};
 use super::{DrawnSession, StateError};
 use crate::labels;
 use crate::partition::DomainHandoffSnapshot;
+use crate::work_items::AttemptKey;
 
 /// How many questions wait in the loop's mailbox before the next task
 /// waits to send its own.
@@ -182,11 +183,11 @@ pub(crate) struct PermitAsk {
 /// an escalated attempt's draw, which memory answers. A stored question is
 /// boxed: it is the larger variant, more than twice the other on Windows.
 pub(crate) enum Question {
-    /// A request to lend a handler's Session once its peers finish.
+    /// Only the calling future owns the reservation. A dropped caller
+    /// invalidates even a message that the mailbox has yet to deliver.
     Lend {
-        session: SessionId,
-        lease: Arc<dyn LeaseCheck>,
-        answer: oneshot::Sender<bool>,
+        request: Weak<LendRequest>,
+        phase: LendPhase,
     },
     /// A question the run file answers.
     Stored(Box<Ask>),
@@ -197,12 +198,24 @@ pub(crate) enum Question {
     },
 }
 
+pub(crate) struct LendRequest {
+    pub(crate) session: SessionId,
+    pub(crate) attempt: AttemptKey<String>,
+    pub(crate) lease: Arc<dyn LeaseCheck>,
+}
+
+pub(crate) enum LendPhase {
+    Reserve(oneshot::Sender<()>),
+    Bound(oneshot::Sender<Result<(), RunStateError>>),
+}
+
 /// The draw of a Session whose client is its browser, for an attempt that
 /// escalated from a Session's own transport (#2416): from the pool `pool`
 /// of the crawl's `labels`, for a request on `domain_key` to `host`, under
 /// the Run's pool `settings` at `now`, holding `place`, the browser-page
 /// place its page takes (#2178).
 pub(crate) struct Escalated {
+    pub(crate) attempt: AttemptKey<String>,
     pub(crate) labels: std::sync::Arc<labels::Declared>,
     pub(crate) pool: PoolKey,
     pub(crate) domain_key: String,
@@ -304,6 +317,22 @@ impl Question {
 }
 
 impl Asking {
+    /// Only a loan needs a second message, once binding actually succeeded.
+    async fn lend(
+        &self,
+        request: &Arc<LendRequest>,
+        phase: LendPhase,
+    ) -> Result<(), RunStateError> {
+        self.work.count(Row::ActorRoundTrips);
+        self.mailbox
+            .send(Message::Question(Question::Lend {
+                request: Arc::downgrade(request),
+                phase,
+            }))
+            .await
+            .map_err(|_| RunStateError::Closed)
+    }
+
     /// Sends the loop the question `ask`; `Closed` once the loop ended.
     async fn send(&self, ask: Ask) -> Result<(), StateError> {
         self.mailbox
@@ -623,17 +652,26 @@ impl HopChecks for Asking {
         &self,
         session: SessionId,
         lease: Arc<dyn LeaseCheck>,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+    ) -> Gating<'_, Option<Gating<'static, Result<(), RunStateError>>>> {
         Box::pin(async move {
-            self.work.count(Row::ActorRoundTrips);
-            let (answer, answered) = oneshot::channel();
-            let question = Question::Lend {
+            let attempt = lease.effect_attempt()?;
+            let request = Arc::new(LendRequest {
                 session,
+                attempt: AttemptKey::new(attempt.crawl_request_id, attempt.lease_epoch),
                 lease,
-                answer,
-            };
-            self.mailbox.send(Message::Question(question)).await.is_ok()
-                && answered.await.unwrap_or(false)
+            });
+            let (ready, waiting) = oneshot::channel();
+            self.lend(&request, LendPhase::Reserve(ready)).await.ok()?;
+            waiting.await.ok()?;
+            let asking = self.clone();
+            let commit: Gating<'static, Result<(), RunStateError>> = Box::pin(async move {
+                let (answer, committed) = oneshot::channel();
+                asking.lend(&request, LendPhase::Bound(answer)).await?;
+                let result = committed.await.map_err(|_| RunStateError::Closed)?;
+                drop(request);
+                result
+            });
+            Some(commit)
         })
     }
 

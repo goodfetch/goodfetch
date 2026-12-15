@@ -79,7 +79,7 @@ use crate::labels;
 use crate::policy::crawl_domain_policy;
 use crate::policy::open_replay_bytes_or_path;
 use crate::run_state::admission::{self, Enqueue, Link};
-use crate::run_state::{Ask, Message, Question};
+use crate::run_state::{Ask, LendPhase, Message, Question};
 use crate::serving::{Crawls, Opened};
 use crate::staging::Staging;
 
@@ -416,6 +416,8 @@ pub(crate) async fn start_ephemeral_run(
 }
 
 pub(crate) struct EphemeralHandOver {
+    /// Only the isolated handler or Hook holds its lease alive.
+    pub(crate) scope: Arc<()>,
     pub(crate) http_tier: goodfetch_fetch_tier::HttpTier,
     pub(crate) hand_over: Arc<HandOver>,
     pub(crate) handle_statuses: BTreeSet<u16>,
@@ -475,7 +477,9 @@ pub(crate) async fn build_ephemeral_hand_over(
             )
         })?
         .second_copies();
+    let scope = Arc::new(());
     let lease_check = Arc::new(StaticLeaseCheck {
+        scope: Arc::downgrade(&scope),
         request_id: request_id.to_owned(),
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         run_id,
@@ -510,6 +514,7 @@ pub(crate) async fn build_ephemeral_hand_over(
         warc: None,
     });
     Ok(EphemeralHandOver {
+        scope,
         http_tier,
         hand_over,
         handle_statuses,
@@ -882,6 +887,7 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
     };
 
     let EphemeralHandOver {
+        scope,
         http_tier,
         hand_over,
         handle_statuses,
@@ -1028,6 +1034,7 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
                     run,
                     opened,
                     request_id,
+                    &page_guard.session_id,
                     sent,
                     &mut enqueued_log,
                     &mut seeds_log,
@@ -1049,6 +1056,7 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
     };
 
     // Always close the page/browser session even if `send_noted` failed.
+    drop(scope);
     page_guard.close().await;
     let ended = ended_result?;
 
@@ -1231,6 +1239,7 @@ async fn drive_handler_and_asks(
     run: &Arc<CrawlRun>,
     opened: &mut Opened,
     request_id: &str,
+    session_id: &SessionId,
     mut sent: Sent<CrawlRequestHandled>,
     enqueued_log: &mut Vec<StagedEnqueue>,
     seeds_log: &mut Vec<StagedSeed>,
@@ -1246,7 +1255,7 @@ async fn drive_handler_and_asks(
                 let Some(msg) = maybe_msg else {
                     return answer_fut.await;
                 };
-                handle_ask(run, opened, request_id, msg, enqueued_log, seeds_log).await;
+                handle_ask(run, opened, request_id, session_id, msg, enqueued_log, seeds_log).await;
             }
         }
     }
@@ -1260,12 +1269,40 @@ pub(crate) async fn handle_ask(
     run: &Arc<CrawlRun>,
     opened: &Opened,
     request_id: &str,
+    session_id: &SessionId,
     message: Message,
     enqueued_log: &mut Vec<StagedEnqueue>,
     seeds_log: &mut Vec<StagedSeed>,
 ) {
-    let Message::Question(Question::Stored(ask)) = message else {
-        return;
+    let ask = match message {
+        Message::Question(Question::Stored(ask)) => ask,
+        Message::Question(Question::Lend { request, phase }) => {
+            // ADR 0105 has a single attempt and no reusable pool or commit.
+            // Only its active browser Page can authorize either handoff.
+            if let Some(caller) = request.upgrade()
+                && caller.attempt.work_item == request_id
+                && caller.attempt.lease_epoch == SYNTHETIC_LEASE_EPOCH
+                && &caller.session == session_id
+                && caller.lease.check().is_ok()
+                && opened
+                    .staging
+                    .active_page(request_id, SYNTHETIC_LEASE_EPOCH)
+                    .is_some_and(|active| active.tier == FetchTier::Browser)
+            {
+                match phase {
+                    LendPhase::Reserve(ready) => {
+                        let _ = ready.send(());
+                    }
+                    LendPhase::Bound(answer) => {
+                        let _ = answer.send(Ok(()));
+                    }
+                }
+            }
+            return;
+        }
+        Message::Question(Question::Escalated { .. })
+        | Message::Permit(_)
+        | Message::Partition(_) => return,
     };
     let state = run.state();
     let work = run.identity().metrics().counted_work().clone();
@@ -1725,6 +1762,7 @@ fn seed_prior_effects(
 
 #[derive(Debug)]
 pub(crate) struct StaticLeaseCheck {
+    scope: std::sync::Weak<()>,
     pub(crate) request_id: String,
     pub(crate) lease_epoch: u64,
     pub(crate) run_id: goodfetch_protocol::run::RunId,
@@ -1732,7 +1770,7 @@ pub(crate) struct StaticLeaseCheck {
 
 impl LeaseCheck for StaticLeaseCheck {
     fn check(&self) -> Result<(), LeaseEnded> {
-        Ok(())
+        self.scope.upgrade().map(|_| ()).ok_or(LeaseEnded::Released)
     }
 
     fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {

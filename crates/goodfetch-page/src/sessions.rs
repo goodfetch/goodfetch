@@ -482,6 +482,9 @@ struct Session {
     machine_binding: Option<String>,
     /// Whether this Session was ever lent via `page.lend()` (ADR 0089).
     was_lent: std::sync::OnceLock<()>,
+    /// The serving identity the crawl must reserve, distinct from the
+    /// browser's own position in the Run.
+    pool_id: Option<SessionId>,
     /// The current pooled endpoint's revocation and cleanup, awaited before
     /// retirement even if its owner already discarded the handler's Page.
     close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
@@ -1052,6 +1055,7 @@ enum Opener {
     /// page. Its egress relay binds the rotation position the pool gave
     /// it, when it gave one.
     Pool {
+        id: SessionId,
         address_ordinal: Option<u64>,
         proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
         local_cdp: Option<String>,
@@ -1243,15 +1247,26 @@ pub(crate) struct LendTeardownGuard {
 pub(crate) struct StartingLend {
     session: Arc<Session>,
     publishing: Option<LendTeardownGuard>,
+    reservation: Option<crate::page_value::LendCommit>,
     bound: bool,
 }
 
 impl StartingLend {
-    pub(crate) fn bound(mut self, close: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn bound(&mut self, close: impl Future<Output = ()> + Send + 'static) {
         if self.publishing.is_some() {
             *self.session.close_lend.lock() = Some(Box::pin(close));
         }
         self.bound = true;
+    }
+
+    pub(crate) async fn commit(&mut self, context: &CallContext) -> Result<(), CallError> {
+        if let Some(reservation) = self.reservation.take() {
+            reservation
+                .await
+                .map_err(|error| unavailable(&self.session.run, &error, context))?;
+        }
+        let _ = self.session.was_lent.set(());
+        Ok(())
     }
 }
 
@@ -1284,8 +1299,12 @@ impl LendTeardownGate {
         }
     }
 
+    fn active(&self) -> bool {
+        *self.tx.borrow() != 0
+    }
+
     pub(crate) async fn wait(&self) {
-        if *self.tx.borrow() == 0 {
+        if !self.active() {
             return;
         }
         let mut rx = self.tx.subscribe();
@@ -2132,6 +2151,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                pool_id: None,
                 close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
@@ -2629,6 +2649,10 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                pool_id: match opener {
+                    Opener::Pool { id, .. } => Some(id),
+                    Opener::Default => None,
+                },
                 close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
@@ -2940,6 +2964,7 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
+                pool_id: None,
                 close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
@@ -4148,6 +4173,7 @@ impl Sessions {
                     (&identity, &emulation),
                     (&own, pooled.source.clone()),
                     Opener::Pool {
+                        id: pooled.id.clone(),
                         address_ordinal: pooled.address_ordinal,
                         proxy_kind: pooled.proxy_kind,
                         local_cdp: pooled.local_cdp.clone(),
@@ -4239,7 +4265,7 @@ impl Sessions {
         let Some(open) = self.index.session(&session) else {
             return Ok(());
         };
-        if open.was_lent.get().is_some() {
+        if open.lend_teardown.active() || open.was_lent.get().is_some() {
             let run = &open.run.identity;
             let deadline =
                 Deadline::of_resolved(run.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
@@ -4881,12 +4907,43 @@ impl Sessions {
             .map_or_else(|| page_closed(page_id), |(_, life)| life.crashed()))
     }
 
+    /// The driver of a Spare page can acquire a different lease. Check the
+    /// original value and the Page ID it belonged to across every wait.
+    pub(crate) fn check_lend(
+        &self,
+        id: &PageId,
+        page: &OpenPage,
+        value: &PageValue,
+    ) -> Result<(), CallError> {
+        if let Some(lease) = value.lease()
+            && let Err(ended) = lease.check()
+        {
+            return Err(page
+                .life
+                .withheld(lease.withheld(ended, goodfetch_protocol::page::lend::PAGE_LEND.name)));
+        }
+        if !std::ptr::eq(value, page.driver.value().as_ref())
+            || !self
+                .index
+                .page(id)
+                .is_some_and(|current| Arc::ptr_eq(&page.0, &current.0))
+        {
+            return Err(page_closed(id));
+        }
+        page.check_usable(id)
+    }
+
     /// Transitions `session` from `Open` to `Lent` for `page.lend()` (ADR 0089).
     /// Refuses a quarantined Session with `session_reserved`, a `stealth`
     /// Session without `stealth.allow_runtime` with `capability_unavailable`,
     /// and a second concurrent lend on the same Session with
     /// `session_reserved`.
-    pub(crate) async fn begin_lend(&self, page: &OpenPage) -> Result<StartingLend, CallError> {
+    pub(crate) async fn begin_lend(
+        &self,
+        id: &PageId,
+        page: &OpenPage,
+        value: &PageValue,
+    ) -> Result<StartingLend, CallError> {
         let session = &page.session;
         let open = self
             .index
@@ -4901,31 +4958,14 @@ impl Sessions {
             return Err(refusal);
         }
         let pooled = open.life.pooled();
-        if pooled && open.was_lent.get().is_none() {
-            // The crawl's ServingSession ID differs from the browser's ID.
-            // Resolve it from the same binding that retirement uses.
-            let pooled_id = self
-                .state
-                .lock()
-                .await
-                .runs
-                .get(open.run.identity.id())
-                .and_then(|run| {
-                    run.pooled.iter().find_map(|(id, cell)| {
-                        (cell.get() == Some(&open.position)).then(|| id.clone())
-                    })
-                });
-            let value = page.driver.value();
-            let granted = match (value.gate(), pooled_id) {
-                (Some(gate), Some(id)) => gate.reserve_for_lend(id).await,
-                _ => false,
+        // A later attach by this holder is already permanently withdrawn.
+        let reservation = if pooled && open.was_lent.get().is_none() {
+            let reserved = match (value.gate(), &open.pool_id) {
+                (Some(gate), Some(pool_id)) => gate.reserve_for_lend(pool_id.clone()).await,
+                _ => None,
             };
-            if let Some(lease) = value.lease()
-                && let Err(ended) = lease.check()
-            {
-                return Err(lease.withheld(ended, goodfetch_protocol::page::lend::PAGE_LEND.name));
-            }
-            if !granted {
+            self.check_lend(id, page, value)?;
+            if reserved.is_none() {
                 return Err(CallError::new(
                     &goodfetch_protocol::page::lend::SESSION_RESERVED,
                     "The Session is unavailable for an exclusive attach.",
@@ -4934,13 +4974,16 @@ impl Sessions {
                     },
                 ));
             }
-        }
+            reserved
+        } else {
+            None
+        };
         let publishing = pooled.then(|| open.lend_teardown.begin());
         open.life.apply(SessionEvent::Lend, None).map(drop)?;
-        let _ = open.was_lent.set(());
         Ok(StartingLend {
             session: open,
             publishing,
+            reservation,
             bound: false,
         })
     }
@@ -6864,6 +6907,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent,
+        pool_id: None,
         close_lend: crate::sync::Mutex::new(None),
         external_driver: tokio::sync::OnceCell::new(),
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),
@@ -8538,6 +8582,7 @@ mod favicon_suppression_tests {
 
     fn pool_opener() -> Opener {
         Opener::Pool {
+            id: goodfetch_protocol::page::SessionId("session-1".to_owned()),
             address_ordinal: None,
             proxy_kind: None,
             local_cdp: None,

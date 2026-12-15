@@ -412,6 +412,7 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
     let opener = match params["opener"].as_str().unwrap() {
         "default" => Opener::Default,
         _ => Opener::Pool {
+            id: goodfetch_protocol::page::SessionId("session-1".to_owned()),
             address_ordinal: None,
             proxy_kind: None,
             local_cdp: None,

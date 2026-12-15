@@ -16,7 +16,7 @@ use goodfetch_protocol::page::{PageId, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{Pages, check_chromium_family, check_lease, in_call};
+use super::{Pages, check_chromium_family, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
@@ -425,7 +425,23 @@ impl Pages {
             "lending a page (`page.lend()`) is only available on Chromium, not Firefox or WebKit (ADR 0089)",
             "use a Chromium browser to lend a page",
         )?;
-        check_lease(&page, PAGE_LEND.name)?;
+        tokio::select! {
+            biased;
+            () = context.cancelled() => Err(crate::browser_host::cancelled_by_client()),
+            ended = page.life.wait_ended() => Err(ended),
+            opened = self.open_lend(params, &page, context) => opened,
+        }
+    }
+
+    async fn open_lend(
+        &self,
+        params: PageLendParams,
+        page: &OpenPage,
+        context: &CallContext,
+    ) -> Result<CdpEndpointOpened, CallError> {
+        let value = page.driver.value();
+        self.sessions.check_lend(&params.page_id, page, &value)?;
+        let pool_hold = page.hold(PageHold::Held);
 
         // Effect window counts bodies as sent from the start of page.lend and
         // for any Effect opened while lent (ADR 0106, #749).
@@ -437,15 +453,17 @@ impl Pages {
 
         // Transition Session Open -> Lent (checks stealth.allow_runtime and
         // refuses second lend with `session_reserved`).
-        let starting = self.sessions.begin_lend(&page).await?;
-        check_lease(&page, PAGE_LEND.name)?;
-        self.sessions.update_recorded_source(&page.session).await;
+        let mut starting = self
+            .sessions
+            .begin_lend(&params.page_id, page, &value)
+            .await?;
+        self.sessions.check_lend(&params.page_id, page, &value)?;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
         let shared_host = !context.navigator(&page.run.identity).reads_files();
 
         let (on_detached, on_target_detached, on_lent_target_closed) =
-            self.lend_callbacks(&cdp_endpoint_id, &page, &params.page_id);
+            self.lend_callbacks(&cdp_endpoint_id, page, &params.page_id);
 
         let endpoint = match lending::start(LendStart {
             endpoint_id: cdp_endpoint_id.0.clone(),
@@ -470,22 +488,32 @@ impl Pages {
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
         let lend_shutdown = endpoint.cancelled();
+        // The listener's existing tracked owner handles teardown even if a
+        // caller disappears during the write or the audit, before publication.
+        let unpublished = lend_shutdown.clone().drop_guard();
         let restore_cancel = CancellationToken::new();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
             endpoint,
             _other_code: page.driver.attach_other_code(),
-            _pool_hold: page.hold(PageHold::Held),
+            _pool_hold: pool_hold,
             _external_driver: external_driver,
         });
         if !self
             .lends
             .insert_unless_finalized(Arc::clone(&open), restore_cancel)
         {
-            drop(open);
+            return Err(crate::errors::page_closed(&params.page_id));
         }
 
-        record_lend_audit(context, &page, &params.page_id, &cdp_endpoint_id).await;
+        self.sessions.check_lend(&params.page_id, page, &value)?;
+        if let Err(error) = starting.commit(context).await {
+            open.endpoint.handle().close_and_wait("closed").await;
+            self.sessions.check_lend(&params.page_id, page, &value)?;
+            return Err(error);
+        }
+        self.sessions.update_recorded_source(&page.session).await;
+        record_lend_audit(context, page, &params.page_id, &cdp_endpoint_id).await;
         trace::provenance(
             &page.run.trace,
             json!({
@@ -500,7 +528,12 @@ impl Pages {
 
         // End the lend automatically if its page closes or detaches, exiting
         // promptly when the lend ends first so no watcher task leaks.
-        self.spawn_lend_watcher(&page, cdp_endpoint_id.clone(), lend_shutdown);
+        self.sessions.check_lend(&params.page_id, page, &value)?;
+        if lend_shutdown.is_cancelled() {
+            return Err(crate::errors::page_closed(&params.page_id));
+        }
+        self.spawn_lend_watcher(page, cdp_endpoint_id.clone(), lend_shutdown);
+        unpublished.disarm();
 
         Ok(CdpEndpointOpened {
             cdp_endpoint_id,

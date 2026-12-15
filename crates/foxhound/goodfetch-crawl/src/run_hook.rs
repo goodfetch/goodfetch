@@ -399,6 +399,7 @@ async fn drive_with_asks<T>(
     run: &Arc<CrawlRun>,
     opened: &mut Opened,
     request_id: &str,
+    session_id: &SessionId,
     future: impl std::future::Future<Output = T>,
 ) -> T {
     let mut enqueued_log = Vec::new();
@@ -412,7 +413,7 @@ async fn drive_with_asks<T>(
                 let Some(msg) = maybe_msg else {
                     return fut.await;
                 };
-                handle_ask(run, opened, request_id, msg, &mut enqueued_log, &mut seeds_log).await;
+                handle_ask(run, opened, request_id, session_id, msg, &mut enqueued_log, &mut seeds_log).await;
             }
         }
     }
@@ -487,9 +488,11 @@ async fn execute_hook(
     let mut response_for_hook: Option<PageResponse> = None;
     let mut page_for_hook: Option<HookPageRef> = None;
     let _attempt_pages_hold;
+    let mut attempt_scope = None;
 
     if let Some((doc_status, doc_headers, doc_body, doc_origin)) = doc_parts {
         let EphemeralHandOver {
+            scope,
             http_tier,
             hand_over,
             handle_statuses: _,
@@ -507,6 +510,7 @@ async fn execute_hook(
         )
         .await?;
         _attempt_pages_hold = Some(tiers.attempt_pages(Arc::clone(&hand_over)));
+        attempt_scope = Some(scope);
 
         let (page_id, response, is_browser) = if use_browser {
             let pooled = PooledSession {
@@ -528,6 +532,7 @@ async fn execute_hook(
                 run,
                 opened,
                 request_id,
+                &session_id,
                 tiers.browser(&hand_over, &pooled, &crawl_request, context),
             )
             .await
@@ -587,7 +592,7 @@ async fn execute_hook(
             request_id: request_id.to_owned(),
             lease_epoch: SYNTHETIC_LEASE_EPOCH,
             run_id: run_id.clone(),
-            session_id,
+            session_id: session_id.clone(),
             page_id,
             is_browser,
             context: context.clone(),
@@ -626,11 +631,11 @@ async fn execute_hook(
                     .within(
                         &clock,
                         hook_decl.stage.waited_for(),
-                        drive_with_asks(run, opened, request_id, sent.answer()),
+                        drive_with_asks(run, opened, request_id, &session_id, sent.answer()),
                     )
                     .await
             } else {
-                Ok(drive_with_asks(run, opened, request_id, sent.answer()).await)
+                Ok(drive_with_asks(run, opened, request_id, &session_id, sent.answer()).await)
             };
             match outcome {
                 Ok(answer) => {
@@ -665,6 +670,7 @@ async fn execute_hook(
         )),
     };
 
+    drop(attempt_scope);
     if let Some(guard) = page_guard {
         guard.close().await;
     }
@@ -835,7 +841,9 @@ async fn execute_before_navigation_browser(
     hook_deadline: Option<Deadline>,
 ) -> Result<HookEnd, CallError> {
     let run_id = run.identity().id().clone();
-    let EphemeralHandOver { hand_over, .. } = build_ephemeral_hand_over(
+    let EphemeralHandOver {
+        hand_over, scope, ..
+    } = build_ephemeral_hand_over(
         run,
         context,
         tiers,
@@ -902,6 +910,7 @@ async fn execute_before_navigation_browser(
         run,
         opened,
         &crawl_request.id,
+        session_id,
         tiers.browser_with_before_navigation(
             &hand_over,
             &pooled,
@@ -912,6 +921,7 @@ async fn execute_before_navigation_browser(
         ),
     )
     .await;
+    drop(scope);
     session_guard.close().await;
 
     let taken = outcome_slot.lock().take();

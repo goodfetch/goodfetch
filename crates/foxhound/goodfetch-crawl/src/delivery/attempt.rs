@@ -1815,6 +1815,7 @@ impl On<'_> {
         let drawn = escalating
             .asking
             .escalated(Escalated {
+                attempt: self.leased.attempt_key().owned(),
                 labels: std::sync::Arc::clone(&escalating.labels),
                 pool: escalating.pool.clone(),
                 domain_key: self.leased.waiting.key.clone(),

@@ -287,7 +287,8 @@ impl Changes {
                 uses = excluded.uses,
                 error_score = excluded.error_score,
                 retired_because = excluded.retired_because,
-                was_lent = excluded.was_lent",
+                was_lent = excluded.was_lent
+             WHERE NOT pool_sessions.was_lent OR excluded.was_lent",
         )?;
         for ((pool, position), stored) in &self.sessions {
             let opened_at = stored

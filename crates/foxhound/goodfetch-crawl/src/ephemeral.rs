@@ -54,19 +54,19 @@ use crate::run_state::admission::{self, Enqueue, Link};
 use crate::run_state::{Ask, LendPhase, Message, Question};
 use crate::serving::{Crawls, Opened};
 use crate::staging::Staging;
-use crate::sync::{AtomicU64, Ordering};
+use crate::sync::{Ordering, StaticAtomicU64};
 
 /// Each operation has its own sequence for calls without a Client correlation ID.
 pub(crate) struct RequestIds {
     prefix: &'static str,
-    next: AtomicU64,
+    next: StaticAtomicU64,
 }
 
 impl RequestIds {
     pub(crate) const fn new(prefix: &'static str) -> Self {
         Self {
             prefix,
-            next: AtomicU64::new(1),
+            next: StaticAtomicU64::new(1),
         }
     }
 

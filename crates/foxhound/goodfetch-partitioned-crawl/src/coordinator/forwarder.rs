@@ -1050,13 +1050,19 @@ impl OutboxDb {
         let conn = self.open_existing()?;
         // Keep the connection for the independent COUNT(*) fallback.
         let conn = self.conn.insert(conn);
-        let (count, max_seq): (i64, i64) = conn
+        let (count, sequenced, max_seq): (i64, i64, i64) = conn
             .prepare_cached(
-                "SELECT COUNT(*), COALESCE(MAX(seq), 0)
+                "SELECT COUNT(*), COUNT(seq), COALESCE(MAX(seq), 0)
                  FROM (SELECT seq, link_json FROM pending_forwards)",
             )
-            .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
+            .and_then(|mut stmt| {
+                stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            })
             .map_err(|e| format!("query forward outbox stats: {e}"))?;
+        // A NULL sequence falls outside both ranges in for_each_pending.
+        if sequenced != count {
+            return Err("a pending forwarded link has no sequence number".to_owned());
+        }
         Ok(Some((
             usize::try_from(count.max(0)).unwrap_or(0),
             u64::try_from(max_seq.max(0)).unwrap_or(0),
@@ -4760,6 +4766,25 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_outbox_schema_preserves_the_count_and_discloses_hidden_domains() {
+        assert_unreadable_sequences(
+            "ALTER TABLE pending_forwards RENAME COLUMN seq TO broken",
+            "ALTER TABLE pending_forwards RENAME COLUMN broken TO seq",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rows_with_null_sequences_cannot_disappear_from_the_outbox_scan() {
+        assert_unreadable_sequences(
+            "ALTER TABLE pending_forwards RENAME COLUMN seq TO broken;
+             ALTER TABLE pending_forwards ADD COLUMN seq INTEGER",
+            "ALTER TABLE pending_forwards RENAME COLUMN seq TO missing;
+             ALTER TABLE pending_forwards RENAME COLUMN broken TO seq",
+        )
+        .await;
+    }
+
+    async fn assert_unreadable_sequences(damage: &'static str, repair: &'static str) {
         let env = TestEnv::new();
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let fixture = stopping_forwarder(&env, &owner).await;
@@ -4768,12 +4793,7 @@ mod tests {
         let mut exited = worker.handle().cancel_for_replacement();
         worker.spawn(None);
         exited.wait_for(|&done| done).await.unwrap();
-        edit_outbox(
-            &env,
-            &owner,
-            "ALTER TABLE pending_forwards RENAME COLUMN seq TO broken",
-        )
-        .await;
+        edit_outbox(&env, &owner, damage).await;
 
         fixture
             .prepared
@@ -4784,19 +4804,14 @@ mod tests {
         owner.wait().await;
 
         let [failure] = reported(&fixture.reports).try_into().unwrap();
+        assert!(failure.domains_truncated, "{failure:?}");
         assert_incomplete(
             &failure,
             ForwardingIncompleteReason::OutboxSpillFailed,
             6,
             &["beta.test"],
         );
-        assert!(failure.domains_truncated);
-        edit_outbox(
-            &env,
-            &owner,
-            "ALTER TABLE pending_forwards RENAME COLUMN broken TO seq",
-        )
-        .await;
+        edit_outbox(&env, &owner, repair).await;
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 4);
         fixture.store_owner.stop().await;
     }

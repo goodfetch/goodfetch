@@ -134,7 +134,11 @@ pub(super) fn daemon_command(
         }
         DaemonCommand::Stop { json } => daemon::stop(machine, json, human),
         DaemonCommand::Restart { keep_alive, json } => {
-            let restarted = daemon::restart(machine, &daemon::runtime(), keep_alive);
+            let restarted = daemon::restart(
+                machine,
+                daemon::Stop::request(&daemon::runtime()),
+                keep_alive,
+            );
             daemon::report_start(machine, restarted, json, human)
         }
         DaemonCommand::Status { json } => daemon::status(machine, json, human),
@@ -143,7 +147,7 @@ pub(super) fn daemon_command(
         DaemonCommand::Uninstall { json } => service::uninstall(machine, json, human),
         DaemonCommand::RotateToken { json } => {
             let waiting = daemon::runtime();
-            let rotation = service::rotate_token(machine, &waiting);
+            let rotation = service::rotate_token(machine, daemon::Stop::request(&waiting));
             service::report_rotation(machine, rotation, json, human)
         }
         DaemonCommand::HttpListenerToken { json } => {

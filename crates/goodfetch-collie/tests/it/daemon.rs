@@ -130,12 +130,51 @@ fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home
     let started = json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
     let status = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
     let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
-    let stopped = json_of(COLLIE.as_ref(), &env, &["daemon", "stop", "--json"]);
+    env.log_level("info,goodfetch::cli::wire=trace");
+    let stop = cli(&env, COLLIE)
+        .args(["daemon", "stop", "--json"])
+        .json("DaemonStatus")
+        .unwrap();
+    assert_eq!(stop.output.exit, Some(0), "{}", stop.output.stderr);
+    let exchange: Vec<_> = stop
+        .output
+        .stderr
+        .lines()
+        .filter_map(|line| line.split_once("goodfetch::cli::wire: message "))
+        .map(|(_, record)| {
+            let field = |key| {
+                record
+                    .split_whitespace()
+                    .find_map(|pair| pair.strip_prefix(key))
+                    .unwrap()
+                    .trim_matches('"')
+            };
+            (field("direction="), field("kind="), field("method="))
+        })
+        .collect();
+    assert_eq!(
+        exchange,
+        [
+            ("sent", "request", "hello"),
+            ("received", "response", ""),
+            ("sent", "request", "daemon.stop"),
+            ("received", "response", ""),
+        ]
+    );
+    let stopped = &stop.documents[0];
+    assert!(
+        !serving_lock_held(&env),
+        "stop returned with the serving lock held"
+    );
+    assert!(
+        !runtime_file(&env).exists(),
+        "stop left the Daemon published"
+    );
     let after = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
 
     validate(&started, "DaemonStatus");
     validate(&status, "DaemonStatus");
-    validate(&stopped, "DaemonStatus");
+    validate(stopped, "DaemonStatus");
     let copy = &installed_copy(&env);
     let installed: Value = serde_json::from_slice(
         &std::fs::read(env.home().join("installed-executables.json")).unwrap(),

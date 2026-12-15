@@ -21,7 +21,8 @@ use rstest::rstest;
 use serde_json::Value;
 use tokio_util::task::TaskTracker;
 
-use super::{Failure, Machine};
+use super::stopping::{Stop, StoppedDaemon};
+use super::{DaemonTarget, Failure, Machine};
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -202,7 +203,7 @@ fn stop_waits_across_start_lock_and_stops_newly_published_daemon() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             started_tx.send(()).unwrap();
-            let outcome = machine.stop(&super::runtime());
+            let outcome = machine.stop(Stop::request(&super::runtime()));
             let _ = result_tx.send(outcome);
         });
 
@@ -305,7 +306,7 @@ fn stop_on_empty_home_returns_none_without_creating_start_lock() {
     };
 
     let stopped = machine
-        .stop(&super::runtime())
+        .stop(Stop::request(&super::runtime()))
         .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
     assert_eq!(stopped, None);
     assert!(
@@ -457,7 +458,7 @@ fn stop_retries_when_handover_replacement_publishes(#[case] old_reply: Option<u6
         });
 
         let stopped = machine
-            .stop(&super::runtime())
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 3 }));
     });
@@ -542,7 +543,7 @@ fn stop_does_not_deadlock_when_replacement_already_holds_serving_lock(
         });
 
         let stopped = machine
-            .stop(&super::runtime())
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 4 }));
     });
@@ -622,7 +623,7 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
         });
 
         let stopped = machine
-            .stop(&super::runtime())
+            .stop(Stop::request(&super::runtime()))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 5 }));
     });
@@ -633,15 +634,13 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
     );
 }
 
-/// A Daemon of major 2 that takes its time to stop. The peer runs on a
-/// thread and the Client uses its own real-time runtime for the Connection.
-/// Only after it closes does the stop drive the paused runtime, which
+/// A Daemon of major 2 after its Connection closed. The paused runtime
 /// advances between synchronous probes of the real serving lock.
 #[derive(Clone, Copy)]
 pub(in crate::executable) struct SlowDaemon {
     /// The live Runs it answers `daemon.stop` with; `None` closes the
     /// Connection instead.
-    pub(in crate::executable) answers: Option<u64>,
+    pub(in crate::executable) answers: Option<u32>,
     /// Whether its runtime file goes as it answers while the serving lock
     /// stays held, as when a replacement took the lock and has published
     /// nothing yet.
@@ -656,10 +655,10 @@ impl SlowDaemon {
     /// it waited on that Clock.
     pub(in crate::executable) fn during<R>(
         self,
-        command: impl FnOnce(&Machine<'_>, &tokio::runtime::Runtime) -> R,
+        command: impl FnOnce(&Machine<'_>, Stop<'_>) -> R,
     ) -> (R, Duration) {
-        let folder = tempfile::tempdir().unwrap();
-        let home = Home::new(folder.path().to_owned());
+        let env = goodfetch_test_support::TestEnv::new();
+        let home = Home::new(env.home().to_owned());
         let identity = Identity {
             product: Product::Collie,
             product_version: ProductVersion::parse("2.6.0").unwrap(),
@@ -680,16 +679,30 @@ impl SlowDaemon {
         };
         let files = machine.files();
         let serving_lock = files.serving_lock().unwrap();
-        let listener = bind_loopback_listener();
-        let pid = std::process::id();
-        files
-            .publish(&DaemonRuntimeFile {
-                endpoint: DaemonEndpoint::Tcp(listener.local_addr().unwrap()),
-                token: DaemonToken::new("slow-token"),
-                version: identity.product_version.clone(),
-                pid,
-            })
-            .unwrap();
+        let running = DaemonRuntimeFile {
+            endpoint: DaemonEndpoint::Unix(files.socket()),
+            token: DaemonToken::new("slow-token"),
+            version: identity.product_version.clone(),
+            pid: std::process::id(),
+        };
+        files.publish(&running).unwrap();
+        if self.unpublishes {
+            files.unpublish(running.pid).unwrap();
+        }
+        let stopped = StoppedDaemon {
+            target: DaemonTarget::Plain(running.endpoint),
+            token: running.token,
+            pid: Some(running.pid),
+        };
+        let reply = self
+            .answers
+            .map(|live_runs| DaemonStopping { live_runs })
+            .ok_or_else(|| Failure::Refused {
+                error: super::connection_lost_at(&stopped.target, "daemon.stop"),
+                operation: Some("daemon.stop".to_owned()),
+            });
+        let stop = Stop::after_response(&waiting, stopped, reply)
+            .unwrap_or_else(|failure| panic!("unexpected failure: {:?}", failure.into_error()));
         let asked_at = waiting.block_on(async { clock.now() });
         let tasks = TaskTracker::new();
         let release = tasks.spawn_on(
@@ -700,16 +713,7 @@ impl SlowDaemon {
             waiting.handle(),
         );
 
-        let returned = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let (stream, stop) = accept_stop_request(&listener);
-                if self.unpublishes {
-                    files.unpublish(pid).unwrap();
-                }
-                finish_stop_request(stream, &stop, self.answers);
-            });
-            command(&machine, &waiting)
-        });
+        let returned = command(&machine, stop);
         let waited = waiting.block_on(async { clock.now().duration_since(asked_at) });
         waiting.block_on(release).unwrap();
         (returned, waited)
@@ -727,7 +731,7 @@ fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
     };
 
     let (stopped, lasted) =
-        slow.during(|machine, waiting| machine.stop(waiting).map_err(super::Failure::into_error));
+        slow.during(|machine, stop| machine.stop(stop).map_err(super::Failure::into_error));
 
     assert_eq!(stopped, Ok(Some(DaemonStopping { live_runs: 2 })));
     assert!(
@@ -765,7 +769,7 @@ fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
     "Check `daemon status`, then run the command again."
 )]
 fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
-    #[case] answers: Option<u64>,
+    #[case] answers: Option<u32>,
     #[case] unpublishes: bool,
     #[case] expected_acceptance: bool,
     #[case] expected_pid: Option<u32>,
@@ -777,9 +781,9 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (failure, lasted) = slow.during(|machine, waiting| {
+    let (failure, lasted) = slow.during(|machine, stop| {
         machine
-            .stop(waiting)
+            .stop(stop)
             .expect_err("the stop succeeded though the serving lock was still held")
     });
 
@@ -814,7 +818,7 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
     "This restart started no Daemon. Check `daemon status`, then run the command again."
 )]
 fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
-    #[case] live_runs: u64,
+    #[case] live_runs: u32,
     #[case] unpublishes: bool,
     #[case] fix: &str,
 ) {
@@ -824,8 +828,7 @@ fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (restarted, lasted) =
-        slow.during(|machine, waiting| super::restart(machine, waiting, false));
+    let (restarted, lasted) = slow.during(|machine, stop| super::restart(machine, stop, false));
 
     let error = restarted
         .map(|(started, _)| started)

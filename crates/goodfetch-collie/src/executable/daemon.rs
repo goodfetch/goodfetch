@@ -54,7 +54,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{self, CacheLocation, HOME_FOLDER, MaxUnusedAge};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::files::{DaemonFiles, ExistingLock};
+use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, fingerprint, pick, stores_floor};
@@ -88,6 +88,7 @@ mod launched;
 #[cfg(target_os = "linux")]
 mod reaper;
 mod remote;
+mod stopping;
 #[cfg(test)]
 pub(super) mod tests;
 pub(super) mod tls;
@@ -95,6 +96,8 @@ pub(super) mod tls;
 pub(super) use for_attached::DaemonOfTheMajor;
 use launched::launch;
 pub(super) use launched::launched;
+pub(super) use stopping::Stop;
+use stopping::StoppedDaemon;
 
 /// `daemon run`, the foreground Daemon (ADR 0049); on Linux, under its
 /// reaper unless `reaped` says it runs under it already.
@@ -140,10 +143,6 @@ const STOPPING: Duration = Duration::from_secs(30);
 /// How often a Client that waits for a stopping Daemon looks at its
 /// runtime file.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
-
-/// How often `Machine::stop` re-probes the serving lock while waiting for
-/// the Daemon it asked to stop to release it or hand over.
-const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// What every `daemon` command and every Client of the Daemon works with:
 /// the executable's machine, as `main` read it once, and the one Daemon
@@ -853,132 +852,6 @@ impl Machine<'_> {
         }
     }
 
-    /// Asks the running Daemon to stop, then waits at most [`STOPPING`] for
-    /// each Daemon it asks to release its serving lock. It waits on
-    /// `waiting`, the runtime the Machine's Clock runs on. A lock still held
-    /// at the limit fails the stop as `daemon_unreachable`. `None` when none
-    /// runs. The limit covers the serving lock alone. The `hello` and the
-    /// `daemon.stop` before it, and the wait for the start lock of a Daemon
-    /// that is handing over, have none, so a suspended Daemon still holds
-    /// its Client.
-    pub(super) fn stop(
-        &self,
-        waiting: &tokio::runtime::Runtime,
-    ) -> Result<Option<DaemonStopping>, Failure> {
-        let mut last_stopping: Option<DaemonStopping> = None;
-        for _ in 0..ATTEMPTS {
-            let Some(mut connected) = self.connect(false, Product::Collie)? else {
-                // A Daemon that is handing over or starting unpublishes its
-                // runtime file while holding the start lock; wait for that
-                // transition to finish before concluding that none runs.
-                if self.wait_for_handover_replacement()? {
-                    continue;
-                }
-                return Ok(last_stopping);
-            };
-            let stopped_daemon = connected.identity();
-            let stopped: Result<DaemonStopping, Failure> =
-                connected.call("daemon.stop", &serde_json::json!({}));
-            connected.close();
-            let accepted = match stopped {
-                Ok(stopping) => {
-                    last_stopping = Some(stopping);
-                    true
-                }
-                Err(failure) if failure.is_connection_lost() => false,
-                Err(failure) => return Err(failure),
-            };
-            // The Daemon holds its serving lock until it has stopped or
-            // handed off to start its replacement under `start_lock`. Poll
-            // non-blockingly so a fast handover that already gave the serving
-            // lock to a replacement Daemon never deadlocks on that replacement.
-            match self.wait_for_stopped_daemon(waiting, &stopped_daemon, accepted)? {
-                StopWait::Released => {
-                    // If the Daemon we connected to had already committed to a
-                    // handover, `daemon.stop` either replied `live_runs: 0` without
-                    // stopping the handover or dropped the connection when handover
-                    // closed connections; `launched` drops `serving_lock` before
-                    // starting the replacement under `start_lock`. Sync on the
-                    // existing `start_lock` (if any) and retry if a replacement runs.
-                    if !self.wait_for_handover_replacement()? {
-                        return Ok(last_stopping);
-                    }
-                }
-                StopWait::Replaced => {}
-            }
-        }
-        Err(Failure::Unavailable(format!(
-            "the Daemon of major {} went away {ATTEMPTS} times while stopping it",
-            self.major()
-        )))
-    }
-
-    /// Waits, at most [`STOPPING`], for `stopped` to release its serving
-    /// lock without blocking unconditionally on a fast-handover
-    /// replacement's serving lock. Once that deadline passes with the lock
-    /// still held, it fails as [`Failure::StopTimedOut`], `accepted` telling
-    /// whether `stopped` answered the stop. The deadline and each wait
-    /// between two looks are the Machine's Clock's, on `runtime`, the
-    /// runtime that Clock runs on.
-    fn wait_for_stopped_daemon(
-        &self,
-        runtime: &tokio::runtime::Runtime,
-        stopped: &StoppedDaemon,
-        accepted: bool,
-    ) -> Result<StopWait, Failure> {
-        let files = self.files();
-        // The Clock reads the time of the runtime it waits on.
-        let _on_runtime = runtime.enter();
-        let deadline = self.clock.now() + STOPPING;
-        loop {
-            match files
-                .try_existing_serving_lock()
-                .map_err(unavailable("the Daemon's serving lock cannot be probed"))?
-            {
-                ExistingLock::Missing => return Ok(StopWait::Released),
-                ExistingLock::Acquired(lock) => {
-                    drop(lock);
-                    return Ok(StopWait::Released);
-                }
-                ExistingLock::Held => {
-                    let current = self.running_file()?;
-                    if current
-                        .as_ref()
-                        .is_some_and(|current| !stopped.matches(current))
-                    {
-                        return Ok(StopWait::Replaced);
-                    }
-                    let now = self.clock.now();
-                    if now >= deadline {
-                        return Err(Failure::StopTimedOut {
-                            major: self.major(),
-                            accepted,
-                            pid: current.map(|current| current.pid),
-                        });
-                    }
-                    runtime.block_on(self.clock.sleep_until(deadline.min(now + STOP_POLL)));
-                }
-            }
-        }
-    }
-
-    /// Waits for any in-flight start or handover holding an existing
-    /// `start_lock` to finish (without creating `daemon-start.lock`), then
-    /// reports whether a Daemon is now running.
-    ///
-    /// Never holds `start_lock` across `connect()`, RPC, or `serving_lock()`
-    /// because `begin_handover()` takes `start_lock` while holding
-    /// `serving_lock`.
-    fn wait_for_handover_replacement(&self) -> Result<bool, Failure> {
-        let start = self
-            .files()
-            .existing_start_lock()
-            .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
-        let running = self.running()?;
-        drop(start);
-        Ok(running.is_some())
-    }
-
     /// Where the running Daemon is reached and the token its `hello`
     /// takes, starting the pick when none runs: what an Attached engine in
     /// the per-install layout relays its Client to (ADR 0002).
@@ -1138,31 +1011,6 @@ impl From<DaemonRuntimeFile> for FoundDaemon {
     }
 }
 
-/// Identity of the Daemon instance `Machine::stop` just asked to stop.
-struct StoppedDaemon {
-    target: DaemonTarget,
-    token: DaemonToken,
-    pid: Option<u32>,
-}
-
-impl StoppedDaemon {
-    /// Whether `current` names the same Daemon instance.
-    fn matches(&self, current: &DaemonRuntimeFile) -> bool {
-        self.pid == Some(current.pid)
-            && self.token == current.token
-            && self.target.plain_endpoint() == Some(&current.endpoint)
-    }
-}
-
-/// Outcome of waiting for the Daemon `Machine::stop` just asked to stop.
-enum StopWait {
-    /// The stopped Daemon released its serving lock (or no lock file exists).
-    Released,
-    /// A different Daemon already holds the serving lock and published its
-    /// runtime file after a fast handover.
-    Replaced,
-}
-
 /// Which Daemon a Client looks for.
 pub(super) struct Wanted {
     /// Whether it starts the major's pick when no Daemon runs.
@@ -1215,14 +1063,18 @@ pub(super) struct Connected {
 }
 
 impl Connected {
-    /// Identity of the connected Daemon instance for stop-wait comparison.
-    fn identity(&self) -> StoppedDaemon {
-        StoppedDaemon {
+    /// Close the Connection before waiting for this Daemon's serving lock.
+    fn request_stop(mut self, waiting: &tokio::runtime::Runtime) -> Result<Stop<'_>, Failure> {
+        let daemon = StoppedDaemon {
             target: self.target.clone(),
             token: self.token.clone(),
             pid: self.pid,
-        }
+        };
+        let response = self.call("daemon.stop", &serde_json::json!({}));
+        self.close();
+        Stop::after_response(waiting, daemon, response)
     }
+
     /// Calls `method` with `params`, and reads its result.
     pub(super) fn call<R: DeserializeOwned>(
         &mut self,
@@ -1293,7 +1145,7 @@ pub(super) fn report_start(
 
 /// `daemon stop`.
 pub(super) fn stop(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCode {
-    match machine.stop(&runtime()) {
+    match machine.stop(Stop::request(&runtime())) {
         Ok(stopped) => {
             report_stop(machine, json, stopped.as_ref());
             ExitCode::SUCCESS
@@ -1322,12 +1174,12 @@ fn report_stop(machine: &Machine<'_>, json: bool, stopped: Option<&DaemonStoppin
 /// Daemon even if this restart fails to stop the old one.
 pub(super) fn restart(
     machine: &Machine<'_>,
-    waiting: &tokio::runtime::Runtime,
+    stop: Stop<'_>,
     keep_alive: bool,
 ) -> Result<(bool, DaemonState), Failure> {
     // Settings the start cannot use leave the running Daemon serving.
     machine.settings()?;
-    machine.stop(waiting).map_err(|failure| {
+    machine.stop(stop).map_err(|failure| {
         failure.with_fix(|fix| format!("This restart started no Daemon. {fix}"))
     })?;
     machine.start(keep_alive)

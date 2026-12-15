@@ -39,7 +39,7 @@ use goodfetch_protocol::daemon::{
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 
-use super::daemon::{Failure, Machine, runtime};
+use super::daemon::{Failure, Machine, Stop, runtime};
 use super::output::{self, Human};
 
 #[cfg(test)]
@@ -155,7 +155,7 @@ fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonSt
     let earlier = files
         .service()
         .map_err(unavailable("the installed service's record cannot be read"))?;
-    let stopped = machine.stop(&runtime())?;
+    let stopped = machine.stop(Stop::request(&runtime()))?;
     if let Some(earlier) = &earlier {
         remove(machine, earlier, true)?;
     }
@@ -221,7 +221,7 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
     else {
         return Ok(DaemonUninstallOutput { removed: None });
     };
-    machine.stop(&runtime())?;
+    machine.stop(Stop::request(&runtime()))?;
     remove(machine, &service, false)?;
     Ok(DaemonUninstallOutput {
         removed: Some(service),
@@ -229,11 +229,8 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
 }
 
 /// Replaces both tokens, then stops the Daemons that still take the old
-/// ones, waiting on `waiting` as [`Machine::stop`] does.
-pub(super) fn rotate_token(
-    machine: &Machine<'_>,
-    waiting: &tokio::runtime::Runtime,
-) -> Result<TokenRotated, Failure> {
+/// ones, including the service's Daemon when it takes the old tokens.
+pub(super) fn rotate_token(machine: &Machine<'_>, stop: Stop<'_>) -> Result<TokenRotated, Failure> {
     let files = machine.files();
     let activated = files
         .service()
@@ -273,7 +270,7 @@ pub(super) fn rotate_token(
     if activated || http_listener_enabled {
         // Connections that opened with the old token close with their
         // Daemon; the next connection starts one that takes the new token.
-        machine.stop(waiting).map_err(|failure| {
+        machine.stop(stop).map_err(|failure| {
             after_rotation(
                 failure,
                 "Let its Runs finish saving their Checkpoints, then run `daemon stop`. The next Daemon takes the new tokens.",

@@ -18,7 +18,7 @@ fn a_rotation_whose_daemon_is_slow_to_stop_says_that_the_tokens_are_replaced() {
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (rotation, lasted) = slow.during(|machine, waiting| {
+    let (rotation, lasted) = slow.during(|machine, stop| {
         let files = machine.files();
         let original = files.http_listener_token().unwrap();
         files
@@ -30,7 +30,7 @@ fn a_rotation_whose_daemon_is_slow_to_stop_says_that_the_tokens_are_replaced() {
                 files: Vec::new(),
             })
             .unwrap();
-        let rotation = rotate_token(machine, waiting);
+        let rotation = rotate_token(machine, stop);
 
         assert!(
             files.read_token().unwrap().is_some(),

@@ -5,6 +5,7 @@
 // registered SDK handler, resume refusal when a handler is missing, dispatch
 // across Plugin kinds on the program's event loop, `GoodfetchError`
 // preservation, and `<kind>_handler_failed` wrapping.
+import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   Collie,
@@ -287,3 +288,76 @@ describe("detached on the Collie engine of the same commit", { tags: ["hermetic"
     },
   );
 });
+
+describe(
+  "registered proxyProviders on the Collie engine of the same commit",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "proxyProviders registered on connect() becomes proxy.provider with origin registered, beats user configuration, yields to explicit settings, and refuses ambiguity",
+      { tags: ["story:8-91"] },
+      async ({ env }) => {
+        const ambiguous = await goodfetchFailure(
+          Collie.connect({
+            env,
+            engine: "attached",
+            proxyProviders: { east: proxyProvider, west: proxyProvider },
+          }),
+        );
+        expect(ambiguous).toBeInstanceOf(SettingInvalidError);
+        expect(ambiguous.code).toBe("setting_invalid");
+        expect(ambiguous.details).toMatchObject({ key: "proxy.provider" });
+        expect(ambiguous.fix).toContain("proxy.provider");
+
+        const home = env["GOODFETCH_HOME"];
+        expect(home).toBeDefined();
+        const majorDir = join(home ?? "", "0.0");
+        await mkdir(majorDir, { recursive: true });
+        await appendFile(join(majorDir, "configuration.toml"), 'proxy.provider = "bright_data"\n');
+
+        await using registered = await Collie.connect({
+          env,
+          engine: "attached",
+          proxyProviders: { corp: proxyProvider },
+        });
+        const connectionExplained = await registered.explainSettings(["proxy.provider"]);
+        expect(connectionExplained.settings).toEqual([
+          expect.objectContaining({
+            key: "proxy.provider",
+            value: "corp",
+            layer: "run",
+            origin: "registered",
+          }),
+        ]);
+
+        const run = await registered.start();
+        const runExplained = await run.explainSettings(["proxy.provider"]);
+        expect(runExplained.settings).toEqual([
+          expect.objectContaining({
+            key: "proxy.provider",
+            value: "corp",
+            layer: "run",
+            origin: "registered",
+          }),
+        ]);
+        await run.finish();
+
+        await using explicit = await Collie.connect({
+          env,
+          engine: "attached",
+          proxyProviders: { corp: proxyProvider },
+          settings: { proxy: { provider: "bright_data" } },
+        });
+        const explicitExplained = await explicit.explainSettings(["proxy.provider"]);
+        expect(explicitExplained.settings).toEqual([
+          expect.objectContaining({
+            key: "proxy.provider",
+            value: "bright_data",
+            layer: "run",
+            origin: "settings",
+          }),
+        ]);
+      },
+    );
+  },
+);

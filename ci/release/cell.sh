@@ -90,6 +90,11 @@ skip() {
   jq -r --arg runner "$1" '.[$runner][]' "$exclusions"
 }
 
+cell_cargo=(cargo)
+if [[ "$target" == *-linux-musl ]]; then
+  cell_cargo=("$root/ci/musl/cargo")
+fi
+
 case "$part" in
   build)
     # A musl cell builds with the static musl toolchain (ADR 0024's note of
@@ -97,10 +102,8 @@ case "$part" in
     # which `cargo nextest` would reset to Cargo itself; `test-tools` picks
     # it for the target.
     nextest=(cargo nextest)
-    cell_cargo=(cargo)
     if [[ "$target" == *-linux-musl ]]; then
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
-      cell_cargo=("$root/ci/musl/cargo")
     fi
     "${nextest[@]}" archive --workspace --locked --target "$target" \
       --profile ci --cargo-profile ci-test --archive-file "$archive"
@@ -115,14 +118,30 @@ case "$part" in
       "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
     fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
+    # Every test executable is now inside `tests.tar.zst`, and the top-level
+    # test tools live in `target/$target/ci-test/`; drop duplicate executables
+    # in `deps/` before building the `ci` profile while keeping `.rlib`/`.rmeta`
+    # and build-script outputs intact for `cargo test --doc`.
+    if [[ -d "target/$target/ci-test/deps" ]]; then
+      find "target/$target/ci-test/deps" -maxdepth 1 -type f \
+        ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \
+        ! -name '*.dylib' ! -name '*.dll' ! -name '*.lib' ! -name '*.d' \
+        -delete
+      find "target/$target/ci-test/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+    fi
+    rm -rf "target/$target/ci-test/examples" "target/$target/ci-test/incremental" \
+      "target/ci-test/incremental"
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci \
       --target "$target" --out "$rss_tools"
+    # Only the top-level `ci` executables in `target/$target/ci/` are read by
+    # `size` and `rss`; reclaim `ci` intermediate objects so `perf.sh` and
+    # `nextest` archive extraction have headroom on hosted runners.
+    rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
+      "target/$target/ci/examples" "target/$target/ci/incremental" \
+      "target/$target/ci/.fingerprint" \
+      "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
     ;;
   tools)
-    cell_cargo=(cargo)
-    if [[ "$target" == *-linux-musl ]]; then
-      cell_cargo=("$root/ci/musl/cargo")
-    fi
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
       --target "$target" --out "$GOODFETCH_TEST_TOOLS"
     if [[ "$target" == *-linux-* ]]; then
@@ -268,7 +287,7 @@ case "$part" in
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell.xml"
     # nextest's archive holds no doctests; the first shard runs them.
     if [[ "$shard" == 1/* ]]; then
-      cargo test --workspace ${excluded[@]+"${excluded[@]}"} --locked --doc --target "$target" --profile ci-test || status=$?
+      "${cell_cargo[@]}" test --workspace ${excluded[@]+"${excluded[@]}"} --locked --doc --target "$target" --profile ci-test || status=$?
     fi
     exit "$status"
     ;;

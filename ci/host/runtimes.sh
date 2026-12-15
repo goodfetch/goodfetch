@@ -60,6 +60,9 @@ if [[ -n "$python_bin" ]]; then
 import sys
 import tomllib
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(newline="\n")
+
 file_path, command, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(file_path, "rb") as fh:
     data = tomllib.load(fh)

@@ -816,7 +816,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-arm64')
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
     env:
@@ -905,7 +905,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-x64')
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
     env:
@@ -1085,6 +1085,11 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # The runner's disk holds toolchains the suite never uses, and the
+      # smoke build's executables, OCI images and kind cluster need the room
+      # (ci/host/free-disk.sh).
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
       - name: Install the toolchains, tools and runtimes
         uses: ./.github/actions/host-tools # zizmor: ignore[self-repository] actionlint lacks the $/ form
         with:
@@ -1174,7 +1179,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

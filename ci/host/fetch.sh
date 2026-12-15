@@ -15,10 +15,13 @@ npm install --global "pnpm@$pnpm_version"
 # uv's request of each CPython build: its version, with `t` for a
 # free-threaded one, in the set's order.
 ids=$("$root/ci/host/runtimes.sh" ids "$runtimes")
+ids=${ids//$'\r'/}
 lines=()
 for id in $ids; do
+  id=${id%$'\r'}
   [[ "$id" == cpython-* ]] || continue
   version=$("$root/ci/host/runtimes.sh" version "$id")
+  version=${version%$'\r'}
   if [[ "$id" == *t ]]; then version="${version}t"; fi
   lines+=("$version")
 done

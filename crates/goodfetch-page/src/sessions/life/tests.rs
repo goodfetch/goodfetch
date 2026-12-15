@@ -910,3 +910,49 @@ fn a_page_ended_past_its_memory_cap_stays_so_whatever_ends_its_close(
 
     assert_eq!(life.keeps_its_end(), past);
 }
+
+/// A call that fails with `navigation_interrupted` returns immediately without
+/// waiting out `ENDING_WAIT`, whereas `page_crashed` waits out `ENDING_WAIT`
+/// for the page's ending to arrive (#2328).
+#[test]
+fn navigation_interrupted_returns_without_waiting_out_ending_wait() {
+    use goodfetch_protocol::page::NAVIGATION_INTERRUPTED;
+
+    let life = page();
+    let interrupted = CallError::new(
+        &NAVIGATION_INTERRUPTED,
+        "navigation interrupted",
+        &json!({}),
+    );
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads Tokio's paused virtual clock that goodfetch_test_support::runtime() advances"
+    )]
+    runtime().block_on(async {
+        let before = tokio::time::Instant::now();
+        let err = life
+            .call(PageEvent::Gesture, async { Err::<(), _>(interrupted) })
+            .await
+            .expect_err("navigation_interrupted is returned");
+        assert_eq!(err.code(), NAVIGATION_INTERRUPTED.name);
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "navigation_interrupted must return at virtual t = 0 without waiting ENDING_WAIT"
+        );
+
+        let before_crash = tokio::time::Instant::now();
+        let crash_err = life
+            .call(PageEvent::Gesture, async {
+                Err::<(), _>(renderer_crashed())
+            })
+            .await
+            .expect_err("page_crashed is returned after ENDING_WAIT");
+        assert_eq!(crash_err.code(), renderer_crashed().code());
+        assert!(
+            before_crash.elapsed() >= super::ENDING_WAIT,
+            "page_crashed waits out ENDING_WAIT when no ending arrives"
+        );
+    });
+}

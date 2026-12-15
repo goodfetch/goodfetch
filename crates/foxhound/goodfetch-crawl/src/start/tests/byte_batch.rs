@@ -19,7 +19,7 @@ use goodfetch_counted_work::{BatchSealCounts, CountedWork, Row};
 use goodfetch_engine::governor::System;
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_test_support::{CountingVfs, TestEnv};
+use goodfetch_test_support::{CountingVfs, HeldClock, TestEnv};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rstest::rstest;
@@ -27,7 +27,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 
 use super::{
     Reply, crawl_on, default_dependencies, dependencies, engine_with, page_of, run_folder,
@@ -39,12 +39,35 @@ const FIRST_RECORD_BYTES: usize = 19_654;
 
 const MIB: u64 = 1 << 20;
 
-/// Yields to the current-thread Tokio runtime so ready in-memory tasks
-/// (writer, delivery loop, governor sampler) complete pending turns without
-/// advancing the paused clock or sleeping on real wall time.
-async fn yield_turns() {
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
+/// Deterministic commit-completion observer wired through
+/// [`RunStateOptions::commit_observer`], replacing blind `yield_now()` loops.
+struct CommitObserver {
+    tx: Arc<watch::Sender<u64>>,
+    rx: watch::Receiver<u64>,
+}
+
+impl CommitObserver {
+    fn new() -> Self {
+        let (tx, rx) = watch::channel(0_u64);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    fn sender(&self) -> Arc<watch::Sender<u64>> {
+        Arc::clone(&self.tx)
+    }
+
+    fn count(&self) -> u64 {
+        *self.rx.borrow()
+    }
+
+    async fn wait_after(&mut self, before: u64) {
+        self.rx
+            .wait_for(|count| *count > before)
+            .await
+            .expect("commit observer channel stayed open");
     }
 }
 
@@ -125,7 +148,6 @@ impl LoopbackTwoPage {
             .drive_until(arrived, handle)
             .await
             .expect("loopback server signaled /leaf");
-        yield_turns().await;
     }
 
     fn release(&mut self) {
@@ -975,9 +997,19 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
+    let mut commits = CommitObserver::new();
+    let commit_tx = commits.sender();
     let ((before_timer, after_timer, finished), _) = crawl_on(
         &engine,
-        || default_dependencies(&env, RunStateOptions::default()),
+        || {
+            default_dependencies(
+                &env,
+                RunStateOptions {
+                    commit_observer: Some(Arc::clone(&commit_tx)),
+                    ..RunStateOptions::default()
+                },
+            )
+        },
         async |client| {
             let mut server = LoopbackTwoPage::start().await;
             let root_url = server.url("/root");
@@ -991,8 +1023,9 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             server.wait_for_leaf(client, &mut handle).await;
             let before_timer = independent_committed_records(&run_sqlite);
+            let commits_before = commits.count();
             tokio::time::advance(Duration::from_secs(11)).await;
-            yield_turns().await;
+            commits.wait_after(commits_before).await;
             let after_timer = independent_committed_records(&run_sqlite);
             server.release();
             let finished = client
@@ -1173,9 +1206,19 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
         .with_governor(proc.system())
         .with_metrics(metrics);
 
+    let mut commits = CommitObserver::new();
+    let commit_tx = commits.sender();
     let ((before_pressure, after_pressure, mem_before, mem_after, finished), _) = crawl_on(
         &engine,
-        || default_dependencies(&env, RunStateOptions::default()),
+        || {
+            default_dependencies(
+                &env,
+                RunStateOptions {
+                    commit_observer: Some(Arc::clone(&commit_tx)),
+                    ..RunStateOptions::default()
+                },
+            )
+        },
         async |client| {
             let mut server = LoopbackTwoPage::start().await;
             let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
@@ -1194,11 +1237,15 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
             let mem_before =
                 metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
 
+            let commits_before = commits.count();
             proc.set_used(230 * MIB);
             for _ in 0..4 {
+                if commits.count() > commits_before {
+                    break;
+                }
                 tokio::time::advance(Duration::from_secs(1)).await;
-                yield_turns().await;
             }
+            commits.wait_after(commits_before).await;
             let after = independent_committed_records(&run_sqlite);
             let mem_after =
                 metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
@@ -1257,7 +1304,11 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
             proc.set_used(230 * MIB);
             for _ in 0..4 {
                 tokio::time::advance(Duration::from_secs(1)).await;
-                yield_turns().await;
+                if metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0)
+                    < mem_before
+                {
+                    break;
+                }
             }
             let mem_after =
                 metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
@@ -1428,7 +1479,6 @@ impl LoopbackGated {
             .await
             .expect("gated server sent path");
         assert_eq!(path, expected_path);
-        yield_turns().await;
     }
 
     fn release_next(&self) {
@@ -1458,9 +1508,19 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
 
+    let mut commits = CommitObserver::new();
+    let commit_tx = commits.sender();
     let ((mid_seals, finished), _) = crawl_on(
         &engine,
-        || default_dependencies(&env, RunStateOptions::default()),
+        || {
+            default_dependencies(
+                &env,
+                RunStateOptions {
+                    commit_observer: Some(Arc::clone(&commit_tx)),
+                    ..RunStateOptions::default()
+                },
+            )
+        },
         async |client| {
             let mut server = LoopbackGated::start(4).await;
             let urls = [
@@ -1488,7 +1548,9 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             let mut mid_seals = Vec::new();
             for (expected_records, gate_path) in [(1, "/p2"), (2, "/p3"), (3, "/p4")] {
+                let commits_before = commits.count();
                 server.wait_for_path(client, gate_path, &mut handle).await;
+                commits.wait_after(commits_before).await;
                 let visible = independent_committed_records(&run_sqlite);
                 assert_eq!(
                     visible.len(),
@@ -1622,7 +1684,6 @@ fn keep_alive_shared_one_off_commit_and_repeated_empty_drain() {
                     outcomes["result"]["outcomes"][0]["kind"],
                     json!("succeeded")
                 );
-                yield_turns().await;
                 let after_drain = work.batch_seals();
 
                 let (kv, seed) = client
@@ -1800,7 +1861,7 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
             assert_eq!(visible.len(), 1);
             let syncs_at_seal = int_vfs.syncs() - syncs_after_start;
             tokio::time::advance(Duration::from_secs(11)).await;
-            yield_turns().await;
+            int_vfs.wait_for_syncs(syncs_after_start + 1).await;
             let syncs_after_interval = int_vfs.syncs() - syncs_after_start;
             int_server.release();
             let _ = client
@@ -1903,7 +1964,6 @@ fn off_durability_clean_stop_abrupt_crash_and_live_checkpoint_recovery_with_deli
                 .drive_until(b_started_rx, &mut handle)
                 .await
                 .expect("handler observed seed B after A settled");
-            yield_turns().await;
             let paused = client
                 .call("run.pause", json!({ "run_id": "off-clean" }), &mut handle)
                 .await;
@@ -2000,7 +2060,6 @@ fn seed_abrupt_off_crawl_with_checkpoint(
                 .drive_until(b_started_rx, &mut handle)
                 .await
                 .expect("handler observed seed B after A settled");
-            yield_turns().await;
             let taken = client
                 .call(
                     "run.checkpoint",
@@ -2189,7 +2248,7 @@ fn record_notifications_for(arrivals: &[(Value, tokio::time::Instant)], id: &str
 fn spawn_ro_reader_thread(
     path: std::path::PathBuf,
     stop: Arc<AtomicBool>,
-    started_tx: std::sync::mpsc::Sender<()>,
+    started_tx: oneshot::Sender<()>,
 ) -> std::thread::JoinHandle<usize> {
     std::thread::spawn(move || {
         let conn = open_ro(&path);
@@ -2254,7 +2313,7 @@ async fn attach_observers(
                         "params": { "id": stream_id, "credits": 100 },
                     }))
                     .await;
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let (ready_tx, ready_rx) = oneshot::channel();
                 handles.push(spawn_ro_reader_thread(
                     run_sqlite.to_owned(),
                     Arc::clone(stop),
@@ -2262,11 +2321,15 @@ async fn attach_observers(
                 ));
                 readies.push(ready_rx);
             }
-            // Wait synchronously without parking Tokio's paused timer driver so
-            // virtual time stays at 0 and leases cannot auto-advance to expiry.
-            for ready_rx in readies {
-                let _ = ready_rx.recv();
-            }
+            // Hold the paused clock still while awaiting OS reader threads
+            // asynchronously so virtual time stays at 0 without blocking the
+            // Tokio worker thread.
+            HeldClock::run(async {
+                for ready_rx in readies {
+                    let _ = ready_rx.await;
+                }
+            })
+            .await;
             (handles, None)
         }
         ReaderObservers::PausedConsumer => {

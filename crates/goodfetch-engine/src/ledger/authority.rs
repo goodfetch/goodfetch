@@ -271,6 +271,11 @@ impl RedirectClient {
         self
     }
 
+    /// The blocking read/write timeout configured on this client.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// The parsed redirect row this client targets.
     pub fn row(&self) -> &GroupRedirectRow {
         &self.row

@@ -154,3 +154,53 @@ fn direct_run_without_suite_variable_keeps_default_proptest_persistence() {
         Config::default().failure_persistence
     );
 }
+
+#[test]
+fn held_clock_prevents_auto_advance_and_advances_explicitly() {
+    let rt = runtime();
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "reads Tokio's paused clock and uses loopback socket to prove HeldClock prevents auto-advance"
+    )]
+    rt.block_on(async {
+        let start = tokio::time::Instant::now();
+        let mut hold = super::HeldClock::acquire();
+        let mut timer = std::pin::pin!(tokio::time::sleep(Duration::from_secs(5)));
+        // Poll once to register the timer on Tokio's paused timer wheel; without
+        // HeldClock, waiting on real loopback I/O below would auto-advance the
+        // paused clock to this deadline.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(timer.as_mut(), &mut cx).is_pending(),
+            "registered timer must start pending before any clock advance"
+        );
+        // Real loopback I/O under HeldClock must not auto-advance paused timers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        client.unwrap();
+        server.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "HeldClock must keep paused clock at zero during real socket I/O"
+        );
+        assert!(
+            std::future::Future::poll(timer.as_mut(), &mut cx).is_pending(),
+            "registered timer must remain pending until HeldClock::advance is called"
+        );
+
+        hold.advance(Duration::from_secs(5)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(
+            std::future::Future::poll(timer.as_mut(), &mut cx).is_ready(),
+            "registered timer must fire once HeldClock::advance reaches its deadline"
+        );
+        hold.finish().await;
+
+        let ran = super::HeldClock::run(async { 42_u32 }).await;
+        assert_eq!(ran, 42);
+    });
+}

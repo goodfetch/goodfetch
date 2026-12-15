@@ -307,7 +307,7 @@ pub use recordings::{
 pub use resident::{peak_resident_bytes, private_resident_bytes_of};
 pub use resolver::{Lookup, LookupFailure, ResolverHandle, ScriptedResolver};
 pub use runtime::{
-    ProptestConfigError, T3_MIN_PROPTEST_CASES, proptest_config, proptest_config_for,
+    HeldClock, ProptestConfigError, T3_MIN_PROPTEST_CASES, proptest_config, proptest_config_for,
     proptest_config_from, real_time_runtime, runtime, runtime_with_one_blocking_thread,
     with_the_blocking_pool_held,
 };

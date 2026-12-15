@@ -37,7 +37,7 @@ use goodfetch_protocol::page::events::PAGE_ON;
 use goodfetch_protocol::page::functions::PAGE_ADD_INIT_SCRIPT;
 use goodfetch_protocol::page::session::RUN_NEW_SESSION;
 use goodfetch_protocol::run::{RUN_FINISH, RUN_PROGRESS, RUN_START};
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{HeldClock, TestEnv};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{Notify, watch};
@@ -46,51 +46,6 @@ use crate::handler_page::NoBlocks;
 
 /// Visibly fake non-secret test token written to a temporary `token_file`.
 const TEST_TOKEN: &str = "browser-host-cancel-test-token-not-a-secret";
-
-/// Holds Tokio's paused current-thread clock still during real loopback TCP
-/// I/O (cf. `crates/goodfetch-engine/tests/it/held_clock.rs` and
-/// `docs/testing/injection-and-determinism.md`), preventing Tokio's
-/// paused-clock auto-advance from firing the 5s cancel-settlement timer early
-/// on an idle poll cycle while real socket frames are in flight.
-struct ClockHold {
-    release: Option<std::sync::mpsc::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<bool>>,
-}
-
-impl ClockHold {
-    fn acquire() -> Self {
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let task = tokio::task::spawn_blocking(move || released.recv().is_err());
-        Self {
-            release: Some(release),
-            task: Some(task),
-        }
-    }
-
-    /// Releases the clock hold, advances the paused clock by `duration`, and
-    /// re-acquires the hold for any subsequent real loopback TCP I/O.
-    async fn advance(&mut self, duration: Duration) {
-        drop(self.release.take());
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-        tokio::time::advance(duration).await;
-        *self = Self::acquire();
-    }
-
-    async fn finish(mut self) {
-        drop(self.release.take());
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for ClockHold {
-    fn drop(&mut self) {
-        drop(self.release.take());
-    }
-}
 
 /// Minimal `HandlerPages` stand-in that serves no local product pages.
 struct NoServedPages;
@@ -558,9 +513,9 @@ where
         tokio::io::Lines<BufReader<ConnectionReader>>,
         String,
         HostHandles,
-        ClockHold,
+        HeldClock,
     ) -> Fut,
-    Fut: std::future::Future<Output = ClockHold>,
+    Fut: std::future::Future<Output = HeldClock>,
 {
     let env = TestEnv::new();
     let token_path = env.folder().join("browser-host.token");
@@ -576,7 +531,7 @@ where
     };
 
     goodfetch_test_support::runtime().block_on(async {
-        let clock_hold = ClockHold::acquire();
+        let clock_hold = HeldClock::acquire();
         let (listener, endpoint) = Network::Os
             .listen_at("127.0.0.1:0".parse().expect("invariant: loopback addr"))
             .await
@@ -1269,7 +1224,7 @@ fn personal_browser_host_offline_cancel_reports_cancelled_by_client() {
     let engine = build_engine();
 
     goodfetch_test_support::runtime().block_on(async {
-        let clock_hold = ClockHold::acquire();
+        let clock_hold = HeldClock::acquire();
         let addr = {
             let (_probe, endpoint) = Network::Os
                 .listen_at("127.0.0.1:0".parse().expect("invariant: loopback addr"))

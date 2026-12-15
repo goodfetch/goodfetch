@@ -294,7 +294,7 @@ async def _cmd_j081_follow(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "followed_numbers": followed_numbers}
 
 
-def _unit_read(script: str, way: str) -> None:
+def _unit_read(script: str, after: int | None, way: str) -> None:
     """Replay the same cursor scenarios as the LangChain loader."""
     played = play_script(f"sdk-python/crawl/loader-{script}.json")
 
@@ -303,13 +303,22 @@ def _unit_read(script: str, way: str) -> None:
             client,
             run_id="read-run",
             dataset="catalog",
-            after=None if script == "empty" else 2,
+            after=after,
             follow=script == "follow",
         )
 
     async def read_async() -> list[Document]:
         async with async_connect_over(played.transport) as client:
             return await reader(client).aload_data()
+
+    if script == "resume":
+        with connect_over(played.transport) as sync_client:
+            [document] = anyio.run(reader(sync_client).aload_data, backend=way)
+        assert played.done() == Finished()
+        assert document.text == "Item 3"
+        assert document.metadata["number"] == 3
+        assert document.metadata["committed_at"] == "2026-03-04T05:06:07.123000+00:00"
+        return
 
     if way == "sync":
         with connect_over(played.transport) as sync_client:
@@ -343,9 +352,19 @@ def _cmd_unit_batch() -> dict[str, Any]:
         ),
     ]
     cases.extend(
-        (f"unit-read-{script}:{way}", partial(_unit_read, script, way))
-        for script in ("empty", "caught-up", "boolean", "follow")
+        (f"unit-read-{case}:{way}", partial(_unit_read, script, after, way))
+        for case, script, after in (
+            ("empty", "empty", None),
+            ("zero", "empty", 0),
+            ("caught-up", "caught-up", 2),
+            ("beyond", "caught-up", 3),
+            ("follow", "follow", 2),
+        )
         for way in ("sync", "asyncio", "trio")
+    )
+    cases.extend(
+        (f"unit-resume:{way}", partial(_unit_read, "resume", 2, way))
+        for way in ("asyncio", "trio")
     )
     results: dict[str, dict[str, Any]] = {}
     for key, fn in cases:

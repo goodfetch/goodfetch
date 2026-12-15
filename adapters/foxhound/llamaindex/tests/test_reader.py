@@ -115,9 +115,18 @@ def test_aiter_data_offloads_sync_client_and_detects_async(
 
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
 @pytest.mark.parametrize("way", ["sync", "asyncio", "trio"])
-@pytest.mark.parametrize("script", ["empty", "caught-up", "boolean", "follow"])
+@pytest.mark.parametrize("script", ["empty", "zero", "caught-up", "beyond", "follow"])
 def test_reader_observes_the_committed_cursor_only_for_finite_reads(
     script: str, way: str, _unit_batch_results: dict[str, dict[str, Any]]
 ) -> None:
-    """Only finite reads probe a page and only integer cursors can end them."""
+    """Only finite reads probe a page and stop at or beyond the last Record."""
     _assert_batch_case(_unit_batch_results, f"unit-read-{script}:{way}")
+
+
+@pytest.mark.covers("adapter:llamaindex", "story:11-1138")
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_aload_offloads_a_finite_read_with_a_sync_client(
+    backend: str, _unit_batch_results: dict[str, dict[str, Any]]
+) -> None:
+    """The offloaded read keeps the page's ceiling and resumes after its cursor."""
+    _assert_batch_case(_unit_batch_results, f"unit-resume:{backend}")

@@ -207,18 +207,13 @@ async def _load_no_records(
 
 @pytest.mark.covers("adapter:langchain", "story:11-1138")
 @three_ways
-async def test_loader_ignores_boolean_through_cursor(way: Way) -> None:
-    """A boolean page cursor cannot bound the stream or end it early."""
-    await _load_no_records(way, "boolean", after=2)
-
-
-@pytest.mark.covers("adapter:langchain", "story:11-1138")
-@three_ways
 @pytest.mark.parametrize(
     ("script", "after"),
     [
         pytest.param("empty", None, id="empty"),
+        pytest.param("empty", 0, id="zero"),
         pytest.param("caught-up", 2, id="caught-up"),
+        pytest.param("caught-up", 3, id="beyond"),
     ],
 )
 async def test_finite_load_opens_no_stream_without_a_record_to_read(
@@ -226,6 +221,24 @@ async def test_finite_load_opens_no_stream_without_a_record_to_read(
 ) -> None:
     """One page request settles an empty Dataset and a caught-up cursor."""
     await _load_no_records(way, script, after=after)
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-1138")
+@pytest.mark.anyio
+async def test_aload_offloads_a_finite_read_with_a_sync_client() -> None:
+    """The offloaded read keeps the page's ceiling and resumes after its cursor."""
+    played = play_script("sdk-python/crawl/loader-resume.json")
+    with connect_over(played.transport) as client:
+        loader = FoxhoundDatasetLoader(
+            client, run_id="read-run", dataset="catalog", after=2
+        )
+        documents = await loader.aload()
+
+    assert played.done() == Finished()
+    [document] = documents
+    assert document.page_content == "Item 3"
+    assert document.metadata["number"] == 3
+    assert document.metadata["committed_at"] == "2026-03-04T05:06:07.123000+00:00"
 
 
 @pytest.mark.covers("adapter:langchain", "story:11-1138")

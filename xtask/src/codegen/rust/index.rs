@@ -525,6 +525,33 @@ fn raw_fields(
     Ok(fields)
 }
 
+/// Leading header of a crate-internal struct-defining macro invocation
+/// (`[callback::path;] #[...] pub struct Ident { ... }`), read without
+/// expanding the macro.
+struct MacroStructHeader {
+    attrs: Vec<syn::Attribute>,
+    vis: syn::Visibility,
+    ident: syn::Ident,
+}
+
+impl syn::parse::Parse for MacroStructHeader {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let fork = input.fork();
+        if fork.parse::<syn::Path>().is_ok() && fork.peek(syn::Token![;]) {
+            let _: syn::Path = input.parse()?;
+            let _: syn::Token![;] = input.parse()?;
+        }
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        let vis: syn::Visibility = input.parse()?;
+        let _: syn::Token![struct] = input.parse()?;
+        let ident: syn::Ident = input.parse()?;
+        while !input.is_empty() {
+            let _: proc_macro2::TokenTree = input.parse()?;
+        }
+        Ok(Self { attrs, vis, ident })
+    }
+}
+
 /// The type `item` defines, by its name, when it defines one: a struct
 /// with its named fields, an enum or a type alias.
 fn defined(item: &syn::Item) -> Result<Option<(String, Item)>> {
@@ -550,6 +577,19 @@ fn defined(item: &syn::Item) -> Result<Option<(String, Item)>> {
             defined.ident.to_string(),
             Err("it is a type alias".to_owned()),
         ),
+        syn::Item::Macro(defined) => {
+            let Ok(header) = syn::parse2::<MacroStructHeader>(defined.mac.tokens.clone()) else {
+                return Ok(None);
+            };
+            return Ok(Some((
+                header.ident.to_string(),
+                Item {
+                    public: matches!(header.vis, syn::Visibility::Public(_)),
+                    schema_name: schema_name(&header.attrs, &header.ident)?,
+                    fields: Err("it is defined by a macro".to_owned()),
+                },
+            )));
+        }
         _ => return Ok(None),
     };
     Ok(Some((

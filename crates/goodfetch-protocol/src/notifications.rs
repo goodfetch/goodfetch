@@ -131,39 +131,64 @@ pub struct ChannelSmtp {
     pub password: Option<String>,
 }
 
-/// An `email` channel's Amazon SES settings: its AWS region, credentials
-/// (Secret references) and optional endpoint URL override (such as a VPC
-/// endpoint or local stand-in).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChannelSes {
-    /// The AWS region, such as `eu-west-1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub region: Option<String>,
-    /// The Secret reference of the AWS access key ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub access_key_id: Option<String>,
-    /// The Secret reference of the AWS secret access key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub secret_access_key: Option<String>,
-    /// Optional Secret reference of the AWS session token for temporary
-    /// credentials.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub session_token: Option<String>,
-    /// Optional SES endpoint URL override (such as a VPC endpoint or local
-    /// stand-in; plain `http:` is allowed only on loopback); defaults to
-    /// `https://email.<region>.amazonaws.com`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        length(max = 2048),
-        pattern(AWS_ENDPOINT_PATTERN),
-        extend("arrived_in" = "0.1")
-    )]
-    pub endpoint: Option<String>,
+/// Declares a flat AWS notification channel settings struct (`ChannelSes` or
+/// `ChannelSns`) sharing the AWS credential and endpoint fields without
+/// `#[serde(flatten)]` so `#[serde(deny_unknown_fields)]` stays intact (#3955).
+macro_rules! aws_channel_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$lead_meta:meta])*
+                pub $lead_field:ident: $lead_ty:ty,
+            )+
+        }
+        endpoint_doc = $endpoint_doc:literal
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(
+                $(#[$lead_meta])*
+                pub $lead_field: $lead_ty,
+            )+
+            /// The Secret reference of the AWS access key ID.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+            pub access_key_id: Option<String>,
+            /// The Secret reference of the AWS secret access key.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+            pub secret_access_key: Option<String>,
+            /// Optional Secret reference of the AWS session token for temporary
+            /// credentials.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+            pub session_token: Option<String>,
+            #[doc = $endpoint_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(
+                length(max = 2048),
+                pattern(AWS_ENDPOINT_PATTERN),
+                extend("arrived_in" = "0.1")
+            )]
+            pub endpoint: Option<String>,
+        }
+    };
+}
+
+aws_channel_struct! {
+    /// An `email` channel's Amazon SES settings: its AWS region, credentials
+    /// (Secret references) and optional endpoint URL override (such as a VPC
+    /// endpoint or local stand-in).
+    pub struct ChannelSes {
+        /// The AWS region, such as `eu-west-1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub region: Option<String>,
+    }
+    endpoint_doc = "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://email.<region>.amazonaws.com`."
 }
 
 /// An `email` channel's Mailgun domain and region.
@@ -238,47 +263,20 @@ pub struct ChannelTelegram {
     pub bot_token: Option<String>,
 }
 
-/// An `sns` channel's topic, AWS credentials (Secret references) and optional
-/// endpoint URL override (#3680, #3955).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChannelSns {
-    /// The topic's ARN.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub topic_arn: Option<String>,
-    /// The topic's AWS region.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub region: Option<String>,
-    // Issue #3955 names AWS credentials and endpoint identically on
-    // `ChannelSes` and `ChannelSns`; `#[serde(deny_unknown_fields)]`
-    // prevents `#[serde(flatten)]`, so these flat fields stay inline.
-    // jscpd:ignore-start
-    /// The Secret reference of the AWS access key ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub access_key_id: Option<String>,
-    /// The Secret reference of the AWS secret access key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub secret_access_key: Option<String>,
-    /// Optional Secret reference of the AWS session token for temporary
-    /// credentials.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
-    pub session_token: Option<String>,
-    /// Optional SNS endpoint URL override (such as a VPC endpoint or local
-    /// stand-in; plain `http:` is allowed only on loopback); defaults to
-    /// `https://sns.<region>.amazonaws.com/`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        length(max = 2048),
-        pattern(AWS_ENDPOINT_PATTERN),
-        extend("arrived_in" = "0.1")
-    )]
-    pub endpoint: Option<String>,
-    // jscpd:ignore-end
+aws_channel_struct! {
+    /// An `sns` channel's topic, AWS credentials (Secret references) and optional
+    /// endpoint URL override (#3680, #3955).
+    pub struct ChannelSns {
+        /// The topic's ARN.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub topic_arn: Option<String>,
+        /// The topic's AWS region.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub region: Option<String>,
+    }
+    endpoint_doc = "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://sns.<region>.amazonaws.com/`."
 }
 
 /// One Notification channel, the entry of its name in

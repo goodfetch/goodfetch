@@ -4,9 +4,11 @@
 //! Scans non-test production Rust source files under `crates/` and
 //! `proving-ground/` (reusing `rust_source`'s production-path filter and
 //! out-of-line `#[cfg(test)]` module collector) and flags:
-//! - any unratcheted production file carrying a file-level or non-test inline
-//!   module blanket `#![allow|expect(clippy::disallowed_methods)]` attribute
-//!   (including inside `#![cfg_attr(..., ...)]`), and
+//! - any unratcheted production file carrying a file-level or non-test module
+//!   blanket `#[allow|expect(clippy::disallowed_methods)]` /
+//!   `#![allow|expect(clippy::disallowed_methods)]` attribute (including inside
+//!   `cfg_attr(..., ...)` on either inline `mod inner { ... }` or out-of-line
+//!   `mod sub;`), and
 //! - any stale entry in [`ALLOWED_PROD_FILES`] whose file no longer carries a
 //!   blanket waiver (shrink-only ratchet).
 #![expect(
@@ -31,11 +33,12 @@ const CHECK_KIND: &str = "disallowed-methods";
 const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
 
 /// Shrink-only allowlist of existing production files that still carry a
-/// blanket `#![allow|expect(clippy::disallowed_methods)]` waiver.
+/// blanket file-level or module-level `allow|expect(clippy::disallowed_methods)`
+/// waiver.
 ///
 /// Removing a waiver from one of these files requires removing its path here in
 /// the same change; adding a new file here is forbidden without explicit review.
-const ALLOWED_PROD_FILES: [&str; 44] = [
+const ALLOWED_PROD_FILES: [&str; 45] = [
     "crates/goodfetch-collie-client/src/file_saving.rs",
     "crates/goodfetch-collie/src/executable/daemon.rs",
     "crates/goodfetch-collie/src/executable/daemon/launched.rs",
@@ -46,6 +49,7 @@ const ALLOWED_PROD_FILES: [&str; 44] = [
     "crates/goodfetch-collie/src/executable/log_file.rs",
     "crates/goodfetch-collie/src/executable/service.rs",
     "crates/goodfetch-collie/src/executable/skills.rs",
+    "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs",
     "crates/goodfetch-confinement/src/linux/mounts.rs",
     "crates/goodfetch-engine/src/age_notice.rs",
     "crates/goodfetch-engine/src/attached/files.rs",
@@ -134,7 +138,7 @@ fn check_with_allowlist(root: &Path, allowlist: &[&str]) -> Result<Vec<Finding>>
                 findings.push(Finding::new(
                     CHECK_KIND,
                     path.clone(),
-                    "blanket `#![allow|expect(clippy::disallowed_methods)]` in production code is forbidden outside the shrink-only ratchet; scope `#[expect]` to the specific item instead",
+                    "blanket `allow|expect(clippy::disallowed_methods)` on a file or module in production code is forbidden outside the shrink-only ratchet; scope `#[expect]` to the specific item instead",
                 ));
             }
         }
@@ -177,7 +181,7 @@ impl<'ast> Visit<'ast> for BlanketWaiverVisitor {
         if self.found || has_cfg_test(&module.attrs) {
             return;
         }
-        if module.content.is_some() && attrs_have_blanket_waiver(&module.attrs) {
+        if attrs_have_blanket_waiver(&module.attrs) {
             self.found = true;
             return;
         }
@@ -186,9 +190,9 @@ impl<'ast> Visit<'ast> for BlanketWaiverVisitor {
 }
 
 fn attrs_have_blanket_waiver(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        matches!(attr.style, syn::AttrStyle::Inner(_)) && meta_waives_disallowed_methods(&attr.meta)
-    })
+    attrs
+        .iter()
+        .any(|attr| meta_waives_disallowed_methods(&attr.meta))
 }
 
 fn meta_waives_disallowed_methods(meta: &syn::Meta) -> bool {
@@ -200,25 +204,65 @@ fn meta_waives_disallowed_methods(meta: &syn::Meta) -> bool {
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
             )
-            .is_ok_and(|nested| nested.iter().any(is_disallowed_methods_lint));
+            .map_or_else(
+                |_| tokens_mention_ident(&list.tokens, "disallowed_methods"),
+                |nested| nested.iter().any(is_disallowed_methods_lint),
+            );
     }
     if list.path.is_ident("cfg_attr") {
-        return list
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .is_ok_and(|nested| {
-                let mut iter = nested.iter();
-                let Some(predicate) = iter.next() else {
-                    return false;
-                };
-                if needs_test(predicate) {
-                    return false;
-                }
-                iter.any(meta_waives_disallowed_methods)
-            });
+        return cfg_attr_waives_disallowed_methods(list);
     }
     false
+}
+
+fn cfg_attr_waives_disallowed_methods(list: &syn::MetaList) -> bool {
+    let Some((predicate_tokens, rest_tokens)) = split_first_top_level_comma(&list.tokens) else {
+        return false;
+    };
+    if predicate_is_inactive_or_test_only(predicate_tokens) {
+        return false;
+    }
+    syn::parse::Parser::parse2(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        rest_tokens.clone(),
+    )
+    .map_or_else(
+        |_| tokens_mention_ident(&rest_tokens, "disallowed_methods"),
+        |nested| nested.iter().any(meta_waives_disallowed_methods),
+    )
+}
+
+/// Splits `tokens` at the first top-level `,` into `(predicate, rest)`.
+/// Returns `None` when `tokens` contains no top-level comma.
+fn split_first_top_level_comma(
+    tokens: &proc_macro2::TokenStream,
+) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    let mut predicate = Vec::new();
+    let mut iter = tokens.clone().into_iter();
+    for tree in iter.by_ref() {
+        if let proc_macro2::TokenTree::Punct(punct) = &tree
+            && punct.as_char() == ','
+        {
+            return Some((predicate.into_iter().collect(), iter.collect()));
+        }
+        predicate.push(tree);
+    }
+    None
+}
+
+fn predicate_is_inactive_or_test_only(predicate: proc_macro2::TokenStream) -> bool {
+    if let Ok(lit) = syn::parse2::<syn::LitBool>(predicate.clone()) {
+        return !lit.value;
+    }
+    syn::parse2::<syn::Meta>(predicate).is_ok_and(|meta| needs_test(&meta))
+}
+
+fn tokens_mention_ident(tokens: &proc_macro2::TokenStream, target: &str) -> bool {
+    tokens.clone().into_iter().any(|tree| match tree {
+        proc_macro2::TokenTree::Ident(ident) => ident == target,
+        proc_macro2::TokenTree::Group(group) => tokens_mention_ident(&group.stream(), target),
+        proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => false,
+    })
 }
 
 fn is_disallowed_methods_lint(meta: &syn::Meta) -> bool {
@@ -345,6 +389,94 @@ pub fn scoped_helper() {}
             findings.is_empty(),
             "expected pass, got {} findings",
             findings.len()
+        );
+    }
+
+    #[test]
+    fn outer_mod_blanket_waivers_fail_while_test_only_outer_mod_waivers_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/example/src/outer_out_of_line.rs",
+            "#[expect(clippy::disallowed_methods, reason = \"bypass\")]\nmod sub;\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/outer_inline.rs",
+            "#[allow(clippy::disallowed_methods)]\nmod inner {\n    pub fn f() {}\n}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/outer_cfg_attr.rs",
+            "#[cfg_attr(all(), expect(clippy::disallowed_methods, reason = \"bypass\"))]\nmod sub;\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/outer_test_only.rs",
+            r#"
+#[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "tests only")]
+mod test_sub;
+
+#[cfg_attr(test, expect(clippy::disallowed_methods, reason = "tests only"))]
+mod cfg_test_sub;
+"#,
+        );
+        let findings = check_with_allowlist(dir.path(), &[]).expect("run check");
+        let subjects: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            vec![
+                "crates/example/src/outer_cfg_attr.rs",
+                "crates/example/src/outer_inline.rs",
+                "crates/example/src/outer_out_of_line.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn cfg_attr_boolean_and_arbitrary_predicates_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_true_file.rs",
+            "#![cfg_attr(true, expect(clippy::disallowed_methods, reason = \"bypass\"))]\npub fn a() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_true_mod.rs",
+            "#[cfg_attr(true, allow(clippy::disallowed_methods))]\nmod sub;\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_nested_true.rs",
+            "#![cfg_attr(not(false), cfg_attr(true, expect(clippy::disallowed_methods, reason = \"nested\")))]\npub fn b() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_all_true.rs",
+            "#![cfg_attr(all(true, unix), expect(clippy::disallowed_methods, reason = \"all bool\"))]\npub fn d() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_false_inactive.rs",
+            "#![cfg_attr(false, expect(clippy::disallowed_methods, reason = \"inactive\"))]\npub fn c() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/example/src/cfg_true_doc_only.rs",
+            "#![cfg_attr(true, doc = \"mentions disallowed_methods in docs\")]\npub fn e() {}\n",
+        );
+        let findings = check_with_allowlist(dir.path(), &[]).expect("run check");
+        let subjects: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            vec![
+                "crates/example/src/cfg_all_true.rs",
+                "crates/example/src/cfg_nested_true.rs",
+                "crates/example/src/cfg_true_file.rs",
+                "crates/example/src/cfg_true_mod.rs",
+            ]
         );
     }
 }

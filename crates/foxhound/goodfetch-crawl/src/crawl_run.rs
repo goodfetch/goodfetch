@@ -70,6 +70,19 @@ pub(crate) struct CrawlRun {
     runs: goodfetch_engine::runs::Runs,
 }
 
+/// Inputs for building the shared [`RunHandOver`] of a live Run.
+pub(crate) struct HandOverInputs<'a> {
+    pub(crate) settings: &'a Resolved,
+    pub(crate) http: Option<&'a HttpTier>,
+    pub(crate) egress: &'a Arc<Policy>,
+    pub(crate) hops: Arc<dyn HopChecks>,
+    pub(crate) site_preferences: SitePreferences,
+    pub(crate) robots_txt: RobotsTxtCopies,
+    pub(crate) shared: Option<Politeness>,
+    pub(crate) replaying: bool,
+    pub(crate) paces: bool,
+}
+
 impl CrawlRun {
     /// The record of the Run whose `parts` the registry handed the crawl
     /// in `context`, delivering to the Sinks of `sinks` its `settings`
@@ -413,15 +426,18 @@ impl CrawlRun {
 
     /// Builds the shared [`RunHandOver`] carried into each attempt of this Run
     /// (ADR 0138).
-    pub(crate) fn hand_over(
-        &self,
-        settings: &Resolved,
-        http: Option<&HttpTier>,
-        (egress, hops): (&Arc<Policy>, Arc<dyn HopChecks>),
-        (site_preferences, robots_txt): (SitePreferences, RobotsTxtCopies),
-        shared: Option<Politeness>,
-        (replaying, paces): (bool, bool),
-    ) -> Arc<RunHandOver> {
+    pub(crate) fn hand_over(&self, inputs: HandOverInputs<'_>) -> Arc<RunHandOver> {
+        let HandOverInputs {
+            settings,
+            http,
+            egress,
+            hops,
+            site_preferences,
+            robots_txt,
+            shared,
+            replaying,
+            paces,
+        } = inputs;
         Arc::new(RunHandOver {
             run: Arc::clone(&self.browser),
             keys: DomainKeys::of(settings),

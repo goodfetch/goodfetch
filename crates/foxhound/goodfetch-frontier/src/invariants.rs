@@ -22,18 +22,26 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
-use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
+use goodfetch_protocol::foxhound::frontier::NotAddedReason;
 use rusqlite::{Connection, OptionalExtension as _};
 use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
 use crate::bounds::{Bounds, CompiledBudget, SoFar, count_refused, keep_counts};
-use crate::identity::{self, Fixed, Hop, Identities, VisitedStore, keep_learned};
+use crate::identity::{self, Fixed, Hop, HopRequest, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
 use crate::scope::{Asked, Narrowing, Scope, compile_link_pattern};
 use crate::staged::{Admitting, Staged};
 use crate::unwritten::{self, Holding, SharedBudget, UnwrittenVisits};
+
+/// Pre-measured candidate attributes checked against the Run's Bounds.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundsCheck<'a> {
+    pub(crate) depth: u64,
+    pub(crate) budget_at: Option<usize>,
+    pub(crate) shape: Option<&'a NotAddedReason>,
+}
 
 /// What every admission of a Run measures a candidate against, built once.
 pub struct Invariants {
@@ -147,11 +155,12 @@ impl Invariants {
         connection: &Connection,
         policy: &Policy,
         crawl_request: &str,
-        hop: (&Url, &HttpMethod, Option<&[u8]>),
+        hop: HopRequest<'_>,
     ) -> rusqlite::Result<Hop> {
         identity::admit_hop(
             connection,
-            (&self.scope, self.unwritten()),
+            &self.scope,
+            self.unwritten(),
             policy,
             crawl_request,
             hop,
@@ -291,10 +300,15 @@ impl Invariants {
     pub(crate) fn check_bounds(
         &self,
         connection: &Connection,
-        (depth, budget_at, shape): (u64, Option<usize>, Option<&NotAddedReason>),
+        check: BoundsCheck<'_>,
         admitting: &mut Admitting,
         holding: Option<&mut Holding<'_>>,
     ) -> rusqlite::Result<Result<Option<&CompiledBudget>, NotAddedReason>> {
+        let BoundsCheck {
+            depth,
+            budget_at,
+            shape,
+        } = check;
         let budget = budget_at.and_then(|at| self.budgets.get(at));
         let mut so_far = SoFar {
             connection,

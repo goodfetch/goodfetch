@@ -214,13 +214,24 @@ fn of_two_chains_reaching_one_key_at_once_the_second_to_arrive_is_a_duplicate() 
                 &Scope::read(&connection).unwrap(),
                 &every_host(),
                 crawl_request,
-                (&slug, &get, None),
+                super::HopRequest {
+                    url: &slug,
+                    method: &get,
+                    body: None,
+                },
             )
             .unwrap()
     };
     let reached = |crawl_request: &str| {
         store
-            .admit_reached(crawl_request, (&slug, &get, None))
+            .admit_reached(
+                crawl_request,
+                super::HopRequest {
+                    url: &slug,
+                    method: &get,
+                    body: None,
+                },
+            )
             .unwrap()
     };
 
@@ -283,12 +294,17 @@ fn a_redirect_hop_leaving_the_scope_is_out_of_scope() {
         .unwrap();
     }
     let hop = |url: &str| {
+        let parsed = Url::parse(url).unwrap();
         VisitedStore::new(&connection)
             .redirect_hop(
                 &scope,
                 &every_host(),
                 "1",
-                (&Url::parse(url).unwrap(), &get, None),
+                super::HopRequest {
+                    url: &parsed,
+                    method: &get,
+                    body: None,
+                },
             )
             .unwrap()
     };
@@ -367,12 +383,17 @@ fn a_redirect_hop_the_domain_policy_refuses_is_domain_policy_after_the_scope() {
     );
     let policy = Policy::new(&["*"], &["bücher.test", "127.0.0.1", "elsewhere.test"]).unwrap();
     let hop = |url: &str| {
+        let parsed = Url::parse(url).unwrap();
         VisitedStore::new(&connection)
             .redirect_hop(
                 &scope,
                 &policy,
                 "1",
-                (&Url::parse(url).unwrap(), &get, None),
+                super::HopRequest {
+                    url: &parsed,
+                    method: &get,
+                    body: None,
+                },
             )
             .unwrap()
     };
@@ -552,21 +573,26 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
             .unwrap(),
         Some(SkipReason::OutOfScope),
     );
+    let target_hop = super::HopRequest {
+        url: &target,
+        method: &get,
+        body: None,
+    };
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-a", (&target, &get, None))
+            .redirect_hop(&scope, &policy, "req-a", target_hop)
             .unwrap(),
         Hop::Follow,
     );
 
     // admit_reached records the destination and blocks other requests.
     assert_eq!(
-        store.admit_reached("req-a", (&target, &get, None)).unwrap(),
+        store.admit_reached("req-a", target_hop).unwrap(),
         Hop::Follow,
     );
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .redirect_hop(&scope, &policy, "req-b", target_hop)
             .unwrap(),
         Hop::Duplicate,
     );
@@ -581,7 +607,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     // req-a (last_seen_at = 5_000) survived.
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .redirect_hop(&scope, &policy, "req-b", target_hop)
             .unwrap(),
         Hop::Duplicate,
     );
@@ -591,7 +617,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     assert_eq!(forgotten_later[0].1, "req-a");
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", (&target, &get, None))
+            .redirect_hop(&scope, &policy, "req-b", target_hop)
             .unwrap(),
         Hop::Follow,
     );

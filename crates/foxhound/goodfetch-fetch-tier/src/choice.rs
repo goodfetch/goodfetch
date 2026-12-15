@@ -98,6 +98,17 @@ pub struct LabelSettings {
     secret_placeholders: BTreeMap<String, Value>,
 }
 
+/// HTTP response-header site-hint switches for revisit scheduling (ADR 0139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisitSiteHints {
+    /// Whether `Cache-Control` headers inform revisit scheduling.
+    pub cache_control: bool,
+    /// Whether `Expires` headers inform revisit scheduling.
+    pub expires: bool,
+    /// Whether `Retry-After` headers inform revisit scheduling.
+    pub retry_after: bool,
+}
+
 /// How a request's tier is chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choosing {
@@ -427,24 +438,27 @@ impl LabelSettings {
         self.revisit_gone_after.get(label).copied().unwrap_or(run)
     }
 
-    /// The `(cache_control, expires, retry_after)` site-hint switches of
-    /// `label`, each falling back to `run` when the Label sets none (ADR 0139).
+    /// The HTTP response-header site-hint switches of `label`, each falling
+    /// back to `run` when the Label sets none (ADR 0139).
     #[must_use]
-    pub fn revisit_site_hints(&self, label: &str, run: (bool, bool, bool)) -> (bool, bool, bool) {
-        (
-            self.revisit_site_hints_cache_control
+    pub fn revisit_site_hints(&self, label: &str, run: RevisitSiteHints) -> RevisitSiteHints {
+        RevisitSiteHints {
+            cache_control: self
+                .revisit_site_hints_cache_control
                 .get(label)
                 .copied()
-                .unwrap_or(run.0),
-            self.revisit_site_hints_expires
+                .unwrap_or(run.cache_control),
+            expires: self
+                .revisit_site_hints_expires
                 .get(label)
                 .copied()
-                .unwrap_or(run.1),
-            self.revisit_site_hints_retry_after
+                .unwrap_or(run.expires),
+            retry_after: self
+                .revisit_site_hints_retry_after
                 .get(label)
                 .copied()
-                .unwrap_or(run.2),
-        )
+                .unwrap_or(run.retry_after),
+        }
     }
 
     /// The `revisit.site_hints.changefreq` switch of `label`, falling back to

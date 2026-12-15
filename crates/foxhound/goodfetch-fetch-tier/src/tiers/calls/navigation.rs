@@ -36,7 +36,7 @@ use super::super::decoding::Opened;
 use super::super::provenance::page_response;
 use super::super::served::{History, Served, ServedPage};
 use super::{answered, leased, refused};
-use crate::chain::{Gating, HopGate, Skip, Stop, follow};
+use crate::chain::{FollowRuntime, Gating, HopGate, Skip, Stop, follow};
 use crate::driver::{Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::untouched::UntouchedReaders;
@@ -107,7 +107,11 @@ pub(super) async fn navigate(
     // The transport's refusal of a hop at its connection, which the chain
     // turns into a crawl request's skip: the call answers it as it is.
     let refused_at_connection = OnceLock::new();
-    let on = (&clock, identity.owner(), identity.metrics().counted_work());
+    let on = FollowRuntime {
+        clock: &clock,
+        owner: identity.owner(),
+        work: identity.metrics().counted_work(),
+    };
     let fetched = follow(first, &following, &gate, on, |hop| {
         // The first hop's permit is released once its answer arrived; a
         // later hop's, by the chain (ADR 0118).

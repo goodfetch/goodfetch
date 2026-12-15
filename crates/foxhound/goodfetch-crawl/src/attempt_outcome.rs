@@ -293,13 +293,17 @@ impl Outcome {
                 keys,
                 work,
             } => write_source(
-                connection,
-                &attempt,
-                &egress,
-                &invariants,
+                SourceWrite {
+                    connection,
+                    attempt: &attempt,
+                    egress: &egress,
+                    invariants: &invariants,
+                    options: *options,
+                    keys: &keys,
+                    work: &work,
+                    changed: &mut changed,
+                },
                 &document,
-                *options,
-                (&keys, &work, &mut changed),
             )?,
         };
         record_warc_if_committed(connection, &ended, &warc_files)?;
@@ -394,27 +398,31 @@ pub(crate) fn end(
     })
 }
 
+/// Shared write-transaction inputs for recording a sitemap or syndication source read.
+struct SourceWrite<'a> {
+    connection: &'a Connection,
+    attempt: &'a AttemptKey<String>,
+    egress: &'a Policy,
+    invariants: &'a goodfetch_frontier::Invariants,
+    options: SourceReadOptions,
+    keys: &'a Keys,
+    work: &'a CountedWork,
+    changed: &'a mut Changed,
+}
+
 /// Writes a sitemap or syndication source read and, in a Continuous crawl,
 /// upserts its next standing-source [`RevisitRow`] in the same transaction.
-fn write_source(
-    connection: &Connection,
-    attempt: &AttemptKey<String>,
-    egress: &Policy,
-    invariants: &goodfetch_frontier::Invariants,
-    document: &SourceDocument,
-    options: SourceReadOptions,
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Ended> {
+fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::Result<Ended> {
     let mut forgotten_work_items = Vec::new();
-    if let Some(forget_ms) = invariants.forget_after_ms()
-        && let Some(now_ms) = options.revisit.as_ref().map(|plan| plan.now_ms)
+    if let Some(forget_ms) = write.invariants.forget_after_ms()
+        && let Some(now_ms) = write.options.revisit.as_ref().map(|plan| plan.now_ms)
     {
-        let store = goodfetch_frontier::VisitedStore::new(connection);
+        let store = goodfetch_frontier::VisitedStore::new(write.connection);
         store.stamp_unseen(now_ms)?;
         let stale = store.forget_stale(now_ms.saturating_sub(forget_ms))?;
         if !stale.is_empty() {
             let (identities, work_items): (Vec<String>, Vec<String>) = stale.into_iter().unzip();
-            if let Some(unwritten) = invariants.unwritten() {
+            if let Some(unwritten) = write.invariants.unwritten() {
                 unwritten.forget(&identities);
             }
             forgotten_work_items = work_items;
@@ -424,54 +432,53 @@ fn write_source(
     {
         SourceDocument::Sitemap(document) => {
             let read = work_items::read_sitemap(
-                connection,
-                invariants,
-                egress,
-                (&attempt.work_item, attempt.lease_epoch),
+                write.connection,
+                write.invariants,
+                write.egress,
+                (&write.attempt.work_item, write.attempt.lease_epoch),
                 document,
-                (options.sitemap, &options.hints),
-                (keys, work, changed),
+                (write.options.sitemap, &write.options.hints),
+                (write.keys, write.work, write.changed),
             )?;
             match read {
                 Some((added, outcome)) => {
-                    let (brought, stamped) = match options.revisit.as_ref() {
-                        Some(plan) if options.sitemap.read_lastmod && !plan.let_finish => {
-                            apply_sitemap_lastmod_claims(connection, document, plan)?
+                    let (brought, stamped) = match write.options.revisit.as_ref() {
+                        Some(plan) if write.options.sitemap.read_lastmod && !plan.let_finish => {
+                            apply_sitemap_lastmod_claims(write.connection, document, plan)?
                         }
                         _ => (Vec::new(), false),
                     };
-                    let row = options
-                        .revisit
-                        .map(|plan| schedule_sitemap_revisit(&attempt.work_item, plan, outcome));
+                    let row = write.options.revisit.take().map(|plan| {
+                        schedule_sitemap_revisit(&write.attempt.work_item, plan, outcome)
+                    });
                     if let Some(row) = &row {
-                        revisit::upsert(connection, row)?;
+                        revisit::upsert(write.connection, row)?;
                     }
                     (Some(added), row.map(Box::new), brought, stamped, None)
                 }
                 None => (None, None, Vec::new(), false, None),
             }
         }
-        SourceDocument::Syndication { document, headers } => write_syndication_source(
-            connection,
-            attempt,
-            egress,
-            invariants,
-            document,
-            headers,
-            options,
-            (keys, work, changed),
-        )?,
+        SourceDocument::Syndication { document, headers } => {
+            write_syndication_source(&mut write, document, headers)?
+        }
         SourceDocument::SyndicationUnchanged { headers } => {
             if work_items::read_syndication_unchanged(
-                connection,
-                (&attempt.work_item, attempt.lease_epoch),
-                changed,
+                write.connection,
+                (&write.attempt.work_item, write.attempt.lease_epoch),
+                write.changed,
             )? {
-                let row = options.revisit.map(|plan| {
-                    schedule_syndication_revisit(&attempt.work_item, plan, None, headers, None)
+                let row = write.options.revisit.take().map(|plan| {
+                    schedule_syndication_revisit(
+                        &write.attempt.work_item,
+                        plan,
+                        None,
+                        headers,
+                        None,
+                    )
                 });
                 if let Some(row) = &row {
-                    revisit::upsert(connection, row)?;
+                    revisit::upsert(write.connection, row)?;
                 }
                 (Some(Vec::new()), row.map(Box::new), Vec::new(), false, None)
             } else {
@@ -481,7 +488,7 @@ fn write_source(
     };
     Ok(Ended::SitemapRead {
         added: read
-            .map(|added| work_items::leasable_added(connection, &added))
+            .map(|added| work_items::leasable_added(write.connection, &added))
             .transpose()?,
         revisit: source_revisit,
         brought_forward,
@@ -499,32 +506,24 @@ type SourceWriteParts = (
     Option<goodfetch_frontier::Url>,
 );
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper splitting syndication handling out of write_source"
-)]
 fn write_syndication_source(
-    connection: &Connection,
-    attempt: &AttemptKey<String>,
-    egress: &Policy,
-    invariants: &goodfetch_frontier::Invariants,
+    write: &mut SourceWrite<'_>,
     document: &goodfetch_frontier::syndication::FeedDocument,
     headers: &goodfetch_fetch_tier::SourceHeaders,
-    options: SourceReadOptions,
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
 ) -> rusqlite::Result<SourceWriteParts> {
     let read = work_items::read_syndication(
-        connection,
-        invariants,
-        egress,
-        (&attempt.work_item, attempt.lease_epoch),
+        write.connection,
+        write.invariants,
+        write.egress,
+        (&write.attempt.work_item, write.attempt.lease_epoch),
         document,
-        options.sitemap,
-        (keys, work, changed),
+        write.options.sitemap,
+        (write.keys, write.work, write.changed),
     )?;
     match read {
         Some((added, outcome)) => {
-            let discovered_hub = options
+            let discovered_hub = write
+                .options
                 .revisit
                 .as_ref()
                 .and_then(|plan| goodfetch_frontier::Url::parse(&plan.url).ok())
@@ -535,15 +534,15 @@ fn write_syndication_source(
                         &base,
                     )
                 });
-            let brought = match options.revisit.as_ref() {
+            let brought = match write.options.revisit.as_ref() {
                 Some(plan) if !plan.let_finish => {
-                    apply_syndication_update_claims(connection, document, plan)?
+                    apply_syndication_update_claims(write.connection, document, plan)?
                 }
                 _ => Vec::new(),
             };
-            let row = options.revisit.map(|plan| {
+            let row = write.options.revisit.take().map(|plan| {
                 schedule_syndication_revisit(
-                    &attempt.work_item,
+                    &write.attempt.work_item,
                     plan,
                     Some(document),
                     headers,
@@ -551,7 +550,7 @@ fn write_syndication_source(
                 )
             });
             if let Some(row) = &row {
-                revisit::upsert(connection, row)?;
+                revisit::upsert(write.connection, row)?;
             }
             Ok((
                 Some(added),

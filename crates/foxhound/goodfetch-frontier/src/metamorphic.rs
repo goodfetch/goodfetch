@@ -335,10 +335,15 @@ proptest! {
             for hop_url in &hop_urls {
                 let answer = identity::admit_hop(
                     &conn,
-                    (&scope, None),
+                    &scope,
+                    None,
                     &policy,
                     "req-redir",
-                    (hop_url, &method, None),
+                    identity::HopRequest {
+                        url: hop_url,
+                        method: &method,
+                        body: None,
+                    },
                 )
                 .expect("admit_hop");
                 if answer == Hop::Duplicate {
@@ -374,17 +379,29 @@ proptest! {
             for hop_url in &hop_urls {
                 let answer = identity::admit_hop(
                     &conn,
-                    (&scope, None),
+                    &scope,
+                    None,
                     &policy,
                     "req-redir",
-                    (hop_url, &method, None),
+                    identity::HopRequest {
+                        url: hop_url,
+                        method: &method,
+                        body: None,
+                    },
                 )
                 .expect("admit_hop");
                 prop_assert_eq!(answer, Hop::Follow);
             }
             let final_url = hop_urls.last().expect("at least one hop");
             let reached = store
-                .admit_reached("req-redir", (final_url, &method, None))
+                .admit_reached(
+                    "req-redir",
+                    identity::HopRequest {
+                        url: final_url,
+                        method: &method,
+                        body: None,
+                    },
+                )
                 .expect("admit_reached");
             prop_assert_eq!(reached, Hop::Follow);
 

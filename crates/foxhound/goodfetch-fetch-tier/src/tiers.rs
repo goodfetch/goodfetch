@@ -78,7 +78,7 @@ use url::Url;
 use crate::backend;
 use crate::cached;
 use crate::canonical::canonical;
-use crate::chain::{Followed, Stop, Unfollowed, follow_reading};
+use crate::chain::{Followed, ReadingRuntime, Stop, Unfollowed, follow_reading};
 use crate::choice::{LabelSettings, RunTier, TierChoice, Unserved, unsendable, unserved};
 use crate::content_types::{Accepts, ContentTypes};
 use crate::discovered_api::Plan;
@@ -115,6 +115,14 @@ use served::{
     BorrowedAttemptKey, OwnOpening, Served, ServedPage, light_session_id, page_reuse_enabled,
     release_options,
 };
+
+/// Attempt context carried into [`FetchTiers::open_served`].
+struct OpenServedContext<'a> {
+    hand_over: &'a Arc<HandOver>,
+    forced: Option<&'static Encoding>,
+    ahead: ReadAhead,
+    deferred_cache: cached::DeferredStores,
+}
 
 /// Foxhound's fetch tiers: the pages they serve, which Collie's page
 /// crate reads through it as its [`HandlerPages`] seam, and
@@ -489,7 +497,11 @@ impl FetchTiers {
             Arc::clone(&hand_over.untouched),
             ahead.clone(),
         ));
-        let on = (&clock, identity.owner(), &reading);
+        let on = ReadingRuntime {
+            clock: &clock,
+            owner: identity.owner(),
+            reading: &reading,
+        };
         let own = OwnDocument {
             accepts: &accepts,
             encoding: hand_over.encoding,
@@ -552,7 +564,12 @@ impl FetchTiers {
             run,
             choice,
             followed,
-            (hand_over, hand_over.encoding, ahead, deferred_cache),
+            OpenServedContext {
+                hand_over,
+                forced: hand_over.encoding,
+                ahead,
+                deferred_cache,
+            },
         )
         .await
         .map_err(Unfollowed::from)
@@ -611,12 +628,12 @@ impl FetchTiers {
                 redirects: Vec::new(),
                 body_guard: None,
             },
-            (
+            OpenServedContext {
                 hand_over,
-                hand_over.encoding,
+                forced: hand_over.encoding,
                 ahead,
-                cached::DeferredStores::default(),
-            ),
+                deferred_cache: cached::DeferredStores::default(),
+            },
         )
         .await
     }
@@ -674,13 +691,14 @@ impl FetchTiers {
             redirects,
             body_guard,
         }: Followed<Opened>,
-        (hand_over, forced, ahead, deferred_cache): (
-            &Arc<HandOver>,
-            Option<&'static Encoding>,
-            ReadAhead,
-            cached::DeferredStores,
-        ),
+        context: OpenServedContext<'_>,
     ) -> Result<PageId, Stop> {
+        let OpenServedContext {
+            hand_over,
+            forced,
+            ahead,
+            deferred_cache,
+        } = context;
         // The document is decoded and streamed on the page's own task, and
         // parsed and read on the CPU pool, in one hand-off, never on an
         // async worker (STYLE.md; ADR 0138; issue 2189).

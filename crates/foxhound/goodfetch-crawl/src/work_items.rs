@@ -1018,46 +1018,27 @@ pub(crate) fn commit_counting(
     committed: Committed<'_>,
     changed: &mut Changed,
 ) -> rusqlite::Result<Option<u64>> {
-    let Committed {
-        records,
-        fetched,
-        fields,
-        masks,
-        ended_at,
-        not_added,
-        work,
-        keeps_records,
-        indexes_records,
-        clean_up_rules,
-    } = committed;
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
-    let (counted, record_bytes) = if keeps_records {
-        commit_records(
-            connection,
-            id,
-            (records, fetched, fields),
-            (masks, work, indexes_records),
-            clean_up_rules,
-            ended_at,
-        )?
+    let (counted, record_bytes) = if committed.keeps_records {
+        commit_records(connection, id, committed)?
     } else {
         (Vec::new(), 0)
     };
     mark_work_item_ended(connection, SUCCEEDED, id)?;
-    let nothing_committed = nothing_committed_reason(keeps_records, &counted);
+    let nothing_committed = nothing_committed_reason(committed.keeps_records, &counted);
     write_outcome(
         &mut EndWrite {
             connection,
-            ended_at,
+            ended_at: committed.ended_at,
             changed,
         },
         id,
         Ending::Succeeded {
             records: counted,
             nothing_committed,
-            not_added: not_added.to_vec(),
+            not_added: committed.not_added.to_vec(),
         },
     )?;
     Ok(Some(record_bytes))
@@ -1066,41 +1047,38 @@ pub(crate) fn commit_counting(
 /// Commits the attempt `id`'s Records, each numbered in its Dataset and
 /// naming its Provenance: its request, how its document was fetched and
 /// the Clean-up rules the Run holds to, under the Run's masks, counted in
-/// `work` and indexed for search when `index`; answers what each Dataset
-/// counted and the accepted Record row bytes written.
+/// `work` and indexed for search when `indexes_records`; answers what each
+/// Dataset counted and the accepted Record row bytes written.
 fn commit_records(
     connection: &Connection,
     id: &str,
-    (records, fetched, fields): (&Checked, &Fetched, &FieldsRead),
-    (masks, work, index): (&Masks, &CountedWork, bool),
-    clean_up_rules: &CleanUpRules,
-    ended_at: SystemTime,
+    committed: Committed<'_>,
 ) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
     let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let clean_up_rules = clean_up_rules.digest(connection)?;
+    let clean_up_rules = committed.clean_up_rules.digest(connection)?;
     let provenance = RecordProvenance {
         request_id: id.to_owned(),
-        tier: fetched.tier.clone(),
-        encoding: fetched.encoding.clone(),
-        origin: fetched.origin.clone(),
+        tier: committed.fetched.tier.clone(),
+        encoding: committed.fetched.encoding.clone(),
+        origin: committed.fetched.origin.clone(),
         clean_up_rules,
         wall: None,
         payment: None,
-        certificate_exception: fetched.certificate_exception.clone(),
-        robots_txt: fetched.robots_txt,
-        value_transforms: fields.value_transforms.clone(),
-        unread_fields: fields.unread.clone(),
+        certificate_exception: committed.fetched.certificate_exception.clone(),
+        robots_txt: committed.fetched.robots_txt,
+        value_transforms: committed.fields.value_transforms.clone(),
+        unread_fields: committed.fields.unread.clone(),
     };
     let committing = Committing {
         request_id: id,
         url: &url,
-        at: &ended_at,
+        at: &committed.ended_at,
         provenance: &provenance,
-        masks,
-        work,
-        index,
+        masks: committed.masks,
+        work: committed.work,
+        index: committed.indexes_records,
     };
-    committing.commit_counting(connection, records)
+    committing.commit_counting(connection, committed.records)
 }
 
 /// Updates a work item's `status` and optional `error_code`.

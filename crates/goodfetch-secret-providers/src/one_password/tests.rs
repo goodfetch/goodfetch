@@ -27,7 +27,7 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
     }
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::no_such_item(
     "[ERROR] 2026/10/26 10:00:00 could not read secret 'op://Shop/portal/password': could not get item Shop/portal: \"portal\" isn't an item in the \"Shop\" vault. Specify the item with its UUID, name, or domain.",
@@ -69,11 +69,13 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
     "[ERROR] 2026/10/26 10:00:00 the moon is in the wrong phase",
     Meaning::Unrecognized
 )]
+#[case::table_order_beats_message_order("Unauthorized. ISN'T A VAULT", Meaning::Missing)]
+#[case::another_vendors_error("Vault is locked.", Meaning::Unrecognized)]
 fn ops_failures_translate_each_to_its_meaning(#[case] stderr: &str, #[case] expected: Meaning) {
     assert_eq!(meaning(&translate(stderr.to_owned(), Some(1))), expected);
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[test]
 fn ops_own_text_is_in_no_log_line_and_no_formatted_failure() {
     let env = TestEnv::new();

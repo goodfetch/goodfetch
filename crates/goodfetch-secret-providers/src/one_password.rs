@@ -12,7 +12,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::SECRET_PROVIDERS_OP_COMMAND;
 
-use crate::cli::{self, Answer, Cli};
+use crate::cli::{self, Answer, Cli, Meaning};
 
 /// What 1Password calls its CLI.
 const OP: &str = "op";
@@ -72,14 +72,21 @@ const KNOWN: &[(&[&str], Meaning)] = &[
         ],
         Meaning::Missing,
     ),
-    (&["more than one item matches"], Meaning::Ambiguous),
+    (
+        &["more than one item matches"],
+        Meaning::Refused(
+            "Several 1Password items match this reference; name the vault and the item by their IDs.",
+        ),
+    ),
     (
         &[
             "not currently signed in",
             "is not signed in",
             "unauthorized",
         ],
-        Meaning::SignedOut,
+        Meaning::Refused(
+            "The `op` CLI is not signed in: set `OP_SERVICE_ACCOUNT_TOKEN` in the engine's environment or turn on the 1Password app's CLI integration.",
+        ),
     ),
     (
         &[
@@ -89,42 +96,15 @@ const KNOWN: &[(&[&str], Meaning)] = &[
             "i/o timeout",
             "network is unreachable",
         ],
-        Meaning::Unreachable,
+        Meaning::Refused(
+            "The `op` CLI cannot reach 1Password from this host; check its network and proxy, then try again.",
+        ),
     ),
 ];
 
-/// A known failure's meaning.
-#[derive(Clone, Copy)]
-enum Meaning {
-    Missing,
-    Ambiguous,
-    SignedOut,
-    Unreachable,
-}
-
 /// What `op` meant by failing with `stderr` and exit `code`.
 pub(crate) fn translate(stderr: String, code: Option<i32>) -> ProviderFailure {
-    let lower = stderr.to_lowercase();
-    let known = KNOWN
-        .iter()
-        .find(|(texts, _)| texts.iter().any(|text| lower.contains(text)))
-        .map(|(_, meaning)| *meaning);
-    let refused = |fix: &str| ProviderFailure::Refused {
-        fix: fix.to_owned(),
-    };
-    match known {
-        Some(Meaning::Missing) => ProviderFailure::Missing,
-        Some(Meaning::Ambiguous) => refused(
-            "Several 1Password items match this reference; name the vault and the item by their IDs.",
-        ),
-        Some(Meaning::SignedOut) => refused(
-            "The `op` CLI is not signed in: set `OP_SERVICE_ACCOUNT_TOKEN` in the engine's environment or turn on the 1Password app's CLI integration.",
-        ),
-        Some(Meaning::Unreachable) => refused(
-            "The `op` CLI cannot reach 1Password from this host; check its network and proxy, then try again.",
-        ),
-        None => cli::unrecognized(OP, stderr, code),
-    }
+    cli::translate(OP, KNOWN, stderr, code)
 }
 
 #[cfg(test)]

@@ -21,14 +21,13 @@
 //! adds to the per-user Politeness file; the engine's own tables hold the
 //! Permits and their waiters.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
-    Ending, Hold, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
-    SharedRule, Step, Taken, Verdict, milliseconds, moment,
+    Ending, Hold, Holder, Permit, PermitRule, Politeness, PolitenessTables, SharedRule, Step,
+    Taken, Verdict, milliseconds, moment,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
@@ -98,104 +97,135 @@ impl Limits {
     }
 }
 
-impl KeyState for Limits {
-    type Key = str;
-    /// Every change reads it whole.
-    type Reads = ();
-    /// Every change writes it whole.
-    type Writes = ();
-
-    fn load(connection: &Connection, key: &str, (): ()) -> rusqlite::Result<Self> {
-        Self::read(connection, key)
-    }
-
-    fn save(&self, connection: &Connection, key: &str, (): &()) -> rusqlite::Result<()> {
-        self.write(connection, key)
-    }
-
-    fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
-        tables
-            .get::<Proxies>()
-            .and_then(|proxies| proxies.0.get(key).copied())
-            .unwrap_or_default()
-    }
-
-    fn save_to(&self, tables: &mut MemoryTables, key: &str, (): &()) {
-        tables.get_mut::<Proxies>().0.insert(key.to_owned(), *self);
-    }
-
-    /// A proxy key's Delegation holds its limits and last start in memory
-    /// (ADR 0142, #2376), writing them back to the Politeness file when the
-    /// Delegation returns or is recalled.
-    const DELEGATES: bool = true;
-
-    fn delegated_under(key: &str) -> Option<&str> {
-        Some(key)
-    }
-
-    fn delegate(
-        connection: &Connection,
-        key: &str,
-        tables: &mut MemoryTables,
-    ) -> rusqlite::Result<()> {
-        let state = Self::load(connection, key, ())?;
-        tables.get_mut::<Proxies>().0.insert(key.to_owned(), state);
-        Ok(())
-    }
-
-    fn write_back(
-        tables: &MemoryTables,
-        key: &str,
-        connection: &Connection,
-    ) -> rusqlite::Result<()> {
-        let Some(kept) = tables
-            .get::<Proxies>()
-            .and_then(|proxies| proxies.0.get(key))
-        else {
-            return Ok(());
-        };
-        kept.save(connection, key, &())
-    }
-
-    fn forget(tables: &mut MemoryTables, key: &str) {
-        tables.get_mut::<Proxies>().0.remove(key);
-    }
-
-    const STORE_PART: Option<&'static str> = Some("proxy_limits");
-
-    fn store_key(key: &str) -> Option<&str> {
-        Some(key)
-    }
-
-    fn encode_store(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(self).ok()
-    }
-
-    fn load_store(bytes: Option<&[u8]>, (): ()) -> Option<Self> {
-        Some(
-            bytes
-                .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                .unwrap_or_default(),
-        )
-    }
-
-    fn encode_store_from(tables: &MemoryTables, key: &str) -> Option<Vec<u8>> {
-        tables
-            .get::<Proxies>()
-            .and_then(|proxies| proxies.0.get(key))
-            .and_then(|limits| serde_json::to_vec(limits).ok())
-    }
-
-    fn decode_store_into(tables: &mut MemoryTables, key: &str, bytes: &[u8]) {
-        if let Ok(limits) = serde_json::from_slice::<Self>(bytes) {
-            tables.get_mut::<Proxies>().0.insert(key.to_owned(), limits);
+/// Proxy and cloud-browser limits always read and write a key's whole state.
+/// Each supplies its own SQL and store field. The engine owns `KeyState`,
+/// so Rust requires a separate implementation for each local type.
+macro_rules! whole_key_state {
+    ($state:ty, $part:literal) => {
+        impl $state {
+            // MemoryTables indexes by type, so the two maps stay separate.
+            fn kept<'a>(
+                tables: &'a goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+            ) -> Option<&'a Self> {
+                tables
+                    .get::<std::collections::HashMap<String, Self>>()?
+                    .get(key)
+            }
         }
-    }
-}
 
-/// The proxy keys' states a Run's own Politeness keeps in memory, by key.
-#[derive(Default)]
-struct Proxies(HashMap<String, Limits>);
+        impl goodfetch_engine::politeness::KeyState for $state {
+            type Key = str;
+            type Reads = ();
+            type Writes = ();
+
+            fn load(
+                connection: &rusqlite::Connection,
+                key: &str,
+                (): (),
+            ) -> rusqlite::Result<Self> {
+                Self::read(connection, key)
+            }
+
+            fn save(
+                &self,
+                connection: &rusqlite::Connection,
+                key: &str,
+                (): &(),
+            ) -> rusqlite::Result<()> {
+                self.write(connection, key)
+            }
+
+            fn load_from(
+                tables: &goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+                (): (),
+            ) -> Self {
+                Self::kept(tables, key).copied().unwrap_or_default()
+            }
+
+            fn save_to(
+                &self,
+                tables: &mut goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+                (): &(),
+            ) {
+                tables
+                    .get_mut::<std::collections::HashMap<String, Self>>()
+                    .insert(key.to_owned(), *self);
+            }
+
+            /// A Delegation holds the state in memory until it returns or is
+            /// recalled, then writes it back to the Politeness file (ADR 0142).
+            const DELEGATES: bool = true;
+
+            fn delegated_under(key: &str) -> Option<&str> {
+                Some(key)
+            }
+
+            fn delegate(
+                connection: &rusqlite::Connection,
+                key: &str,
+                tables: &mut goodfetch_engine::politeness::MemoryTables,
+            ) -> rusqlite::Result<()> {
+                Self::load(connection, key, ())?.save_to(tables, key, &());
+                Ok(())
+            }
+
+            fn write_back(
+                tables: &goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+                connection: &rusqlite::Connection,
+            ) -> rusqlite::Result<()> {
+                if let Some(state) = Self::kept(tables, key) {
+                    state.save(connection, key, &())?;
+                }
+                Ok(())
+            }
+
+            fn forget(tables: &mut goodfetch_engine::politeness::MemoryTables, key: &str) {
+                tables
+                    .get_mut::<std::collections::HashMap<String, Self>>()
+                    .remove(key);
+            }
+
+            const STORE_PART: Option<&'static str> = Some($part);
+
+            fn store_key(key: &str) -> Option<&str> {
+                Some(key)
+            }
+
+            fn encode_store(&self) -> Option<Vec<u8>> {
+                serde_json::to_vec(self).ok()
+            }
+
+            fn load_store(bytes: Option<&[u8]>, (): ()) -> Option<Self> {
+                let decoded = bytes.and_then(|raw| serde_json::from_slice(raw).ok());
+                Some(decoded.unwrap_or_default())
+            }
+
+            fn encode_store_from(
+                tables: &goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+            ) -> Option<Vec<u8>> {
+                Self::kept(tables, key)?.encode_store()
+            }
+
+            fn decode_store_into(
+                tables: &mut goodfetch_engine::politeness::MemoryTables,
+                key: &str,
+                bytes: &[u8],
+            ) {
+                if let Ok(state) = serde_json::from_slice::<Self>(bytes) {
+                    state.save_to(tables, key, &());
+                }
+            }
+        }
+    };
+}
+pub(crate) use whole_key_state;
+
+whole_key_state!(Limits, "proxy_limits");
 
 /// A run's rule for its Sessions' proxies, under its own settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

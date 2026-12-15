@@ -63,7 +63,7 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::audit::{Listener, RefusalReason};
-use goodfetch_protocol::catalog::{Product, Reach, SettingScope};
+use goodfetch_protocol::catalog::{GroupRouting, Product, Reach, SettingScope};
 use goodfetch_protocol::connection::{
     CANCEL, CancelParams, Form, HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT,
     PERSON_REQUIRED, PanicEnded, PersonRequiredDetails, PrivateEndpoint, Surface, TIMEOUT_HELLO,
@@ -1907,20 +1907,16 @@ impl Session<'_> {
                         .preamble()
                         .err();
                     Some(refused.unwrap_or_else(too_many_calls))
-                } else if self.connection.engine.has_group_router()
-                    && !handler.streams()
-                    && handler.input().is_none()
-                    && is_group_routable(method)
-                {
-                    match self.call_group_routed(id, &handler, call.params()).await {
-                        Ok(()) => return Flow::Continue,
-                        Err((refused, error)) => {
-                            id = refused;
-                            Some(error)
-                        }
-                    }
                 } else {
-                    match self.call(id, &handler, call.params()).await {
+                    let result = if self.connection.engine.has_group_router()
+                        && !handler.streams()
+                        && handler.input().is_none()
+                    {
+                        self.call_group_routed(id, &handler, call.params()).await
+                    } else {
+                        self.call(id, &handler, call.params()).await
+                    };
+                    match result {
                         Ok(()) => return Flow::Continue,
                         Err((refused, error)) => {
                             id = refused;
@@ -2082,20 +2078,23 @@ impl Session<'_> {
         handler: &Handler,
         params: Option<&str>,
     ) -> Result<(), (RequestId, CallError)> {
+        let routing = handler.operation().group_routing();
+        if routing == GroupRouting::Local {
+            return self.call(id, handler, params).await;
+        }
         let run_id = extract_run_id_fast(params);
-        let placement = (is_placement_method(handler.operation().name)
-            && !has_partitions_param(params))
-        .then(|| {
-            extract_placement_request(
-                params,
-                self.connection.settings.get(),
-                self.connection
-                    .engine
-                    .group_router()
-                    .map(|r| r.member_name().to_owned())
-                    .unwrap_or_default(),
-            )
-        });
+        let placement =
+            (routing == GroupRouting::Placement && !has_partitions_param(params)).then(|| {
+                extract_placement_request(
+                    params,
+                    self.connection.settings.get(),
+                    self.connection
+                        .engine
+                        .group_router()
+                        .map(|r| r.member_name().to_owned())
+                        .unwrap_or_default(),
+                )
+            });
         if run_id.is_none() && placement.is_none() {
             return self.call(id, handler, params).await;
         }
@@ -2700,28 +2699,6 @@ impl LocalDispatcher for RpcLocalDispatcher {
             }
         })
     }
-}
-
-/// Whether `method` may be routed across a Daemon group.
-fn is_group_routable(method: &str) -> bool {
-    !method.starts_with("group.")
-        && !method.starts_with("daemon.")
-        && !method.starts_with("connection.")
-        && !method.starts_with("config.")
-        && !method.starts_with("audit.")
-        && !method.starts_with("certs.")
-        && !method.starts_with("cache.")
-        && !method.starts_with("usage.")
-        && !method.starts_with("needs_you.")
-}
-
-/// Whether `method` starts or resumes a Run and therefore consults the Lead
-/// Daemon's placement selector in a Daemon group.
-fn is_placement_method(method: &str) -> bool {
-    matches!(
-        method,
-        "run.start" | "crawl.start" | "recipe.start" | "catalog_run.start" | "run.resume"
-    )
 }
 
 /// Returns `true` when raw JSON `params` carries a non-null `"partitions"`

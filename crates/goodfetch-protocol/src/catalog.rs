@@ -371,7 +371,37 @@ pub struct Operation {
     pub arrived_in: ProtocolVersion,
 }
 
+/// How an eligible call reaches a Daemon group member (ADR 0055).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRouting {
+    /// The receiving Daemon handles this call.
+    Local,
+    /// Consult the Run index when the call names a Run.
+    RunOwner,
+    /// Consult the Lead Daemon to place a new or resumed Run.
+    Placement,
+}
+
 impl Operation {
+    /// The routing decision for a call without a stream in either direction.
+    /// A Partitioned crawl handles its own placement.
+    #[must_use]
+    pub fn group_routing(&self) -> GroupRouting {
+        match self.name.split_once('.') {
+            Some((
+                "group" | "daemon" | "connection" | "config" | "audit" | "certs" | "cache"
+                | "usage" | "needs_you",
+                _,
+            )) => GroupRouting::Local,
+            // Placement follows the registered name. An Opener can also open a
+            // different kind of handle, and a contributed handler can be a round trip.
+            Some(("run" | "crawl" | "recipe" | "catalog_run", "start") | ("run", "resume")) => {
+                GroupRouting::Placement
+            }
+            _ => GroupRouting::RunOwner,
+        }
+    }
+
     /// Reads per-field `arrived_in` minor versions from this operation's
     /// parameter JSON Schema, recursing into nested object properties, `$defs`
     /// references, `allOf`/`anyOf`/`oneOf` subschemas, and array `items`

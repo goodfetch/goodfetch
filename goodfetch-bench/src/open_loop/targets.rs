@@ -20,8 +20,10 @@
 //! pinned to `sut_cores`, completely separate from the open-loop arrival pacer
 //! OS thread and Generator Tokio runtime pinned to `harness_cores`.
 //!
-//! Size: one concern, the five real workspace service drivers and lock-free
-//! JSON-RPC/actor transport helpers behind `goodfetch-bench open-loop`.
+//! Size: one concern, the five workspace service drivers behind
+//! `goodfetch-bench open-loop`.
+
+mod rpc;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -64,13 +66,14 @@ use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
 use rusqlite::Connection as SqliteConnection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http;
 
+use self::rpc::JsonRpcClient;
 use crate::bricks::ipc_runtime::hello_json_line;
 use crate::open_loop::generator::{
     ArrivalOutcome, GeneratorHealthTuple, InFlightCounter, IsolatedGeneratorConfig,
@@ -240,155 +243,6 @@ fn bench_engine_dependencies(home: &Path, clock: Clock) -> Dependencies {
         run_state_location: RunStateLocation::PerMajor,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
-    }
-}
-
-/// Lock-free actor-backed JSON-RPC line client correlating concurrent calls by
-/// request ID with zero mutexes held across `.await`.
-#[derive(Clone)]
-struct JsonRpcClient {
-    cmd_tx: mpsc::Sender<RpcCommand>,
-    brick: String,
-}
-
-enum RpcCommand {
-    Call {
-        id: u64,
-        line: String,
-        reply: oneshot::Sender<String>,
-    },
-    Notify {
-        line: String,
-    },
-}
-
-impl JsonRpcClient {
-    fn spawn<R, W>(reader: R, mut writer: W, brick: &str, tasks: &mut JoinSet<()>) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<RpcCommand>(MAX_IN_FLIGHT);
-        let (write_tx, mut write_rx) = mpsc::channel::<String>(MAX_IN_FLIGHT);
-
-        tasks.spawn(async move {
-            while let Some(mut line) = write_rx.recv().await {
-                if !line.ends_with('\n') {
-                    line.push('\n');
-                }
-                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            // Tells the reader below that no pending call can be answered,
-            // before a shutdown that may wait on the same failed transport.
-            drop(write_rx);
-            let _ = writer.shutdown().await;
-        });
-
-        tasks.spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            let mut pending: BTreeMap<u64, oneshot::Sender<String>> = BTreeMap::new();
-            loop {
-                // Room for the line comes before its command, so a full writer
-                // holds commands back and never the replies.
-                let next_command = async {
-                    let room = write_tx.reserve().await.ok()?;
-                    Some((room, cmd_rx.recv().await?))
-                };
-                tokio::select! {
-                    () = write_tx.closed() => break,
-                    command = next_command => match command {
-                        Some((room, RpcCommand::Call { id, line, reply })) => {
-                            pending.insert(id, reply);
-                            room.send(line);
-                        }
-                        Some((room, RpcCommand::Notify { line })) => room.send(line),
-                        None => break,
-                    },
-                    next = lines.next_line() => match next {
-                        Ok(Some(line)) => {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
-                                let maybe_id = parsed.get("id").and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                });
-                                if let Some(id) = maybe_id
-                                    && let Some(tx) = pending.remove(&id)
-                                {
-                                    let _ = tx.send(line);
-                                }
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    },
-                }
-            }
-            drop(write_tx);
-        });
-
-        Self {
-            cmd_tx,
-            brick: brick.to_owned(),
-        }
-    }
-
-    async fn call_raw(&self, id: u64, line: String) -> Result<String, MicroError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(RpcCommand::Call {
-                id,
-                line,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: self.brick.clone(),
-                detail: format!("JSON-RPC driver closed before request {id}"),
-            })?;
-        rx.await.map_err(|_| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC peer closed before reply {id}"),
-        })
-    }
-
-    async fn call_verified_raw(&self, id: u64, line: String) -> Result<Value, MicroError> {
-        let raw = self.call_raw(id, line).await?;
-        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC handshake/control call {id} failed: {err}"),
-        })
-    }
-
-    async fn call_method(
-        &self,
-        id: u64,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, MicroError> {
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-        let raw = self.call_raw(id, line).await?;
-        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
-            brick: self.brick.clone(),
-            detail: format!("JSON-RPC `{method}` failed: {err}"),
-        })
-    }
-
-    async fn notify(&self, line: String) -> Result<(), MicroError> {
-        self.cmd_tx
-            .send(RpcCommand::Notify { line })
-            .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: self.brick.clone(),
-                detail: "JSON-RPC driver closed before notification".to_owned(),
-            })
     }
 }
 
@@ -1643,69 +1497,5 @@ mod tests {
                 ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
             }
         );
-    }
-
-    #[test]
-    fn rpc_call_fails_once_its_line_cannot_be_written_though_the_reader_stays_open() {
-        goodfetch_test_support::runtime().block_on(async {
-            let (reader, _open) = tokio::io::duplex(64);
-            let (writer, closed) = tokio::io::duplex(64);
-            drop(closed);
-            let mut tasks = JoinSet::new();
-            let client = JsonRpcClient::spawn(reader, writer, "test", &mut tasks);
-
-            let call = client.call_raw(
-                42,
-                r#"{"jsonrpc":"2.0","id":42,"method":"engine.info"}"#.to_owned(),
-            );
-            let reply = tokio::time::timeout(Duration::from_secs(1), call)
-                .await
-                .expect("the failed write ends the call");
-
-            assert!(
-                matches!(reply, Err(MicroError::WorkerFailed { .. })),
-                "{reply:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn rpc_replies_are_read_while_the_writer_and_its_queues_are_full() {
-        goodfetch_test_support::runtime().block_on(async {
-            let request = r#"{"jsonrpc":"2.0","id":7,"method":"engine.info"}"#;
-            let answer = r#"{"jsonrpc":"2.0","id":7,"result":true}"#;
-            let (io, peer) = tokio::io::duplex(64);
-            let (reader, writer) = tokio::io::split(io);
-            // The peer reads nothing, so the writer stalls on its second line.
-            let (_unread, mut answers) = tokio::io::split(peer);
-            let mut tasks = JoinSet::new();
-            let client = JsonRpcClient::spawn(reader, writer, "test", &mut tasks);
-            let mut call = std::pin::pin!(client.call_raw(7, request.to_owned()));
-            tokio::select! {
-                biased;
-                early = &mut call => panic!("nothing has answered yet: {early:?}"),
-                () = fill_queues(&client) => {}
-            }
-
-            answers
-                .write_all(format!("{answer}\n").as_bytes())
-                .await
-                .expect("the pipe to the client has room");
-            let reply = tokio::time::timeout(Duration::from_secs(1), call)
-                .await
-                .expect("the reader does not wait for the writer");
-
-            assert_eq!(reply.expect("a reply"), answer);
-        });
-    }
-
-    /// Queues notifications until the client makes one wait.
-    async fn fill_queues(client: &JsonRpcClient) {
-        loop {
-            let notice = r#"{"jsonrpc":"2.0","method":"notice"}"#.to_owned();
-            let queued = tokio::time::timeout(Duration::from_secs(1), client.notify(notice)).await;
-            let Ok(accepted) = queued else { return };
-            accepted.expect("the client is open");
-        }
     }
 }

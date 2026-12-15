@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use rstest::rstest;
 use serde_json::Value;
 
-use crate::common::workspace::{Finding, Outcome, Workspace, finding};
+use crate::common::workspace::{Finding, Outcome, Workspace, finding, repo_root};
 use crate::feature_generators::add_shared_type_values;
 
 const JSON2TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/json2ts");
@@ -182,12 +182,8 @@ const JOURNEY_SCHEMA: &str = "journeys/journey.schema.json";
 const SKEW_JOBS: &str = "ci/release/skew-jobs.json";
 const RESULT_DOCUMENT: &str = "crates/goodfetch-protocol/src/result_document.rs";
 
-/// The fixture's `goodfetch-protocol` holds the protocol crate's `catalog`
-/// module, and the two modules it imports, as they are, so the catalog the
-/// fixture emits has the shape the real emitter writes and a field the
-/// catalog gains reaches these tests (ADR 0038). On a difference, copy the
-/// protocol crate's file over the fixture's and regenerate the fixture's
-/// committed outputs with `xtask codegen` run in a copy of it.
+/// The emitter uses the real catalog and its dependencies (ADR 0038).
+/// Each workspace can change them without changing another test's inputs.
 #[rstest]
 #[case::catalog("src/catalog.rs")]
 #[case::settings_values("src/catalog/setting.rs")]
@@ -195,23 +191,18 @@ const RESULT_DOCUMENT: &str = "crates/goodfetch-protocol/src/result_document.rs"
 #[case::wire_names("src/wire_name.rs")]
 #[case::secret_references("src/secret_reference.rs")]
 fn the_fixtures_catalog_module_is_the_protocol_crates_own(#[case] file: &str) {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let protocol = manifest.join("../crates/goodfetch-protocol").join(file);
-    let fixture = manifest
-        .join("tests/fixtures/codegen/crates/goodfetch-protocol")
-        .join(file);
+    let path = format!("crates/goodfetch-protocol/{file}");
+    let protocol = repo_root().join(&path);
+    let own = std::fs::read_to_string(&protocol).unwrap();
+    let first = Workspace::from_fixture("codegen");
+    let second = Workspace::from_fixture("codegen");
+    assert_eq!(first.read_text(&path), own);
 
-    let (own, held) = (
-        std::fs::read_to_string(&protocol).unwrap(),
-        std::fs::read_to_string(&fixture).unwrap(),
-    );
+    first.write(&path, b"// local change\n");
 
-    assert!(
-        own == held,
-        "{} differs from {}: copy it over, then regenerate the fixture's outputs",
-        fixture.display(),
-        protocol.display()
-    );
+    assert_eq!(first.read_text(&path), "// local change\n");
+    assert_eq!(second.read_text(&path), own);
+    assert_eq!(std::fs::read_to_string(protocol).unwrap(), own);
 }
 
 /// Covers: story:1-57

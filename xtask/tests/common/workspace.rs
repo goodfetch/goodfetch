@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod fixture;
+
 pub(crate) fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -190,10 +192,6 @@ const TOOLCHAIN_VARIABLES: [&str; 6] = [
 /// report rather than landing in the fixture workspace as a new file.
 const COVERAGE_VARIABLE: &str = "LLVM_PROFILE_FILE";
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
 /// Reads the workspace's pinned `channel = "..."` from `rust-toolchain.toml`
 /// once per test process, so temp-dir fixtures outside the repository still
 /// resolve the pinned toolchain when run under `cargo-nextest --binaries-metadata`.
@@ -212,22 +210,6 @@ fn pinned_toolchain_channel() -> Option<&'static str> {
             })
         })
         .as_deref()
-}
-
-/// Copies a tree, each file written anew rather than cloned (as macOS clones
-/// with `std::fs::copy`), so its modification time is the copy's and Cargo
-/// rebuilds a fixture crate whose artifacts another copy left.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::write(&target, std::fs::read(entry.path()).unwrap()).unwrap();
-        }
-    }
 }
 
 /// This nextest run and stress iteration, which every test of the run reads
@@ -271,11 +253,11 @@ fn remove_runs_older_than_a_day(runs: &Path) {
 }
 
 impl Workspace {
-    /// Copies `fixtures/<name>/` into a new temporary folder.
+    /// Assembles a fixture with its repository inputs in a new temporary folder.
     pub(crate) fn from_fixture(name: &str) -> Self {
         let target = TargetSlot::take();
         let folder = tempfile::tempdir().unwrap();
-        copy_tree(&fixtures().join(name), folder.path());
+        fixture::assemble(repo_root(), name, folder.path()).unwrap();
         Self { folder, target }
     }
 
@@ -306,13 +288,13 @@ impl Workspace {
             if staging.exists() {
                 std::fs::remove_dir_all(&staging).unwrap();
             }
-            copy_tree(make().path(), &staging);
+            fixture::copy_tree(make().path(), &staging).unwrap();
             std::fs::rename(&staging, &stored).unwrap();
         }
         drop(lock);
         let target = TargetSlot::take();
         let folder = tempfile::tempdir().unwrap();
-        copy_tree(&stored, folder.path());
+        fixture::copy_tree(&stored, folder.path()).unwrap();
         Self { folder, target }
     }
 
@@ -324,7 +306,7 @@ impl Workspace {
     pub(crate) fn add_fixture_file(&self, fixture: &str, relative: &str) {
         let target = self.path().join(relative);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::copy(fixtures().join(fixture), target).unwrap();
+        std::fs::copy(fixture::folder(repo_root()).join(fixture), target).unwrap();
     }
 
     /// Links the repository's installed npm packages and Python environment

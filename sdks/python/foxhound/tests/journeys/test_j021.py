@@ -10,6 +10,7 @@ verifies every Record of `catalog/1`.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from goodfetch_test_support import ProvingGround
 
 RUN_ID = "keep-alive-catalog"
-IDLE_WAIT_SECONDS = 0.3
+IDLE_PROGRESS_MESSAGE = "waiting for work"
 # Protocol `Seeds` requires at least one entry; a refused seed leaves the
 # Frontier empty while `crawl.keep_alive` holds the Run `running` (ADR 0102).
 REFUSED_SEED_URL = "ftp://catalog.test/"
@@ -136,10 +137,18 @@ async def test_j021(run: JourneyRun) -> None:
                         if snapshot.idle is True:
                             idle_before_wait = snapshot
                             break
-            await anyio.sleep(IDLE_WAIT_SECONDS)
-            with anyio.fail_after(10):
-                async with crawl_run.progress() as stream:
-                    idle_after_wait = await anext(stream)
+                    assert idle_before_wait is not None
+                    # Prove the keep-alive Run stays live while idle via a live
+                    # engine round-trip (fails with `run_not_found` if ended)
+                    # and read the bumped snapshot from the open progress stream.
+                    await crawl_run.set_progress_message(IDLE_PROGRESS_MESSAGE)
+                    async for snapshot in stream:
+                        if (
+                            snapshot.message is not None
+                            and snapshot.message.root == IDLE_PROGRESS_MESSAGE
+                        ):
+                            idle_after_wait = snapshot
+                            break
 
         await run.step("Wait while the Crawl has nothing to do", wait_idle_step)
 
@@ -188,9 +197,11 @@ async def test_j021(run: JourneyRun) -> None:
         )
     finally:
         if crawl_run is not None:
-            await crawl_run.close()
+            with contextlib.suppress(Exception):
+                await crawl_run.close()
         if foxhound is not None:
-            await foxhound.close()
+            with contextlib.suppress(Exception):
+                await foxhound.close()
 
     async def check_stayed_running() -> None:
         assert len(initial_seeds) == 1
@@ -201,6 +212,9 @@ async def test_j021(run: JourneyRun) -> None:
         assert idle_before_wait.idle is True
         assert idle_before_wait.last is False
         assert idle_after_wait is not None
+        assert idle_after_wait.position > idle_before_wait.position
+        assert idle_after_wait.message is not None
+        assert idle_after_wait.message.root == IDLE_PROGRESS_MESSAGE
         assert idle_after_wait.lifecycle == Lifecycle.running
         assert idle_after_wait.idle is True
         assert idle_after_wait.last is False

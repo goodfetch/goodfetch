@@ -637,7 +637,10 @@ export class Run extends RunMembers implements AsyncDisposable {
           connection: run.#host.connection,
           calls,
           raw: (operation, params, options) =>
-            run.#host.raw(operation, params, { signal: alsoStoppedBy(options.signal, signal) }),
+            run.#host.raw(operation, params, {
+              ...options,
+              signal: alsoStoppedBy(options.signal, signal),
+            }),
           stream: (method, params, options) =>
             run.#host.stream(method, params, {
               ...options,

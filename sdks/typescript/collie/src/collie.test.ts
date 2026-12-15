@@ -547,6 +547,72 @@ describe("a Connection whose engine caps its calls in flight", () => {
     },
   );
 
+  test(
+    "enforces queued deadline expiry and wire timeout subtraction on raw calls through a handler's page",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const engine = cappingEngine(1);
+        const collie = await connectOver(engine.transport);
+        onTestFinished(async () => {
+          engine.close();
+          await collie.close().catch(() => undefined);
+        });
+        const starting = collie.start();
+        await answerCall(engine, 0, {
+          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          lifecycle: "running",
+          needs: "collie",
+          started_as: "new",
+        });
+        const run = await starting;
+        const holding = collie.call("run.list", {});
+        await engine.callAt(1);
+        const page = pageOf(run, "page-1", "session-1", new AbortController().signal);
+
+        const subtracted = page.call("page.goto", {
+          url: "https://example.com/slow",
+          timeout: 1_000,
+        });
+        let expiredError: unknown;
+        const expired = failure(
+          page.call("page.goto", { url: "https://example.com/fast", timeout: 300 }),
+        ).then((error) => {
+          expiredError = error;
+          return error;
+        });
+
+        await vi.advanceTimersByTimeAsync(400);
+        expect(expiredError).toMatchObject({
+          code: "deadline_exceeded",
+          limit: { key: "timeout", value: 300, layer: "run", origin: "argument" },
+          details: { waited_for: "calls_in_flight" },
+        });
+        await expired;
+
+        await answerCall(engine, 1, { runs: [] });
+        await holding;
+        const gotoCall = await engine.callAt(2);
+        expect(gotoCall.method).toBe("page.goto");
+        expect(gotoCall.params).toMatchObject({
+          page_id: "page-1",
+          url: "https://example.com/slow",
+          timeout: 600,
+        });
+        engine.answer(gotoCall.id, { url: "https://example.com/slow" });
+        await subtracted;
+        expect(engine.calls.map((call) => call.method)).toEqual([
+          "run.start",
+          "run.list",
+          "page.goto",
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   test("answers out-of-order replies at a higher cap, sends control traffic under load, and allows concurrency when cap is omitted", async () => {
     // Higher cap with out-of-order replies + $/cancel control traffic while cap is full.
     const capped = cappingEngine(2);

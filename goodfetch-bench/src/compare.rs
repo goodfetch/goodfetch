@@ -3400,27 +3400,26 @@ mod tests {
             .expect("load foxhound");
         let req = test_compare_request(ws, "foxhound", scenario, 5, 42);
         let pg = ProvingGroundHandle::connect("127.0.0.1:18080".parse().unwrap());
-        let profile = comp.manifest.profiles.get(CompileAxis::Peak, axis).unwrap();
-        let (spec, _) = build_compare_trial_inputs(
-            &req,
-            &pg,
-            &ShippedBinariesMetadata::default(),
-            None,
+        comp.manifest
+            .profiles
+            .get(CompileAxis::Peak, axis)
+            .expect("Foxhound comparison profile");
+        let mut spec = build_smoke_spec_with_w8_options(
             scenario,
+            &pg,
+            req.pages,
             CompileAxis::Peak,
             axis,
-            &comp,
-            "foxhound",
-            profile,
-            None,
-            scenario == "rendered",
+            req.trial_timeout,
+            false,
         );
+        apply_crawl_robots_policy(&mut spec, &comp.manifest.name);
         let crawl = foxhound_settings_for_scenario(
             scenario,
             axis,
             "127.0.0.1",
             &[],
-            spec.concurrency,
+            req.concurrency,
             EngineTransportMode::Linked,
         );
 

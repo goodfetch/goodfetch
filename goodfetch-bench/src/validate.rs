@@ -2178,11 +2178,13 @@ mod tests {
     }
 
     fn raw_observations_with_robots(extra: &[Value]) -> Value {
-        let mut requests = (1..=5)
-            .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
-            .collect::<Vec<_>>();
-        requests.push(obs_req("realistic.localhost", "/robots.txt", 404));
+        let mut requests = vec![obs_req("realistic.localhost", "/robots.txt", 404)];
+        requests
+            .extend((1..=5).map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200)));
         requests.extend_from_slice(extra);
+        for (sequence, request) in requests.iter_mut().enumerate() {
+            request["sequence"] = Value::from(sequence);
+        }
         serde_json::json!({ "requests": requests, "unrecorded_requests": 0 })
     }
 
@@ -2194,7 +2196,13 @@ mod tests {
     #[case::private_page(
         "foxhound",
         GuaranteeAxis::Default,
-        &[obs_req("realistic.localhost", "/sites/5/private", 200)],
+        &[obs_req("realistic.localhost", "/sites/5/private", 404)],
+        false
+    )]
+    #[case::private_page_served(
+        "foxhound",
+        GuaranteeAxis::Default,
+        &[obs_req("polite-1.localhost", "/sites/5/private", 200)],
         false
     )]
     fn raw_validation_allows_only_the_foxhound_default_robots_lookup(
@@ -2203,22 +2211,37 @@ mod tests {
         #[case] extra: &[Value],
         #[case] allowed: bool,
     ) {
-        let mut req = ValidateRequest::for_target(competitor);
-        req.guarantee_axis = axis;
-        let spec = build_validation_spec(&req, competitor, "raw", &fake_pg(), None);
-        let report = evaluate_smoke_trial_with_answers(
-            competitor,
-            "raw",
-            &cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]),
-            &spec,
-            &dummy_exec(5, false, realistic_items(5)),
-            &raw_observations_with_robots(extra),
-            None,
-        );
+        use crate::witness::raw_visit::{RawVisitTrialInput, evaluate_raw_visit_trial};
 
-        assert!(report.oracle_ok && report.same_work_ok);
-        assert_eq!(report.guarantees_ok, allowed, "{:?}", report.violations);
-        assert_eq!(report.passed, allowed);
+        let req = ValidateRequest::for_target(competitor);
+        let mut spec = build_smoke_spec(
+            "raw",
+            &fake_pg(),
+            req.smoke_pages,
+            req.compile_axis,
+            axis,
+            req.trial_timeout,
+        );
+        apply_crawl_robots_policy(&mut spec, &req.target);
+        let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
+            scenario: &spec.scenario,
+            seed_url: &spec.seed_url,
+            expected_pages: spec.expected_pages,
+            respect_robots: spec.respect_robots,
+            adapter_ok: true,
+            reported_pages: 5,
+            items: &realistic_items(5),
+            observations: Some(&raw_observations_with_robots(extra)),
+        });
+
+        let client = verdict.client.expect("eligible client visits");
+        assert!(client.ok);
+        assert_eq!(client.verified_distinct_pages, 5);
+        let server = verdict.server.expect("eligible server observations");
+        assert!(server.eligibility.is_eligible());
+        assert_eq!(server.forbidden_requests, u64::from(!allowed));
+        assert_eq!(server.ok, allowed, "{:?}", server.failure_reason);
+        assert_eq!(verdict.ok, allowed);
     }
 
     #[test]

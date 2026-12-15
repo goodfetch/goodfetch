@@ -16,6 +16,7 @@ use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, PermitRule, Politeness, PolitenessOptions, SharedRule, Verdict,
 };
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use rstest::rstest;
 use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 
@@ -88,9 +89,11 @@ fn provider_key_normalizes_endpoint_and_strips_query_and_password() {
 /// flight (min 1) so further opens wait, while an abandoned open does not
 /// disturb the ceiling and successes at ceiling after `RECOVERY` grow it back.
 ///
-/// Covers: story:5-71
-#[test]
-fn refusal_halves_provider_ceiling_and_recovers_after_quiet_period() {
+/// Covers: `story:5-71`
+#[rstest]
+#[case::backoff(Ending::BackOff(None))]
+#[case::until(Ending::Until(at(30_000)))]
+fn refusal_halves_provider_ceiling_and_recovers_after_quiet_period(#[case] abandoned: Ending) {
     let file = file();
 
     // Unlearned provider admits freely.
@@ -102,8 +105,8 @@ fn refusal_halves_provider_ceiling_and_recovers_after_quiet_period() {
     assert_eq!(admit(&file, KEY, 1, at(0)), Verdict::Busy);
 
     // Abandoned open (e.g. non-429 error) neither lowers nor raises ceiling.
-    ended(&file, KEY, 0, Ending::BackOff(None), at(20_000));
-    assert_eq!(admit(&file, KEY, 1, at(20_000)), Verdict::Busy);
+    ended(&file, KEY, 0, abandoned, at(10_000));
+    assert_eq!(admit(&file, KEY, 1, at(10_000)), Verdict::Busy);
 
     // Success at the ceiling after RECOVERY (10s) grows ceiling to 2.
     ended(&file, KEY, 0, Ending::Done, at(10_000));

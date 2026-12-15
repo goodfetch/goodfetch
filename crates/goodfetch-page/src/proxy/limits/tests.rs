@@ -246,6 +246,28 @@ fn a_ceiling_grows_back_by_one_with_each_success_after_a_quiet_period() {
     );
 }
 
+/// A response that asks its site's key to wait still came through the proxy,
+/// so it raises the proxy's ceiling as any other that ended well.
+///
+/// Covers: `story:5-90`
+#[rstest]
+#[case::backoff(Ending::BackOff(None))]
+#[case::until(Ending::Until(at(30_000)))]
+fn a_site_wait_still_counts_toward_proxy_recovery(#[case] ending: Ending) {
+    let file = file();
+    let rule = unlimited();
+    rule.ended(&file, KEY, 1, Ending::TooManyRequests(None), at(0))
+        .unwrap();
+
+    rule.ended(&file, KEY, 0, ending, at(10_000)).unwrap();
+
+    assert_eq!(rule.admit(&file, KEY, 1, at(10_000)).unwrap(), Verdict::Go);
+    assert_eq!(
+        rule.admit(&file, KEY, 2, at(10_000)).unwrap(),
+        Verdict::Busy
+    );
+}
+
 /// A ceiling grows back only while it binds: a request that ended well
 /// with fewer in flight than the ceiling teaches nothing, so the ceiling
 /// never grows past what was tried.

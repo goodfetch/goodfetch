@@ -1549,6 +1549,7 @@ async fn report_failure(
             serde_json::to_value(crate::handoff::ReportIncompleteForwardRequest {
                 crawl_id: crawl_id.clone(),
                 record,
+                settlement: None,
             })
             .unwrap(),
         )
@@ -1633,6 +1634,15 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     restarted.hydrate().await.unwrap();
     assert_eq!(restarted.get_known(&crawl_id), Some(record));
     assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
+    let restored = super::handoff::ForwardStatusHandler(restarted)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"run_id":"retry-incomplete-p0"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored["incomplete"]["undelivered_count"], 3);
     new_owner.stop().await;
 }
 
@@ -1704,22 +1714,51 @@ async fn report_after_forwarding_restart(failed: bool, bytes: u64) -> Value {
             "run.progress" => {
                 let mut progress = running_progress_json(run.as_str());
                 progress["lifecycle"] = json!(partition.lifecycle);
+                progress["last"] = json!(true);
                 Ok(progress)
             }
             "run.report" => Ok(serde_json::to_value(&partition).unwrap()),
             _ => panic!("unexpected RPC {method}"),
         },
     );
-    let (engine, dependencies, _) = build_test_engine(&env, &runtime, Arc::new(peer), 4478);
+    query_forwarding_report(&env, &runtime, peer, "mixed", None).await
+}
+
+async fn query_forwarding_report(
+    env: &TestEnv,
+    runtime: &CrawlRuntime,
+    peer: ScriptedPeer,
+    crawl: &str,
+    resume: Option<u64>,
+) -> Value {
+    let (engine, dependencies, _) = build_test_engine(env, runtime, Arc::new(peer), 4478);
     let (network, dialer) = transport::in_memory();
     let request = async {
         let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        if let Some(bytes) = resume {
+            let reply = send_rpc(
+                &mut writer, &mut lines, "resume", "run.resume",
+                json!({"run_id":crawl, "settings":{"crawl":{"forwarding":{"max_report_domain_bytes":bytes}}}}),
+            ).await;
+            assert_eq!(reply["result"]["started_as"], "resumed", "{reply}");
+        }
+        let progress = send_rpc(
+            &mut writer,
+            &mut lines,
+            "progress",
+            "run.progress",
+            json!({"run_id":crawl}),
+        )
+        .await;
+        // A missing status is no proof of coverage. It is also no reason
+        // to poll a finished Partition forever.
+        assert_eq!(progress["result"]["last"], true, "{progress}");
         send_rpc(
             &mut writer,
             &mut lines,
             "2",
             "run.report",
-            json!({"run_id":"mixed"}),
+            json!({"run_id":crawl}),
         )
         .await
     };
@@ -1729,6 +1768,179 @@ async fn report_after_forwarding_restart(failed: bool, bytes: u64) -> Value {
     );
     served.unwrap();
     reply
+}
+
+pub(super) async fn report_from_store(
+    env: &TestEnv,
+    crawl: &PartitionedCrawlRecord,
+    status: impl Fn() -> Result<Value, CallError> + Send + Sync + 'static,
+    resume: Option<u64>,
+) -> Value {
+    use goodfetch_protocol::run::{Lifecycle, RunUsage};
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    crate::store::save_record(&store, crawl.clone())
+        .await
+        .unwrap();
+    owner.stop().await;
+    let peer = ScriptedPeer::new(
+        "other",
+        move |method, _| {
+            assert_eq!(method, crate::handoff::PEER_FORWARD_STATUS);
+            status()
+        },
+        |method, payload| {
+            let run = RunId::parse(payload["run_id"].as_str().unwrap()).unwrap();
+            match method {
+                "run.resume" => Ok(json!({
+                    "run_id":run, "started_as":"resumed", "lifecycle":"running", "needs":"foxhound"
+                })),
+                "run.progress" => {
+                    let mut progress = running_progress_json(run.as_str());
+                    progress["lifecycle"] = json!("finished");
+                    progress["last"] = json!(true);
+                    Ok(progress)
+                }
+                "run.report" => {
+                    let mut report = crate::aggregation::running_placeholder(
+                        &run,
+                        std::time::SystemTime::UNIX_EPOCH,
+                        RunUsage::default(),
+                    );
+                    report.lifecycle = Lifecycle::Finished;
+                    Ok(serde_json::to_value(report).unwrap())
+                }
+                _ => panic!("unexpected RPC {method}"),
+            }
+        },
+    );
+    query_forwarding_report(
+        env,
+        &CrawlRuntime::default(),
+        peer,
+        crawl.crawl_id.as_str(),
+        resume,
+    )
+    .await
+}
+
+#[rstest::rstest]
+#[case::malformed(Some(json!({"pending":"none"})))]
+#[case::unreachable(None)]
+#[case::unrelated_settlement(Some(json!({"pending":0,"settlement":{
+    "source_run_id":"other","source_partition":0,"revision":42,"recovered":true
+}})))]
+#[case::missing_failure(Some(json!({"pending":0,"settlement":{
+    "source_run_id":"offline-p0","source_partition":0,"revision":42,"recovered":false
+}})))]
+#[tokio::test]
+async fn unavailable_forwarding_status_cannot_certify_complete_coverage(
+    #[case] status: Option<Value>,
+) {
+    let env = TestEnv::new();
+    let crawl = registered_crawl(&State::new(CrawlRuntime::default()), "offline");
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            status
+                .clone()
+                .ok_or_else(|| CallError::protocol(ProtocolFailure::InternalError, "offline"))
+        },
+        None,
+    )
+    .await;
+    assert_eq!(reply["result"]["completeness"], "unverified", "{reply}");
+    assert!(reply["result"]["error"].is_null());
+}
+
+#[rstest::rstest]
+#[case::earlier_peer(Some(ProtocolFailure::MethodNotFound))]
+#[case::offline(Some(ProtocolFailure::InternalError))]
+#[case::no_recovery(None)]
+#[tokio::test]
+async fn a_missing_recovery_cannot_retire_a_committed_failure(
+    #[case] error: Option<ProtocolFailure>,
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "offline");
+    crawl.report_domain_bytes = Some(0);
+    crawl.incomplete_forwards.push(
+        serde_json::from_value(json!({
+            "code":"partition_forward_incomplete", "source_partition":0,
+            "source_run_id":crawl.map.slots[0].run_id, "reason":"cancelled",
+            "undelivered_count":4, "domains":["beta.test"], "message":"cannot deliver beta.test"
+        }))
+        .unwrap(),
+    );
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            if let Some(error) = error {
+                return Err(CallError::protocol(error, "unavailable"));
+            }
+            Ok(json!({"pending":0}))
+        },
+        None,
+    )
+    .await;
+    let result = &reply["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reply}");
+    assert_eq!(result["error"]["details"]["undelivered_count"], 4);
+    assert!(!result.to_string().contains("beta.test"));
+}
+
+#[rstest::rstest]
+#[case::resume_enables_names(0, 64, &["beta.test"])]
+#[case::resume_disables_names(64, 0, &[])]
+#[tokio::test]
+async fn resumed_report_uses_the_new_budget_in_the_lead_and_after_reopen(
+    #[case] original: u64,
+    #[case] bytes: u64,
+    #[case] domains: &[&str],
+) {
+    let env = TestEnv::new();
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "new-budget");
+    crawl.report_domain_bytes = Some(original);
+    let mut failure = json!({
+        "code":"partition_forward_incomplete", "source_partition":0,
+        "source_run_id":crawl.map.slots[0].run_id, "reason":"forwarder_closed",
+        "undelivered_count":1, "domains":["beta.test"], "message":"refused"
+    });
+    if original > 0 {
+        crawl
+            .incomplete_forwards
+            .push(serde_json::from_value(failure.clone()).unwrap());
+    }
+    failure["undelivered_count"] = json!(2);
+    let reply = report_from_store(
+        &env,
+        &crawl,
+        move || {
+            Ok(json!({
+                "pending":0, "incomplete":failure
+            }))
+        },
+        Some(bytes),
+    )
+    .await;
+    let details = &reply["result"]["error"]["details"];
+    assert_eq!(details["undelivered_count"], 2, "{reply}");
+    assert_eq!(details["domains"], json!(domains));
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let reopened = crate::store::load_record(&store, &crawl.crawl_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.report_domain_bytes, Some(bytes));
+    if bytes == 0 {
+        assert_eq!(
+            reopened.incomplete_forwards[0].domains,
+            Vec::<String>::new()
+        );
+        assert!(reopened.incomplete_forwards[0].domains_truncated);
+    }
+    owner.stop().await;
 }
 
 #[rstest::rstest]
@@ -1984,6 +2196,8 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     };
     state.cache_record(record_e3.clone());
 
@@ -2018,6 +2232,8 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
             records: BTreeMap::new(),
         }],
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     };
     state.cache_record(record_e4.clone());
     queued.await.unwrap();
@@ -2292,6 +2508,8 @@ async fn start_member_addition(
         known_domains: BTreeSet::new(),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
     let ctx = GroupMembershipContext {
         home: Home::new(env.home().to_path_buf()),
@@ -3601,6 +3819,8 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
                     known_domains: BTreeSet::new(),
                     departed: Vec::new(),
                     incomplete_forwards: Vec::new(),
+                    forwarding_settlements: Vec::new(),
+                    report_budget_revision: 0,
                 })
                 .unwrap(),
             )
@@ -4200,7 +4420,10 @@ pub(super) fn deduplicating_owner(
             .unwrap())
         },
         move |method, payload| {
-            assert_eq!(method, PEER_REPORT_INCOMPLETE_FORWARD);
+            assert!(matches!(
+                method,
+                PEER_REPORT_INCOMPLETE_FORWARD | crate::handoff::PEER_FORWARD_RECOVERED
+            ));
             reports.lock().push(payload.clone());
             Ok(json!({ "ok": true }))
         },
@@ -4546,6 +4769,8 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
     let pending_item = DomainMove {
         domain_key: "alpha.test".to_owned(),
@@ -6179,6 +6404,8 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
     });
 
     let aborted = Arc::new(Mutex::new(Vec::<String>::new()));

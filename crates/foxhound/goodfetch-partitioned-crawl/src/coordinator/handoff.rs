@@ -1276,7 +1276,34 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
                 })?;
             state.hydrate().await?;
             state
-                .record_incomplete_forward(&req.crawl_id, req.record)
+                .record_forwarding(&req.crawl_id, Some(req.record), req.settlement)
+                .await?;
+            Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+pub(super) struct ForwardRecoveredHandler(pub(super) Arc<State>);
+
+impl PeerExtensionHandler for ForwardRecoveredHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: crate::handoff::ForwardRecoveredRequest = serde_json::from_value(payload)
+                .map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid forwarding recovery: {error}"),
+                    )
+                })?;
+            state.hydrate().await?;
+            state
+                .record_forwarding(&req.crawl_id, None, Some(req.settlement))
                 .await?;
             Ok(json!({ "ok": true }))
         })
@@ -1300,8 +1327,14 @@ impl PeerExtensionHandler for ForwardStatusHandler {
                     format!("invalid `partition.forward_status` payload: {error}"),
                 )
             })?;
-            Ok(serde_json::to_value(state.forwarder_status(&req.run_id))
-                .expect("invariant: ForwardStatusResponse encodes"))
+            state.hydrate().await?;
+            let status = state.forwarder_status(&req.run_id).ok_or_else(|| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "forwarder status unavailable",
+                )
+            })?;
+            Ok(serde_json::to_value(status).expect("invariant: ForwardStatusResponse encodes"))
         })
     }
 }

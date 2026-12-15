@@ -97,6 +97,9 @@ pub const PEER_RESOLVE_FORWARD_OWNER: &str = "partition.resolve_owner";
 /// structured error details (ADR 0054, Q22, #4478).
 pub const PEER_REPORT_INCOMPLETE_FORWARD: &str = "partition.report_incomplete_forward";
 
+/// A successful drain never sends a zero-count failure to an older Lead.
+pub const PEER_FORWARD_RECOVERED: &str = "partition.forward_recovered";
+
 /// Peer extension method querying a Partition member's active link forwarder
 /// for pending outbound count and any terminal incomplete error (#4478).
 pub const PEER_FORWARD_STATUS: &str = "partition.forward_status";
@@ -474,6 +477,18 @@ pub struct ReportIncompleteForwardRequest {
     pub crawl_id: RunId,
     /// Structured terminal forwarding failure to persist on the crawl record.
     pub record: crate::store::ForwardingIncompleteRecord,
+    /// Absent for refused links and earlier peer minors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<crate::store::ForwardingSettlement>,
+}
+
+/// Successful recovery of the previous outbox.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardRecoveredRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// The revision that supersedes earlier reports from this source.
+    pub settlement: crate::store::ForwardingSettlement,
 }
 
 /// Payload for `partition.forward_status` (#4478).
@@ -496,6 +511,9 @@ pub struct ForwardStatusResponse {
     /// A single failure stays in `incomplete` for earlier peer minors (ADR 0055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<crate::store::ForwardingIncompleteRecord>,
+    /// A zero pending count alone does not establish recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<crate::store::ForwardingSettlement>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.

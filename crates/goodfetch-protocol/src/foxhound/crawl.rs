@@ -1243,7 +1243,7 @@ pub const PARTITIONS_EXCEED_GROUP_MEMBERS: ErrorCodeDefinition = ErrorCodeDefini
 /// accepted by a live owner Partition (ADR 0054).
 pub const PARTITION_FORWARD_INCOMPLETE: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "partition_forward_incomplete",
-    description: "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete`, the undelivered link count and distinct domains in the error details. `domains_truncated` is true if names were omitted under `crawl.forwarding.max_report_domain_bytes` or could not be read. When another error ended the Run, its details carry this information under `partition_forward_incomplete`.",
+    description: "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete`, the undelivered link count and distinct domains in the error details. When the outbox cannot be counted, `undelivered_count_unknown` is true and `undelivered_count` is a lower bound. `domains_truncated` is true if names were omitted under `crawl.forwarding.max_report_domain_bytes` or could not be read. When another error ended the Run, its details carry this information under `partition_forward_incomplete`.",
     group: ErrorGroup::Unavailable,
     retryable: false,
     exit_code: None,

@@ -609,6 +609,139 @@ fn a_named_macro_argument_does_not_import_its_label() {
     assert_eq!(outcome.code, 0);
 }
 
+#[rstest]
+#[case::module_alias(
+    "use crate::clock as delay; fn count() -> u64 { let _ = delay::Tick; delay() }"
+)]
+#[case::chained_alias(
+    "use crate::clock as time; use time as delay; fn count() -> u64 { let _ = delay::Tick; delay() }"
+)]
+#[case::block_alias(
+    "fn count() -> u64 { use crate::clock as delay; let _ = delay::Tick; delay() }"
+)]
+#[case::trait_method(
+    "trait Work { fn count(offset: u64) -> u64 { let _ = Tick; delay() + offset } }"
+)]
+#[case::block_module(
+    "fn count() -> u64 {
+        let _ = Tick;
+        mod inner { pub fn read() -> u64 { crate::delay() } }
+        inner::read()
+    }"
+)]
+#[case::module_import(
+    "fn count() -> u64 {
+        let _ = Tick;
+        mod inner { use crate::delay as backoff; pub fn read() -> u64 { backoff() } }
+        inner::read()
+    }"
+)]
+#[case::module_glob(
+    "fn count(delay: u64) -> u64 {
+        let _ = Tick;
+        mod inner { use crate::*; pub fn read() -> u64 { delay() } }
+        delay + inner::read()
+    }"
+)]
+#[case::module_parent(
+    "fn count() -> u64 {
+        let _ = Tick;
+        mod inner { pub fn read() -> u64 { super::super::backoff::delay() } }
+        inner::read()
+    }"
+)]
+#[case::outer_glob("fn count() -> u64 { use crate::clock::*; now() + delay() }")]
+fn an_item_referencing_the_sibling_function_imports_it(#[case] item: &str) {
+    let workspace = policy_with_root_glob(item);
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::local_function(
+    "use crate::clock::now as delay; fn count() -> u64 { let _ = Tick; delay() }"
+)]
+#[case::external_function(
+    "use std::process::id as delay; fn count() -> u64 { let _ = Tick; u64::from(delay()) }"
+)]
+#[case::trait_parameter("trait Work { fn count(delay: u64) -> u64 { let _ = Tick; delay } }")]
+#[case::test_trait_method(
+    "trait Work { fn tick() -> Tick { Tick } #[cfg(test)] fn count() -> u64 { delay() } }"
+)]
+#[case::module_parameter(
+    "fn count() -> u64 {
+        let _ = Tick;
+        mod inner { use crate::*; pub fn read(delay: u64) -> u64 { let _ = Tick; delay } }
+        inner::read(1)
+    }"
+)]
+#[case::module_function(
+    "fn count() -> u64 {
+        let _ = Tick;
+        mod inner { pub fn read() -> u64 { delay() } fn delay() -> u64 { 2 } }
+        inner::read()
+    }"
+)]
+fn an_item_without_a_production_reference_does_not_import_the_sibling(#[case] item: &str) {
+    let workspace = policy_with_root_glob(item);
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn an_alias_through_another_module_only_binds_its_own_namespace() {
+    let workspace = policy_with_root_glob(
+        "use crate::clock::time as delay; fn count() -> u64 { let _ = delay::Tick; delay() }",
+    );
+    workspace.edit(
+        CLOCK,
+        "pub struct Tick;",
+        "pub struct Tick; pub(crate) use crate::clock as time;",
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_function_alias_leaves_a_glob_imported_module_visible() {
+    let workspace = policy_with_root_glob(
+        "use crate::clock::now as pacing; fn count() -> u64 { pacing() + pacing::delay() }",
+    );
+    workspace.write(ROOT, root_with("use retry::backoff as pacing;").as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
 #[test]
 fn a_root_alias_named_like_a_sibling_but_from_another_module_passes() {
     let workspace = Workspace::from_fixture("modules");

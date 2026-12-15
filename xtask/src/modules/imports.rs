@@ -19,6 +19,15 @@ enum Namespace {
     Both,
 }
 
+/// A binding can shadow a glob without reaching a child of the checked table.
+/// Only a known namespace mismatch lets an explicit import yield to a glob.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Unknown,
+    WrongNamespace,
+    Bound,
+}
+
 impl Namespace {
     fn for_head(self, suffix: &[String]) -> Self {
         if suffix.is_empty() { self } else { Self::Type }
@@ -195,7 +204,10 @@ impl<'a> Scope<'a> {
         self.scan_uses();
         for source in &module.sources {
             for item in non_test_items(&source.syntax.items) {
-                self.visit_item(item);
+                // Permanent children already have a Level and are scanned below.
+                if !matches!(item, syn::Item::Mod(_)) {
+                    self.visit_item(item);
+                }
             }
         }
         for child in module.modules.values() {
@@ -268,6 +280,23 @@ impl<'a> Scope<'a> {
         visit::visit_path(self, path);
     }
 
+    fn origin<'p>(&self, from: usize, path: &'p [String]) -> Option<(usize, &'p [String])> {
+        let module = from.min(self.levels.len() - 1);
+        match path.first().map(String::as_str) {
+            Some("::") => {
+                let aliases = &self.levels[0].bindings.self_crates;
+                aliases.contains(path.get(1)?).then(|| (0, &path[2..]))
+            }
+            Some("crate") => Some((0, &path[1..])),
+            Some("self") => Some((module, &path[1..])),
+            Some("super") => {
+                let up = path.iter().take_while(|name| *name == "super").count();
+                Some((module.checked_sub(up)?, &path[up..]))
+            }
+            _ => Some((from, path)),
+        }
+    }
+
     /// Expand each binding in the scope that introduced it. Keep the suffix
     /// so even an alias of the crate itself can lead to a sibling.
     fn follow(
@@ -277,117 +306,142 @@ impl<'a> Scope<'a> {
         namespace: Namespace,
         expanding: &mut BTreeSet<(usize, String)>,
         reached: &mut BTreeSet<String>,
-    ) {
-        let module = from.min(self.levels.len() - 1);
-        let extern_prelude = &self.levels[0].bindings.self_crates;
-        let (from, path) = match path.first().map(String::as_str) {
-            Some("::") => {
-                if !path
-                    .get(1)
-                    .is_some_and(|name| extern_prelude.contains(name))
-                {
-                    return;
-                }
-                (0, &path[2..])
-            }
-            Some("crate") => (0, &path[1..]),
-            Some("self") => (module, &path[1..]),
-            Some("super") => {
-                let up = path.iter().take_while(|name| *name == "super").count();
-                let Some(parent) = module.checked_sub(up) else {
-                    return;
-                };
-                (parent, &path[up..])
-            }
-            _ => (from, path),
+    ) -> Lookup {
+        let Some((from, path)) = self.origin(from, path) else {
+            return Lookup::Unknown;
         };
         let Some((name, suffix)) = path.split_first() else {
-            return;
+            return Lookup::Bound;
         };
         let bindings = self.bindings(from);
-        if from == self.table.len()
-            && let Some(child) = self.levels[from].modules.get(name)
-            && child.accepts(suffix, namespace)
+        if let Some(child) = self
+            .levels
+            .get(from)
+            .and_then(|level| level.modules.get(name))
         {
-            reached.insert(name.clone());
+            if !suffix.is_empty() && self.table.get(from).is_some_and(|child| name == child) {
+                return self.follow(from + 1, suffix, namespace, expanding, reached);
+            }
+            if !suffix.is_empty() {
+                let member = self.member(from, child, suffix, namespace, expanding);
+                if from == self.table.len() && member != Lookup::WrongNamespace {
+                    reached.insert(name.clone());
+                }
+                return member;
+            }
+            if from == self.table.len() && namespace != Namespace::Value {
+                reached.insert(name.clone());
+            }
         }
-        if self.table.get(from).is_some_and(|child| name == child) {
-            self.follow(from + 1, suffix, namespace, expanding, reached);
-        }
-        if bindings
-            .declared
-            .get(name)
-            .is_some_and(|declared| declared.includes(namespace.for_head(suffix)))
-        {
-            return;
+        let wanted = namespace.for_head(suffix);
+        let mut result = match bindings.declared.get(name) {
+            Some(declared) if declared.includes(wanted) => return Lookup::Bound,
+            Some(_) if wanted == Namespace::Both => Lookup::Bound,
+            Some(_) => Lookup::WrongNamespace,
+            None => Lookup::Unknown,
+        };
+        if bindings.self_crates.contains(name) && wanted == Namespace::Type {
+            return self.follow(0, suffix, namespace, expanding, reached);
         }
         let binding = (from, name.clone());
         if !expanding.insert(binding.clone()) {
-            return;
+            return Lookup::Unknown;
         }
-        if bindings.self_crates.contains(name) && namespace.for_head(suffix) == Namespace::Type {
-            self.follow(0, suffix, namespace, expanding, reached);
-        } else if let Some(origins) = bindings.aliases.get(name) {
+        if let Some(origins) = bindings.aliases.get(name) {
+            if result != Lookup::Bound {
+                result = Lookup::WrongNamespace;
+            }
             for origin in origins {
-                self.follow(
+                let resolved = self.follow(
                     from,
                     &[origin.as_slice(), suffix].concat(),
                     namespace,
                     expanding,
                     reached,
                 );
+                // An external declaration's namespace is opaque without a build.
+                if resolved != Lookup::WrongNamespace {
+                    result = Lookup::Bound;
+                }
             }
-        } else {
+        }
+        if result != Lookup::Bound {
             for glob in &bindings.globs {
-                self.follow(
+                let resolved = self.follow(
                     from,
                     &[glob.as_slice(), path].concat(),
                     namespace,
                     expanding,
                     reached,
                 );
+                if resolved == Lookup::Bound {
+                    result = Lookup::Bound;
+                }
             }
+        }
+        if result != Lookup::Bound {
             if from >= self.levels.len() {
-                self.follow(from - 1, path, namespace, expanding, reached);
-            } else if extern_prelude.contains(name) {
+                let outer = self.follow(from - 1, path, namespace, expanding, reached);
+                if outer != Lookup::Unknown {
+                    result = outer;
+                }
+            } else if self.levels[0].bindings.self_crates.contains(name)
+                && wanted == Namespace::Type
+            {
                 // Only a root `extern crate` is visible in descendant modules.
-                self.follow(0, suffix, namespace, expanding, reached);
+                result = self.follow(0, suffix, namespace, expanding, reached);
             }
         }
         expanding.remove(&binding);
+        result
     }
-}
 
-impl Level {
-    /// A function can share a module's spelling, including via re-exports.
-    /// A value-only item cannot qualify another path segment.
-    fn accepts(&self, path: &[String], namespace: Namespace) -> bool {
-        let Some((name, suffix)) = path.split_first() else {
-            return namespace != Namespace::Value;
-        };
-        if !suffix.is_empty()
-            && let Some(child) = self.modules.get(name)
-        {
-            return child.accepts(suffix, namespace);
-        }
-        let wanted = namespace.for_head(suffix);
-        wanted == Namespace::Both
-            || self.bindings.aliases.contains_key(name)
-            || self
-                .bindings
-                .declared
-                .get(name)
-                .is_none_or(|declared| declared.includes(wanted))
+    /// Once the path leaves the table's ancestry we still need the member's
+    /// namespace, including through aliases. Its own imports belong to it.
+    fn member(
+        &self,
+        parent: usize,
+        child: &Level,
+        path: &[String],
+        namespace: Namespace,
+        expanding: &mut BTreeSet<(usize, String)>,
+    ) -> Lookup {
+        let mut scope = Scope::root(self.levels[0]);
+        scope.levels.extend_from_slice(&self.levels[1..=parent]);
+        scope.levels.push(child);
+        scope.follow(parent + 1, path, namespace, expanding, &mut BTreeSet::new())
     }
 }
 
 impl<'ast> Visit<'ast> for Scope<'_> {
     fn visit_item(&mut self, item: &'ast syn::Item) {
-        if !matches!(item, syn::Item::Mod(_) | syn::Item::Use(_))
-            && !cfg_test_exactly(item_attributes(item))
-        {
+        if !matches!(item, syn::Item::Use(_)) && !cfg_test_exactly(item_attributes(item)) {
             visit::visit_item(self, item);
         }
+    }
+
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        let Some((_, items)) = &module.content else {
+            return;
+        };
+        // A module inside a block has a new item scope. Its `super` is the
+        // enclosing module, and it captures none of the block's bindings.
+        let mut local = Level::default();
+        for item in non_test_items(items) {
+            local.bindings.record(item);
+        }
+        let mut scope = Scope {
+            table: self.table.clone(),
+            levels: self.levels.clone(),
+            blocks: Vec::new(),
+            reached: BTreeSet::new(),
+        };
+        scope.levels.push(&local);
+        scope.scan_uses();
+        for item in non_test_items(items) {
+            scope.visit_item(item);
+        }
+        self.reached.extend(scope.reached);
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
@@ -405,6 +459,18 @@ impl<'ast> Visit<'ast> for Scope<'_> {
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         self.with_bindings(Bindings::parameters(&item.sig), |scope| {
             visit::visit_impl_item_fn(scope, item);
+        });
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !cfg_test_exactly(rust_source::trait_item_attributes(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.with_bindings(Bindings::parameters(&item.sig), |scope| {
+            visit::visit_trait_item_fn(scope, item);
         });
     }
 

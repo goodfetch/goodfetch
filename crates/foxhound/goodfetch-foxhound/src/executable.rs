@@ -24,6 +24,7 @@ use goodfetch_protocol::deploy::DeployTarget;
 mod auth;
 mod crawl_start;
 mod dataset_erase;
+mod erase;
 mod run_erase;
 mod run_export;
 mod sink_deliver;

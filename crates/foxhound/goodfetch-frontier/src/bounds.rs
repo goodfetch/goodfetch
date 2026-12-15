@@ -37,7 +37,7 @@
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
+use goodfetch_engine::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_MAX_DEPTH, CRAWL_MAX_PATH_SEGMENTS, CRAWL_MAX_REQUESTS, CRAWL_MAX_SEGMENT_REPEATS,

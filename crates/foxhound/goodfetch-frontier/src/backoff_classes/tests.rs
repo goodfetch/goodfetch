@@ -1,4 +1,4 @@
-use goodfetch_page::Party;
+use goodfetch_engine::proxy_party::Party;
 use rstest::rstest;
 
 use super::{Class, Met, class, party_of};

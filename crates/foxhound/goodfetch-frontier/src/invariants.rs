@@ -20,7 +20,7 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
-use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
+use goodfetch_engine::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
 use goodfetch_protocol::foxhound::frontier::NotAddedReason;
 use rusqlite::{Connection, OptionalExtension as _};

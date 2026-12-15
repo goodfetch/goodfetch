@@ -106,6 +106,9 @@ hmac.workspace = true
 keyring-core.workspace = true
 # The registrable domain a person adds to `consent.domains` (ADRs 0004 and 0048).
 psl.workspace = true
+# URL globs and expressions, including the construct a refused pattern used.
+regex.workspace = true
+regex-syntax.workspace = true
 # Every resolved Secret reference's value, zeroized when dropped (ADR 0015).
 secrecy.workspace = true
 serde.workspace = true

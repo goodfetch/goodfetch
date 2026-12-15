@@ -27,11 +27,12 @@
 
 mod admission;
 mod again;
+mod in_flight;
 mod notification;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::io;
 use std::num::NonZeroU64;
@@ -68,6 +69,7 @@ use crate::write_queue::{self, Frame, QueuedLines, WriteQueue};
 
 use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
 use self::again::Again;
+use self::in_flight::InFlight;
 use self::notification::{cancelled, credited, encoded};
 
 /// How long a Connection whose engine ended it waits to hear how, before
@@ -192,7 +194,7 @@ enum Command {
     Cancel(Ticket, Option<Frame>),
     /// Sends at most this many calls at once, as the engine's `hello`
     /// answered.
-    Cap(usize),
+    Cap(NonZeroU64),
     /// Reaches the engine again as the [`Relinking`] says whenever the
     /// link drops from now on, the engine instance `hello` answered
     /// publishing the events read until then.
@@ -358,8 +360,6 @@ impl Sender {
     /// Sends at most `cap` calls at once from now on, as the engine's
     /// `hello` answered, before any call but `hello` is made.
     pub(crate) fn cap_calls_in_flight(&self, cap: NonZeroU64) {
-        // A cap past what the machine addresses caps nothing.
-        let cap = usize::try_from(cap.get()).unwrap_or(usize::MAX);
         self.hand(Command::Cap(cap));
     }
 
@@ -494,22 +494,16 @@ struct Held {
 struct Calls {
     writes: WriteQueue,
     admission: Admission,
-    /// The most calls sent at once, once the engine's `hello` told it.
-    cap: Option<usize>,
+    in_flight: InFlight,
     /// The calls sent and waiting for their reply.
     pending: BTreeMap<i64, Pending>,
     /// The calls queued behind the cap, in order of admission.
     queued: BTreeMap<Ticket, Held>,
-    /// The calls sent and not answered yet, which hold the cap's places:
-    /// one cancelled or past its timeout too, until the engine answers it.
-    in_flight: BTreeSet<i64>,
     deadlines: DelayQueue<Ticket>,
     /// How it reaches the engine again once the link drops, if it does.
     relinking: Option<Arc<Relinking>>,
     /// The engine instance the last `hello` answered.
     instance: Option<EngineInstance>,
-    /// Whether it holds every call until a new link is greeted.
-    holding: bool,
 }
 
 impl Calls {
@@ -517,14 +511,12 @@ impl Calls {
         Self {
             writes,
             admission,
-            cap: None,
+            in_flight: InFlight::on_link(None),
             pending: BTreeMap::new(),
             queued: BTreeMap::new(),
-            in_flight: BTreeSet::new(),
             deadlines: DelayQueue::new(),
             relinking: None,
             instance: None,
-            holding: false,
         }
     }
 
@@ -534,7 +526,7 @@ impl Calls {
             Some(Command::Call(call, timeout)) => self.take(call, timeout),
             Some(Command::Notify(frame, id, credits)) => self.notify(frame, id, credits),
             Some(Command::Cancel(ticket, frame)) => self.cancel_call(ticket, frame),
-            Some(Command::Cap(cap)) => self.cap(cap),
+            Some(Command::Cap(cap)) => self.cap(Some(cap)),
             Some(Command::Relink(relinking, instance)) => {
                 self.relinking = Some(relinking);
                 self.instance = Some(instance);
@@ -550,17 +542,11 @@ impl Calls {
         let ticket = held.waiting.permit.ticket;
         held.waiting.deadline =
             timeout.map(|deadline| (self.deadlines.insert(ticket, deadline.after), deadline));
-        if self.queued.is_empty() && self.has_place() {
+        if self.queued.is_empty() && self.in_flight.has_place() {
             self.dispatch(held);
         } else {
             self.queued.insert(ticket, held);
         }
-    }
-
-    /// Whether the cap leaves a place for one more call sent, which none
-    /// does while the calls are held for a new link.
-    fn has_place(&self) -> bool {
-        !self.holding && self.cap.is_none_or(|cap| self.in_flight.len() < cap)
     }
 
     /// Transfer the call to the writer unless its caller already left.
@@ -600,11 +586,7 @@ impl Calls {
             credits,
             ..
         } = held;
-        // Only a negotiated cap needs to remember abandoned requests
-        // until their replies arrive. A peer may never answer them.
-        if self.cap.is_some() {
-            self.in_flight.insert(id);
-        }
+        self.in_flight.sent(id);
         let mut engine_keeps = None;
         waiting.deadline = waiting
             .deadline
@@ -641,7 +623,7 @@ impl Calls {
     /// Sends the queued calls, in the order they were made, while the cap
     /// has places.
     fn drain(&mut self) {
-        while self.has_place() {
+        while self.in_flight.has_place() {
             let Some((_, held)) = self.queued.pop_first() else {
                 return;
             };
@@ -649,9 +631,9 @@ impl Calls {
         }
     }
 
-    /// Sends at most `cap` calls at once from now on.
-    fn cap(&mut self, cap: usize) {
-        self.cap = Some(cap);
+    /// A newly greeted link has no calls in flight yet.
+    fn cap(&mut self, cap: Option<NonZeroU64>) {
+        self.in_flight = InFlight::on_link(cap);
         self.drain();
     }
 
@@ -683,7 +665,7 @@ impl Calls {
                 .expect("invariant: a queued call expires only by its own deadline");
             // Its timer started as it was taken, so it waited `after`.
             let (setting, after) = (deadline.setting, deadline.after);
-            held.waiting.fail(if self.holding {
+            held.waiting.fail(if self.in_flight.holding() {
                 Error::relink_timed_out(setting, after)
             } else {
                 Error::queue_timed_out(setting, after)
@@ -736,7 +718,7 @@ impl Calls {
             again.granted(u64::from(credits));
         }
         if let Some(frame) = self.admission.note(id, frame, credits)
-            && !self.holding
+            && !self.in_flight.holding()
         {
             let _closed = self.writes.send_frame(frame);
         }
@@ -790,7 +772,7 @@ impl Calls {
         } else {
             tracing::debug!(target: logging::CLIENT, id, "a reply to a call no longer waiting for it");
         }
-        if self.in_flight.remove(&id) {
+        if self.in_flight.answered(id) {
             self.drain();
         }
     }

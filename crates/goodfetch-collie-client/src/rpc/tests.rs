@@ -1,41 +1,65 @@
-//! Connection bookkeeping that cannot be observed on the wire.
+//! An uncapped peer can keep reading requests without ever answering them.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
-use serde_json::Value;
+use goodfetch_protocol::engine::ENGINE_INFO;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::oneshot;
+use tokio_util::task::TaskTracker;
 
-use super::{Admission, CallBounds, Calls, Outgoing, OutgoingParams, write_queue};
+use super::{Outgoing, OutgoingParams, start};
+use crate::call_bounds::CallBounds;
+use crate::handler::Streams;
+use crate::transport::Link;
 
-/// A link with no negotiated cap has no places to hold until a reply.
-/// A peer can keep reading requests without ever answering them.
 #[test]
-fn an_uncapped_link_does_not_accumulate_abandoned_request_ids() {
+fn abandoning_an_uncapped_call_releases_its_waiter_without_a_reply() {
     goodfetch_test_support::runtime().block_on(async {
-        let (writes, mut lines) = write_queue::write_queue();
-        let admission = Admission::new(CallBounds::of(&serde_json::Map::new()).unwrap(), &writes);
-        let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
-        let mut calls = Calls::new(writes, admission);
+        let (client, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(peer).lines();
+        let tracker = TaskTracker::new();
+        let settings = json!({"connection": {"max_pending_calls": 1}});
+        let sender = start(
+            Link::new(reader, writer),
+            &tokio::runtime::Handle::current(),
+            &tracker,
+            Streams::new(None, BTreeMap::new()),
+            CallBounds::of(settings.as_object().unwrap()).unwrap(),
+            None,
+        );
 
         for _ in 0..3 {
             let (reply, replied) = oneshot::channel();
             let call = Outgoing {
-                method: "engine.info".into(),
-                params: OutgoingParams::Owned(Value::Null),
+                method: ENGINE_INFO.name.into(),
+                params: OutgoingParams::Owned(json!({})),
                 timeout: None,
                 reply,
                 notified: None,
                 on_sent: None,
                 streams_itself: false,
             };
-            let id = commands.submit(call, None, false);
-            assert!(calls.command(inbox.recv().await));
-            drop(lines.next().await.unwrap());
-            commands.cancel(id.0.unwrap());
-            assert!(calls.command(inbox.recv().await));
-            assert!(replied.await.is_err());
+            let id = sender.call_noted(call, false);
+            let admitted = id.get().expect("the preceding call released its place");
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], ENGINE_INFO.name);
+            assert_eq!(request["id"], admitted);
+            sender.cancel_call(&id);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), replied)
+                    .await
+                    .expect("an abandoned call waited for the peer")
+                    .is_err()
+            );
         }
 
-        assert_eq!(calls.in_flight, std::collections::BTreeSet::new());
+        sender.close();
+        tracker.close();
+        tracker.wait().await;
+        assert!(lines.next_line().await.unwrap().is_none());
     });
 }

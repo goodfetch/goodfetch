@@ -508,6 +508,165 @@ fn a_link_not_reached_again_within_timeout_connect_closes_the_connection() {
     assert_eq!(codes, [ErrorCode::CLOSED; 2]);
 }
 
+/// An uncapped replacement link can send both the retried read and the
+/// read queued behind it before either gets an answer.
+///
+/// Covers: `story:11-6`
+#[test]
+fn a_new_link_without_a_cap_releases_the_old_links_queue() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, mut peer) = Peer::network();
+        let (connection, mut first) = tokio::join!(connected(network, exposed(), hello()), async {
+            let mut link = peer.accept().await;
+            let greeting = link.line().await;
+            let mut capped = said();
+            capped["max_calls_in_flight"] = json!(1);
+            link.writer
+                .write_all(&reply(&greeting, &capped))
+                .await
+                .unwrap();
+            link
+        });
+        let relink = async {
+            let original = first.line().await;
+            first.writer.shutdown().await.unwrap();
+            assert_eq!(first.rest().await, Vec::<String>::new());
+            let mut next = peer.accept().await;
+            next.greeted().await;
+            let resent = next.line().await;
+            assert_eq!(resent, original);
+            let following = tokio::time::timeout(Duration::from_secs(1), next.line())
+                .await
+                .expect("the first link's cap still held the second read");
+            let request: Value = serde_json::from_str(&following).unwrap();
+            assert_eq!(request["params"]["text"], "second");
+            for request in [resent, following] {
+                next.writer
+                    .write_all(&reply(&request, &json!({"runs": []})))
+                    .await
+                    .unwrap();
+            }
+            next
+        };
+        let list = |text| connection.call::<Value>("run.list", &json!({"text": text}));
+        let (retried, queued, next) = tokio::join!(biased; list("first"), list("second"), relink);
+        assert_eq!(retried.unwrap(), json!({"runs": []}));
+        assert_eq!(queued.unwrap(), json!({"runs": []}));
+        connection.close().await.unwrap();
+        assert_eq!(next.rest().await, Vec::<String>::new());
+    });
+}
+
+/// Submit inside the wake itself. Polling after the correlator yields
+/// would miss a lost Effect released before the retry reserves its bytes.
+struct Caller {
+    connection: ClientConnection,
+    result: std::sync::OnceLock<std::task::Poll<Result<Value, Error>>>,
+}
+
+impl std::task::Wake for Caller {
+    fn wake(self: std::sync::Arc<Self>) {
+        use std::future::IntoFuture as _;
+        use std::task::{Context, Waker};
+
+        let mut call = self
+            .connection
+            .call::<Value>("run.list", &json!({}))
+            .into_future();
+        self.result
+            .set(call.as_mut().poll(&mut Context::from_waker(Waker::noop())))
+            .unwrap();
+    }
+}
+
+/// Covers: `story:11-6`, `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
+#[rstest::rstest]
+#[case::written(3, true)]
+#[case::partial(100 * 1024, false)]
+fn a_retried_read_counts_towards_the_byte_bound_when_a_lost_call_wakes(
+    #[case] text_len: usize,
+    #[case] complete: bool,
+) {
+    use std::future::IntoFuture as _;
+    use std::sync::{Arc, OnceLock};
+    use std::task::{Context, Poll, Waker};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, mut peer) = Peer::network();
+        let mut greeting = hello();
+        greeting.settings = serde_json::from_value(json!({
+            "connection": {"max_pending_calls": 2, "max_queued_write_bytes": 1}
+        }))
+        .unwrap();
+        let (connection, mut first) =
+            tokio::join!(connected(network, exposed(), greeting), async {
+                let mut link = peer.accept().await;
+                link.greeted().await;
+                link
+            });
+        let caller = Arc::new(Caller {
+            connection: connection.clone(),
+            result: OnceLock::new(),
+        });
+        let waker = Waker::from(Arc::clone(&caller));
+        let mut effect = connection
+            .call::<Value>(
+                "run.new_page",
+                &json!({"run_id":"01ke6p4ym0j8x3v5wq2rtbn7hc"}),
+            )
+            .into_future();
+        assert!(
+            effect
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&first.line().await).unwrap()["method"],
+            "run.new_page"
+        );
+        let params = json!({"text": "x".repeat(text_len)});
+        let mut read = connection.call::<Value>("run.list", &params).into_future();
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // The large request cannot fit in the 64 KiB link.
+        let original = first.lines.get_mut().fill_buf().await.unwrap();
+        assert_ne!(original, b"");
+        assert_eq!(original.ends_with(b"\n"), complete);
+
+        first.writer.shutdown().await.unwrap();
+        let mut second = peer.accept().await;
+        let Poll::Ready(Err(error)) = caller.result.get().unwrap() else {
+            panic!("the woken caller was not refused immediately");
+        };
+        assert_eq!(error.code(), ErrorCode::CONNECTION_OVERLOADED);
+        assert_eq!(
+            error.details::<ConnectionOverloadedDetails>(),
+            Some(ConnectionOverloadedDetails {
+                bound: OverloadedBound::QueuedWriteBytes,
+                value: 1,
+            })
+        );
+        second.greeted().await;
+        let resent = second.line().await;
+        assert!(format!("{resent}\n").as_bytes().starts_with(original));
+        let request: Value = serde_json::from_str(&resent).unwrap();
+        assert_eq!(request["method"], "run.list");
+        assert_eq!(request["params"], params);
+        second
+            .writer
+            .write_all(&reply(&resent, &json!({"runs": []})))
+            .await
+            .unwrap();
+        assert_resent_and_lost(&(effect.await.unwrap_err(), read.await.unwrap()));
+        connection.close().await.unwrap();
+        assert_eq!(second.rest().await, Vec::<String>::new());
+    });
+}
+
 /// While a read waits for a new link it still occupies a caller's
 /// place and its line counts as waiting to be written. The new `hello`
 /// and resend can go ahead. A later call can use the same bounds.

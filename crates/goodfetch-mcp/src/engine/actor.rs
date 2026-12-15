@@ -209,8 +209,8 @@ impl Actor {
         }
 
         self.fail_all_remaining("The engine connection closed.");
-        self.shutdown.cancel();
         drop(writes);
+        self.shutdown.cancel();
     }
 
     fn process_inbox(&mut self, writes: &WriteQueue, batch: &mut VecDeque<ActorEvent>) -> bool {

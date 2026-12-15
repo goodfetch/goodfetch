@@ -18,4 +18,6 @@ mod sync;
 pub mod transports;
 
 #[cfg(test)]
+mod admission_tests;
+#[cfg(test)]
 mod tests;

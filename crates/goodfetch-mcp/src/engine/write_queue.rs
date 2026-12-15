@@ -7,7 +7,9 @@
 //! `$/credit`, `events.subscribe`) bypasses admission refusal so cancellation
 //! and credit pacing remain available even under write backpressure.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
@@ -143,7 +145,10 @@ pub(super) async fn run_writer<W: AsyncWrite + Unpin>(
     loop {
         let item = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => {
+                try_flush_pending_controls(&mut rx, &mut write_half);
+                return;
+            }
             maybe = rx.receiver.recv() => match maybe {
                 Some(item) => item,
                 None => break,
@@ -180,5 +185,31 @@ pub(super) async fn run_writer<W: AsyncWrite + Unpin>(
         biased;
         () = shutdown.cancelled() => {}
         _ = write_half.shutdown() => {}
+    }
+}
+
+/// Best-effort non-blocking flush of already-queued control frames (such as
+/// `$/cancel`) on shutdown so a `cancel` followed immediately by `close()`
+/// still delivers the cancellation on a ready pipe without ever blocking on a
+/// stalled pipe.
+fn try_flush_pending_controls<W: AsyncWrite + Unpin>(rx: &mut WriterRx, write_half: &mut W) {
+    let mut cx = Context::from_waker(Waker::noop());
+    while let Ok(item) = rx.receiver.try_recv() {
+        let WriteItem::Control(bytes) = item else {
+            continue;
+        };
+        let mut written = 0;
+        while written < bytes.len() {
+            match Pin::new(&mut *write_half).poll_write(&mut cx, &bytes[written..]) {
+                Poll::Ready(Ok(0) | Err(_)) | Poll::Pending => return,
+                Poll::Ready(Ok(n)) => written += n,
+            }
+        }
+        if !matches!(
+            Pin::new(&mut *write_half).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ) {
+            return;
+        }
     }
 }

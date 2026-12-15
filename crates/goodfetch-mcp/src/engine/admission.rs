@@ -9,12 +9,11 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::{ErrorCodeDefinition, Setting, wire_millis};
 use goodfetch_protocol::connection::{
-    CALL_CANCELLED, CONNECTION_LOST, CONNECTION_MAX_PENDING_CALLS,
-    CONNECTION_MAX_QUEUED_WRITE_BYTES, CONNECTION_OVERLOADED, CallCancelledDetails, CancelledBy,
-    ConnectionOverloadedDetails, DEADLINE_EXCEEDED, DeadlineExceededDetails, OverloadedBound,
-    WaitedFor,
+    CONNECTION_LOST, CONNECTION_MAX_PENDING_CALLS, CONNECTION_MAX_QUEUED_WRITE_BYTES,
+    CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
+    DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
 };
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, Request, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Request, RequestId, Version};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
@@ -601,28 +600,12 @@ pub(super) fn error_from_definition(
     message: String,
     details: Map<String, Value>,
 ) -> ErrorObject {
-    ErrorObject {
-        code: definition.group.json_rpc_class(),
-        message,
-        data: ErrorData {
-            code: definition.name.to_owned(),
-            retryable: definition.retryable,
-            details,
-        },
-    }
+    ErrorObject::from_definition(definition, message, details)
 }
 
 /// Builds a canonical `call_cancelled` [`ErrorObject`].
 pub(super) fn cancelled_call_error(by: CancelledBy, message: &str) -> ErrorObject {
-    let details = serde_json::to_value(CallCancelledDetails {
-        by,
-        closed: None,
-        person: None,
-    })
-    .ok()
-    .and_then(|value| value.as_object().cloned())
-    .unwrap_or_default();
-    error_from_definition(&CALL_CANCELLED, message.to_owned(), details)
+    cancelled_call(by, message)
 }
 
 /// Builds a canonical `connection_lost` [`ErrorObject`].

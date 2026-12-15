@@ -138,7 +138,6 @@ impl SharedEngineConnector {
 pub struct EngineLink {
     admission: Arc<Admission>,
     tasks: TaskTracker,
-    shutdown: CancellationToken,
 }
 
 pub(crate) struct SequenceSpec {
@@ -283,7 +282,6 @@ impl EngineLink {
         // Request ID 1 is reserved for `hello`; admitted calls start at 2.
         let admission = Admission::new(validated, unwritten, wake_tx, 2);
         let tasks = TaskTracker::new();
-        let shutdown = CancellationToken::new();
         let (hello_tx, hello_rx) = oneshot::channel();
 
         let actor = Actor::new(
@@ -291,7 +289,7 @@ impl EngineLink {
             Arc::clone(&admission),
             wake_rx,
             tasks.clone(),
-            shutdown.clone(),
+            CancellationToken::new(),
         );
         tasks.spawn(actor.run(read_half, write_half, hello_tx));
 
@@ -299,14 +297,7 @@ impl EngineLink {
             EngineLinkError::Transport("engine link stopped before hello".to_owned())
         })??;
 
-        Ok((
-            Self {
-                admission,
-                tasks,
-                shutdown,
-            },
-            hello_result,
-        ))
+        Ok((Self { admission, tasks }, hello_result))
     }
 
     /// Invokes a catalog operation on the engine.
@@ -550,7 +541,6 @@ impl EngineLink {
     ///
     /// Safe to cancel; closing is idempotent.
     pub async fn close(&self) {
-        self.shutdown.cancel();
         self.admission.close();
         self.tasks.close();
         self.tasks.wait().await;
@@ -559,7 +549,6 @@ impl EngineLink {
     /// Signals the engine actor to close without waiting, for use in `Drop`
     /// when a Streamable HTTP session ends.
     pub fn close_now(&self) {
-        self.shutdown.cancel();
         self.admission.close();
         self.tasks.close();
     }

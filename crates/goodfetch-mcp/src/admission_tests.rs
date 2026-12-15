@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use goodfetch_mcp::engine::{
+use crate::engine::{
     CallMeta, EngineConnector, EngineLink, EngineLinkBounds, EngineLinkConfig, EngineLinkError,
     SharedEngineConnector,
 };
-use goodfetch_mcp::profiles::{ProfileName, ResolvedProfile};
-use goodfetch_mcp::resources::ResourceStore;
-use goodfetch_mcp::server::{McpServer, ServerOptions};
-use goodfetch_mcp::transports;
+use crate::profiles::{ProfileName, ResolvedProfile};
+use crate::resources::ResourceStore;
+use crate::server::{McpServer, ServerOptions};
+use crate::transports;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, TraceContext};

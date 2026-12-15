@@ -527,6 +527,10 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
                     args,
                     TraceContext::default(),
                     None,
+                    crate::engine::CallMeta {
+                        cancellable: true,
+                        timeout_setting: None,
+                    },
                     cancel.clone(),
                 )
                 .await;

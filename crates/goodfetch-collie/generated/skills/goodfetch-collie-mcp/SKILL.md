@@ -27,7 +27,7 @@ By default `goodfetch-collie mcp` connects to a running Daemon (starting one whe
 
 ## Tools and workflow
 
-Each catalog operation is projected onto an MCP tool name with `_` in place of `.` (for example `run.start` becomes `run_start` and `page.goto` becomes `page_goto`). Arguments and `structuredContent` fields use `snake_case`, and tool errors return `isError: true` with a structured `CommandError` and its `fix` first in text.
+Each catalog operation is projected onto an MCP tool name with `_` in place of `.` (for example `run.start` becomes `run_start` and `page.goto` becomes `page_goto`). Arguments and `structuredContent` fields use `snake_case`, and tool errors return `isError: true` with a structured `CommandError` and its `fix` first in text. Concurrent tool calls share the engine's `max_calls_in_flight` cap in send order: extra calls queue against their `timeout` (failing unsent with `deadline_exceeded` if it expires in the queue, or `connection_overloaded` if local pending-call or write-byte bounds fill), and cancelling a tool withdraws queued calls unsent or sends `$/cancel` for cancellable in-flight operations.
 
 A browser Run over MCP follows the same lifecycle as the CLI:
 

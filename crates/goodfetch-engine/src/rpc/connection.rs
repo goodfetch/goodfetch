@@ -95,11 +95,11 @@ use crate::accounts::{Carriage, Principal};
 use crate::call_error::CallError;
 use crate::client::{Client, Outgoing};
 use crate::clock::Clock;
-use crate::composition::params::Arrived;
+use crate::composition::params::{Arrived, Preamble};
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
-    ConnectionContext, DaemonDispatch, DaemonSide, Driver, Handler, Handlers, InputSender,
-    RecordsCollector, RunOfCall, TokenAcceptance,
+    ConnectionContext, DaemonDispatch, DaemonSide, Driver, GuardAnswer, Handler, Handlers,
+    InputSender, RecordsCollector, RunOfCall, TokenAcceptance,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -1969,21 +1969,6 @@ impl Session<'_> {
         }
     }
 
-    /// Starts `handler` on `params`, a request's params where they are, as a
-    /// task of the Connection, in the request's span, the child of the span
-    /// the Trace context of their `_meta` names. The handler reads `params`
-    /// before it returns, and what dispatch takes of them, their `_meta`
-    /// and the IDs the span records, comes from that read's pass.
-    ///
-    /// # Errors
-    ///
-    /// The request's id and `invalid_params`, for a `_meta` the engine
-    /// refuses: nothing started.
-    fn trace_for<'a>(&'a self, meta: Option<&'a TraceContext>) -> Option<&'a TraceContext> {
-        meta.filter(|meta| meta.traceparent.is_some() || meta.tracestate.is_some())
-            .or(self.fallback_trace.as_ref())
-    }
-
     /// Raw-wire Collie refusal for Foxhound-only `partitions` on `run.start`
     /// (ADRs 0054, 0087 and 0095): `RunStartParams` carries no `partitions`
     /// field so Collie's catalog, CLI, MCP, and SDKs stay clean.
@@ -2020,7 +2005,6 @@ impl Session<'_> {
         if let Some(error) = self.refuse_foxhound_only_run_params(operation.name, params) {
             return Err((id, error));
         }
-        let prepared = handler.prepare().await;
         let token = self.owner.token().child_token();
         let credits = handler.streams().then(Credits::new);
         // Only a call that streams or takes input notifies its Client: any
@@ -2042,54 +2026,21 @@ impl Session<'_> {
             };
             (input, Some(CallChannels::new(stream, call_input)))
         };
-        let context = CallContext::new(
-            Arc::clone(&self.connection),
-            operation,
-            id.clone(),
-            token.clone(),
+        let origin = CallOrigin::Client {
+            connection: &self.connection,
+            closing: self.closing.as_ref(),
+            fallback_trace: self.fallback_trace.as_ref(),
             channels,
-        );
-        // The call's watch (ADR 0148): a panic in its handler is answered
-        // here, in the task the call already has, and never reaches the
-        // Connection's owner.
-        let arrived = Arrived::new(params, self.dispatch.work());
-        let started = prepared
-            .call(arrived.params(), context)
-            .and_then(|started| Ok((started, arrived.preamble()?)));
-        let (started, preamble) = match started {
-            Ok(started) => started,
+        };
+        let call = match self
+            .dispatch
+            .start_call(handler, &id, &token, params, origin)
+            .await
+        {
+            Ok(call) => call,
             Err(error) => return Err((id, error)),
         };
-        let settles_cancellation = started.settles_cancellation;
-        let meta = self.trace_for(preamble.meta.as_ref());
-        let span = trace::server_span(operation.name, &id, &preamble.ids, meta);
         let closing = self.closing.clone().filter(|_| operation.cancellable);
-        // Only a raw call's answer is wrapped (ADR 0099): a generated
-        // call's goes on as it was, and adds no work.
-        let answer = if preamble.raw {
-            let [run, session] = preamble.ids.map(|named| named.map(Cow::into_owned));
-            RawCall {
-                operation: operation.name,
-                arrived_at: self.connection.engine.clock().timestamp(),
-                named: Named {
-                    run,
-                    session,
-                    page: arrived.params().page().map(Cow::into_owned),
-                },
-                connection: Arc::clone(&self.connection),
-                runs_of_calls: Arc::clone(&self.dispatch.runs_of_calls),
-                cancelled: operation.cancellable.then(|| token.clone()),
-                settles_cancellation,
-                closing: closing.clone(),
-            }
-            .recorded(started.answer)
-        } else {
-            started.answer
-        };
-        let answer = CallWatch {
-            answer: answer.instrument(span.clone()),
-            metrics: self.dispatch.metrics.clone(),
-        };
         self.in_flight.insert(
             id.clone(),
             InFlight {
@@ -2100,24 +2051,15 @@ impl Session<'_> {
             },
         );
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
-        let form = preamble.form.unwrap_or_else(|| self.form());
-        let cancel_mode = cancel_mode(operation.cancellable && !preamble.raw, settles_cancellation);
+        let form = call.form.unwrap_or_else(|| self.form());
         // Each call keeps its own task (the audit's E1-4, kept by #1898):
         // the Connection goes on reading while a handler waits, a
         // `$/cancel` reaches the call at once, and [`MAX_IN_FLIGHT`] caps
         // how many there are.
         self.owner.spawn(async move {
-            let line = await_call(
-                answer,
-                operation.name,
-                cancel_mode,
-                &id,
-                &token,
-                closing.as_ref(),
-                form,
-                span,
-            )
-            .await;
+            let line = call
+                .into_line(operation.name, &id, &token, closing.as_ref(), form)
+                .await;
             // Ended before its answer is sent: the Client may reuse the id
             // as soon as the answer arrives, and `still_in_flight` then
             // finds this end waiting.
@@ -2207,7 +2149,6 @@ impl Session<'_> {
                 &dispatch,
                 connection,
                 &handler,
-                operation,
                 &id,
                 &token,
                 params_raw.as_deref(),
@@ -2433,6 +2374,187 @@ fn too_many_calls() -> CallError {
     )
 }
 
+/// Which Connection supplies the call's channels and Trace context. A peer
+/// has no live Client to cancel a call. HTTP Records use the request owner's
+/// token and a collector instead of a Connection writer.
+enum CallOrigin<'a> {
+    Client {
+        connection: &'a Arc<ConnectionContext>,
+        closing: Option<&'a Closing>,
+        fallback_trace: Option<&'a TraceContext>,
+        channels: Option<CallChannels>,
+    },
+    GroupLocal {
+        connection: Arc<ConnectionContext>,
+        fallback_trace: Option<&'a TraceContext>,
+    },
+    Forwarded {
+        connection: Arc<ConnectionContext>,
+    },
+    HttpRecords {
+        connection: Arc<ConnectionContext>,
+        stream: CallStream,
+        fallback_trace: Option<&'a TraceContext>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum DispatchPolicy<'a> {
+    Client {
+        connection: &'a Arc<ConnectionContext>,
+        closing: Option<&'a Closing>,
+        fallback_trace: Option<&'a TraceContext>,
+    },
+    GroupLocal {
+        fallback_trace: Option<&'a TraceContext>,
+    },
+    Forwarded,
+    HttpRecords {
+        fallback_trace: Option<&'a TraceContext>,
+    },
+}
+
+impl<'a> CallOrigin<'a> {
+    fn split(
+        self,
+    ) -> (
+        Arc<ConnectionContext>,
+        Option<CallChannels>,
+        DispatchPolicy<'a>,
+    ) {
+        match self {
+            Self::Client {
+                connection,
+                closing,
+                fallback_trace,
+                channels,
+            } => (
+                Arc::clone(connection),
+                channels,
+                DispatchPolicy::Client {
+                    connection,
+                    closing,
+                    fallback_trace,
+                },
+            ),
+            Self::GroupLocal {
+                connection,
+                fallback_trace,
+            } => (
+                connection,
+                None,
+                DispatchPolicy::GroupLocal { fallback_trace },
+            ),
+            Self::Forwarded { connection } => (connection, None, DispatchPolicy::Forwarded),
+            Self::HttpRecords {
+                connection,
+                stream,
+                fallback_trace,
+            } => (
+                connection,
+                Some(CallChannels::new(Some(stream), None)),
+                DispatchPolicy::HttpRecords { fallback_trace },
+            ),
+        }
+    }
+}
+
+struct Dispatched {
+    answer: CallWatch<tracing::instrument::Instrumented<GuardAnswer>>,
+    span: tracing::Span,
+    cancel_mode: CancelMode,
+    form: Option<Form>,
+}
+
+fn trace_for<'a>(
+    meta: Option<&'a TraceContext>,
+    fallback: Option<&'a TraceContext>,
+) -> Option<&'a TraceContext> {
+    meta.filter(|meta| meta.traceparent.is_some() || meta.tracestate.is_some())
+        .or(fallback)
+}
+
+impl Dispatch {
+    /// Prepares local guard prerequisites in arrival order and starts the
+    /// handler before returning, so a handler arms its waits before the
+    /// Connection reads the next message (ADR 0080). Only its owned answer
+    /// crosses into the task. The handler's one params read also supplies the
+    /// preamble.
+    async fn start_call(
+        &self,
+        handler: &Handler,
+        id: &RequestId,
+        token: &CancellationToken,
+        params: Option<&str>,
+        origin: CallOrigin<'_>,
+    ) -> Result<Dispatched, CallError> {
+        let prepared = handler.prepare().await;
+        let (connection, channels, policy) = origin.split();
+        let operation = handler.operation();
+        let context = CallContext::new(connection, operation, id.clone(), token.clone(), channels);
+        let arrived = Arrived::new(params, self.work());
+        let started = prepared.call(arrived.params(), context)?;
+        // The Records query is constructed here, with no wire metadata.
+        // Its request span takes only the HTTP headers, never query fields.
+        let preamble = match policy {
+            DispatchPolicy::HttpRecords { .. } => Preamble::default(),
+            _ => arrived.preamble()?,
+        };
+        let meta = preamble.meta.as_ref();
+        let (trace, form, cancellable) = match policy {
+            DispatchPolicy::Client { fallback_trace, .. } => (
+                trace_for(meta, fallback_trace),
+                preamble.form,
+                operation.cancellable && !preamble.raw,
+            ),
+            DispatchPolicy::GroupLocal { fallback_trace } => {
+                (trace_for(meta, fallback_trace), None, operation.cancellable)
+            }
+            DispatchPolicy::Forwarded => (meta, None, false),
+            DispatchPolicy::HttpRecords { fallback_trace } => (fallback_trace, None, false),
+        };
+        let span = trace::server_span(operation.name, id, &preamble.ids, trace);
+        let settles_cancellation = started.settles_cancellation;
+        // Only direct Client calls use the raw mark and record their own
+        // cancellation in the Run trace (ADR 0099).
+        let answer = if let DispatchPolicy::Client {
+            connection,
+            closing,
+            ..
+        } = policy
+            && preamble.raw
+        {
+            let [run, session] = preamble.ids.map(|named| named.map(Cow::into_owned));
+            RawCall {
+                operation: operation.name,
+                arrived_at: connection.engine.clock().timestamp(),
+                named: Named {
+                    run,
+                    session,
+                    page: arrived.params().page().map(Cow::into_owned),
+                },
+                connection: Arc::clone(connection),
+                runs_of_calls: Arc::clone(&self.runs_of_calls),
+                cancelled: operation.cancellable.then(|| token.clone()),
+                settles_cancellation,
+                closing: closing.filter(|_| operation.cancellable).cloned(),
+            }
+            .recorded(started.answer)
+        } else {
+            started.answer
+        };
+        Ok(Dispatched {
+            answer: CallWatch {
+                answer: answer.instrument(span.clone()),
+                metrics: self.metrics.clone(),
+            },
+            span,
+            cancel_mode: cancel_mode(cancellable, settles_cancellation),
+            form,
+        })
+    }
+}
+
 /// A call's answer under its watch (ADR 0148): a panic while its handler
 /// is polled is caught there and answered [`engine_panicked`].
 ///
@@ -2555,42 +2677,27 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 log: ConnectionLog::none(),
             });
             let token = CancellationToken::new();
-            let context = CallContext::new(connection, operation, call.id.clone(), token, None);
-            let prepared = handler.prepare().await;
-            let arrived = Arrived::new(call.params_raw.as_deref(), dispatch.work());
-            let started = prepared
-                .call(arrived.params(), context)
-                .and_then(|started| Ok((started.answer, arrived.preamble()?)));
-            let (answer, preamble) = match started {
-                Ok(started) => started,
-                Err(error) => {
-                    record(operation.name, Some(error.code()));
-                    return failure_line(Some(call.id), &error, call.form);
-                }
-            };
-            let span = trace::server_span(
-                operation.name,
-                &call.id,
-                &preamble.ids,
-                preamble.meta.as_ref(),
-            );
-            let answer = CallWatch {
-                answer: answer.instrument(span.clone()),
-                metrics: dispatch.metrics.clone(),
-            };
-            let line = match answer.await {
-                Ok(answered) => {
-                    record(operation.name, None);
-                    answered.into_line()
+            let origin = CallOrigin::Forwarded { connection };
+            match dispatch
+                .start_call(
+                    &handler,
+                    &call.id,
+                    &token,
+                    call.params_raw.as_deref(),
+                    origin,
+                )
+                .await
+            {
+                Ok(started) => {
+                    started
+                        .into_line(operation.name, &call.id, &token, None, call.form)
+                        .await
                 }
                 Err(error) => {
                     record(operation.name, Some(error.code()));
-                    trace::record_failure(&span, error.code(), error.wire_code());
                     failure_line(Some(call.id), &error, call.form)
                 }
-            };
-            drop(span);
-            line
+            }
         })
     }
 }
@@ -2941,7 +3048,6 @@ async fn route_or_run_locally(
     dispatch: &Dispatch,
     connection: Arc<ConnectionContext>,
     handler: &Handler,
-    operation: &'static goodfetch_protocol::catalog::Operation,
     id: &RequestId,
     token: &CancellationToken,
     params_raw: Option<&str>,
@@ -2949,6 +3055,7 @@ async fn route_or_run_locally(
     form: Form,
     fallback_trace: Option<&TraceContext>,
 ) -> Line {
+    let operation = handler.operation();
     let ids: trace::Ids<'_> = [
         run_id
             .as_ref()
@@ -2962,10 +3069,7 @@ async fn route_or_run_locally(
             traceparent: m.traceparent,
             tracestate: m.tracestate,
         });
-    let effective_meta = incoming_meta
-        .as_ref()
-        .filter(|m| m.traceparent.is_some() || m.tracestate.is_some())
-        .or(fallback_trace);
+    let effective_meta = trace_for(incoming_meta.as_ref(), fallback_trace);
     let server_span = trace::server_span(operation.name, id, &ids, effective_meta);
     let client_span = server_span.in_scope(|| trace::client_span(operation.name));
     if let Some(sent_ctx) = trace::sent(&client_span) {
@@ -2989,73 +3093,23 @@ async fn route_or_run_locally(
             Line::copying(bytes)
         }
         Ok(RoutedCall::Local) => {
-            run_routed_locally(
-                dispatch,
+            let origin = CallOrigin::GroupLocal {
                 connection,
-                handler,
-                operation,
-                id,
-                token,
-                params_raw,
-                closing,
-                form,
                 fallback_trace,
-            )
-            .await
-        }
-        Err(error) => {
-            record(operation.name, Some(error.code()));
-            failure_line(Some(id.clone()), &error, form).into()
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "local execution fallback for a call that group routing kept on this member"
-)]
-async fn run_routed_locally(
-    dispatch: &Dispatch,
-    connection: Arc<ConnectionContext>,
-    handler: &Handler,
-    operation: &'static goodfetch_protocol::catalog::Operation,
-    id: &RequestId,
-    token: &CancellationToken,
-    params_raw: Option<&str>,
-    closing: Option<&Closing>,
-    form: Form,
-    fallback_trace: Option<&TraceContext>,
-) -> Line {
-    let context = CallContext::new(connection, operation, id.clone(), token.clone(), None);
-    let prepared = handler.prepare().await;
-    let arrived = Arrived::new(params_raw, dispatch.work());
-    let started = prepared
-        .call(arrived.params(), context)
-        .and_then(|started| Ok((started, arrived.preamble()?)));
-    match started {
-        Ok((started, preamble)) => {
-            let effective_meta = preamble
-                .meta
-                .as_ref()
-                .filter(|meta| meta.traceparent.is_some() || meta.tracestate.is_some())
-                .or(fallback_trace);
-            let span = trace::server_span(operation.name, id, &preamble.ids, effective_meta);
-            let answer = CallWatch {
-                answer: started.answer.instrument(span.clone()),
-                metrics: dispatch.metrics.clone(),
             };
-            await_call(
-                answer,
-                operation.name,
-                cancel_mode(operation.cancellable, started.settles_cancellation),
-                id,
-                token,
-                closing,
-                form,
-                span,
-            )
-            .await
-            .into()
+            match dispatch
+                .start_call(handler, id, token, params_raw, origin)
+                .await
+            {
+                Ok(started) => started
+                    .into_line(operation.name, id, token, closing, form)
+                    .await
+                    .into(),
+                Err(error) => {
+                    record(operation.name, Some(error.code()));
+                    failure_line(Some(id.clone()), &error, form).into()
+                }
+            }
         }
         Err(error) => {
             record(operation.name, Some(error.code()));
@@ -3064,7 +3118,7 @@ async fn run_routed_locally(
     }
 }
 
-/// How [`await_call`] handles `token` cancellation for a dispatched call.
+/// How [`Dispatched::into_line`] handles token cancellation.
 #[derive(Clone, Copy)]
 enum CancelMode {
     /// Not cancellable (or cancellation already wrapped by `RawCall`).
@@ -3085,47 +3139,46 @@ fn cancel_mode(cancellable: bool, settles_cancellation: bool) -> CancelMode {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared call-await helper carrying span, cancellation token, and wire error formatting"
-)]
-async fn await_call<F>(
-    answer: F,
-    method: &str,
-    cancel_mode: CancelMode,
-    id: &RequestId,
-    token: &CancellationToken,
-    closing: Option<&Closing>,
-    form: Form,
-    span: tracing::Span,
-) -> Vec<u8>
-where
-    F: Future<Output = Result<crate::composition::Answered, CallError>>,
-{
-    let answered = match cancel_mode {
-        CancelMode::None => answer.await,
-        CancelMode::Abort => tokio::select! {
-            biased;
-            answered = answer => answered,
-            () = token.cancelled() => Err(closing
-                .and_then(Closing::error)
-                .unwrap_or_else(cancelled_by_client)),
-        },
-        CancelMode::Settle => resolve_settled_cancel(answer.await, token, closing),
-    };
-    let line = match answered {
-        Ok(answered) => {
-            record(method, None);
-            answered.into_line()
-        }
-        Err(error) => {
-            record(method, Some(error.code()));
-            trace::record_failure(&span, error.code(), error.wire_code());
-            failure_line(Some(id.clone()), &error, form)
-        }
-    };
-    drop(span);
-    line
+impl Dispatched {
+    async fn into_line(
+        self,
+        method: &str,
+        id: &RequestId,
+        token: &CancellationToken,
+        closing: Option<&Closing>,
+        form: Form,
+    ) -> Vec<u8> {
+        let Self {
+            answer,
+            span,
+            cancel_mode,
+            ..
+        } = self;
+        let answered = match cancel_mode {
+            CancelMode::None => answer.await,
+            CancelMode::Abort => tokio::select! {
+                biased;
+                answered = answer => answered,
+                () = token.cancelled() => Err(closing
+                    .and_then(Closing::error)
+                    .unwrap_or_else(cancelled_by_client)),
+            },
+            CancelMode::Settle => resolve_settled_cancel(answer.await, token, closing),
+        };
+        let line = match answered {
+            Ok(answered) => {
+                record(method, None);
+                answered.into_line()
+            }
+            Err(error) => {
+                record(method, Some(error.code()));
+                trace::record_failure(&span, error.code(), error.wire_code());
+                failure_line(Some(id.clone()), &error, form)
+            }
+        };
+        drop(span);
+        line
+    }
 }
 
 fn setting_value<'a>(
@@ -3535,18 +3588,17 @@ async fn serve_http_records_inner(
     let notifier = CallNotifier::for_records(id.clone(), collector.clone());
     let stream = CallStream::new(notifier, credits);
     let token = owner.token().child_token();
-    let call_context = CallContext::new(
+    let origin = CallOrigin::HttpRecords {
         connection,
-        handler.operation(),
-        id.clone(),
-        token.clone(),
-        Some(CallChannels::new(Some(stream), None)),
-    );
-
-    let prepared = handler.prepare().await;
-    let arrived = Arrived::new(Some(&params_json), context.dispatch.work());
-    let answer = match prepared.call(arrived.params(), call_context) {
-        Ok(started) => started.answer,
+        stream,
+        fallback_trace: request.fallback_trace.as_ref(),
+    };
+    let (watch, span) = match context
+        .dispatch
+        .start_call(&handler, &id, &token, Some(&params_json), origin)
+        .await
+    {
+        Ok(started) => (started.answer, started.span),
         Err(error) => {
             record(operation, Some(error.code()));
             return HttpAnswer {
@@ -3559,17 +3611,6 @@ async fn serve_http_records_inner(
                 )),
             };
         }
-    };
-
-    let span = trace::server_span(
-        operation,
-        &id,
-        &trace::Ids::default(),
-        request.fallback_trace.as_ref(),
-    );
-    let watch = CallWatch {
-        answer: answer.instrument(span.clone()),
-        metrics: context.dispatch.metrics.clone(),
     };
     let closing = context.daemon.closing().clone();
     let outcome = tokio::select! {
@@ -3948,16 +3989,24 @@ mod tests {
 
     /// Starts a minimal attached engine and extracts `(Client, Runs, Events, EngineContext)`
     /// through a round-trip handler call for testing `Session` directly.
+    async fn start_session_parts(env: &TestEnv, identity: &Identity) -> SessionParts {
+        start_session_with(env, identity, Composition::default()).await
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "test runs on the paused Clock and seeded Entropy (ADR 0059)"
     )]
-    async fn start_session_parts(env: &TestEnv, identity: &Identity) -> SessionParts {
+    async fn start_session_with(
+        env: &TestEnv,
+        identity: &Identity,
+        test_contributions: Composition,
+    ) -> SessionParts {
         let slot = Arc::new(Mutex::new(None));
         let (tx, rx) = oneshot::channel();
         *slot.lock() = Some(tx);
         let slot_handler = Arc::clone(&slot);
-        let composition = Composition::default().with(crate::contribution()).with(
+        let composition = test_contributions.with(crate::contribution()).with(
             Contribution::new("test").with_handler(Handler::new(
                 &GRAB_CLIENT,
                 move |_: Value, context: CallContext| {
@@ -4193,6 +4242,10 @@ mod tests {
                     |_: Value, _: CallContext| async move { Ok(json!({ "rows": [] })) },
                 )),
         );
+        test_dispatch(identity, &composition)
+    }
+
+    fn test_dispatch(identity: Identity, composition: &Composition) -> Arc<Dispatch> {
         Arc::new(Dispatch {
             identity: Arc::new(identity),
             handlers: composition.handlers().unwrap(),
@@ -4203,7 +4256,7 @@ mod tests {
             runs_of_calls: Arc::from([]),
             watched_sessions: Arc::from([]),
             attempt_stagings: Arc::from([]),
-            http_records_operation: None,
+            http_records_operation: composition.http_records_operation(),
         })
     }
 
@@ -4410,6 +4463,153 @@ mod tests {
             }),
             exposed,
         })
+    }
+
+    #[derive(Clone, Copy)]
+    enum RequestPath {
+        Attached,
+        GroupLocal,
+        Forwarded,
+        Records,
+    }
+
+    impl SessionParts {
+        async fn request(&mut self, method: &str, params: &Value) -> Value {
+            let request = json!({"jsonrpc": "2.0", "id": 42, "method": method, "params": params});
+            self.writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            self.writer.flush().await.unwrap();
+            let line = self.lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], 42);
+            assert!(reply.get("result").is_some(), "{reply}");
+            reply["result"].clone()
+        }
+    }
+
+    fn inspected(params: &Value, context: &CallContext) -> Value {
+        json!({
+            "id": context.id(), "surface": context.surface(), "run": params["run_id"],
+            "raw": crate::trace::in_raw_call(), "has_meta": params.get("_meta").is_some(),
+        })
+    }
+
+    async fn inspect_records(identity: Identity, session: &SessionParts) -> Value {
+        const RECORDS: Operation = Operation {
+            name: "run.records",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+        let handler = Handler::new(&RECORDS, |params: Value, context: CallContext| async move {
+            let stream = context.stream();
+            let _ = stream.spend(1).await;
+            let record = inspected(&params, &context);
+            let _ = stream.notify_record("$/record", 1, &record).await;
+            Ok(Value::Null)
+        });
+        let composition = Composition::default().with(
+            Contribution::new("records")
+                .with_http_records_operation(&RECORDS)
+                .with_handler(handler.streaming()),
+        );
+        let context = super::HttpContext {
+            dispatch: test_dispatch(identity, &composition),
+            runs: session.runs.clone(),
+            events: session.events.clone(),
+            daemon: Arc::clone(&stub_daemon_dispatch(false, false).side),
+            exposed: false,
+            engine: session.engine_ctx.clone(),
+        };
+        let request = super::HttpRecordsRequest {
+            hello: None,
+            run_id: super::RunId::parse("dispatch").unwrap(),
+            dataset: "prices".into(),
+            from: 1,
+            to: Some(1),
+            fallback_trace: None,
+        };
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let answer = super::serve_http_records(context, request, &owner).await;
+        owner.stop().await;
+        assert_eq!(answer.status, super::HttpStatus::Ok);
+        let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
+        body["records"][0].clone()
+    }
+
+    #[rstest::rstest]
+    #[case::attached(RequestPath::Attached, 42, "cli", true)]
+    #[case::group_local(RequestPath::GroupLocal, 42, "cli", false)]
+    #[case::forwarded(RequestPath::Forwarded, 42, "cli", false)]
+    #[case::records(RequestPath::Records, 1, "http_listener", false)]
+    fn handlers_receive_the_call_context_of_their_request(
+        #[case] path: RequestPath,
+        #[case] id: i64,
+        #[case] surface: &str,
+        #[case] raw: bool,
+    ) {
+        let env = TestEnv::new();
+        let actual =
+            goodfetch_test_support::runtime().block_on(async {
+                let identity = Identity {
+                    product: Product::Foxhound,
+                    product_version: ProductVersion::parse("0.1.0").unwrap(),
+                    channel: Channel::CratesIo,
+                };
+                let handler = Handler::new(
+                    &INSPECT_CONTEXT,
+                    |params: Value, context: CallContext| async move {
+                        Ok(inspected(&params, &context))
+                    },
+                );
+                let composition = Composition::default()
+                    .with(crate::group::contribution())
+                    .with(Contribution::new("inspect").with_handler(handler));
+                let mut session = start_session_with(&env, &identity, composition).await;
+                if matches!(path, RequestPath::GroupLocal) {
+                    session
+                        .request(
+                            "group.init",
+                            &json!({"name":"lead","peer_address":"127.0.0.1:0"}),
+                        )
+                        .await;
+                }
+                let params = json!({"run_id":"dispatch", "_meta":{"raw":true}});
+                let observed = match path {
+                    RequestPath::Attached | RequestPath::GroupLocal => {
+                        session.request(INSPECT_CONTEXT.name, &params).await
+                    }
+                    RequestPath::Forwarded => {
+                        let dispatcher = session.engine_ctx.local_dispatcher().unwrap();
+                        let call = forwarded_call(42, INSPECT_CONTEXT.name, &params.to_string());
+                        let reply: Value =
+                            serde_json::from_slice(&dispatcher.dispatch(call).await).unwrap();
+                        assert_eq!(reply["id"], 42);
+                        reply["result"].clone()
+                    }
+                    RequestPath::Records => inspect_records(identity, &session).await,
+                };
+                let SessionParts {
+                    client,
+                    runs,
+                    events,
+                    engine_ctx,
+                    engine_owner,
+                    lines,
+                    writer,
+                } = session;
+                drop((client, runs, events, engine_ctx, lines, writer));
+                engine_owner.wait().await;
+                observed
+            });
+        assert_eq!(
+            actual,
+            json!({
+                "id": id, "surface": surface, "run": "dispatch", "raw": raw, "has_meta": false,
+            })
+        );
     }
 
     /// Forwarded group calls dispatched through [`RpcLocalDispatcher`] must

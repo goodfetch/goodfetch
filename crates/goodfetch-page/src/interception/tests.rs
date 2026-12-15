@@ -17,7 +17,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::request_signing::{RequestSigner, SignatureProfile};
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::jsonrpc::RequestId;
-use goodfetch_protocol::page::route::{RouteEnded, UrlMatcher};
+use goodfetch_protocol::page::route::{RouteEnded, RouteId, UrlMatcher};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_test_support::{TestEnv, runtime};
 use rstest::rstest;
@@ -27,8 +27,8 @@ use tokio::sync::watch;
 
 use super::navigations::PendingNavigation;
 use super::{
-    DeferredFrames, EngineRequests, Interception, Learned, LeftFailure, PageInterception,
-    PageState, Scope, SessionInterception, steps,
+    Answer, DeferredFrames, EngineRequests, Interception, Learned, LeftFailure, Overrides,
+    PageInterception, PageState, Scope, SessionInterception, steps,
 };
 use crate::cdp::{PausedId, RequestHeaders};
 use crate::live_run::LiveRun;
@@ -170,6 +170,22 @@ fn a_page_that_closes_before_load_gives_back_its_navigations_permit() {
         ),
         (true, true, false)
     );
+}
+
+#[test]
+fn an_answer_for_a_route_that_was_never_opened_names_that_route() {
+    let interception = Interception::default();
+
+    let Err(error) = interception.answer(
+        &RouteId("route-7".to_owned()),
+        Answer::Continue(Overrides::default()),
+    ) else {
+        panic!("an unknown route cannot accept an answer");
+    };
+
+    assert_eq!(error.code(), CLOSED.name);
+    assert!(!error.retryable());
+    assert_eq!(error.details().unwrap()["route_id"], "route-7");
 }
 
 /// A page's routes, the failure a handler left and its pending navigation

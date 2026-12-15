@@ -2794,18 +2794,8 @@ impl Drop for DiscoveryArmed {
 
 /// `closed` for a page or Session the interception does not hold.
 fn closed(scope: Scope<'_>) -> CallError {
-    let (message, details) = match scope {
-        Scope::Page(page) => {
-            let page_id = page.page_id.borrow().clone();
-            (
-                format!("the page `{}` is closed, or its Run ended", page_id.0),
-                serde_json::json!({ "page_id": page_id }),
-            )
-        }
-        Scope::Session(session) => (
-            format!("the Session `{}` is closed, or its Run ended", session.id.0),
-            serde_json::json!({ "session_id": session.id }),
-        ),
-    };
-    CallError::new(&goodfetch_protocol::connection::CLOSED, message, &details)
+    match scope {
+        Scope::Page(page) => crate::errors::page_closed(&page.page_id.borrow()),
+        Scope::Session(session) => crate::errors::session_closed(&session.id),
+    }
 }

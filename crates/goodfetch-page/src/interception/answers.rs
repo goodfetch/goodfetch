@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::errors::{Closed, closed};
 use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::page::route::{
     AbortReason, ROUTE_ALREADY_HANDLED, RouteAlreadyHandledDetails, RouteFetched, RouteId,
 };
@@ -158,12 +158,9 @@ impl Answers {
             .and_then(|number| number.parse::<u64>().ok())
             .filter(|number| (1..=self.shared.given.load(Ordering::Relaxed)).contains(number))
             .ok_or_else(|| {
-                CallError::new(
-                    &CLOSED,
+                closed(
+                    Closed::Route(route_id),
                     format!("no route's request has the ID `{}`", route_id.0),
-                    &RouteAlreadyHandledDetails {
-                        route_id: route_id.clone(),
-                    },
                 )
             })?;
         let (reply, replied) = oneshot::channel();
@@ -236,15 +233,12 @@ impl Drop for Slot {
 
 /// `closed` for a route request whose page or Run closed while waiting.
 fn route_closed(route_id: &RouteId) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::Route(route_id),
         format!(
             "the route's request `{}` ended because its page or Run closed first",
             route_id.0
         ),
-        &RouteAlreadyHandledDetails {
-            route_id: route_id.clone(),
-        },
     )
 }
 

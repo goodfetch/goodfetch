@@ -3,6 +3,7 @@
 
 mod harness;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,11 @@ use goodfetch_protocol::connection::{CALL_CANCELLED, CANCEL, CancelParams};
 use goodfetch_protocol::events::EVENTS;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::RequestId;
+use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::route::ROUTE_HANDLE;
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{RUN_START, Tags};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +28,8 @@ use crate::sessions::lifecycle::SessionState;
 use super::calls::{Outbound, TransportGeneration};
 use super::offline::{HostKind, OFFLINE_PAUSE_REASON};
 use super::remote_sessions::RemoteState;
+use super::translation::RouteKey;
+use super::{BrowserHostLink, RemoteSessions};
 use harness::*;
 
 #[test]
@@ -759,21 +763,140 @@ fn remote_allocators_use_disjoint_bh_prefixes() {
 
 #[test]
 fn translate_outbound_is_scoped_to_link_id() {
-    let mut obj = Map::new();
-    obj.insert("page_id".to_owned(), Value::String("bh-page-2".to_owned()));
-    // Owned by link 2 -> must NOT be translated when sending on link 1.
-    RemoteState::translate_outbound_field(&mut obj, "page_id", 1, |pid| {
-        (pid == "bh-page-2").then(|| (2, "page-1".to_owned()))
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let mut page = json!({ "page_id": "page-1" });
+        remote.translate_event_data(&link, &mut page);
+        let mut params = json!({"page_id": page["page_id"], "locator": page});
+        let mut other = params.clone();
+
+        remote
+            .lock_state()
+            .translate_outbound(link.link_id, &mut params);
+        remote
+            .lock_state()
+            .translate_outbound(link.link_id + 1, &mut other);
+
+        assert_eq!(params["page_id"], "page-1");
+        assert_eq!(other["page_id"], "bh-page-1");
+        assert_eq!(params["locator"]["page_id"], "page-1");
+        assert_eq!(other["locator"]["page_id"], "bh-page-1");
+        link.shutdown().await;
     });
-    assert_eq!(
-        obj.get("page_id").and_then(Value::as_str),
-        Some("bh-page-2")
+}
+
+#[test]
+fn a_remote_session_keeps_its_local_position_when_the_host_repeats_it() {
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let mut opened = json!({"session_id": "elsewhere.session-19"});
+        let mut repeated = opened.clone();
+        let first = remote
+            .register_and_translate_opened(&mut opened, &link)
+            .await;
+
+        let again = remote
+            .register_and_translate_opened(&mut repeated, &link)
+            .await;
+
+        assert_eq!(first.0, Some(1));
+        assert_eq!(again.0, None);
+        assert_eq!(opened["session_id"], "bh-unit-run.session-1");
+        assert_eq!(repeated, opened);
+        link.shutdown().await;
+    });
+}
+
+fn lend_result(remote: &RemoteSessions, link: &Arc<BrowserHostLink>, mut result: Value) -> Value {
+    remote.record_forwarded_result(
+        &PAGE_LEND,
+        &RouteKey::Page(PageId("bh-page-1".to_owned())),
+        link,
+        false,
+        None,
+        &mut result,
     );
-    // Owned by link 2 -> translated when sending on link 2.
-    RemoteState::translate_outbound_field(&mut obj, "page_id", 2, |pid| {
-        (pid == "bh-page-2").then(|| (2, "page-1".to_owned()))
+    result
+}
+
+#[test]
+fn only_the_protocol_lending_handle_routes_and_translates_a_close() {
+    use goodfetch_protocol::page::lend::{
+        CdpEndpointCloseParams, CdpEndpointId, CdpEndpointOpened,
+    };
+
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let opened = serde_json::to_value(CdpEndpointOpened {
+            cdp_endpoint_id: CdpEndpointId("lend-7".to_owned()),
+            url: "ws://localhost/devtools/browser/lend-7".to_owned(),
+            headers: BTreeMap::new(),
+        })
+        .unwrap();
+        let endpoint: CdpEndpointOpened =
+            serde_json::from_value(lend_result(&remote, &link, opened)).unwrap();
+        assert_eq!(endpoint.cdp_endpoint_id.0, "bh-cdp-endpoint-1");
+        let mut params = serde_json::to_value(CdpEndpointCloseParams {
+            cdp_endpoint_id: endpoint.cdp_endpoint_id,
+        })
+        .unwrap();
+        let key = RouteKey::extract(&params).expect("a lending handle");
+        assert!(remote.lock_state().matches(&key));
+        let alias = json!({"endpoint_id": "bh-cdp-endpoint-1"});
+        params["endpoint_id"] = alias["endpoint_id"].clone();
+
+        remote
+            .lock_state()
+            .translate_outbound(link.link_id, &mut params);
+
+        assert_eq!(params["cdp_endpoint_id"], "lend-7");
+        assert_eq!(params["endpoint_id"], "bh-cdp-endpoint-1");
+        assert!(RouteKey::extract(&alias).is_none());
+        link.shutdown().await;
     });
-    assert_eq!(obj.get("page_id").and_then(Value::as_str), Some("page-1"));
+}
+
+#[test]
+fn a_lend_result_without_the_wire_handle_cannot_mint_a_lending_id() {
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let trace = r#"{"cdp_endpoint_id":"lend-7"}"#;
+
+        let result = lend_result(&remote, &link, json!({"endpoint_id": "lend-7"}));
+
+        assert_eq!(result, json!({"endpoint_id": "lend-7"}));
+        assert_eq!(remote.translate_trace_line(link.link_id, trace), trace);
+        link.shutdown().await;
+    });
+}
+
+#[test]
+fn a_late_trace_translates_a_closed_lending_handle_only_for_its_link() {
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let opened = lend_result(&remote, &link, json!({"cdp_endpoint_id": "lend-7"}));
+        let key = RouteKey::extract(&opened).expect("a lending handle");
+        remote.record_forwarded_result(
+            &CDP_ENDPOINT_CLOSE,
+            &key,
+            &link,
+            false,
+            None,
+            &mut json!({}),
+        );
+        assert!(!remote.lock_state().matches(&key));
+        let trace = "{\"cdp_endpoint_id\":\"lend-7\",\"endpoint_id\":\"lend-7\"}\n";
+
+        let translated = remote.translate_trace_line(link.link_id, trace);
+
+        assert!(translated.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&translated).unwrap(),
+            json!({"cdp_endpoint_id": "bh-cdp-endpoint-1", "endpoint_id": "lend-7"})
+        );
+        assert_eq!(remote.translate_trace_line(link.link_id + 1, trace), trace);
+        link.shutdown().await;
+    });
 }
 
 #[test]

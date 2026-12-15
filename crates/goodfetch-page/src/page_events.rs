@@ -136,7 +136,7 @@ use crate::cdp::{
     CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, ResponseBody, SocketFrame,
     TargetSession,
 };
-use crate::errors::events_lost;
+use crate::errors::{Closed, closed, events_lost};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_value::{Kept, ObservedResponse, Observer};
 use crate::url_pattern::UrlPattern;
@@ -1726,10 +1726,9 @@ fn gone(shared: &Shared) -> CallError {
     if *shared.lost.borrow() {
         return events_lost(&shared.page_id());
     }
-    CallError::new(
-        &goodfetch_protocol::connection::CLOSED,
+    closed(
+        Closed::Unspecified,
         "the page closed, or its Run ended, before the call answered",
-        &serde_json::json!({}),
     )
 }
 

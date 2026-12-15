@@ -40,7 +40,7 @@ use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{Answered, CallContext, CallError, Guard};
 use goodfetch_protocol::catalog::{Operation, SettingScope};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, CallCancelledDetails, CancelledBy};
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::browser_host::{BROWSER_HOST, BrowserHostSetting};
@@ -58,6 +58,7 @@ use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::errors::{Closed, closed};
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
@@ -66,7 +67,7 @@ pub(crate) use remote_sessions::RemoteSessions;
 
 use calls::EnqueuedCall;
 use remote_sessions::DefaultSession;
-use translation::{RouteKey, session_position};
+use translation::{GuardFuture, RouteKey, session_position};
 
 /// Initial and refill credit batch for the Browser host's `events.subscribe`.
 pub(super) const EVENT_CREDITS: u32 = 64;
@@ -381,6 +382,15 @@ pub(crate) fn raw_cdp_disabled_guard() -> Guard {
 /// Guard for a listening Browser host (`browser-host --listen`) enforcing that
 /// it serves at most one Session (ADR 0022; issue 753).
 pub(crate) fn single_session_guard() -> Guard {
+    fn already_served() -> GuardFuture {
+        Box::pin(async {
+            Err(closed(
+                Closed::Unspecified,
+                "This Browser host serves one Session and has already served it.",
+            ))
+        })
+    }
+
     let opened = Arc::new(AtomicUsize::new(0));
     let default_run: Arc<StdMutex<Option<RunId>>> = Arc::new(StdMutex::new(None));
     Arc::new(move |operation, params, _read, _context| {
@@ -392,13 +402,7 @@ pub(crate) fn single_session_guard() -> Guard {
         let default_run = Arc::clone(&default_run);
         if operation.name == RUN_NEW_SESSION.name {
             if opened.fetch_add(1, Ordering::SeqCst) >= 1 {
-                return Some(Box::pin(async {
-                    Err(CallError::new(
-                        &CLOSED,
-                        "This Browser host serves one Session and has already served it.",
-                        &json!({}),
-                    ))
-                }));
+                return Some(already_served());
             }
             return None;
         }
@@ -409,22 +413,10 @@ pub(crate) fn single_session_guard() -> Guard {
         let mut guard = default_run.lock();
         match &*guard {
             Some(existing) if existing == &run_id => None,
-            Some(_) => Some(Box::pin(async {
-                Err(CallError::new(
-                    &CLOSED,
-                    "This Browser host serves one Session and has already served it.",
-                    &json!({}),
-                ))
-            })),
+            Some(_) => Some(already_served()),
             None => {
                 if opened.fetch_add(1, Ordering::SeqCst) >= 1 {
-                    return Some(Box::pin(async {
-                        Err(CallError::new(
-                            &CLOSED,
-                            "This Browser host serves one Session and has already served it.",
-                            &json!({}),
-                        ))
-                    }));
+                    return Some(already_served());
                 }
                 *guard = Some(run_id);
                 None

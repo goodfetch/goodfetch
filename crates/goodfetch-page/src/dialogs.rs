@@ -33,7 +33,6 @@ use crate::sync::{Mutex, MutexGuard};
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::dialog::{
@@ -44,7 +43,7 @@ use goodfetch_protocol::page::route::{PAGE_HANDLER_FAILED, PageHandler, PageHand
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cdp::{CdpPage, DialogEvent, DialogEvents, OpenedDialog};
-use crate::errors::page_closed;
+use crate::errors::{Closed, closed, page_closed};
 
 /// Locks `mutex`, panicking and ending its owner if an earlier panic
 /// interrupted its state (ADR 0148).
@@ -516,12 +515,11 @@ fn already_handled(dialog_id: &DialogId) -> CallError {
 
 /// The failure of an answer the page's dialog could no longer take.
 fn dialog_gone(page_id: &PageId) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::Page(page_id),
         format!(
             "the dialog of the page `{}` closed before its answer reached it",
             page_id.0
         ),
-        &serde_json::json!({ "page_id": page_id }),
     )
 }

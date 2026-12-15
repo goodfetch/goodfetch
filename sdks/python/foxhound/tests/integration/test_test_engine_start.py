@@ -193,7 +193,7 @@ token = object()
 requests = []
 
 async def close():
-    engine = await kit.AsyncTestEngine.start()
+    engine = await kit.AsyncTestEngine.start(env=os.environ)
     home = engine.connection.engine.home
     loop = asyncio.get_running_loop()
     owner = asyncio.current_task()

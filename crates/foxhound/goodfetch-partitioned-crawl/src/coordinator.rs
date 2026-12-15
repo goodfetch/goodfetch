@@ -250,12 +250,21 @@ struct OpeningPartition {
     run_id: RunId,
     ticket: Option<StartTicket>,
     attached: Option<Arc<ForwarderHandle>>,
+    inserted_held_domains: Vec<(String, u64)>,
     settled: bool,
 }
 
 impl OpeningPartition {
     fn record_attached(&mut self, handle: &Arc<ForwarderHandle>) {
         self.attached = Some(Arc::clone(handle));
+    }
+
+    fn record_inserted_held_domains(&mut self, inserted: Vec<(String, u64)>) {
+        self.inserted_held_domains = inserted;
+    }
+
+    fn inserted_held_domains(&self) -> &[(String, u64)] {
+        &self.inserted_held_domains
     }
 
     fn finish_ended(mut self) {
@@ -276,48 +285,54 @@ impl OpeningPartition {
             .prepared
             .get(&self.run_id)
             .is_some_and(|entry| entry.admission == self.ticket);
-        if !matches_open {
-            return false;
-        }
-        match registry.prepared.get_mut(&self.run_id) {
-            Some(entry)
-                if matches!(
-                    entry.phase,
-                    StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
-                ) =>
-            {
-                if entry.admission.is_some() {
-                    entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
-                } else {
-                    registry.prepared.remove(&self.run_id);
-                }
-                true
-            }
-            Some(entry)
-                if matches!(
-                    entry.phase,
-                    StartPhase::Opening(OpeningState::UnheldLaunched)
-                ) =>
-            {
-                registry.prepared.remove(&self.run_id);
-                true
-            }
-            Some(entry)
-                if matches!(
-                    entry.phase,
-                    StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
-                ) =>
-            {
-                if let Some(ticket) = self.ticket.as_ref()
-                    && let Some(handle) = forwarders.get(&self.run_id)
+        let admitted = if matches_open {
+            match registry.prepared.get_mut(&self.run_id) {
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
+                    ) =>
                 {
-                    let _ = handle.cancel_start(ticket);
+                    if entry.admission.is_some() {
+                        entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
+                    } else {
+                        registry.prepared.remove(&self.run_id);
+                    }
+                    true
                 }
-                registry.prepared.remove(&self.run_id);
-                false
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::UnheldLaunched)
+                    ) =>
+                {
+                    registry.prepared.remove(&self.run_id);
+                    true
+                }
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
+                    ) =>
+                {
+                    if let Some(ticket) = self.ticket.as_ref()
+                        && let Some(handle) = forwarders.get(&self.run_id)
+                    {
+                        let _ = handle.cancel_start(ticket);
+                    }
+                    registry.prepared.remove(&self.run_id);
+                    false
+                }
+                _ => false,
             }
-            _ => false,
+        } else {
+            false
+        };
+        if !admitted && !self.inserted_held_domains.is_empty() {
+            registry
+                .remove_unmodified_held_incoming_fences(&self.run_id, &self.inserted_held_domains);
         }
+        admitted
     }
 }
 
@@ -363,6 +378,12 @@ impl Drop for OpeningPartition {
                 }
             } else if let Some(attached) = &self.attached {
                 attached.cancel_on_drop();
+            }
+            if !self.inserted_held_domains.is_empty() {
+                registry.remove_unmodified_held_incoming_fences(
+                    &self.run_id,
+                    &self.inserted_held_domains,
+                );
             }
         }
     }
@@ -747,6 +768,23 @@ struct CrawlRegistry {
 }
 
 impl CrawlRegistry {
+    fn remove_unmodified_held_incoming_fences(
+        &mut self,
+        part_run_id: &RunId,
+        inserted_held_domains: &[(String, u64)],
+    ) {
+        for (domain, inserted_revision) in inserted_held_domains {
+            let key = (part_run_id.clone(), domain.clone());
+            let removable = self
+                .held_incoming_fences
+                .get(&key)
+                .is_some_and(|fence| fence.revision == *inserted_revision);
+            if removable {
+                self.held_incoming_fences.remove(&key);
+            }
+        }
+    }
+
     fn report_limit(&self, id: &RunId) -> Option<u64> {
         let stored = self
             .known
@@ -2473,24 +2511,16 @@ impl State {
                 if let Some(current) = forwarders.remove(part_run_id) {
                     current.cancel();
                 }
-                if !inserted_held_domains.is_empty() {
-                    let mut registry = self.registry.write();
-                    for (domain, inserted_revision) in inserted_held_domains {
-                        let key = (part_run_id.clone(), domain.clone());
-                        let removable = registry
-                            .held_incoming_fences
-                            .get(&key)
-                            .is_some_and(|fence| fence.revision == *inserted_revision);
-                        if removable {
-                            registry.held_incoming_fences.remove(&key);
-                        }
-                    }
-                }
                 true
             } else {
                 false
             }
         };
+        if !inserted_held_domains.is_empty() {
+            self.registry
+                .write()
+                .remove_unmodified_held_incoming_fences(part_run_id, inserted_held_domains);
+        }
         if !owns_active {
             failed_handle.cancel();
         }
@@ -3803,6 +3833,7 @@ impl State {
                 run_id: run_id.clone(),
                 ticket: admission,
                 attached: None,
+                inserted_held_domains: Vec::new(),
                 settled: false,
             },
         ))
@@ -4888,6 +4919,7 @@ async fn start_prepared_partition(
             false,
         )
     };
+    opening.record_inserted_held_domains(inserted_held_domains);
     let options = build_partition_start_options(&prepared, router);
     let scope = OpeningStartScope {
         run_id: part_run_id.clone(),
@@ -4909,7 +4941,7 @@ async fn start_prepared_partition(
                 &part_run_id,
                 &attached_handle,
                 admission.as_ref(),
-                &inserted_held_domains,
+                opening.inserted_held_domains(),
             );
             return Err(error);
         }
@@ -5335,8 +5367,12 @@ async fn register_partitioned_record(
         {
             Ok(reply) => reply,
             Err(error) => {
-                let payload = unregister_crawl_payload(record);
-                unregister_local_and_lead(state, peer, record, &payload).await;
+                // `call_lead_extension` may have routed to a new Lead after
+                // leadership transferred and lost the reply, so always send a
+                // guarded Lead unregister after rolling back locally even when
+                // local unregister returns `Protected` or `is_lead()` is stale.
+                let _ = unregister_local_failed_start(state, record).await;
+                unregister_lead_failed_start(peer, record, unregister_crawl_payload(record)).await;
                 status.needs_rollback = false;
                 return Err(error);
             }
@@ -5433,22 +5469,39 @@ async fn unregister_lead_failed_start(
     }
 }
 
+async fn unregister_local_failed_start(
+    state: &Arc<State>,
+    record: &PartitionedCrawlRecord,
+) -> Option<UnregisterOutcome> {
+    let guard = FailedStartGuard::for_record(record);
+    match state.unregister(&record.crawl_id, Some(&guard)).await {
+        Ok(outcome) => Some(outcome),
+        Err(error) => {
+            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
+            None
+        }
+    }
+}
+
 async fn unregister_local_and_lead(
     state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     record: &PartitionedCrawlRecord,
     payload: &Value,
 ) {
-    let guard = FailedStartGuard::for_record(record);
-    let local_outcome = match state.unregister(&record.crawl_id, Some(&guard)).await {
-        Ok(outcome) => Some(outcome),
+    let local_outcome = unregister_local_failed_start(state, record).await;
+    let is_lead = match peer.is_lead().await {
+        Ok(is_lead) => is_lead,
         Err(error) => {
-            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
-            None
+            tracing::debug!(
+                crawl_id = %record.crawl_id,
+                %error,
+                "could not confirm local Lead status during failed-start rollback; attempting guarded Lead unregister"
+            );
+            false
         }
     };
-    let skip_lead =
-        local_outcome == Some(UnregisterOutcome::Protected) && peer.is_lead().await.unwrap_or(true);
+    let skip_lead = local_outcome == Some(UnregisterOutcome::Protected) && is_lead;
     if !skip_lead {
         unregister_lead_failed_start(peer, record, payload.clone()).await;
     }

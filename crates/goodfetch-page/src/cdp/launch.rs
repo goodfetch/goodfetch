@@ -32,10 +32,8 @@ use std::process::Stdio;
 
 use super::Driving;
 use crate::browser_run::BrowserRun;
-use crate::profile_directory::BrowserRoots;
 use goodfetch_cdp::{CommandLog, Connection};
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserCache, BrowserChoice, BrowserSource, BuildPlatform, CHROME_HEADLESS_SHELL,
     CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, VerifyMode,
@@ -55,6 +53,7 @@ use goodfetch_engine::sandbox_probe::{self, Probed};
 use goodfetch_engine::secrets::DriverSlot;
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
+use goodfetch_engine::{BrowserRoots, CallError};
 use goodfetch_protocol::browser_cache::{
     ArtifactKind, BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails,
     MissingBrowser, READ_ONLY, VERIFY,
@@ -332,9 +331,10 @@ async fn executable(
         )
     {
         let browser = profile.browser;
+        let roots = run.engine.browser_roots();
         let path = on
             .owner()
-            .blocking(move || resolve_installed_executable(browser, &BrowserRoots::current()))
+            .blocking(move || resolve_installed_executable(browser, &roots))
             .await?;
         return Ok((path, None, browser.as_str(), None));
     }

@@ -154,7 +154,9 @@ pub use composition::{
     SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
-pub use engine_context::{CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer};
+pub use engine_context::{
+    BrowserRoots, CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer,
+};
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;

@@ -6488,6 +6488,7 @@ async fn reopened_session(
             let layer = rec.layer.unwrap_or(SettingsLayer::Run);
             let pins_owned = pins.to_vec();
             let launcher_owned = launcher.clone();
+            let roots = run.engine.browser_roots();
             match run
                 .identity
                 .owner()
@@ -6496,8 +6497,10 @@ async fn reopened_session(
                         &pins_owned,
                         &launcher_owned,
                         browser,
+                        &roots,
                     );
                     crate::profile_directory::inspect(
+                        &roots,
                         std::path::Path::new(&path),
                         browser,
                         chromium_profile.as_deref(),
@@ -7348,6 +7351,7 @@ async fn open_validated_source(
         } => {
             let pins_owned = pins.to_vec();
             let launcher_owned = launcher.clone();
+            let roots = run.engine.browser_roots();
             let profile = run
                 .identity
                 .owner()
@@ -7356,8 +7360,10 @@ async fn open_validated_source(
                         &pins_owned,
                         &launcher_owned,
                         browser,
+                        &roots,
                     );
                     crate::profile_directory::inspect(
+                        &roots,
                         std::path::Path::new(&path),
                         browser,
                         chromium_profile.as_deref(),
@@ -7445,6 +7451,7 @@ async fn open_running_browser(
         launch_deadline,
         run.identity.owner().child_token(),
         run.identity.owner(),
+        run.engine.browser_roots(),
     )
     .await?;
     Ok(OpenedSource::Borrowed(BorrowedTarget {
@@ -7466,7 +7473,7 @@ async fn open_installed_browser(
         launcher,
         run.identity.owner(),
         run.identity.metrics().counted_work().clone(),
-        context.engine().host_zone(),
+        context.engine(),
     )
     .await?;
     if let Some(mismatch) = crate::cdp::import::family_mismatch_warning(

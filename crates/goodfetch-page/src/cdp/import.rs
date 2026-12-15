@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
@@ -26,9 +27,9 @@ use goodfetch_cdp::generated::{
 };
 use goodfetch_cdp::{Connection, Failure, SessionId as TargetSession, Subscription};
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::secrets;
 use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{BrowserRoots, CallError, EngineContext};
 use goodfetch_protocol::browser_cache::{
     BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
 };
@@ -136,6 +137,7 @@ pub(crate) fn profile_browser_major(
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     _launcher: &Launcher,
     browser: BrowserName,
+    roots: &BrowserRoots,
 ) -> Option<u32> {
     use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
     use goodfetch_protocol::browser_cache::ArtifactKind;
@@ -143,8 +145,7 @@ pub(crate) fn profile_browser_major(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
     ) {
-        let roots = profile_directory::BrowserRoots::current();
-        let exe = launch::resolve_installed_executable(browser, &roots).ok()?;
+        let exe = launch::resolve_installed_executable(browser, roots).ok()?;
         return read_executable_major_version(&exe);
     }
     match browser_source(
@@ -225,7 +226,7 @@ pub(crate) async fn read_chromium_browser(
     _launcher: &Launcher,
     owner: &TaskStarter,
     work: CountedWork,
-    host_zone: &str,
+    engine: &EngineContext,
 ) -> Result<ChromiumImportOutcome, CallError> {
     if !matches!(
         request.browser,
@@ -246,7 +247,7 @@ pub(crate) async fn read_chromium_browser(
         ));
     }
 
-    let prepared = prepare_source(&request, owner).await?;
+    let prepared = prepare_source(&request, owner, engine.browser_roots()).await?;
     let reader_owner = owner.child();
 
     let command = build_reader_command(
@@ -286,7 +287,7 @@ pub(crate) async fn read_chromium_browser(
         state,
         source_family,
         locale: prepared.locale,
-        timezone_id: Some(host_zone.to_owned()),
+        timezone_id: Some(engine.host_zone().to_owned()),
         warnings,
     })
 }
@@ -300,6 +301,7 @@ struct PreparedSource {
 async fn prepare_source(
     request: &ChromiumImportRequest,
     owner: &TaskStarter,
+    roots: Arc<BrowserRoots>,
 ) -> Result<PreparedSource, CallError> {
     let browser = request.browser;
     let explicit_dir = request.path.clone();
@@ -309,10 +311,9 @@ async fn prepare_source(
 
     owner
         .blocking(move || {
-            let roots = profile_directory::BrowserRoots::current();
             let data_dir = match explicit_dir {
                 Some(path) => path,
-                None => roots.default_user_data_dir(browser).ok_or_else(|| {
+                None => profile_directory::default_user_data_dir(&roots, browser).ok_or_else(|| {
                     CallError::new(
                         &BROWSER_NOT_INSTALLED,
                         format!(
@@ -329,7 +330,8 @@ async fn prepare_source(
                     )
                 })?,
             };
-            let validated = roots.inspect(
+            let validated = profile_directory::inspect(
+                &roots,
                 &data_dir,
                 browser,
                 chromium_profile.as_deref(),

@@ -2005,6 +2005,15 @@ fn scripted_calls_with_settings<const N: usize>(
     hello_settings: &Value,
     sent: [(&str, Value); N],
 ) -> [Value; N] {
+    scripted_calls_with_dependencies(dependencies(env, false), version, hello_settings, sent)
+}
+
+fn scripted_calls_with_dependencies<const N: usize>(
+    deps: Dependencies,
+    version: &ProductVersion,
+    hello_settings: &Value,
+    sent: [(&str, Value); N],
+) -> [Value; N] {
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
@@ -2031,9 +2040,7 @@ fn scripted_calls_with_settings<const N: usize>(
     let answers = rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let served_task = async move {
-            let result = engine
-                .run_attached(Network::InMemory(network), dependencies(env, false))
-                .await;
+            let result = engine.run_attached(Network::InMemory(network), deps).await;
             drop(engine);
             result
         };
@@ -3516,6 +3523,185 @@ fn reopen_failed_blocks_non_page_session_ops_without_launching_seat() {
     assert_eq!(r["get_s2"], json!("pattern_unsupported"), "{reply}");
     assert_eq!(r["save_s2"], json!("session_not_savable"), "{reply}");
     assert_eq!(r["s1_seated"], json!(false), "{reply}");
+}
+
+fn browser_calls<const N: usize>(
+    env: &TestEnv,
+    config: &std::path::Path,
+    sent: [(&str, Value); N],
+) -> [Value; N] {
+    let mut deps = dependencies(env, false);
+    deps.environment
+        .insert("XDG_CONFIG_HOME".into(), config.into());
+    scripted_calls_with_dependencies(
+        deps,
+        &ProductVersion::parse("1.4.0").unwrap(),
+        &json!({ "browser": { "headless": false } }),
+        sent,
+    )
+}
+
+fn new_profile_session(path: &std::path::Path) -> (&'static str, Value) {
+    (
+        "run.new_session",
+        json!({
+            "run_id": "profile",
+            "source": {
+                "kind": "profile_directory",
+                "browser": "chromium",
+                "path": path,
+                "domains": ["example.com"],
+            }
+        }),
+    )
+}
+
+/// Covers: `story:5-66`, `error:profile_directory_in_use`
+#[test]
+fn opening_a_profile_refuses_the_default_directory_in_the_engine_environment() {
+    let env = TestEnv::new();
+    let config = env.home().join("config");
+    let profile = config.join("chromium");
+    std::fs::create_dir_all(&profile).unwrap();
+
+    let [started, opened, finished] = browser_calls(
+        &env,
+        &config,
+        [
+            ("run.start", json!({ "run_id": "profile" })),
+            new_profile_session(&profile),
+            ("run.finish", json!({ "run_id": "profile" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    let error = &opened["error"]["data"];
+    assert_eq!(error["code"], "profile_directory_in_use", "{opened}");
+    assert_eq!(error["reason"], "default_user_data_directory");
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// Covers: `story:5-66`, `error:profile_directory_in_use`
+#[test]
+fn resuming_a_profile_refuses_the_default_directory_in_the_new_engine_environment() {
+    let env = TestEnv::new();
+    let config = env.home().join("config");
+    let profile = config.join("chromium");
+    std::fs::create_dir_all(&profile).unwrap();
+    let [started, opened, aborted] = browser_calls(
+        &env,
+        &env.home().join("other-config"),
+        [
+            ("run.start", json!({ "run_id": "profile" })),
+            new_profile_session(&profile),
+            ("run.abort", json!({ "run_id": "profile" })),
+        ],
+    );
+    assert!(started["result"].is_object(), "{started}");
+    assert_eq!(
+        opened["result"]["session_id"], "profile.session-1",
+        "{opened}"
+    );
+    assert!(aborted["result"].is_object(), "{aborted}");
+
+    let [resumed, cookies, finished] = browser_calls(
+        &env,
+        &config,
+        [
+            ("run.resume", json!({ "run_id": "profile" })),
+            (
+                "session.cookies",
+                json!({ "session_id": "profile.session-1" }),
+            ),
+            ("run.finish", json!({ "run_id": "profile" })),
+        ],
+    );
+
+    assert!(resumed["result"].is_object(), "{resumed}");
+    let error = &cookies["error"]["data"];
+    assert_eq!(error["code"], "profile_directory_in_use", "{cookies}");
+    assert_eq!(error["reason"], "default_user_data_directory");
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// Covers: `story:5-69`, `error:remote_debugging_disabled_by_policy`
+#[cfg(target_os = "linux")]
+#[test]
+fn running_browser_checks_policy_in_the_engine_environment() {
+    let env = TestEnv::new();
+    let config = env.home().join("config");
+    let managed = config.join("chromium/policies/managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(
+        managed.join("policy.json"),
+        r#"{"RemoteDebuggingAllowed":false}"#,
+    )
+    .unwrap();
+
+    let [started, opened, finished] = browser_calls(
+        &env,
+        &config,
+        [
+            ("run.start", json!({ "run_id": "profile" })),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "profile",
+                    "source": {
+                        "kind": "running_browser",
+                        "browser": "chromium",
+                        "domains": ["example.com"]
+                    }
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "profile" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    let error = &opened["error"]["data"];
+    assert_eq!(
+        error["code"], "remote_debugging_disabled_by_policy",
+        "{opened}"
+    );
+    assert_eq!(error["policy_key"], "RemoteDebuggingAllowed");
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::session("run.new_session", json!({ "run_id": "profile" }))]
+#[case::saved_identity("identity.import", json!({ "name": "example" }))]
+fn installed_browser_import_refuses_the_default_profile_in_the_engine_environment(
+    #[case] method: &str,
+    #[case] mut params: Value,
+) {
+    let env = TestEnv::new();
+    let config = env.home().join("config");
+    let profile = config.join("chromium");
+    std::fs::create_dir_all(&profile).unwrap();
+    params["source"] = json!({
+        "kind": "installed_browser",
+        "browser": "chromium",
+        "domains": ["example.com"],
+    });
+
+    let [started, imported, finished] = browser_calls(
+        &env,
+        &config,
+        [
+            ("run.start", json!({ "run_id": "profile" })),
+            (method, params),
+            ("run.finish", json!({ "run_id": "profile" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    let error = &imported["error"]["data"];
+    assert_eq!(error["code"], "profile_directory_in_use", "{imported}");
+    assert_eq!(error["reason"], "default_user_data_directory");
+    assert_eq!(error["path"], json!(profile), "{imported}");
+    assert!(finished["result"].is_object(), "{finished}");
 }
 
 async fn profile_directory_reopen(params: Value, context: CallContext) -> Result<Value, CallError> {

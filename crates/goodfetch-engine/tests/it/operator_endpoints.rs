@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::otlp::{Collector, ExportFailure};
 use goodfetch_engine::settings::{Layers, Policy, Resolved, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
@@ -172,7 +173,7 @@ fn a_collector_on_loopback_is_refused_under_an_operator_policy_refusing_private_
     let exported = export(&collector, &url);
 
     let connections = target_connections(&proving_ground.observations().unwrap());
-    let Err(ExportFailure::Refused(refusal)) = exported else {
+    let Err(ExportFailure(WholeFailure::Refused(refusal))) = exported else {
         panic!("the collector is refused: {exported:?}");
     };
     assert_eq!(
@@ -192,7 +193,8 @@ fn a_collector_on_loopback_is_refused_under_an_operator_policy_refusing_private_
 /// An endpoint's reply is a body the engine itself reads, so
 /// `network.max_body_size` caps it as the endpoint's own limit does (ticket
 /// #644): a collector whose answer passes a one-byte limit fails as too
-/// long, and the same collector under the default limit answers.
+/// long with its status intact, and the same collector under the default
+/// limit answers.
 /// Covers: `setting:network.max_body_size`
 #[test]
 fn an_endpoints_reply_past_network_max_body_size_is_too_long() {
@@ -213,7 +215,11 @@ fn an_endpoints_reply_past_network_max_body_size_is_too_long() {
     let cut = export(&limited, &url);
     let whole = export(&unlimited, &url);
 
-    assert!(matches!(cut, Err(ExportFailure::TooLong)), "{cut:?}");
+    let failure = cut.unwrap_err();
+    let WholeFailure::TooLong { status } = failure.0 else {
+        panic!("the collector answer was too long: {failure:?}");
+    };
+    assert_eq!(status.as_u16(), 200);
     assert_eq!(whole.unwrap(), 200);
 }
 
@@ -259,10 +265,16 @@ fn run_case(proving_ground: &ProvingGround, case: &SsrfCase, refusing: bool) -> 
     let after = target_connections(&proving_ground.observations().unwrap());
     Outcome {
         refusal: match exported {
-            Err(ExportFailure::Refused(refused)) => Some(Refusal::EgressRefused {
+            Err(ExportFailure(WholeFailure::Refused(refused))) => Some(Refusal::EgressRefused {
                 rule: table_rule(refused.rule),
             }),
-            _ => None,
+            Ok(_)
+            | Err(ExportFailure(
+                WholeFailure::CertificateInvalid(_)
+                | WholeFailure::ClientCertificate(_)
+                | WholeFailure::Network
+                | WholeFailure::TooLong { .. },
+            )) => None,
         },
         connections: vec![target.ip(); after - before],
     }
@@ -413,7 +425,7 @@ fn an_endpoint_takes_no_certificate_exception(#[case] tls: Value) {
     let exported = export_to_catalog(&proving_ground, &tls);
 
     let hosts = requested_hosts(&proving_ground.observations().unwrap());
-    let Err(ExportFailure::CertificateInvalid(invalid)) = exported else {
+    let Err(ExportFailure(WholeFailure::CertificateInvalid(invalid))) = exported else {
         panic!("the endpoint's certificate is refused: {exported:?}");
     };
     assert_eq!(

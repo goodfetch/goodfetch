@@ -22,6 +22,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::Policy as EgressPolicy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
+use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::mask::Redaction;
 use goodfetch_engine::otlp::{Collector, ExportFailure};
 use goodfetch_engine::pinned_download::{Digest, Fetching};
@@ -441,7 +442,7 @@ fn the_collector_presents_the_client_certificate_listed_for_its_host_once_the_en
 
     assert_eq!(
         (
-            matches!(before_the_engine, Err(ExportFailure::Network)),
+            matches!(before_the_engine, Err(ExportFailure(WholeFailure::Network))),
             exported.is_ok(),
             fixture.requested(),
             fixture.keys_used()
@@ -470,7 +471,7 @@ fn the_collector_presents_no_certificate_listed_for_another_host() {
 
     assert_eq!(
         (
-            matches!(exported, Err(ExportFailure::Network)),
+            matches!(exported, Err(ExportFailure(WholeFailure::Network))),
             fixture.requested(),
             fixture.keys_used()
         ),

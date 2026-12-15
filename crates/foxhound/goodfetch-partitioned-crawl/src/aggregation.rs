@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 /// Aggregates Partition [`Lifecycle`]s according to ADR 0054.
 #[must_use]
-pub fn aggregate_lifecycle(lifecycles: impl IntoIterator<Item = Lifecycle>) -> Lifecycle {
+pub(crate) fn aggregate_lifecycle(lifecycles: impl IntoIterator<Item = Lifecycle>) -> Lifecycle {
     let mut any_running = false;
     let mut any_failed = false;
     let mut any_stopped = false;
@@ -48,7 +48,7 @@ pub fn aggregate_lifecycle(lifecycles: impl IntoIterator<Item = Lifecycle>) -> L
 /// Aggregates Partition [`Verdict`]s according to ADR 0054:
 /// `rejected` > `needs_review` / unknown > `verified`.
 #[must_use]
-pub fn aggregate_verdict<'a>(verdicts: impl IntoIterator<Item = &'a Verdict>) -> Verdict {
+pub(crate) fn aggregate_verdict<'a>(verdicts: impl IntoIterator<Item = &'a Verdict>) -> Verdict {
     let mut worst = Verdict::Verified;
     for verdict in verdicts {
         match (&worst, verdict) {
@@ -65,7 +65,7 @@ pub fn aggregate_verdict<'a>(verdicts: impl IntoIterator<Item = &'a Verdict>) ->
 /// Aggregates Partition [`Completeness`]es according to ADR 0054:
 /// `incomplete` > `unverified` > `complete`.
 #[must_use]
-pub fn aggregate_completeness(
+pub(crate) fn aggregate_completeness(
     completenesses: impl IntoIterator<Item = Completeness>,
 ) -> Completeness {
     let mut worst = Completeness::Complete;
@@ -84,7 +84,7 @@ pub fn aggregate_completeness(
 
 /// Sums [`RunUsage`] across every Partition (ADR 0054).
 #[must_use]
-pub fn sum_usage<'a>(usages: impl IntoIterator<Item = &'a RunUsage>) -> RunUsage {
+pub(crate) fn sum_usage<'a>(usages: impl IntoIterator<Item = &'a RunUsage>) -> RunUsage {
     let mut total = RunUsage::default();
     let mut proxy_by_kind: BTreeMap<String, u64> = BTreeMap::new();
     let mut proxy_price: BTreeMap<Option<String>, u64> = BTreeMap::new();
@@ -250,7 +250,7 @@ fn merge_allowances(dst: &mut Vec<ModelAllowance>, src: &[ModelAllowance]) {
 ///
 /// Panics if `reports` is empty.
 #[must_use]
-pub fn aggregate_reports(crawl_id: &RunId, reports: &[RunReport]) -> RunReport {
+pub(crate) fn aggregate_reports(crawl_id: &RunId, reports: &[RunReport]) -> RunReport {
     assert!(
         !reports.is_empty(),
         "invariant: a Partitioned crawl has at least one Partition report"
@@ -426,7 +426,11 @@ fn aggregate_crawl_kind_parts(reports: &[RunReport]) -> Map<String, Value> {
 /// running (used when `run.report` is called while one or more Partitions are
 /// live).
 #[must_use]
-pub fn running_placeholder(run_id: &RunId, started_at: SystemTime, usage: RunUsage) -> RunReport {
+pub(crate) fn running_placeholder(
+    run_id: &RunId,
+    started_at: SystemTime,
+    usage: RunUsage,
+) -> RunReport {
     RunReport {
         run_id: run_id.clone(),
         lifecycle: Lifecycle::Running,

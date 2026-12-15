@@ -14,16 +14,15 @@
 //! the key file's `token_uri`, and the metadata server at the host
 //! `GCE_METADATA_HOST` names, or its documented address. The metadata
 //! server, which a host off Google Cloud lacks, is `not_configured` when it
-//! gives no token within [`METADATA_WAIT`], or answers without
-//! `Metadata-Flavor: Google`. A token is fetched for each value read, as
-//! Azure Key Vault's is.
+//! gives no token by the [discovery deadline](Reach::metadata_token) or
+//! answers without `Metadata-Flavor: Google`. A token is fetched for each
+//! value read, as Azure Key Vault's is.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use data_encoding::BASE64URL_NOPAD;
-use goodfetch_engine::secret_endpoint::EndpointFailure;
 use goodfetch_engine::secrets::{ConfigProblem, PartyText, ProviderFailure};
 use hyper::Request;
 use hyper::body::Bytes;
@@ -35,7 +34,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 
 use crate::endpoint::{metadata_url, server_url, unreached, variable};
-use crate::identity::{METADATA_WAIT, Reach, access_token, not_configured, unrecognized};
+use crate::identity::{Reach, access_token, not_configured, unrecognized};
 
 /// The variable that holds an access token.
 const TOKEN_VARIABLE: &str = "GOOGLE_OAUTH_ACCESS_TOKEN";
@@ -309,18 +308,10 @@ async fn from_metadata(address: &str, reach: &Reach<'_>) -> Result<SecretString,
         .body(Bytes::new())
         .expect("invariant: a joined URL and constant headers make a request");
     let answer = reach
-        .promptly(reach.endpoint.send(request))
-        .await
-        .ok_or_else(|| {
-            absent(&format!(
-                "gave no token within {} s",
-                METADATA_WAIT.as_secs()
-            ))
-        })?
-        .map_err(|failure| match failure {
-            EndpointFailure::Network => absent("did not answer"),
-            failure => unreached(failure, METADATA_SERVER, &base, "GCE_METADATA_HOST"),
-        })?;
+        .metadata_token(request, absent, |failure| {
+            unreached(failure, METADATA_SERVER, &base, "GCE_METADATA_HOST")
+        })
+        .await?;
     let flavor = answer
         .headers()
         .get("metadata-flavor")

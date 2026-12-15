@@ -15,21 +15,20 @@
 //! The first source the environment names is the one taken, and its
 //! failure is the provider's, naming it. Each identity endpoint is an
 //! Operator-configured endpoint, reached through the provider's own
-//! [`SecretProviderEndpoint`], at the address the variable AWS documents
-//! for it gives (`AWS_ENDPOINT_URL_STS`,
+//! [`SecretProviderEndpoint`](goodfetch_engine::secret_endpoint::SecretProviderEndpoint),
+//! at the address the variable AWS documents for it gives (`AWS_ENDPOINT_URL_STS`,
 //! `AWS_EC2_METADATA_SERVICE_ENDPOINT`), or its documented default. Plain
 //! `http:` is taken for loopback and for the link-local addresses AWS
 //! serves an instance's or a task's identity at. The instance metadata
 //! service, which a host off EC2 lacks, is `not_configured` when it gives
-//! no token within [`METADATA_WAIT`] or no role. Temporary
-//! credentials are fetched for each value read, as Azure Key Vault's token
-//! is.
+//! no token by the [discovery deadline](Reach::metadata_token) or no role.
+//! Temporary credentials are fetched for each value read, as Azure Key
+//! Vault's token is.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use goodfetch_engine::secret_endpoint::EndpointFailure;
 use goodfetch_engine::secrets::{ConfigProblem, PartyText, ProviderFailure};
 use hyper::Request;
 use hyper::body::Bytes;
@@ -38,7 +37,7 @@ use quick_xml::events::Event;
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::endpoint::{metadata_url, server_url, unreached, variable};
-use crate::identity::{METADATA_WAIT, Reach, not_configured, unrecognized};
+use crate::identity::{Reach, metadata_failure, not_configured, unrecognized};
 use goodfetch_engine::aws_signing::Credentials;
 
 /// The container credentials endpoint's host, which
@@ -351,29 +350,19 @@ async fn instance_role(address: &str, reach: &Reach<'_>) -> Result<Credentials, 
             "{INSTANCE} at `{base}` {what}, so the host has no instance role to read. {NO_SOURCE}"
         ))
     };
-    let unreachable = |failure| match failure {
-        EndpointFailure::Network => absent("did not answer"),
-        failure => unreached(
+    let unreachable = |failure| {
+        unreached(
             failure,
             INSTANCE,
             &base,
             "AWS_EC2_METADATA_SERVICE_ENDPOINT",
-        ),
+        )
     };
     let asking = Request::put(at("latest/api/token").as_str())
         .header("x-aws-ec2-metadata-token-ttl-seconds", TOKEN_LIFETIME)
         .body(Bytes::new())
         .expect("invariant: a joined URL and constant headers make a request");
-    let answer = reach
-        .promptly(reach.endpoint.send(asking))
-        .await
-        .ok_or_else(|| {
-            absent(&format!(
-                "gave no token within {} s",
-                METADATA_WAIT.as_secs()
-            ))
-        })?
-        .map_err(unreachable)?;
+    let answer = reach.metadata_token(asking, absent, unreachable).await?;
     if answer.status().as_u16() != 200 {
         return Err(absent(&format!(
             "answered HTTP {} to its token request",
@@ -389,11 +378,12 @@ async fn instance_role(address: &str, reach: &Reach<'_>) -> Result<Credentials, 
             .body(Bytes::new())
             .expect("invariant: a joined URL and checked headers make a request")
     };
+    let read_failure = |failure| metadata_failure(failure, absent, unreachable);
     let roles = reach
         .endpoint
         .send(read("latest/meta-data/iam/security-credentials/"))
         .await
-        .map_err(unreachable)?;
+        .map_err(read_failure)?;
     let role = match roles.status().as_u16() {
         200 => std::str::from_utf8(roles.body())
             .ok()
@@ -411,7 +401,7 @@ async fn instance_role(address: &str, reach: &Reach<'_>) -> Result<Credentials, 
             "latest/meta-data/iam/security-credentials/{role}"
         )))
         .await
-        .map_err(unreachable)?;
+        .map_err(read_failure)?;
     match credentials.status().as_u16() {
         200 => temporary(credentials.body(), INSTANCE),
         status => Err(ProviderFailure::Refused {

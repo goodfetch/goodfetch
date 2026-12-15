@@ -15,6 +15,7 @@ use url::Url;
 use crate::channels::{BuildInputs, BuildOutcome, ProviderEndpoints, build_channel};
 use crate::dispatch::channel_entries;
 use crate::message::{EventId, Message};
+use crate::rate_limit::RateLimit;
 
 pub(crate) fn new_dispatcher(endpoints: ProviderEndpoints) -> Arc<dyn NotificationDispatcher> {
     Arc::new(Dispatcher { endpoints })
@@ -81,6 +82,7 @@ async fn deliver_to_channels(
         overrides: endpoints,
         plugin: None,
     };
+    let rate_limit = RateLimit::shared(context.notification_turns());
     let mut all_ok = true;
     for (name, entry) in channels {
         let Some(settings) = entry else {
@@ -98,10 +100,7 @@ async fn deliver_to_channels(
         }
         match build_channel(name, &settings, &inputs).await {
             BuildOutcome::Built(channel) => {
-                if !channel
-                    .send_once(&message, context.notification_rate_limit())
-                    .await
-                {
+                if !channel.send_once(&message, &rate_limit).await {
                     all_ok = false;
                 }
             }

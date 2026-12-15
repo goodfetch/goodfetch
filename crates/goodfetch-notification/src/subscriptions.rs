@@ -378,10 +378,10 @@ impl RunEndHandler for SubscriptionRunEndObserver {
             let clock = context.engine.clock();
             let endpoint =
                 NotificationEndpoint::of(&resolved, clock, context.engine.blocking_threads());
-            let rate_limit = context.engine.notification_rate_limit();
+            let rate_limit = RateLimit::shared(context.engine.notification_turns());
             let driver = Driver::new(
                 Ledger::new(context.state.clone()),
-                Arc::clone(rate_limit),
+                Arc::clone(&rate_limit),
                 clock,
             )
             .with_trace(context.trace.clone());
@@ -412,7 +412,7 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                             context.state,
                             Some(context.trace),
                             &endpoint,
-                            rate_limit,
+                            &rate_limit,
                             &clock,
                         )
                         .await

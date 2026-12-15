@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::mask::Masks;
+use goodfetch_engine::notification::NotificationTurns;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -68,7 +69,7 @@ use built_in::{BuiltInSink, Destination, OpenError};
 #[derive(Clone, Debug)]
 pub struct DeliveryHost {
     /// Each destination's Notification turns, independent of Record throughput.
-    pub notification_rate_limit: Arc<NotificationRateLimit>,
+    pub notification_turns: Arc<NotificationTurns>,
     /// The Daemon's task owner for backlog delivery after a Run ends.
     pub daemon: Option<Arc<TaskOwner>>,
     /// The HTTP listener's origin for thin webhook `fetch_url` values
@@ -154,7 +155,7 @@ impl Sinks {
         own_sinks: &BTreeSet<String>,
     ) -> Delivery {
         let DeliveryHost {
-            notification_rate_limit,
+            notification_turns,
             daemon,
             http_listener_origin,
             home_root,
@@ -176,6 +177,7 @@ impl Sinks {
             run.identity.owner().blocking_threads(),
         );
         let notification_channels = Arc::new(configured_channels(settings));
+        let notification_rate_limit = NotificationRateLimit::shared(notification_turns);
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
             identity: run.identity.clone(),

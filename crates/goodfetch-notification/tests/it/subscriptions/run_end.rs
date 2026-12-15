@@ -40,6 +40,7 @@ use goodfetch_engine::{
     CallContext, CallError, Composition, Contribution, Dependencies, Engine, Handler, Identity,
 };
 use goodfetch_notification::channels::ProviderEndpoints;
+use goodfetch_notification::rate_limit::RateLimit;
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
 };
@@ -784,10 +785,11 @@ fn run_end_spends_one_engine_turn_even_when_two_engines_share_a_composition() {
             let engine = context.engine();
             let clock = engine.clock();
             let until = clock.now() + Duration::from_millis(500);
+            let rate_limit = RateLimit::shared(engine.notification_turns());
             let mut turns = 0;
             for _ in 0..5 {
                 tokio::select! {
-                    () = engine.notification_rate_limit().wait_turn("sdk:custom_sdk") => turns += 1,
+                    () = rate_limit.wait_turn("sdk:custom_sdk") => turns += 1,
                     () = clock.sleep_until(until) => break,
                 }
             }
@@ -851,12 +853,10 @@ fn a_limit_threshold_waits_for_its_destinations_engine_turn() {
             let run_id = RunId::parse("threshold-run").unwrap();
             let run = context.runs().live(run_id).await.unwrap();
             let engine = context.engine();
+            let rate_limit = RateLimit::shared(engine.notification_turns());
             for _ in 0..BOOKED {
                 // A sender that leaves keeps the turn it took.
-                let _ = engine
-                    .notification_rate_limit()
-                    .wait_turn("127.0.0.1")
-                    .now_or_never();
+                let _ = rate_limit.wait_turn("127.0.0.1").now_or_never();
             }
             let asked = engine.clock().now();
             run.charging.charge("requests", 1).await.unwrap();

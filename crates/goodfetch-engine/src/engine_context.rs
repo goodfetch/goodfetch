@@ -72,7 +72,9 @@ use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 use crate::websub::WebSubRegistry;
 
-pub mod notification_rate_limit;
+mod notification_rate_limit;
+
+pub use notification_rate_limit::NotificationTurns;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
 /// 0102), the only caller until accounts arrive (area 12), and the
@@ -879,7 +881,7 @@ struct Held {
     peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     group_membership_hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
     notifier: Option<Arc<dyn NotificationDispatcher>>,
-    notification_rate_limit: OnceLock<Arc<notification_rate_limit::RateLimit>>,
+    notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
     daemon_dispatch: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
@@ -984,7 +986,7 @@ impl EngineContext {
                 peer_extensions,
                 group_membership_hooks,
                 notifier,
-                notification_rate_limit: OnceLock::new(),
+                notification_turns: OnceLock::new(),
                 secrets,
                 local_dispatcher: Mutex::owned(None, engine_owner.clone()),
                 daemon_dispatch: Mutex::owned(None, engine_owner.clone()),
@@ -1114,13 +1116,13 @@ impl EngineContext {
     /// dispatcher, Run-end observers and Sink alerts. Record delivery has its
     /// own limits.
     #[must_use]
-    pub fn notification_rate_limit(&self) -> &Arc<notification_rate_limit::RateLimit> {
-        self.held.notification_rate_limit.get_or_init(|| {
-            Arc::new(notification_rate_limit::RateLimit::owned(
+    pub fn notification_turns(&self) -> Arc<NotificationTurns> {
+        Arc::clone(self.held.notification_turns.get_or_init(|| {
+            Arc::new(NotificationTurns::owned(
                 self.clock(),
                 self.owner().state_owner(),
             ))
-        })
+        }))
     }
 
     /// Dispatches `notification` through the composition's

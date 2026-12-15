@@ -1604,19 +1604,58 @@ fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
 fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_library_descendants() {
     let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
-    let emit_popups = Arc::new(AtomicBool::new(false));
-    let hook_emit = Arc::clone(&emit_popups);
+    let emit_popups_for_lent: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let synthetic_popups: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook_emit = Arc::clone(&emit_popups_for_lent);
+    let hook_popups = Arc::clone(&synthetic_popups);
     let fake = start_lending_fake(CertifiedFakeCdp::new());
     let borrowed_fake = start_lending_fake_with_hook(
         CertifiedFakeCdp::new(),
         Box::new(move |cmd, fake| {
+            // Keep synthetic popup targets visible in Target.getTargets until
+            // teardown closes them so live-target reconciliation sees them.
+            if cmd.method == "Target.getTargets" && !hook_popups.lock().unwrap().is_empty() {
+                let raw = serde_json::to_string(&json!({
+                    "id": cmd.id,
+                    "method": cmd.method,
+                    "params": cmd.params,
+                }))
+                .unwrap();
+                let mut exchange = fake.handle_raw(&raw);
+                let extra = hook_popups.lock().unwrap().clone();
+                if let Some(infos) = exchange
+                    .messages
+                    .first_mut()
+                    .and_then(|m| m.get_mut("result"))
+                    .and_then(|r| r.get_mut("targetInfos"))
+                    .and_then(Value::as_array_mut)
+                {
+                    infos.extend(extra);
+                }
+                return CdpPipeAction::Respond {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                };
+            }
+            if cmd.method == "Target.closeTarget"
+                && let Some(tid) = cmd.params.get("targetId").and_then(Value::as_str)
+            {
+                hook_popups
+                    .lock()
+                    .unwrap()
+                    .retain(|info| info.get("targetId").and_then(Value::as_str) != Some(tid));
+            }
             // When the lent library sends `Target.createTarget` during the test,
             // forward it and also synthesize:
             //   1) a popup opened from the original lent tab (`openerId == lent_tid`),
             //   2) a descendant popup opened from the library-created tab (`openerId == created_tid`),
             //   3) a grandchild popup opened from that descendant (`openerId == created_popup_tid`),
             //   4) an unrelated popup opened from a sibling tab (`openerId == unrelated_tid`).
-            if cmd.method == "Target.createTarget" && hook_emit.swap(false, Ordering::AcqRel) {
+            if cmd.method == "Target.createTarget"
+                && let Some(lent_tid) = hook_emit.lock().unwrap().take()
+            {
                 let mut clean_params = cmd.params.clone();
                 if let Some(obj) = clean_params.as_object_mut()
                     && obj
@@ -1650,70 +1689,52 @@ fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_libra
                     .filter(|c| !c.is_empty())
                     .unwrap_or("DEFAULT-CONTEXT-1")
                     .to_owned();
-                let lent_tid = cmd
-                    .params
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .and_then(|u| u.strip_prefix("https://test.example/lent/"))
-                    .unwrap_or("")
-                    .to_owned();
                 let sibling_tid = "unrelated-sibling-target";
-                exchange.messages.push(json!({
-                    "method": "Target.targetCreated",
-                    "params": {
-                        "targetInfo": {
-                            "targetId": "popup-of-original-tab",
-                            "type": "page",
-                            "title": "",
-                            "url": "about:blank",
-                            "attached": false,
-                            "openerId": lent_tid,
-                            "browserContextId": ctx_id,
-                        }
-                    }
-                }));
-                exchange.messages.push(json!({
-                    "method": "Target.targetCreated",
-                    "params": {
-                        "targetInfo": {
-                            "targetId": "popup-of-library-tab",
-                            "type": "page",
-                            "title": "",
-                            "url": "about:blank",
-                            "attached": false,
-                            "openerId": created_tid,
-                            "browserContextId": ctx_id,
-                        }
-                    }
-                }));
-                exchange.messages.push(json!({
-                    "method": "Target.targetCreated",
-                    "params": {
-                        "targetInfo": {
-                            "targetId": "grandchild-of-library-tab",
-                            "type": "page",
-                            "title": "",
-                            "url": "about:blank",
-                            "attached": false,
-                            "openerId": "popup-of-library-tab",
-                            "browserContextId": ctx_id,
-                        }
-                    }
-                }));
-                exchange.messages.push(json!({
-                    "method": "Target.targetCreated",
-                    "params": {
-                        "targetInfo": {
-                            "targetId": "unrelated-popup",
-                            "type": "page",
-                            "title": "",
-                            "url": "about:blank",
-                            "attached": false,
-                            "openerId": sibling_tid,
-                            "browserContextId": ctx_id,
-                        }
-                    }
-                }));
+                let popups = vec![
+                    json!({
+                        "targetId": "popup-of-original-tab",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": false,
+                        "openerId": lent_tid,
+                        "browserContextId": ctx_id,
+                    }),
+                    json!({
+                        "targetId": "popup-of-library-tab",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": false,
+                        "openerId": created_tid,
+                        "browserContextId": ctx_id,
+                    }),
+                    json!({
+                        "targetId": "grandchild-of-library-tab",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": false,
+                        "openerId": "popup-of-library-tab",
+                        "browserContextId": ctx_id,
+                    }),
+                    json!({
+                        "targetId": "unrelated-popup",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": false,
+                        "openerId": sibling_tid,
+                        "browserContextId": ctx_id,
+                    }),
+                ];
+                *hook_popups.lock().unwrap() = popups.clone();
+                for info in popups {
+                    exchange.messages.push(json!({
+                        "method": "Target.targetCreated",
+                        "params": { "targetInfo": info },
+                    }));
+                }
                 return CdpPipeAction::Respond {
                     messages: exchange.messages,
                     close_transport: exchange.close_transport,
@@ -1828,13 +1849,13 @@ fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_libra
             .await;
 
             // Create a library tab and trigger the popup + descendant + grandchild + unrelated popup events.
-            emit_popups.store(true, Ordering::Release);
+            *emit_popups_for_lent.lock().unwrap() = Some(lent_tid.clone());
             let (created_resp, _) = ws_send_and_recv(
                 &mut ws,
                 3,
                 "Target.createTarget",
                 None,
-                json!({ "url": format!("https://test.example/lent/{lent_tid}") }),
+                json!({ "url": "about:blank" }),
             )
             .await;
             let created_tid = created_resp["result"]["targetId"]

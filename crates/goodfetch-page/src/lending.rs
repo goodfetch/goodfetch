@@ -920,6 +920,7 @@ where
         page_id,
         endpoint_id,
         CleanupState {
+            ctx_id: &ctx_id,
             lent_target_id: &lent_target_id,
             runtime_enabled: &runtime_enabled,
             client_sessions: &client_sessions,
@@ -939,32 +940,17 @@ where
 }
 
 struct CleanupState<'a> {
+    ctx_id: &'a str,
     lent_target_id: &'a str,
     runtime_enabled: &'a BTreeSet<String>,
     client_sessions: &'a BTreeMap<String, String>,
     created_targets: &'a BTreeSet<String>,
 }
 
-/// Builds a default value matching the type inside `sample` without naming
-/// `crate::page_value` (which `lending` intentionally does not import per
-/// `modules.toml`).
-fn empty_value_like<T: Default>(_: &Arc<T>) -> T {
-    T::default()
-}
-
-/// Clones `page.driver` with a private empty `PageValue` so engine-owned
-/// teardown still reaches the browser after an attempt's lease ends while
-/// keeping the borrower's handles bound to the lease check.
-fn unleased_cleanup_driver(page: &OpenPage) -> PageDriver {
-    let current = page.driver.value();
-    page.driver
-        .clone()
-        .with_value(empty_value_like(&current), page.clock)
-}
-
-/// Disables `Runtime`, detaches client CDP sessions, and closes only targets
-/// created as part of this loan using a private unleased driver so teardown
-/// still reaches the browser after an attempt's lease ends (ADR 0089; #913).
+/// Disables `Runtime`, detaches client CDP sessions, and closes only still-live
+/// targets created as part of this loan (including transitive `openerId`
+/// descendants) using unleased raw CDP commands so teardown still reaches the
+/// browser after an attempt's lease ends (ADR 0089; #913).
 async fn cleanup_lent_connection(
     page: &OpenPage,
     page_id: &PageId,
@@ -974,47 +960,57 @@ async fn cleanup_lent_connection(
     let cleanup_call = Call::Action {
         operation: "cdp_endpoint.close",
     };
-    // The Engine owns teardown cleanup even after the attempt's lease ends.
-    // Give only this cleanup a private empty PageValue so the borrower's own
-    // handles keep their lease check while Runtime.disable, detach, and
-    // Target.closeTarget still reach the browser.
-    let cleanup_driver = unleased_cleanup_driver(page);
+    let live_targets = page
+        .driver
+        .send_raw_cdp_unleased(
+            RawCdpTarget::Browser,
+            "Target.getTargets".to_owned(),
+            json!({}),
+            &cleanup_call,
+        )
+        .await
+        .ok();
+    let live_infos = live_targets
+        .as_ref()
+        .and_then(|answer| answer.get("targetInfos"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let live_ids: Option<BTreeSet<&str>> = live_infos.map(|infos| {
+        infos
+            .iter()
+            .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+            .collect()
+    });
 
-    for sid in state.runtime_enabled {
-        let res = cleanup_driver
-            .send_raw_cdp(
-                RawCdpTarget::Session(sid),
-                "Runtime.disable".to_owned(),
-                json!({}),
-                &cleanup_call,
-            )
-            .await;
-        if let Err(error) = res {
-            record_cleanup_failed(
-                page,
-                page_id,
-                endpoint_id,
-                CleanupFailure {
-                    method: "Runtime.disable",
-                    target_id: None,
-                    cdp_session_id: Some(sid),
-                    error: &error.to_string(),
-                },
-            )
-            .await;
+    disable_runtime_sessions(
+        page,
+        page_id,
+        endpoint_id,
+        &state,
+        live_ids.as_ref(),
+        &cleanup_call,
+    )
+    .await;
+
+    for (sid, tid) in state.client_sessions {
+        if live_ids
+            .as_ref()
+            .is_some_and(|live| !live.contains(tid.as_str()))
+        {
+            continue;
         }
-    }
-
-    for sid in state.client_sessions.keys() {
-        let res = cleanup_driver
-            .send_raw_cdp(
+        let res = page
+            .driver
+            .send_raw_cdp_unleased(
                 RawCdpTarget::Browser,
                 "Target.detachFromTarget".to_owned(),
                 json!({ "sessionId": sid }),
                 &cleanup_call,
             )
             .await;
-        if let Err(error) = res {
+        if let Err(error) = res
+            && target_is_still_live(page, tid, &cleanup_call).await
+        {
             record_cleanup_failed(
                 page,
                 page_id,
@@ -1031,35 +1027,110 @@ async fn cleanup_lent_connection(
     }
 
     close_created_targets(
-        &cleanup_driver,
         page,
         page_id,
         endpoint_id,
+        state.ctx_id,
         state.lent_target_id,
         state.created_targets,
+        live_infos,
         &cleanup_call,
     )
     .await;
 }
 
-/// Closes only targets created by the library (and popups opened from them);
-/// never closes the lent page itself, popups opened from it, or another
-/// owner's tabs.
-async fn close_created_targets(
-    cleanup_driver: &PageDriver,
+async fn disable_runtime_sessions(
     page: &OpenPage,
     page_id: &PageId,
     endpoint_id: &str,
-    lent_target_id: &str,
-    created_targets: &BTreeSet<String>,
+    state: &CleanupState<'_>,
+    live_ids: Option<&BTreeSet<&str>>,
     cleanup_call: &Call,
 ) {
-    for tid in created_targets {
-        if tid == lent_target_id {
+    for sid in state.runtime_enabled {
+        let target_id = state.client_sessions.get(sid).map(String::as_str);
+        if target_id.is_some_and(|tid| live_ids.is_some_and(|live| !live.contains(tid))) {
             continue;
         }
-        let error = match cleanup_driver
-            .send_raw_cdp(
+        let res = page
+            .driver
+            .send_raw_cdp_unleased(
+                RawCdpTarget::Session(sid),
+                "Runtime.disable".to_owned(),
+                json!({}),
+                cleanup_call,
+            )
+            .await;
+        if let Err(error) = res {
+            let still_live = match target_id {
+                Some(tid) => target_is_still_live(page, tid, cleanup_call).await,
+                None => true,
+            };
+            if still_live {
+                record_cleanup_failed(
+                    page,
+                    page_id,
+                    endpoint_id,
+                    CleanupFailure {
+                        method: "Runtime.disable",
+                        target_id: None,
+                        cdp_session_id: Some(sid),
+                        error: &error.to_string(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Returns `true` when `target_id` is still reported by `Target.getTargets`
+/// (or when `Target.getTargets` itself fails, failing closed so real teardown
+/// errors are never masked). Returns `false` only when `Target.getTargets`
+/// positively confirms `target_id` is already gone.
+async fn target_is_still_live(page: &OpenPage, target_id: &str, cleanup_call: &Call) -> bool {
+    let Ok(answer) = page
+        .driver
+        .send_raw_cdp_unleased(
+            RawCdpTarget::Browser,
+            "Target.getTargets".to_owned(),
+            json!({}),
+            cleanup_call,
+        )
+        .await
+    else {
+        return true;
+    };
+    let Some(infos) = answer.get("targetInfos").and_then(Value::as_array) else {
+        return true;
+    };
+    infos
+        .iter()
+        .any(|info| info.get("targetId").and_then(Value::as_str) == Some(target_id))
+}
+
+/// Closes only still-live targets created by the library (and popups opened
+/// from them); never closes the lent page itself, popups opened from it, or
+/// another owner's tabs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reconciles live targets and records cleanup provenance per target"
+)]
+async fn close_created_targets(
+    page: &OpenPage,
+    page_id: &PageId,
+    endpoint_id: &str,
+    ctx_id: &str,
+    lent_target_id: &str,
+    created_targets: &BTreeSet<String>,
+    live_infos: Option<&[Value]>,
+    cleanup_call: &Call,
+) {
+    let to_close = reconcile_targets_to_close(created_targets, lent_target_id, ctx_id, live_infos);
+    for tid in &to_close {
+        let error = match page
+            .driver
+            .send_raw_cdp_unleased(
                 RawCdpTarget::Browser,
                 "Target.closeTarget".to_owned(),
                 json!({ "targetId": tid }),
@@ -1075,7 +1146,9 @@ async fn close_created_targets(
             }),
             Err(error) => Some(error.to_string()),
         };
-        if let Some(error) = error {
+        if let Some(error) = error
+            && target_is_still_live(page, tid, cleanup_call).await
+        {
             record_cleanup_failed(
                 page,
                 page_id,
@@ -1100,6 +1173,108 @@ fn target_is_closable_page(info: &Value) -> bool {
 
 fn target_close_succeeded(result: &Value) -> bool {
     matches!(result.get("success"), None | Some(Value::Bool(true)))
+}
+
+fn same_target_context(info: &Value, ctx_id: &str) -> bool {
+    ctx_id.is_empty()
+        || info
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == ctx_id)
+}
+
+fn non_blank_create_target_url(params: &Value) -> Option<String> {
+    let url = params.get("url").and_then(Value::as_str)?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        None
+    } else {
+        Some(url.to_owned())
+    }
+}
+
+/// Records a target discovered from a browser-level `Target.targetCreated`,
+/// `Target.attachedToTarget`, or `Target.getTargets` info entry when its
+/// `openerId` is already visible in this loan. Returns `Some(target_id)` when
+/// the target newly entered `visible_targets`.
+///
+/// Popups opened from the original lent page become visible to the library and
+/// stay Pages of the Session after teardown; popups (and nested popups) opened
+/// from library-created tabs also enter `created_targets` so teardown closes
+/// them (ADR 0089).
+fn track_discovered_target(
+    info: &Value,
+    ctx_id: &str,
+    visible_targets: &mut BTreeSet<String>,
+    created_targets: &mut BTreeSet<String>,
+) -> Option<String> {
+    let tid = info.get("targetId").and_then(Value::as_str)?;
+    if !same_target_context(info, ctx_id) {
+        return None;
+    }
+    let opener = info.get("openerId").and_then(Value::as_str)?;
+    if !visible_targets.contains(opener) {
+        return None;
+    }
+    if created_targets.contains(opener) && target_is_closable_page(info) {
+        created_targets.insert(tid.to_owned());
+    }
+    visible_targets
+        .insert(tid.to_owned())
+        .then(|| tid.to_owned())
+}
+
+/// Transitively folds `infos` (from `Target.getTargets`) into `visible_targets`
+/// and `created_targets` so popup chains whose attach events arrived out of
+/// order or late are tracked.
+fn reconcile_target_descendants(
+    infos: &[Value],
+    ctx_id: &str,
+    visible_targets: &mut BTreeSet<String>,
+    created_targets: &mut BTreeSet<String>,
+) {
+    loop {
+        let mut changed = false;
+        for info in infos {
+            let prev_created = created_targets.len();
+            if track_discovered_target(info, ctx_id, visible_targets, created_targets).is_some()
+                || created_targets.len() != prev_created
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Computes the exact set of still-live library-created targets (and their
+/// transitive `openerId` descendants) to close during teardown:
+/// - When `live_infos` is `Some` (from `Target.getTargets`), adds any late
+///   still-live descendants opened from `created_targets` in `ctx_id`, then
+///   prunes targets that are already gone (e.g. `window.close()` or externally
+///   closed) so teardown does not emit spurious `lent_cleanup_failed` records.
+/// - When `live_infos` is `None` (`Target.getTargets` failed), falls back to
+///   `created_targets` minus `lent_target_id`.
+fn reconcile_targets_to_close(
+    created_targets: &BTreeSet<String>,
+    lent_target_id: &str,
+    ctx_id: &str,
+    live_infos: Option<&[Value]>,
+) -> BTreeSet<String> {
+    let mut targets = created_targets.clone();
+    targets.remove(lent_target_id);
+    if let Some(infos) = live_infos {
+        let mut visible = targets.clone();
+        reconcile_target_descendants(infos, ctx_id, &mut visible, &mut targets);
+        let live_ids: BTreeSet<&str> = infos
+            .iter()
+            .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+            .collect();
+        targets.retain(|tid| tid != lent_target_id && live_ids.contains(tid.as_str()));
+    }
+    targets
 }
 
 fn track_session_event(
@@ -1159,25 +1334,9 @@ fn track_browser_event_for_cleanup(
     runtime_enabled: &mut BTreeSet<String>,
 ) {
     match method {
-        "Target.targetCreated" => {
-            let Some(info) = params.get("targetInfo") else {
-                return;
-            };
-            let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
-                return;
-            };
-            let same_context = ctx_id.is_empty()
-                || info
-                    .get("browserContextId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c == ctx_id);
-            let opened_from_created = info
-                .get("openerId")
-                .and_then(Value::as_str)
-                .is_some_and(|opener| created_targets.contains(opener));
-            if same_context && opened_from_created && target_is_closable_page(info) {
-                visible_targets.insert(tid.to_owned());
-                created_targets.insert(tid.to_owned());
+        "Target.targetCreated" | "Target.attachedToTarget" => {
+            if let Some(info) = params.get("targetInfo") {
+                let _ = track_discovered_target(info, ctx_id, visible_targets, created_targets);
             }
         }
         "Target.targetDestroyed" => {
@@ -1261,6 +1420,12 @@ where
                 Ok(mut answer) => {
                     if let Some(infos) = answer.get_mut("targetInfos").and_then(Value::as_array_mut)
                     {
+                        reconcile_target_descendants(
+                            infos,
+                            state.ctx_id,
+                            state.visible_targets,
+                            state.created_targets,
+                        );
                         infos.retain(|info| {
                             info.get("targetId")
                                 .and_then(Value::as_str)
@@ -1327,16 +1492,27 @@ where
         }
         "Target.createTarget" => {
             let mut create_params = params;
-            if !state.ctx_id.is_empty()
-                && let Some(obj) = create_params.as_object_mut()
-            {
-                obj.insert(
-                    "browserContextId".to_owned(),
-                    Value::String(state.ctx_id.to_owned()),
-                );
+            let requested_url = (!driver.is_local_cdp())
+                .then(|| non_blank_create_target_url(&create_params))
+                .flatten();
+            if let Some(obj) = create_params.as_object_mut() {
+                if !state.ctx_id.is_empty() {
+                    obj.insert(
+                        "browserContextId".to_owned(),
+                        Value::String(state.ctx_id.to_owned()),
+                    );
+                }
+                if requested_url.is_some() {
+                    obj.insert("url".to_owned(), Value::String("about:blank".to_owned()));
+                }
             }
             match driver
-                .create_lent_target(state.lent_targets, create_params, &call)
+                .create_lent_target(
+                    state.lent_targets,
+                    create_params,
+                    requested_url.as_deref(),
+                    &call,
+                )
                 .await
             {
                 Ok(answer) => {
@@ -1533,6 +1709,12 @@ where
                     .await
                 && let Some(infos) = answer.get("targetInfos").and_then(Value::as_array)
             {
+                reconcile_target_descendants(
+                    infos,
+                    state.ctx_id,
+                    state.visible_targets,
+                    state.created_targets,
+                );
                 for info in infos {
                     if info
                         .get("targetId")
@@ -1765,34 +1947,24 @@ where
     S: futures_util::Sink<Message> + Unpin,
 {
     match method {
-        "Target.targetCreated" => {
+        "Target.targetCreated" | "Target.attachedToTarget" => {
             let Some(info) = params.get("targetInfo") else {
                 return Ok(());
             };
             let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
                 return Ok(());
             };
-            let same_context = ctx_id.is_empty()
-                || info
-                    .get("browserContextId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c == ctx_id);
-            let opened_from_visible = info
-                .get("openerId")
-                .and_then(Value::as_str)
-                .is_some_and(|opener| visible_targets.contains(opener));
-            let opened_from_created = info
-                .get("openerId")
-                .and_then(Value::as_str)
-                .is_some_and(|opener| created_targets.contains(opener));
-
-            if same_context && opened_from_visible && !visible_targets.contains(tid) {
-                visible_targets.insert(tid.to_owned());
-                if opened_from_created && target_is_closable_page(info) {
-                    created_targets.insert(tid.to_owned());
-                }
+            if track_discovered_target(info, ctx_id, visible_targets, created_targets).is_some() {
                 if discover_targets {
-                    send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
+                    // Browser-level `Target.attachedToTarget` carries the
+                    // engine's own internal `sessionId`, so synthesize
+                    // `Target.targetCreated` for the library rather than
+                    // leaking the engine session.
+                    let evt = json!({
+                        "method": "Target.targetCreated",
+                        "params": { "targetInfo": info },
+                    });
+                    send_ws_json(ws_tx, &evt).await?;
                 }
                 if auto_attach_browser {
                     attach_visible_target(
@@ -1806,7 +1978,10 @@ where
                     )
                     .await?;
                 }
-            } else if visible_targets.contains(tid) && discover_targets {
+            } else if method == "Target.targetCreated"
+                && visible_targets.contains(tid)
+                && discover_targets
+            {
                 send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
             }
         }
@@ -2011,3 +2186,137 @@ async fn record_refused(page: &OpenPage, page_id: &PageId, method: &str, reason:
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    fn target_info(tid: &str, opener: Option<&str>, ctx: &str) -> Value {
+        let mut obj = Map::new();
+        obj.insert("targetId".to_owned(), json!(tid));
+        obj.insert("type".to_owned(), json!("page"));
+        obj.insert("browserContextId".to_owned(), json!(ctx));
+        if let Some(opener) = opener {
+            obj.insert("openerId".to_owned(), json!(opener));
+        }
+        Value::Object(obj)
+    }
+
+    #[test]
+    fn browser_attached_to_target_tracks_popup_chains_without_marking_lent_popup_created() {
+        let mut visible = BTreeSet::from(["lent-1".to_owned(), "loan-child".to_owned()]);
+        let mut created = BTreeSet::from(["loan-child".to_owned()]);
+        let mut sessions = BTreeMap::new();
+        let mut runtime = BTreeSet::new();
+
+        // Popup opened directly from lent page: visible, NOT created (survives teardown).
+        track_browser_event_for_cleanup(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "engine-sid-1",
+                "targetInfo": target_info("lent-popup", Some("lent-1"), "ctx-1"),
+            }),
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut sessions,
+            &mut runtime,
+        );
+        // Popup + nested grandchild opened from loan_child: visible AND created.
+        track_browser_event_for_cleanup(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "engine-sid-2",
+                "targetInfo": target_info("child-popup", Some("loan-child"), "ctx-1"),
+            }),
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut sessions,
+            &mut runtime,
+        );
+        track_browser_event_for_cleanup(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "engine-sid-3",
+                "targetInfo": target_info("grandchild-popup", Some("child-popup"), "ctx-1"),
+            }),
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut sessions,
+            &mut runtime,
+        );
+        // Unrelated owner tab in the same default context: ignored.
+        track_browser_event_for_cleanup(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "engine-sid-4",
+                "targetInfo": target_info("other-owner-popup", Some("other-tab"), "ctx-1"),
+            }),
+            "ctx-1",
+            &mut visible,
+            &mut created,
+            &mut sessions,
+            &mut runtime,
+        );
+
+        assert!(visible.contains("lent-popup"));
+        assert!(!created.contains("lent-popup"));
+        assert!(visible.contains("child-popup"));
+        assert!(created.contains("child-popup"));
+        assert!(visible.contains("grandchild-popup"));
+        assert!(created.contains("grandchild-popup"));
+        assert!(!visible.contains("other-owner-popup"));
+        assert!(!created.contains("other-owner-popup"));
+    }
+
+    #[test]
+    fn reconcile_targets_to_close_discovers_late_descendants_and_prunes_closed_tabs() {
+        let created = BTreeSet::from(["loan-child".to_owned(), "self-closed".to_owned()]);
+        // Out-of-order targetInfos: grandchild appears before child; self-closed is absent;
+        // lent-popup and other-owner must never be closed.
+        let live_infos = vec![
+            target_info("lent-1", None, "ctx-1"),
+            target_info("lent-popup", Some("lent-1"), "ctx-1"),
+            target_info("grandchild-popup", Some("child-popup"), "ctx-1"),
+            target_info("child-popup", Some("loan-child"), "ctx-1"),
+            target_info("orphan-of-self-closed", Some("self-closed"), "ctx-1"),
+            target_info("loan-child", None, "ctx-1"),
+            target_info("other-owner", None, "ctx-1"),
+        ];
+
+        let to_close = reconcile_targets_to_close(&created, "lent-1", "ctx-1", Some(&live_infos));
+        assert_eq!(
+            to_close,
+            BTreeSet::from([
+                "loan-child".to_owned(),
+                "child-popup".to_owned(),
+                "grandchild-popup".to_owned(),
+                "orphan-of-self-closed".to_owned(),
+            ])
+        );
+
+        // When Target.getTargets fails (None), fall back to tracked created_targets minus lent_target_id.
+        let fallback = reconcile_targets_to_close(&created, "lent-1", "ctx-1", None);
+        assert_eq!(fallback, created);
+    }
+
+    #[test]
+    fn non_blank_create_target_url_detects_non_blank_urls_only() {
+        assert_eq!(non_blank_create_target_url(&json!({})), None);
+        assert_eq!(non_blank_create_target_url(&json!({ "url": "" })), None);
+        assert_eq!(
+            non_blank_create_target_url(&json!({ "url": "about:blank" })),
+            None
+        );
+        assert_eq!(
+            non_blank_create_target_url(&json!({ "url": " ABOUT:BLANK " })),
+            None
+        );
+        assert_eq!(
+            non_blank_create_target_url(&json!({ "url": "http://1.access-policy.test/catalog/8" })),
+            Some("http://1.access-policy.test/catalog/8".to_owned())
+        );
+    }
+}

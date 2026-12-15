@@ -316,6 +316,7 @@ async fn validate_endpoint(
 pub(crate) async fn connect(
     (run, on): (&BrowserRun, &RunIdentity),
     cdp_url: &CdpUrl,
+    stopping: CancellationToken,
 ) -> Result<ConnectedBorrowed, ConnectError> {
     let original_address = cdp_url.address();
     let settings = run.identity.settings().map(RunSettings::resolved);
@@ -395,7 +396,7 @@ pub(crate) async fn connect(
     )
     .await?;
 
-    let connection = connect_ws((run, on), &original_address, socket)
+    let connection = connect_ws((run, on), &original_address, socket, stopping)
         .await
         .map_err(ConnectError::Other)?;
     Ok(ConnectedBorrowed {
@@ -1418,9 +1419,10 @@ pub(crate) fn bridge_local_ws(
 pub(crate) async fn connect_local(
     (run, on): (&BrowserRun, &RunIdentity),
     ws_url: &str,
+    stopping: CancellationToken,
 ) -> Result<Connection, CallError> {
     let socket = open_local_ws(ws_url).await?;
-    connect_ws((run, on), ws_url, socket).await
+    connect_ws((run, on), ws_url, socket, stopping).await
 }
 
 fn local_unreachable(address: &str, why: &str) -> CallError {
@@ -1440,6 +1442,7 @@ async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     (run, on): (&BrowserRun, &RunIdentity),
     address: &str,
     socket: WebSocketStream<S>,
+    stopping: CancellationToken,
 ) -> Result<Connection, CallError> {
     let log = super::command_log::command_log(run)
         .await
@@ -1468,7 +1471,7 @@ async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let ended = driver.run().await;
         tracing::debug!(?ended, "a WebSocket CDP browser connection ended");
     });
-    on.spawn(bridge(socket, bridge_end, on.owner().child_token()));
+    on.spawn(bridge(socket, bridge_end, stopping));
     Ok(connection)
 }
 

@@ -58,6 +58,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use goodfetch_cdp::generated::{
     browser, emulation as cdp_emulation, fetch, network, page, runtime, storage, target,
 };
@@ -93,8 +94,8 @@ pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
 pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
 use self::page_reader::{ClosedShadowKey, PageReader};
 use self::permit_waits::PermitWaits;
-use self::popups::AttachDisposition;
-pub(crate) use self::popups::LentTargetsGuard;
+use self::popups::{AttachDisposition, SessionKey};
+pub(crate) type LentTargetsGuard = self::popups::LentTargetsGuard<OnPopup>;
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
@@ -118,6 +119,13 @@ use identity::{Emulated, Identity};
 pub(crate) struct BrowserId(u64);
 
 static NEXT_BROWSER_ID: StaticAtomicU64 = StaticAtomicU64::new(1);
+static NEXT_SESSION_KEY: StaticAtomicU64 = StaticAtomicU64::new(1);
+
+impl SessionKey {
+    fn next() -> Self {
+        Self(NEXT_SESSION_KEY.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 impl BrowserId {
     fn next() -> Self {
@@ -658,6 +666,7 @@ impl PageDriver {
             SessionEgress::default(),
             "context".to_owned(),
             replay::FRAME.to_owned(),
+            SessionKey(0),
         )
     }
 }
@@ -1026,6 +1035,28 @@ impl Browser {
             Err(failure) => Err(failure),
         };
         match result {
+            Ok(returned) => Ok(returned),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
+    }
+
+    /// Sends a raw CDP command `method` with `params` on `session` without
+    /// checking the page's in-memory lease, for engine-owned teardown cleanup
+    /// after an attempt's lease ends (ADR 0089).
+    async fn send_raw_unleased(
+        &self,
+        session: Option<&TargetSession>,
+        method: String,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<serde_json::Value, CallError> {
+        let limit = self.deadlines.command_limit(call);
+        self.counted();
+        match self
+            .connection
+            .send_raw(Cow::Owned(method), session, params, limit)
+            .await
+        {
             Ok(returned) => Ok(returned),
             Err(failure) => Err(self.failed(call, &failure).await),
         }
@@ -1499,9 +1530,9 @@ impl Browser {
     /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
     async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
         let session = TargetSession(attached.session_id);
-        let waiting = attached.waiting_for_debugger;
+        let mut waiting = attached.waiting_for_debugger;
         let info = attached.target_info;
-        let (opener, handler, context, is_lent_created) = match self
+        let (opener, handler, context, adopted) = match self
             .state
             .popups
             .resolve_attach(&info, &session, waiting)
@@ -1514,43 +1545,81 @@ impl Browser {
             }
             AttachDisposition::Popup {
                 opener,
-                handler,
+                handlers,
                 context,
-            } => (opener, handler, context, false),
+            } => {
+                let mut matched = None;
+                for candidate in handlers {
+                    if candidate.holds(opener.clone()).await {
+                        matched = Some(candidate);
+                        break;
+                    }
+                }
+                let Some(handler) = matched else {
+                    self.let_go_target(&session, waiting).await;
+                    return;
+                };
+                (opener, handler, context, None)
+            }
             AttachDisposition::LentTab {
                 opener,
                 handler,
                 context,
-            } => (opener, handler, context, true),
+                adopted,
+            } => (opener, handler, context, Some(adopted)),
         };
-        if !is_lent_created && !handler.holds(opener.clone()).await {
-            self.let_go_target(&session, waiting).await;
-            return;
-        }
         let target = info.target_id.clone();
         let emulation = if self.launched {
             self.state.emulations.of(&context)
         } else {
             SessionEmulation::borrowed()
         };
-        let taken = match self.prepare_page(&session, &emulation).await {
-            Ok(()) => {
+        // On Chromium, `<a target="_blank">` (implicit `noopener`) and
+        // `window.open(..., "noopener")` attach in a fresh browsing context
+        // group with `waitingForDebugger: true` and `canAccessOpener: false`
+        // before the renderer agent is active, so renderer-bound commands in
+        // `prepare_page` deadlock until `Runtime.runIfWaitingForDebugger`
+        // unpauses the navigation throttle. Enable browser-process `Fetch`
+        // first so the initial navigation pauses before any byte leaves,
+        // unpause, abort and capture its URL so the renderer activates, run
+        // `prepare_page` + `take_in`, and replay `Page.navigate` under the
+        // adopted interception (ADR 0089 D3).
+        let prepared = if adopted.is_none() && waiting && !info.can_access_opener {
+            let res = self.prepare_noopener_popup(&session, &emulation).await;
+            waiting = false;
+            res
+        } else {
+            self.prepare_page(&session, &emulation).await.map(|()| None)
+        };
+        let (taken, deferred_navigation) = match prepared {
+            Ok(deferred) => {
                 let attached_target =
                     AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
-                if is_lent_created {
+                let ok = if adopted.is_some() {
                     handler.take_in_lent(attached_target, opener).await
                 } else {
                     handler.take_in(attached_target, opener).await
-                }
+                };
+                (ok, deferred)
             }
             Err(error) => {
                 tracing::debug!(%error, "a popup went before it was prepared");
-                false
+                (false, None)
             }
         };
         if taken {
             self.resume_target(&session, waiting).await;
+            if let Some(adopted) = adopted {
+                let _ = adopted.send(Some(session.clone()));
+            }
+            if let Some((url, referrer)) = deferred_navigation {
+                self.replay_deferred_navigation(&session, url, referrer)
+                    .await;
+            }
             return;
+        }
+        if let Some(adopted) = adopted {
+            let _ = adopted.send(None);
         }
         tracing::warn!(
             "a popup of a Session's page was not taken in, so it is closed before it runs"
@@ -1561,6 +1630,139 @@ impl Browser {
         {
             tracing::debug!(%failure, "a popup not taken in went before it was closed");
         }
+    }
+
+    async fn replay_deferred_navigation(
+        &self,
+        session: &TargetSession,
+        url: String,
+        referrer: Option<String>,
+    ) {
+        if let Err(failure) = self
+            .try_send(
+                Some(session),
+                &page::NavigateParams {
+                    url,
+                    referrer,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
+            )
+            .await
+        {
+            tracing::debug!(%failure, "a noopener popup went before its navigation replayed");
+        }
+    }
+
+    /// Prepares a `noopener` popup (`waitingForDebugger: true`,
+    /// `canAccessOpener: false`) without deadlocking Chromium's renderer-less
+    /// initial throttle: enables browser-process `Fetch` before unpausing,
+    /// aborts and captures the initial document navigation so the renderer
+    /// activates and `prepare_page` completes, and returns `(url, referrer)`
+    /// for replay once the Session's real `Fetch`/`NavigationGate` is installed.
+    async fn prepare_noopener_popup(
+        &self,
+        session: &TargetSession,
+        emulation: &SessionEmulation,
+    ) -> Result<Option<(String, Option<String>)>, CallError> {
+        let opening = self.opening();
+        let mut events = self.connection.subscribe(Some(session));
+        let fetch_params = fetch::EnableParams {
+            patterns: Some(vec![fetch::RequestPattern {
+                url_pattern: Some("*".to_owned()),
+                resource_type: None,
+                request_stage: Some(fetch::RequestStage::Request),
+            }]),
+            handle_auth_requests: None,
+        };
+        self.send_browser_setup(Some(session), &fetch_params, &opening)
+            .await?;
+        let mut deferred: Option<(String, Option<String>)> = None;
+        self.run_aborting_pre_adopt_fetch(
+            session,
+            &mut events,
+            &mut deferred,
+            self.send(
+                Some(session),
+                &runtime::RunIfWaitingForDebuggerParams {},
+                &opening,
+            ),
+        )
+        .await?;
+        let prepared = self
+            .run_aborting_pre_adopt_fetch(
+                session,
+                &mut events,
+                &mut deferred,
+                self.prepare_page(session, emulation),
+            )
+            .await;
+        while let Some(Some(event)) = events.next().now_or_never() {
+            self.abort_pre_adopt_fetch(session, &event, &mut deferred)
+                .await;
+        }
+        if prepared.is_ok() {
+            let _ = self.try_send(Some(session), &fetch::DisableParams {}).await;
+        }
+        prepared.map(|()| deferred)
+    }
+
+    /// Drives `future` while aborting any `Fetch.requestPaused` emitted on
+    /// `session`, so neither `Runtime.runIfWaitingForDebugger` nor
+    /// `prepare_page` can deadlock waiting on an unserviced initial navigation.
+    async fn run_aborting_pre_adopt_fetch<T>(
+        &self,
+        session: &TargetSession,
+        events: &mut Subscription,
+        deferred: &mut Option<(String, Option<String>)>,
+        future: impl Future<Output = T>,
+    ) -> T {
+        let mut future = std::pin::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                event = events.next() => {
+                    let Some(event) = event else {
+                        return future.await;
+                    };
+                    self.abort_pre_adopt_fetch(session, &event, deferred).await;
+                }
+                result = &mut future => return result,
+            }
+        }
+    }
+
+    /// Aborts any `Fetch.requestPaused` emitted on a `noopener` popup before
+    /// Session adoption, recording the first main-frame document `(url, referrer)`.
+    async fn abort_pre_adopt_fetch(
+        &self,
+        session: &TargetSession,
+        event: &RawEvent,
+        deferred: &mut Option<(String, Option<String>)>,
+    ) {
+        let Some(paused) = event.read::<fetch::RequestPausedEvent>() else {
+            return;
+        };
+        if deferred.is_none() && paused.resource_type == network::ResourceType::Document {
+            let referrer = paused
+                .request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("referer"))
+                .and_then(|(_, val)| val.as_str())
+                .map(str::to_owned);
+            *deferred = Some((paused.request.url, referrer));
+        }
+        let _ = self
+            .try_send(
+                Some(session),
+                &fetch::FailRequestParams {
+                    request_id: paused.request_id,
+                    error_reason: network::ErrorReason::Aborted,
+                },
+            )
+            .await;
     }
 
     /// Handles a newly attached service or shared worker: hands a site's
@@ -2019,6 +2221,12 @@ pub(crate) struct BorrowedBrowser {
     /// the engine's connection, the readers of the browser's own events and
     /// every task started for the browser, so its stop ends them all.
     owner: TaskOwner,
+    /// Cancelled when [`BorrowedBrowser::stop`],
+    /// [`BorrowedBrowser::release_provider_permit`], or [`Drop`] closes this
+    /// browser's WebSocket connection, after `Sessions::leave_with` finishes
+    /// lent-page teardown and detached closes (matching
+    /// [`LocalBrowser::close_browser`], #2181).
+    close_browser: CancellationToken,
     /// The browser's own state, which its owner holds.
     state: Arc<BrowserState>,
     /// Closed and empty: the engine sees no exit of a browser it did not
@@ -2038,25 +2246,34 @@ pub(crate) struct BorrowedBrowser {
 
 impl BorrowedBrowser {
     pub(crate) fn new(run: Arc<BrowserRun>, source: BorrowedSource) -> Self {
-        // Keep the borrowed browser connection's owner outside
-        // `run.identity.owner()`'s cancellation tree (still `OwnerKind::Run`
-        // under the engine's owner), matching `LocalBrowser::close_browser`
-        // (#2181): when the Run stops, `Sessions::leave_with` stops every
-        // Session owner first (waiting for lent-page teardown and
-        // `Target.closeTarget`) before `pool.stop()` calls
-        // `BorrowedBrowser::stop()` to close the CDP WebSocket.
-        let browser_owner = || run.engine.task_starter().child_for(tasks::OwnerKind::Run);
-        let (owner, source) = match source {
-            BorrowedSource::CdpUrl(cdp_url) => (browser_owner(), BorrowedOrigin::CdpUrl(cdp_url)),
-            BorrowedSource::RunningBrowser(cdp_url) => {
-                (browser_owner(), BorrowedOrigin::RunningBrowser(cdp_url))
-            }
+        let (owner, close_browser, source) = match source {
+            BorrowedSource::CdpUrl(cdp_url) => (
+                run.identity.owner().child(),
+                CancellationToken::new(),
+                BorrowedOrigin::CdpUrl(cdp_url),
+            ),
+            BorrowedSource::RunningBrowser(cdp_url) => (
+                run.identity.owner().child(),
+                CancellationToken::new(),
+                BorrowedOrigin::RunningBrowser(cdp_url),
+            ),
             BorrowedSource::Relayed {
                 owner,
                 connection,
                 label,
-            } => (owner, BorrowedOrigin::Relayed { connection, label }),
-            BorrowedSource::Local(ws_url) => (browser_owner(), BorrowedOrigin::Local(ws_url)),
+            } => {
+                let close_browser = owner.child_token();
+                (
+                    owner,
+                    close_browser,
+                    BorrowedOrigin::Relayed { connection, label },
+                )
+            }
+            BorrowedSource::Local(ws_url) => (
+                run.identity.owner().child(),
+                CancellationToken::new(),
+                BorrowedOrigin::Local(ws_url),
+            ),
         };
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         let provider_permit = SyncMutex::owned(None, owner.state_owner());
@@ -2064,6 +2281,7 @@ impl BorrowedBrowser {
             run,
             source,
             owner,
+            close_browser,
             state,
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
@@ -2157,6 +2375,7 @@ impl BorrowedBrowser {
             permit.release().await;
         }
         if matches!(self.source, BorrowedOrigin::CdpUrl(_)) {
+            self.close_browser.cancel();
             self.owner.stop().await;
         }
     }
@@ -2166,6 +2385,7 @@ impl BorrowedBrowser {
         if let Some(permit) = permit {
             permit.release().await;
         }
+        self.close_browser.cancel();
         self.owner.stop().await;
     }
 
@@ -2177,13 +2397,13 @@ impl BorrowedBrowser {
 
     /// Whether this Borrowed browser's connection has been stopped.
     pub(crate) fn is_stopped(&self) -> bool {
-        self.owner.child_token().is_cancelled()
+        self.close_browser.is_cancelled() || self.owner.child_token().is_cancelled()
     }
 }
 
 impl Drop for BorrowedBrowser {
     fn drop(&mut self) {
-        self.owner.cancel();
+        self.close_browser.cancel();
     }
 }
 
@@ -2230,6 +2450,7 @@ impl BorrowedBrowser {
         }
         drop(browser);
         if !matches!(self.source, BorrowedOrigin::Relayed { .. }) {
+            self.close_browser.cancel();
             self.owner.stop().await;
         }
     }
@@ -2246,7 +2467,7 @@ impl BorrowedBrowser {
             identity: None,
             product: None,
             process: None,
-            closing: self.owner.child_token(),
+            closing: self.close_browser.child_token(),
             launched: false,
             ownership,
             default_context: self.is_borrowed(),
@@ -2311,79 +2532,15 @@ impl BorrowedBrowser {
         CallError,
     > {
         match &self.source {
-            BorrowedOrigin::CdpUrl(cdp_url) => {
-                let settings = self
-                    .run
-                    .identity
-                    .settings()
-                    .map(goodfetch_engine::settings::RunSettings::resolved);
-                let mut permit = if !cdp_url.is_browser_instance()
-                    && let Some(limits) = ProviderLimits::open(
-                        &self.run,
-                        settings,
-                        &cdp_url.url,
-                        &cdp_url.headers,
-                        self.run.identity.owner().child_token(),
-                    )
-                    .await
-                {
-                    match limits.take().await {
-                        PermitOutcome::Granted(permit) => Some(permit),
-                        PermitOutcome::Unlimited => None,
-                        PermitOutcome::Cancelled => {
-                            return Err(borrowed::unreachable(
-                                &cdp_url.address(),
-                                cdp_url.origin.layer,
-                                goodfetch_protocol::page::cdp_url::CdpUrlConnectFailure::ConnectionReset,
-                                "cancelled while waiting for a browser provider Permit",
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let connected = match borrowed::connect((&self.run, tasks), cdp_url).await {
-                    Ok(connected) => connected,
-                    Err(ConnectError::TooManyRequests(err)) => {
-                        if let Some(held) = permit.take() {
-                            held.refused().await;
-                        }
-                        return Err(err);
-                    }
-                    Err(ConnectError::Other(err)) => {
-                        if let Some(held) = permit.take() {
-                            held.abandoned().await;
-                        }
-                        return Err(err);
-                    }
-                };
-                if connected.ws_path.starts_with("/devtools/browser/") {
-                    let _ = self.reached_instance_key.set(format!(
-                        "cdp_url:{}",
-                        connected.ws_address.trim_end_matches('/')
-                    ));
-                    if let Some(held) = permit.take() {
-                        held.abandoned().await;
-                    }
-                }
-                let conn = connected.connection.clone();
-                let ownership = if cdp_url.exclusive {
-                    BrowserOwnership::Exclusive
-                } else {
-                    BrowserOwnership::Shared
-                };
-                Ok((
-                    conn,
-                    cdp_url.address(),
-                    ownership,
-                    permit,
-                    Some((cdp_url, connected)),
-                ))
-            }
+            BorrowedOrigin::CdpUrl(cdp_url) => self.open_cdp_url_origin(cdp_url, tasks).await,
             BorrowedOrigin::RunningBrowser(cdp_url) => {
-                let connected = borrowed::connect((&self.run, tasks), cdp_url)
-                    .await
-                    .map_err(ConnectError::into_error)?;
+                let connected = borrowed::connect(
+                    (&self.run, tasks),
+                    cdp_url,
+                    self.close_browser.child_token(),
+                )
+                .await
+                .map_err(ConnectError::into_error)?;
                 let conn = connected.connection.clone();
                 Ok((
                     conn,
@@ -2401,13 +2558,107 @@ impl BorrowedBrowser {
                 None,
             )),
             BorrowedOrigin::Local(ws_url) => Ok((
-                borrowed::connect_local((&self.run, tasks), ws_url).await?,
+                borrowed::connect_local(
+                    (&self.run, tasks),
+                    ws_url,
+                    self.close_browser.child_token(),
+                )
+                .await?,
                 ws_url.clone(),
                 BrowserOwnership::Exclusive,
                 None,
                 None,
             )),
         }
+    }
+
+    async fn open_cdp_url_origin<'a>(
+        &'a self,
+        cdp_url: &'a CdpUrl,
+        tasks: &RunIdentity,
+    ) -> Result<
+        (
+            Connection,
+            String,
+            BrowserOwnership,
+            Option<ProviderPermit>,
+            Option<(&'a CdpUrl, ConnectedBorrowed)>,
+        ),
+        CallError,
+    > {
+        let settings = self
+            .run
+            .identity
+            .settings()
+            .map(goodfetch_engine::settings::RunSettings::resolved);
+        let mut permit = if !cdp_url.is_browser_instance()
+            && let Some(limits) = ProviderLimits::open(
+                &self.run,
+                settings,
+                &cdp_url.url,
+                &cdp_url.headers,
+                self.owner.child_token(),
+            )
+            .await
+        {
+            match limits.take().await {
+                PermitOutcome::Granted(permit) => Some(permit),
+                PermitOutcome::Unlimited => None,
+                PermitOutcome::Cancelled => {
+                    return Err(borrowed::unreachable(
+                        &cdp_url.address(),
+                        cdp_url.origin.layer,
+                        goodfetch_protocol::page::cdp_url::CdpUrlConnectFailure::ConnectionReset,
+                        "cancelled while waiting for a browser provider Permit",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let connected = match borrowed::connect(
+            (&self.run, tasks),
+            cdp_url,
+            self.close_browser.child_token(),
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(ConnectError::TooManyRequests(err)) => {
+                if let Some(held) = permit.take() {
+                    held.refused().await;
+                }
+                return Err(err);
+            }
+            Err(ConnectError::Other(err)) => {
+                if let Some(held) = permit.take() {
+                    held.abandoned().await;
+                }
+                return Err(err);
+            }
+        };
+        if connected.ws_path.starts_with("/devtools/browser/") {
+            let _ = self.reached_instance_key.set(format!(
+                "cdp_url:{}",
+                connected.ws_address.trim_end_matches('/')
+            ));
+            if let Some(held) = permit.take() {
+                held.abandoned().await;
+            }
+        }
+        let conn = connected.connection.clone();
+        let ownership = if cdp_url.exclusive {
+            BrowserOwnership::Exclusive
+        } else {
+            BrowserOwnership::Shared
+        };
+        Ok((
+            conn,
+            cdp_url.address(),
+            ownership,
+            permit,
+            Some((cdp_url, connected)),
+        ))
     }
 
     /// Verifies `Browser.getVersion` and browser-target identity on a `cdp_url`
@@ -2954,6 +3205,9 @@ pub(crate) struct SessionDriver<B> {
     /// The pages it opened in a Borrowed browser's default context, which
     /// its close closes.
     opened: SyncMutex<Vec<target::TargetID>>,
+    /// Unique identifier for registering and cleaning up this Session's popup
+    /// handler in `Popups` when multiple Sessions share a browser context.
+    session_key: SessionKey,
 }
 
 /// Disposes a freshly created browser context if `context_in` fails or is
@@ -3150,6 +3404,7 @@ impl<B: Connect> SessionDriver<B> {
             context,
             explicit_non_default_context,
             opened: SyncMutex::new(Vec::new()),
+            session_key: SessionKey::next(),
         }
     }
 
@@ -3301,7 +3556,11 @@ impl<B: Connect> SessionDriver<B> {
         let Ok(browser) = self.browser.connect().await else {
             return;
         };
-        // Its service workers' choice and emulation go with it.
+        // Its popup handler, service workers' choice and emulation go with it.
+        browser
+            .state
+            .popups
+            .forget_session(context, self.session_key);
         browser.state.service_workers.forget(context);
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
@@ -3435,6 +3694,7 @@ impl<B: Connect> SessionDriver<B> {
             self.egress.clone(),
             context,
             frame,
+            self.session_key,
         ))
     }
 
@@ -3456,6 +3716,7 @@ impl<B: Connect> SessionDriver<B> {
             self.egress.clone(),
             context,
             target_id,
+            self.session_key,
         ))
     }
 }
@@ -3502,6 +3763,12 @@ pub(crate) struct PageShared {
     /// value: none on a program's page (ADR 0119), replaced with its
     /// request part on Spare-page reuse (ADR 0143).
     reader: Arc<watch::Sender<Option<page_value::Reader>>>,
+    /// Owning Session's popup-routing key on the browser.
+    session_key: SessionKey,
+    /// Owning Session's popup handler captured by [`PageDriver::follow_popups`]
+    /// so [`PageDriver::begin_lent_targets`] routes `LentTab` directly to this
+    /// page's Session even when multiple Sessions share a `RunningBrowser`.
+    popup_handler: Arc<SyncMutex<Option<OnPopup>>>,
 }
 
 /// One page's target, driven over its CDP session.
@@ -3528,12 +3795,13 @@ impl std::ops::Deref for PageDriver {
 }
 
 impl PageDriver {
-    pub(super) fn new(
+    fn new(
         browser: Browser,
         session: TargetSession,
         egress: SessionEgress,
         context: browser::BrowserContextID,
         frame: FrameId,
+        session_key: SessionKey,
     ) -> Self {
         let page_reader = PageReader::new(&browser.connection, &session);
         Self {
@@ -3553,6 +3821,8 @@ impl PageDriver {
                 value: RequestValue::new(PageValue::empty()),
                 waits: None,
                 reader: Arc::new(watch::Sender::new(None)),
+                session_key,
+                popup_handler: Arc::new(SyncMutex::new(None)),
             }),
         }
     }
@@ -3711,6 +3981,22 @@ impl PageDriver {
         let session = self.resolve_raw_target(target);
         self.browser
             .send_raw(session.as_ref(), method, params, call)
+            .await
+    }
+
+    /// Sends a raw CDP command on `target` without checking the page's
+    /// in-memory lease, for engine-owned teardown cleanup after an attempt's
+    /// lease ends (ADR 0089).
+    pub(crate) async fn send_raw_cdp_unleased(
+        &self,
+        target: RawCdpTarget<'_>,
+        method: String,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<serde_json::Value, CallError> {
+        let session = self.resolve_raw_target(target);
+        self.browser
+            .send_raw_unleased(session.as_ref(), method, params, call)
             .await
     }
 
@@ -4592,10 +4878,11 @@ impl PageDriver {
     /// `Fetch` interception and `NavigationGate` before running (ADR 0056,
     /// ADR 0089).
     pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
+        let handler = self.popup_handler.lock().clone();
         self.browser
             .state
             .popups
-            .begin_lent(&self.context, TargetId(self.frame.clone()))
+            .begin_lent(&self.context, TargetId(self.frame.clone()), handler)
     }
 
     /// Sends a library-initiated `Target.createTarget` on a Lent page and
@@ -4603,10 +4890,17 @@ impl PageDriver {
     /// created tab enters the Session's `Fetch` interception and
     /// `NavigationGate`, leaving concurrent tabs opened by other owners in a
     /// Borrowed browser's default context untouched (ADR 0056, ADR 0089).
+    ///
+    /// When `navigate_url` is `Some` (a non-blank URL requested by the
+    /// borrower), `params` creates the target at `"about:blank"`, waits until
+    /// `handle_popup_attach` has installed `Fetch`/`NavigationGate` on the new
+    /// target, and only then issues `Page.navigate` on the adopted session so
+    /// Chrome never fires an ungated browser-process navigation (ADR 0089 D3).
     pub(crate) async fn create_lent_target(
         &self,
         scope: &LentTargetsGuard,
         params: serde_json::Value,
+        navigate_url: Option<&str>,
         call: &Call,
     ) -> Result<serde_json::Value, CallError> {
         let create = scope.begin_create();
@@ -4620,14 +4914,57 @@ impl PageDriver {
             .and_then(|answer| answer.get("targetId"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        create.finish(created_target);
-        result
+        let adopted_rx = create.finish(created_target.clone());
+        let answer = result?;
+        if let Some(url) = navigate_url {
+            let adopted_session = if let Some(rx) = adopted_rx {
+                let limit = self.browser.deadlines.command_limit(call);
+                tokio::select! {
+                    biased;
+                    () = self.browser.closing.cancelled() => None,
+                    awaited = tokio::time::timeout(limit, rx) => awaited.ok().and_then(Result::ok).flatten(),
+                }
+            } else {
+                None
+            };
+            let Some(adopted_session) = adopted_session else {
+                if let Some(target_id) = created_target {
+                    let _ = self
+                        .browser
+                        .send_unleased(None, &target::CloseTargetParams { target_id })
+                        .await;
+                }
+                return Err(CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    "lent target was not adopted before navigation",
+                ));
+            };
+            let _ = self
+                .browser
+                .send(
+                    Some(&adopted_session),
+                    &page::NavigateParams {
+                        url: url.to_owned(),
+                        referrer: None,
+                        transition_type: None,
+                        frame_id: None,
+                        referrer_policy: None,
+                    },
+                    call,
+                )
+                .await;
+        }
+        Ok(answer)
     }
 
-    /// Hands the popups of the page's browser context to `handler`, once for
-    /// the context: a later handler for the same context changes nothing.
+    /// Hands the popups of this page's Session in its browser context to
+    /// `handler` and remembers `handler` on the page for `LentTab` routing.
     pub(crate) fn follow_popups(&self, handler: OnPopup) {
-        self.browser.state.popups.follow(&self.context, handler);
+        *self.popup_handler.lock() = Some(Arc::clone(&handler));
+        self.browser
+            .state
+            .popups
+            .follow(&self.context, self.session_key, handler);
     }
 
     /// The driver of a prepared popup or lent tab target on this page's
@@ -4640,6 +4977,7 @@ impl PageDriver {
             SessionEgress::default(),
             context,
             target_id,
+            self.session_key,
         )
     }
 
@@ -4666,6 +5004,7 @@ impl PageDriver {
             SessionEgress::default(),
             context,
             target_id,
+            SessionKey(0),
         ))
     }
 

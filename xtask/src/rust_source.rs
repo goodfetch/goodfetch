@@ -10,7 +10,7 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -189,6 +189,232 @@ pub(crate) fn impl_item_attributes(item: &syn::ImplItem) -> &[syn::Attribute] {
         syn::ImplItem::Type(item) => &item.attrs,
         syn::ImplItem::Macro(item) => &item.attrs,
         _ => &[],
+    }
+}
+
+/// The attributes of `item` inside a `trait` block.
+pub(crate) fn trait_item_attributes(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(item) => &item.attrs,
+        syn::TraitItem::Fn(item) => &item.attrs,
+        syn::TraitItem::Type(item) => &item.attrs,
+        syn::TraitItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// The outer attributes of `expr`, for every `syn::Expr` variant that carries them.
+pub(crate) fn expr_attributes(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Infer(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::RawAddr(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+/// Lexical stack of non-`#[cfg(test)]` `use` bindings (`local_ident -> canonical_segments`)
+/// and glob prefixes (`use foo::bar::*;`) for resolving imported and aliased Rust paths.
+#[derive(Default)]
+pub(crate) struct UseAliases {
+    scopes: Vec<UseScope>,
+}
+
+#[derive(Default)]
+struct UseScope {
+    bindings: BTreeMap<String, Vec<String>>,
+    globs: Vec<Vec<String>>,
+}
+
+impl UseAliases {
+    pub(crate) fn push_items(&mut self, items: &[syn::Item]) {
+        let mut scope = UseScope::default();
+        for item in items {
+            if let syn::Item::Use(item_use) = item
+                && !has_cfg_test(&item_use.attrs)
+            {
+                let mut prefix = Vec::new();
+                collect_use_tree(&mut prefix, &item_use.tree, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    pub(crate) fn push_stmts(&mut self, stmts: &[syn::Stmt]) {
+        let mut scope = UseScope::default();
+        for stmt in stmts {
+            if let syn::Stmt::Item(syn::Item::Use(item_use)) = stmt
+                && !has_cfg_test(&item_use.attrs)
+            {
+                let mut prefix = Vec::new();
+                collect_use_tree(&mut prefix, &item_use.tree, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Resolves `segments` through active `use` aliases (up to 4 hops), returning
+    /// the expanded segment list plus any glob-expanded candidates for a bare
+    /// unaliased single segment.
+    pub(crate) fn resolve_candidates(&self, segments: &[String]) -> Vec<Vec<String>> {
+        let Some(first) = segments.first() else {
+            return Vec::new();
+        };
+
+        let mut current = segments.to_vec();
+        let mut resolved_alias = false;
+        for _ in 0..4 {
+            let Some(head) = current.first() else {
+                break;
+            };
+            let Some(prefix) = self.lookup_binding(head) else {
+                break;
+            };
+            if prefix.first() == Some(head) && prefix.len() == 1 {
+                break;
+            }
+            let mut next = prefix.clone();
+            next.extend_from_slice(&current[1..]);
+            current = next;
+            resolved_alias = true;
+        }
+
+        let mut out = vec![current];
+        if !resolved_alias && segments.len() == 1 {
+            for scope in self.scopes.iter().rev() {
+                for glob_prefix in &scope.globs {
+                    let mut candidate = glob_prefix.clone();
+                    candidate.push(first.clone());
+                    out.push(candidate);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn resolve_path_candidates(&self, path: &syn::Path) -> Vec<Vec<String>> {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        self.resolve_candidates(&segments)
+    }
+
+    pub(crate) fn resolve_qself_candidates(
+        &self,
+        qself: Option<&syn::QSelf>,
+        path: &syn::Path,
+    ) -> Vec<Vec<String>> {
+        if let Some(qself) = qself
+            && let syn::Type::Path(ty_path) = &*qself.ty
+        {
+            let tail: Vec<String> = path
+                .segments
+                .iter()
+                .skip(qself.position)
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let mut out = Vec::new();
+            for mut base in self.resolve_path_candidates(&ty_path.path) {
+                base.extend(tail.iter().cloned());
+                out.push(base);
+            }
+            return out;
+        }
+        self.resolve_path_candidates(path)
+    }
+
+    fn lookup_binding(&self, ident: &str) -> Option<&Vec<String>> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.bindings.get(ident))
+    }
+}
+
+fn collect_use_tree(prefix: &mut Vec<String>, tree: &syn::UseTree, scope: &mut UseScope) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_use_tree(prefix, &path.tree, scope);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            let ident = name.ident.to_string();
+            if ident == "self" {
+                if let Some(last) = prefix.last() {
+                    scope.bindings.insert(last.clone(), prefix.clone());
+                }
+            } else {
+                let mut full = prefix.clone();
+                full.push(ident.clone());
+                scope.bindings.insert(ident, full);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let alias = rename.rename.to_string();
+            let ident = rename.ident.to_string();
+            if ident == "self" {
+                if !prefix.is_empty() {
+                    scope.bindings.insert(alias, prefix.clone());
+                }
+            } else {
+                let mut full = prefix.clone();
+                full.push(ident);
+                scope.bindings.insert(alias, full);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if !prefix.is_empty() {
+                scope.globs.push(prefix.clone());
+            }
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_tree(prefix, item, scope);
+            }
+        }
     }
 }
 

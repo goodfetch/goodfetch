@@ -320,7 +320,8 @@ enum Command {
         command: existing_code::Command,
     },
     /// Fails on any production `.expect("...")` string literal under `crates/`
-    /// that does not start with `"invariant: "` (STYLE.md).
+    /// that does not start with `"invariant: "` (STYLE.md), and also runs the
+    /// production SQLite / `RunState` `Result` drop check (`CD-04`).
     ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and
@@ -552,6 +553,10 @@ enum Command {
         #[command(subcommand)]
         command: soak::Command,
     },
+    /// Fails on bare `let _ =` discarding the `Result` of `rusqlite`
+    /// `execute`/`execute_batch`/`commit`/`transaction` or `run.state().write`
+    /// calls in production Rust code (CD-04).
+    SqliteResultDrops,
     /// Fails on a Product's executable built for a static musl target that is
     /// no static-PIE with packed relative relocations (ADR 0024).
     StaticPie {
@@ -991,6 +996,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Runtimes { command } => runtimes::run(command.as_ref(), root),
         Command::Size { mode } => size::run(&mode, environment),
         Command::Soak { command } => soak::run(&command, environment),
+        Command::SqliteResultDrops => Ok(check::report(
+            &expect_invariant::sqlite_result_drops::check(root)?,
+        )),
         Command::StaticPie { target, files } => {
             Ok(check::report(&static_pie::check(root, &files, &target)?))
         }

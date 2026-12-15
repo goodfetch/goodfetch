@@ -624,11 +624,14 @@ impl ResponseCache {
             .read(Some((Lookup::Miss, false)), move |file, connection| {
                 file.lookup(
                     connection,
-                    (&partition, &read),
-                    &request,
-                    &allowance,
-                    now,
-                    bounds,
+                    &CacheQuery {
+                        partition: &partition,
+                        read: &read,
+                        request: &request,
+                        allowance: &allowance,
+                        now,
+                        bounds,
+                    },
                 )
             })
             .await;
@@ -803,11 +806,14 @@ impl ResponseCache {
             .read(Some((None, false)), move |file, connection| {
                 file.replayed(
                     connection,
-                    (&partition, &read),
-                    &request,
-                    &allowance,
-                    now,
-                    bounds,
+                    &CacheQuery {
+                        partition: &partition,
+                        read: &read,
+                        request: &request,
+                        allowance: &allowance,
+                        now,
+                        bounds,
+                    },
                 )
             })
             .await;
@@ -996,19 +1002,33 @@ impl ResponseCache {
     }
 }
 
+/// Partition, request, allowance, and expiry bounds for a [`CacheFile`] read.
+struct CacheQuery<'a> {
+    partition: &'a Partition,
+    read: &'a [String; 2],
+    request: &'a CacheRequest,
+    allowance: &'a WallAllowance,
+    now: SystemTime,
+    bounds: Bounds,
+}
+
 impl CacheFile {
-    /// What the cache holds for `request` at `now` in the partitions
-    /// `read`, an entry past the ceiling left out, and whether a fresh
-    /// hit's use, recorded, needs a flush started.
+    /// What the cache holds for `query.request` at `query.now` in the
+    /// partitions `query.read`, an entry past the ceiling left out, and
+    /// whether a fresh hit's use, recorded, needs a flush started.
     fn lookup(
         &self,
         connection: &Connection,
-        (partition, read): (&Partition, &[String; 2]),
-        request: &CacheRequest,
-        allowance: &WallAllowance,
-        now: SystemTime,
-        bounds: Bounds,
+        query: &CacheQuery<'_>,
     ) -> Result<(Lookup, bool), ResponseCacheError> {
+        let &CacheQuery {
+            partition,
+            read,
+            request,
+            allowance,
+            now,
+            bounds,
+        } = query;
         self.work.count(Row::CacheLookups);
         let rows = self.find(connection, partition, read, request, REVALIDATED)?;
         for entry in rows {
@@ -1049,20 +1069,24 @@ impl CacheFile {
         Ok((Lookup::Miss, false))
     }
 
-    /// The entry `replay` stored for `request` in the partitions `read`:
-    /// its stored head, served as it is, and its body, whatever their
-    /// freshness, and whether its use, recorded, needs a flush started;
-    /// none when no entry's variant is the one `request` asks for, it has
-    /// outlived the ceiling at `now`, or its body is gone.
+    /// The entry `replay` stored for `query.request` in the partitions
+    /// `query.read`: its stored head, served as it is, and its body, whatever
+    /// their freshness, and whether its use, recorded, needs a flush started;
+    /// none when no entry's variant is the one `query.request` asks for, it
+    /// has outlived the ceiling at `query.now`, or its body is gone.
     fn replayed(
         &self,
         connection: &Connection,
-        (partition, read): (&Partition, &[String; 2]),
-        request: &CacheRequest,
-        allowance: &WallAllowance,
-        now: SystemTime,
-        bounds: Bounds,
+        query: &CacheQuery<'_>,
     ) -> Result<(Option<Hit>, bool), ResponseCacheError> {
+        let &CacheQuery {
+            partition,
+            read,
+            request,
+            allowance,
+            now,
+            bounds,
+        } = query;
         self.work.count(Row::CacheLookups);
         let rows = self.find(connection, partition, read, request, request.replay_key())?;
         for entry in rows {

@@ -297,7 +297,15 @@ impl Declared {
         label: &str,
         run: (bool, bool, bool),
     ) -> (bool, bool, bool) {
-        self.settings.revisit_site_hints(label, run)
+        let hints = self.settings.revisit_site_hints(
+            label,
+            goodfetch_fetch_tier::RevisitSiteHints {
+                cache_control: run.0,
+                expires: run.1,
+                retry_after: run.2,
+            },
+        );
+        (hints.cache_control, hints.expires, hints.retry_after)
     }
 
     /// Whether `label` uses sitemap `changefreq` hints on revisit.

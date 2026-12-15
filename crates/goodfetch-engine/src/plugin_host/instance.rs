@@ -1267,6 +1267,33 @@ struct GenerationGuards {
     governed: Option<GovernedPlugin>,
 }
 
+/// Stdin/stdout pipes and callback/stream receivers for one running generation.
+struct GenerationPipes<'a, W, R> {
+    stdin: &'a mut W,
+    stdout: R,
+    call_backs_answered: mpsc::Receiver<Vec<u8>>,
+    stream_events: mpsc::Receiver<StreamEvent>,
+}
+
+/// Framing state and read buffer owned across reads in [`Running::serve`].
+struct StdoutReader {
+    reading: bool,
+    framer: Framer,
+    parsed: Vec<Frame>,
+    buffer: Vec<u8>,
+}
+
+impl StdoutReader {
+    fn new() -> Self {
+        Self {
+            reading: true,
+            framer: Framer::new(MAX_MESSAGE_BYTES),
+            parsed: Vec::new(),
+            buffer: vec![0; READ_BYTES],
+        }
+    }
+}
+
 impl Running {
     /// Handles a crash, resource-limit kill, or missed heartbeat under the
     /// crash/backoff/quarantine rules, returning `Some(final_reason)` when the
@@ -1464,7 +1491,12 @@ impl Running {
         self.run_generation_pipes(
             &mut backend,
             &guards,
-            (&mut stdin, stdout, call_backs_answered, stream_rx),
+            GenerationPipes {
+                stdin: &mut stdin,
+                stdout,
+                call_backs_answered,
+                stream_events: stream_rx,
+            },
         )
         .await
     }
@@ -1706,7 +1738,12 @@ impl Running {
             .run_generation_pipes(
                 &mut backend,
                 &guards,
-                (&mut stdin, stdout, call_backs_answered, stream_rx),
+                GenerationPipes {
+                    stdin: &mut stdin,
+                    stdout,
+                    call_backs_answered,
+                    stream_events: stream_rx,
+                },
             )
             .await;
         drop(stdin);
@@ -1721,22 +1758,12 @@ impl Running {
         &mut self,
         backend: &mut Backend,
         guards: &GenerationGuards,
-        (stdin, stdout, call_backs_answered, stream_rx): (
-            &mut W,
-            R,
-            mpsc::Receiver<Vec<u8>>,
-            mpsc::Receiver<StreamEvent>,
-        ),
+        pipes: GenerationPipes<'_, W, R>,
     ) -> Exit {
         match self.hello_line() {
             Ok(line) => {
-                write(&self.stopping, stdin, &line).await;
-                self.serve(
-                    backend,
-                    guards,
-                    (stdin, stdout, call_backs_answered, stream_rx),
-                )
-                .await
+                write(&self.stopping, pipes.stdin, &line).await;
+                self.serve(backend, guards, pipes).await
             }
             Err(reason) => Exit::Failed(reason),
         }
@@ -1902,21 +1929,14 @@ impl Running {
         &mut self,
         backend: &mut Backend,
         guards: &GenerationGuards,
-        (stdin, mut stdout, mut call_backs_answered, mut stream_events): (
-            &mut W,
-            R,
-            mpsc::Receiver<Vec<u8>>,
-            mpsc::Receiver<StreamEvent>,
-        ),
+        mut pipes: GenerationPipes<'_, W, R>,
     ) -> Exit {
-        let mut framer = Framer::new(MAX_MESSAGE_BYTES);
-        let (mut buffer, mut parsed) = (vec![0; READ_BYTES], Vec::new());
+        let mut stdout_state = StdoutReader::new();
         let waits = self.config.fetch.waits();
         let (resource_poll, ping_interval) =
             (waits.plugin_resource_poll, waits.plugin_ping_interval);
         let clock = self.clock;
         let deadline = |wait| crate::waits::saturating_deadline(clock.now(), wait);
-        let mut reading = true;
         let mut next_ping: Option<tokio::time::Instant> = None;
         let mut next_sample = guards.monitor.is_some().then(|| deadline(resource_poll));
         let mut governed_footprint = guards.governed.as_ref().map(GovernedPlugin::watch);
@@ -1950,16 +1970,16 @@ impl Running {
                 // is delivered.
                 Some(cancel) = self.cancels.recv() => {
                     if let Some(exit) = self
-                        .cancel_call(stdin, cancel, guards.proxied_streams.as_ref())
+                        .cancel_call(pipes.stdin, cancel, guards.proxied_streams.as_ref())
                         .await
                     {
                         return exit;
                     }
                 }
                 // Before its end, so that what it said last is read.
-                read = stdout.read(&mut buffer), if reading => {
+                read = pipes.stdout.read(&mut stdout_state.buffer), if stdout_state.reading => {
                     if let Some(exit) = self
-                        .handle_stdout_read(stdin, backend, (&mut reading, &mut framer, &mut parsed, &buffer, read))
+                        .handle_stdout_read(pipes.stdin, backend, &mut stdout_state, read)
                         .await
                     {
                         return exit;
@@ -1969,7 +1989,7 @@ impl Running {
                     return self.exit_from_ended(ended, backend.program());
                 }
                 () = clock.sleep_until(ping_at), if next_ping.is_some() => {
-                    if let Some(exit) = self.on_ping_tick(stdin).await {
+                    if let Some(exit) = self.on_ping_tick(pipes.stdin).await {
                         return exit;
                     }
                     next_ping = Some(crate::waits::saturating_deadline(clock.now(), ping_interval));
@@ -1988,23 +2008,23 @@ impl Running {
                     }
                 }
                 // The instance holds a sender, so this never ends.
-                Some(line) = call_backs_answered.recv() => {
+                Some(line) = pipes.call_backs_answered.recv() => {
                     self.call_backs.running = self.call_backs.running.saturating_sub(1);
-                    write(&self.stopping, stdin, &line).await;
+                    write(&self.stopping, pipes.stdin, &line).await;
                 }
-                Some(event) = stream_events.recv() => {
-                    self.handle_stream_event(stdin, event).await;
+                Some(event) = pipes.stream_events.recv() => {
+                    self.handle_stream_event(pipes.stdin, event).await;
                 }
                 () = stream_credits.notified() => {
                     for frame in self.streams.drain_returned_credits() {
-                        write(&self.stopping, stdin, &frame).await;
+                        write(&self.stopping, pipes.stdin, &frame).await;
                     }
                 }
                 call = self.mailbox.recv(), if self.queued.len() < MAILBOX => {
                     let Some(call) = call else {
                         return Exit::Stopped(InstanceEvent::Stop);
                     };
-                    self.called(stdin, call).await;
+                    self.called(pipes.stdin, call).await;
                 }
             }
         }
@@ -2064,28 +2084,25 @@ impl Running {
         &mut self,
         stdin: &mut W,
         backend: &Backend,
-        (reading, framer, parsed, buffer, read): (
-            &mut bool,
-            &mut Framer,
-            &mut Vec<Frame>,
-            &[u8],
-            std::io::Result<usize>,
-        ),
+        stdout: &mut StdoutReader,
+        read: std::io::Result<usize>,
     ) -> Option<Exit> {
         match read {
             // The Plugin closed its stdout: its end comes next.
             Ok(0) | Err(_) => {
-                *reading = false;
-                parsed.extend(framer.finish());
+                stdout.reading = false;
+                stdout.parsed.extend(stdout.framer.finish());
             }
-            Ok(count) => framer.feed(&buffer[..count], parsed),
+            Ok(count) => stdout
+                .framer
+                .feed(&stdout.buffer[..count], &mut stdout.parsed),
         }
-        for frame in parsed.drain(..) {
+        for frame in stdout.parsed.drain(..) {
             if let Some(exit) = self.received(stdin, frame).await {
                 return Some(exit);
             }
         }
-        if !*reading && backend.is_in_memory() {
+        if !stdout.reading && backend.is_in_memory() {
             return Some(Exit::Crashed {
                 ping_missed: false,
                 reason: code(&PLUGIN_CRASHED, "the Plugin closed its stdout"),

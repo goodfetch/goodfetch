@@ -1472,17 +1472,28 @@ pub struct ServedDocument {
     pub removed_fields: Arc<RemovedFieldsSlot>,
 }
 
+/// Borrowed served document text and URLs passed to [`ServedFormatsAhead::read`].
+#[derive(Clone, Copy, Debug)]
+pub struct ServedDocumentSlice<'a> {
+    /// Decoded HTML document bytes.
+    pub html: &'a ByteString,
+    /// Document URL.
+    pub url: &'a str,
+    /// Effective base URL.
+    pub base_url: &'a str,
+}
+
 /// How the formats of a Run's served documents are read ahead, as
 /// `page.formats` reads them, in each document's one hand-off to the
 /// analysis pool, before its tree goes to its Page signature (issue 2189),
 /// made by [`BrowserPages::served_formats`].
 pub trait ServedFormatsAhead: Send + Sync {
-    /// The formats of the document `html`, served at `url` with the base
-    /// URL `base_url`, read on a copy of its untouched tree `kept`, which
-    /// stays as it was, else on a parse of `html`, counted on `work`.
+    /// The formats of `document`, read on a copy of its untouched tree `kept`,
+    /// which stays as it was, else on a parse of `document.html`, counted on
+    /// `work`.
     fn read(
         &self,
-        document: (&ByteString, &str, &str),
+        document: ServedDocumentSlice<'_>,
         kept: Option<&ParsedHtml>,
         work: &CountedWork,
     ) -> Arc<dyn FormatsReadAhead>;

@@ -783,18 +783,19 @@ fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     else {
         panic!("syndication seed must be admitted");
     };
+    let feed_document = FeedDocument {
+        entries: vec![syndication::FeedEntry::link("/about")],
+        ..FeedDocument::default()
+    };
     syndication::read(
         connection,
         &invariants,
         &policy,
         &good_id,
-        (
-            &FeedDocument {
-                entries: vec![syndication::FeedEntry::link("/about")],
-                ..FeedDocument::default()
-            },
-            goodfetch_frontier::sitemap::ReadOptions::default(),
-        ),
+        syndication::ReadInput {
+            document: &feed_document,
+            options: goodfetch_frontier::sitemap::ReadOptions::default(),
+        },
         &goodfetch_counted_work::CountedWork::default(),
         |_, _| Err(rusqlite::Error::InvalidQuery),
     )?;

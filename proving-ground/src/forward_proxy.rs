@@ -462,7 +462,11 @@ async fn relay_head(
                 client,
                 context,
                 &head,
-                (request, address, &destination),
+                RelayTarget {
+                    request,
+                    address,
+                    destination: &destination,
+                },
                 in_flight,
             )
             .await;
@@ -582,7 +586,14 @@ fn admit(
     Ok((address, destination))
 }
 
-/// Connects to `address` for the client and relays between them until
+/// Admitted relay request and resolved destination passed to [`carry`].
+struct RelayTarget<'a> {
+    request: RelayRequest,
+    address: SocketAddr,
+    destination: &'a Destination,
+}
+
+/// Connects to `target.address` for the client and relays between them until
 /// either closes. A plain request `in_flight` counts reads the site's
 /// answer first, up to [`ANSWER_LIMIT`], and stops counting before it
 /// relays it.
@@ -590,9 +601,14 @@ async fn carry(
     mut client: impl AsyncRead + AsyncWrite + Unpin,
     context: &Context,
     head: &Head,
-    (request, address, destination): (RelayRequest, SocketAddr, &Destination),
+    target: RelayTarget<'_>,
     in_flight: Option<InFlight<'_>>,
 ) {
+    let RelayTarget {
+        request,
+        address,
+        destination,
+    } = target;
     let Ok((socket, side)) = bound_socket(
         address.ip(),
         request.exit.as_deref(),

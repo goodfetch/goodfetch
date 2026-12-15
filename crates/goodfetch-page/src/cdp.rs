@@ -177,7 +177,9 @@ pub(crate) use self::followed::{
 pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents, durable_body_cap};
 pub(crate) use self::init_scripts::InitScriptId;
-pub(crate) use self::input::{Press, TouchContact, moves as pointer_moves};
+pub(crate) use self::input::{
+    MouseButtonAction, MouseClick, MouseMove, Press, TouchContact, moves as pointer_moves,
+};
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
@@ -186,6 +188,7 @@ pub(crate) use self::paused::{
 pub(crate) use self::reads::{CurrentDocument, SerializedDocument};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
 use crate::errors::Call;
+pub(crate) use crate::gesture_order::Devices;
 
 /// One page of a browser as the page's logic sees the protocol: the
 /// primitives it calls on that page.

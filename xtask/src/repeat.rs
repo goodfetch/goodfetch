@@ -108,13 +108,25 @@ enum Selecting {
     Each,
 }
 
+#[derive(Clone, Copy)]
+struct PatternDelimiters<'a> {
+    before: &'a str,
+    separator: &'a str,
+    after: &'a str,
+}
+
 /// The patterns that join `alternatives`, in order, each at most `room`
 /// bytes long.
 fn patterns(
     alternatives: Vec<String>,
-    (before, separator, after): (&str, &str, &str),
+    delimiters: PatternDelimiters<'_>,
     room: usize,
 ) -> Result<Vec<String>> {
+    let PatternDelimiters {
+        before,
+        separator,
+        after,
+    } = delimiters;
     let mut patterns = Vec::new();
     let mut open = String::new();
     for alternative in alternatives {
@@ -159,7 +171,15 @@ fn batches(
             let room = limits
                 .argument
                 .min(limits.command.saturating_sub(base + 1 + size_of::<usize>()));
-            patterns(alternatives, (before, separator, after), room)?
+            patterns(
+                alternatives,
+                PatternDelimiters {
+                    before,
+                    separator,
+                    after,
+                },
+                room,
+            )?
         }
     };
     let mut commands = Vec::new();

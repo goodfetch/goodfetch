@@ -32,6 +32,29 @@ pub(crate) enum Press {
     Up,
 }
 
+/// Target point and interpolation steps for [`CdpPage::mouse_move`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MouseMove {
+    pub(crate) to: (f64, f64),
+    pub(crate) steps: u32,
+}
+
+/// Mouse button transition arguments for [`CdpPage::mouse_button`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MouseButtonAction {
+    pub(crate) press: Press,
+    pub(crate) button: MouseButton,
+    pub(crate) click_count: u32,
+}
+
+/// Target point and button click details for [`CdpPage::mouse_click`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MouseClick {
+    pub(crate) to: (f64, f64),
+    pub(crate) button: MouseButton,
+    pub(crate) click_count: u32,
+}
+
 impl CdpPage {
     /// Presses `keys` down in order, then up in the reverse order, as one
     /// keyboard press, with the keys `devices` hold: one burst.
@@ -102,9 +125,9 @@ impl CdpPage {
         self.page.burst(&events, call).await
     }
 
-    /// Moves the mouse from where it is to `to` in `steps` moves, evenly
-    /// spaced, the last on `to`, with the buttons and keys held down: one
-    /// burst.
+    /// Moves the mouse from where it is to `move_to.to` in `move_to.steps`
+    /// moves, evenly spaced, the last on `move_to.to`, with the buttons and
+    /// keys held down: one burst.
     ///
     /// # Errors
     ///
@@ -115,10 +138,11 @@ impl CdpPage {
     /// Dropping the future sends all of the burst or none of it.
     pub(crate) async fn mouse_move(
         &self,
-        (to, steps): ((f64, f64), u32),
+        move_to: MouseMove,
         devices: &mut Devices,
         call: &Call,
     ) -> Result<(), CallError> {
+        let MouseMove { to, steps } = move_to;
         let moves = moves(devices.mouse, to, steps)
             .map(|point| mouse(DispatchMouseEventType::MouseMoved, point, devices, None))
             .collect::<Vec<_>>();
@@ -126,25 +150,30 @@ impl CdpPage {
         self.page.burst(&moves, call).await
     }
 
-    /// Presses `button` down where the mouse is, or releases it, as the
-    /// `click_count`th of a run of clicks.
+    /// Presses `action.button` down where the mouse is, or releases it, as the
+    /// `action.click_count`th of a run of clicks.
     ///
     /// # Errors
     ///
     /// The code of `call` when the browser refuses.
     pub(crate) async fn mouse_button(
         &self,
-        (press, button, click_count): (Press, MouseButton, u32),
+        action: MouseButtonAction,
         devices: &mut Devices,
         call: &Call,
     ) -> Result<(), CallError> {
+        let MouseButtonAction {
+            press,
+            button,
+            click_count,
+        } = action;
         let event = pressing(press, button, click_count, devices);
         self.page.burst(&[event], call).await
     }
 
-    /// Moves the mouse to `to` and clicks `button` there `click_count`
-    /// times, each click's press and release counting from 1, as
-    /// `UIEvent.detail` does: one burst.
+    /// Moves the mouse to `click.to` and clicks `click.button` there
+    /// `click.click_count` times, each click's press and release counting from
+    /// 1, as `UIEvent.detail` does: one burst.
     ///
     /// # Errors
     ///
@@ -156,10 +185,15 @@ impl CdpPage {
     /// leaves no button down.
     pub(crate) async fn mouse_click(
         &self,
-        (to, button, click_count): ((f64, f64), MouseButton, u32),
+        click: MouseClick,
         devices: &mut Devices,
         call: &Call,
     ) -> Result<(), CallError> {
+        let MouseClick {
+            to,
+            button,
+            click_count,
+        } = click;
         devices.mouse = to;
         let mut events = vec![mouse(DispatchMouseEventType::MouseMoved, to, devices, None)];
         for count in 1..=click_count {

@@ -16,7 +16,7 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::page_value::{
     BrowserPages, KeptFrom, KeptTree, RemovedFields, RemovedFieldsSlot, ServedDocument,
-    ServedFormatsAhead,
+    ServedDocumentSlice, ServedFormatsAhead,
 };
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
 use goodfetch_protocol::page::PageResponse;
@@ -353,7 +353,15 @@ impl Decoded {
         let ahead = ahead.filter(|_| own && not_document.is_none());
         let formats_of = |tree: Option<&goodfetch_counted_work::ParsedHtml>| {
             let reader = ahead?.formats.as_ref().filter(|_| read.is_some())?;
-            Some(reader.read((&html, &url, &base_url), tree, work))
+            Some(reader.read(
+                ServedDocumentSlice {
+                    html: &html,
+                    url: &url,
+                    base_url: &base_url,
+                },
+                tree,
+                work,
+            ))
         };
         let (use_signals, untouched, kept, formats) = match untouched {
             Untouched::Tree(tree) => {

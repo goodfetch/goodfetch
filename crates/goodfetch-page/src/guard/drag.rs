@@ -10,9 +10,9 @@ use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
-    Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, DispatchTracker, HeldPointer,
-    PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of, at_deadline,
-    check_once, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched,
+    Acted, ActionBudget, Asked, CheckOutcome, CheckTiming, DisarmOutcome, DispatchTracker,
+    HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of,
+    at_deadline, check_once, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched,
     post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
 };
 use crate::cdp::CdpPage;
@@ -84,7 +84,11 @@ pub(super) async fn run(
             &mut turn,
             &argument,
             budget,
-            (clock, progress.as_ref(), remaining),
+            CheckTiming {
+                clock,
+                progress: progress.as_ref(),
+                remaining,
+            },
             &mut answered_source,
         )
         .await?
@@ -246,7 +250,11 @@ pub(super) async fn run(
                 &mut turn,
                 &argument,
                 budget,
-                (clock, progress.as_ref(), remaining),
+                CheckTiming {
+                    clock,
+                    progress: progress.as_ref(),
+                    remaining,
+                },
                 &mut answered_target,
             )
             .await?

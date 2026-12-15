@@ -300,25 +300,41 @@ impl Hiding {
     }
 }
 
+/// Arguments to start live cosmetic hiding for a page via [`PageHiding::start`].
+pub(crate) struct StartHiding<'a> {
+    pub(crate) page_id: watch::Receiver<PageId>,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) driver: &'a PageDriver,
+    pub(crate) identity: &'a RunIdentity,
+    pub(crate) trace: &'a RunTrace,
+    pub(crate) clean_up: &'a PageCleanUp,
+    pub(crate) sheets: &'a Arc<Sheets>,
+    pub(crate) session: &'a Arc<SessionHiding>,
+}
+
 impl PageHiding {
-    /// Puts the page `page_id` of the Session `session_id`, which `driver`
-    /// drives for the Run of `identity`, whose Run trace is `trace`, under
-    /// live hiding as `clean_up` chose, writing into the page's `sheets`,
-    /// listing it among `session`'s pages and recording the choice in
-    /// Provenance; none under `off` or with no Filter list on.
+    /// Puts the page `args.page_id` of the Session `args.session_id`, which
+    /// `args.driver` drives for the Run of `args.identity`, whose Run trace is
+    /// `args.trace`, under live hiding as `args.clean_up` chose, writing into
+    /// the page's `args.sheets`, listing it among `args.session`'s pages and
+    /// recording the choice in Provenance; none under `off` or with no Filter
+    /// list on.
     ///
     /// # Errors
     ///
     /// The code of opening a page when the browser refuses the `DOM` or
     /// the `CSS` domain.
-    pub(crate) async fn start(
-        (page_id, session_id): (watch::Receiver<PageId>, &SessionId),
-        driver: &PageDriver,
-        (identity, trace): (&RunIdentity, &RunTrace),
-        clean_up: &PageCleanUp,
-        sheets: &Arc<Sheets>,
-        session: &Arc<SessionHiding>,
-    ) -> Result<Option<Arc<Self>>, CallError> {
+    pub(crate) async fn start(args: StartHiding<'_>) -> Result<Option<Arc<Self>>, CallError> {
+        let StartHiding {
+            page_id,
+            session_id,
+            driver,
+            identity,
+            trace,
+            clean_up,
+            sheets,
+            session,
+        } = args;
         let mode = Mode::of(&clean_up.live_hiding);
         let cosmetic = clean_up.cosmetic.clone().filter(|_| mode != Mode::Off);
         let current_page_id = page_id.borrow().clone();
@@ -804,7 +820,7 @@ mod tests {
     use crate::locator::LocatorRef;
     use crate::page_reads::Turn;
 
-    use super::{Hiding, PageHiding, SessionHiding, Sheets};
+    use super::{Hiding, PageHiding, SessionHiding, Sheets, StartHiding};
 
     fn answer_cdp(command: &Value, sheet_writes: &mut usize) -> Value {
         match command["method"].as_str().unwrap_or_default() {
@@ -898,14 +914,16 @@ mod tests {
         let live_hiding = drive(
             played,
             sheet_writes,
-            PageHiding::start(
-                (page_id_rx, &session_id),
+            PageHiding::start(StartHiding {
+                page_id: page_id_rx,
+                session_id: &session_id,
                 driver,
-                (&live.run.identity, &live.run.trace),
-                &clean_up,
-                &sheets,
-                &session,
-            ),
+                identity: &live.run.identity,
+                trace: &live.run.trace,
+                clean_up: &clean_up,
+                sheets: &sheets,
+                session: &session,
+            }),
         )
         .await
         .expect("PageHiding::start succeeds");

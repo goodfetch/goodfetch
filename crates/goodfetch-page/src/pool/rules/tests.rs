@@ -11,8 +11,8 @@ use rstest::rstest;
 use serde_json::json;
 
 use super::{
-    Limits, Opens, Placement, Recycle, Seats, Stage, Use, WarmUp, leaves, place, recycle,
-    recycle_pages,
+    Limits, Opens, Placement, PlacementQuery, Recycle, Seats, Stage, Use, WarmUp, leaves, place,
+    recycle, recycle_pages,
 };
 use crate::cdp::launch::{LaunchMode, Window};
 
@@ -601,7 +601,11 @@ fn a_session_shares_the_first_browser_of_its_run_with_room_or_gets_a_new_one(
     assert_eq!(
         place(
             browsers,
-            (placement, Window::Headless, LaunchMode::Standard),
+            PlacementQuery {
+                placement,
+                window: Window::Headless,
+                mode: LaunchMode::Standard,
+            },
             &defaults()
         ),
         expected
@@ -630,7 +634,11 @@ fn a_session_goes_only_to_a_browser_of_its_window(
     assert_eq!(
         place(
             browsers,
-            (Placement::Shared, session, LaunchMode::Standard),
+            PlacementQuery {
+                placement: Placement::Shared,
+                window: session,
+                mode: LaunchMode::Standard,
+            },
             &defaults()
         ),
         expected
@@ -659,7 +667,11 @@ fn a_session_goes_only_to_a_browser_of_its_launch_mode(
     assert_eq!(
         place(
             browsers,
-            (Placement::Shared, Window::Headless, session),
+            PlacementQuery {
+                placement: Placement::Shared,
+                window: Window::Headless,
+                mode: session,
+            },
             &defaults()
         ),
         expected
@@ -677,12 +689,20 @@ fn a_contexts_per_process_of_zero_still_seats_one_session_a_browser() {
         (
             place(
                 vec![(1, seats(0, false, false))],
-                (Placement::Shared, Window::Headless, LaunchMode::Standard),
+                PlacementQuery {
+                    placement: Placement::Shared,
+                    window: Window::Headless,
+                    mode: LaunchMode::Standard,
+                },
                 &limits
             ),
             place(
                 vec![(1, seats(1, false, false))],
-                (Placement::Shared, Window::Headless, LaunchMode::Standard),
+                PlacementQuery {
+                    placement: Placement::Shared,
+                    window: Window::Headless,
+                    mode: LaunchMode::Standard,
+                },
                 &limits
             ),
         ),

@@ -154,7 +154,10 @@ pub(super) fn tasks(port: Option<u16>) -> Vec<Task> {
                 }
             };
             super::task(
-                (FAMILY, HOST),
+                super::Family {
+                    name: FAMILY,
+                    host: HOST,
+                },
                 ordinal,
                 Kind::Extract,
                 "/page",

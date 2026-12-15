@@ -139,6 +139,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }
 
+/// Target hop and optional owned-document policy sent by [`Redundant::sent`].
+#[derive(Clone, Copy)]
+struct HopTarget<'a> {
+    hop: &'a Hop,
+    own: Option<OwnDocument<'a>>,
+}
+
 impl Redundant {
     /// A Run's, under its settings, binding its locks to `owner` (ADR 0148).
     pub(crate) fn owned(settings: &Resolved, owner: goodfetch_engine::sync::StateOwner) -> Self {
@@ -183,7 +190,14 @@ impl Redundant {
         let repeatable = repeatable(&hop.method, requester.declares_effect, requester.paid);
         if !(self.coalesces && repeatable) {
             return self
-                .sent(transport, bounds, run, (hop, own), requester, repeatable)
+                .sent(
+                    transport,
+                    bounds,
+                    run,
+                    HopTarget { hop, own },
+                    requester,
+                    repeatable,
+                )
                 .await;
         }
         let identity = Identity::of(requester.session, hop, own.map(|own| own.accepts));
@@ -202,7 +216,14 @@ impl Redundant {
                 }
                 Turn::Lead(lead) => {
                     let outcome = self
-                        .sent(transport, bounds, run, (hop, own), requester, repeatable)
+                        .sent(
+                            transport,
+                            bounds,
+                            run,
+                            HopTarget { hop, own },
+                            requester,
+                            repeatable,
+                        )
                         .await;
                     lead.answer(outcome.clone());
                     return outcome;
@@ -233,17 +254,18 @@ impl Redundant {
         })
     }
 
-    /// Sends `hop` itself, hedged when hedges are on, it is `repeatable`
+    /// Sends `target.hop` itself, hedged when hedges are on, it is `repeatable`
     /// and its route has a threshold.
     async fn sent(
         &self,
         transport: &dyn Transport,
         bounds: &FetchBounds,
         run: OfRun<'_>,
-        (hop, own): (&Hop, Option<OwnDocument<'_>>),
+        target: HopTarget<'_>,
         requester: &Requester<'_>,
         repeatable: bool,
     ) -> Outcome {
+        let HopTarget { hop, own } = target;
         let clock = run.identity.clock();
         if let Some(hedges) = &self.hedges {
             lock(&hedges.budget).sent();

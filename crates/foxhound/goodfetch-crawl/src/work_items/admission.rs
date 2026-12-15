@@ -195,7 +195,7 @@ pub(crate) fn read_syndication(
         invariants,
         policy,
         id,
-        (document, options),
+        syndication::ReadInput { document, options },
         work,
         |url, label| {
             add(

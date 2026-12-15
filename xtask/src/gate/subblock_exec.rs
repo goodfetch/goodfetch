@@ -2849,7 +2849,7 @@ pub(super) fn split_non_rust_junit_by_package(
             workspace,
             xml_text.as_bytes(),
             &event,
-            (before, after),
+            ByteSpan { before, after },
             &mut active_suite,
             &mut by_pkg,
         )?;
@@ -2858,15 +2858,22 @@ pub(super) fn split_non_rust_junit_by_package(
     finalize_non_rust_split(runner, &input_cases, input_suite_totals, by_pkg)
 }
 
+#[derive(Clone, Copy)]
+struct ByteSpan {
+    before: usize,
+    after: usize,
+}
+
 fn process_non_rust_split_event(
     runner: Runner,
     workspace: &WorkspaceMembers,
     input_bytes: &[u8],
     event: &Event<'_>,
-    (before, after): (usize, usize),
+    span: ByteSpan,
     active_suite: &mut Option<ActiveNonRustSuite>,
     by_pkg: &mut BTreeMap<Option<String>, NonRustSplitAcc>,
 ) -> Result<()> {
+    let ByteSpan { before, after } = span;
     match event {
         Event::Start(element) => match active_suite.as_mut() {
             None if element.local_name().as_ref() == b"testsuite" => {

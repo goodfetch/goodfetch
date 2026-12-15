@@ -241,11 +241,14 @@ impl Pages {
                     ..
                 }
         );
-        let input = input::send(
-            (&page.driver, &page.owner, sent),
-            (operation, input),
-            &page.clock,
-        );
+        let input = input::send(input::SendInputArgs {
+            page: &page.driver,
+            owner: &page.owner,
+            sent,
+            operation,
+            input,
+            clock: &page.clock,
+        });
         let sent = tokio::select! {
             biased;
             result = page.life.call(PageEvent::Gesture, input) => result,

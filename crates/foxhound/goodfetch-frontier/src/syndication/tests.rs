@@ -14,8 +14,8 @@ use rstest::rstest;
 use rusqlite::Connection;
 
 use super::{
-    FeedDocument, FeedEntry, MAX_FEED_BYTES, MAX_FEED_ENTRIES, Refusal, SyUpdatePeriod, Unreadable,
-    admit_seed, ended, parse, parse_feed_date, read, read_file, reports,
+    FeedDocument, FeedEntry, MAX_FEED_BYTES, MAX_FEED_ENTRIES, ReadInput, Refusal, SyUpdatePeriod,
+    Unreadable, admit_seed, ended, parse, parse_feed_date, read, read_file, reports,
 };
 use crate::bounds::{self, Bounds};
 use crate::invariants::Invariants;
@@ -220,7 +220,10 @@ fn admits_entries_by_first_matching_rule_and_reports_unreadable_sources() {
         &invariants,
         &policy,
         &good_id,
-        (&doc, ReadOptions::default()),
+        ReadInput {
+            document: &doc,
+            options: ReadOptions::default(),
+        },
         &work,
         |url, label| {
             admitted.push((url.as_str().to_owned(), label.to_owned()));
@@ -310,15 +313,16 @@ fn reports_out_of_scope_entries_and_source_failures() {
     else {
         panic!("broad seed must be added");
     };
+    let broad_doc = links(&["http://other.test/external"]);
     read(
         &connection,
         &invariants,
         &policy,
         &broad_id,
-        (
-            &links(&["http://other.test/external"]),
-            ReadOptions::default(),
-        ),
+        ReadInput {
+            document: &broad_doc,
+            options: ReadOptions::default(),
+        },
         &work,
         |_, _| Ok(alloc_id()),
     )
@@ -428,7 +432,10 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
         &invariants,
         &policy,
         &id,
-        (&atom_doc, ReadOptions::default()),
+        ReadInput {
+            document: &atom_doc,
+            options: ReadOptions::default(),
+        },
         &work,
         |_, _| Ok(alloc()),
     )
@@ -441,13 +448,13 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
         &invariants,
         &policy,
         &id,
-        (
-            &atom_doc,
-            ReadOptions {
+        ReadInput {
+            document: &atom_doc,
+            options: ReadOptions {
                 previous_fetched_at: Some(expected_ts.ms),
                 ..ReadOptions::default()
             },
-        ),
+        },
         &work,
         |_, _| Ok(alloc()),
     )
@@ -460,13 +467,13 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
         &invariants,
         &policy,
         &id,
-        (
-            &atom_doc,
-            ReadOptions {
+        ReadInput {
+            document: &atom_doc,
+            options: ReadOptions {
                 previous_fetched_at: Some(expected_ts.ms - 1_000),
                 ..ReadOptions::default()
             },
-        ),
+        },
         &work,
         |_, _| Ok(alloc()),
     )

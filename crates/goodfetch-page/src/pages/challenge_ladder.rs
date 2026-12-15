@@ -138,7 +138,71 @@ fn load_state_for(wait_until: WaitUntil) -> LoadState {
     }
 }
 
+/// Target navigation and initial challenge metadata for [`Pages::run_filter_retry`].
+struct FilterRetryTarget<'a> {
+    destination: Destination<'a>,
+    wait_until: WaitUntil,
+    initial_url: &'a str,
+    block: &'a Block,
+}
+
+/// Mutable Challenge ladder tracking references threaded across ladder steps.
+struct LadderStateRefs<'a> {
+    ladder: &'a mut ChallengeLadder,
+    seen_loader: &'a mut String,
+    cancel_trace: &'a mut CancelTrace,
+}
+
+/// New document observed during timed challenge wait.
+struct TimedWaitDocument<'a> {
+    response: PageResponse,
+    loader: Option<&'a str>,
+    received: std::time::SystemTime,
+}
+
+/// Navigation target threaded through Human pause steps.
+#[derive(Clone, Copy)]
+struct LadderNavTarget<'a> {
+    destination: Destination<'a>,
+    wait_until: WaitUntil,
+}
+
+/// Event stream and call form context for [`Pages::run_human_pause`].
+#[derive(Clone, Copy)]
+struct HumanPauseContext<'a> {
+    events: Option<&'a Events>,
+    form: Form,
+}
+
 impl Pages {
+    /// Constructs a [`ChallengeLadder`] configured from the Session's and Run's
+    /// settings for `initial` on `page`.
+    fn new_challenge_ladder(&self, page: &OpenPage, initial: &ChallengeInitial) -> ChallengeLadder {
+        let session_own = self
+            .sessions
+            .own_settings(&page.session)
+            .map(|(_, values)| values)
+            .unwrap_or_default();
+        let timeouts = ChallengeTimeouts::resolve(page.run.identity.settings(), &session_own);
+        let present = PresentSteps {
+            human_paused: resolve_human_pause_present(
+                page.run.identity.settings(),
+                &session_own,
+                page.visibility.is_visible(),
+                page.run.engine.has_live_view(),
+            ),
+            ..PresentSteps::default()
+        };
+        ChallengeLadder::new(
+            initial.block.cause.clone(),
+            initial.response.url.clone(),
+            initial.response.status,
+            present,
+            timeouts,
+            page.clock,
+        )
+    }
+
     /// Runs the Challenge ladder for `initial` on `page_id`, returning the
     /// cleared navigation and its consent-detected flag on pass, or
     /// `challenge_unsolved` (or lifecycle cancellation) on failure.
@@ -167,29 +231,7 @@ impl Pages {
         };
         let _excluded_wait = page.driver.begin_excluded_wait(&initial.response.url);
 
-        let session_own = self
-            .sessions
-            .own_settings(&page.session)
-            .map(|(_, values)| values)
-            .unwrap_or_default();
-        let timeouts = ChallengeTimeouts::resolve(page.run.identity.settings(), &session_own);
-        let present = PresentSteps {
-            human_paused: resolve_human_pause_present(
-                page.run.identity.settings(),
-                &session_own,
-                page.visibility.is_visible(),
-                page.run.engine.has_live_view(),
-            ),
-            ..PresentSteps::default()
-        };
-        let mut ladder = ChallengeLadder::new(
-            initial.block.cause.clone(),
-            initial.response.url.clone(),
-            initial.response.status,
-            present,
-            timeouts,
-            page.clock,
-        );
+        let mut ladder = self.new_challenge_ladder(page, &initial);
         let mut cancel_trace = CancelTrace::new(page, page_id, &ladder);
 
         let initial_url = initial.response.url;
@@ -200,10 +242,18 @@ impl Pages {
             if let Some(cleared) = Box::pin(self.run_filter_retry(
                 page_id,
                 page,
-                (destination, wait_until),
-                (&initial_url, &initial.block),
+                FilterRetryTarget {
+                    destination,
+                    wait_until,
+                    initial_url: &initial_url,
+                    block: &initial.block,
+                },
                 events,
-                (&mut ladder, &mut seen_loader, &mut cancel_trace),
+                LadderStateRefs {
+                    ladder: &mut ladder,
+                    seen_loader: &mut seen_loader,
+                    cancel_trace: &mut cancel_trace,
+                },
             ))
             .await?
             {
@@ -244,8 +294,11 @@ impl Pages {
                 .run_human_pause(
                     page_id,
                     page,
-                    (destination, wait_until),
-                    (events, form),
+                    LadderNavTarget {
+                        destination,
+                        wait_until,
+                    },
+                    HumanPauseContext { events, form },
                     &mut ladder,
                     &mut cancel_trace,
                 )
@@ -272,11 +325,21 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until): (Destination<'_>, WaitUntil),
-        (initial_url, block): (&str, &Block),
+        target: FilterRetryTarget<'_>,
         events: Option<&Events>,
-        (ladder, seen_loader, cancel_trace): (&mut ChallengeLadder, &mut String, &mut CancelTrace),
+        state: LadderStateRefs<'_>,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
+        let FilterRetryTarget {
+            destination,
+            wait_until,
+            initial_url,
+            block,
+        } = target;
+        let LadderStateRefs {
+            ladder,
+            seen_loader,
+            cancel_trace,
+        } = state;
         cancel_trace.set_step(ChallengeStep::FilterRetry, ladder);
         let remaining = ladder.remaining_budget();
         let retry_outcome = tokio::select! {
@@ -310,7 +373,10 @@ impl Pages {
             result = self.retry_challenge_without_lists(
                 page_id,
                 page,
-                (destination, wait_until),
+                super::blocking_off::RetryTarget {
+                    destination,
+                    wait_until,
+                },
                 initial_url,
                 block,
                 events,
@@ -490,7 +556,11 @@ impl Pages {
                             page_id,
                             page,
                             destination,
-                            (new_response, Some(seen_loader.as_str()), received),
+                            TimedWaitDocument {
+                                response: new_response,
+                                loader: Some(seen_loader.as_str()),
+                                received,
+                            },
                             ladder,
                             cancel_trace,
                         )
@@ -512,10 +582,15 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         destination: Destination<'_>,
-        (mut new_response, loader, received): (PageResponse, Option<&str>, std::time::SystemTime),
+        document: TimedWaitDocument<'_>,
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
+        let TimedWaitDocument {
+            response: mut new_response,
+            loader,
+            received,
+        } = document;
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
             block,
@@ -608,11 +683,12 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until): (Destination<'_>, WaitUntil),
-        (events, form): (Option<&Events>, Form),
+        nav: LadderNavTarget<'_>,
+        ctx: HumanPauseContext<'_>,
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
+        let HumanPauseContext { events, form } = ctx;
         let params = PagePauseParams {
             page_id: page_id.clone(),
             reason: Some(format!(
@@ -633,15 +709,8 @@ impl Pages {
         .await;
         match paused {
             Ok(_) => {
-                self.rejudge_after_human_pause(
-                    page_id,
-                    page,
-                    (destination, wait_until),
-                    events,
-                    ladder,
-                    cancel_trace,
-                )
-                .await
+                self.rejudge_after_human_pause(page_id, page, nav, events, ladder, cancel_trace)
+                    .await
             }
             Err(error) if error.code() == DEADLINE_EXCEEDED.name => {
                 let record = ladder.record_step(
@@ -712,11 +781,15 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        (destination, wait_until): (Destination<'_>, WaitUntil),
+        nav: LadderNavTarget<'_>,
         events: Option<&Events>,
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
+        let LadderNavTarget {
+            destination,
+            wait_until,
+        } = nav;
         let page_events = match self.events(page_id) {
             Ok(events) => events,
             Err(error) => {

@@ -159,26 +159,33 @@ impl PluginSettings {
         &self.secret
     }
 
-    /// The variables of the Plugin's environment `manifest`'s `env`
+    /// The variables of the Plugin's environment `context.manifest`'s `env`
     /// declares, each valued from the field it names: a string as it is,
     /// another value as its JSON text, and none for a field left out or
-    /// `null`. A secret field's reference is resolved by `secrets` for the
-    /// Run `run_id`, under its key, from `layer`, for a first-party Plugin by
-    /// default (so it receives cloud credentials as Secrets from the engine,
-    /// ADR 0033) and for a third-party or Private Plugin only when the
-    /// Operator policy's `approved` covers its value; each release is recorded
-    /// in the Audit log as `plugin_secret_value_released`.
+    /// `null`. A secret field's reference is resolved by `context.secrets` for
+    /// the Run `context.run_id`, under its key, from `context.layer`, for a
+    /// first-party Plugin by default (so it receives cloud credentials as
+    /// Secrets from the engine, ADR 0033) and for a third-party or Private
+    /// Plugin only when the Operator policy's `context.approved` covers its
+    /// value; each release is recorded in the Audit log as
+    /// `plugin_secret_value_released`.
     ///
     /// # Errors
     ///
     /// [`EnvironmentError`]'s.
     pub async fn environment(
         &self,
-        name: &str,
-        (manifest, approved, plugin_origin): (&PluginManifest, &Approvals, PluginOrigin),
-        secrets: &RunSecrets,
-        (run_id, layer): (&RunId, Option<SettingsLayer>),
+        context: EnvironmentContext<'_>,
     ) -> Result<BTreeMap<String, String>, EnvironmentError> {
+        let EnvironmentContext {
+            name,
+            manifest,
+            approved,
+            plugin_origin,
+            secrets,
+            run_id,
+            layer,
+        } = context;
         let mut environment = BTreeMap::new();
         for (variable, field) in &manifest.env {
             let path: Vec<String> = field.split('.').map(str::to_owned).collect();
@@ -244,6 +251,26 @@ impl PluginSettings {
         }
         Ok(environment)
     }
+}
+
+/// Context for resolving a Plugin's declared environment variables and secret
+/// values in [`PluginSettings::environment`].
+#[derive(Clone, Copy)]
+pub struct EnvironmentContext<'a> {
+    /// The Plugin's manifest name.
+    pub name: &'a str,
+    /// The Plugin's manifest declaring `env` variables and grants.
+    pub manifest: &'a PluginManifest,
+    /// Operator policy approvals for the Plugin.
+    pub approved: &'a Approvals,
+    /// Whether the Plugin is first-party, third-party, or Private.
+    pub plugin_origin: PluginOrigin,
+    /// Run-scoped secret resolver and audit sink.
+    pub secrets: &'a RunSecrets,
+    /// The Run whose Secrets are being resolved.
+    pub run_id: &'a RunId,
+    /// Settings layer that configured the Plugin's entry, if any.
+    pub layer: Option<SettingsLayer>,
 }
 
 /// A Plugin's settings its manifest's schema refuses: `setting_invalid`.

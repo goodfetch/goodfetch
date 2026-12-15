@@ -540,7 +540,11 @@ pub(crate) async fn judge_with_read(
             } => {
                 by_page_check(
                     judging,
-                    (login_page.as_ref(), expected_page.as_ref(), declared.layer),
+                    ActivePageCheck {
+                        login_page: login_page.as_ref(),
+                        expected_page: expected_page.as_ref(),
+                        layer: declared.layer,
+                    },
                     response,
                     detected,
                 )
@@ -553,18 +557,26 @@ pub(crate) async fn judge_with_read(
     verdict
 }
 
+/// Active precompiled Page check matchers and owning layer for [`by_page_check`].
+struct ActivePageCheck<'a> {
+    login_page: Option<&'a CompiledMatch>,
+    expected_page: Option<&'a CompiledMatch>,
+    layer: SettingsLayer,
+}
+
 /// The verdict of the Session's own precompiled Page check (zero glob or
 /// regex compilations per navigation, ADR 0140's C4).
 async fn by_page_check(
     judging: &Judging<'_>,
-    (login_page, expected_page, layer): (
-        Option<&CompiledMatch>,
-        Option<&CompiledMatch>,
-        SettingsLayer,
-    ),
+    check: ActivePageCheck<'_>,
     response: &PageResponse,
     detected: NavigationRead,
 ) -> Result<(), CallError> {
+    let ActivePageCheck {
+        login_page,
+        expected_page,
+        layer,
+    } = check;
     let matches = |matcher: &CompiledMatch| -> Result<bool, CallError> {
         match matcher {
             CompiledMatch::Url(pattern) => Ok(pattern.matches(&response.url)),

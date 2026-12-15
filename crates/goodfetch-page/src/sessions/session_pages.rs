@@ -54,7 +54,7 @@ use crate::dialogs::PageDialogs;
 use crate::errors::page_closed;
 use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
-use crate::hiding::{Hiding, PageHiding, Sheets};
+use crate::hiding::{Hiding, PageHiding, Sheets, StartHiding};
 use crate::init_scripts::InitScripts;
 use crate::interception::{
     CharsetRefetch, ConsentHandling, OnDocument, PageHooks, PageInterception,
@@ -297,10 +297,17 @@ impl Sessions {
     /// page's init scripts (H7, M20).
     fn taking_in(
         &self,
-        (page, driver, (run, tasks)): (&PageId, &PageDriver, (&Arc<BrowserRun>, &RunIdentity)),
+        page_ctx: TakingInPage<'_>,
         in_browser: InBrowser,
-        (stream, observer): (&Events, Option<Observer>),
+        event_ctx: TakingInEvents<'_>,
     ) -> (TakenIn, Refusals, Vec<OnChild>) {
+        let TakingInPage {
+            page,
+            driver,
+            run,
+            tasks,
+        } = page_ctx;
+        let TakingInEvents { stream, observer } = event_ctx;
         let refusals = Refusals::default();
         let served = Arc::new(watch::Sender::new(page.clone()));
         let events = PageEvents::start(
@@ -381,9 +388,17 @@ impl Sessions {
         let unkept = tasks.token().clone().drop_guard();
         let starting = run.identity.starting_on(&tasks);
         let (mut taken_in, refusals, in_frames) = self.taking_in(
-            (&page, &driver, (&run, &starting)),
+            TakingInPage {
+                page: &page,
+                driver: &driver,
+                run: &run,
+                tasks: &starting,
+            },
             in_browser,
-            (&stream, observer),
+            TakingInEvents {
+                stream: &stream,
+                observer,
+            },
         );
         if let (Some(refused), Some(events)) = (
             open.fingerprint
@@ -398,9 +413,19 @@ impl Sessions {
         let (order, pointer) = GestureOrder::new();
         let (routed, fingerprint_script) = self
             .hold(
-                (&mut taken_in, &session, (&tasks, &starting)),
-                (&driver, &open),
-                (refusals, in_frames, pointer),
+                HoldPage {
+                    taken_in: &mut taken_in,
+                    session: &session,
+                    tasks: &tasks,
+                    starting: &starting,
+                    driver: &driver,
+                    open: &open,
+                },
+                HoldParts {
+                    refusals,
+                    in_frames,
+                    pointer,
+                },
             )
             .await?;
         if !open.pages.open() {
@@ -622,14 +647,22 @@ impl Sessions {
 
     async fn hold(
         &self,
-        (taken_in, session, (tasks, starting)): (
-            &mut TakenIn,
-            &SessionId,
-            (&TaskStarter, &RunIdentity),
-        ),
-        (driver, open): (&PageDriver, &Arc<Session>),
-        (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
+        page_ctx: HoldPage<'_>,
+        parts: HoldParts,
     ) -> Result<(watch::Receiver<usize>, Option<String>), CallError> {
+        let HoldPage {
+            taken_in,
+            session,
+            tasks,
+            starting,
+            driver,
+            open,
+        } = page_ctx;
+        let HoldParts {
+            refusals,
+            in_frames,
+            pointer,
+        } = parts;
         let (run, settings) = (&open.run, &open.settings);
         let fingerprint_script =
             apply_opening_scripts(driver, open, session, &taken_in.page).await?;
@@ -649,14 +682,16 @@ impl Sessions {
         // Live hiding and the Consent prompt runner share each document's
         // one hiding sheet.
         let sheets = Arc::new(Sheets::new(driver, starting));
-        let live = PageHiding::start(
-            (taken_in.served.subscribe(), session),
+        let live = PageHiding::start(StartHiding {
+            page_id: taken_in.served.subscribe(),
+            session_id: session,
             driver,
-            (starting, &run.trace),
-            &held.clean_up,
-            &sheets,
-            &open.hiding,
-        )
+            identity: starting,
+            trace: &run.trace,
+            clean_up: &held.clean_up,
+            sheets: &sheets,
+            session: &open.hiding,
+        })
         .await?;
         taken_in.hiding = Some(Hiding::new(live, Arc::clone(&sheets)));
         let consent = self
@@ -1066,6 +1101,38 @@ impl Sessions {
 pub(super) fn next_page_id(state: &mut State) -> PageId {
     state.page_ids_given += 1;
     PageId(format!("page-{}", state.page_ids_given))
+}
+
+/// Page identity and run context passed to [`Sessions::taking_in`].
+#[derive(Clone, Copy)]
+struct TakingInPage<'a> {
+    page: &'a PageId,
+    driver: &'a PageDriver,
+    run: &'a Arc<BrowserRun>,
+    tasks: &'a RunIdentity,
+}
+
+/// Event stream and optional observer passed to [`Sessions::taking_in`].
+struct TakingInEvents<'a> {
+    stream: &'a Events,
+    observer: Option<Observer>,
+}
+
+/// Page adoption context passed to [`Sessions::hold`].
+struct HoldPage<'a> {
+    taken_in: &'a mut TakenIn,
+    session: &'a SessionId,
+    tasks: &'a TaskStarter,
+    starting: &'a RunIdentity,
+    driver: &'a PageDriver,
+    open: &'a Arc<Session>,
+}
+
+/// Owned adoption parts passed to [`Sessions::hold`].
+struct HoldParts {
+    refusals: Refusals,
+    in_frames: Vec<OnChild>,
+    pointer: PointerAsks,
 }
 
 /// The number a Page ID gives it in the order Page IDs are given.

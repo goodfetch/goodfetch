@@ -160,12 +160,25 @@ impl Pages {
             read_event,
             &argument,
             remaining,
-            (form, locator_ref, &deadline, masks),
+            LocatorErrorCtx {
+                form,
+                locator_ref,
+                deadline: &deadline,
+                masks,
+            },
         )
         .await?;
         let snapshot = aria_snapshot::render(&tree, masks, params.depth);
         Ok(AriaSnapshot { snapshot })
     }
+}
+
+/// Error-formatting context passed to [`poll_locator_tree`].
+struct LocatorErrorCtx<'a> {
+    form: Form,
+    locator_ref: LocatorRef<'a>,
+    deadline: &'a goodfetch_engine::deadline::Deadline,
+    masks: &'a Masks,
 }
 
 /// Polls `locator_script` until the locator matches a unique element or the
@@ -177,14 +190,14 @@ async fn poll_locator_tree(
     read_event: PageEvent,
     argument: &serde_json::Value,
     remaining: Duration,
-    error_ctx: (
-        Form,
-        LocatorRef<'_>,
-        &goodfetch_engine::deadline::Deadline,
-        &Masks,
-    ),
+    error_ctx: LocatorErrorCtx<'_>,
 ) -> Result<aria_snapshot::AriaNode, CallError> {
-    let (form, locator_ref, deadline, masks) = error_ctx;
+    let LocatorErrorCtx {
+        form,
+        locator_ref,
+        deadline,
+        masks,
+    } = error_ctx;
     let script = aria_snapshot::locator_script();
     let mut expired = std::pin::pin!(page.run.progress.sleep_unpaused(&page.clock, remaining));
     let mut sync_closed_roots = true;

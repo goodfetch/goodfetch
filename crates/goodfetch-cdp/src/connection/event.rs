@@ -52,6 +52,13 @@ impl PartialEq for Event {
     }
 }
 
+/// Identifying header fields of a CDP event frame received on a connection.
+pub(super) struct EventHeader {
+    pub(super) method: String,
+    pub(super) session: Option<SessionId>,
+    pub(super) number: u64,
+}
+
 impl Event {
     /// The event `method` with `params`, as a browser sends one on its own
     /// session, numbered 0, as no connection took it in; its decodes are
@@ -61,26 +68,30 @@ impl Event {
             Bytes::from(serde_json::to_vec(params).expect("invariant: a JSON value serializes"));
         let params = Some(0..message.len());
         Self::sent(
-            (method.into(), None, 0),
+            EventHeader {
+                method: method.into(),
+                session: None,
+                number: 0,
+            },
             message,
             params,
             CountedWork::default(),
         )
     }
 
-    /// The event `method` the browser sent on `session` as `message`, the
-    /// `number`th the connection took in, its params at `params` in it; its
-    /// decodes are counted on `work`.
+    /// The event `header.method` the browser sent on `header.session` as
+    /// `message`, the `header.number`th the connection took in, its params at
+    /// `params` in it; its decodes are counted on `work`.
     pub(super) fn sent(
-        (method, session, number): (String, Option<SessionId>, u64),
+        header: EventHeader,
         message: Bytes,
         params: Option<Range<usize>>,
         work: CountedWork,
     ) -> Self {
         Self {
-            method,
-            session,
-            number,
+            method: header.method,
+            session: header.session,
+            number: header.number,
             message,
             params,
             decoded: OnceLock::new(),

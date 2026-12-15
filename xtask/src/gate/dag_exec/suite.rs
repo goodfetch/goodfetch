@@ -21,6 +21,33 @@ use super::process::{classify_failure, effective_exit, interrupted_result};
 use crate::budgets::timings::{format_step_cgroup, resolve_cgroup_dir, sample_cgroup_snapshot};
 use crate::runners::Runner;
 
+#[derive(Clone, Copy)]
+pub(super) struct L2SubblockKeys<'a> {
+    pub(super) spec: &'a super::super::subblock_key::SubblockSpec,
+    pub(super) jkey: &'a super::super::journal::JournalKey,
+    pub(super) content_key: &'a super::super::subblock_key::ContentKey,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RustChunkFlags {
+    pub(super) chunked_rust: bool,
+    pub(super) capture_insta_refs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RustPhaseFlags {
+    all_rust_reused: bool,
+    chunked_rust: bool,
+    capture_insta_refs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkedFinalFlags {
+    non_rust_waived: bool,
+    suite_audit_failed: bool,
+    inv_failed: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct SuiteFaults {
     pub(super) audit_failed: bool,
@@ -399,17 +426,14 @@ impl ProcessStepExecutor {
             &paths,
             &mut l1_state,
         )?;
-        let all_rust_reused = !rust_crates.is_empty() && missing_rust_crates.is_empty();
-        let chunked_rust =
-            self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size;
-        let capture_insta_refs =
-            step_name == "pre-merge" && (chunked_rust || (l1_active && !rust_crates.is_empty()));
+        let rust_flags =
+            self.rust_phase_flags(step_name, l1_active, rust_crates, &missing_rust_crates);
         let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
             &[("GOODFETCH_TEST_KEEP_GOING", "1")]
         } else {
             &[]
         };
-        if !chunked_rust
+        if !rust_flags.chunked_rust
             && let Some(early) =
                 self.ensure_docs_samples_extracted(step_name, &target, start, started_epoch)?
         {
@@ -424,7 +448,7 @@ impl ProcessStepExecutor {
             rust_crates,
             &missing_rust_crates,
             missing_doctest_crates,
-            (all_rust_reused, chunked_rust, capture_insta_refs),
+            rust_flags,
             extra_env,
             &paths,
             &mut state,
@@ -445,7 +469,10 @@ impl ProcessStepExecutor {
             nextest_profile,
             &raw_non_rust_scope,
             rust_crates,
-            (l1_active, chunked_rust && !all_rust_reused),
+            (
+                l1_active,
+                rust_flags.chunked_rust && !rust_flags.all_rust_reused,
+            ),
             docs_site_prebuilt,
             extra_env,
             request.node.demand,
@@ -469,6 +496,24 @@ impl ProcessStepExecutor {
             cg_dir.as_deref(),
             cg_before,
         )
+    }
+    fn rust_phase_flags(
+        &self,
+        step_name: &str,
+        l1_active: bool,
+        rust_crates: &[String],
+        missing_rust_crates: &[String],
+    ) -> RustPhaseFlags {
+        let all_rust_reused = !rust_crates.is_empty() && missing_rust_crates.is_empty();
+        let chunked_rust =
+            self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size;
+        let capture_insta_refs =
+            step_name == "pre-merge" && (chunked_rust || (l1_active && !rust_crates.is_empty()));
+        RustPhaseFlags {
+            all_rust_reused,
+            chunked_rust,
+            capture_insta_refs,
+        }
     }
     #[expect(
         clippy::too_many_arguments,
@@ -538,12 +583,17 @@ impl ProcessStepExecutor {
         rust_crates: &[String],
         missing_rust_crates: &[String],
         missing_doctest_crates: Vec<String>,
-        (all_rust_reused, chunked_rust, capture_insta_refs): (bool, bool, bool),
+        flags: RustPhaseFlags,
         extra_env: &[(&str, &str)],
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
         l1_state: &mut SuiteL1State,
     ) -> Result<Option<i32>, FatalGateError> {
+        let RustPhaseFlags {
+            all_rust_reused,
+            chunked_rust,
+            capture_insta_refs,
+        } = flags;
         if !all_rust_reused {
             if let Some(code) = self.prepare_suite_rust_setup(
                 request,
@@ -712,7 +762,11 @@ impl ProcessStepExecutor {
             state,
             l1_state,
             &ev_dirs_snapshot,
-            (non_rust_waived, suite_audit_failed, inv_failed),
+            ChunkedFinalFlags {
+                non_rust_waived,
+                suite_audit_failed,
+                inv_failed,
+            },
             timing_exit,
             elapsed,
         ))
@@ -728,10 +782,15 @@ impl ProcessStepExecutor {
         state: ChunkedSuiteState,
         l1_state: &SuiteL1State,
         ev_dirs_snapshot: &[String],
-        (non_rust_waived, suite_audit_failed, inv_failed): (bool, bool, bool),
+        flags: ChunkedFinalFlags,
         timing_exit: i32,
         elapsed: u64,
     ) -> RawExecutionResult {
+        let ChunkedFinalFlags {
+            non_rust_waived,
+            suite_audit_failed,
+            inv_failed,
+        } = flags;
         let halted = state.halt_kind.is_halted();
         let record_status = if state.overall != 0 || halted || inv_failed {
             RecordStatus::Fail

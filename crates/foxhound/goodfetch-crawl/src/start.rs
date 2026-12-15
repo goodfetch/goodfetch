@@ -211,16 +211,17 @@ impl CrawlRuntime {
     ) -> Result<RunStarted, CallError> {
         let future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<CrawlStarted, CallError>> + Send>,
-        > = Box::pin(start_with_options(
+        > = Box::pin(start_with_options(StartArgs {
             params,
-            Some(initial_seeds),
-            Some(options),
+            override_seeds: Some(initial_seeds),
+            partition_options: Some(options),
             context,
-            self.crawls.clone(),
-            (self.tiers.clone(), self.sinks),
-            self.redeclared.clone(),
-            self.pages.clone(),
-        ));
+            crawls: self.crawls.clone(),
+            tiers: self.tiers.clone(),
+            sinks: self.sinks,
+            redeclared: self.redeclared.clone(),
+            pages: self.pages.clone(),
+        }));
         future.await.map(|started| started.started)
     }
 
@@ -818,14 +819,28 @@ impl CrawlRuntime {
     }
 }
 
-async fn drive_resumed_crawl(
+struct ResumedCrawlArgs {
     run: goodfetch_engine::runs::RunParts,
     context: CallContext,
     settings: RunSettings,
     sinks: Sinks,
     redeclared: Redeclared,
-    (crawls, tiers, opening): (Crawls, FetchTiers, OpeningGuard),
-) {
+    crawls: Crawls,
+    tiers: FetchTiers,
+    opening: OpeningGuard,
+}
+
+async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
+    let ResumedCrawlArgs {
+        run,
+        context,
+        settings,
+        sinks,
+        redeclared,
+        crawls,
+        tiers,
+        opening,
+    } = args;
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
     // meets the Run's minimum ends it. Read the Run's declared Datasets so
     // inherited Sinks that were inactive for undeclared Datasets stay inactive
@@ -866,13 +881,15 @@ async fn drive_resumed_crawl(
     };
     let hooks = redeclared.record(run.identity().id(), run.state()).await;
     // Boxed: the resumed delivery's future is large.
-    Box::pin(delivery::resume(
+    Box::pin(delivery::resume(delivery::ResumeArgs {
         run,
         context,
         settings,
-        (crawls, tiers, opening),
+        crawls,
+        tiers,
+        opening,
         hooks,
-    ))
+    }))
     .await;
 }
 
@@ -921,7 +938,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
                     params,
                     context,
                     crawls.clone(),
-                    (starting.clone(), sinks),
+                    starting.clone(),
+                    sinks,
                     redeclared.clone(),
                     pages.clone(),
                 )
@@ -977,14 +995,16 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
                 let opening = crawls.begin_opening(run.identity.id().clone());
-                Box::pin(drive_resumed_crawl(
+                Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
                     run,
                     context,
                     settings,
                     sinks,
                     redeclared,
-                    (crawls, tiers, opening),
-                ))
+                    crawls,
+                    tiers,
+                    opening,
+                }))
             }),
             DRIVING,
         )
@@ -1071,20 +1091,22 @@ async fn start(
     params: CrawlStartParams,
     context: CallContext,
     crawls: Crawls,
-    tiers_and_sinks: (FetchTiers, Sinks),
+    tiers: FetchTiers,
+    sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
-    Box::pin(start_with_options(
+    Box::pin(start_with_options(StartArgs {
         params,
-        None,
-        None,
+        override_seeds: None,
+        partition_options: None,
         context,
         crawls,
-        tiers_and_sinks,
+        tiers,
+        sinks,
         redeclared,
         pages,
-    ))
+    }))
     .await
 }
 
@@ -1180,118 +1202,272 @@ async fn validate_crawl_config(
     Ok((fragments, avoid_trap_links, labels, datasets))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
-)]
-async fn start_with_options(
-    mut params: CrawlStartParams,
+struct StartArgs {
+    params: CrawlStartParams,
     override_seeds: Option<Vec<Seed>>,
     partition_options: Option<PartitionStartOptions>,
     context: CallContext,
     crawls: Crawls,
-    (tiers, sinks): (FetchTiers, Sinks),
+    tiers: FetchTiers,
+    sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
-) -> Result<CrawlStarted, CallError> {
+}
+
+async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
+    let mut params = args.params;
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     client_start_preflight(&params.tags, params.detached, in_program(&params))?;
     let given_timeout = parse_given_timeout(&params)?;
-    let given = std::mem::take(&mut params.limits);
-    let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
-    let work = context.runs().counted_work();
-    let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
+    let limits = StartLimits::checked(
+        std::mem::take(&mut params.limits),
+        run_id.as_ref(),
+        &args.context,
+    )
+    .await?;
+    let work = args.context.runs().counted_work();
+    let pages = code_free::declare(&mut params, &args.pages, &work, &args.context).await?;
     let own_sinks = run_own_sinks(&params.settings);
-    let settings = opened_settings(&mut params, &context).await?;
-    let timeout = match given_timeout {
-        GivenTimeout::Explicit(timeout) => timeout,
-        GivenTimeout::Inherit => settings.resolved().get(&TIMEOUT_RUN),
-    };
-    let (fragments, avoid_trap_links, labels, datasets) =
-        validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
-    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
+    let budget = open_start_budget(&mut params, given_timeout, limits, &args.context).await?;
+    let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
+        &params,
+        &budget.settings,
+        pages,
+        args.sinks,
+        &own_sinks,
+        &args.context,
+    )
+    .await?;
+    let unpacked = UnpackedPartitionOptions::from_option(args.partition_options);
     let invariants = Invariants::of_settings(
-        settings.resolved(),
+        budget.settings.resolved(),
         &params.labels,
         fragments,
         avoid_trap_links.clone(),
     )?
     .with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
-        &context,
+        &args.context,
         run_id.as_ref(),
         checkpoint.as_deref(),
         &invariants,
         &datasets,
     )
     .await?;
-    let keys = context.runs().keys(settings.resolved());
-    let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
-    let record_path = record_output_path(params.recording.as_ref());
+    let seeds: Vec<Seed> = args
+        .override_seeds
+        .unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
-    let replayed = open_replay(
-        params.recording.as_ref(),
-        params.recording_bytes.as_deref(),
-        settings.resolved(),
-        &context,
-    )
-    .await?;
-    let egress = crawl_domain_policy(settings.resolved(), replayed.is_some())?;
-    let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
-    let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
-    let hooks = params.hooks;
+    let (recording, egress) =
+        prepare_recording_and_egress(&params, budget.settings.resolved(), &args.context).await?;
+    let declarations = StartDeclarations {
+        opening: datasets.clone(),
+        declared: params.labels,
+        serving: invariants.clone(),
+        crawl: CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone()),
+        labels,
+        hooks: params.hooks,
+    };
     if let Some(checkpoint) = checkpoint {
         let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
-        return resume_from_start(
-            (&context, run_id, Some(checkpoint), params.detached),
-            (replayed, record_path, software_label(&context)),
-            (settings, limits, timeout),
-            (redeclared, &crawls),
-            (opening, declared, serving.payloads().clone(), crawl),
-            hooks,
-            existing_seeds.unwrap_or_default(),
+        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), params.detached);
+        return resume_from_checkpoint(
+            target,
+            recording,
+            budget,
+            args.redeclared,
+            &args.crawls,
+            declarations,
+            existing_seeds,
         )
         .await;
     }
-    let checked = if existing_seeds.is_some() {
-        Vec::new()
-    } else {
-        work_items::check_seeds(&invariants, seeds, &work)?
-    };
-    let admitted = code_free::admitted(params.extraction.as_ref(), checked);
+    let admitted = admitted_seeds(
+        existing_seeds.is_some(),
+        params.extraction.as_ref(),
+        &invariants,
+        seeds,
+        &work,
+    )?;
+    open_and_finish_start(OpenAndFinishStartArgs {
+        run_id,
+        tags: params.tags,
+        inputs,
+        detached: params.detached,
+        invariants,
+        datasets,
+        avoid_trap_links,
+        admitted,
+        unpacked,
+        recording,
+        context: args.context,
+        crawls: args.crawls,
+        tiers: args.tiers,
+        sinks: args.sinks,
+        own_sinks,
+        redeclared: args.redeclared,
+        budget,
+        egress,
+        declarations,
+        existing_seeds,
+    })
+    .await
+}
+
+async fn resume_from_checkpoint(
+    target: ResumeTarget<'_>,
+    recording: RecordingSetup,
+    budget: StartBudget,
+    redeclared: Redeclared,
+    crawls: &Crawls,
+    declarations: StartDeclarations,
+    existing_seeds: Option<Vec<Enqueued>>,
+) -> Result<CrawlStarted, CallError> {
+    let software = software_label(target.context);
+    let (kept, hooks) = declarations.into_kept();
+    resume_from_start(ResumeFromStartArgs {
+        target,
+        recording,
+        software,
+        budget,
+        redeclared,
+        crawls,
+        kept,
+        hooks,
+        seeds: existing_seeds.unwrap_or_default(),
+    })
+    .await
+}
+
+fn admitted_seeds(
+    has_existing: bool,
+    extraction: Option<&goodfetch_protocol::foxhound::crawl::CrawlExtraction>,
+    invariants: &Invariants,
+    seeds: Vec<Seed>,
+    work: &goodfetch_counted_work::CountedWork,
+) -> Result<Vec<work_items::CheckedSeed>, CallError> {
+    if has_existing {
+        return Ok(Vec::new());
+    }
+    Ok(code_free::admitted(
+        extraction,
+        work_items::check_seeds(invariants, seeds, work)?,
+    ))
+}
+
+struct OpenAndFinishStartArgs {
+    run_id: Option<RunId>,
+    tags: goodfetch_protocol::run::Tags,
+    inputs: BTreeMap<StartInput, serde_json::Value>,
+    detached: bool,
+    invariants: Invariants,
+    datasets: Datasets,
+    avoid_trap_links: labels::TrapLinksAvoidance,
+    admitted: Vec<CheckedSeed>,
+    unpacked: UnpackedPartitionOptions,
+    recording: RecordingSetup,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    own_sinks: BTreeSet<String>,
+    redeclared: Redeclared,
+    budget: StartBudget,
+    egress: Policy,
+    declarations: StartDeclarations,
+    existing_seeds: Option<Vec<Enqueued>>,
+}
+
+async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
+    let keys = args.context.runs().keys(args.budget.settings.resolved());
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
-    let started = open_crawl_run(
-        &context,
-        (run_id, params.tags, inputs, params.detached, timeout),
-        &settings,
-        &avoid_trap_links,
-        initialize(
-            invariants,
-            (declared.clone(), datasets, crawl.clone(), hooks.clone()),
-            keys,
-            egress.clone(),
-            admitted,
-            unpacked.membership_writer,
-            Arc::clone(&new_answers),
-        ),
-        unpacked.extra_limit_scopes,
+    let init = initialize(InitializeArgs {
+        invariants: args.invariants,
+        declared: args.declarations.declared.clone(),
+        datasets: args.datasets,
+        recording: args.declarations.crawl.clone(),
+        hooks: args.declarations.hooks.clone(),
+        keys,
+        seeding: args.egress.clone(),
+        admitted: args.admitted,
+        membership_writer: args.unpacked.membership_writer,
+        kept_answers: Arc::clone(&new_answers),
+    });
+    let started = open_crawl_run(OpenCrawlRunArgs {
+        context: &args.context,
+        run_id: args.run_id,
+        tags: args.tags,
+        inputs: args.inputs,
+        detached: args.detached,
+        timeout: args.budget.timeout,
+        settings: &args.budget.settings,
+        avoid_trap_links: &args.avoid_trap_links,
+        init,
+        extra_limit_scopes: args.unpacked.extra_limit_scopes,
+    })
+    .await?;
+    Box::pin(finish_started(FinishStartedArgs {
+        started,
+        detached: args.detached,
+        recording: args.recording,
+        partition: PartitionTarget {
+            router: args.unpacked.router,
+            initial_held_domains: args.unpacked.initial_held_domains,
+        },
+        context: args.context,
+        crawls: args.crawls,
+        tiers: args.tiers,
+        sinks: args.sinks,
+        own_sinks: args.own_sinks,
+        redeclared: args.redeclared,
+        budget: args.budget,
+        egress: args.egress,
+        declarations: args.declarations,
+        new_answers,
+        existing_seeds: args.existing_seeds,
+    }))
+    .await
+}
+
+async fn open_start_budget(
+    params: &mut CrawlStartParams,
+    given_timeout: GivenTimeout,
+    limits: StartLimits,
+    context: &CallContext,
+) -> Result<StartBudget, CallError> {
+    let settings = opened_settings(params, context).await?;
+    let timeout = match given_timeout {
+        GivenTimeout::Explicit(timeout) => timeout,
+        GivenTimeout::Inherit => settings.resolved().get(&TIMEOUT_RUN),
+    };
+    Ok(StartBudget {
+        settings,
+        limits,
+        timeout,
+    })
+}
+
+async fn prepare_recording_and_egress(
+    params: &CrawlStartParams,
+    resolved: &Resolved,
+    context: &CallContext,
+) -> Result<(RecordingSetup, Policy), CallError> {
+    let record_path = record_output_path(params.recording.as_ref());
+    let replayed = open_replay(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        resolved,
+        context,
     )
     .await?;
-    Box::pin(finish_started(
-        (started, params.detached),
-        (replayed, record_path),
-        (unpacked.router, unpacked.initial_held_domains),
-        context,
-        crawls,
-        (tiers, sinks, own_sinks),
-        redeclared,
-        (limits, timeout),
-        settings,
+    let egress = crawl_domain_policy(resolved, replayed.is_some())?;
+    Ok((
+        RecordingSetup {
+            replayed,
+            record_path,
+        },
         egress,
-        (opening, declared, serving, crawl, labels, hooks),
-        (new_answers, existing_seeds),
     ))
-    .await
 }
 
 /// The Sink names explicitly set in the crawl Run's own `settings` map (either
@@ -1344,20 +1520,32 @@ fn parse_given_timeout(params: &CrawlStartParams) -> Result<GivenTimeout, CallEr
     }
 }
 
-async fn open_crawl_run(
-    context: &CallContext,
-    (run_id, tags, inputs, detached, timeout): (
-        Option<RunId>,
-        goodfetch_protocol::run::Tags,
-        BTreeMap<StartInput, serde_json::Value>,
-        bool,
-        Option<Duration>,
-    ),
-    settings: &RunSettings,
-    avoid_trap_links: &labels::TrapLinksAvoidance,
+struct OpenCrawlRunArgs<'a> {
+    context: &'a CallContext,
+    run_id: Option<RunId>,
+    tags: goodfetch_protocol::run::Tags,
+    inputs: BTreeMap<StartInput, serde_json::Value>,
+    detached: bool,
+    timeout: Option<Duration>,
+    settings: &'a RunSettings,
+    avoid_trap_links: &'a labels::TrapLinksAvoidance,
     init: Initialize,
     extra_limit_scopes: Vec<goodfetch_protocol::run::LimitScope>,
-) -> Result<Started, CallError> {
+}
+
+async fn open_crawl_run(args: OpenCrawlRunArgs<'_>) -> Result<Started, CallError> {
+    let OpenCrawlRunArgs {
+        context,
+        run_id,
+        tags,
+        inputs,
+        detached,
+        timeout,
+        settings,
+        avoid_trap_links,
+        init,
+        extra_limit_scopes,
+    } = args;
     let weakened = weakened_settings(settings.resolved(), avoid_trap_links);
     context
         .runs()
@@ -1433,84 +1621,180 @@ async fn open_replay(
         .map(Some)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper splitting start's post-RunStarted branch"
-)]
-async fn finish_started(
-    (started, detached): (Started, bool),
-    (replayed, record_path): (
-        Option<goodfetch_engine::response_recording::Replayed>,
-        Option<String>,
-    ),
-    partition: (Option<Arc<dyn PartitionRouter>>, Vec<String>),
-    context: CallContext,
-    crawls: Crawls,
-    (tiers, sinks, own_sinks): (FetchTiers, Sinks, BTreeSet<String>),
-    redeclared: Redeclared,
-    (limits, timeout): (StartLimits, Option<Duration>),
+struct RecordingSetup {
+    replayed: Option<goodfetch_engine::response_recording::Replayed>,
+    record_path: Option<String>,
+}
+
+struct StartBudget {
     settings: RunSettings,
-    egress: Policy,
-    declarations: (
+    limits: StartLimits,
+    timeout: Option<Duration>,
+}
+
+struct PartitionTarget {
+    router: Option<Arc<dyn PartitionRouter>>,
+    initial_held_domains: Vec<String>,
+}
+
+struct StartDeclarations {
+    opening: Datasets,
+    declared: BTreeMap<String, LabelDeclaration>,
+    serving: Invariants,
+    crawl: Option<CodeFreeCrawl>,
+    labels: labels::Declared,
+    hooks: Vec<CrawlHookDeclaration>,
+}
+
+impl StartDeclarations {
+    fn into_kept(self) -> (KeptDeclarations, Vec<CrawlHookDeclaration>) {
+        (
+            KeptDeclarations {
+                datasets: self.opening,
+                declared: self.declared,
+                payloads: self.serving.payloads().clone(),
+                crawl: self.crawl,
+            },
+            self.hooks,
+        )
+    }
+}
+
+struct KeptDeclarations {
+    datasets: Datasets,
+    declared: BTreeMap<String, LabelDeclaration>,
+    payloads: goodfetch_frontier::payload::PayloadRules,
+    crawl: Option<CodeFreeCrawl>,
+}
+
+impl KeptDeclarations {
+    fn into_tuple(
+        self,
+    ) -> (
         Datasets,
         BTreeMap<String, LabelDeclaration>,
-        Invariants,
+        goodfetch_frontier::payload::PayloadRules,
         Option<CodeFreeCrawl>,
-        labels::Declared,
-        Vec<CrawlHookDeclaration>,
-    ),
-    seeds: (Arc<OnceLock<Vec<Enqueued>>>, Option<Vec<Enqueued>>),
-) -> Result<CrawlStarted, CallError> {
-    let (opening, declared, serving, crawl, labels, hooks) = declarations;
-    let (new_answers, existing_seeds) = seeds;
+    ) {
+        (self.datasets, self.declared, self.payloads, self.crawl)
+    }
+}
+
+struct FinishStartedArgs {
+    started: Started,
+    detached: bool,
+    recording: RecordingSetup,
+    partition: PartitionTarget,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    own_sinks: BTreeSet<String>,
+    redeclared: Redeclared,
+    budget: StartBudget,
+    egress: Policy,
+    declarations: StartDeclarations,
+    new_answers: Arc<OnceLock<Vec<Enqueued>>>,
+    existing_seeds: Option<Vec<Enqueued>>,
+}
+
+fn attach_start_recording(
+    context: &CallContext,
+    run: &goodfetch_engine::runs::RunParts,
+    recording: RecordingSetup,
+    software: String,
+) {
+    if let Some(replayed) = recording.replayed {
+        context
+            .engine()
+            .recordings()
+            .attach(run.identity.id().clone(), replayed);
+    } else if let Some(path) = recording.record_path {
+        let recorder = context.engine().new_recorder(
+            path,
+            run.identity.id().clone(),
+            software,
+            true,
+            !context.is_daemon(),
+        );
+        recorder.attach_run_state(run.state.clone());
+        context
+            .engine()
+            .recordings()
+            .attach_recorder(run.identity.id().clone(), recorder);
+    }
+}
+
+async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallError> {
+    let FinishStartedArgs {
+        started,
+        detached,
+        recording,
+        partition,
+        context,
+        crawls,
+        tiers,
+        sinks,
+        own_sinks,
+        redeclared,
+        budget,
+        egress,
+        declarations,
+        new_answers,
+        existing_seeds,
+    } = args;
     let software = software_label(&context);
     match started {
         Started::New(run) => {
-            if let Some(replayed) = replayed {
-                context
-                    .engine()
-                    .recordings()
-                    .attach(run.identity.id().clone(), replayed);
-            } else if let Some(path) = record_path {
-                let recorder = context.engine().new_recorder(
-                    path,
-                    run.identity.id().clone(),
-                    software,
-                    true,
-                    !context.is_daemon(),
-                );
-                recorder.attach_run_state(run.state.clone());
-                context
-                    .engine()
-                    .recordings()
-                    .attach_recorder(run.identity.id().clone(), recorder);
-            }
-            start_new(
-                (run, &context),
-                (limits, settings, new_answers, (sinks, own_sinks)),
-                (crawls, egress, serving, opening, partition),
-                (tiers, labels, crawl, hooks),
-            )
+            attach_start_recording(&context, &run, recording, software);
+            start_new(StartNewArgs {
+                run,
+                context: &context,
+                limits: budget.limits,
+                settings: budget.settings,
+                new_answers,
+                sinks,
+                own_sinks,
+                crawls,
+                egress,
+                serving: declarations.serving,
+                opening: declarations.opening,
+                partition,
+                tiers,
+                labels: declarations.labels,
+                crawl: declarations.crawl,
+                hooks: declarations.hooks,
+            })
             .await
         }
         // An interrupted Run resumes under the declarations this start
         // checked (ADR 0102), its driver recording them.
         Started::Interrupted(run_id) => {
-            resume_from_start(
-                (&context, run_id, None, detached),
-                (replayed, record_path, software),
-                (settings, limits, timeout),
-                (redeclared, &crawls),
-                (opening, declared, serving.payloads().clone(), crawl),
+            let (kept, hooks) = declarations.into_kept();
+            resume_from_start(ResumeFromStartArgs {
+                target: ResumeTarget {
+                    context: &context,
+                    run_id,
+                    checkpoint: None,
+                    detached,
+                },
+                recording,
+                software,
+                budget,
+                redeclared,
+                crawls: &crawls,
+                kept,
                 hooks,
-                existing_seeds.unwrap_or_default(),
-            )
+                seeds: existing_seeds.unwrap_or_default(),
+            })
             .await
         }
         Started::Ended(ended) => {
-            let kept = (opening, declared, serving.payloads().clone(), crawl);
-            redeclared.keep(&ended.run_id, kept, hooks, &crawls).await;
-            limits.give(&ended, &context).await?;
+            let (kept, hooks) = declarations.into_kept();
+            redeclared
+                .keep(&ended.run_id, kept.into_tuple(), hooks, &crawls)
+                .await;
+            budget.limits.give(&ended, &context).await?;
             Ok(CrawlStarted {
                 started: ended,
                 seeds: existing_seeds.unwrap_or_default(),
@@ -1597,9 +1881,6 @@ async fn notify_personal_data(
     }
 }
 
-type PartitionWiring = (Option<Arc<dyn PartitionRouter>>, Vec<String>);
-type StartSinks = (Sinks, BTreeSet<String>);
-
 /// Weakened settings of a crawl: the Run's own, plus `crawl.trap_links.avoid`
 /// when a declared Label switches it off while the Run leaves it on.
 fn weakened_settings(
@@ -1682,29 +1963,49 @@ async fn check_fetch_tiers(
     .await
 }
 
+struct StartNewArgs<'a> {
+    run: goodfetch_engine::runs::RunParts,
+    context: &'a CallContext,
+    limits: StartLimits,
+    settings: RunSettings,
+    new_answers: Arc<OnceLock<Vec<Enqueued>>>,
+    sinks: Sinks,
+    own_sinks: BTreeSet<String>,
+    crawls: Crawls,
+    egress: Policy,
+    serving: Invariants,
+    opening: Datasets,
+    partition: PartitionTarget,
+    tiers: FetchTiers,
+    labels: labels::Declared,
+    crawl: Option<CodeFreeCrawl>,
+    hooks: Vec<CrawlHookDeclaration>,
+}
+
 /// Starts delivery for a newly created crawl Run after applying its Limits.
-async fn start_new(
-    (run, context): (goodfetch_engine::runs::RunParts, &CallContext),
-    (limits, settings, new_answers, (sinks, own_sinks)): (
-        StartLimits,
-        RunSettings,
-        Arc<OnceLock<Vec<Enqueued>>>,
-        StartSinks,
-    ),
-    (crawls, egress, serving, opening, (partition_router, initial_held_domains)): (
-        Crawls,
-        Policy,
-        Invariants,
-        Datasets,
-        PartitionWiring,
-    ),
-    (tiers, labels, crawl, hooks): (
-        FetchTiers,
-        labels::Declared,
-        Option<CodeFreeCrawl>,
-        Vec<CrawlHookDeclaration>,
-    ),
-) -> Result<CrawlStarted, CallError> {
+async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
+    let StartNewArgs {
+        run,
+        context,
+        limits,
+        settings,
+        new_answers,
+        sinks,
+        own_sinks,
+        crawls,
+        egress,
+        serving,
+        opening,
+        partition:
+            PartitionTarget {
+                router: partition_router,
+                initial_held_domains,
+            },
+        tiers,
+        labels,
+        crawl,
+        hooks,
+    } = args;
     if let Some(router) = partition_router {
         crawls.register_router(run.identity.id().clone(), router);
     }
@@ -1740,16 +2041,20 @@ async fn start_new(
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
     let code_free = CodeFree::of(crawl, &crawls, &tiers, run.identity());
-    run.identity().spawn(delivery::drive(
-        Arc::clone(&run),
-        context.clone(),
-        crawls
+    run.identity().spawn(delivery::drive(delivery::DriveArgs {
+        run: Arc::clone(&run),
+        context: context.clone(),
+        arrivals: crawls
             .open_with_held(&run, egress, serving, opening, initial_held_domains)
             .await,
         crawls,
         settings,
-        (tiers, labels, TierChoices::default(), (code_free, hooks)),
-    ));
+        tiers,
+        labels,
+        choices: TierChoices::default(),
+        code_free,
+        hooks,
+    }));
     Ok(CrawlStarted {
         started,
         seeds,
@@ -1800,33 +2105,64 @@ fn mark_initial_idle(run: &CrawlRun, settings: &RunSettings, seeds: &[Enqueued])
     }
 }
 
+struct ResumeTarget<'a> {
+    context: &'a CallContext,
+    run_id: RunId,
+    checkpoint: Option<PathBuf>,
+    detached: bool,
+}
+
+impl<'a> ResumeTarget<'a> {
+    fn new(
+        context: &'a CallContext,
+        run_id: RunId,
+        checkpoint: Option<PathBuf>,
+        detached: bool,
+    ) -> Self {
+        Self {
+            context,
+            run_id,
+            checkpoint,
+            detached,
+        }
+    }
+}
+
+struct ResumeFromStartArgs<'a> {
+    target: ResumeTarget<'a>,
+    recording: RecordingSetup,
+    software: String,
+    budget: StartBudget,
+    redeclared: Redeclared,
+    crawls: &'a Crawls,
+    kept: KeptDeclarations,
+    hooks: Vec<CrawlHookDeclaration>,
+    seeds: Vec<Enqueued>,
+}
+
 /// Attaches any Response recording for a resuming `crawl.start`, resumes the
 /// Run (from its local run file or `checkpoint`), and detaches the recording
 /// if the resume fails.
-async fn resume_from_start(
-    (context, run_id, checkpoint, detached): (&CallContext, RunId, Option<PathBuf>, bool),
-    (replayed, record_path, software): (
-        Option<goodfetch_engine::response_recording::Replayed>,
-        Option<String>,
-        String,
-    ),
-    (settings, limits, timeout): (RunSettings, StartLimits, Option<Duration>),
-    (redeclared, crawls): (Redeclared, &Crawls),
-    kept: (
-        Datasets,
-        BTreeMap<String, LabelDeclaration>,
-        goodfetch_frontier::payload::PayloadRules,
-        Option<CodeFreeCrawl>,
-    ),
-    hooks: Vec<CrawlHookDeclaration>,
-    seeds: Vec<Enqueued>,
-) -> Result<CrawlStarted, CallError> {
-    if let Some(replayed) = replayed {
+async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
+    let ResumeFromStartArgs {
+        target,
+        recording,
+        software,
+        budget,
+        redeclared,
+        crawls,
+        kept,
+        hooks,
+        seeds,
+    } = args;
+    let run_id = target.run_id.clone();
+    let context = target.context;
+    if let Some(replayed) = recording.replayed {
         context
             .engine()
             .recordings()
             .attach(run_id.clone(), replayed);
-    } else if let Some(path) = record_path {
+    } else if let Some(path) = recording.record_path {
         let recorder = context.engine().new_recorder(
             path,
             run_id.clone(),
@@ -1839,14 +2175,15 @@ async fn resume_from_start(
             .recordings()
             .attach_recorder(run_id.clone(), recorder);
     }
-    match resume_started(
-        (context, run_id.clone(), checkpoint, detached),
-        (settings, limits, timeout),
-        (redeclared, crawls),
+    match resume_started(ResumeStartedArgs {
+        target,
+        budget,
+        redeclared,
+        crawls,
         kept,
         hooks,
         seeds,
-    )
+    })
     .await
     {
         Ok(resumed) => Ok(resumed),
@@ -1857,26 +2194,44 @@ async fn resume_from_start(
     }
 }
 
-/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
-async fn resume_started(
-    (context, run_id, checkpoint, detached): (&CallContext, RunId, Option<PathBuf>, bool),
-    (settings, limits, timeout): (RunSettings, StartLimits, Option<Duration>),
-    (redeclared, crawls): (Redeclared, &Crawls),
-    kept: (
-        Datasets,
-        BTreeMap<String, LabelDeclaration>,
-        goodfetch_frontier::payload::PayloadRules,
-        Option<CodeFreeCrawl>,
-    ),
+struct ResumeStartedArgs<'a> {
+    target: ResumeTarget<'a>,
+    budget: StartBudget,
+    redeclared: Redeclared,
+    crawls: &'a Crawls,
+    kept: KeptDeclarations,
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
-) -> Result<CrawlStarted, CallError> {
+}
+
+/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
+async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, CallError> {
+    let ResumeStartedArgs {
+        target:
+            ResumeTarget {
+                context,
+                run_id,
+                checkpoint,
+                detached,
+            },
+        budget:
+            StartBudget {
+                settings,
+                limits,
+                timeout,
+            },
+        redeclared,
+        crawls,
+        kept,
+        hooks,
+        seeds,
+    } = args;
     let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
     // checked as no start's (ADR 0104's note of #2912). Stage directly for
     // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
     let pending = redeclared
-        .keep_for_resume(&run_id, kept, hooks, crawls)
+        .keep_for_resume(&run_id, kept.into_tuple(), hooks, crawls)
         .await;
     // When resuming from a Checkpoint, skip `Driving::reopen_check` only when
     // the start kept its declarations AND declared Hooks in code (ADR 0104's
@@ -1959,24 +2314,36 @@ async fn opened_settings(
     Ok(settings)
 }
 
-/// A new crawl's first rows: its `invariants`, declared Labels, Datasets,
-/// code-free extraction or declaration and Hooks in code, then its
-/// `admitted` seeds, keyed with `keys` when its gates key work items and
-/// under the `seeding` egress policy.
-fn initialize(
+struct InitializeArgs {
     invariants: Invariants,
-    (declared, datasets, recording, hooks): (
-        BTreeMap<String, LabelDeclaration>,
-        Datasets,
-        Option<CodeFreeCrawl>,
-        Vec<CrawlHookDeclaration>,
-    ),
+    declared: BTreeMap<String, LabelDeclaration>,
+    datasets: Datasets,
+    recording: Option<CodeFreeCrawl>,
+    hooks: Vec<CrawlHookDeclaration>,
     keys: Option<Keys>,
     seeding: Policy,
     admitted: Vec<CheckedSeed>,
     membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
-) -> Initialize {
+}
+
+/// A new crawl's first rows: its `invariants`, declared Labels, Datasets,
+/// code-free extraction or declaration and Hooks in code, then its
+/// `admitted` seeds, keyed with `keys` when its gates key work items and
+/// under the `seeding` egress policy.
+fn initialize(args: InitializeArgs) -> Initialize {
+    let InitializeArgs {
+        invariants,
+        declared,
+        datasets,
+        recording,
+        hooks,
+        keys,
+        seeding,
+        admitted,
+        membership_writer,
+        kept_answers,
+    } = args;
     Box::new(move |connection| {
         invariants.record(connection)?;
         labels::record(connection, &declared)?;

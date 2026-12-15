@@ -879,7 +879,8 @@ impl Engine {
             SettingsFiles::of(&dependencies.home, &self.identity().product_version),
             self.identity().product,
             owner,
-            (dependencies.keychain.clone(), sandbox_probe.clone()),
+            dependencies.keychain.clone(),
+            sandbox_probe.clone(),
             self.metrics.counted_work().clone(),
         );
         let governor = self.governor(&settings, dependencies.clock, owner, &events);
@@ -906,14 +907,14 @@ impl Engine {
         let (context, secrets) = self.engine_context(
             &mut dependencies,
             settings,
-            (
+            EngineContextParts {
                 needs_you,
                 sandbox_probe,
                 stores,
                 daemon,
-                events.clone(),
-                governor.clone(),
-            ),
+                events: events.clone(),
+                governor: governor.clone(),
+            },
             owner,
         );
         for hook in self.group_membership_hooks.iter() {
@@ -1078,16 +1079,17 @@ impl Engine {
         &self,
         dependencies: &mut Dependencies,
         settings: Settings,
-        (needs_you, sandbox_probe, stores, daemon, events, governor): (
-            NeedsYou,
-            SandboxProbe,
-            Stores,
-            Option<Arc<dyn ToTheDaemon>>,
-            Events,
-            Governor,
-        ),
+        parts: EngineContextParts,
         owner: &TaskOwner,
     ) -> (EngineContext, Secrets) {
+        let EngineContextParts {
+            needs_you,
+            sandbox_probe,
+            stores,
+            daemon,
+            events,
+            governor,
+        } = parts;
         let audit = Arc::new(
             AuditLog::of(
                 &dependencies.home,
@@ -1498,7 +1500,8 @@ fn host_settings(
     files: SettingsFiles,
     product: goodfetch_protocol::catalog::Product,
     owner: &TaskOwner,
-    (keychain, probe): (Keychain, SandboxProbe),
+    keychain: Keychain,
+    probe: SandboxProbe,
     work: CountedWork,
 ) -> Settings {
     let probing = Arc::new(owner.part("sandbox probe"));
@@ -1697,6 +1700,16 @@ async fn accept_private_connections(
             its_owner.stop().await;
         });
     }
+}
+
+/// Subsystems wired into [`EngineContext`] alongside its settings and owner.
+struct EngineContextParts {
+    needs_you: NeedsYou,
+    sandbox_probe: SandboxProbe,
+    stores: Stores,
+    daemon: Option<Arc<dyn ToTheDaemon>>,
+    events: Events,
+    governor: Governor,
 }
 
 /// Adds the Run's Response recording summary to its report when it ends

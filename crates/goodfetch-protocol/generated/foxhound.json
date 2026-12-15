@@ -37554,7 +37554,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.",
+      "description": "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete`, the undelivered link count and distinct domains in the error details. `domains_truncated` is true if names were omitted under `crawl.forwarding.max_report_domain_bytes` or could not be read. When another error ended the Run, its details carry this information under `partition_forward_incomplete`.",
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -47161,6 +47161,31 @@
           "fewest_in_flight",
           "round_robin"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 65536,
+      "deprecated": null,
+      "description": "Byte limit for domain keys in Partitioned crawl forwarding errors.\nThe default is 64 KiB and the maximum is 4 MiB. Zero omits all names.\nThe limit counts a compact JSON array in UTF-8, including brackets, commas,\nquotes and escapes. Each failure retains distinct keys that fit. The combined\nrecord counts every copy retained across sources. The report lists each key\nonce and sets `domains_truncated` to true if any keys were omitted.\nThe undelivered link count is independent of this setting.",
+      "fixed_for_run": false,
+      "name": "crawl.forwarding.max_report_domain_bytes",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "maximum": 4194304,
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false

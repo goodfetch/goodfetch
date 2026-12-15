@@ -797,6 +797,7 @@ pub(super) fn idle_forwarder(
         crawl_id,
         0,
         run_id,
+        super::ForwardDurabilityPolicy::default().report_domain_bytes,
         &state,
         &peer,
         TaskStarter::clone(&owner),
@@ -824,17 +825,7 @@ fn registered_crawl(state: &State, name: &str) -> PartitionedCrawlRecord {
             peer_address: "lead:9671".to_owned(),
         }],
     );
-    state.cache_record(PartitionedCrawlRecord {
-        crawl_id: id,
-        map,
-        created_at: 1,
-        start_token: None,
-        domain_keys: BTreeMap::new(),
-        start_params: None,
-        known_domains: BTreeSet::new(),
-        departed: Vec::new(),
-        incomplete_forwards: Vec::new(),
-    })
+    state.cache_record(PartitionedCrawlRecord::from_map(id, map, 1))
 }
 
 #[tokio::test]
@@ -1483,6 +1474,69 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     owner.stop().await;
 }
 
+#[test]
+fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::ForwardDurabilityPolicy;
+
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl = registered_crawl(&state, "budget");
+    let run = &crawl.map.slots[0].run_id;
+    let initial = json!({
+        "run_state": {"memory": {"budget": 0}},
+        "crawl": {"forwarding": {"max_report_domain_bytes": 17}}
+    });
+    let layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            initial.as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let policy = ForwardDurabilityPolicy::from_resolved(&resolved);
+    assert_eq!(policy.report_domain_bytes, 17);
+    state.set_durability_policy(run.clone(), policy);
+    let settings = json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}});
+    let resumed = state.durability_policy_for(&crawl, run, settings.as_object().unwrap());
+    assert_eq!(resumed.report_domain_bytes, 0);
+    assert_eq!(resumed.memory_budget_bytes, 0);
+    let restored = state.durability_policy_for(&crawl, run, &serde_json::Map::new());
+    assert_eq!(restored, resumed);
+    let spill = json!({"run_state": {"memory": {"budget": 4096}}});
+    let changed = state.durability_policy_for(&crawl, run, spill.as_object().unwrap());
+    assert_eq!(changed.memory_budget_bytes, 4096);
+    assert_eq!(changed.report_domain_bytes, 0);
+}
+
+#[test]
+fn forwarding_diagnostics_reject_a_budget_past_the_peer_message_allowance() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::ForwardDurabilityPolicy;
+
+    let defaults = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    assert_eq!(
+        ForwardDurabilityPolicy::from_resolved(&defaults).report_domain_bytes,
+        65_536
+    );
+    let read = |size| {
+        let value = json!({"crawl":{"forwarding":{"max_report_domain_bytes":size}}});
+        Values::read(
+            SettingsLayer::ProjectConfiguration,
+            value.as_object().unwrap(),
+            Product::Foxhound,
+        )
+    };
+    assert!(read(4_194_304).is_ok());
+    assert!(read(4_194_305).is_err());
+}
+
 async fn report_failure(
     state: &Arc<State>,
     crawl_id: &RunId,
@@ -1528,6 +1582,7 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
         source_run_id: record.map.slots[0].run_id.clone(),
         undelivered_count: 1,
         domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
         reason: ForwardingIncompleteReason::NoLiveOwner,
     };
     store
@@ -1581,6 +1636,213 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     new_owner.stop().await;
 }
 
+async fn report_after_forwarding_restart(failed: bool, bytes: u64) -> Value {
+    use crate::aggregation::running_placeholder;
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+    use goodfetch_protocol::run::{EndingError, Lifecycle, RunUsage};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let runtime = CrawlRuntime::default();
+    let mut crawl = registered_crawl(&State::new(runtime.clone()), "mixed");
+    let run = crawl.map.slots[0].run_id.clone();
+    let pending = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "pending".to_owned(),
+        source_partition: 0,
+        source_run_id: run.clone(),
+        reason: ForwardingIncompleteReason::Cancelled,
+        undelivered_count: 2,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+    };
+    let refused = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+        undelivered_count: 3,
+        domains: vec!["gamma.test".to_owned()],
+        message: "refused".to_owned(),
+        ..pending.clone()
+    };
+    let mut committed = refused.clone();
+    committed.undelivered_count = 1;
+    committed.domains_truncated = true;
+    crawl.incomplete_forwards.push(committed);
+    // The restarted worker recovered three of the five links recorded on disk.
+    crawl.incomplete_forwards.push(ForwardingIncompleteRecord {
+        undelivered_count: 5,
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+        ..pending.clone()
+    });
+    crawl.incomplete_forwards.push(ForwardingIncompleteRecord {
+        source_partition: 1,
+        source_run_id: RunId::parse("departed-p1").unwrap(),
+        undelivered_count: 4,
+        ..pending.clone()
+    });
+    crawl.report_domain_bytes = Some(bytes);
+    crate::store::save_record(&store, crawl).await.unwrap();
+    owner.stop().await;
+    let mut partition =
+        running_placeholder(&run, std::time::SystemTime::UNIX_EPOCH, RunUsage::default());
+    partition.lifecycle = Lifecycle::Finished;
+    if failed {
+        partition.lifecycle = Lifecycle::Failed;
+        partition.error = Some(EndingError {
+            code: "handler_failed".to_owned(),
+            message: "failed handler".to_owned(),
+            details: serde_json::Map::from_iter([("label".to_owned(), json!("product"))]),
+        });
+    }
+    let peer = ScriptedPeer::new(
+        "other",
+        move |method, _| {
+            assert_eq!(method, crate::handoff::PEER_FORWARD_STATUS);
+            Ok(json!({"pending": 0, "incomplete": pending, "refused": refused}))
+        },
+        move |method, _| match method {
+            "run.progress" => {
+                let mut progress = running_progress_json(run.as_str());
+                progress["lifecycle"] = json!(partition.lifecycle);
+                Ok(progress)
+            }
+            "run.report" => Ok(serde_json::to_value(&partition).unwrap()),
+            _ => panic!("unexpected RPC {method}"),
+        },
+    );
+    let (engine, dependencies, _) = build_test_engine(&env, &runtime, Arc::new(peer), 4478);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "run.report",
+            json!({"run_id":"mixed"}),
+        )
+        .await
+    };
+    let (served, reply) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        request
+    );
+    served.unwrap();
+    reply
+}
+
+#[rstest::rstest]
+#[case::forwarding_only(false, 26, &["beta.test", "gamma.test"])]
+#[case::another_error(true, 13, &["beta.test"])]
+#[case::disabled(false, 0, &[])]
+#[tokio::test]
+async fn run_report_combines_refusals_and_pending_links_after_restart(
+    #[case] failed: bool,
+    #[case] bytes: u64,
+    #[case] keys: &[&str],
+) {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    let reply = report_after_forwarding_restart(failed, bytes).await;
+    let result = &reply["result"];
+    assert_eq!(result["completeness"], "incomplete", "{reply}");
+    let error = &result["error"];
+    let details = if failed {
+        assert_eq!(error["code"], "handler_failed");
+        assert_eq!(error["details"]["label"], "product");
+        &error["details"]["partition_forward_incomplete"]
+    } else {
+        assert_eq!(error["code"], PARTITION_FORWARD_INCOMPLETE.name);
+        &error["details"]
+    };
+    assert_eq!(details["undelivered_count"], 9);
+    assert_eq!(details["domains"], json!(keys));
+    assert_eq!(details["domains_truncated"], true);
+    assert!(details.get("source_partition").is_none());
+    let causes = details["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 3);
+    assert!(
+        causes
+            .iter()
+            .any(|cause| cause["source_run_id"] == "mixed-p0"
+                && cause["reason"] == "cancelled"
+                && cause["undelivered_count"] == 2)
+    );
+    assert!(causes.iter().all(|cause| cause.get("domains").is_none()));
+}
+
+#[tokio::test]
+async fn full_registration_supplies_the_report_budget_after_an_early_map_and_restart() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let early = registered_crawl(&state, "early-map");
+    let mut registration = serde_json::to_value(&early).unwrap();
+    registration["report_domain_bytes"] = json!(17);
+    state.cache_fresh_registration(serde_json::from_value(registration).unwrap(), None);
+    state.persist_record(&early.crawl_id).await.unwrap();
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(store);
+    restarted.hydrate().await.unwrap();
+    let loaded = restarted.get_known(&early.crawl_id).unwrap();
+    let policy = restarted.durability_policy_for(
+        &loaded,
+        &early.map.slots[0].run_id,
+        &serde_json::Map::new(),
+    );
+    assert_eq!(policy.report_domain_bytes, 17);
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_domains_across_sources_share_the_persisted_budget() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let mut crawl = registered_crawl(&State::new(CrawlRuntime::default()), "copies");
+    crawl.report_domain_bytes = Some(13);
+    let id = crawl.crawl_id.clone();
+    let failure = |source| ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "refused".to_owned(),
+        source_partition: source,
+        source_run_id: RunId::parse(&format!("part-{source}")).unwrap(),
+        undelivered_count: 7,
+        domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+    };
+    // Earlier peers can register a crawl with all the names already present.
+    crawl.incomplete_forwards.extend((0..2).map(failure));
+    let cached = state.cache_record(crawl);
+    assert!(cached.incomplete_forwards[1].domains_truncated);
+    state.persist_record(&id).await.unwrap();
+    for source in 2..5 {
+        report_failure(&state, &id, failure(source)).await.unwrap();
+    }
+    let snapshots = load_record(&store, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .incomplete_forwards;
+    assert_eq!(snapshots.len(), 5);
+    assert!(snapshots.iter().all(|s| s.undelivered_count == 7));
+    assert_eq!(snapshots[0].domains, ["beta.test"]);
+    assert!(!snapshots[0].domains_truncated);
+    assert!(
+        snapshots[1..]
+            .iter()
+            .all(|s| s.domains.is_empty() && s.domains_truncated)
+    );
+    owner.stop().await;
+}
+
 #[tokio::test]
 async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
     use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
@@ -1601,11 +1863,13 @@ async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
         reason: ForwardingIncompleteReason::ForwarderClosed,
         undelivered_count: 5,
         domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
         message: "refused 5".to_owned(),
     };
     let total = ForwardingIncompleteRecord {
         undelivered_count: 8,
         domains: vec!["beta.test".to_owned(), "gamma.test".to_owned()],
+        domains_truncated: true,
         message: "refused 8".to_owned(),
         ..earlier.clone()
     };
@@ -1618,16 +1882,24 @@ async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
         message: "pending".to_owned(),
         ..earlier.clone()
     };
+    let interrupted = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+        ..pending.clone()
+    };
     let recovered = ForwardingIncompleteRecord {
         undelivered_count: 1,
         ..pending.clone()
     };
     report_failure(&lead, id, total.clone()).await.unwrap();
+    report_failure(&lead, id, interrupted).await.unwrap();
     report_failure(&lead, id, pending).await.unwrap();
     report_failure(&lead, id, other.clone()).await.unwrap();
     report_failure(&lead, id, total.clone()).await.unwrap();
     report_failure(&lead, id, recovered.clone()).await.unwrap();
     report_failure(&lead, id, earlier).await.unwrap();
+    let mut delayed = total.clone();
+    delayed.domains_truncated = false;
+    report_failure(&lead, id, delayed).await.unwrap();
 
     let committed = load_record(&store, id).await.unwrap().unwrap();
     assert_eq!(committed.incomplete_forwards, [total, recovered, other]);
@@ -1658,6 +1930,7 @@ async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_c
         source_run_id: record.map.slots[0].run_id.clone(),
         undelivered_count: 1,
         domains: vec!["beta.test".to_owned()],
+        domains_truncated: false,
         reason,
     };
     let first = failure(ForwardingIncompleteReason::NoLiveOwner);
@@ -1706,6 +1979,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
@@ -1731,6 +2005,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned(), "adopted.test".to_owned()]),
         departed: vec![ArchivedPartition {
@@ -2012,6 +2287,7 @@ async fn start_member_addition(
         created_at: 1,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: Some(start_params),
         known_domains: BTreeSet::new(),
         departed: Vec::new(),
@@ -3140,6 +3416,10 @@ async fn a_failed_member_registration_rolls_back_before_any_partition_is_prepare
             json!({
                 "run_id": "failed-registration",
                 "partitions": 2,
+                "project": {
+                    "path": "/project/configuration.toml",
+                    "settings": {"crawl": {"forwarding": {"max_report_domain_bytes": 17}}}
+                },
                 "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
                 "extraction": { "formats": { "text": true } }
             }),
@@ -3167,6 +3447,8 @@ async fn a_failed_member_registration_rolls_back_before_any_partition_is_prepare
     assert!(sent["start_token"].is_string());
     assert_eq!(removed["expected_start_token"], sent["start_token"]);
     assert_eq!(removed["expected_created_at"], sent["created_at"]);
+    assert_eq!(sent["report_domain_bytes"], 17);
+    assert!(sent["start_params"]["settings"].get("crawl").is_none());
 }
 
 #[tokio::test]
@@ -3314,6 +3596,7 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
                     created_at: 1,
                     start_token: None,
                     domain_keys: BTreeMap::new(),
+                    report_domain_bytes: None,
                     start_params: None,
                     known_domains: BTreeSet::new(),
                     departed: Vec::new(),
@@ -3629,15 +3912,8 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
     );
     map.domain_overrides.insert("alpha.test".to_owned(), 1);
     state.cache_record(PartitionedCrawlRecord {
-        crawl_id: crawl_id.clone(),
-        map,
-        created_at: 1,
-        start_token: None,
-        domain_keys: BTreeMap::new(),
-        start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
-        departed: Vec::new(),
-        incomplete_forwards: Vec::new(),
+        ..PartitionedCrawlRecord::from_map(crawl_id.clone(), map, 1)
     });
 
     let allow_drain = Arc::new(Mutex::new(false));
@@ -4051,7 +4327,7 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
             session.abort_run(&run_id).await;
             store_owner.stop().await;
             assert_eq!(*exchanges.lock(), []);
-            let failure = handle.terminal_error().unwrap();
+            let failure = handle.status().incomplete.unwrap();
             assert_eq!(failure.code, PARTITION_FORWARD_INCOMPLETE.name);
             let reason = ForwardingIncompleteReason::OutboxSpillFailed;
             assert_eq!(failure.reason, reason);
@@ -4161,7 +4437,7 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
             owner.stop().await;
 
             assert_eq!(outcome, DrainOutcome::Drained);
-            assert!(handle.terminal_error().is_none());
+            assert!(handle.status().incomplete.is_none());
             session.abort_run(&local_for_body).await;
         },
     )
@@ -4265,6 +4541,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         created_at: 100,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
@@ -5897,6 +6174,7 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
         created_at: 100,
         start_token: None,
         domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
         start_params: Some(start_params),
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),

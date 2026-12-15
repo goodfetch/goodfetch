@@ -20,7 +20,10 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_frontier::{DomainKeys, host_of};
-use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES, DEFAULT_REPORT_DOMAIN_BYTES, MAX_REPORT_DOMAIN_BYTES,
+    PARTITION_FORWARD_INCOMPLETE,
+};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::run::durability::{
@@ -37,9 +40,9 @@ use crate::forwarding::{
     PEER_FORWARD_LINKS,
 };
 use crate::handoff::{
-    PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER, ReportIncompleteForwardRequest,
-    ResolveForwardOwnerReason, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
-    trace_finish_fetch, trace_start_fetch,
+    ForwardStatusResponse, PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER,
+    ReportIncompleteForwardRequest, ResolveForwardOwnerReason, ResolveForwardOwnerRequest,
+    ResolveForwardOwnerResponse, trace_finish_fetch, trace_start_fetch,
 };
 use crate::rendezvous::PartitionMap;
 use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
@@ -84,15 +87,13 @@ pub(super) struct ForwardDurabilityPolicy {
     /// spilling excess items to SQLite (`0` keeps pending links spilled on
     /// disk and reloads one batch at a time).
     pub(super) memory_budget_bytes: usize,
+    /// Compact JSON array bytes for each forwarding diagnostic, independent of spill.
+    pub(super) report_domain_bytes: u64,
 }
 
 impl Default for ForwardDurabilityPolicy {
     fn default() -> Self {
-        Self {
-            persist_pending: true,
-            sync_writes: true,
-            memory_budget_bytes: usize::try_from(MEMORY_BUDGET).unwrap_or(usize::MAX),
-        }
+        Self::from_durability_and_budget(DURABILITY_BATCH, MEMORY_BUDGET)
     }
 }
 
@@ -107,6 +108,7 @@ impl ForwardDurabilityPolicy {
             persist_pending,
             sync_writes,
             memory_budget_bytes: usize::try_from(memory_budget).unwrap_or(usize::MAX),
+            report_domain_bytes: DEFAULT_REPORT_DOMAIN_BYTES,
         }
     }
 
@@ -119,22 +121,131 @@ impl ForwardDurabilityPolicy {
             .effective(&RUN_STATE_MEMORY_BUDGET)
             .and_then(|entry| entry.value.as_u64())
             .unwrap_or(MEMORY_BUDGET);
-        Self::from_durability_and_budget(durability, memory_budget)
+        Self {
+            report_domain_bytes: resolved.get(&CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES),
+            ..Self::from_durability_and_budget(durability, memory_budget)
+        }
     }
 
     pub(super) fn from_settings_map(settings: &Map<String, Value>) -> Self {
+        Self::default().with_settings(settings)
+    }
+
+    pub(super) fn for_record(record: &crate::store::PartitionedCrawlRecord) -> Self {
+        let mut policy = record
+            .start_params
+            .as_ref()
+            .map(|params| Self::from_settings_map(&params.settings))
+            .unwrap_or_default();
+        if let Some(bytes) = record.report_domain_bytes {
+            policy.report_domain_bytes = bytes.min(MAX_REPORT_DOMAIN_BYTES);
+        }
+        policy
+    }
+
+    pub(super) fn with_settings(mut self, settings: &Map<String, Value>) -> Self {
         let run_state = settings.get("run_state").and_then(Value::as_object);
-        let durability = run_state
+        if let Some(durability) = run_state
             .and_then(|rs| rs.get("durability"))
             .and_then(Value::as_str)
-            .unwrap_or(DURABILITY_BATCH);
-        let memory_budget = run_state
+        {
+            let policy = Self::from_durability_and_budget(durability, MEMORY_BUDGET);
+            self.sync_writes = policy.sync_writes;
+            self.persist_pending = policy.persist_pending;
+        }
+        if let Some(memory_budget) = run_state
             .and_then(|rs| rs.get("memory"))
-            .and_then(Value::as_object)
             .and_then(|mem| mem.get("budget"))
             .and_then(Value::as_u64)
-            .unwrap_or(MEMORY_BUDGET);
-        Self::from_durability_and_budget(durability, memory_budget)
+        {
+            self.memory_budget_bytes = usize::try_from(memory_budget).unwrap_or(usize::MAX);
+        }
+        if let Some(bytes) = settings
+            .get("crawl")
+            .and_then(|crawl| crawl.get("forwarding"))
+            .and_then(|forwarding| forwarding.get("max_report_domain_bytes"))
+            .and_then(Value::as_u64)
+        {
+            self.report_domain_bytes = bytes.min(MAX_REPORT_DOMAIN_BYTES);
+        }
+        self
+    }
+}
+
+/// Count the same UTF-8 bytes the peer will see without allocating an escaped key.
+struct JsonBytes(u64);
+
+impl std::io::Write for JsonBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One compact JSON array. Reserve the closing bracket up front, then
+/// charge the opening bracket or a comma with every retained key.
+#[derive(Clone, Debug)]
+pub(super) struct DomainBudget(u64);
+
+impl DomainBudget {
+    pub(super) fn new(bytes: u64) -> Self {
+        Self(bytes.saturating_sub(1))
+    }
+
+    pub(super) fn take(&mut self, key: &str) -> bool {
+        if u64::try_from(key.len()).unwrap_or(u64::MAX) >= self.0 {
+            return false;
+        }
+        let mut size = JsonBytes(1);
+        serde_json::to_writer(&mut size, key)
+            .expect("invariant: counting a JSON string is infallible");
+        let Some(left) = self.0.checked_sub(size.0) else {
+            return false;
+        };
+        self.0 = left;
+        true
+    }
+}
+
+/// Retain whole, distinct keys as they arrive. A large key can be skipped
+/// without denying space to a later small one. Routing uses the full keys.
+#[derive(Clone, Debug)]
+pub(super) struct ReportDomains {
+    budget: DomainBudget,
+    pub(super) keys: BTreeSet<String>,
+    pub(super) truncated: bool,
+}
+
+impl ReportDomains {
+    pub(super) fn new(bytes: u64) -> Self {
+        Self {
+            budget: DomainBudget::new(bytes),
+            keys: BTreeSet::new(),
+            truncated: false,
+        }
+    }
+
+    fn insert(&mut self, key: &str) {
+        if self.keys.contains(key) {
+            return;
+        }
+        if self.budget.take(key) {
+            self.keys.insert(key.to_owned());
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    pub(super) fn extend(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) {
+        for key in keys {
+            self.insert(key.as_ref());
+        }
     }
 }
 
@@ -164,27 +275,42 @@ pub(super) struct Refusals {
 
 /// Links refused after admission closed. The worker never held them, so they
 /// are counted apart from its own outcome.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RejectedLinks {
     count: usize,
-    domains: BTreeSet<String>,
+    domains: ReportDomains,
     /// One task reports the running total, so the Lead, which keeps the
     /// latest report, never ends on an older one.
     publishing: bool,
 }
 
 impl RejectedLinks {
-    fn for_source(state: &State, crawl: &RunId, partition: u32, run: &RunId) -> Arc<Mutex<Self>> {
+    fn for_source(
+        state: &State,
+        crawl: &RunId,
+        partition: u32,
+        run: &RunId,
+        bytes: u64,
+    ) -> Arc<Mutex<Self>> {
         let mut registry = state.registry.write();
         let sources = &mut registry.refused_links.by_source;
         sources.retain(|_, links| links.strong_count() > 0);
         let key = (crawl.clone(), partition, run.clone());
         if let Some(links) = sources.get(&key).and_then(Weak::upgrade) {
+            let mut total = links.lock();
+            let previous = std::mem::replace(&mut total.domains, ReportDomains::new(bytes));
+            total.domains.truncated = previous.truncated;
+            total.domains.extend(previous.keys);
+            drop(total);
             return links;
         }
         // After restart the hydrated crawl already holds earlier refusals.
         // A cancelled worker's pending outbox, in contrast, can be recovered.
-        let mut total = Self::default();
+        let mut total = Self {
+            count: 0,
+            domains: ReportDomains::new(bytes),
+            publishing: false,
+        };
         if let Some(record) = registry.known.get(crawl)
             && let Some(previous) = record.incomplete_forwards.iter().find(|entry| {
                 entry.source_partition == partition
@@ -193,7 +319,8 @@ impl RejectedLinks {
             })
         {
             total.count = usize::try_from(previous.undelivered_count).unwrap_or(usize::MAX);
-            total.domains.extend(previous.domains.iter().cloned());
+            total.domains.truncated = previous.domains_truncated;
+            total.domains.extend(&previous.domains);
         }
         let links = Arc::new(Mutex::new(total));
         registry
@@ -210,7 +337,7 @@ enum ForwarderFailure {
     /// The worker still owns the channel and the outbox until settlement.
     Overflow {
         dropped: usize,
-        domains: BTreeSet<String>,
+        domains: ReportDomains,
     },
     Recorded(ForwardingIncompleteRecord),
 }
@@ -236,6 +363,7 @@ pub(super) struct ForwarderHandle {
     crawl_id: RunId,
     source_partition: u32,
     source_run_id: RunId,
+    report_domain_bytes: u64,
     rejected: Arc<Mutex<RejectedLinks>>,
     late_reporter: LateReporter,
 }
@@ -269,14 +397,20 @@ impl ForwarderHandle {
         crawl_id: RunId,
         source_partition: u32,
         source_run_id: RunId,
+        report_domain_bytes: u64,
         state: &Arc<State>,
         peer: &Arc<dyn GroupPeer>,
         starter: TaskStarter,
     ) -> (Arc<Self>, watch::Receiver<ForwarderStop>) {
         let (stop_tx, stop_rx) = watch::channel(ForwarderStop::Running);
         let (exit_tx, _exit_rx) = watch::channel(false);
-        let rejected =
-            RejectedLinks::for_source(state, &crawl_id, source_partition, &source_run_id);
+        let rejected = RejectedLinks::for_source(
+            state,
+            &crawl_id,
+            source_partition,
+            &source_run_id,
+            report_domain_bytes,
+        );
         (
             Arc::new(Self {
                 state: Mutex::new(ForwarderHandleState::default()),
@@ -286,6 +420,7 @@ impl ForwarderHandle {
                 crawl_id,
                 source_partition,
                 source_run_id,
+                report_domain_bytes,
                 rejected,
                 late_reporter: LateReporter {
                     runtime: tokio::runtime::Handle::current(),
@@ -311,14 +446,21 @@ impl ForwarderHandle {
         }
     }
 
-    pub(super) fn terminal_error(&self) -> Option<ForwardingIncompleteRecord> {
+    pub(super) fn status(&self) -> ForwardStatusResponse {
+        let pending = u64::try_from(self.pending_count()).unwrap_or(u64::MAX);
         let guard = self.state.lock();
-        match &guard.failure {
+        let mut refused = self.rejected_record(&self.rejected.lock());
+        let incomplete = match &guard.failure {
             Some(ForwarderFailure::Overflow { domains, .. }) => {
                 Some(self.overflow_error(guard.queued_items, domains.clone()))
             }
             Some(ForwarderFailure::Recorded(record)) => Some(record.clone()),
-            None => self.rejected_record(&self.rejected.lock()),
+            None => refused.take(),
+        };
+        ForwardStatusResponse {
+            pending,
+            incomplete,
+            refused,
         }
     }
 
@@ -354,7 +496,7 @@ impl ForwarderHandle {
         reason: ForwardingIncompleteReason,
         message: String,
         undelivered_count: usize,
-        domains: BTreeSet<String>,
+        domains: ReportDomains,
     ) -> ForwardingIncompleteRecord {
         ForwardingIncompleteRecord {
             code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
@@ -362,7 +504,8 @@ impl ForwarderHandle {
             source_partition: self.source_partition,
             source_run_id: self.source_run_id.clone(),
             undelivered_count: u64::try_from(undelivered_count.max(1)).unwrap_or(u64::MAX),
-            domains: domains.into_iter().collect(),
+            domains: domains.keys.into_iter().collect(),
+            domains_truncated: domains.truncated,
             reason,
         }
     }
@@ -386,7 +529,7 @@ impl ForwarderHandle {
         rejected.count = rejected.count.saturating_add(items.len());
         rejected
             .domains
-            .extend(items.iter().map(|item| item.domain_key.clone()));
+            .extend(items.iter().map(|item| &item.domain_key));
         !std::mem::replace(&mut rejected.publishing, true)
     }
 
@@ -404,8 +547,8 @@ impl ForwarderHandle {
     fn publish_rejected(self: &Arc<Self>) {
         let reporter = &self.late_reporter;
         if reporter.starter.is_cancelled() {
-            // `publishing` stays set: no report can start from here on, and
-            // `terminal_error` still counts every refused link.
+            // `publishing` stays set because no report can start from here on.
+            // The status still counts every refused link.
             tracing::warn!(crawl_id = %self.crawl_id, "forwarding failed after engine shutdown");
             return;
         }
@@ -455,11 +598,7 @@ impl ForwarderHandle {
         guard.recovering = false;
     }
 
-    fn overflow_error(
-        &self,
-        count: usize,
-        domains: BTreeSet<String>,
-    ) -> ForwardingIncompleteRecord {
+    fn overflow_error(&self, count: usize, domains: ReportDomains) -> ForwardingIncompleteRecord {
         self.build_incomplete_record(
             ForwardingIncompleteReason::OverflowInboxFull,
             format!(
@@ -480,12 +619,14 @@ impl ForwarderHandle {
         let count = guard.overflow_inbox.len().saturating_add(items.len());
         let exceeded = count > MAX_OVERFLOW_INBOX_ITEMS;
         if exceeded {
-            let domains = guard
-                .overflow_inbox
-                .drain(..)
-                .chain(items)
-                .map(|item| item.domain_key)
-                .collect();
+            let mut domains = ReportDomains::new(self.report_domain_bytes);
+            domains.extend(
+                guard
+                    .overflow_inbox
+                    .drain(..)
+                    .chain(items)
+                    .map(|item| item.domain_key),
+            );
             guard.failure = Some(ForwarderFailure::Overflow {
                 dropped: count,
                 domains,
@@ -531,7 +672,7 @@ impl ForwarderHandle {
         guard.overflow_inbox.drain(..).collect()
     }
 
-    fn overflow_loss(&self) -> Option<(usize, BTreeSet<String>)> {
+    fn overflow_loss(&self) -> Option<(usize, ReportDomains)> {
         match &self.state.lock().failure {
             Some(ForwarderFailure::Overflow { dropped, domains }) => {
                 Some((*dropped, domains.clone()))
@@ -965,17 +1106,16 @@ impl OutboxDb {
         Ok(out)
     }
 
-    /// Domain keys of the rows still to deliver.
-    fn scan_domains(
+    /// Ownership refresh needs every key, independently of the diagnostic limit.
+    fn domains_for_target(
         &self,
-        target_filter: Option<(u32, &PartitionMap)>,
+        target: u32,
+        map: &PartitionMap,
     ) -> Result<BTreeSet<String>, String> {
         let mut domains = BTreeSet::new();
         self.for_each_pending(|seq, json| {
             let link = decode_row(seq, json)?;
-            if target_filter
-                .is_none_or(|(target, map)| map.owner_of(&link.domain_key).partition == target)
-            {
+            if map.owner_of(&link.domain_key).partition == target {
                 domains.insert(link.domain_key);
             }
             Ok(ControlFlow::Continue(()))
@@ -1077,15 +1217,30 @@ impl OutboxStore {
             .await
     }
 
-    async fn scan_domains(
+    async fn domains_for_target(
         &self,
-        target_filter: Option<(u32, PartitionMap)>,
+        target: u32,
+        map: PartitionMap,
     ) -> Result<BTreeSet<String>, String> {
         let db = Arc::clone(&self.db);
         self.blocking
+            .run(move || db.lock().domains_for_target(target, &map))
+            .await
+    }
+
+    async fn report_domains(&self, mut domains: ReportDomains) -> ReportDomains {
+        let db = Arc::clone(&self.db);
+        self.blocking
             .run(move || {
-                let filter = target_filter.as_ref().map(|(target, map)| (*target, map));
-                db.lock().scan_domains(filter)
+                let result = db.lock().for_each_pending(|seq, json| {
+                    domains.insert(&decode_row(seq, json)?.domain_key);
+                    Ok(ControlFlow::Continue(()))
+                });
+                if let Err(error) = result {
+                    domains.truncated = true;
+                    tracing::warn!(%error, "some domains of undelivered forwarded links are unknown");
+                }
+                domains
             })
             .await
     }
@@ -1098,14 +1253,14 @@ pub(super) struct SpillFailure {
     pub(super) reason: ForwardingIncompleteReason,
     pub(super) detail: String,
     pub(super) dropped_count: usize,
-    pub(super) dropped_domains: BTreeSet<String>,
+    pub(super) dropped_domains: ReportDomains,
 }
 
 impl SpillFailure {
     fn with_local_items(mut self, local_items: &[(u64, ForwardedLink)]) -> Self {
         self.dropped_count = self.dropped_count.saturating_add(local_items.len());
         for (_, link) in local_items {
-            self.dropped_domains.insert(link.domain_key.clone());
+            self.dropped_domains.insert(&link.domain_key);
         }
         self
     }
@@ -1176,7 +1331,7 @@ impl ForwardOutbox {
                     reason: ForwardingIncompleteReason::OutboxSpillFailed,
                     detail: format!("failed reading pending forwarded links: {error}"),
                     dropped_count: 0,
-                    dropped_domains: BTreeSet::new(),
+                    dropped_domains: ReportDomains::new(self.policy.report_domain_bytes),
                 })?
         {
             self.spilled_count = count;
@@ -1242,10 +1397,8 @@ impl ForwardOutbox {
         }
         let persist_count = need_persist.len();
         let persist_seqs: Vec<u64> = need_persist.iter().map(|(seq, _)| *seq).collect();
-        let domains: BTreeSet<String> = need_persist
-            .iter()
-            .map(|(_, link)| link.domain_key.clone())
-            .collect();
+        let mut domains = ReportDomains::new(self.policy.report_domain_bytes);
+        domains.extend(need_persist.iter().map(|(_, link)| &link.domain_key));
         match self.persist_entries(need_persist).await {
             Ok(()) => {
                 for seq in persist_seqs {
@@ -1371,7 +1524,7 @@ impl ForwardOutbox {
                     self.spilled_count
                 ),
                 dropped_count: 0,
-                dropped_domains: BTreeSet::new(),
+                dropped_domains: ReportDomains::new(self.policy.report_domain_bytes),
             });
         };
         let limit = if zero_budget {
@@ -1389,7 +1542,7 @@ impl ForwardOutbox {
                     self.spilled_count
                 ),
                 dropped_count: 0,
-                dropped_domains: BTreeSet::new(),
+                dropped_domains: ReportDomains::new(self.policy.report_domain_bytes),
             })?;
         if rows.is_empty() {
             return Err(SpillFailure {
@@ -1399,7 +1552,7 @@ impl ForwardOutbox {
                     self.spilled_count
                 ),
                 dropped_count: 0,
-                dropped_domains: BTreeSet::new(),
+                dropped_domains: ReportDomains::new(self.policy.report_domain_bytes),
             });
         }
 
@@ -1475,8 +1628,7 @@ impl ForwardOutbox {
 
     /// Re-inserts items whose local admission failed (e.g. because
     /// `local_partition` itself ended before `admit_forwarded` ran) back into
-    /// `outbox` under `local_partition` so `total_unacked_count()`,
-    /// `domains_for_target()`, and `collect_unacked_domains()` remain exact and
+    /// `outbox` under `local_partition` so the pending count remains exact and
     /// ownership can be re-resolved off the ended local Partition (#4478).
     /// Persists any `CreditWindow` overflow to SQLite (even on `durability=off`)
     /// or returns a terminal [`SpillFailure`].
@@ -1598,24 +1750,20 @@ impl ForwardOutbox {
         if self.spilled_count > 0
             && let Some(store) = self.store.as_ref()
         {
-            domains.extend(store.scan_domains(Some((target, map.clone()))).await?);
+            domains.extend(store.domains_for_target(target, map.clone()).await?);
         }
         Ok(domains.into_iter().collect())
     }
 
-    /// Adds the domain key of every unacked link to `domains`, the in-memory
-    /// ones first, so they are there even when the spilled ones cannot be read.
-    pub(super) async fn collect_unacked_domains(
-        &self,
-        domains: &mut BTreeSet<String>,
-    ) -> Result<(), String> {
-        domains.extend(self.in_memory_domains.values().cloned());
+    /// Keep known keys even when the spilled rows cannot all be read.
+    async fn collect_unacked_domains(&self, mut domains: ReportDomains) -> ReportDomains {
+        domains.extend(self.in_memory_domains.values());
         if self.spilled_count > 0
             && let Some(store) = self.store.as_ref()
         {
-            domains.extend(store.scan_domains(None).await?);
+            return store.report_domains(domains).await;
         }
-        Ok(())
+        domains
     }
 
     /// Flushes any unpersisted in-memory outbox links and buffered inbox/channel
@@ -1653,10 +1801,8 @@ impl ForwardOutbox {
             return Ok(());
         }
         let count = to_persist.len();
-        let domains: BTreeSet<String> = to_persist
-            .iter()
-            .map(|(_, link)| link.domain_key.clone())
-            .collect();
+        let mut domains = ReportDomains::new(self.policy.report_domain_bytes);
+        domains.extend(to_persist.iter().map(|(_, link)| &link.domain_key));
         match self.persist_entries(to_persist).await {
             Ok(()) => {
                 self.spilled_count = self.spilled_count.saturating_add(count);
@@ -2133,7 +2279,8 @@ async fn settle_forwarder(
         // the final count from the distinct batches that remain undelivered.
         if let DrainStop::Spill(error) = stop {
             dropped = dropped.saturating_add(error.dropped_count);
-            domains.extend(error.dropped_domains);
+            domains.truncated |= error.dropped_domains.truncated;
+            domains.extend(error.dropped_domains.keys);
         }
         let (count, domains) = remaining_links(outbox, buffered, dropped, domains).await;
         return publish_incomplete(ctx, ctx.handle.overflow_error(count, domains)).await;
@@ -2153,7 +2300,7 @@ async fn settle_forwarder(
         other => other,
     };
     let mut dropped = 0;
-    let mut domains = BTreeSet::new();
+    let mut domains = ReportDomains::new(outbox.policy.report_domain_bytes);
     let (reason, detail) = match stop {
         DrainStop::Replaced => {
             let Err(error) = outbox
@@ -2211,16 +2358,12 @@ async fn remaining_links(
     outbox: &ForwardOutbox,
     buffered: Vec<ForwardedItem>,
     dropped: usize,
-    mut domains: BTreeSet<String>,
-) -> (usize, BTreeSet<String>) {
+    mut domains: ReportDomains,
+) -> (usize, ReportDomains) {
     let mut count = dropped.saturating_add(buffered.len());
     domains.extend(buffered.into_iter().map(|item| item.domain_key));
     count = count.saturating_add(outbox.total_unacked_count());
-    if let Err(error) = outbox.collect_unacked_domains(&mut domains).await {
-        // The count stays exact, so the report goes out without those names.
-        tracing::warn!(%error, "some domains of undelivered forwarded links are unknown");
-    }
-    (count, domains)
+    (count, outbox.collect_unacked_domains(domains).await)
 }
 
 async fn publish_incomplete(
@@ -2882,6 +3025,7 @@ pub(super) fn prepare_forwarder(
         target.crawl_id.clone(),
         target.local_partition,
         target.local_run_id.clone(),
+        target.durability.report_domain_bytes,
         &state,
         &peer,
         starter.clone(),
@@ -3127,7 +3271,7 @@ mod tests {
             "all 65 URLs including 65th must land"
         );
         assert_eq!(handle.pending_count(), 0);
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
     }
 
     /// After 3 consecutive `run_not_found` replies on 64 outstanding sends, the
@@ -3225,7 +3369,7 @@ mod tests {
             "all 65 items (including 65th) must progress to live Partition 2"
         );
         assert_eq!(handle.pending_count(), 0);
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
     }
 
     /// When no live Partition remains after 3 `run_not_found` replies on 64
@@ -3291,7 +3435,10 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
-        let err = handle.terminal_error().expect("terminal structured error");
+        let err = handle
+            .status()
+            .incomplete
+            .expect("terminal structured error");
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.reason, ForwardingIncompleteReason::NoLiveOwner);
         assert_eq!(err.undelivered_count, 65);
@@ -3345,7 +3492,7 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, DrainOutcome::Cancelled);
-        let err = handle.terminal_error().expect("terminal cancel error");
+        let err = handle.status().incomplete.expect("terminal cancel error");
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.reason, ForwardingIncompleteReason::Cancelled);
         assert_eq!(err.undelivered_count, 65);
@@ -3587,11 +3734,11 @@ mod tests {
             router.forward(forwarded_items(1, "alpha.test", 1));
         }
         router.forward(forwarded_items(4096, "beta.test", 1));
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
         assert_eq!(handle.pending_count(), 4224);
         router.forward(forwarded_items(1, "beta.test", 1));
         let reason = ForwardingIncompleteReason::OverflowInboxFull;
-        let immediate = handle.terminal_error().unwrap();
+        let immediate = handle.status().incomplete.unwrap();
         assert_eq!(immediate.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(immediate.reason, reason);
         assert_eq!(immediate.undelivered_count, 4225);
@@ -3602,7 +3749,7 @@ mod tests {
         owner.wait().await;
         fixture.store_owner.stop().await;
         assert_eq!(handle.pending_count(), 0);
-        let failure = handle.terminal_error().unwrap();
+        let failure = handle.status().incomplete.unwrap();
         assert_eq!(failure.reason, reason);
         assert_eq!(failure.undelivered_count, 4225);
         assert_eq!(failure.domains, ["alpha.test", "beta.test"]);
@@ -3633,13 +3780,18 @@ mod tests {
         }
         let reason = ForwardingIncompleteReason::ForwarderClosed;
         assert_eq!(handle.pending_count(), 0);
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, &["beta.test"]);
+        assert_incomplete(
+            &handle.status().incomplete.unwrap(),
+            reason,
+            3,
+            &["beta.test"],
+        );
         router.forward(forwarded_items(2, "later.test", 1));
         runtime.block_on(async {
             owner.wait().await;
             assert_eq!(handle.pending_count(), 0);
             let domains = ["beta.test", "later.test"];
-            assert_incomplete(&handle.terminal_error().unwrap(), reason, 5, &domains);
+            assert_incomplete(&handle.status().incomplete.unwrap(), reason, 5, &domains);
             assert_single_report(&fixture.reports, reason, 5, &domains);
             fixture.store_owner.stop().await;
         });
@@ -3690,6 +3842,7 @@ mod tests {
             created_at: 1,
             start_token: None,
             domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
             start_params: None,
             known_domains: BTreeSet::new(),
             departed: Vec::new(),
@@ -3702,7 +3855,14 @@ mod tests {
     }
 
     async fn stopping_forwarder(env: &TestEnv, owner: &TaskStarter) -> StoppingForwarder {
-        let target = stopping_target(env);
+        stopping_forwarder_with_target(env, owner, stopping_target(env)).await
+    }
+
+    async fn stopping_forwarder_with_target(
+        env: &TestEnv,
+        owner: &TaskStarter,
+        target: ForwarderTarget,
+    ) -> StoppingForwarder {
         let (store_owner, store) = inline_store(env);
         let state = Arc::new(State::new(CrawlRuntime::default()));
         let original = register_stopping_crawl(&target, &store, &state).await;
@@ -3831,14 +3991,14 @@ mod tests {
             fixture.prepared.spawn(None);
             exited.wait_for(|&done| done).await.unwrap();
         });
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
 
         // The original runtime is alive but this synchronous producer has not entered it.
         router.forward(forwarded_items(2, "beta.test", 1));
         router.forward(forwarded_items(4, "gamma.test", 1));
         let reason = ForwardingIncompleteReason::ForwarderClosed;
         let domains = ["beta.test", "gamma.test"];
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 6, &domains);
+        assert_incomplete(&handle.status().incomplete.unwrap(), reason, 6, &domains);
         assert_eq!(handle.pending_count(), 0);
         runtime.block_on(async {
             owner.wait().await;
@@ -3890,12 +4050,10 @@ mod tests {
         let local = recovered.refill_from_spill(&map, 0).await.unwrap();
         assert_eq!(local.len(), 0);
         assert_eq!(recovered.total_unacked_count(), count);
-        let mut domains = BTreeSet::new();
-        recovered
-            .collect_unacked_domains(&mut domains)
-            .await
-            .unwrap();
-        assert_eq!(domains, BTreeSet::from(["beta.test".to_owned()]));
+        let domains = recovered
+            .collect_unacked_domains(ReportDomains::new(DEFAULT_REPORT_DOMAIN_BYTES))
+            .await;
+        assert_eq!(domains.keys, BTreeSet::from(["beta.test".to_owned()]));
     }
 
     #[test]
@@ -3939,14 +4097,14 @@ mod tests {
             fixture.replacing.notified().await;
             let mut exited = handle.cancel_for_replacement();
             assert!(!handle.is_finished());
-            let during_write = (handle.pending_count(), handle.terminal_error());
+            let during_write = (handle.pending_count(), handle.status().incomplete);
             send.send(()).unwrap();
             exited.wait_for(|&done| done).await.unwrap();
             owner.wait().await;
             assert_eq!(during_write, (1, None));
             assert_recovered_links(&env, &fixture.store_owner, 1).await;
             let reason = ForwardingIncompleteReason::ForwarderClosed;
-            let refused = handle.terminal_error().unwrap();
+            let refused = handle.status().incomplete.unwrap();
             assert_incomplete(&refused, reason, 5, &["late.test", "later.test"]);
             // The producer runs on its own thread, so the first report may
             // leave before its second batch. The last one has the total.
@@ -3973,7 +4131,7 @@ mod tests {
         exited.wait_for(|&done| done).await.unwrap();
         owner.wait().await;
         assert_recovered_links(&env, &fixture.store_owner, 2).await;
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
         assert_eq!(fixture.reports.lock().len(), 0);
         fixture.store_owner.stop().await;
     }
@@ -4008,13 +4166,52 @@ mod tests {
         owner.wait().await;
         fixture.store_owner.stop().await;
 
-        let failure = handle.terminal_error().unwrap();
+        let failure = handle.status().incomplete.unwrap();
         assert_eq!(failure.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(
             failure.reason,
             ForwardingIncompleteReason::OutboxSpillFailed
         );
         assert_eq!(fixture.reports.lock().len(), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::none(0, &[], true)]
+    #[case::escaped_key_too_large(13, &["beta.test"], true)]
+    #[case::exact_fit(24, &["beta.test", "é\u{1}"], false)]
+    #[tokio::test]
+    async fn cancelled_forwarding_budgets_buffered_and_spilled_names_together(
+        #[case] bytes: u64,
+        #[case] keys: &[&str],
+        #[case] truncated: bool,
+    ) {
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let mut target = stopping_target(&env);
+        target.durability.report_domain_bytes = bytes;
+        let mut predecessor = ForwardOutbox::new(
+            target.run_folder.as_deref(),
+            target.durability,
+            owner.blocking_threads(),
+        );
+        predecessor
+            .flush_for_replacement(forwarded_items(4, "é\u{1}", 1))
+            .await
+            .unwrap();
+        drop(predecessor);
+        let fixture = stopping_forwarder_with_target(&env, &owner, target).await;
+        let handle = Arc::clone(fixture.prepared.handle());
+        fixture
+            .prepared
+            .router()
+            .forward(forwarded_items(2, "beta.test", 1));
+        handle.cancel();
+        fixture.prepared.spawn(None);
+        owner.wait().await;
+        let error = handle.status().incomplete.unwrap();
+        assert_incomplete(&error, ForwardingIncompleteReason::Cancelled, 6, keys);
+        assert_eq!(error.domains_truncated, truncated);
+        fixture.store_owner.stop().await;
     }
 
     #[tokio::test]
@@ -4051,7 +4248,7 @@ mod tests {
             .unwrap()
             .unwrap();
         fixture.store_owner.stop().await;
-        let failure = handle.terminal_error().unwrap();
+        let failure = handle.status().incomplete.unwrap();
         assert_eq!(failure.reason, ForwardingIncompleteReason::Cancelled);
         assert_eq!(failure.undelivered_count, 3);
         assert_eq!(failure.domains, ["beta.test", "gamma.test"]);
@@ -4099,7 +4296,12 @@ mod tests {
         assert_recovered_links(&env, &fixture.store_owner, 2).await;
         fixture.store_owner.stop().await;
         let reason = ForwardingIncompleteReason::OutboxSpillFailed;
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, &["beta.test"]);
+        assert_incomplete(
+            &handle.status().incomplete.unwrap(),
+            reason,
+            3,
+            &["beta.test"],
+        );
         assert_single_report(&fixture.reports, reason, 3, &["beta.test"]);
     }
 
@@ -4189,7 +4391,8 @@ mod tests {
         // link of another domain is undelivered.
         assert_eq!(*exchanges.lock(), [(64, 64)]);
         let failure = handle
-            .terminal_error()
+            .status()
+            .incomplete
             .expect("forwarding ended incomplete");
         let reason = ForwardingIncompleteReason::OutboxSpillFailed;
         assert_incomplete(&failure, reason, 1, &["gamma.test"]);
@@ -4223,7 +4426,7 @@ mod tests {
         // Rows a successor can load are not undelivered links: the owner
         // holds all 64, so nothing makes the crawl incomplete.
         assert_eq!(*exchanges.lock(), [(64, 64)]);
-        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(handle.status().incomplete, None);
         assert_eq!(fixture.reports.lock().len(), 0);
         let persisted = load_record(&fixture.store, &fixture.original.crawl_id)
             .await
@@ -4256,7 +4459,7 @@ mod tests {
         // Delivery is at least once: the owner sees the kept batch again and
         // accepts none of it. That acknowledgement is enough to forget it.
         assert_eq!(*exchanges.lock(), [(64, 64), (64, 0), (1, 1)]);
-        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(handle.status().incomplete, None);
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
         fixture.store_owner.stop().await;
     }
@@ -4335,7 +4538,7 @@ mod tests {
         .await;
         let exited = handle.cancel_for_replacement();
         let successor = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
-        assert_eq!(successor.terminal_error(), None);
+        assert_eq!(successor.status().incomplete, None);
         let replay = exchanges.lock().split_off(17);
         assert_eq!(replay[..17], [(64, 0); 17]);
         assert_eq!(replay[17..], [(1, 1)]);
@@ -4380,10 +4583,11 @@ mod tests {
             outbox.domains_for_target(1, &map).await.unwrap(),
             ["beta.test", "gamma.test"]
         );
-        let mut domains = BTreeSet::new();
-        outbox.collect_unacked_domains(&mut domains).await.unwrap();
+        let domains = outbox
+            .collect_unacked_domains(ReportDomains::new(DEFAULT_REPORT_DOMAIN_BYTES))
+            .await;
         assert_eq!(
-            domains.into_iter().collect::<Vec<_>>(),
+            domains.keys.into_iter().collect::<Vec<_>>(),
             ["beta.test", "gamma.test"]
         );
         owner.stop().await;
@@ -4450,7 +4654,8 @@ mod tests {
         let offered: usize = later.iter().map(|&(offered, _)| offered).sum();
         let accepted: usize = later.iter().map(|&(_, accepted)| accepted).sum();
         let undelivered = handle
-            .terminal_error()
+            .status()
+            .incomplete
             .map_or(0, |failure| failure.undelivered_count);
         assert_eq!((offered, accepted, undelivered), (9, 9, 0));
         assert_eq!(fixture.reports.lock().len(), 0);
@@ -4536,6 +4741,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(persisted.incomplete_forwards, [total]);
+        fixture.store_owner.stop().await;
+    }
+
+    /// Covers: `setting:crawl.forwarding.max_report_domain_bytes`
+    #[tokio::test]
+    async fn refused_domains_stay_bounded_across_restart_and_delayed_delivery() {
+        use goodfetch_engine::PeerExtensionHandler;
+        use goodfetch_protocol::group::LeadEpoch;
+
+        use crate::coordinator::handoff::ReportIncompleteForwardHandler;
+
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let mut target = stopping_target(&env);
+        let settings = json!({
+            "run_state": {"memory": {"budget": 0}},
+            "crawl": {"forwarding": {"max_report_domain_bytes": 13}}
+        });
+        target.durability =
+            ForwardDurabilityPolicy::from_settings_map(settings.as_object().unwrap());
+        let fixture = stopping_forwarder_with_target(&env, &owner, target).await;
+        let first = Arc::clone(fixture.prepared.router());
+        drop(fixture.prepared);
+        first.forward(forwarded_items(2, "beta.test", 1));
+        owner.wait().await;
+        let earlier = fixture.reports.lock()[0].clone();
+        assert_eq!(earlier["record"]["domains"], json!(["beta.test"]));
+        assert!(earlier["record"].get("domains_truncated").is_none());
+        for i in 0..1024 {
+            first.forward(forwarded_items(2, &format!("remote-{i}.test"), 1));
+        }
+        owner.wait().await;
+        let last = fixture.reports.lock().last().unwrap().clone();
+        assert_eq!(last["record"]["undelivered_count"], 2050);
+        assert_eq!(last["record"]["domains"].as_array().unwrap().len(), 1);
+        assert_eq!(last["record"]["domains_truncated"], true);
+        drop(first);
+        drop(fixture.state);
+
+        let after = Arc::new(State::new(CrawlRuntime::default()));
+        after.bind_store(fixture.store.clone());
+        after.hydrate().await.unwrap();
+        // A successor with a larger budget still cannot restore the omitted names.
+        let successor = prepare_successor(&env, &owner, &after, &fixture.peer);
+        let router = Arc::clone(successor.router());
+        drop(successor);
+        router.forward(forwarded_items(3, "gamma.test", 1));
+        owner.wait().await;
+        ReportIncompleteForwardHandler(after)
+            .handle("part-0".to_owned(), LeadEpoch::new(1), earlier)
+            .await
+            .unwrap();
+        let persisted = crate::store::load_record(&fixture.store, &fixture.original.crawl_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let [total] = persisted.incomplete_forwards.as_slice() else {
+            panic!("one source")
+        };
+        assert_incomplete(
+            total,
+            ForwardingIncompleteReason::ForwarderClosed,
+            2053,
+            &["beta.test", "gamma.test"],
+        );
+        assert_eq!(
+            serde_json::to_value(total).unwrap()["domains_truncated"],
+            true
+        );
         fixture.store_owner.stop().await;
     }
 
@@ -4687,7 +4961,7 @@ mod tests {
 
         // One link was still spilled and two were buffered. None is lost:
         // the successor finds them beside the 64 rows the delete kept.
-        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(handle.status().incomplete, None);
         assert_eq!(fixture.reports.lock().len(), 0);
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 67);
 
@@ -4698,7 +4972,7 @@ mod tests {
         let exited = handle.cancel_for_replacement();
         let handle = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
         assert_eq!(*exchanges.lock(), [(64, 64), (3, 3)]);
-        assert_eq!(handle.terminal_error(), None);
+        assert_eq!(handle.status().incomplete, None);
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
         fixture.store_owner.stop().await;
     }
@@ -4778,7 +5052,7 @@ mod tests {
             edit_outbox(&env, &owner, unreadable).await;
             let handle = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
             fixture.store_owner.stop().await;
-            handle.terminal_error().unwrap()
+            handle.status().incomplete.unwrap()
         };
         let (failure, log) =
             goodfetch_test_support::logged(|| runtime.block_on(refresh_with_an_unreadable_row));
@@ -4787,6 +5061,7 @@ mod tests {
         // a partial list. The worker retries the read instead.
         let reason = ForwardingIncompleteReason::DeadlineExceeded;
         assert_incomplete(&failure, reason, 65, &["beta.test"]);
+        assert!(failure.domains_truncated);
         let unreadable = "decode forward outbox row 65";
         assert!(failure.message.contains(unreadable), "{}", failure.message);
         assert_eq!(*asked.lock(), [PEER_REPORT_INCOMPLETE_FORWARD]);
@@ -4851,7 +5126,7 @@ mod tests {
         drop(outbox);
         assert_recovered_links(&env, &owner, 2).await;
         owner.stop().await;
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
         assert_eq!(reports.lock().len(), 0);
     }
 
@@ -4879,14 +5154,70 @@ mod tests {
         exited.wait_for(|&done| done).await.unwrap();
         router.forward(forwarded_items(1, "late.test", 1));
         owner.wait().await;
-        let settled = handle.terminal_error().unwrap();
+        let settled = handle.status().incomplete.unwrap();
         assert_incomplete(&settled, reason, expected, &["beta.test"]);
         // The refused link is in no record of the worker, which never held it.
         let [first, second] = reported(&fixture.reports).try_into().unwrap();
         assert_eq!(first, settled);
         let refused = ForwardingIncompleteReason::ForwarderClosed;
         assert_incomplete(&second, refused, 1, &["late.test"]);
+        let status = terminal_status(&fixture.state, handle).await;
+        assert_eq!(status["incomplete"], json!(first));
+        assert_eq!(status["refused"], json!(second));
         fixture.store_owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn two_maximum_domain_lists_fit_in_a_peer_status_with_its_envelope() {
+        use goodfetch_engine::framing::MAX_MESSAGE_BYTES;
+
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let mut target = stopping_target(&env);
+        target.durability.report_domain_bytes = MAX_REPORT_DOMAIN_BYTES;
+        let fixture = stopping_forwarder_with_target(&env, &owner, target).await;
+        let handle = Arc::clone(fixture.prepared.handle());
+        let router = Arc::clone(fixture.prepared.router());
+        let key = "x".repeat(4_194_304 - 4);
+        router.forward(forwarded_items(1, &key, 1));
+        handle.cancel();
+        fixture.prepared.spawn(None);
+        owner.wait().await;
+        router.forward(forwarded_items(1, &"\n".repeat(4_194_304), 1));
+        router.forward(forwarded_items(1, &key, 1));
+        owner.wait().await;
+        let status = terminal_status(&fixture.state, handle).await;
+        assert_eq!(status["refused"]["undelivered_count"], 2);
+        assert_eq!(status["refused"]["domains_truncated"], true);
+        assert_eq!(
+            serde_json::to_vec(&status["refused"]["domains"])
+                .unwrap()
+                .len(),
+            4_194_304
+        );
+        assert_eq!(
+            serde_json::to_vec(&status["incomplete"]["domains"])
+                .unwrap()
+                .len(),
+            4_194_304
+        );
+        let reply = json!({"jsonrpc":"2.0", "id":"status", "result":status});
+        assert!(serde_json::to_vec(&reply).unwrap().len() < MAX_MESSAGE_BYTES);
+        fixture.store_owner.stop().await;
+    }
+
+    async fn terminal_status(state: &Arc<State>, handle: Arc<ForwarderHandle>) -> Value {
+        use goodfetch_engine::PeerExtensionHandler;
+        use goodfetch_protocol::group::LeadEpoch;
+
+        use crate::coordinator::handoff::ForwardStatusHandler;
+
+        let run = handle.source_run_id.clone();
+        state.active_forwarders.lock().insert(run.clone(), handle);
+        ForwardStatusHandler(Arc::clone(state))
+            .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id":run}))
+            .await
+            .unwrap()
     }
 
     #[rstest::rstest]
@@ -4974,7 +5305,7 @@ mod tests {
         store_owner.stop().await;
 
         assert_eq!(handle.pending_count(), 0);
-        let failure = handle.terminal_error().unwrap();
+        let failure = handle.status().incomplete.unwrap();
         assert_eq!(failure.reason, reason);
         assert_eq!(failure.undelivered_count, count);
         assert_eq!(failure.domains, domains);
@@ -5165,7 +5496,10 @@ mod tests {
 
         assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
         assert_eq!(outbox.spilled_count, 0);
-        let err = handle.terminal_error().expect("terminal incomplete error");
+        let err = handle
+            .status()
+            .incomplete
+            .expect("terminal incomplete error");
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.undelivered_count, 4097);
         assert_eq!(err.domains, vec!["beta.test".to_owned()]);
@@ -5501,7 +5835,7 @@ mod tests {
         assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
         assert!(elapsed < Duration::from_millis(700), "elapsed: {elapsed:?}");
         assert!(*alpha_acked.lock() >= 158);
-        let err = handle.terminal_error().expect("deadline_exceeded error");
+        let err = handle.status().incomplete.expect("deadline_exceeded error");
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.reason, ForwardingIncompleteReason::DeadlineExceeded);
         assert!(err.domains.contains(&"beta.test".to_owned()));
@@ -5854,7 +6188,7 @@ mod tests {
             3,
             "all 3 buffered overflow_inbox links must be delivered before exit"
         );
-        assert!(handle.terminal_error().is_none());
+        assert!(handle.status().incomplete.is_none());
         assert_eq!(handle.pending_count(), 0);
     }
 
@@ -6057,7 +6391,7 @@ mod tests {
             (8..=12).contains(&calls),
             "expected ~10 backoff refreshes across 500ms / 50ms before deadline, got {calls}"
         );
-        let err = handle.terminal_error().expect("deadline_exceeded error");
+        let err = handle.status().incomplete.expect("deadline_exceeded error");
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.reason, ForwardingIncompleteReason::DeadlineExceeded);
         assert!(err.domains.contains(&"local.test".to_owned()));
@@ -6210,8 +6544,8 @@ mod tests {
         owner.stop().await;
 
         assert_eq!(delivered.lock().len(), 4);
-        assert!(handle1.terminal_error().is_none());
-        assert!(handle2.terminal_error().is_none());
+        assert!(handle1.status().incomplete.is_none());
+        assert!(handle2.status().incomplete.is_none());
         assert!(incomplete_reports.lock().is_empty());
     }
 }

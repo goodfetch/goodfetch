@@ -168,9 +168,12 @@ pub struct ForwardingIncompleteRecord {
     pub source_run_id: RunId,
     /// Number of forwarded links left undelivered (in-flight + pending + spilled).
     pub undelivered_count: u64,
-    /// Distinct domain keys whose forwarded links could not be delivered.
+    /// Distinct domain keys retained within the report budget.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    /// Some keys were omitted. Earlier peer minors always sent the whole list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub domains_truncated: bool,
     /// Machine-readable terminal reason.
     pub reason: ForwardingIncompleteReason,
 }
@@ -194,6 +197,10 @@ pub struct PartitionedCrawlRecord {
     /// Daemon restarts and `run.resume` (ADR 0004 and ADR 0054).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domain_keys: BTreeMap<String, String>,
+    /// Effective forwarding diagnostic budget. A map can arrive before full
+    /// registration, and earlier peer minors send only the original settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_domain_bytes: Option<u64>,
     /// Original `crawl.start` parameters replicated to Lead so member-join
     /// rebalancing works regardless of which member received `crawl.start` or
     /// across Lead restarts (ADR 0054).
@@ -263,6 +270,22 @@ impl FailedStartGuard {
 }
 
 impl PartitionedCrawlRecord {
+    /// A map can reach a member before the full crawl registration.
+    pub(crate) fn from_map(crawl_id: RunId, map: PartitionMap, created_at: i64) -> Self {
+        Self {
+            crawl_id,
+            map,
+            created_at,
+            start_token: None,
+            domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        }
+    }
+
     /// Canonical predicate checking whether this record still represents the
     /// exact unmodified `map_epoch == 1` start attempt described by `guard`
     /// (#4426).
@@ -841,6 +864,7 @@ mod tests {
             created_at: 42,
             start_token: None,
             domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
             departed: Vec::new(),
@@ -878,6 +902,7 @@ mod tests {
             created_at: 1000,
             start_token: Some("tok-a".to_owned()),
             domain_keys: BTreeMap::new(),
+            report_domain_bytes: None,
             start_params: None,
             known_domains: BTreeSet::new(),
             departed: Vec::new(),

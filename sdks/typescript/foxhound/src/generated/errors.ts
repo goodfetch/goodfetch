@@ -277,7 +277,7 @@ export class LeaseLostError extends UnavailableError<"lease_lost"> {
 }
 
 /**
- * Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.
+ * Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete`, the undelivered link count and distinct domains in the error details. `domains_truncated` is true if names were omitted under `crawl.forwarding.max_report_domain_bytes` or could not be read. When another error ended the Run, its details carry this information under `partition_forward_incomplete`.
  */
 export class PartitionForwardIncompleteError extends UnavailableError<"partition_forward_incomplete"> {
   constructor(message: string, fields: ErrorFields = {}) {

@@ -484,7 +484,7 @@ pub struct ForwardStatusRequest {
 }
 
 /// Response for `partition.forward_status` (#4478).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ForwardStatusResponse {
     /// Number of unacked forwarded links currently queued, in flight, or spilled.
     pub pending: u64,
@@ -492,6 +492,10 @@ pub struct ForwardStatusResponse {
     /// undelivered links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<crate::store::ForwardingIncompleteRecord>,
+    /// Additional cumulative refusals when the worker also lost accepted links.
+    /// A single failure stays in `incomplete` for earlier peer minors (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<crate::store::ForwardingIncompleteRecord>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.

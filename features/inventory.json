@@ -12871,6 +12871,16 @@
       ]
     },
     {
+      "id": "setting:crawl.forwarding.max_report_domain_bytes",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.handle_statuses",
       "kind": "setting",
       "area": 6,

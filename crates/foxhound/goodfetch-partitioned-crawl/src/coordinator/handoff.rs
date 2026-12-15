@@ -45,17 +45,17 @@ use super::{
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
     DrainDomainsResponse, EndedSourceError, FencedDomainMove, ForwardStatusRequest,
-    ForwardStatusResponse, HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest,
-    ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
-    PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
-    PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
-    ReportIncompleteForwardRequest, RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse,
-    ResolveForwardOwnerReason, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
-    TransferredRefetchStop, compute_moves, delete_refetch_stops_atomic,
-    insert_transferred_refetch_stops_atomic, install_ended_domain_snapshot, map_with_added_member,
-    map_without_member, read_ended_domain_snapshots, read_partition_records_offline,
-    remove_ended_domain_state, trace_ack_handoff, trace_admit_domain, trace_drain_inflight,
-    trace_fence_domain, trace_publish_map, trace_send_handoff,
+    HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
+    PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
+    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PublishMapRequest,
+    RemoveMemberMapRequest, RemoveMemberMapResponse, ReportIncompleteForwardRequest,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerReason,
+    ResolveForwardOwnerRequest, ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
+    delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
+    install_ended_domain_snapshot, map_with_added_member, map_without_member,
+    read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
+    trace_ack_handoff, trace_admit_domain, trace_drain_inflight, trace_fence_domain,
+    trace_publish_map, trace_send_handoff,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PublicationSource};
@@ -1300,12 +1300,8 @@ impl PeerExtensionHandler for ForwardStatusHandler {
                     format!("invalid `partition.forward_status` payload: {error}"),
                 )
             })?;
-            let (pending, incomplete) = state.forwarder_status(&req.run_id);
-            Ok(serde_json::to_value(ForwardStatusResponse {
-                pending: u64::try_from(pending).unwrap_or(u64::MAX),
-                incomplete,
-            })
-            .expect("invariant: ForwardStatusResponse encodes"))
+            Ok(serde_json::to_value(state.forwarder_status(&req.run_id))
+                .expect("invariant: ForwardStatusResponse encodes"))
         })
     }
 }

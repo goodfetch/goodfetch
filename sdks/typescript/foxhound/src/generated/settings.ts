@@ -132,6 +132,9 @@ const SPELLING: Spelling = {
     }],
     domainKeys: "domain_keys",
     domainOrder: "domain_order",
+    forwarding: ["forwarding", {
+      maxReportDomainBytes: "max_report_domain_bytes",
+    }],
     handleStatuses: "handle_statuses",
     handler: ["handler", {
       concurrency: "concurrency",

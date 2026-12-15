@@ -155,3 +155,10 @@ views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "typ
 witness = ["adapter", "antibot_w8", "collie_actions", "competitor", "extraction", "gate", "platform", "proving_ground", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]
+
+[submodules."platform::linux"]
+containment = ["parse", "proc_metrics", "psi"]
+native = ["containment", "parse", "psi"]
+parse = ["proc_metrics"]
+proc_metrics = []
+psi = ["parse"]

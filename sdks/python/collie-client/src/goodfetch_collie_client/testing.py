@@ -240,12 +240,14 @@ async def start_async_product(
         home = pending
         assert home is not None
         return await connect(parts_of(options, home, engine_path_variable)), home
-    except BaseException:
+    except BaseException as error:
         with handoff:
             abandoned = True
             home = pending
         if home is not None:
-            await _remove_home_async(home)
+            await _remove_home_async(
+                home, already_cancelled=isinstance(error, asyncio.CancelledError)
+            )
         raise
 
 
@@ -281,10 +283,14 @@ class AsyncProductEngine(Generic[AsyncProductT]):
 
         The home is removed even when closing the connection raises.
         """
+        cancelled = False
         try:
             await self._connection.close()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await _remove_home_async(self._home)
+            await _remove_home_async(self._home, already_cancelled=cancelled)
 
     async def __aenter__(self) -> Self:
         """The test engine, for an `async with` block that closes it."""
@@ -364,7 +370,7 @@ def remove_home(home: str) -> None:
     shutil.rmtree(home, ignore_errors=True)
 
 
-async def _remove_home_async(home: str) -> None:
+async def _remove_home_async(home: str, *, already_cancelled: bool) -> None:
     """Finish removing the home before propagating cancellation."""
     with anyio.CancelScope(shield=True):
         try:
@@ -387,11 +393,9 @@ async def _remove_home_async(home: str) -> None:
                 if cancellation is None:
                     cancellation = error
         removal.result()
-        # Let an earlier cancellation keep unwinding. Otherwise raise outside
-        # the handler so the startup or close error remains its context.
-        if cancellation is not None and not isinstance(
-            sys.exception(), asyncio.CancelledError
-        ):
+        # Only a cancellation from this start or close takes precedence.
+        # Raise outside the handler to preserve any other error as context.
+        if cancellation is not None and not already_cancelled:
             raise cancellation
 
 

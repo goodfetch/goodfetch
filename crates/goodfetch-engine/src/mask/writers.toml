@@ -135,7 +135,6 @@ how = "masked: stdout carries only ADR 0033 JSON-RPC 2.0 protocol responses (err
 
 [[writer]]
 path = "crates/goodfetch-build-info/src/emit.rs"
-count = 1
 how = "holds no value: build-time helper writing `OUT_DIR/build_info.json` and `OUT_DIR/docs_samples.rs` during Cargo compilation, never a Run's value"
 
 [[writer]]

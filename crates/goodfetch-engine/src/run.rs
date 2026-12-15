@@ -456,6 +456,10 @@ pub fn run_layer(
 /// # Errors
 ///
 /// Returns the setting refusal for the caller's Product and surface.
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the Run's settings unresolved.
 pub async fn open_run_settings(
     product: Product,
     settings: &Map<String, Value>,

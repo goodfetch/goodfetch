@@ -6,7 +6,73 @@
 //! not. A change of those tables changes this description with them, so a
 //! reader of the run file that goes through it cannot drift from them.
 
+use goodfetch_engine::run_state::RunStateTables;
 use rusqlite::Connection;
+
+/// The tables of a crawl's Datasets in every run file: `datasets`, each
+/// declared Dataset in the order declared, with its JSON Schema and that
+/// schema's hash (none for a Dataset without one) and its key as a JSON
+/// array; and `records`, each committed Record by its Dataset and its
+/// number, with the crawl request whose attempt committed it, that
+/// request's URL, the time of the commit, the hash of the schema it was
+/// committed under (none for a Dataset without one) and its Provenance as
+/// JSON; and
+/// `rejected_records`, each Dataset's rejection table: each rejected Record
+/// by its Dataset and its number there, with the crawl request whose
+/// attempt staged it, the Record as JSON and, as a JSON object, why
+/// (its reason, its issues and the Hook, when one rejected it); and
+/// `record_search`, the full-text index of the committed Records that
+/// `dataset.search` and `record.search` read: an FTS5 table that keeps
+/// each indexed Record's Dataset and number and indexes the words of its
+/// values, in any case and with or without diacritics (NFC and NFD alike),
+/// the bidirectional isolates splitting words, but keeps no copy of the
+/// text, which the Record's row holds.
+pub const TABLES: RunStateTables = RunStateTables {
+    name: "goodfetch-dataset",
+    statements: &[
+        "CREATE TABLE IF NOT EXISTS datasets (
+            name TEXT NOT NULL PRIMARY KEY,
+            position INTEGER NOT NULL,
+            schema TEXT,
+            schema_hash TEXT,
+            key TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS records (
+            dataset TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            work_item TEXT NOT NULL,
+            url TEXT NOT NULL,
+            committed_at TEXT NOT NULL,
+            data TEXT NOT NULL,
+            schema_hash TEXT,
+            provenance TEXT NOT NULL,
+            PRIMARY KEY (dataset, number)
+        ) STRICT",
+        "CREATE TABLE IF NOT EXISTS rejected_records (
+            dataset TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            work_item TEXT NOT NULL,
+            data TEXT NOT NULL,
+            rejection TEXT NOT NULL,
+            PRIMARY KEY (dataset, number)
+        ) STRICT",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS record_search USING fts5(
+            dataset UNINDEXED,
+            number UNINDEXED,
+            text,
+            content = '',
+            contentless_delete = 1,
+            contentless_unindexed = 1,
+            tokenize = 'unicode61 remove_diacritics 2 separators ''\u{2066}\u{2067}\u{2068}\u{2069}'''
+        )",
+        "CREATE TABLE IF NOT EXISTS sink_acknowledgements (
+            dataset TEXT NOT NULL,
+            sink TEXT NOT NULL,
+            acknowledged_number INTEGER NOT NULL,
+            PRIMARY KEY (dataset, sink)
+        ) STRICT, WITHOUT ROWID",
+    ],
+};
 
 /// The type of a column of a run table, as a query reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -123,6 +123,10 @@ fn dispatch_with(body: &str) -> String {
     "use clock::Tick as Inner;\npub use Inner as Beat;",
     "let _beat = crate::Beat"
 )]
+#[case::through_a_crate_alias(
+    "use crate as root; pub use root::clock::Tick as Alarm;",
+    "let _beat = crate::Alarm"
+)]
 fn import_through_a_re_export_the_root_spells_another_way_fails(
     #[case] re_export: &str,
     #[case] body: &str,
@@ -355,6 +359,40 @@ fn policy_with(item: &str) -> String {
     "pub use retry::backoff as pacing;",
     "fn delays() -> usize { vec![crate::pacing::Delay].len() }"
 )]
+#[case::imported_parent(
+    "use retry as retries;",
+    "use crate::retries; use retries::backoff::Delay;"
+)]
+#[case::local_root(
+    "pub use retry::backoff as pacing;",
+    "use crate as root; use root::pacing;"
+)]
+#[case::aliased_super("", "use super as parent; type Wait = parent::backoff::Delay;")]
+#[case::grouped_alias_in_a_macro(
+    "use retry as retries;",
+    "use crate::{retries as calls, Tick}; fn delays() { drop((Tick, vec![calls::backoff::Delay])); }"
+)]
+#[case::block_local_self(
+    "use retry as retries;",
+    "fn wait() { use super::super::retries::{self as calls}; let _ = calls::backoff::Delay; }"
+)]
+#[case::parent_glob("", "use super::*; type Wait = backoff::Delay;")]
+#[case::root_glob(
+    "pub use retry::backoff as pacing;",
+    "use crate::*; type Wait = pacing::Delay;"
+)]
+#[case::alias_glob(
+    "use retry as retries;",
+    "use crate::retries::*; type Wait = backoff::Delay;"
+)]
+#[case::bare_type_from_glob(
+    "pub use retry::backoff::Delay as Wait;",
+    "use crate::*; type Duration = Wait;"
+)]
+#[case::glob_qualifier_shares_a_functions_name(
+    "pub use retry::backoff as pacing;",
+    "use crate::*; fn pacing() {} type Wait = pacing::Delay;"
+)]
 fn submodule_import_through_the_crate_root_fails(#[case] root: &str, #[case] item: &str) {
     let workspace = Workspace::from_fixture("modules");
     workspace.write(ROOT, root_with(root).as_bytes());
@@ -376,6 +414,108 @@ fn submodule_import_through_the_crate_root_fails(#[case] root: &str, #[case] ite
         )]
     );
     assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_permitted_sibling_reached_through_a_glob_is_used() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        BACKOFF,
+        b"use super::*; pub(super) fn delay() -> u64 { policy::attempts() }",
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn a_glob_through_a_crate_alias_still_hides_the_items_origins() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        ROOT,
+        root_with("use crate as root; pub use root::clock::*;").as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("glob-re-export", "goodfetch-engine/clock")]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::module(
+    "use retry::policy as events; use retry::backoff::delay as events;",
+    "const N: u64 = 2; const COUNT: u64 = crate::events::N;"
+)]
+#[case::function(
+    "use retry::backoff as events; use retry::policy::number as events;",
+    "pub(crate) fn number() -> u64 { 2 } fn count() -> u64 { crate::events() }"
+)]
+fn a_function_and_module_re_exported_under_one_name_resolve_by_namespace(
+    #[case] exports: &str,
+    #[case] item: &str,
+) {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.edit(RETRY, "mod policy;", "pub(crate) mod policy;");
+    workspace.edit(RETRY, "mod backoff;", "pub(crate) mod backoff;");
+    workspace.edit(BACKOFF, "pub(super) fn delay", "pub(crate) fn delay");
+    workspace.write(ROOT, root_with(exports).as_bytes());
+    workspace.write(POLICY, policy_with(item).as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn a_block_import_shadows_the_module_alias_only_in_that_block() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        CLOCK,
+        clock_with("pub(crate) mod backoff { pub(crate) struct Delay; }").as_bytes(),
+    );
+    workspace.write(
+        POLICY,
+        policy_with(
+            "use super as parent;
+             fn count() {
+                 { use crate::clock as parent; let _ = parent::backoff::Delay; }
+                 let _ = parent::policy::attempts();
+             }",
+        )
+        .as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[rstest]
+#[case::local("fn count() -> u64 { let delay = 2; delay }")]
+#[case::parameter("fn count(delay: u64) -> u64 { delay }")]
+#[case::test_method("struct Test; impl Test { #[cfg(test)] fn count() -> u64 { delay() } }")]
+fn an_unreferenced_glob_name_does_not_import_its_sibling(#[case] item: &str) {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.edit(RETRY, "mod backoff;", "pub(crate) mod backoff;");
+    workspace.edit(BACKOFF, "pub(super) fn delay", "pub(crate) fn delay");
+    workspace.write(ROOT, root_with("use retry::backoff::delay;").as_bytes());
+    workspace.write(
+        POLICY,
+        policy_with(&format!("use crate::*; {item}")).as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
 }
 
 #[test]

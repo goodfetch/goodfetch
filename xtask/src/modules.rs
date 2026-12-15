@@ -35,6 +35,7 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens as _;
 use serde::Deserialize;
 use syn::ext::IdentExt as _;
+use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::metadata;
@@ -108,15 +109,35 @@ fn check_crate(
     let rules: ModulesFile =
         toml::from_str(&text).with_context(|| format!("parsing {}", modules_path.display()))?;
 
-    let (top_level, roots) = top_level(root, package, crate_folder, findings)?;
-    top_level.check_walled_crates(name, &rules.crates, &roots, findings);
-    top_level.glob_re_exports(&format!("{name}/"), "the root", findings);
-    top_level.check_oversized(root, findings);
-    top_level.check_top_level_rules(name, &rules, findings);
+    let mut top_level = Level::default();
+    for path in crate_roots(package, crate_folder) {
+        let source = Source {
+            syntax: rust_source::parse(&path)?,
+            folders: Folders::root(&path),
+            path,
+            inline: false,
+        };
+        oversized(root, &source, findings);
+        top_level.record_source(source)?;
+    }
+    top_level.check_walled_crates(name, &rules.crates, findings);
+    let mut scope = Scope::root(&top_level);
+    scope.glob_re_exports(&format!("{name}/"), "the root", findings);
+    for module in top_level.modules.values() {
+        module.check_oversized(root, findings);
+    }
+    top_level.check_top_level_rules(name, &rules, &mut scope, findings);
 
     for (module, table) in &rules.submodules {
-        let path: Vec<&str> = module.split("::").collect();
-        if !top_level.check_nested_submodules(name, &path, table, findings)? {
+        let mut scope = Scope::root(&top_level);
+        if let Some(level) = scope.descend(module) {
+            scope.glob_re_exports(
+                &format!("{name}/{module}::"),
+                &format!("`{module}`"),
+                findings,
+            );
+            level.check_submodule_rules(name, &mut scope, module, table, findings);
+        } else {
             findings.push(Finding::new(
                 "unknown-module",
                 format!("{name}/{module}"),
@@ -129,42 +150,43 @@ fn check_crate(
     Ok(())
 }
 
-/// A binding may come from different paths in the library and binary roots.
-/// Keep every segment so a submodule table can find the child under its parent.
-type ReExports = BTreeMap<String, BTreeSet<Vec<String>>>;
-
-/// What a parent holds: the modules it declares and the names its `use`
-/// items bring to it. The crate's roots, its `lib.rs`'s and its `main.rs`'s
-/// together, are its top-level modules' parent; a module is its submodules'.
+/// Keep the module tree intact. Each use resolves where it was written, even
+/// when reached via a re-export or from a file under a different directory.
 #[derive(Default)]
 struct Level {
-    /// Each module the parent declares, with the files that make it up.
-    modules: BTreeMap<String, Vec<(Source, usize)>>,
-    /// Each name a parent's `use` brings to it and its parent-relative paths.
-    re_exports: ReExports,
-    /// The first name of each path a parent's `use` takes everything from.
-    globs: BTreeSet<String>,
+    modules: BTreeMap<String, Level>,
+    sources: Vec<Source>,
+    bindings: Bindings,
 }
 
 impl Level {
-    /// Adds the parsed files of a declared module at this level.
-    fn record_module(&mut self, name: String, files: Vec<(Source, usize)>) {
-        self.modules.entry(name).or_default().extend(files);
-    }
-
-    /// Records the names a parent's `use` item brings to it; `::name` is
-    /// another crate, whatever the modules are called.
-    fn record_use(&mut self, item: &syn::ItemUse, scope: Scope<'_>) {
-        if item.leading_colon.is_none() {
-            record_re_exports(&item.tree, &mut Vec::new(), scope, self);
+    fn record_source(&mut self, source: Source) -> Result<()> {
+        for item in non_test_items(&source.syntax.items) {
+            self.bindings.record(item);
+            if let syn::Item::Mod(child) = item {
+                self.modules
+                    .entry(child.ident.unraw().to_string())
+                    .or_default()
+                    .record_source(module_source(child, &source)?)?;
+            }
         }
+        self.sources.push(source);
+        Ok(())
     }
 
-    /// Checks every parsed file at this level against ADR 0126's size alarm.
     fn check_oversized(&self, root: &Path, findings: &mut Vec<Finding>) {
-        for (source, _) in self.modules.values().flatten() {
+        for source in &self.sources {
             oversized(root, source, findings);
         }
+        for module in self.modules.values() {
+            module.check_oversized(root, findings);
+        }
+    }
+
+    fn names_crate(&self, walled: &str) -> bool {
+        self.sources.iter().any(|source| {
+            non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
+        }) || self.modules.values().any(|child| child.names_crate(walled))
     }
 
     /// ADR 0146's boundary: a crate `crates` names is named by the top-level
@@ -177,7 +199,6 @@ impl Level {
         &self,
         name: &str,
         crates: &BTreeMap<String, Vec<String>>,
-        roots: &[Source],
         findings: &mut Vec<Finding>,
     ) {
         for (walled, allowed) in crates {
@@ -185,11 +206,8 @@ impl Level {
                 "{MODULES_FILE}'s [crates] lets only {} name `{walled}`",
                 allowed.join(", ")
             );
-            for (module, files) in &self.modules {
-                let names = files.iter().any(|(source, _)| {
-                    non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
-                });
-                if names && !allowed.contains(module) {
+            for (module, child) in &self.modules {
+                if child.names_crate(walled) && !allowed.contains(module) {
                     findings.push(Finding::new(
                         "forbidden-crate",
                         format!("{name}/{module}->{walled}"),
@@ -197,7 +215,7 @@ impl Level {
                     ));
                 }
             }
-            for source in roots {
+            for source in &self.sources {
                 let names = non_test_items(&source.syntax.items)
                     .filter(|item| !matches!(item, syn::Item::Mod(_)))
                     .any(|item| names_crate(item, walled));
@@ -218,48 +236,14 @@ impl Level {
     }
 
     /// Checks a crate's top-level modules against its `modules.toml` rules.
-    fn check_top_level_rules(&self, name: &str, rules: &ModulesFile, findings: &mut Vec<Finding>) {
-        for (module, files) in &self.modules {
-            let Some(allowed) = rules.modules.get(module) else {
-                findings.push(Finding::new(
-                    "module-not-listed",
-                    format!("{name}/{module}"),
-                    format!("the module is missing from {MODULES_FILE}"),
-                ));
-                continue;
-            };
-            let mut imported = BTreeSet::new();
-            for (source, depth) in files {
-                for item in non_test_items(&source.syntax.items) {
-                    scan_item(item, *depth, Scope::default(), &mut imported);
-                }
-            }
-            let reached = self.modules_of(imported);
-            for sibling in &reached {
-                if sibling != module
-                    && self.modules.contains_key(sibling)
-                    && !allowed.contains(sibling)
-                {
-                    findings.push(Finding::new(
-                        "forbidden-import",
-                        format!("{name}/{module}->{sibling}"),
-                        format!("{MODULES_FILE} does not allow `{module}` to import `{sibling}`"),
-                    ));
-                }
-            }
-            for edge in allowed.iter().collect::<BTreeSet<_>>() {
-                if edge != module && self.modules.contains_key(edge) && !reached.contains(edge) {
-                    findings.push(Finding::new(
-                        "unused-import-edge",
-                        format!("{name}/{module}->{edge}"),
-                        format!(
-                            "{MODULES_FILE} allows `{module}` to import `{edge}`, but `{module}` never imports it"
-                        ),
-                    ));
-                }
-            }
-        }
-
+    fn check_top_level_rules<'a>(
+        &'a self,
+        name: &str,
+        rules: &ModulesFile,
+        scope: &mut Scope<'a>,
+        findings: &mut Vec<Finding>,
+    ) {
+        scope.check_imports(name, &rules.modules, findings);
         let named: BTreeSet<&String> = rules
             .modules
             .iter()
@@ -288,51 +272,15 @@ impl Level {
 
     /// Checks a module's direct submodules against its `[submodules.<module>]`
     /// table.
-    fn check_submodule_rules(
-        &self,
+    fn check_submodule_rules<'a>(
+        &'a self,
         name: &str,
-        scope: Scope<'_>,
+        scope: &mut Scope<'a>,
         module: &str,
         table: &BTreeMap<String, Vec<String>>,
         findings: &mut Vec<Finding>,
     ) {
-        for (child, files) in &self.modules {
-            let Some(allowed) = table.get(child) else {
-                findings.push(Finding::new(
-                    "module-not-listed",
-                    format!("{name}/{module}::{child}"),
-                    format!("the submodule is missing from {MODULES_FILE}'s [submodules.{module}]"),
-                ));
-                continue;
-            };
-            let mut imported = BTreeSet::new();
-            for (file, depth) in files {
-                for item in non_test_items(&file.syntax.items) {
-                    scan_item(item, *depth, scope, &mut imported);
-                }
-            }
-            let reached = self.modules_of(imported);
-            for sibling in &reached {
-                if sibling != child && !allowed.contains(sibling) {
-                    findings.push(Finding::new(
-                        "forbidden-import",
-                        format!("{name}/{module}::{child}->{sibling}"),
-                        format!("{MODULES_FILE}'s [submodules.{module}] does not allow `{child}` to import `{sibling}`"),
-                    ));
-                }
-            }
-            for edge in allowed.iter().collect::<BTreeSet<_>>() {
-                if edge != child && self.modules.contains_key(edge) && !reached.contains(edge) {
-                    findings.push(Finding::new(
-                        "unused-import-edge",
-                        format!("{name}/{module}::{child}->{edge}"),
-                        format!(
-                            "{MODULES_FILE}'s [submodules.{module}] allows `{child}` to import `{edge}`, but `{child}` never imports it"
-                        ),
-                    ));
-                }
-            }
-        }
+        scope.check_imports(name, table, findings);
         let named: BTreeSet<&String> = table
             .iter()
             .flat_map(|(child, allowed)| std::iter::once(child).chain(allowed))
@@ -357,125 +305,6 @@ impl Level {
             ));
         }
     }
-
-    /// Finds the module `path` names from the crate's root and checks its
-    /// direct submodules against `table`, returning `false` if the crate has
-    /// no such module. Each step down keeps its parent's re-exports, so a path
-    /// through the root or an ancestor leads to the module it comes from.
-    fn check_nested_submodules(
-        &self,
-        name: &str,
-        path: &[&str],
-        table: &BTreeMap<String, Vec<String>>,
-        findings: &mut Vec<Finding>,
-    ) -> Result<bool> {
-        let Some((first, rest)) = path.split_first() else {
-            return Ok(false);
-        };
-        let Some((top, _)) = self.modules.get(*first).and_then(|files| files.first()) else {
-            return Ok(false);
-        };
-        let mut ancestors = vec![Ancestor {
-            child: (*first).to_owned(),
-            re_exports: self.re_exports.clone(),
-        }];
-        let mut nested: Option<Source> = None;
-        for child_name in rest {
-            let source = nested.as_ref().unwrap_or(top);
-            let mut level = Level::default();
-            for item in non_test_items(&source.syntax.items) {
-                if let syn::Item::Use(re_export) = item {
-                    level.record_use(re_export, Scope(&ancestors));
-                }
-            }
-            let child = non_test_items(&source.syntax.items).find_map(|item| match item {
-                syn::Item::Mod(child) if child.ident.unraw() == child_name => Some(child),
-                _ => None,
-            });
-            let Some(child) = child else {
-                return Ok(false);
-            };
-            ancestors.push(Ancestor {
-                child: (*child_name).to_owned(),
-                re_exports: level.re_exports,
-            });
-            let files = module_files(child, source, ancestors.len())?;
-            let Some((next, _)) = files.into_iter().next() else {
-                return Ok(false);
-            };
-            nested = Some(next);
-        }
-        let source = nested.as_ref().unwrap_or(top);
-        let scope = Scope(&ancestors);
-        check_submodules(name, &path.join("::"), scope, source, table, findings)?;
-        Ok(true)
-    }
-
-    /// A glob names nothing the check can read, so a parent may not take a
-    /// module's items with one. `prefix` starts each finding's subject, and
-    /// `parent` names the parent in its message.
-    fn glob_re_exports(&self, prefix: &str, parent: &str, findings: &mut Vec<Finding>) {
-        for module in self.modules_of(self.globs.clone()) {
-            findings.push(Finding::new(
-                "glob-re-export",
-                format!("{prefix}{module}"),
-                format!("{parent} re-exports `{module}`'s items with a glob, which hides who imports them: name each item"),
-            ));
-        }
-    }
-
-    /// The modules the names `imported` reach: a name that is a module, and
-    /// the module the parent re-exports a name from, through as many `use`
-    /// items as the parent chains.
-    fn modules_of(&self, imported: BTreeSet<String>) -> BTreeSet<String> {
-        let mut reached = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut pending: Vec<String> = imported.into_iter().collect();
-        while let Some(named) = pending.pop() {
-            if !seen.insert(named.clone()) {
-                continue;
-            }
-            if let Some(paths) = self.re_exports.get(&named) {
-                pending.extend(paths.iter().filter_map(|path| path.first()).cloned());
-            }
-            if self.modules.contains_key(&named) {
-                reached.insert(named);
-            }
-        }
-        reached
-    }
-}
-
-/// The crate's top-level modules, and its roots, parsed.
-fn top_level(
-    root: &Path,
-    package: &metadata::Package,
-    crate_folder: &Path,
-    findings: &mut Vec<Finding>,
-) -> Result<(Level, Vec<Source>)> {
-    let mut top_level = Level::default();
-    let mut roots = Vec::new();
-    for crate_root in crate_roots(package, crate_folder) {
-        let source = Source {
-            syntax: rust_source::parse(&crate_root)?,
-            folders: Folders::root(&crate_root),
-            path: crate_root,
-            inline: false,
-        };
-        oversized(root, &source, findings);
-        for item in non_test_items(&source.syntax.items) {
-            match item {
-                syn::Item::Mod(module) => {
-                    let files = module_files(module, &source, 1)?;
-                    top_level.record_module(module.ident.unraw().to_string(), files);
-                }
-                syn::Item::Use(re_export) => top_level.record_use(re_export, Scope::default()),
-                _ => {}
-            }
-        }
-        roots.push(source);
-    }
-    Ok((top_level, roots))
 }
 
 /// Whether an item's non-test code, macro invocations' included, names the
@@ -499,85 +328,119 @@ fn names_in_tokens(stream: TokenStream, walled: &str) -> bool {
     })
 }
 
-/// The rules of one module's `[submodules.<module>]` table over its direct
-/// submodules, the way the top-level rules hold the crate's modules. `path`
-/// names the module from the crate's root, each name after the first a
-/// submodule of the one before (`[submodules."<module>::<submodule>"]`).
-fn check_submodules(
-    name: &str,
-    module: &str,
-    scope: Scope<'_>,
-    source: &Source,
-    table: &BTreeMap<String, Vec<String>>,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
-    let mut level = Level::default();
-    for item in non_test_items(&source.syntax.items) {
-        match item {
-            syn::Item::Mod(child) => {
-                level.record_module(
-                    child.ident.unraw().to_string(),
-                    module_files(child, source, scope.depth() + 1)?,
-                );
-            }
-            syn::Item::Use(re_export) => level.record_use(re_export, scope),
-            _ => {}
-        }
-    }
-    level.glob_re_exports(
-        &format!("{name}/{module}::"),
-        &format!("`{module}`"),
-        findings,
-    );
-    level.check_submodule_rules(name, scope, module, table, findings);
-    Ok(())
+/// A qualifier uses the type namespace. A `use` can bind both namespaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Namespace {
+    Type,
+    Value,
+    Both,
 }
 
-/// Flatten grouped imports, retaining the module prefix for `{self as name}`.
-fn record_re_exports(
-    tree: &syn::UseTree,
-    path: &mut Vec<String>,
-    scope: Scope<'_>,
-    level: &mut Level,
-) {
-    let (ident, rename) = match tree {
-        syn::UseTree::Path(segment) => {
-            path.push(segment.ident.unraw().to_string());
-            record_re_exports(&segment.tree, path, scope, level);
-            path.pop();
-            return;
-        }
-        syn::UseTree::Group(group) => {
-            for item in &group.items {
-                record_re_exports(item, path, scope, level);
+impl Namespace {
+    fn for_head(self, suffix: &[String]) -> Self {
+        if suffix.is_empty() { self } else { Self::Type }
+    }
+
+    fn includes(self, other: Self) -> bool {
+        self == Self::Both || self == other
+    }
+}
+
+/// Names introduced by a module or block. Import paths stay relative to
+/// their declaring scope until lookup so order and chains of aliases work.
+#[derive(Default)]
+struct Bindings {
+    aliases: BTreeMap<String, BTreeSet<Vec<String>>>,
+    globs: BTreeSet<Vec<String>>,
+    declared: BTreeMap<String, Namespace>,
+}
+
+impl Bindings {
+    fn parameters(signature: &syn::Signature) -> Self {
+        let mut bindings = Self::default();
+        bindings.visit_signature(signature);
+        bindings
+    }
+
+    fn record(&mut self, item: &syn::Item) {
+        let (ident, namespace) = match item {
+            syn::Item::Use(item) => {
+                self.record_use(&item.tree, &mut Vec::new(), item.leading_colon.is_some());
+                return;
             }
-            return;
-        }
-        syn::UseTree::Glob(_) => {
-            scope.resolve(scope.depth(), path, |origin| {
-                if let Some(name) = origin.first() {
-                    level.globs.insert(name.clone());
+            syn::Item::Fn(item) => (&item.sig.ident, Namespace::Value),
+            syn::Item::Const(item) => (&item.ident, Namespace::Value),
+            syn::Item::Static(item) => (&item.ident, Namespace::Value),
+            syn::Item::Mod(item) => (&item.ident, Namespace::Type),
+            syn::Item::Type(item) => (&item.ident, Namespace::Type),
+            syn::Item::Enum(item) => (&item.ident, Namespace::Type),
+            syn::Item::Struct(item) => (&item.ident, Namespace::Both),
+            syn::Item::Trait(item) => (&item.ident, Namespace::Type),
+            syn::Item::Union(item) => (&item.ident, Namespace::Type),
+            _ => return,
+        };
+        self.declare(ident, namespace);
+    }
+
+    fn declare(&mut self, ident: &syn::Ident, namespace: Namespace) {
+        self.declared
+            .entry(ident.unraw().to_string())
+            .and_modify(|previous| {
+                if *previous != namespace {
+                    *previous = Namespace::Both;
                 }
-            });
-            return;
+            })
+            .or_insert(namespace);
+    }
+
+    /// Retain the module prefix for `{self as name}`. A leading `::`
+    /// binds the local name but cannot reach a module in this crate.
+    fn record_use(&mut self, tree: &syn::UseTree, path: &mut Vec<String>, external: bool) {
+        let (ident, rename) = match tree {
+            syn::UseTree::Path(segment) => {
+                path.push(segment.ident.unraw().to_string());
+                self.record_use(&segment.tree, path, external);
+                path.pop();
+                return;
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.record_use(item, path, external);
+                }
+                return;
+            }
+            syn::UseTree::Glob(_) => {
+                if !external {
+                    self.globs.insert(path.clone());
+                }
+                return;
+            }
+            syn::UseTree::Name(name) => (&name.ident, None),
+            syn::UseTree::Rename(alias) => (&alias.ident, Some(alias.rename.unraw().to_string())),
+        };
+        if ident != "self" {
+            path.push(ident.unraw().to_string());
         }
-        syn::UseTree::Name(name) => (&name.ident, None),
-        syn::UseTree::Rename(alias) => (&alias.ident, Some(alias.rename.unraw().to_string())),
-    };
-    if ident != "self" {
-        path.push(ident.unraw().to_string());
+        if let Some(name) = rename.or_else(|| path.last().cloned()) {
+            let origins = self.aliases.entry(name).or_default();
+            if !external {
+                origins.insert(path.clone());
+            }
+        }
+        if ident != "self" {
+            path.pop();
+        }
     }
-    if let Some(name) = rename.or_else(|| path.last().cloned()) {
-        scope.resolve(scope.depth(), path, |origin| {
-            level
-                .re_exports
-                .entry(name.clone())
-                .or_default()
-                .insert(origin.to_vec());
-        });
+}
+
+impl Visit<'_> for Bindings {
+    fn visit_pat_ident(&mut self, pattern: &syn::PatIdent) {
+        self.declare(&pattern.ident, Namespace::Value);
+        visit::visit_pat_ident(self, pattern);
     }
-    if ident != "self" {
-        path.pop();
+
+    fn visit_type_param(&mut self, parameter: &syn::TypeParam) {
+        self.declare(&parameter.ident, Namespace::Type);
     }
 }
 
@@ -606,13 +469,8 @@ fn crate_roots(package: &metadata::Package, crate_folder: &Path) -> Vec<PathBuf>
         .collect()
 }
 
-/// The files (and inline module bodies) of a module declared in `declaring`,
-/// with their depth below the crate root.
-fn module_files(
-    module: &syn::ItemMod,
-    declaring: &Source,
-    depth: usize,
-) -> Result<Vec<(Source, usize)>> {
+/// Read each inline or out-of-line module at its declaration.
+fn module_source(module: &syn::ItemMod, declaring: &Source) -> Result<Source> {
     let source = if let Some((_, items)) = &module.content {
         let mut stream = TokenStream::new();
         for item in items {
@@ -640,14 +498,7 @@ fn module_files(
             inline: false,
         }
     };
-    let mut files = Vec::new();
-    for item in non_test_items(&source.syntax.items) {
-        if let syn::Item::Mod(child) = item {
-            files.extend(module_files(child, &source, depth + 1)?);
-        }
-    }
-    files.insert(0, (source, depth));
-    Ok(files)
+    Ok(source)
 }
 
 fn non_test_items(items: &[syn::Item]) -> impl Iterator<Item = &syn::Item> {
@@ -656,91 +507,328 @@ fn non_test_items(items: &[syn::Item]) -> impl Iterator<Item = &syn::Item> {
         .filter(|item| !cfg_test_exactly(item_attributes(item)))
 }
 
-/// One step from the crate root to a module with submodule rules. A
-/// module on that path can re-export its descendants even without a table.
-struct Ancestor {
-    child: String,
-    re_exports: ReExports,
+/// The path from the root to the table being checked, followed by the
+/// caller's modules and lexical blocks. Only modules count towards `super`.
+struct Scope<'a> {
+    table: Vec<&'a str>,
+    levels: Vec<&'a Level>,
+    blocks: Vec<Bindings>,
+    reached: BTreeSet<String>,
 }
 
-/// Empty at the crate root. Each step descends one level towards the
-/// parent whose immediate children the current table governs.
-#[derive(Clone, Copy, Default)]
-struct Scope<'a>(&'a [Ancestor]);
-
-impl Scope<'_> {
-    fn depth(self) -> usize {
-        self.0.len()
+impl<'a> Scope<'a> {
+    fn root(root: &'a Level) -> Self {
+        Self {
+            table: Vec::new(),
+            levels: vec![root],
+            blocks: Vec::new(),
+            reached: BTreeSet::new(),
+        }
     }
 
-    /// Convert a parent's imports or a descendant's qualified paths to the
-    /// names the parent defines. A path reaching the root can use its aliases.
-    fn resolve(self, depth: usize, path: &[String], mut visit: impl FnMut(&[String])) {
-        let Some((head, tail)) = path.split_first() else {
-            return;
-        };
-        let (from, path) = match head.as_str() {
-            "crate" => (0, tail),
-            "super" => {
+    fn descend(&mut self, module: &str) -> Option<&'a Level> {
+        let mut level = self.levels[0];
+        for name in module.split("::") {
+            let (name, child) = level.modules.get_key_value(name)?;
+            self.table.push(name);
+            self.levels.push(child);
+            level = child;
+        }
+        Some(level)
+    }
+
+    fn glob_re_exports(&mut self, prefix: &str, parent: &str, findings: &mut Vec<Finding>) {
+        for path in &self.levels[self.table.len()].bindings.globs {
+            self.resolve(path, Namespace::Type);
+        }
+        for module in std::mem::take(&mut self.reached) {
+            findings.push(Finding::new(
+                "glob-re-export",
+                format!("{prefix}{module}"),
+                format!("{parent} re-exports `{module}`'s items with a glob, which hides who imports them: name each item"),
+            ));
+        }
+    }
+
+    /// A table owns the edges between its immediate children, including
+    /// references made by their descendants.
+    fn check_imports(
+        &mut self,
+        name: &str,
+        table: &BTreeMap<String, Vec<String>>,
+        findings: &mut Vec<Finding>,
+    ) {
+        let mut prefix = format!("{name}/");
+        let mut rule = MODULES_FILE.to_owned();
+        let mut kind = "module";
+        if !self.table.is_empty() {
+            let path = self.table.join("::");
+            prefix = format!("{name}/{path}::");
+            rule = format!("{MODULES_FILE}'s [submodules.{path}]");
+            kind = "submodule";
+        }
+        let modules = &self.levels[self.table.len()].modules;
+        for (module, child) in modules {
+            let Some(allowed) = table.get(module) else {
+                findings.push(Finding::new(
+                    "module-not-listed",
+                    format!("{prefix}{module}"),
+                    format!("the {kind} is missing from {rule}"),
+                ));
+                continue;
+            };
+            self.scan(child);
+            let reached = std::mem::take(&mut self.reached);
+            for sibling in &reached {
+                if sibling != module && !allowed.contains(sibling) {
+                    findings.push(Finding::new(
+                        "forbidden-import",
+                        format!("{prefix}{module}->{sibling}"),
+                        format!("{rule} does not allow `{module}` to import `{sibling}`"),
+                    ));
+                }
+            }
+            for edge in allowed.iter().collect::<BTreeSet<_>>() {
+                if edge != module && modules.contains_key(edge) && !reached.contains(edge) {
+                    findings.push(Finding::new(
+                        "unused-import-edge",
+                        format!("{prefix}{module}->{edge}"),
+                        format!(
+                            "{rule} allows `{module}` to import `{edge}`, but `{module}` never imports it"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, module: &'a Level) {
+        self.levels.push(module);
+        self.scan_uses();
+        for source in &module.sources {
+            for item in non_test_items(&source.syntax.items) {
+                self.visit_item(item);
+            }
+        }
+        for child in module.modules.values() {
+            self.scan(child);
+        }
+        self.levels.pop();
+    }
+
+    fn bindings(&self, depth: usize) -> &Bindings {
+        match self.levels.get(depth) {
+            Some(level) => &level.bindings,
+            None => &self.blocks[depth - self.levels.len()],
+        }
+    }
+
+    fn scan_uses(&mut self) {
+        let from = self.levels.len() + self.blocks.len() - 1;
+        let bindings = self.bindings(from);
+        let mut reached = BTreeSet::new();
+        for path in bindings.aliases.values().flatten().chain(&bindings.globs) {
+            self.follow(
+                from,
+                path,
+                Namespace::Both,
+                &mut BTreeSet::new(),
+                &mut reached,
+            );
+        }
+        self.reached.extend(reached);
+    }
+
+    fn resolve(&mut self, path: &[String], namespace: Namespace) {
+        let from = self.levels.len() + self.blocks.len() - 1;
+        let mut reached = BTreeSet::new();
+        self.follow(from, path, namespace, &mut BTreeSet::new(), &mut reached);
+        self.reached.extend(reached);
+    }
+
+    fn scan_path(&mut self, path: &syn::Path, namespace: Namespace) {
+        // Named imports already count at the use site. Only a glob can
+        // introduce another unqualified name from outside the module.
+        if path.leading_colon.is_none()
+            && (path.segments.len() > 1
+                || !self.levels[self.levels.len() - 1].bindings.globs.is_empty()
+                || self.blocks.iter().any(|block| !block.globs.is_empty()))
+        {
+            let names: Vec<_> = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.unraw().to_string())
+                .collect();
+            self.resolve(&names, namespace);
+        }
+        visit::visit_path(self, path);
+    }
+
+    /// Expand each binding in the scope that introduced it. Keep the suffix
+    /// so even an alias of the crate itself can lead to a sibling.
+    fn follow(
+        &self,
+        from: usize,
+        path: &[String],
+        namespace: Namespace,
+        expanding: &mut BTreeSet<(usize, String)>,
+        reached: &mut BTreeSet<String>,
+    ) {
+        let module = from.min(self.levels.len() - 1);
+        let (from, path) = match path.first().map(String::as_str) {
+            Some("crate") => (0, &path[1..]),
+            Some("self") => (module, &path[1..]),
+            Some("super") => {
                 let up = path.iter().take_while(|name| *name == "super").count();
-                let Some(from) = depth.checked_sub(up) else {
+                let Some(parent) = module.checked_sub(up) else {
                     return;
                 };
-                (from, &path[up..])
+                (parent, &path[up..])
             }
-            "self" => (depth, tail),
-            _ => (depth, path),
+            _ => (from, path),
         };
-        if let Some(steps) = self.0.get(from..) {
-            follow(steps, path, &mut BTreeSet::new(), &mut visit);
+        let Some((name, suffix)) = path.split_first() else {
+            return;
+        };
+        let bindings = self.bindings(from);
+        if from == self.table.len()
+            && let Some(child) = self.levels[from].modules.get(name)
+            && child.accepts(suffix, namespace)
+        {
+            reached.insert(name.clone());
         }
-    }
-}
-
-/// Keep the suffix when expanding an alias and guard each chain against
-/// cycles. A module and a value can share a name, as in `mod dispatch; pub
-/// use dispatch::dispatch;`. Only the module can qualify another name.
-fn follow(
-    steps: &[Ancestor],
-    path: &[String],
-    expanding: &mut BTreeSet<(usize, String)>,
-    visit: &mut impl FnMut(&[String]),
-) {
-    let Some((ancestor, rest)) = steps.split_first() else {
-        visit(path);
-        return;
-    };
-    let Some((name, suffix)) = path.split_first() else {
-        return;
-    };
-    if *name == ancestor.child && !suffix.is_empty() {
-        follow(rest, suffix, expanding, visit);
-    } else if let Some(origins) = ancestor.re_exports.get(name) {
-        let binding = (steps.len(), name.clone());
-        if expanding.insert(binding.clone()) {
+        if self.table.get(from).is_some_and(|child| name == child) {
+            self.follow(from + 1, suffix, namespace, expanding, reached);
+        }
+        if bindings
+            .declared
+            .get(name)
+            .is_some_and(|declared| declared.includes(namespace.for_head(suffix)))
+        {
+            return;
+        }
+        let binding = (from, name.clone());
+        if !expanding.insert(binding.clone()) {
+            return;
+        }
+        if let Some(origins) = bindings.aliases.get(name) {
             for origin in origins {
-                let expanded = [origin.as_slice(), suffix].concat();
-                follow(steps, &expanded, expanding, visit);
+                self.follow(
+                    from,
+                    &[origin.as_slice(), suffix].concat(),
+                    namespace,
+                    expanding,
+                    reached,
+                );
             }
-            expanding.remove(&binding);
+        } else {
+            for glob in &bindings.globs {
+                self.follow(
+                    from,
+                    &[glob.as_slice(), path].concat(),
+                    namespace,
+                    expanding,
+                    reached,
+                );
+            }
+            if from >= self.levels.len() {
+                self.follow(from - 1, path, namespace, expanding, reached);
+            }
         }
+        expanding.remove(&binding);
     }
 }
 
-/// Records the siblings in `scope` an item's paths reach. `depth` is the
-/// item's module depth below the crate root (1 for a top-level module's file).
-fn scan_item(item: &syn::Item, depth: usize, scope: Scope<'_>, imported: &mut BTreeSet<String>) {
-    if let syn::Item::Mod(syn::ItemMod {
-        content: Some((_, items)),
-        ..
-    }) = item
-    {
-        for inner in non_test_items(items) {
-            scan_item(inner, depth + 1, scope, imported);
+impl Level {
+    /// A function can share a module's spelling, including via re-exports.
+    /// A value-only item cannot qualify another path segment.
+    fn accepts(&self, path: &[String], namespace: Namespace) -> bool {
+        let Some((name, suffix)) = path.split_first() else {
+            return namespace != Namespace::Value;
+        };
+        if !suffix.is_empty()
+            && let Some(child) = self.modules.get(name)
+        {
+            return child.accepts(suffix, namespace);
         }
-        return;
+        let wanted = namespace.for_head(suffix);
+        wanted == Namespace::Both
+            || self.bindings.aliases.contains_key(name)
+            || self
+                .bindings
+                .declared
+                .get(name)
+                .is_none_or(|declared| declared.includes(wanted))
     }
-    scan_tokens(item.to_token_stream(), depth, scope, imported);
+}
+
+impl<'ast> Visit<'ast> for Scope<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if !matches!(item, syn::Item::Mod(_) | syn::Item::Use(_))
+            && !cfg_test_exactly(item_attributes(item))
+        {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.blocks.push(Bindings::parameters(&item.sig));
+        visit::visit_item_fn(self, item);
+        self.blocks.pop();
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !cfg_test_exactly(rust_source::impl_item_attributes(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.blocks.push(Bindings::parameters(&item.sig));
+        visit::visit_impl_item_fn(self, item);
+        self.blocks.pop();
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        // The binding shadows a glob only after its initializer.
+        visit::visit_local(self, local);
+        if let Some(bindings) = self.blocks.last_mut() {
+            bindings.visit_pat(&local.pat);
+        }
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let mut bindings = Bindings::default();
+        for statement in &block.stmts {
+            if let syn::Stmt::Item(item) = statement
+                && !cfg_test_exactly(item_attributes(item))
+            {
+                bindings.record(item);
+            }
+        }
+        self.blocks.push(bindings);
+        self.scan_uses();
+        visit::visit_block(self, block);
+        self.blocks.pop();
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.scan_path(path, Namespace::Type);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        for attribute in &expr.attrs {
+            self.visit_attribute(attribute);
+        }
+        if let Some(qualifier) = &expr.qself {
+            self.visit_qself(qualifier);
+        }
+        self.scan_path(&expr.path, Namespace::Value);
+    }
+
+    fn visit_token_stream(&mut self, stream: &'ast TokenStream) {
+        scan_tokens(stream.clone(), self);
+    }
 }
 
 pub(crate) fn is_path_separator(tokens: &[TokenTree], index: usize) -> bool {
@@ -755,29 +843,20 @@ pub(crate) fn is_ident(tokens: &[TokenTree], index: usize, word: &str) -> bool {
     matches!(tokens.get(index), Some(TokenTree::Ident(ident)) if ident == word)
 }
 
-/// Inspect qualified paths in all tokens, including macro invocations.
-fn scan_tokens(
-    stream: TokenStream,
-    depth: usize,
-    scope: Scope<'_>,
-    imported: &mut BTreeSet<String>,
-) {
+/// Inspect unparsed paths inside macros too.
+fn scan_tokens(stream: TokenStream, scope: &mut Scope<'_>) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     for (index, token) in tokens.iter().enumerate() {
         if let TokenTree::Group(group) = token {
-            scan_tokens(group.stream(), depth, scope, imported);
+            scan_tokens(group.stream(), scope);
         }
         let after_separator = index > 1 && is_path_separator(&tokens, index - 2);
         if !after_separator
-            && (is_ident(&tokens, index, "crate") || is_ident(&tokens, index, "super"))
+            && matches!(token, TokenTree::Ident(_))
             && is_path_separator(&tokens, index + 1)
         {
             record_targets(&tokens, index, &mut Vec::new(), &mut |path| {
-                scope.resolve(depth, path, |relative| {
-                    if let Some(name) = relative.first() {
-                        imported.insert(name.clone());
-                    }
-                });
+                scope.resolve(path, Namespace::Both);
             });
         }
     }

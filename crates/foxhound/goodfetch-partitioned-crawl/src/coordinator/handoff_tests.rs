@@ -378,6 +378,380 @@ pub(super) async fn connect_and_hello(
     (writer, lines)
 }
 
+fn admission_map() -> PartitionMap {
+    let slots = ["lead", "worker-b"]
+        .into_iter()
+        .zip(0_u32..)
+        .map(|(member, partition)| PartitionSlot {
+            partition,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("binding-p{partition}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        })
+        .collect();
+    let mut map = PartitionMap::new(1, slots);
+    map.domain_overrides.insert("moving.test".to_owned(), 0);
+    map
+}
+
+struct AdmissionClient {
+    writer: transport::ConnectionWriter,
+    lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    extensions: BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
+    fetched: Arc<tokio::sync::Notify>,
+}
+
+impl AdmissionClient {
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        send_rpc(&mut self.writer, &mut self.lines, method, method, params).await
+    }
+
+    async fn prepare(&self, slot: &PartitionSlot, map: &PartitionMap, token: &str) {
+        let prepared = PreparedPartition {
+            crawl_id: RunId::parse("binding").unwrap(),
+            partition: slot.partition,
+            run_id: slot.run_id.clone(),
+            map: map.clone(),
+            initial_seeds: if slot.partition == 0 {
+                vec![
+                    seed("https://moving.test/first"),
+                    seed("https://moving.test/second"),
+                ]
+            } else {
+                Vec::new()
+            },
+            initial_held_domains: Vec::new(),
+        };
+        let payload = serde_json::to_value(super::PrepareMemberRequest {
+            prepared,
+            admission: Some(token.to_owned()),
+        })
+        .unwrap();
+        let response = self.extensions[super::PEER_PREPARE_MEMBER]
+            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .await
+            .unwrap();
+        assert_eq!(response["admission"], true);
+    }
+
+    async fn release(&self, id: &RunId, token: &str) -> Result<Value, CallError> {
+        self.extensions[super::PEER_RELEASE_MEMBER]
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                json!({
+                    "run_id": id, "admission": token
+                }),
+            )
+            .await
+    }
+}
+
+fn admission_params(run_id: &RunId, token: &str) -> Value {
+    json!({
+        "run_id": run_id, "detached": true,
+        "seeds": [seed("https://moving.test/first"), seed("https://moving.test/second")],
+        "extraction": { "formats": { "text": true } },
+        "settings": {
+            (super::PARTITION_MEMBER_START_MARKER): token,
+            "network": { "resolve": goodfetch_memory_site::resolve(["moving.test"]) },
+            "politeness": { "sharing": "run", "domain": { "concurrency": 1, "delay": 0 } }
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Current,
+    OlderWorker,
+    Rejected,
+    LostReleaseReply,
+}
+
+#[rstest::rstest]
+#[case::all_current(Launch::Current)]
+#[case::older_worker(Launch::OlderWorker)]
+#[case::failed_admission(Launch::Rejected)]
+#[case::lost_release_reply(Launch::LostReleaseReply)]
+#[tokio::test]
+async fn the_coordinator_releases_only_after_every_partition_starts(#[case] launch: Launch) {
+    let map = admission_map();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let starts = Arc::clone(&calls);
+    let releases = Arc::clone(&calls);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            let run_id = payload["run_id"].as_str().unwrap();
+            if method == super::PEER_PREPARE_MEMBER {
+                if launch == Launch::OlderWorker && run_id == "binding-p0" {
+                    return Ok(json!({"ok":true, "prepared_marker":true}));
+                }
+                return Ok(json!({"ok":true, "prepared_marker":true, "admission":true}));
+            }
+            if method == super::PEER_RELEASE_MEMBER {
+                releases.lock().push((
+                    method.to_owned(),
+                    run_id.to_owned(),
+                    payload["admission"].clone(),
+                ));
+                if launch == Launch::LostReleaseReply && run_id == "binding-p0" {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "reply lost",
+                    ));
+                }
+            }
+            Ok(json!({"ok":true}))
+        },
+        move |method, payload| {
+            let run_id = payload["run_id"].as_str().unwrap();
+            if method != CRAWL_START.name {
+                starts
+                    .lock()
+                    .push((method.to_owned(), run_id.to_owned(), Value::Null));
+                return Ok(json!({"ok":true}));
+            }
+            starts.lock().push((
+                method.to_owned(),
+                run_id.to_owned(),
+                payload["settings"][super::PARTITION_MEMBER_START_MARKER].clone(),
+            ));
+            if launch == Launch::Rejected && run_id == "binding-p1" {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "invalid member start",
+                ));
+            }
+            Ok(
+                json!({"run_id":run_id, "started_as":"new", "lifecycle":"running", "needs":"foxhound"}),
+            )
+        },
+    ));
+    let params =
+        serde_json::from_value(json!({"seeds":[seed("https://moving.test/first")]})).unwrap();
+    let launched = super::launch_partitions(
+        &peer,
+        &RunId::parse("binding").unwrap(),
+        &map,
+        &params,
+        BTreeMap::new(),
+        "attempt",
+    )
+    .await;
+    let calls = calls.lock();
+    let observed: Vec<_> = calls
+        .iter()
+        .map(|(op, id, _)| (op.as_str(), id.as_str()))
+        .collect();
+    if launch == Launch::Rejected {
+        assert_eq!(
+            launched.unwrap_err().code(),
+            ProtocolFailure::InvalidParams.name()
+        );
+        assert_eq!(
+            observed,
+            [
+                ("crawl.start", "binding-p0"),
+                ("crawl.start", "binding-p1"),
+                ("run.abort", "binding-p0")
+            ]
+        );
+    } else if launch == Launch::LostReleaseReply {
+        assert_eq!(
+            launched.unwrap_err().code(),
+            ProtocolFailure::InternalError.name()
+        );
+        assert_eq!(
+            observed,
+            [
+                ("crawl.start", "binding-p0"),
+                ("crawl.start", "binding-p1"),
+                ("partition.release_member", "binding-p0"),
+                ("partition.release_member", "binding-p1"),
+                ("run.abort", "binding-p0"),
+                ("run.abort", "binding-p1")
+            ]
+        );
+    } else {
+        let started = launched.unwrap();
+        assert_eq!(started[0].run_id, map.slots[0].run_id);
+        assert_eq!(started[1].run_id, map.slots[1].run_id);
+        if launch == Launch::OlderWorker {
+            assert_eq!(
+                observed,
+                [
+                    ("crawl.start", "binding-p1"),
+                    ("crawl.start", "binding-p0"),
+                    ("partition.release_member", "binding-p1")
+                ]
+            );
+            assert_eq!(calls[1].2, true);
+        } else {
+            assert_eq!(
+                observed,
+                [
+                    ("crawl.start", "binding-p0"),
+                    ("crawl.start", "binding-p1"),
+                    ("partition.release_member", "binding-p0"),
+                    ("partition.release_member", "binding-p1")
+                ]
+            );
+            assert_eq!(calls[1].2, calls[3].2);
+        }
+        assert_eq!(calls[0].2, calls[2].2);
+    }
+    assert!(calls[0].2.is_string());
+}
+
+async fn with_admission_client<F: Future<Output = ()>>(
+    scenario: impl FnOnce(AdmissionClient, PartitionMap) -> F,
+) {
+    let env = TestEnv::new();
+    let fetched = Arc::new(tokio::sync::Notify::new());
+    let request = Arc::clone(&fetched);
+    let site = MemorySite::new(move |_: &Url| {
+        request.notify_one();
+        Page::html("<html><body>ok</body></html>")
+    });
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let (engine, mut dependencies, extensions) = build_test_engine(
+        &env,
+        &runtime,
+        Arc::new(ScriptedPeer::ok("lead")),
+        8_854_029_161_722_229,
+    );
+    dependencies.clock = Clock::paused(std::time::UNIX_EPOCH + Duration::from_secs(1_730_000_000));
+    let (network, dialer) = transport::in_memory();
+    let driver = async move {
+        let (writer, lines) = connect_and_hello(dialer).await;
+        let map = admission_map();
+        let record =
+            PartitionedCrawlRecord::from_map(RunId::parse("binding").unwrap(), map.clone(), 1);
+        extensions[super::PEER_REGISTER]
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(record).unwrap(),
+            )
+            .await
+            .unwrap();
+        scenario(
+            AdmissionClient {
+                writer,
+                lines,
+                extensions,
+                fetched,
+            },
+            map,
+        )
+        .await;
+    };
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+}
+
+/// Both member RPCs use the same in-process ledger. Delay the second until
+/// the first has had an entire peer opening interval to consume the Limit.
+#[tokio::test(start_paused = true)]
+async fn a_partition_cannot_spend_the_shared_limit_before_its_sibling_starts() {
+    with_admission_client(|mut client, map| async move {
+        let limit = client.call("usage.set", json!({
+            "scope": "partitioned_crawl", "scope_id": "binding", "usage_kind": "requests", "amount": 1
+        })).await;
+        assert!(limit.get("result").is_some(), "{limit}");
+        let first = &map.slots[0].run_id;
+        let second = &map.slots[1].run_id;
+        for slot in &map.slots {
+            client.prepare(slot, &map, "attempt").await;
+        }
+        let started = client.call("crawl.start", admission_params(first, "attempt")).await;
+        assert_eq!(started["result"]["run_id"], json!(first), "{started}");
+        // A replay of both packets must not replace the first waiting driver.
+        client.prepare(&map.slots[0], &map, "attempt").await;
+        let replay = client.call("crawl.start", admission_params(first, "attempt")).await;
+        let early = tokio::time::timeout(Duration::from_secs(10), client.fetched.notified()).await;
+        let sibling = client.call("crawl.start", admission_params(second, "attempt")).await;
+        assert_eq!(sibling["result"]["run_id"], json!(second), "{sibling}");
+        assert!(early.is_err(), "the first Partition already fetched a page");
+        for slot in &map.slots {
+            client.release(&slot.run_id, "attempt").await.unwrap();
+        }
+        // The reply to the first release can be lost.
+        client.release(first, "attempt").await.unwrap();
+        assert_eq!(replay["error"]["data"]["code"], "run_busy", "{replay}");
+        let report = client.call("run.report", json!({"run_id":first})).await;
+        assert_eq!(report["result"]["usage"]["requests"], 1, "{report}");
+        assert_eq!(report["result"]["lifecycle"], "stopped", "{report}");
+        client.prepare(&map.slots[0], &map, "exhausted").await;
+        let refused = client.call("crawl.start", admission_params(first, "exhausted")).await;
+        assert_eq!(refused["error"]["data"]["code"], "limit_reached", "{refused}");
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_aborted_partition_restart_ignores_the_previous_start_and_release() {
+    with_admission_client(|mut client, map| async move {
+        let first = &map.slots[0];
+        let id = &first.run_id;
+        client.prepare(first, &map, "old").await;
+        let started = client.call("crawl.start", admission_params(id, "old")).await;
+        assert_eq!(started["result"]["started_as"], "new", "{started}");
+        let limit = client.call("usage.set", json!({
+            "scope": "partitioned_crawl", "scope_id": "binding", "usage_kind": "requests", "amount": 0
+        })).await;
+        assert!(limit.get("result").is_some(), "{limit}");
+        let second = &map.slots[1];
+        client.prepare(second, &map, "old").await;
+        let refused = client.call("crawl.start", admission_params(&second.run_id, "old")).await;
+        assert_eq!(refused["error"]["data"]["code"], "limit_reached", "{refused}");
+        let aborted = client.call("run.abort", json!({"run_id":id})).await;
+        assert_eq!(aborted["result"]["usage"]["requests"], 0, "{aborted}");
+        assert_eq!(aborted["result"]["lifecycle"], "stopped", "{aborted}");
+        client.prepare(first, &map, "new").await;
+        let late = client.call("crawl.start", admission_params(id, "old")).await;
+        assert_eq!(late["error"]["data"]["code"], "run_busy", "{late}");
+        let resumed = client.call("crawl.start", admission_params(id, "new")).await;
+        assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+        assert_eq!(client.release(id, "old").await.unwrap_err().code(), "run_busy");
+        let waiting = client.call("run.progress", json!({"run_id":id})).await;
+        assert_eq!(waiting["result"]["lifecycle"], "running", "{waiting}");
+        client.release(id, "new").await.unwrap();
+        let stopped = client.call("run.report", json!({"run_id":id})).await;
+        assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partition_without_a_release_stops_and_refuses_a_late_release() {
+    with_admission_client(|mut client, map| async move {
+        let slot = &map.slots[0];
+        client.prepare(slot, &map, "lost").await;
+        let started = client
+            .call("crawl.start", admission_params(&slot.run_id, "lost"))
+            .await;
+        assert_eq!(started["result"]["started_as"], "new", "{started}");
+        tokio::time::advance(super::PREPARED_TTL + Duration::from_secs(1)).await;
+        assert_eq!(
+            client
+                .release(&slot.run_id, "lost")
+                .await
+                .unwrap_err()
+                .code(),
+            "run_busy"
+        );
+        let report = client
+            .call("run.report", json!({"run_id":slot.run_id}))
+            .await;
+        assert_eq!(report["result"]["lifecycle"], "stopped", "{report}");
+        assert_eq!(report["result"]["usage"]["requests"], 0, "{report}");
+    })
+    .await;
+}
+
 async fn with_live_partition<F, Fut>(spec: LivePartitionSpec, peer: Arc<dyn GroupPeer>, body: F)
 where
     F: FnOnce(PartitionSession) -> Fut,

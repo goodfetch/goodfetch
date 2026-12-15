@@ -696,6 +696,19 @@ pub struct ForwardedItem {
 /// Callback implemented by `goodfetch-partitioned-crawl` and attached to a
 /// Partition's Run-state [`Invariants`] once per partition-map epoch.
 pub trait PartitionRouter: Send + Sync + fmt::Debug {
+    /// Waits for the other Partitions to start before the driver can spend a
+    /// shared Limit. A stop while waiting ends the Run without fetching.
+    ///
+    /// # Cancel safety
+    ///
+    /// The driver owns this wait. Dropping it never grants permission to fetch.
+    fn wait_for_start<'a>(
+        &'a self,
+        run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Option<goodfetch_protocol::run::StopReason>> + Send + 'a>,
+    >;
+
     /// Current `partition_map_epoch`.
     fn map_epoch(&self) -> u64;
 

@@ -98,6 +98,8 @@ use crate::validation::{
 
 /// Peer extension method that persists & caches a [`PartitionedCrawlRecord`].
 const PEER_REGISTER: &str = "partition.register";
+/// Sent only to peers which acknowledged a startup barrier on preparation.
+const PEER_RELEASE_MEMBER: &str = "partition.release_member";
 /// Peer extension method that reclaims a failed-start [`PartitionedCrawlRecord`]
 /// from memory and `partitioned-crawls.sqlite` (ADR 0055, #4426). Older minor
 /// peers that do not register this handler return `MethodNotFound`, which
@@ -219,7 +221,36 @@ struct PreparedPartition {
 #[derive(Clone, Debug)]
 struct PreparedEntry {
     prepared: PreparedPartition,
+    admission: Option<StartTicket>,
     expires_at: tokio::time::Instant,
+}
+
+/// A delayed start or release must never consume a later preparation of the
+/// same Run. The sending coordinator and Lead epoch must also match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartTicket {
+    sender: String,
+    epoch: LeadEpoch,
+    token: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PrepareMemberRequest {
+    #[serde(flatten)]
+    prepared: PreparedPartition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReleaseMemberRequest {
+    run_id: RunId,
+    admission: String,
+}
+
+enum ForwarderFor {
+    Start(Option<StartTicket>),
+    Resume,
 }
 
 /// Short-lived fail-closed marker for a freshly registered Partition Run ID
@@ -2637,8 +2668,8 @@ impl State {
         target: ForwarderTarget,
         peer: Arc<dyn GroupPeer>,
         context: &CallContext,
-        register: bool,
-    ) -> Arc<dyn PartitionRouter> {
+        purpose: ForwarderFor,
+    ) -> Option<Arc<dyn PartitionRouter>> {
         let run_id = target.local_run_id.clone();
         let prepared = prepare_forwarder(
             target,
@@ -2648,6 +2679,7 @@ impl State {
             context.engine().clock(),
         );
         let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
+        let register = matches!(purpose, ForwarderFor::Resume);
         let previous = {
             let mut forwarders = self.active_forwarders.lock();
             if !forwarders.contains_key(&run_id) && forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
@@ -2666,6 +2698,29 @@ impl State {
                     forwarders.remove(&victim);
                 }
             }
+            let clock = context.engine().clock();
+            match purpose {
+                ForwarderFor::Start(ticket)
+                    if forwarders.get(&run_id).is_some_and(|previous| {
+                        previous.blocks_start(ticket.as_ref(), clock.now())
+                    }) =>
+                {
+                    // Replaying both prepare and start must not replace the
+                    // driver waiting for the original release.
+                    return None;
+                }
+                ForwarderFor::Start(Some(ticket)) => {
+                    prepared.handle().hold_start(ticket, clock);
+                }
+                ForwarderFor::Resume => {
+                    // A crawl.start under an interrupted ID replaces the
+                    // initial router as it attaches the resumed driver.
+                    if let Some(previous) = forwarders.get(&run_id) {
+                        prepared.handle().inherit_start(previous);
+                    }
+                }
+                ForwarderFor::Start(None) => {}
+            }
             forwarders.insert(run_id.clone(), Arc::clone(prepared.handle()))
         };
         let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
@@ -2673,7 +2728,7 @@ impl State {
         if register {
             self.runtime.register_router(run_id, Arc::clone(&router));
         }
-        router
+        Some(router)
     }
 
     async fn admit_forwarded(&self, run_id: &RunId, seeds: Vec<Seed>) -> Result<usize, CallError> {
@@ -3059,7 +3114,11 @@ impl State {
             .is_some_and(|entry| entry.member == local_member)
     }
 
-    fn insert_prepared(&self, prepared: PreparedPartition) -> Result<(), CallError> {
+    fn insert_prepared(
+        &self,
+        prepared: PreparedPartition,
+        admission: Option<StartTicket>,
+    ) -> Result<(), CallError> {
         let now = self.monotonic_now();
         let expires_at = now + PREPARED_TTL;
         let mut registry = self.registry.write();
@@ -3082,13 +3141,14 @@ impl State {
             prepared.run_id.clone(),
             PreparedEntry {
                 prepared,
+                admission,
                 expires_at,
             },
         );
         Ok(())
     }
 
-    fn take_prepared(&self, run_id: &RunId) -> Option<PreparedPartition> {
+    fn take_prepared(&self, run_id: &RunId, token: Option<&str>) -> Option<PreparedEntry> {
         if self.registry.read().prepared.is_empty() {
             return None;
         }
@@ -3096,11 +3156,12 @@ impl State {
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
-        let taken = registry.prepared.remove(run_id).map(|entry| entry.prepared);
-        if taken.is_some() {
-            registry.pending_partition_starts.remove(run_id);
+        let entry = registry.prepared.get(run_id)?;
+        if entry.admission.as_ref().map(|ticket| ticket.token.as_str()) != token {
+            return None;
         }
-        taken
+        registry.pending_partition_starts.remove(run_id);
+        registry.prepared.remove(run_id)
     }
 
     fn remove_prepared(&self, run_id: &RunId) -> bool {
@@ -3291,7 +3352,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
                     },
                     peer,
                     context,
-                    true,
+                    ForwarderFor::Resume,
                 );
             }
         }));
@@ -3314,6 +3375,10 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
         .with_peer_extension(
             PEER_PREPARE_MEMBER,
             Arc::new(PrepareMemberHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
+            PEER_RELEASE_MEMBER,
+            Arc::new(ReleaseMemberHandler(Arc::clone(&state))),
         )
         .with_peer_extension(
             PEER_UNPREPARE_MEMBER,
@@ -3407,16 +3472,16 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
             return Some(answer);
         }
         let mut params = typed.get::<CrawlStartParams>()?.clone();
-        let expect_prepared_marker = params
-            .settings
-            .remove(PARTITION_MEMBER_START_MARKER)
-            .is_some();
+        let marker = params.settings.remove(PARTITION_MEMBER_START_MARKER);
+        let expect_prepared_marker = marker.is_some();
 
         // Case A: Prepared Partition member start triggered by coordinator.
         if let Some(id_str) = params.run_id.as_deref()
             && let Ok(parsed_id) = RunId::parse(id_str)
         {
-            if let Some(prepared) = crawl_start_state.take_prepared(&parsed_id) {
+            if let Some(prepared) =
+                crawl_start_state.take_prepared(&parsed_id, marker.as_ref().and_then(Value::as_str))
+            {
                 let state = Arc::clone(&crawl_start_state);
                 let context = context.clone();
                 return Some(Box::pin(async move {
@@ -3678,22 +3743,61 @@ impl PeerExtensionHandler for UnregisterHandler {
 struct PrepareMemberHandler(Arc<State>);
 
 impl PeerExtensionHandler for PrepareMemberHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            let prepared: PreparedPartition = serde_json::from_value(payload).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("invalid `partition.prepare_member` payload: {error}"),
-                )
-            })?;
-            state.insert_prepared(prepared)?;
-            Ok(json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true }))
+            let request: PrepareMemberRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.prepare_member` payload: {error}"),
+                    )
+                })?;
+            let mut answer = json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true });
+            let ticket = request.admission.map(|token| {
+                answer["admission"] = json!(true);
+                StartTicket {
+                    sender,
+                    epoch,
+                    token,
+                }
+            });
+            state.insert_prepared(request.prepared, ticket)?;
+            Ok(answer)
+        })
+    }
+}
+
+fn start_conflict(run_id: RunId, reason: &'static str) -> CallError {
+    CallError::new(&RUN_BUSY, reason, &RunDetails { run_id, path: None })
+}
+
+struct ReleaseMemberHandler(Arc<State>);
+
+impl PeerExtensionHandler for ReleaseMemberHandler {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let request: ReleaseMemberRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid partition release: {error}"),
+                    )
+                })?;
+            let ticket = StartTicket {
+                sender,
+                epoch,
+                token: request.admission,
+            };
+            let handle = state.active_forwarders.lock().get(&request.run_id).cloned();
+            if handle.is_some_and(|handle| handle.release_start(&ticket, state.monotonic_now())) {
+                return Ok(json!({"ok": true}));
+            }
+            Err(start_conflict(
+                request.run_id,
+                "Partition start is no longer waiting for this coordinator",
+            ))
         })
     }
 }
@@ -3909,10 +4013,11 @@ impl PeerExtensionHandler for ReadRecordsHandler {
 /// Starts one prepared Partition Run on the local Group member.
 async fn start_prepared_partition(
     state: Arc<State>,
-    prepared: PreparedPartition,
+    entry: PreparedEntry,
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
+    let prepared = entry.prepared;
     state.remember_engine(context.engine());
     let resolved_settings = open_run_settings(
         Product::Foxhound,
@@ -3941,21 +4046,25 @@ async fn start_prepared_partition(
     })?;
 
     let map_handle = state.live_map_handle(&prepared.crawl_id, prepared.map.clone());
-    let router = state.attach_forwarder(
-        ForwarderTarget {
-            crawl_id: prepared.crawl_id.clone(),
-            local_partition: prepared.partition,
-            local_run_id: prepared.run_id.clone(),
-            map: map_handle,
-            domain_keys,
-            run_folder,
-            durability,
-            delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
-        },
-        peer,
-        &context,
-        false,
-    );
+    let router = state
+        .attach_forwarder(
+            ForwarderTarget {
+                crawl_id: prepared.crawl_id.clone(),
+                local_partition: prepared.partition,
+                local_run_id: prepared.run_id.clone(),
+                map: map_handle,
+                domain_keys,
+                run_folder,
+                durability,
+                delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+            },
+            peer,
+            &context,
+            ForwarderFor::Start(entry.admission),
+        )
+        .ok_or_else(|| {
+            start_conflict(prepared.run_id.clone(), "Partition start already admitted")
+        })?;
 
     let crawl_id_for_row = prepared.crawl_id.clone();
     let partition_for_row = prepared.partition;
@@ -4003,7 +4112,10 @@ async fn start_prepared_partition(
             return Err(error);
         }
     };
-    if let Some(actual_folder) = state.live_folder(&part_run_id).await {
+    if started.started_as == StartedAs::Ended {
+        // A finished Run has no driver to wait for or to cancel the hold.
+        state.prune_removed_forwarders(std::slice::from_ref(&part_run_id));
+    } else if let Some(actual_folder) = state.live_folder(&part_run_id).await {
         state.set_run_folder(part_run_id, actual_folder);
     }
     Ok(started)
@@ -4145,11 +4257,12 @@ async fn register_and_launch_partitioned_crawl(
     let domain_keys = DomainKeys::of(resolved);
     let initial_domains = collect_initial_seed_domains(params, map, &domain_keys);
     let existed_before = state.get_known(crawl_id).is_some();
+    let token = state.next_start_token(context);
     let record = PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map.clone(),
         created_at,
-        start_token: Some(state.next_start_token(context)),
+        start_token: Some(token.clone()),
         domain_keys: domain_keys.overrides().clone(),
         report_domain_bytes: Some(
             ForwardDurabilityPolicy::from_resolved(resolved).report_domain_bytes,
@@ -4169,7 +4282,7 @@ async fn register_and_launch_partitioned_crawl(
     }
     state.record_domains(crawl_id, initial_domains);
     let seeds_by_partition = distribute_initial_seeds(params, map, &domain_keys);
-    match launch_partitions(peer, crawl_id, map, params, seeds_by_partition).await {
+    match launch_partitions(peer, crawl_id, map, params, seeds_by_partition, &token).await {
         Ok(started) => Ok(started),
         Err(error) => {
             if !existed_before {
@@ -4492,16 +4605,13 @@ async fn best_effort_unprepare_slots(peer: &Arc<dyn GroupPeer>, slots: &[&Partit
     let _ = join_all_slots(pending).await;
 }
 
-async fn launch_partitions(
+async fn prepare_partitions(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     map: &PartitionMap,
-    params: &CrawlStartParams,
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
-) -> Result<Vec<StartedPartition>, CallError> {
-    // Phase 1: prepare every Partition member concurrently before starting any
-    // Partition so an early-starting Partition cannot exhaust a tight
-    // `partitioned_crawl` Limit while another member is still being prepared.
+    admission: Option<&str>,
+) -> Result<Vec<Value>, CallError> {
     let prepare_pending: Vec<_> = map
         .slots
         .iter()
@@ -4517,8 +4627,11 @@ async fn launch_partitions(
                 initial_seeds,
                 initial_held_domains: Vec::new(),
             };
-            let payload =
-                serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
+            let payload = serde_json::to_value(PrepareMemberRequest {
+                prepared,
+                admission: admission.map(str::to_owned),
+            })
+            .expect("invariant: PrepareMemberRequest encodes");
             peer.call_member_extension(
                 slot.member.clone(),
                 slot.peer_address.clone(),
@@ -4527,85 +4640,173 @@ async fn launch_partitions(
             )
         })
         .collect();
-    let prepare_results = match try_join_all_slots(prepare_pending).await {
-        Ok(results) => results,
+    match try_join_all_slots(prepare_pending).await {
+        Ok(results) => Ok(results),
         Err(error) => {
             let all_slots: Vec<&PartitionSlot> = map.slots.iter().collect();
             best_effort_unprepare_slots(peer, &all_slots).await;
-            return Err(error);
+            Err(error)
         }
-    };
-
-    // Phase 2: start all prepared Partitions concurrently without bare
-    // `tokio::spawn` so every Partition enters `open_crawl_run` together.
-    let pending: Vec<_> = map
-        .slots
-        .iter()
-        .zip(&prepare_results)
-        .map(|(slot, prep_resp)| {
-            let include_marker = prepare_response_supports_marker(prep_resp);
-            let member_params = build_member_start_params(params, &slot.run_id, include_marker);
-            let rpc_params =
-                serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
-            peer.call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                CRAWL_START.name.to_owned(),
-                rpc_params,
-            )
-        })
-        .collect();
-    let results = join_all_slots(pending).await;
-
-    collect_launched_partitions(peer, &map.slots, results).await
+    }
 }
 
-async fn collect_launched_partitions(
+async fn launch_partitions(
     peer: &Arc<dyn GroupPeer>,
-    slots: &[PartitionSlot],
-    results: Vec<Result<Value, CallError>>,
+    crawl_id: &RunId,
+    map: &PartitionMap,
+    params: &CrawlStartParams,
+    seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
+    token: &str,
 ) -> Result<Vec<StartedPartition>, CallError> {
-    let mut started_partitions = Vec::with_capacity(slots.len());
-    let mut succeeded_slots = Vec::with_capacity(slots.len());
-    let mut failed_slots = Vec::with_capacity(slots.len());
+    // Older coordinators omit the offer. Older members ignore it and return
+    // their existing marker capability (ADR 0055). No wait for a single slot.
+    let admission = (map.slots.len() > 1).then_some(token);
+    let prepare_results =
+        prepare_partitions(peer, crawl_id, map, seeds_by_partition, admission).await?;
+    let mut started = BTreeSet::new();
+    let mut waiting = Vec::with_capacity(map.slots.len());
     let mut first_error = None;
-    for (res, slot) in results.into_iter().zip(slots) {
-        match res {
-            Ok(_) => {
-                succeeded_slots.push(slot);
-                started_partitions.push(StartedPartition {
-                    partition: slot.partition,
-                    run_id: slot.run_id.clone(),
-                    member: slot.member.clone(),
-                });
-            }
-            Err(error) => {
-                failed_slots.push(slot);
-                if first_error.is_none() {
-                    first_error = Some(error);
+    // Admit the members which can wait first. Older peers can still race
+    // each other, but cannot spend a Limit before a current peer opens.
+    for held in [true, false] {
+        let members = map
+            .slots
+            .iter()
+            .zip(&prepare_results)
+            .filter(|(_, reply)| (admission.is_some() && reply["admission"] == true) == held);
+        let pending = members
+            .clone()
+            .map(|(slot, reply)| {
+                let mut start = build_member_start_params(
+                    params,
+                    &slot.run_id,
+                    prepare_response_supports_marker(reply),
+                );
+                if held {
+                    start
+                        .settings
+                        .insert(PARTITION_MEMBER_START_MARKER.to_owned(), json!(token));
+                }
+                peer.call_member_rpc(
+                    slot.member.clone(),
+                    slot.peer_address.clone(),
+                    CRAWL_START.name.to_owned(),
+                    serde_json::to_value(start).expect("invariant: CrawlStartParams encodes"),
+                )
+            })
+            .collect();
+        for ((slot, _), result) in members.zip(join_all_slots(pending).await) {
+            match result.and_then(|reply| member_started(slot, reply, held)) {
+                Ok(running) => {
+                    if held && running {
+                        waiting.push(slot);
+                    }
+                    started.insert(slot.partition);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
                 }
             }
         }
+        if first_error.is_some() {
+            break;
+        }
+    }
+    if first_error.is_none() {
+        let releases = waiting
+            .into_iter()
+            .map(|slot| Box::pin(release_partition(peer, slot, token)))
+            .collect();
+        first_error = join_all_slots(releases)
+            .await
+            .into_iter()
+            .find_map(Result::err);
     }
     if let Some(error) = first_error {
-        for slot in succeeded_slots {
-            let _ = peer
-                .call_member_rpc(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    RUN_ABORT.name.to_owned(),
-                    serde_json::to_value(&RunAbortParams {
-                        run_id: slot.run_id.clone(),
-                        forwarded: false,
-                    })
-                    .expect("invariant: RunAbortParams encodes"),
-                )
-                .await;
-        }
-        best_effort_unprepare_slots(peer, &failed_slots).await;
+        rollback_partition_starts(peer, &map.slots, &started).await;
         return Err(error);
     }
-    Ok(started_partitions)
+    Ok(map
+        .slots
+        .iter()
+        .map(|slot| StartedPartition {
+            partition: slot.partition,
+            run_id: slot.run_id.clone(),
+            member: slot.member.clone(),
+        })
+        .collect())
+}
+
+fn member_started(slot: &PartitionSlot, reply: Value, held: bool) -> Result<bool, CallError> {
+    if !held {
+        return Ok(true);
+    }
+    let started: RunStarted = serde_json::from_value(reply).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("invalid Partition start reply: {error}"),
+        )
+    })?;
+    if started.run_id != slot.run_id {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition start returned a different Run ID",
+        ));
+    }
+    Ok(started.started_as != StartedAs::Ended)
+}
+
+async fn release_partition(
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+    token: &str,
+) -> Result<(), CallError> {
+    let request = ReleaseMemberRequest {
+        run_id: slot.run_id.clone(),
+        admission: token.to_owned(),
+    };
+    let reply = peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_RELEASE_MEMBER.to_owned(),
+            serde_json::to_value(request).expect("invariant: ReleaseMemberRequest encodes"),
+        )
+        .await?;
+    if reply["ok"] != true {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition start release was not confirmed",
+        ));
+    }
+    Ok(())
+}
+
+async fn rollback_partition_starts(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[PartitionSlot],
+    started: &BTreeSet<u32>,
+) {
+    let (active, remaining): (Vec<_>, Vec<_>) = slots
+        .iter()
+        .partition(|slot| started.contains(&slot.partition));
+    let aborts = active
+        .into_iter()
+        .map(|slot| {
+            peer.call_member_rpc(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                RUN_ABORT.name.to_owned(),
+                serde_json::to_value(&RunAbortParams {
+                    run_id: slot.run_id.clone(),
+                    forwarded: false,
+                })
+                .expect("invariant: RunAbortParams encodes"),
+            )
+        })
+        .collect();
+    let _ = join_all_slots(aborts).await;
+    best_effort_unprepare_slots(peer, &remaining).await;
 }
 
 async fn query_slot_forward_status(
@@ -6194,7 +6395,7 @@ mod tests {
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
 
         assert!(
-            state.take_prepared(&first_id).is_none(),
+            state.take_prepared(&first_id, None).is_none(),
             "expired prepared entry must be swept and never returned by take_prepared"
         );
 
@@ -6209,7 +6410,7 @@ mod tests {
             .expect("after TTL sweep, new prepared entry must succeed");
         let fresh_id = RunId::parse(&format!("cap-crawl-{MAX_PREPARED_ENTRIES}-p0")).unwrap();
         assert!(
-            state.take_prepared(&fresh_id).is_some(),
+            state.take_prepared(&fresh_id, None).is_some(),
             "fresh prepared entry must be retrievable before TTL expires"
         );
     }
@@ -6261,7 +6462,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.get("removed"), Some(&json!(true)));
-        assert!(state.take_prepared(&run_id).is_none());
+        assert!(state.take_prepared(&run_id, None).is_none());
 
         let second = unprepare
             .handle(
@@ -6338,9 +6539,16 @@ mod tests {
             },
             |_, _| Ok(json!({ "ok": true })),
         ));
-        let err_p1 = launch_partitions(&peer_p1, &crawl_id, &map, &params, BTreeMap::new())
-            .await
-            .expect_err("phase 1 failure must fail launch_partitions");
+        let err_p1 = launch_partitions(
+            &peer_p1,
+            &crawl_id,
+            &map,
+            &params,
+            BTreeMap::new(),
+            "phase-one",
+        )
+        .await
+        .expect_err("phase 1 failure must fail launch_partitions");
         assert_eq!(err_p1.code(), RUN_BUSY.name);
         assert!(err_p1.retryable());
         let p1_unpreps = unprepared_p1.lock().clone();
@@ -6394,9 +6602,16 @@ mod tests {
                 Ok(json!({ "ok": true }))
             },
         ));
-        let _err_p2 = launch_partitions(&peer_p2, &crawl_id, &map, &params, BTreeMap::new())
-            .await
-            .expect_err("phase 2 failure must fail launch_partitions");
+        let _err_p2 = launch_partitions(
+            &peer_p2,
+            &crawl_id,
+            &map,
+            &params,
+            BTreeMap::new(),
+            "phase-two",
+        )
+        .await
+        .expect_err("phase 2 failure must fail launch_partitions");
         assert!(
             *saw_marker.lock(),
             "Phase 2 crawl.start must include PARTITION_MEMBER_START_MARKER when worker advertises capability"
@@ -6958,19 +7173,22 @@ mod tests {
             state_driver.cache_record(live_record.clone());
             state_driver.persist_record(&live_crawl).await.unwrap();
             state_driver
-                .insert_prepared(PreparedPartition {
-                    crawl_id: live_crawl,
-                    partition: 0,
-                    run_id: live_part.clone(),
-                    map: live_map,
-                    initial_seeds: vec![
-                        serde_json::from_value(
-                            json!({ "url": "https://stay.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                    ],
-                    initial_held_domains: vec!["stay.test".to_owned()],
-                })
+                .insert_prepared(
+                    PreparedPartition {
+                        crawl_id: live_crawl,
+                        partition: 0,
+                        run_id: live_part.clone(),
+                        map: live_map,
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://stay.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: vec!["stay.test".to_owned()],
+                    },
+                    None,
+                )
                 .unwrap();
 
             let start = send_rpc(
@@ -7402,14 +7620,17 @@ mod tests {
         let expired_prep_rec = make_record("evict-expired-prep", 10);
         state.cache_record(expired_prep_rec.clone());
         state
-            .insert_prepared(PreparedPartition {
-                crawl_id: expired_prep_rec.crawl_id.clone(),
-                partition: 0,
-                run_id: expired_prep_rec.map.slots[0].run_id.clone(),
-                map: expired_prep_rec.map.clone(),
-                initial_seeds: Vec::new(),
-                initial_held_domains: Vec::new(),
-            })
+            .insert_prepared(
+                PreparedPartition {
+                    crawl_id: expired_prep_rec.crawl_id.clone(),
+                    partition: 0,
+                    run_id: expired_prep_rec.map.slots[0].run_id.clone(),
+                    map: expired_prep_rec.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                None,
+            )
             .unwrap();
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
 
@@ -7418,14 +7639,17 @@ mod tests {
         let prep_rec = make_record("prot-prepared", 1);
         state.cache_record(prep_rec.clone());
         state
-            .insert_prepared(PreparedPartition {
-                crawl_id: prep_rec.crawl_id.clone(),
-                partition: 0,
-                run_id: prep_rec.map.slots[0].run_id.clone(),
-                map: prep_rec.map.clone(),
-                initial_seeds: Vec::new(),
-                initial_held_domains: Vec::new(),
-            })
+            .insert_prepared(
+                PreparedPartition {
+                    crawl_id: prep_rec.crawl_id.clone(),
+                    partition: 0,
+                    run_id: prep_rec.map.slots[0].run_id.clone(),
+                    map: prep_rec.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                None,
+            )
             .unwrap();
 
         // 2b: active live forwarder (keep cancel_rx alive!)
@@ -8493,31 +8717,34 @@ mod tests {
             state_driver.cache_record(record);
             state_driver.persist_record(&crawl_id).await.unwrap();
             state_driver
-                .insert_prepared(PreparedPartition {
-                    crawl_id: crawl_id.clone(),
-                    partition: 0,
-                    run_id: p0.clone(),
-                    map,
-                    initial_seeds: vec![
-                        serde_json::from_value(
-                            json!({ "url": "https://hold.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/2", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/3", "label": "page" }),
-                        )
-                        .unwrap(),
-                    ],
-                    initial_held_domains: vec!["hold.test".to_owned()],
-                })
+                .insert_prepared(
+                    PreparedPartition {
+                        crawl_id: crawl_id.clone(),
+                        partition: 0,
+                        run_id: p0.clone(),
+                        map,
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://hold.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/2", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/3", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: vec!["hold.test".to_owned()],
+                    },
+                    None,
+                )
                 .unwrap();
 
             let start = send_rpc(

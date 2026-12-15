@@ -17,6 +17,7 @@ use goodfetch_crawl::CrawlRuntime;
 use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
 use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_frontier::{DomainKeys, host_of};
@@ -25,16 +26,16 @@ use goodfetch_protocol::foxhound::crawl::{
     PARTITION_FORWARD_INCOMPLETE,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::run::durability::{
     DURABILITY_BATCH, DURABILITY_FAST, DURABILITY_OFF, DURABILITY_PERIODIC, MEMORY_BUDGET,
     RUN_STATE_DURABILITY, RUN_STATE_MEMORY_BUDGET,
 };
+use goodfetch_protocol::run::{RunId, StopReason};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
 
-use super::State;
+use super::{PREPARED_TTL, StartTicket, State};
 use crate::forwarding::{
     CreditWindow, ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, MAX_BATCH_LINKS,
     PEER_FORWARD_LINKS,
@@ -264,12 +265,57 @@ pub(super) enum ForwarderStop {
 
 #[derive(Debug, Default)]
 struct ForwarderHandleState {
+    admission: Option<StartAdmission>,
     queued_items: usize,
     recovering: bool,
     closed: bool,
     failure: Option<ForwarderFailure>,
     settlement: Option<ForwardingSettlement>,
     overflow_inbox: VecDeque<ForwardedItem>,
+}
+
+/// One decision per launch attempt. A resumed driver can replace its initial
+/// router before the coordinator receives the start reply.
+#[derive(Clone, Debug)]
+struct StartAdmission {
+    ticket: StartTicket,
+    deadline: tokio::time::Instant,
+    decision: watch::Sender<AdmissionDecision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionDecision {
+    Waiting,
+    Released,
+    Cancelled,
+}
+
+impl StartAdmission {
+    fn decide(&self, decision: AdmissionDecision) -> AdmissionDecision {
+        self.decision.send_if_modified(|current| {
+            if *current == AdmissionDecision::Waiting {
+                *current = decision;
+                true
+            } else {
+                false
+            }
+        });
+        *self.decision.borrow()
+    }
+
+    async fn wait(&self, run: &RunIdentity) -> Option<StopReason> {
+        let mut decision = self.decision.subscribe();
+        let clock = run.clock();
+        tokio::select! {
+            biased;
+            reason = run.stopping() => return Some(reason),
+            () = run.owner().cancelled() => return Some(StopReason::LeadUnreachable),
+            _ = decision.wait_for(|&value| value != AdmissionDecision::Waiting) => {}
+            () = clock.sleep_until(self.deadline) => {}
+        }
+        (self.decide(AdmissionDecision::Cancelled) != AdmissionDecision::Released)
+            .then_some(StopReason::LeadUnreachable)
+    }
 }
 
 /// Only live routers, workers and their reports keep a source alive.
@@ -409,6 +455,51 @@ impl Drop for ForwarderExitGuard {
 }
 
 impl ForwarderHandle {
+    pub(super) fn blocks_start(
+        &self,
+        ticket: Option<&StartTicket>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        self.state.lock().admission.as_ref().is_some_and(|start| {
+            // A cancelled opener may never have spawned the driver that
+            // would observe this deadline. A new attempt can take over then.
+            Some(&start.ticket) == ticket
+                || (now < start.deadline && *start.decision.borrow() == AdmissionDecision::Waiting)
+        })
+    }
+
+    pub(super) fn hold_start(&self, ticket: StartTicket, clock: Clock) {
+        self.state.lock().admission = Some(StartAdmission {
+            ticket,
+            deadline: clock.now() + PREPARED_TTL,
+            decision: watch::channel(AdmissionDecision::Waiting).0,
+        });
+    }
+
+    pub(super) fn inherit_start(&self, previous: &Self) {
+        let pending = previous
+            .state
+            .lock()
+            .admission
+            .clone()
+            .filter(|start| *start.decision.borrow() == AdmissionDecision::Waiting);
+        self.state.lock().admission = pending;
+    }
+
+    pub(super) fn release_start(&self, ticket: &StartTicket, now: tokio::time::Instant) -> bool {
+        let Some(start) = self.state.lock().admission.clone() else {
+            return false;
+        };
+        // The timer may have expired without the driver having been polled.
+        // A confirmed decision stays idempotent even if the answer was lost.
+        let decision = if now < start.deadline {
+            AdmissionDecision::Released
+        } else {
+            AdmissionDecision::Cancelled
+        };
+        start.ticket == *ticket && start.decide(decision) == AdmissionDecision::Released
+    }
+
     pub(super) fn for_target(
         crawl_id: RunId,
         source_partition: u32,
@@ -504,6 +595,9 @@ impl ForwarderHandle {
     }
 
     pub(super) fn cancel(&self) {
+        if let Some(start) = &self.state.lock().admission {
+            start.decide(AdmissionDecision::Cancelled);
+        }
         let _ = self.stop_tx.send_if_modified(|stop| {
             if *stop == ForwarderStop::Running {
                 *stop = ForwarderStop::Cancelled;
@@ -770,6 +864,18 @@ impl LivePartitionRouter {
 }
 
 impl PartitionRouter for LivePartitionRouter {
+    fn wait_for_start<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<StopReason>> + Send + 'a>> {
+        Box::pin(async move {
+            let admission = self.handle.state.lock().admission.clone()?;
+            let reason = admission.wait(run).await?;
+            self.handle.cancel();
+            Some(reason)
+        })
+    }
+
     fn map_epoch(&self) -> u64 {
         self.current_map().map_epoch
     }
@@ -3467,6 +3573,26 @@ mod tests {
             RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
             RunId::parse("test-forwarder-crawl-p0").expect("invariant: valid test run id"),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_abandoned_before_the_driver_is_spawned_does_not_block_a_restart() {
+        let (handle, _stop) = test_handle();
+        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let old = StartTicket {
+            sender: "lead".to_owned(),
+            epoch: goodfetch_protocol::group::LeadEpoch::new(1),
+            token: "old".to_owned(),
+        };
+        let fresh = StartTicket {
+            token: "fresh".to_owned(),
+            ..old.clone()
+        };
+        handle.hold_start(old.clone(), clock);
+        assert!(handle.blocks_start(Some(&fresh), clock.now()));
+        tokio::time::advance(PREPARED_TTL).await;
+        assert!(!handle.blocks_start(Some(&fresh), clock.now()));
+        assert!(!handle.release_start(&old, clock.now()));
     }
 
     /// A forwarder task on a fresh coordinator state and the system clock.

@@ -82,7 +82,7 @@ async fn deliver_to_channels(
         overrides: endpoints,
         plugin: None,
     };
-    let rate_limit = RateLimit::shared(context.notification_turns());
+    let rate_limit = RateLimit::shared(context.notification_turns(), resolved);
     let mut all_ok = true;
     for (name, entry) in channels {
         let Some(settings) = entry else {

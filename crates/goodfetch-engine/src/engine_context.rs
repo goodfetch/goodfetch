@@ -1121,6 +1121,7 @@ impl EngineContext {
             Arc::new(NotificationTurns::owned(
                 self.clock(),
                 self.owner().state_owner(),
+                self.governor(),
             ))
         }))
     }

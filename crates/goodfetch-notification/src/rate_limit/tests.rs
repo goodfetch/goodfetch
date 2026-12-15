@@ -12,6 +12,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures_util::FutureExt as _;
 use futures_util::future::join_all;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::settings::catalog_default;
+use goodfetch_protocol::governor::WorkKind;
 
 use super::{BURST, INTERVAL, RateLimit};
 
@@ -85,5 +87,32 @@ fn cancelling_a_waiter_keeps_its_turn_taken() {
         limit.wait_turn(host).await;
 
         assert_eq!(clock.now().duration_since(start).as_secs(), 2);
+    });
+}
+
+/// Covers: `story:11-270`
+#[test]
+fn new_destinations_wait_for_capacity_without_erasing_cancelled_turns() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let limit = RateLimit::new(clock);
+        let start = clock.now();
+        let busy = "busy.example";
+        for _ in 0..BURST {
+            limit.wait_turn(busy).await;
+        }
+        assert!(limit.wait_turn(busy).now_or_never().is_none());
+        // A standalone sender has the unsampled governor's HTTP ceiling.
+        for id in 1..catalog_default::<u64>(WorkKind::Http.ceiling()) {
+            limit.wait_turn(&format!("{id}.example")).await;
+        }
+        assert_eq!(clock.now(), start);
+        assert!(limit.wait_turn("new.example").now_or_never().is_none());
+        for _ in 0..BURST {
+            limit.wait_turn("new.example").await;
+        }
+        assert_eq!(clock.now() - start, INTERVAL);
+        limit.wait_turn(busy).await;
+        assert_eq!(clock.now() - start, INTERVAL * 2);
     });
 }

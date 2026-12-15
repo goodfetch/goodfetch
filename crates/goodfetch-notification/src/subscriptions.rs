@@ -47,10 +47,7 @@ use crate::rate_limit::RateLimit;
 use crate::sync::AsyncMutex as Mutex;
 use crate::webhook::{Payload, Webhook};
 
-/// Maximum number of active `notification.subscribe` channels held in one
-/// [`SubscriptionStore`] (STYLE.md: every collection that grows with load has
-/// a bound).
-pub const MAX_SUBSCRIPTIONS: usize = 256;
+pub use crate::rate_limit::MAX_SUBSCRIPTIONS;
 
 /// A single subscribed Integration webhook channel.
 #[derive(Clone, Debug)]
@@ -378,7 +375,7 @@ impl RunEndHandler for SubscriptionRunEndObserver {
             let clock = context.engine.clock();
             let endpoint =
                 NotificationEndpoint::of(&resolved, clock, context.engine.blocking_threads());
-            let rate_limit = RateLimit::shared(context.engine.notification_turns());
+            let rate_limit = RateLimit::shared(context.engine.notification_turns(), &resolved);
             let driver = Driver::new(
                 Ledger::new(context.state.clone()),
                 Arc::clone(&rate_limit),

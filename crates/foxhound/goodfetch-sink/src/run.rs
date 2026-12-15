@@ -177,7 +177,7 @@ impl Sinks {
             run.identity.owner().blocking_threads(),
         );
         let notification_channels = Arc::new(configured_channels(settings));
-        let notification_rate_limit = NotificationRateLimit::shared(notification_turns);
+        let notification_rate_limit = NotificationRateLimit::shared(notification_turns, settings);
         let stop_requested = Arc::new(watch::Sender::new(None));
         let accounts = SinkAccounts {
             identity: run.identity.clone(),

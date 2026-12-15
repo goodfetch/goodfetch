@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use data_encoding::BASE64;
-use futures_util::FutureExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -40,7 +39,7 @@ use goodfetch_engine::{
     CallContext, CallError, Composition, Contribution, Dependencies, Engine, Handler, Identity,
 };
 use goodfetch_notification::channels::ProviderEndpoints;
-use goodfetch_notification::rate_limit::RateLimit;
+use goodfetch_notification::rate_limit::{BURST, INTERVAL, RateLimit};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
 };
@@ -343,32 +342,40 @@ fn verify_signed_events(
     secret: &str,
     now_secs: i64,
 ) -> Vec<(String, String)> {
-    let verifier = Verifier::new(
-        vec![VerifyingKey::from_secret(&SecretString::from(secret.to_owned())).unwrap()],
-        None,
-    )
-    .unwrap();
-    deliveries
-        .iter()
-        .map(|delivery| {
-            verifier
-                .verify_signature(
-                    &Received {
-                        id: delivery.header("webhook-id"),
-                        timestamp: delivery.header("webhook-timestamp"),
-                        signature: delivery.header("webhook-signature"),
-                        body: delivery.body.as_bytes(),
-                    },
-                    now_secs,
-                )
-                .expect("every webhook delivery must carry a valid Standard Webhooks signature");
-            let parsed: Value = serde_json::from_str(&delivery.body).unwrap();
+    verify_signatures(deliveries, secret, now_secs)
+        .map(|parsed| {
             (
                 parsed["data"]["run_id"].as_str().unwrap().to_owned(),
                 parsed["type"].as_str().unwrap().to_owned(),
             )
         })
         .collect()
+}
+
+fn verify_signatures(
+    deliveries: &[CapturedRequest],
+    secret: &str,
+    now_secs: i64,
+) -> impl Iterator<Item = Value> {
+    let verifier = Verifier::new(
+        vec![VerifyingKey::from_secret(&SecretString::from(secret.to_owned())).unwrap()],
+        None,
+    )
+    .unwrap();
+    deliveries.iter().map(move |delivery| {
+        verifier
+            .verify_signature(
+                &Received {
+                    id: delivery.header("webhook-id"),
+                    timestamp: delivery.header("webhook-timestamp"),
+                    signature: delivery.header("webhook-signature"),
+                    body: delivery.body.as_bytes(),
+                },
+                now_secs,
+            )
+            .expect("every webhook delivery must carry a valid Standard Webhooks signature");
+        serde_json::from_str(&delivery.body).unwrap()
+    })
 }
 
 /// AC 1: A `webhook` channel with no `.events` receives verified signed
@@ -785,7 +792,9 @@ fn run_end_spends_one_engine_turn_even_when_two_engines_share_a_composition() {
             let engine = context.engine();
             let clock = engine.clock();
             let until = clock.now() + Duration::from_millis(500);
-            let rate_limit = RateLimit::shared(engine.notification_turns());
+            let settings = engine.settings().snapshot().await;
+            let rate_limit =
+                RateLimit::shared(engine.notification_turns(), settings.resolved().unwrap());
             let mut turns = 0;
             for _ in 0..5 {
                 tokio::select! {
@@ -840,8 +849,6 @@ events = ["run_failed"]
 /// Covers: `story:11-270`
 #[test]
 fn a_limit_threshold_waits_for_its_destinations_engine_turn() {
-    /// Enough that the next turn comes long after a send's own timeout.
-    const BOOKED: u64 = 600;
     const CHARGE: Operation = Operation {
         name: "test.charge_behind_booked_turns",
         description: "Books a destination's next turns, then crosses a Limit's threshold.",
@@ -853,15 +860,25 @@ fn a_limit_threshold_waits_for_its_destinations_engine_turn() {
             let run_id = RunId::parse("threshold-run").unwrap();
             let run = context.runs().live(run_id).await.unwrap();
             let engine = context.engine();
-            let rate_limit = RateLimit::shared(engine.notification_turns());
-            for _ in 0..BOOKED {
-                // A sender that leaves keeps the turn it took.
-                let _ = rate_limit.wait_turn("127.0.0.1").now_or_never();
+            let rate_limit = RateLimit::shared(engine.notification_turns(), run.identity.settings().unwrap().resolved());
+            for _ in 0..BURST {
+                rate_limit.wait_turn("127.0.0.1").await;
             }
-            let asked = engine.clock().now();
-            run.charging.charge("requests", 1).await.unwrap();
-            let waited = engine.clock().now() - asked;
-            Ok::<Value, CallError>(json!({ "waited": waited.as_secs() }))
+            let clock = engine.clock();
+            let asked = clock.now();
+            let mut charge = std::pin::pin!(run.charging.charge("requests", 1));
+            tokio::select! {
+                result = &mut charge => panic!("threshold completed before the first refill: {result:?}"),
+                () = clock.sleep(INTERVAL / 2) => {}
+            }
+            let (result, held) = goodfetch_test_support::with_the_blocking_pool_held(async {
+                tokio::time::advance(asked + INTERVAL - clock.now()).await;
+                charge.await
+            }).await;
+            assert!(held);
+            result.unwrap();
+            assert_eq!(clock.now() - asked, INTERVAL);
+            Ok::<Value, CallError>(json!({}))
         },
     ));
     let composition = Composition::default()
@@ -884,12 +901,14 @@ secret = "env:HOOK_SECRET"
 
     goodfetch_test_support::runtime().block_on(async {
         let server = MockServer::start_async().await;
+        let log = mock_capture(&server, 200, "ok").await;
         let url = server.url("/ops");
+        let clock = notification_clock(&env);
         run_composed_session(
             &env,
             env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]),
             &composition,
-            notification_clock(&env),
+            clock,
             |conn| async move {
                 let (read, mut write) = conn.split();
                 let mut reader = BufReader::new(read);
@@ -902,9 +921,8 @@ secret = "env:HOOK_SECRET"
                     ("run.start", json!({ "run_id": "threshold-run" })),
                     (CHARGE.name, json!({})),
                 ];
-                let mut reply = Value::Null;
                 for (id, (method, params)) in (40..).zip(calls) {
-                    reply = send_rpc(
+                    let reply = send_rpc(
                         &mut reader,
                         &mut write,
                         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
@@ -912,11 +930,12 @@ secret = "env:HOOK_SECRET"
                     .await;
                     assert!(reply.get("result").is_some(), "{method}: {reply}");
                 }
-                let waited = reply["result"]["waited"].as_u64().unwrap();
-                assert!(
-                    waited >= BOOKED - 5,
-                    "the send took a turn of its own after {waited} s"
-                );
+                let now = i64::try_from(clock.wall().duration_since(UNIX_EPOCH).unwrap().as_secs())
+                    .unwrap();
+                let deliveries = log.lock().unwrap();
+                let receipts = verify_signatures(&deliveries, &secret, now).collect::<Vec<_>>();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0]["type"], "notification.limit_threshold");
             },
         )
         .await;

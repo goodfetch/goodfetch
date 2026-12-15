@@ -32,6 +32,7 @@ use crate::contract::{
 };
 use crate::schema::{
     ColumnType, ColumnValue, PreparedRow, RowOutcome, SchemaChange, SchemaCounters, TableSchema,
+    quote_ident as quoted, write_table,
 };
 
 #[cfg(test)]
@@ -151,12 +152,7 @@ impl SqliteSink {
         mode: WriteMode,
         schema_settings: SinkSchema,
     ) -> Self {
-        let written_name = match mode {
-            WriteMode::Replace => format!("{target}__goodfetch_staging"),
-            WriteMode::Append | WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::History => {
-                target.to_owned()
-            }
-        };
+        let written_name = write_table(target, mode);
         let written = quoted(&written_name);
         let close = (mode == WriteMode::History).then(|| {
             format!(
@@ -570,11 +566,6 @@ fn identity(mode: WriteMode) -> &'static str {
             "_goodfetch_dataset, _goodfetch_key"
         }
     }
-}
-
-/// `name` quoted as an SQL identifier.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// A count or number as SQLite's integer.

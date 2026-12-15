@@ -25,6 +25,13 @@ use crate::settings::ProjectSettings;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
+/// Environment variable supplying the destination connection string / URI.
+pub const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";
+/// Environment variable supplying the target collection / table / index name.
+pub const ENV_TARGET: &str = "GOODFETCH_SINK_TARGET";
+/// Environment variable supplying an optional explicit database / namespace name.
+pub const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
+
 /// The catalog destination a Sink delivers to (ADR 0026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

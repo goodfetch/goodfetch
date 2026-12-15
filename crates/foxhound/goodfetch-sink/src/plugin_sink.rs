@@ -487,9 +487,7 @@ impl Primitives for PluginSink {
     }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| PluginSinkError::NoRuntime)?;
-        handle.block_on(self.probe_async(run))
+        crate::contract::block_on_current(PluginSinkError::NoRuntime, self.probe_async(run))
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
@@ -501,15 +499,14 @@ impl Primitives for PluginSink {
         batch: &Batch,
         timeout: Duration,
     ) -> Result<Written, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| PluginSinkError::NoRuntime)?;
-        handle.block_on(self.deliver_async(batch, timeout))
+        crate::contract::block_on_current(
+            PluginSinkError::NoRuntime,
+            self.deliver_async(batch, timeout),
+        )
     }
 
     fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| PluginSinkError::NoRuntime)?;
-        handle.block_on(self.finish_async(run))
+        crate::contract::block_on_current(PluginSinkError::NoRuntime, self.finish_async(run))
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {

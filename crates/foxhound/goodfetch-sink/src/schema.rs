@@ -19,6 +19,25 @@ use serde_json::{Value, json};
 
 use crate::contract::{Batch, Delivered};
 
+/// The table holding a replacement until the Sink publishes it.
+pub(crate) fn staging_table(target: &str) -> String {
+    format!("{target}__goodfetch_staging")
+}
+
+pub(crate) fn write_table(target: &str, mode: WriteMode) -> String {
+    match mode {
+        WriteMode::Replace => staging_table(target),
+        WriteMode::Append | WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::History => {
+            target.to_owned()
+        }
+    }
+}
+
+/// SQLite, PostgreSQL and DuckDB use double quotes. MySQL uses backticks.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// A column's logical type across row-store Sinks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {

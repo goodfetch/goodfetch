@@ -930,9 +930,7 @@ impl Primitives for BridgeSink {
     type Error = BridgeSinkError;
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| BridgeSinkError::NoRuntime)?;
-        handle.block_on(self.probe_async(run))
+        crate::contract::block_on_current(BridgeSinkError::NoRuntime, self.probe_async(run))
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
@@ -944,9 +942,10 @@ impl Primitives for BridgeSink {
         batch: &Batch,
         timeout: Duration,
     ) -> Result<Written, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| BridgeSinkError::NoRuntime)?;
-        handle.block_on(self.write_async(batch, timeout))
+        crate::contract::block_on_current(
+            BridgeSinkError::NoRuntime,
+            self.write_async(batch, timeout),
+        )
     }
 
     fn finish(&mut self, _run: &RunCopy) -> Result<Written, Self::Error> {

@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "test recorders hold std::sync::Mutex only for synchronous pushes, never across an `.await`, outside loom (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -133,8 +129,8 @@ fn message() -> Message {
     }
 }
 
-/// Covers: story:11-269
-/// Covers: story:11-270
+/// Covers: `story:11-269`
+/// Covers: `story:11-270`
 #[test]
 fn a_programs_other_error_is_sent_again_on_the_schedule_with_the_same_event() {
     goodfetch_test_support::runtime().block_on(async {
@@ -162,7 +158,7 @@ fn a_programs_other_error_is_sent_again_on_the_schedule_with_the_same_event() {
     });
 }
 
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[rstest]
 #[case::retryable_with_a_wait(
     CallFailure::Goodfetch { code: "rate_limited".to_owned(), retryable: true, retry_after: Some(Duration::from_secs(60)) },
@@ -318,7 +314,7 @@ async fn complete_hello(
 /// delivery ledger; after a resume of the same run (new run epoch over the
 /// same run file) it is not delivered again.
 ///
-/// Covers: story:7-96, plugin-kind:notification
+/// Covers: `story:7-96`, `plugin-kind:notification`
 #[test]
 fn a_toy_notification_channel_receives_an_event_once_and_never_repeats_after_resume() {
     goodfetch_test_support::runtime().block_on(async {
@@ -426,7 +422,7 @@ fn a_toy_notification_channel_receives_an_event_once_and_never_repeats_after_res
 /// uncertain at once, settles `uncertain` in the delivery ledger, and is never
 /// repeated blindly — neither on the retry schedule nor after a resume.
 ///
-/// Covers: story:7-96
+/// Covers: `story:7-96`
 #[test]
 fn an_abandoned_notification_send_is_reported_uncertain_and_not_repeated_blindly() {
     goodfetch_test_support::runtime().block_on(async {
@@ -511,7 +507,7 @@ fn an_abandoned_notification_send_is_reported_uncertain_and_not_repeated_blindly
 /// (permanent, not retried) and missing channels become
 /// `notification_channel_unavailable`.
 ///
-/// Covers: story:7-96, error:notification_handler_failed, error:notification_channel_unavailable
+/// Covers: `story:7-96`, `error:notification_handler_failed`, `error:notification_channel_unavailable`
 #[test]
 fn malformed_answers_map_to_notification_handler_failed_and_unavailable_names_channel() {
     goodfetch_test_support::runtime().block_on(async {
@@ -566,7 +562,7 @@ fn malformed_answers_map_to_notification_handler_failed_and_unavailable_names_ch
 /// `GoodfetchError` (such as `value_invalid`) fails permanently at once
 /// (ADRs 0027, 0104, 0127 and 0129; issue 1354).
 ///
-/// Covers: plugin-kind:notification
+/// Covers: `plugin-kind:notification`
 #[test]
 fn notification_handler_non_goodfetch_error_is_transient_and_retried() {
     goodfetch_test_support::runtime().block_on(async {
@@ -655,7 +651,7 @@ fn notification_handler_non_goodfetch_error_is_transient_and_retried() {
 /// `exception_type` and fails permanently on attempt 0 without retrying
 /// (ADRs 0027, 0127 and 0129; issue 1354).
 ///
-/// Covers: story:7-96, error:notification_handler_failed
+/// Covers: `story:7-96`, `error:notification_handler_failed`
 #[test]
 fn plugin_notification_call_delivered_false_fails_permanently_without_retrying() {
     goodfetch_test_support::runtime().block_on(async {

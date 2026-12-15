@@ -53,6 +53,10 @@ fn names_and_products(catalog: &Value, section: &str) -> Vec<(String, String)> {
 fn generated_files(workspace: &Workspace) -> Vec<(String, String)> {
     let mut files = vec![
         ("deny.toml".to_owned(), workspace.read_text("deny.toml")),
+        (
+            ".cargo/audit.toml".to_owned(),
+            workspace.read_text(".cargo/audit.toml"),
+        ),
         (COLLIE_DENY.to_owned(), workspace.read_text(COLLIE_DENY)),
         (
             JOURNEY_SCHEMA.to_owned(),

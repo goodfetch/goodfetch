@@ -6,10 +6,6 @@
     clippy::disallowed_methods,
     reason = "the tests write Operator policy files and read the Run index SQLite file from their own threads"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -209,7 +205,7 @@ fn formed(env: &TestEnv) -> Value {
 /// `group init` forms the group in the Daemon it starts, and `group token`
 /// mints a join token there for that group's authority.
 ///
-/// Covers: command:group.init, command:group.token
+/// Covers: `command:group.init`, `command:group.token`
 #[test]
 fn group_init_and_token_run_on_the_daemon_for_one_authority() {
     let env = home();
@@ -233,9 +229,9 @@ fn group_init_and_token_run_on_the_daemon_for_one_authority() {
 /// nothing listens and a taken name are refused, and leave the token
 /// valid; after it, the token admits no other Daemon.
 ///
-/// Covers: command:group.join, operation:group.join, story:3-95, story:3-106,
-/// error:authority_key_mismatch, error:group_lead_unreachable,
-/// error:group_member_exists, error:join_token_refused
+/// Covers: `command:group.join`, `operation:group.join`, `story:3-95`, `story:3-106`,
+/// `error:authority_key_mismatch`, `error:group_lead_unreachable`,
+/// `error:group_member_exists`, `error:join_token_refused`
 #[test]
 fn a_daemon_joins_the_lead_daemons_group_once_per_token() {
     let (lead, member, late) = (home(), home(), home());
@@ -275,8 +271,8 @@ fn a_daemon_joins_the_lead_daemons_group_once_per_token() {
 /// listener's address for a join again; the Lead Daemon cannot leave, and
 /// a Daemon in no group has none to leave.
 ///
-/// Covers: command:group.leave, operation:group.leave, error:lead_cannot_leave,
-/// error:not_in_a_group
+/// Covers: `command:group.leave`, `operation:group.leave`, `error:lead_cannot_leave`,
+/// `error:not_in_a_group`
 #[test]
 fn a_group_member_leaves_and_may_join_again() {
     let (lead, member) = (home(), home());
@@ -311,8 +307,8 @@ fn a_group_member_leaves_and_may_join_again() {
 /// leaves on its side alone, the Lead Daemon refusing its certificate; a
 /// Group member revokes no one, and the Lead Daemon is not revoked.
 ///
-/// Covers: command:group.revoke, operation:group.revoke, error:group_member_unknown,
-/// error:not_lead_daemon, error:lead_cannot_leave
+/// Covers: `command:group.revoke`, `operation:group.revoke`, `error:group_member_unknown`,
+/// `error:not_lead_daemon`, `error:lead_cannot_leave`
 #[test]
 fn the_lead_daemon_revokes_a_group_member_once() {
     let (lead, member) = (home(), home());
@@ -356,8 +352,8 @@ fn stop_daemon(env: &TestEnv) {
 /// it exchanges lead epochs with a majority (2 of 3) or an operator confirms
 /// it with `group lead --confirm`.
 ///
-/// Covers: command:group.lead, operation:group.lead, error:lead_unconfirmed,
-/// story:3-106, story:3-108
+/// Covers: `command:group.lead`, `operation:group.lead`, `error:lead_unconfirmed`,
+/// `story:3-106`, `story:3-108`
 #[test]
 fn three_daemons_form_a_group_and_confirm_lead_by_majority_or_operator() {
     let (lead, one, two) = (home(), home(), home());
@@ -441,7 +437,7 @@ fn three_daemons_form_a_group_and_confirm_lead_by_majority_or_operator() {
 /// configuration alone is not enough, and the refusal leaves the join token
 /// valid once the Operator policy permits it.
 ///
-/// Covers: error:group_politeness_unshared, story:3-106
+/// Covers: `error:group_politeness_unshared`, `story:3-106`
 #[test]
 fn a_second_member_is_refused_without_shared_politeness_or_operator_policy() {
     let (lead, member) = (bare_home(), bare_home());
@@ -498,7 +494,7 @@ fn run_index_owner(env: &TestEnv, run_id: &str) -> Option<(Option<Value>, String
 /// that member as `owner`, and `runs reindex` on the Group member re-reports
 /// its runs to the Lead Daemon.
 ///
-/// Covers: story:3-106
+/// Covers: `story:3-106`
 #[test]
 fn a_group_member_feeds_the_lead_daemons_run_index_and_runs_reindex_re_reports() {
     let (lead, member) = (home(), home());
@@ -681,7 +677,7 @@ fn open_live_peer_link(
 /// first message, recording every refusal in the Audit log; revoking a Group
 /// member closes its existing open link and refuses subsequent connections.
 ///
-/// Covers: story:3-106, story:3-108, story:4-21, story:4-30
+/// Covers: `story:3-106`, `story:3-108`, `story:4-21`, `story:4-30`
 #[test]
 fn the_peer_link_passes_its_column_of_the_endpoint_table() {
     let (lead, valid, to_revoke) = (home(), home(), home());
@@ -780,7 +776,7 @@ fn the_peer_link_passes_its_column_of_the_endpoint_table() {
 /// expected reply over mutual TLS against Collie's live Lead Daemon executable,
 /// and a refused `hello` closes the peer link.
 ///
-/// Covers: story:3-95, story:3-108, format:peer-protocol
+/// Covers: `story:3-95`, `story:3-108`, `format:peer-protocol`
 #[test]
 fn refused_peer_versions_are_refused_in_reply_to_hello_by_collie() {
     let (lead, member) = (home(), home());
@@ -879,7 +875,7 @@ fn refused_peer_versions_are_refused_in_reply_to_hello_by_collie() {
 /// `group_lead_unreachable` and the member stays in the group; once healed,
 /// `group leave` succeeds.
 ///
-/// Covers: story:3-106
+/// Covers: `story:3-106`
 #[test]
 fn toxiproxy_partition_blocks_a_group_member_until_healed() {
     let (lead, member) = (home(), home());
@@ -940,7 +936,7 @@ fn wait_for_explained_setting(env: &TestEnv, key: &str, expected: &Value, layer:
 /// on that Group member, and live `config.user_write` updates on the Lead
 /// Daemon propagate to joined Group members (ADR 0055, issue 243).
 ///
-/// Covers: story:3-93, story:3-107, setting:browser.executable_path
+/// Covers: `story:3-93`, `story:3-107`, `setting:browser.executable_path`
 #[test]
 fn lead_replicates_policy_and_user_configuration_with_group_member_scope() {
     let lead = bare_home();
@@ -1126,7 +1122,7 @@ fn form_three_member_group(lead: &TestEnv, worker_a: &TestEnv, worker_b: &TestEn
 /// Group member resumes only the Runs the group Run index still assigns to it
 /// (ADR 0055, issue 245).
 ///
-/// Covers: story:3-111, command:runs.adopt
+/// Covers: `story:3-111`, `command:runs.adopt`
 #[test]
 fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_assigned() {
     let lead = TestEnv::new();
@@ -1216,7 +1212,7 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
 /// `retryable: true`) with Group-member-scoped prose rather than
 /// `group_lead_unreachable` (issue 4427).
 ///
-/// Covers: error:group_member_unreachable
+/// Covers: `error:group_member_unreachable`
 #[test]
 fn unreachable_group_member_rpc_forward_emits_group_member_unreachable() {
     let (lead, worker_a) = (home(), home());

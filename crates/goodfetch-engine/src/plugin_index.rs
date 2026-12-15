@@ -92,7 +92,6 @@ impl IndexStatus {
 
 /// Why reading or persisting the Plugin index failed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum IndexError {
     /// The signed index failed signature, signer, freshness or expiry
     /// verification: becomes `plugin_index_stale`.

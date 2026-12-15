@@ -50,6 +50,7 @@ from goodfetch_collie_client.testing import (
 )
 from pydantic import BaseModel
 
+from goodfetch_foxhound._internal import foxhound_internals
 from goodfetch_foxhound.crawl import (
     AsyncCrawl,
     Crawl,
@@ -373,7 +374,9 @@ class AsyncTestEngine:
                 settings=settings,
             )
         )
-        raw = await self._connection._crawls.run_handler(crawl, params)  # pyright: ignore[reportPrivateUsage]
+        raw = await foxhound_internals(self._connection).crawls.run_handler(
+            crawl, params
+        )
         return AttemptResult(raw, dataset_handles)
 
     async def run_hook(
@@ -433,7 +436,7 @@ class AsyncTestEngine:
                 settings=settings,
             )
         )
-        raw = await self._connection._crawls.run_hook(crawl, params)  # pyright: ignore[reportPrivateUsage]
+        raw = await foxhound_internals(self._connection).crawls.run_hook(crawl, params)
         return HookResult(raw)
 
     async def close(self) -> None:
@@ -488,7 +491,7 @@ class StartingTestEngine:
                 settings=cast("FoxhoundSettings", parts.settings),
                 project=parts.project,
             )
-            connection._connection.enable_empty_replay_by_default()  # pyright: ignore[reportPrivateUsage]
+            foxhound_internals(connection).connection.enable_empty_replay_by_default()
         except BaseException:
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(remove_home, home)
@@ -522,7 +525,7 @@ class TestEngine:
                 settings=cast("FoxhoundSettings", parts.settings),
                 project=parts.project,
             )
-            connection._connection.enable_empty_replay_by_default()  # pyright: ignore[reportPrivateUsage]
+            foxhound_internals(connection).connection.enable_empty_replay_by_default()
         except BaseException:
             remove_home(home)
             raise
@@ -586,14 +589,19 @@ class TestEngine:
             effects=effects,
             settings=settings,
         )
+        internals = foxhound_internals(self._connection)
+        loop = internals.loop
+        if loop is None:
+            msg = "sync Foxhound connection missing private loop"
+            raise RuntimeError(msg)
         running = functools.partial(
-            self._connection._crawls.run_handler,  # pyright: ignore[reportPrivateUsage]
+            internals.crawls.run_handler,
             crawl,
             params,
-            loop=self._connection._loop,  # pyright: ignore[reportPrivateUsage]
+            loop=loop,
         )
         try:
-            raw = self._connection._loop.call(running)  # pyright: ignore[reportPrivateUsage]
+            raw = loop.call(running)
         except LoopStopped:
             raise closed_error("crawl.run_handler") from None
         return AttemptResult(raw, dataset_handles)
@@ -652,14 +660,19 @@ class TestEngine:
             record=record,
             settings=settings,
         )
+        internals = foxhound_internals(self._connection)
+        loop = internals.loop
+        if loop is None:
+            msg = "sync Foxhound connection missing private loop"
+            raise RuntimeError(msg)
         running = functools.partial(
-            self._connection._crawls.run_hook,  # pyright: ignore[reportPrivateUsage]
+            internals.crawls.run_hook,
             crawl,
             params,
-            loop=self._connection._loop,  # pyright: ignore[reportPrivateUsage]
+            loop=loop,
         )
         try:
-            raw = self._connection._loop.call(running)  # pyright: ignore[reportPrivateUsage]
+            raw = loop.call(running)
         except LoopStopped:
             raise closed_error("crawl.run_hook") from None
         return HookResult(raw)

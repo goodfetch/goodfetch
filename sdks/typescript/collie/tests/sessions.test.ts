@@ -134,11 +134,7 @@ describe("A Collie Run's Sessions", { tags: ["hermetic"] }, () => {
     { tags: ["client_case/sessions-open-from-their-source", "attached", "story:11-92"] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/sessions-open-from-their-source.json");
-      await playOpenFromSource(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        (logger) => Collie.connect({ env, logger }),
-        clientCase,
-      );
+      await playOpenFromSource((logger) => Collie.connect({ env, logger }), clientCase);
     },
   );
 
@@ -153,7 +149,6 @@ describe("A Collie Run's Sessions", { tags: ["hermetic"] }, () => {
         "socket",
       );
       await playOpenFromSource(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
         clientCase,
       );
@@ -169,11 +164,7 @@ describe("A Collie Run's Sessions", { tags: ["hermetic"] }, () => {
     { tags: ["client_case/a-page-reaches-its-session", "attached", "story:11-92"] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/a-page-reaches-its-session.json");
-      await playPageReachesSession(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        (logger) => Collie.connect({ env, logger }),
-        clientCase,
-      );
+      await playPageReachesSession((logger) => Collie.connect({ env, logger }), clientCase);
     },
   );
 
@@ -188,7 +179,6 @@ describe("A Collie Run's Sessions", { tags: ["hermetic"] }, () => {
         "socket",
       );
       await playPageReachesSession(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
         clientCase,
       );

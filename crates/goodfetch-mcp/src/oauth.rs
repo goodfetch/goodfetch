@@ -818,11 +818,7 @@ fn verify_rs256(signing_input: &[u8], signature: &[u8], jwk: &Jwk) -> bool {
         return false;
     }
     let rsa_der = encode_rsa_public_key_der(&n, &e);
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     let Some((_, algs)) = provider
         .signature_verification_algorithms
         .mapping
@@ -835,6 +831,15 @@ fn verify_rs256(signing_input: &[u8], signature: &[u8], jwk: &Jwk) -> bool {
         alg.verify_signature(&rsa_der, signing_input, signature)
             .is_ok()
     })
+}
+
+/// Returns the workspace's `rustls` `ring` crypto provider.
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn encode_rsa_public_key_der(n: &[u8], e: &[u8]) -> Vec<u8> {

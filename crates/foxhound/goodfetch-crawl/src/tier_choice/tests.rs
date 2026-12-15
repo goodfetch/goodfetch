@@ -1,12 +1,8 @@
-//! Covers: story:6-257
+//! Covers: `story:6-257`
 
 #![expect(
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
 use goodfetch_fetch_tier::{Forced, HttpFrom, TierChoice};
@@ -145,7 +141,7 @@ fn tier_from(
 /// A split Label keeps at most 16 segments: of 17 segments, the 17th takes
 /// the Label's own choice, `browser`, and is never sampled.
 ///
-/// Covers: story:6-258
+/// Covers: `story:6-258`
 #[test]
 fn a_split_label_keeps_sixteen_segments_and_the_rest_share_the_labels_choice() {
     let mut choices = TierChoices::default();
@@ -181,7 +177,7 @@ fn a_split_label_keeps_sixteen_segments_and_the_rest_share_the_labels_choice() {
 /// What each Label on each domain learned reads back from its run file as
 /// it was written, so a resumed crawl takes the same tiers.
 ///
-/// Covers: story:6-257
+/// Covers: `story:6-257`
 #[test]
 fn the_learned_choices_read_back_from_the_run_file() {
     let connection = Connection::open_in_memory().unwrap();
@@ -245,7 +241,7 @@ fn a_request_is_sampled_under_its_label_its_domain_key_and_its_first_segment() {
 /// request is a sample again, neither a retry nor a failure, and a choice
 /// the samples then make stands anew.
 ///
-/// Covers: story:5-114
+/// Covers: `story:5-114`
 #[test]
 fn a_choice_is_sampled_again_after_its_requests_or_its_time_whichever_comes_first() {
     let mut choices = TierChoices::default().sampled_as(Sampling {
@@ -293,7 +289,7 @@ fn a_choice_is_sampled_again_after_its_requests_or_its_time_whichever_comes_firs
 /// crawl resumed more often than `fetch.sample.refresh_after`'s requests is
 /// still sampled again after them.
 ///
-/// Covers: story:5-114, story:6-257
+/// Covers: `story:5-114`, `story:6-257`
 #[test]
 fn a_resumed_crawl_goes_on_counting_the_requests_a_choice_served() {
     let sampling = Sampling {
@@ -331,7 +327,7 @@ fn a_resumed_crawl_goes_on_counting_the_requests_a_choice_served() {
 /// Labels keep theirs. A declared total that stops matching will drop it
 /// the same way once a contract declares one (ADR 0020).
 ///
-/// Covers: story:5-114
+/// Covers: `story:5-114`
 #[test]
 fn a_dropped_choice_samples_its_label_again_at_once_and_other_labels_keep_theirs() {
     let mut choices = TierChoices::default();
@@ -357,7 +353,7 @@ fn a_dropped_choice_samples_its_label_again_at_once_and_other_labels_keep_theirs
 /// is never sampled again, by its count, its time or a declared total
 /// (ADR 0048).
 ///
-/// Covers: story:5-117
+/// Covers: `story:5-117`
 #[test]
 fn a_label_whose_browser_sample_showed_a_consent_wall_never_moves_to_http() {
     let mut choices = TierChoices::default().sampled_as(Sampling {
@@ -391,7 +387,7 @@ fn a_label_whose_browser_sample_showed_a_consent_wall_never_moves_to_http() {
 /// stays on `browser` (ADR 0020). A split Label's segment follows the same
 /// rule.
 ///
-/// Covers: story:5-120
+/// Covers: `story:5-120`
 #[test]
 fn a_label_whose_samples_matched_only_with_the_light_browser_is_learned_onto_it() {
     let mut choices = TierChoices::default();
@@ -469,7 +465,7 @@ fn replay(n: u32, from: SendsFrom) -> Replay {
 /// `discovered_api` goes on `browser`, neither tier having served every
 /// one (ADR 0020).
 ///
-/// Covers: story:5-119
+/// Covers: `story:5-119`
 #[test]
 fn a_label_whose_samples_matched_on_discovered_api_is_learned_onto_it_with_its_plan() {
     let mut choices = TierChoices::default();
@@ -514,7 +510,7 @@ fn a_label_whose_samples_matched_on_discovered_api_is_learned_onto_it_with_its_p
 /// one that matched over `http` and `browser` for one that matched on
 /// neither (#2417).
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[test]
 fn a_label_whose_samples_matched_only_on_browser_fetch_is_learned_onto_it() {
     let mut choices = TierChoices::default();
@@ -623,7 +619,7 @@ fn a_label_whose_samples_matched_only_on_browser_fetch_is_learned_onto_it() {
 /// last plan from that client, drawing a Session that sends from it. A
 /// resumed crawl replays from the same client.
 ///
-/// Covers: setting:fetch.http_from, story:5-119, story:6-257
+/// Covers: `setting:fetch.http_from`, `story:5-119`, `story:6-257`
 #[test]
 fn a_label_learned_onto_discovered_api_replays_from_the_cheapest_client_that_matched_every_sample()
 {
@@ -694,7 +690,7 @@ fn a_label_learned_onto_discovered_api_replays_from_the_cheapest_client_that_mat
 /// holds `browser_fetch` is sampled again once its Label sends its HTTP
 /// from the transport alone (#2417).
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[test]
 fn only_a_sample_under_learned_runs_on_browser_fetch() {
     let mut choices = TierChoices::default();
@@ -744,7 +740,7 @@ fn only_a_sample_under_learned_runs_on_browser_fetch() {
 /// `browser_fetch` run matched move it to `browser_fetch`. A Label still
 /// sampling keeps the samples it took, and a walled Label stays walled.
 ///
-/// Covers: setting:fetch.http_from, story:6-251
+/// Covers: `setting:fetch.http_from`, `story:6-251`
 #[test]
 fn a_refused_transport_samples_its_label_again_onto_browser_fetch() {
     let connection = Connection::open_in_memory().unwrap();
@@ -834,7 +830,7 @@ fn a_refused_transport_samples_its_label_again_onto_browser_fetch() {
 /// learned onto it, and a split Label's segment, read back from the run
 /// file on it, and so does a segment still sampling (#2417).
 ///
-/// Covers: setting:fetch.http_from, story:6-257
+/// Covers: `setting:fetch.http_from`, `story:6-257`
 #[test]
 fn a_resumed_crawl_takes_its_browser_fetch_choices_again() {
     let connection = Connection::open_in_memory().unwrap();
@@ -918,7 +914,7 @@ fn a_resumed_crawl_takes_its_browser_fetch_choices_again() {
 /// stands for that client only. A walled Label stays on `browser` from
 /// either (ADR 0048).
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[test]
 fn a_choice_learned_from_another_client_is_sampled_again() {
     let mut choices = TierChoices::default();
@@ -974,7 +970,7 @@ fn a_choice_learned_from_another_client_is_sampled_again() {
 /// and a sample's attempt from the browser, whose `http` run alone takes
 /// the transport's Session.
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[test]
 fn a_forced_tier_sends_from_its_own_client_whatever_the_label_sends_its_http_from() {
     let forced = |tier| {
@@ -1020,7 +1016,7 @@ fn a_forced_tier_sends_from_its_own_client_whatever_the_label_sends_its_http_fro
 /// before; one learned from the transport keeps its client through the run
 /// file.
 ///
-/// Covers: setting:fetch.http_from, story:6-257
+/// Covers: `setting:fetch.http_from`, `story:6-257`
 #[test]
 fn a_choice_stored_without_its_client_reads_back_as_sent_from_the_browser() {
     let connection = Connection::open_in_memory().unwrap();

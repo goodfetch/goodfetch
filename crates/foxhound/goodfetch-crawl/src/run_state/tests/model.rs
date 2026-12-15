@@ -2014,7 +2014,7 @@ impl StateMachineTest for Subject {
 prop_state_machine! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: story:3-176, story:3-151
+    /// Covers: `story:3-176`, `story:3-151`
     #[test]
     fn the_run_state_holds_its_models_work_items_and_counts_through_admissions_endings_panics_and_crashes(
         sequential 1..40 => Subject
@@ -2288,7 +2288,7 @@ enum BudgetStep {
 proptest! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: setting:crawl.analysis.max_pending_bytes
+    /// Covers: `setting:crawl.analysis.max_pending_bytes`
     #[test]
     fn analysis_budget_gate_safety_and_liveness(
         budget in prop_oneof![Just(None), Just(Some(0_u64)), Just(Some(512_u64)), Just(Some(1_024_u64))],
@@ -2417,7 +2417,7 @@ proptest! {
     /// the exact same atomic counter, pending bytes never exceed `budget` at
     /// any step, armed wakes always fire when bytes return to 0, and once room
     /// for a body exists, the next Lease is issued.
-    /// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes
+    /// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`
     #[test]
     fn analysis_budget_all_bodies_gate_safety_and_liveness(
         max_body in 256_u64..=1_024,

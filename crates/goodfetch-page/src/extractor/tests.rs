@@ -31,7 +31,7 @@ fn extractor(name: &str) -> Value {
     json!({ "content": { "extractor": name } })
 }
 
-/// Covers: setting:content.extractor, setting:extraction.readability
+/// Covers: `setting:content.extractor`, `setting:extraction.readability`
 #[test]
 fn with_no_scope_naming_either_the_step_is_dom_smoothie_with_retries() {
     let defaults = run(json!({}));
@@ -52,7 +52,7 @@ fn with_no_scope_naming_either_the_step_is_dom_smoothie_with_retries() {
 /// The page's own settings win over its Label's, which win over its
 /// Session's, which win over its Run's.
 ///
-/// Covers: setting:content.extractor
+/// Covers: `setting:content.extractor`
 #[rstest]
 #[case::the_page(
     Some("trafilatura"),
@@ -89,7 +89,7 @@ fn the_nearest_scope_naming_a_built_in_chooses_it(
 /// `extraction.readability` is the Run's, whichever scope chose the
 /// built-in.
 ///
-/// Covers: setting:extraction.readability
+/// Covers: `setting:extraction.readability`
 #[rstest]
 fn the_attempts_are_the_runs_whichever_scope_chose_the_built_in(
     #[values("retry", "single_attempt")] attempts: &str,
@@ -110,7 +110,7 @@ fn the_attempts_are_the_runs_whichever_scope_chose_the_built_in(
 /// built-ins' order; a nearer built-in, or a Label's, keeps the page on
 /// the built-ins.
 ///
-/// Covers: setting:content.extractor
+/// Covers: `setting:content.extractor`
 #[rstest]
 #[case::the_page(
     Some("kettle"),
@@ -150,7 +150,7 @@ fn the_nearest_scope_naming_a_plugin_chooses_it(
 /// A served document's step, the Page signature's and its formats', is
 /// what a page with no Session's or page's settings resolves.
 ///
-/// Covers: setting:content.extractor, setting:extraction.readability
+/// Covers: `setting:content.extractor`, `setting:extraction.readability`
 #[rstest]
 fn a_served_documents_step_is_the_one_a_page_with_no_settings_of_its_own_resolves(
     #[values(None, Some(BuiltIn::Trafilatura))] label: Option<BuiltIn>,

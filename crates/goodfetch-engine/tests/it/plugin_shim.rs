@@ -65,7 +65,7 @@ fn shim_pin(stand_in: &StandIn, bytes: &[u8], expected_digest: Option<Digest>) -
 /// `GOODFETCH_FOXHOUND_ENGINE_PATH` for Foxhound) without hitting the network
 /// even under `egress.offline`, and ignores the other Product's variable.
 ///
-/// Covers: story:7-107
+/// Covers: `story:7-107`
 #[test]
 fn linked_shim_uses_product_env_var_without_downloading() {
     let env = TestEnv::new();
@@ -115,7 +115,7 @@ fn linked_shim_uses_product_env_var_without_downloading() {
 /// calls without a second download; a server returning bytes with a wrong
 /// digest is refused with `artifact_download_failed` (`digest_mismatch`).
 ///
-/// Covers: story:7-107, error:artifact_download_failed
+/// Covers: `story:7-107`, `error:artifact_download_failed`
 #[test]
 fn linked_shim_downloads_verifies_caches_and_refuses_wrong_digest() {
     let env = TestEnv::new();
@@ -202,7 +202,7 @@ fn linked_shim_downloads_verifies_caches_and_refuses_wrong_digest() {
 /// contacting the network; an HTTP 404 fails with `artifact_download_failed`
 /// naming the artifact and what pins it.
 ///
-/// Covers: story:7-107, error:artifact_unavailable_offline, error:artifact_download_failed
+/// Covers: `story:7-107`, `error:artifact_unavailable_offline`, `error:artifact_download_failed`
 #[test]
 fn linked_shim_offline_and_http_failure_name_artifact_and_pinner() {
     let env = TestEnv::new();

@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "the test's own local port-80 forward proxy binds a loopback listener outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
@@ -328,7 +324,7 @@ fn enqueue_cases(port: u16) -> Vec<IdentityCase> {
 /// are admitted at their WHATWG URL and reach the Proving ground unchanged on
 /// `http`, `browser`, and `light_browser` (ADR 0120; pitfall U07).
 ///
-/// Covers: story:6-211, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-211`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::http(Tier::Http)]
 #[case::browser(Tier::Browser)]
@@ -421,7 +417,7 @@ fn admitted_url_reaches_the_site_unchanged_on_each_tier(#[case] tier: Tier) {
 /// no `:80` in `Host` or the proxy request target on `http` and `browser`
 /// (ADR 0120; pitfall U07).
 ///
-/// Covers: story:6-211, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-211`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::http(Tier::Http)]
 #[case::browser(Tier::Browser)]
@@ -699,7 +695,7 @@ fn discovered_api_case(kind: DiscoveredApiKind, port: u16) -> DiscoveredApiCase 
 /// host (including IDNA and IPv4), port (explicit or default dropped), resolved
 /// dot segments, and percent-encoding kept and added (ADR 0120; pitfall U07).
 ///
-/// Covers: story:6-211, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-211`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::percent_encoding_and_dot_segments(DiscoveredApiKind::PercentAndDots)]
 #[case::idna_host(DiscoveredApiKind::Idna)]
@@ -927,7 +923,7 @@ mod linux {
     /// port 80 inside a user+network namespace with `:80` dropped from `Host`
     /// (ADR 0120; pitfall U07).
     ///
-    /// Covers: story:6-211, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+    /// Covers: `story:6-211`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
     #[test]
     fn light_browser_drops_explicit_default_port_on_the_wire() {
         let env = TestEnv::new();

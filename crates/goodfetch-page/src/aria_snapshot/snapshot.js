@@ -3,7 +3,6 @@
 // never reads `document.cookie`, pierces open and registered closed author
 // shadow roots, and emits raw un-normalized strings so Rust masks Secrets
 // before whitespace normalization and YAML 1.2 rendering.
-/* oxlint-disable unicorn/consistent-function-scoping -- composed as one function expression by Rust */
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function ariaSnapshot(arg, resolveLocator) {
   const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];

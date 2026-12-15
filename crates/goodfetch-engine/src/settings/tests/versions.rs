@@ -53,7 +53,7 @@ fn read_as(format: &str, text: &str, engine: &ProductVersion) -> Result<(), Stri
 /// one: the rule's verdict, with the Error code and message snapshotted
 /// (ADR 0066).
 ///
-/// Covers: story:3-95, story:3-144, format:operator-policy, format:user-configuration, error:format_version_unsupported
+/// Covers: `story:3-95`, `story:3-144`, `format:operator-policy`, `format:user-configuration`, `error:format_version_unsupported`
 #[rstest]
 fn each_generated_refusal_of_a_settings_file_gets_its_verdict(
     #[files("../goodfetch-protocol/generated/refusals/operator-policy/*.json")]
@@ -92,7 +92,7 @@ fn each_generated_refusal_of_a_settings_file_gets_its_verdict(
 /// the major then refuses the file, naming the version to install (ADR
 /// 0098).
 ///
-/// Covers: story:3-144, format:user-configuration
+/// Covers: `story:3-144`, `format:user-configuration`
 #[test]
 fn a_newer_engine_writing_a_key_its_minor_added_raises_the_lowest_minor() {
     let text = "version = \"0.1\"\n\n[settings.crawl.retry]\nmax = 5 # Foxhound's\n";
@@ -122,7 +122,7 @@ fn a_newer_engine_writing_a_key_its_minor_added_raises_the_lowest_minor() {
 /// minor added: the lowest minor stays, and every entry it does not write,
 /// unknown ones included, keeps its bytes (ADR 0098).
 ///
-/// Covers: story:3-144, format:user-configuration
+/// Covers: `story:3-144`, `format:user-configuration`
 #[test]
 fn a_key_an_older_minor_added_leaves_the_lowest_minor_and_every_other_entry() {
     let text = "version = \"0.1\"\nlowest_minor = 3\n\n[settings]\nfrom_a_newer_minor = \"kept\"\n";
@@ -149,7 +149,7 @@ fn a_key_an_older_minor_added_leaves_the_lowest_minor_and_every_other_entry() {
 /// locks are never lost silently (ADR 0030); once the new major has its
 /// own copy, it reads it.
 ///
-/// Covers: story:3-94, format:operator-policy
+/// Covers: `story:3-94`, `format:operator-policy`
 #[rstest]
 #[case::only_the_older_majors(false)]
 #[case::its_own_copy_beside_it(true)]
@@ -211,7 +211,7 @@ fn older_major_named(current: &str, with_policy: &[&str]) -> Option<String> {
 /// release major (ADR 0030); newer majors' policies and folders that are no
 /// major's never count.
 ///
-/// Covers: story:3-94, format:operator-policy
+/// Covers: `story:3-94`, `format:operator-policy`
 #[rstest]
 #[case::a_preview_names_the_newest_older_preview("0.3.0", &["0.0", "0.1", "0.4"], Some("0.1"))]
 #[case::a_preview_ignores_newer_majors_and_other_folders("0.3.0", &["0.4", "1", "0.02", "00.1", "policies"], None)]
@@ -231,7 +231,7 @@ fn an_engine_without_its_own_operator_policy_names_the_newest_older_majors(
 /// stream's buffer at every engine's start: a home it may enter but not list
 /// still yields the older preview's policy.
 ///
-/// Covers: story:3-94, format:operator-policy
+/// Covers: `story:3-94`, `format:operator-policy`
 #[cfg(unix)]
 #[test]
 fn a_preview_finds_an_older_previews_operator_policy_without_listing_goodfetch_home() {
@@ -290,7 +290,7 @@ fn the_daemon_address_default_follows_the_product_version(
 /// executable that reads the settings: 7800 plus a release's major, 7700
 /// plus a preview's minor (ADRs 0027 and 0030).
 ///
-/// Covers: story:11-258
+/// Covers: `story:11-258`
 #[rstest]
 #[case::a_release("1.4.0", 7801)]
 #[case::a_release_candidate("2.0.0-rc.1", 7802)]
@@ -324,7 +324,7 @@ fn the_http_listener_port_default_follows_the_product_version(
 /// refused from code with `setting_not_applicable`, naming both the user
 /// configuration and Operator policy files (ADRs 0017, 0027, 0028, 0067, 0098).
 ///
-/// Covers: story:11-258, story:11-221, setting:http_listener.address, setting:mcp.oauth.issuer, setting:mcp.oauth.audience, error:setting_not_applicable
+/// Covers: `story:11-258`, `story:11-221`, `setting:http_listener.address`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`, `error:setting_not_applicable`
 #[rstest]
 #[case::enabled("http_listener.enabled", serde_json::json!(true))]
 #[case::address("http_listener.address", serde_json::json!("127.0.0.1"))]

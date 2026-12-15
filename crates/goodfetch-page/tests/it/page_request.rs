@@ -43,7 +43,7 @@ fn opened_targets(program: &Program) -> usize {
 /// Once its page's lease ended, a `page.request` raises the lease check's
 /// error before the engine opens a page for it: nothing leaves for it, not
 /// even the command that would open its page.
-/// Covers: operation:page.request
+/// Covers: `operation:page.request`
 #[test]
 fn a_page_request_after_the_lease_ended_opens_no_page() {
     let gate = RecordingGate::new();
@@ -67,7 +67,7 @@ fn a_page_request_after_the_lease_ended_opens_no_page() {
 /// A `page.request` cancelled while its response is on its way closes the
 /// engine's page it opened, as one that answered does, so no tab is left
 /// open in the Session's browser.
-/// Covers: operation:page.request
+/// Covers: `operation:page.request`
 #[test]
 fn a_cancelled_page_request_closes_the_page_it_opened() {
     let gate = RecordingGate::new();
@@ -99,11 +99,7 @@ fn a_cancelled_page_request_closes_the_page_it_opened() {
 /// credentials the Session does not have raises `proxy_auth_failed`, as a
 /// `page.goto` through it does (ADR 0053): the engine's load answers the
 /// proxy's 407 as the page's own requests do.
-/// Covers: operation:page.request, error:proxy_auth_failed
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `operation:page.request`, `error:proxy_auth_failed`
 #[test]
 fn a_page_request_through_a_proxy_refusing_it_raises_proxy_auth_failed() {
     let gate = RecordingGate::new();

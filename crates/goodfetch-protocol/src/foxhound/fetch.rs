@@ -786,34 +786,20 @@ pub struct FetchRequestResult {
     pub body: NetFetchBody,
 }
 
-/// What `fetch_handler_failed` details (ADRs 0104 and 0127).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct FetchHandlerFailedDetails {
-    /// The Fetch backend, as `fetch.backend` names it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub backend: String,
-    /// The URL of the request it was fetching.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// The SDK handler's name when an SDK handler failed; absent for a process
-    /// Plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub handler: Option<String>,
-    /// The exception's type name when an SDK handler raised; `BoxError` or
-    /// `panic` from Rust (ADR 0109).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_type: Option<String>,
-    /// The exception's message when an SDK handler raised.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_message: Option<String>,
-    /// The frames of the program's code when an SDK handler raised; empty from
-    /// Rust.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_stack: Option<String>,
+crate::plugin::handler_failed_details_struct! {
+    /// What `fetch_handler_failed` details (ADRs 0104 and 0127).
+    pub struct FetchHandlerFailedDetails {
+        /// The Fetch backend, as `fetch.backend` names it.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub backend: String,
+        /// The URL of the request it was fetching.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub url: String,
+    }
+    handler_doc = "The SDK handler's name when an SDK handler failed; absent for a process\nPlugin.",
+    exception_type_doc = "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+    exception_message_doc = "The exception's message when an SDK handler raised.",
+    exception_stack_doc = "The frames of the program's code when an SDK handler raised; empty from\nRust.",
 }
 
 /// What `fetch_backend_unavailable` details (ADR 0104; spec #597).

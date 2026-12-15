@@ -11,10 +11,6 @@
     clippy::disallowed_methods,
     reason = "a test writes the project configuration it loads itself"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::SharedType;
 use goodfetch_protocol::entries::product_of_value;
@@ -115,7 +111,7 @@ fn spelled(word: &str) -> String {
 /// only Foxhound's executable has, through Collie's executable, which
 /// refuses them before any engine starts.
 ///
-/// Covers: story:11-216
+/// Covers: `story:11-216`
 #[test]
 fn each_command_only_foxhound_carries_is_not_in_product_and_exits_10() {
     let env = TestEnv::new();
@@ -148,7 +144,7 @@ fn each_command_only_foxhound_carries_is_not_in_product_and_exits_10() {
 /// A namespace only Foxhound carries, given alone, names Foxhound too:
 /// `crawl` is not a usage error.
 ///
-/// Covers: story:11-216
+/// Covers: `story:11-216`
 #[test]
 fn a_namespace_only_foxhound_carries_is_not_in_product() {
     let env = TestEnv::new();
@@ -163,7 +159,7 @@ fn a_namespace_only_foxhound_carries_is_not_in_product() {
 /// Each setting key only Foxhound honours, given to a command that takes
 /// settings, on an Attached engine of Collie's executable.
 ///
-/// Covers: story:11-216, command:run.start, error:not_in_product, exit:not_in_product
+/// Covers: `story:11-216`, `command:run.start`, `error:not_in_product`, `exit:not_in_product`
 #[test]
 fn each_setting_key_only_foxhound_honours_is_not_in_product_and_exits_10() {
     let env = TestEnv::new();
@@ -183,7 +179,7 @@ fn each_setting_key_only_foxhound_honours_is_not_in_product_and_exits_10() {
 /// Each value of a shared type a command takes (a Usage kind, a Limit
 /// scope) that only Foxhound carries, given to `usage set`.
 ///
-/// Covers: story:11-216, command:usage.set, error:not_in_product, exit:not_in_product
+/// Covers: `story:11-216`, `command:usage.set`, `error:not_in_product`, `exit:not_in_product`
 #[test]
 fn each_shared_type_value_only_foxhound_carries_is_not_in_product_and_exits_10() {
     let env = TestEnv::new();
@@ -222,7 +218,7 @@ fn each_shared_type_value_only_foxhound_carries_is_not_in_product_and_exits_10()
 /// The refusal a person reads: its message, then `code`, `retryable` and
 /// `fix` on lines of their own, on stderr only.
 ///
-/// Covers: story:11-216
+/// Covers: `story:11-216`
 #[test]
 fn a_foxhound_command_tells_a_person_to_install_foxhound() {
     let env = TestEnv::new();
@@ -238,14 +234,14 @@ fn a_foxhound_command_tells_a_person_to_install_foxhound() {
 /// an Attached engine: its message naming what was asked, then `code`,
 /// `retryable` and `fix` on lines of their own, on stderr only.
 ///
-/// Covers: story:11-216, error:not_in_product, exit:not_in_product
+/// Covers: `story:11-216`, `error:not_in_product`, `exit:not_in_product`
 #[rstest]
-/// Covers: command:run.start
+/// Covers: `command:run.start`
 #[case::setting_key(
     "foxhound_setting_key_human",
     &["run", "start", "--attached", "--set", "crawl.max_depth=1"],
 )]
-/// Covers: command:usage.set
+/// Covers: `command:usage.set`
 #[case::shared_type_value(
     "foxhound_shared_type_value_human",
     &["usage", "set", "--attached", "--scope", "install", "--usage-kind", "paid_fetch", "--amount", "1"],
@@ -282,7 +278,7 @@ fn a_foxhound_setting_key_or_shared_type_value_tells_a_person_to_install_foxhoun
 /// from, which its channel's launcher or image says in `GOODFETCH_CHANNEL`;
 /// a build from source came from crates.io.
 ///
-/// Covers: story:11-216
+/// Covers: `story:11-216`
 #[rstest]
 #[case::npm(Some("npm"), "npm install @goodfetch/foxhound")]
 #[case::pypi(Some("pypi"), "pip install goodfetch-foxhound")]
@@ -346,7 +342,7 @@ fn an_unknown_channel_stops_the_executable_before_its_command() {
 /// configuration and in a project configuration load in Collie's, which
 /// lists each as Foxhound's and applies none.
 ///
-/// Covers: story:11-217, command:config.explain, setting:crawl.max_depth, setting:politeness.domain.delay
+/// Covers: `story:11-217`, `command:config.explain`, `setting:crawl.max_depth`, `setting:politeness.domain.delay`
 #[test]
 fn config_explain_lists_foxhounds_keys_of_a_shared_file_as_foxhounds() {
     let env = TestEnv::new();
@@ -408,7 +404,7 @@ fn config_explain_lists_foxhounds_keys_of_a_shared_file_as_foxhounds() {
 /// A key neither Product knows stays `setting_unknown`, naming the closest
 /// key, and exits with its group's row.
 ///
-/// Covers: story:11-217, command:config.explain, error:setting_unknown
+/// Covers: `story:11-217`, `command:config.explain`, `error:setting_unknown`
 #[test]
 fn a_key_neither_product_knows_is_setting_unknown() {
     let env = TestEnv::new();

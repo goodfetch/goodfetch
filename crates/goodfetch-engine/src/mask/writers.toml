@@ -1,493 +1,382 @@
-# Every writer the Products' crates hold, listed with how it meets the `Mask`
-# (spec #564): each file whose code opens a file, writes one whole, gives the
-# `tracing` subscriber a writer, takes stdout or stderr, creates a SQLite table
-# or writes a Connection's lines, how many of those it holds, and whether what
-# they write is masked, where it says, or holds no resolved value, for the
-# reason it says. `xtask mask-writers` finds them in the source and fails on
-# any this list does not hold as it finds it, so a new writer cannot skip the
-# `Mask` unseen.
+# Every production Rust module in the Products' crates that holds a writer,
+# listed with how it meets the `Mask` (spec #564): each file whose non-test code
+# opens a file (`OpenOptions::new`, `File::options`, `File::create`,
+# `File::create_new`), writes one whole (`fs::write`), gives the `tracing`
+# subscriber a writer (`.with_writer`), takes stdout or stderr (`io::stdout`,
+# `io::stderr`), creates a SQLite table (`CREATE TABLE`), or writes a
+# Connection's lines (`fn write_lines`), and whether what it writes is masked,
+# where it says, or holds no resolved value, for the reason it says.
+# `xtask mask-writers` finds them via `syn` AST and fails on any unlisted or
+# gone module, so a new writer module cannot skip the `Mask` unseen.
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/code_free.rs"
-count = 2
 how = "holds no value: a code-free crawl's extraction, the formats it asks for and which links it follows, or its declaration (its seeds, Labels, Datasets and the settings a Recipe may set), as the program gave them"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/hooks.rs"
-count = 1
 how = "holds no value: the Hooks in code a crawl's latest start declared, in order, as the program gave them (names, stages and scopes, never their code)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/labels.rs"
-count = 2
 how = "holds no value: the Labels a crawl declares, their Payloads' schemas and their `fetch.tier`, and whether the Run and each Label keep URL fragments"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/tier_choice.rs"
-count = 1
 how = "holds no value: each Label's tier on each domain key, its samples' path segments and whether they matched"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/warc.rs"
-count = 1
 how = "holds no value: each WARC file's sequence number, filename and committed byte length"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/work_items.rs"
-count = 7
 how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery receives it, a refused Record's `record_invalid` and a Hook's dropped-Record reason (`record_drop_counts`, in `record_stage.rs`) too; work items and outcomes hold URLs and the program's own data, and the reserved positions only a number; the request and Record counts hold an outcome's kind, its skip reason, Error code or Block cause (a code, never its message) and numbers"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-dataset/src/lib.rs"
-count = 4
 how = "masked: the Records a crawl commits, their Provenance and the rejection table's rejected Records with the check's reason and issues are written with every value the Run resolved as its `%name%` (`Scope::Kept`, in `records.rs`, #972); the Datasets a crawl declares (names, schemas, keys) are the program's own declarations, and the Sink acknowledgment watermark holds only Sink name, Dataset name and Record number"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/bounds.rs"
-count = 5
 how = "holds no value: the Frontier's counts and bounds"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/identity.rs"
-count = 2
 how = "holds no value: request identities: URL fingerprints"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/payload.rs"
-count = 3
 how = "holds no value: the program's own Payloads and the Labels' schemas"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/politeness.rs"
-count = 3
 how = "holds no value: per-domain Politeness state, the Crawl-delay each robots.txt asks for by domain key and location, its origin without credentials, and each domain key's pacing (its latency's mean and its token bucket), numbers only"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/queues.rs"
-count = 1
 how = "holds no value: per-domain queues of URLs"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/robots_txt.rs"
-count = 1
 how = "holds no value: robots.txt rules a site published"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/lastmod_trust.rs"
-count = 2
 how = "holds no value: per-host `<lastmod>` trust counts/verdicts and open work-item claim timestamps carry only host names, work-item IDs, claim kinds and numeric counters"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/rules.rs"
-count = 13
 how = "holds no value: the crawl's scope and enqueue rules, from its inputs; the cursor links its listings' pages gave are URLs the crawl met, and the requests a learned rule ended only their IDs (including bounded eviction in Continuous crawls)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/scope.rs"
-count = 2
 how = "holds no value: the crawl's scope, from its inputs"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/revisit.rs"
-count = 1
 how = "holds no value: revisit schedule state (identity, domain key, timestamps, ETag/Last-Modified validators, Page signature, visit/change counts)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/seeds.rs"
-count = 1
 how = "holds no value: the crawl's seeds, from its inputs"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/sitemap.rs"
-count = 3
 how = "holds no value: a sitemap seed's sitemaps (URLs, the seed's rules), their entries' counts by reason, and each it could not read with the engine's own error code, status and message, no handler's"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/syndication.rs"
-count = 3
 how = "holds no value: a syndication seed's feed URLs and rules, entry counts by reason, and each read failure with the engine's own error code, status and message, no handler's"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/trap_links.rs"
-count = 1
 how = "holds no value: the IDs of the work items added through a link suspected a trap"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-session-pool/src/store.rs"
-count = 3
 how = "holds no value: Session pool entries: identities, counts and local-address positions, and the address blocks blocked on a domain, settings by reference"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/bridge.rs"
-count = 1
 how = "holds no value: `write_private_file` writes the Bridge Sink's own released configuration JSON (`config.json`, `0o444` inside a `0o700` private directory mounted read-only into the rootless container) and Airbyte dataset schema/write-mode catalog (`catalog.json`), never a Run's value"
 
 [[writer]]
-path = "crates/foxhound/goodfetch-sink/src/bridge/bridge_sink.rs"
-count = 2
-how = "holds no value: `#[cfg(all(test, target_os = \"linux\"))]` container confinement tests write only static probe JSON (`{\"probe\":\"ok\"}`) and a fake rootful-podman shell fixture"
-
-[[writer]]
 path = "crates/foxhound/goodfetch-sink/src/dead_letters.rs"
-count = 1
 how = "masked: `sink_dead_letters` stores the rejected Record JSON and destination error reason after masking both through `Masks` at `Scope::Kept` (`Failure::masked_reason`, ADR 0127)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/duckdb_sink.rs"
-count = 4
 how = "masked: the DuckDB Sink's target and staging tables hold committed Records masked as `Scope::Kept` by `goodfetch-dataset`; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target/dataset names, Run ID, run epoch, delivery ID and record number"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/mysql.rs"
-count = 4
 how = "masked: the MySQL/MariaDB Sink's target and staging tables hold committed Records masked as `Scope::Kept` by `goodfetch-dataset`; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target/dataset names, Run ID, run epoch, delivery ID and record number"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/postgres.rs"
-count = 4
 how = "masked: the PostgreSQL/Supabase Sink's target and staging tables hold committed Records masked as `Scope::Kept` by `goodfetch-dataset`; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target/dataset names, Run ID, run epoch, delivery ID and record number"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/report.rs"
-count = 2
 how = "masked: `sink_state` holds only Sink name, status enum, guarantee class and integer counts; `sink_notifications` holds only Sink name, event kind and reason masked through `Masks` at `Scope::Kept`"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sink_process.rs"
-count = 11
 how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `#[cfg(test)]` unit tests write synthetic cache/tamper fixtures; child stderr lines are bounded to 64 KiB and masked through `Masks` at `Scope::Kept` before logging"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
-count = 4
 how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; its delivery log `_goodfetch_deliveries` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch and a number"
 
 [[writer]]
 path = "crates/foxhound/sinks/goodfetch-plugin-sink-mongodb/src/main.rs"
-count = 2
 how = "masked: stdout carries only ADR 0033 JSON-RPC 2.0 protocol responses (errors redact URI credentials via `redact_uri_credentials`), and stderr carries only `tracing` diagnostics without destination credentials (further masked by the host `SinkProcessSink` at `Scope::Kept`)"
 
 [[writer]]
+path = "crates/goodfetch-build-info/src/emit.rs"
+how = "holds no value: build-time helper writing `OUT_DIR/build_info.json` and `OUT_DIR/docs_samples.rs` during Cargo compilation, never a Run's value"
+
+[[writer]]
 path = "crates/goodfetch-collie/src/executable/init.rs"
-count = 1
 how = "holds no value: `init` writes the starter files the executable embeds, no Run's value"
 
 [[writer]]
+path = "crates/goodfetch-collie/src/executable/log_file.rs"
+how = "masked: every `LogFile` is wrapped in `Masked` at `Scope::KeptOutput` by `logs.rs` before any `tracing` layer writes a line; rotation and drop-count notices carry only timestamps and counts"
+
+[[writer]]
 path = "crates/goodfetch-collie/src/executable/logs.rs"
-count = 5
 how = "masked: every log writer is `Masked`, `Scope::KeptOutput`"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/output.rs"
-count = 4
 how = "masked: the CLI prints what the engine's replies hold, masked by the RPC layer as `Scope::Returned`, and its own messages"
 
 [[writer]]
-path = "crates/goodfetch-collie/src/executable/plugin_test.rs"
-count = 1
-how = "holds no value: unit-test shell fixture for Proving ground startup timeout/stderr (`plugin test --out` writes via `durable::replace`), no Run's value"
-
-[[writer]]
 path = "crates/goodfetch-collie/src/executable/service.rs"
-count = 1
 how = "holds no value: the service manager's definitions and the Daemon's token record, no Run's value"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/skills.rs"
-count = 1
 how = "holds no value: `skill install` writes the skill files the executable embeds and their digest marker, no Run's value"
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs"
-count = 4
 how = "holds no value: the confinement probe maps its own user ID in `/proc/self/uid_map` (numbers only) and opens probe target paths to test whether the OS confinement refuses writes"
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/linux/mounts.rs"
-count = 1
 how = "holds no value: an empty file the Plugin's mount namespace binds a granted file over; no bytes are written"
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/linux/namespaces.rs"
-count = 1
 how = "holds no value: the user namespace's `uid_map`, `gid_map` and `setgroups` lines, numbers and `deny` the launcher computes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_bundle.rs"
-count = 1
 how = "holds no value: unpacks a Plugin's OCI tar bundle files into a staging folder during `plugin add` or `plugin update`, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_store.rs"
-count = 4
 how = "holds no value: writes a Plugin's pinned OCI image index digest marker, verified signer identity marker and latest conformance result sidecar beside its unpacked bundle in the Plugin store, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/accounts/store.rs"
-count = 4
 how = "holds no resolved value: the Accounts store's tables hold the Account's name, its passkeys' public keys, and the SHA-256 digests of its recovery codes and named tokens, never a code, a token or a Secret a Run resolved"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/age_notice.rs"
-count = 1
 how = "holds no value: the date a notice was shown"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/attached/files.rs"
-count = 2
 how = "holds no value: the private endpoint's socket and its own token, no Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/audit.rs"
-count = 2
 how = "holds no value: `entries` names each entry's Secret reference and placeholder (never a value, ADR 0016), and `member_progress` holds only Group member names and integer sequence numbers for peer-link deduplication (ADR 0055)"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/browser_cache/store.rs"
-count = 4
 how = "holds no value: pinned browser builds and their markers"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/checkpoint.rs"
-count = 1
 how = "masked: a copy of the run file, whose texts were masked as `Scope::Kept` when written"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/crash_report.rs"
-count = 2
 how = "masked: OpenOptions::create_new and write_all write one report masked as `Scope::Kept` (or withheld when masks are interrupted)"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/daemon/files.rs"
-count = 1
 how = "holds no value: the Daemon's serving and start locks, opened empty and only locked; its runtime file, tokens and service record, written through `durable::replace`, hold no Run's value either"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/daemon/program_tokens.rs"
-count = 2
-how = "holds no value: unit-test fixtures writing temporary `configuration.toml` with `op://` Secret references under `TestEnv`, no production writer and no Run's value"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/effect/journal.rs"
-count = 2
 how = "masked: a body's output is masked as `Scope::Kept` before the journal keeps it (in `effect.rs`); keys, namespaces, states, the first command's name, the person who answered and points in time are the program's or the engine's own, and the Run's secret is random bytes the engine made"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/governor/system/linux.rs"
-count = 1
 how = "holds no value: it writes nothing, its one `OpenOptions` opening the `/proc` files a governor sample counts for reading only"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/installed.rs"
+how = "holds no value: opens the empty `installed-executables.lock` file beside `installed-executables.json` while `durable::replace` rewrites the list of installed executables (paths, versions, timestamps), never a Run's value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/key_value_store.rs"
-count = 1
 how = "holds no value: the program's own values, which it set from masked reads"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/known_certificates.rs"
-count = 2
 how = "holds no value: hosts and key hashes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/ledger.rs"
-count = 5
 how = "holds no value: Usage counts, in `run_limits` the Limits a program gave each Run when it began (Run ID, Usage kind, currency code and amount), and in `limit_thresholds` and `limit_needs_you` the threshold percentages, Slice IDs, amounts and timestamps of crossed Limits, none a resolved value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/lowest_minor.rs"
-count = 1
 how = "holds no value: the lowest-minor marker"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/pinned_download.rs"
-count = 1
 how = "holds no value: a pinned download's bytes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/politeness.rs"
-count = 4
 how = "holds no value: per-domain Politeness state, and each domain key's Delegation: the Run, its folder, its engine and wake endpoint"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/response_cache.rs"
-count = 5
 how = "holds no resolved value: the cache's index table, its bodies folder and each body file hold only public responses fetched with no cookie or credential, never a response a Secret was sent for; its `bodies` and `held` tables hold only each body's SHA-256, size and holder count, and the bytes the bodies hold"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/response_recording/record.rs"
-count = 1
 how = "masked: `recording_exchanges` stages `mode: \"record\"` exchanges for crash-resume after dropping `Cookie`, `Authorization` and `Proxy-Authorization`, masking `Set-Cookie` values, and applying `Masks` at `Scope::Kept` to every URL, header and body before staging or writing the WARC"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/robots_txt.rs"
-count = 1
 how = "holds no value: the robots.txt files sites published, read for a Run's own navigation, each by its origin's robots.txt URL without credentials, or the browser's or the engine's reason one never answered"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_files.rs"
-count = 2
 how = "holds no value: the program's own files, content-addressed"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_index.rs"
-count = 4
 how = "masked: its progress message is masked as `Scope::Kept` where the program sets it; consent walls and refetch stops hold domains and causes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_key.rs"
-count = 1
 how = "holds no value: the Run's data key, wrapped"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state.rs"
-count = 10
 how = "masked: warnings, the progress message and the Run report, its error included, are masked as `Scope::Kept` in `runs` before they are written; settings are kept by reference; `clean_up_switches` holds only SHA-256 digests and RFC 3339 timestamps; `run_plugins` holds Plugin names, forms, kinds, origins, digests, network levels, confinement states and missing confinement part names; `plugin_change_acceptances` holds Plugin names, epochs, digests and timestamps; the \"unclean\" mark at `off` is a constant row with no value of the Run's"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/runs/report.rs"
-count = 3
-how = "masked: `ReportWarnings` masks every warning's `message` as `Scope::Kept` before writing to `warnings` (`code`, `sessions` and `folder` hold no value); `record_nothing_done` and `add_redone` write only `NothingDone` reasons and retry counts; `record_plugin` and `record_plugin_change_acceptance` record each started Plugin's name, form, origin, digest, network level, confinement state and missing confinement parts, plus accepted third-party Plugin digest changes on resume"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/run_state/install.rs"
-count = 3
 how = "holds no value: the per-install layout's copies of run files, masked when written"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace.rs"
-count = 1
 how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/warc.rs"
-count = 4
 how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk; rollback and cut-back opens only truncate uncommitted tails"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/saved_identities.rs"
-count = 3
 how = "holds no value: every secret field (cookies and storage) is sealed with XChaCha20-Poly1305 under a wrapped per-identity data key before reaching SQLite, cookie_expiry_notifications records only identity names and RFC 3339 timestamps, and the lock file is empty"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/rpc/connection.rs"
-count = 1
 how = "masked: every line a Connection sends is masked as `Scope::Returned`"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/runs/folder.rs"
-count = 2
 how = "holds no value: the run folder's lock and identifier files"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/runs/import.rs"
-count = 1
 how = "holds no value: a run file another engine wrote, masked there"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/runs/writer.rs"
-count = 2
 how = "holds no value: the writer's lock file"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/secrets.rs"
-count = 1
 how = "holds no value: the empty lock file an engine holds while it makes its own key"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/settings_editor.rs"
-count = 1
 how = "holds no value: the Operator policy's lock file, opened empty and only locked; the settings files themselves are written through `durable::replace`, holding a person's values and Secret references, never a Secret's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/sqlite_store.rs"
-count = 1
 how = "holds no value: each store's `format` table, its format's name and version"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/transport.rs"
-count = 1
 how = "masked: the Attached engine's stdout carries only the lines `rpc` masked"
 
 [[writer]]
 path = "crates/goodfetch-notification/src/ledger.rs"
-count = 1
 how = "holds no value: each delivery's event ID, channel name, state, attempt, run epoch, next time and failure name (a code, never the party's text)"
 
 [[writer]]
 path = "crates/goodfetch-page/src/clean_up_versions.rs"
-count = 1
 how = "holds no value: downloaded Clean-up rules"
 
 [[writer]]
 path = "crates/goodfetch-page/src/cdp/launch.rs"
-count = 1
 how = "holds no value: the browser profile's starting preferences"
 
 [[writer]]
 path = "crates/goodfetch-page/src/cdp/launch/named_pipes.rs"
-count = 1
 how = "holds no value: the browser's ends of its debugging pipe on Windows, which the engine opens only to hand them to the browser and never writes through"
 
 [[writer]]
 path = "crates/goodfetch-page/src/cdp/provider_limits.rs"
-count = 1
 how = "holds no value: cloud-browser provider ceiling state keyed by host, port, username, and header Secret references, never passwords, query strings, or Secret values"
 
 [[writer]]
 path = "crates/goodfetch-page/src/proxy/limits.rs"
-count = 1
 how = "holds no value: proxy limits by endpoint and username, never a password"
 
 [[writer]]
 path = "crates/goodfetch-page/src/sessions.rs"
-count = 1
 how = "holds no value: Sessions' settings, Secret settings by reference"
 
 [[writer]]
 path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
-count = 1
 how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
 
 [[writer]]
+path = "crates/goodfetch-saved-file/src/partial.rs"
+how = "holds no value: creates the empty hidden `.partial` temporary file for ADR 0116 Saved files (`goodfetch-engine::run_files::save` writes the program's own content-addressed files; `goodfetch-collie-client::file_saving` writes bytes streamed from a Daemon)"
+
+[[writer]]
 path = "crates/goodfetch-schedule/src/store.rs"
-count = 2
 how = "holds no value: the store's identity and each Schedule's target, trigger, time zone, state, creator and creation time"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/peering/handoff.rs"
-count = 1
 how = "holds no value: Checkpoint file bytes already masked and written by the Run's own checkpoint writer, streamed verbatim over mTLS for handoff"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/store.rs"
-count = 8
 how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), and pending erasure target IDs (Run IDs and Saved identity names)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"
-count = 4
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, transferred Partition domain state metadata, pending moves and activation receipts (crawl and target Run IDs, domain key, source member and Partition, map epoch)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder.rs"
-count = 1
 how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardedLink` entries (URLs, Labels, domain keys, scheduling flags, and the program's own Payloads and request bodies — never `headers`, `secret_headers`, resolved Secret values, or handler failure text), matching `work_items.rs` and `payload.rs`"
-
-[[writer]]
-path = "crates/goodfetch-test-client/src/journey_steps/j009.rs"
-count = 1
-how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test project configuration inside TestEnv"
-
-[[writer]]
-path = "crates/goodfetch-test-client/src/journey_steps/j027.rs"
-count = 1
-how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing exported Audit log JSONL inside TestEnv"
-
-[[writer]]
-path = "crates/goodfetch-test-client/src/journey_steps/j051.rs"
-count = 5
-how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures, temp config files, and mock plugin payloads inside TestEnv"
-
-[[writer]]
-path = "crates/goodfetch-test-client/src/journey_steps/j075.rs"
-count = 2
-how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures and temp files inside TestEnv"

@@ -26,5 +26,5 @@
   _Why:_ a mocked collaborator ties the test to the implementation.
 - **The TypeScript and Python SDKs read their environment from a map an option can replace**, defaulting to the process's own. Tests pass the map instead of patching the environment.
   _Why:_ a patched environment leaks between tests and hides what a call depends on.
-- **A test is never retried.** A flaky test is quarantined the same day, with an issue, and blocks its milestone and every release ([Flaky tests and Live checks](flaky-tests-and-live-checks.md)).
+- **Tests keep zero runner-level or silent retries** (outside the audited `1×` targeted retry of `1..=2` isolated failures in a `t2-suite` sub-block; [Flaky tests and Live checks](flaky-tests-and-live-checks.md)). A flaky test is quarantined the same day, with an issue, and blocks its milestone and every release.
   _Why:_ a retry turns a real race into a green run, and people stop trusting red ones.

@@ -30,7 +30,6 @@ describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () 
       const { logger, warned } = recordingLogger();
       const before = processHandlers();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env, logger });
       const whileOpen = processHandlers();
       const engine = foxhound.engine();
@@ -61,7 +60,6 @@ describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () 
       const env = scriptedEngineEnv(testEnv, "foxhound", "run/foxhound-paid-fetch-limits.json");
       const { logger, warned } = recordingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env, logger, limits: { paidFetches: 3 } });
       const run = await foxhound.start({
         limits: { price: { paidFetches: { amount: "0.75", currency: "USD" } } },
@@ -84,7 +82,6 @@ describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () 
 
       let error: unknown;
       try {
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await Foxhound.connect({ env, logger });
       } catch (thrown) {
         error = thrown;
@@ -121,7 +118,6 @@ describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () 
       );
       const { logger, warned } = recordingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env, logger });
       const engine = foxhound.engine();
       await foxhound.close();
@@ -169,7 +165,6 @@ describe("Foxhound.connect() on an Attached engine", { tags: ["hermetic"] }, () 
       const page = pages.label("page");
       pages.handle(page, () => undefined);
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env, project });
       const refused = await failure(
         foxhound.startCrawl(pages, {

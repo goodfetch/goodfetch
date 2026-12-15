@@ -34,7 +34,7 @@ fn at(level: &str) -> Value {
 /// disk their two run files, the Checkpoint and its copy took it past half
 /// the Quick kill (fix-queue 123).
 ///
-/// Covers: story:3-34, operation:run.resume, setting:run_state.durability
+/// Covers: `story:3-34`, `operation:run.resume`, `setting:run_state.durability`
 #[rstest]
 fn a_crawl_resumed_elsewhere_from_its_checkpoint_redoes_only_the_work_since_and_commits_each_record_once(
     #[values("batch", "full", "fast", "periodic", "off")] level: &str,
@@ -143,7 +143,7 @@ fn a_crawl_resumed_elsewhere_from_its_checkpoint_redoes_only_the_work_since_and_
 
 /// The crawl a pause stopped resumes by its Run ID on the same machine and
 /// finishes, each Record committed once across the pause.
-/// Covers: story:3-35, operation:run.pause, operation:run.resume, setting:run_state.durability
+/// Covers: `story:3-35`, `operation:run.pause`, `operation:run.resume`, `setting:run_state.durability`
 #[rstest]
 fn a_paused_crawl_resumes_by_its_run_id_and_finishes_with_each_record_once(
     #[values("batch", "full", "fast", "periodic", "off")] level: &str,
@@ -198,7 +198,7 @@ fn a_paused_crawl_resumes_by_its_run_id_and_finishes_with_each_record_once(
 /// A crawl its `timeout.run` stopped writes a Checkpoint at that stop, and
 /// its resume, on a fresh clock with no timeout, opens its admission from
 /// the per-domain journal and delivers only the work item left pending.
-/// Covers: story:3-30, story:3-35, operation:run.resume
+/// Covers: `story:3-30`, `story:3-35`, `operation:run.resume`
 #[test]
 fn a_crawl_its_timeout_stopped_checkpoints_then_resumes_only_its_pending_work() {
     let env = TestEnv::new();

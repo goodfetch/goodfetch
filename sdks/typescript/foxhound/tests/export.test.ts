@@ -78,7 +78,6 @@ describe("Dataset Exports on an Attached engine", { tags: ["hermetic"] }, () => 
           await ctx.push(notes, { title: "Café — 日本語", count: 1 });
         });
 
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({ env });
         try {
           const run = await foxhound.startCrawl(crawl, {

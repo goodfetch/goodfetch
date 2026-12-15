@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "a test's own SQL reads, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -159,7 +155,7 @@ fn run_contact_crawl(
 /// `personal_data_notice` Audit log entry; a run with no field marked personal
 /// shows no notice and writes no Audit log entry (ticket 673).
 ///
-/// Covers: story:4-78, operation:crawl.start, operation:crawl_request.push
+/// Covers: `story:4-78`, `operation:crawl.start`, `operation:crawl_request.push`
 #[test]
 fn a_run_whose_schema_marks_personal_fields_shows_the_notice_once_and_records_one_audit_entry() {
     let (marked_records, marked_warnings, marked_stderr, marked_audit) =
@@ -242,7 +238,7 @@ fn audit_entries_of_kind(env: &TestEnv, kind: &str) -> Vec<Value> {
 /// `"x-goodfetch-personal": true` in its Dataset's JSON Schema; a Dataset with
 /// no marked personal fields lists none (ADR 0016; ticket 694).
 ///
-/// Covers: story:4-120, operation:run.export
+/// Covers: `story:4-120`, `operation:run.export`
 #[test]
 fn an_export_metadata_lists_the_personal_columns_from_the_schema() {
     let env = TestEnv::new();
@@ -415,7 +411,7 @@ fn assert_non_person_surfaces_refused(env: &TestEnv, ada_canary: &str) {
 /// refused with `person_required` on every non-person surface (ADR 0016;
 /// ticket 694).
 ///
-/// Covers: story:4-120, operation:run.erase
+/// Covers: `story:4-120`, `operation:run.erase`
 #[test]
 fn run_erase_removes_matching_records_checkpoint_and_response_cache_and_writes_audit_entry() {
     let env = TestEnv::new();
@@ -625,7 +621,7 @@ fn assert_label_refuses_dataset_retention(person: &mut Attached, site: &Site) {
 /// `datasets.<name>.retention` on a Label is refused with
 /// `setting_not_applicable` (ADR 0016; ticket 694).
 ///
-/// Covers: story:4-120, operation:run.erase, setting:datasets, error:setting_not_applicable
+/// Covers: `story:4-120`, `operation:run.erase`, `setting:datasets`, `error:setting_not_applicable`
 #[test]
 fn run_erase_handles_key_only_dotted_key_rejected_records_and_bodies_and_label_refuses_retention() {
     let env = TestEnv::new();

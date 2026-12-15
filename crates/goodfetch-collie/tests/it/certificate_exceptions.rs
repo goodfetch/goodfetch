@@ -7,10 +7,6 @@
 //! certificates; its observations, the Run's Provenance and the files the
 //! Run left are the oracles.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests read the files a Run left on their own thread, never an async worker"
 )]
@@ -87,7 +83,7 @@ fn reached(answer: &Value) -> Value {
 /// Run's Provenance records each host the relay terminated with the key it
 /// presented (positive control).
 ///
-/// Covers: story:4-40, story:4-35, error:certificate_invalid, setting:tls.accept_invalid_certs, setting:tls.trusted_cas, operation:page.goto
+/// Covers: `story:4-40`, `story:4-35`, `error:certificate_invalid`, `setting:tls.accept_invalid_certs`, `setting:tls.trusted_cas`, `operation:page.goto`
 #[test]
 fn h03_each_invalid_certificate_is_refused_through_the_relay_and_passes_under_its_exception() {
     let env = TestEnv::new();
@@ -161,7 +157,7 @@ fn h03_each_invalid_certificate_is_refused_through_the_relay_and_passes_under_it
 /// host's refusal for the next call). Positive control: the first
 /// navigation raises its host's failure.
 ///
-/// Covers: error:certificate_invalid, operation:page.goto
+/// Covers: `error:certificate_invalid`, `operation:page.goto`
 #[test]
 fn a_page_left_on_its_error_page_is_not_reloaded_and_the_next_navigation_raises_its_own_host() {
     let env = TestEnv::new();
@@ -205,7 +201,7 @@ fn a_page_left_on_its_error_page_is_not_reloaded_and_the_next_navigation_raises_
 /// the Run, and the site receives nothing of the browser's. Positive
 /// control: the same host passed with the key it was pinned to.
 ///
-/// Covers: story:4-36, error:certificate_changed, format:known-certificates
+/// Covers: `story:4-36`, `error:certificate_changed`, `format:known-certificates`
 #[test]
 fn a_pinned_host_whose_key_changed_stops_the_session_and_receives_nothing() {
     let env = TestEnv::new();
@@ -248,7 +244,7 @@ fn a_pinned_host_whose_key_changed_stops_the_session_and_receives_nothing() {
 /// does list fails with `secret_input_refused` before any request reaches
 /// it.
 ///
-/// Covers: story:4-38, error:secret_input_refused
+/// Covers: `story:4-38`, `error:secret_input_refused`
 #[test]
 fn no_session_cookie_is_sent_to_a_host_reached_through_an_exception() {
     let env = TestEnv::new();
@@ -308,7 +304,7 @@ fn web_socket(url: &str) -> String {
 /// relay, which reads every request on the terminated connection, closes
 /// the handshake before it reaches the host.
 ///
-/// Covers: story:4-38
+/// Covers: `story:4-38`
 #[test]
 fn a_web_socket_handshake_carries_no_session_cookie_to_a_host_reached_through_an_exception() {
     let env = TestEnv::new();
@@ -395,7 +391,7 @@ fn a_web_socket_handshake_carries_no_session_cookie_to_a_host_reached_through_an
 /// client sends no cookie under an exception (ADR 0042). No request
 /// reaches the host over TLS.
 ///
-/// Covers: story:4-38, error:secret_input_refused
+/// Covers: `story:4-38`, `error:secret_input_refused`
 #[test]
 fn the_exception_hosts_own_host_only_cookie_is_withheld_too() {
     let env = TestEnv::new();
@@ -445,7 +441,7 @@ fn the_exception_hosts_own_host_only_cookie_is_withheld_too() {
 /// as the relay and a `browser_fetch` hop already send them. The host's
 /// own cookie, set on its first page, rides the next navigation to it.
 ///
-/// Covers: story:4-39, setting:tls.trusted_cas, operation:page.goto
+/// Covers: `story:4-39`, `setting:tls.trusted_cas`, `operation:page.goto`
 #[test]
 fn a_session_cookie_goes_to_a_host_trusted_only_through_its_authority() {
     let env = TestEnv::new();
@@ -501,7 +497,7 @@ fn a_session_cookie_goes_to_a_host_trusted_only_through_its_authority() {
 /// Chromium's name stands: both are `unknown_issuer`. Nothing reaches the
 /// site.
 ///
-/// Covers: error:certificate_invalid, operation:page.goto
+/// Covers: `error:certificate_invalid`, `operation:page.goto`
 #[test]
 fn a_certificate_chromium_refuses_on_a_tunnelled_host_is_invalid_and_the_site_sees_one_fingerprint()
 {
@@ -623,7 +619,7 @@ fn holding(found: &[(String, Vec<u8>)], spki_sha256: &str) -> Vec<String> {
 /// constrained to it, as the Run's Provenance records, and its host is
 /// terminated under it.
 ///
-/// Covers: story:4-39, setting:tls.trusted_cas, operation:page.goto
+/// Covers: `story:4-39`, `setting:tls.trusted_cas`, `operation:page.goto`
 #[test]
 fn a_domain_listed_in_another_spelling_of_its_name_is_terminated_under_its_authority() {
     let env = TestEnv::new();
@@ -661,7 +657,7 @@ fn a_domain_listed_in_another_spelling_of_its_name_is_terminated_under_its_autho
 /// P-256 private key. Positive control: the search finds the key in a file
 /// that holds it.
 ///
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn no_authority_key_or_certificate_is_written_to_disk() {
     let env = TestEnv::new();
@@ -705,7 +701,7 @@ fn no_authority_key_or_certificate_is_written_to_disk() {
 /// unlisted domain (`other-client-certificate.certificates.test`, negative
 /// control).
 ///
-/// Covers: story:4-34, setting:tls.client_certificates, operation:page.goto
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `operation:page.goto`
 #[test]
 fn the_relay_presents_a_client_certificate_only_for_its_listed_domain() {
     let mutual = "client-certificate.certificates.test";
@@ -754,7 +750,7 @@ fn the_relay_presents_a_client_certificate_only_for_its_listed_domain() {
 /// `tls.accept_invalid_certs` (`secret_input_refused`) or to a host with a
 /// stored pin presenting another key (`certificate_changed`).
 ///
-/// Covers: story:4-34, setting:tls.client_certificates, error:secret_input_refused, error:certificate_changed, operation:page.goto
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `error:secret_input_refused`, `error:certificate_changed`, `operation:page.goto`
 #[test]
 fn the_relay_withholds_a_client_certificate_under_an_exception_or_stored_pin() {
     let mutual = "client-certificate.certificates.test";

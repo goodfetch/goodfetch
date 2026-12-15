@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the tests read and write the skills folders themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -56,7 +52,7 @@ fn contents(tree: BTreeMap<String, (Vec<u8>, SystemTime)>) -> BTreeMap<String, V
 /// embeds, each in a folder of its name, and the output names each with
 /// its folder and digest.
 ///
-/// Covers: story:11-237, command:skill.install
+/// Covers: `story:11-237`, `command:skill.install`
 #[rstest::rstest]
 #[case::claude_code_project("claude-code", "--project", "claude_code", ".claude/skills")]
 #[case::claude_code_user("claude-code", "--user", "claude_code", "user/.claude/skills")]
@@ -135,7 +131,7 @@ fn skill_install_writes_the_hosts_skills_folder(
 /// same and writes nothing. With no flags, it installs for `agents` at
 /// project scope.
 ///
-/// Covers: story:11-237, command:skill.install
+/// Covers: `story:11-237`, `command:skill.install`
 #[test]
 fn skill_install_twice_writes_nothing_the_second_time() {
     let env = TestEnv::new();
@@ -163,7 +159,7 @@ fn skill_install_twice_writes_nothing_the_second_time() {
 /// person's: the run is refused with `skill_install_refused`, exit `4`, and
 /// writes no skill, that folder's or any other.
 ///
-/// Covers: story:11-237, command:skill.install, error:skill_install_refused, exit:refused
+/// Covers: `story:11-237`, `command:skill.install`, `error:skill_install_refused`, `exit:refused`
 #[test]
 fn skill_install_refuses_a_skill_folder_it_did_not_install() {
     let env = TestEnv::new();

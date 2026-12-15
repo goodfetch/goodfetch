@@ -90,7 +90,7 @@ fn governed(engine: Engine, env: &TestEnv, proc: &Path) -> Engine {
 /// with the governor's readings; one that does not never sees it, so its
 /// Runs' axis changes come first.
 ///
-/// Covers: operation:events.subscribe, event:engine.system_info
+/// Covers: `operation:events.subscribe`, `event:engine.system_info`
 #[test]
 fn a_subscription_that_asks_takes_the_governors_samples_and_no_other_does() {
     let env = TestEnv::new();
@@ -183,7 +183,7 @@ async fn allowances(client: &mut Client, count: usize) -> Vec<(Value, Value)> {
 /// admission went on may still show the value before it, so each is seen
 /// by the second sample after its reply.
 ///
-/// Covers: setting:governor.memory_allowance, operation:config.user_write, operation:run.start
+/// Covers: `setting:governor.memory_allowance`, `operation:config.user_write`, `operation:run.start`
 #[test]
 fn the_governor_sees_the_engines_own_write_at_once_and_a_hand_edit_at_the_next_run() {
     const SAMPLED: &str = "governor.sample_interval = 250\n";
@@ -282,7 +282,7 @@ fn governor_series(registry: &prometheus::Registry) -> BTreeSet<String> {
 /// target in use, and what its browsers use, none here: under memory
 /// pressure, each target halved and the source is memory.
 ///
-/// Covers: story:3-53
+/// Covers: `story:3-53`
 #[test]
 fn each_sample_records_the_targets_the_pressure_source_and_the_saturation() {
     let registry = prometheus::Registry::new();
@@ -333,7 +333,7 @@ fn each_sample_records_the_targets_the_pressure_source_and_the_saturation() {
 /// `governor.last_resort_after` is live but not ready, as `/readyz` checks
 /// it.
 ///
-/// Covers: story:3-102, operation:daemon.health
+/// Covers: `story:3-102`, `operation:daemon.health`
 #[test]
 fn a_daemon_at_its_governors_last_resort_is_live_and_not_ready() {
     let env = TestEnv::new();
@@ -376,7 +376,7 @@ fn a_daemon_at_its_governors_last_resort_is_live_and_not_ready() {
 /// Run has a browser; the governor then measures again before it stops
 /// another, so once memory is freed the other Run goes on and finishes.
 ///
-/// Covers: story:3-59, setting:governor.last_resort_after, operation:run.resume
+/// Covers: `story:3-59`, `setting:governor.last_resort_after`, `operation:run.resume`
 #[test]
 fn the_last_resort_stops_one_run_resumably_and_measures_again_before_another() {
     let env = TestEnv::new();

@@ -8,10 +8,6 @@
 //! ground's connection record names, and its DNS queries leave from it
 //! through the engine's resolver, which the DNS fixture's record names; an
 //! interface name binds the socket to its device where the OS allows.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -92,7 +88,7 @@ fn sources_of(observations: &Value, path: &str) -> Vec<IpAddr> {
 /// A Session holding `127.0.0.3` reaches the site from it, and asks the
 /// name server for the site's name from it.
 ///
-/// Covers: story:4-108, row:SA-25
+/// Covers: `story:4-108`, `row:SA-25`
 #[rstest]
 fn a_sessions_hop_and_its_dns_queries_leave_from_its_local_address(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -140,7 +136,7 @@ fn a_sessions_hop_and_its_dns_queries_leave_from_its_local_address(
 /// IPv4 with `address_family_unavailable`, and opens no connection from
 /// an address the OS chose.
 ///
-/// Covers: story:4-46, story:4-108, error:address_family_unavailable
+/// Covers: `story:4-46`, `story:4-108`, `error:address_family_unavailable`
 #[rstest]
 fn a_name_answering_only_the_family_a_session_lacks_fails_with_the_family_held(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -197,7 +193,7 @@ fn a_name_answering_only_the_family_a_session_lacks_fails_with_the_family_held(
 /// address as it fails a name answering only IPv4, rather than opening a
 /// connection from an address the OS chose.
 ///
-/// Covers: story:4-108, error:address_family_unavailable
+/// Covers: `story:4-108`, `error:address_family_unavailable`
 #[rstest]
 fn an_address_of_the_family_a_session_lacks_fails_with_the_family_held(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -255,7 +251,7 @@ fn other_interface() -> String {
 /// and the same address bound to another device cannot reach loopback at
 /// all, which only the device binding explains.
 ///
-/// Covers: story:4-108, row:SA-25
+/// Covers: `story:4-108`, `row:SA-25`
 #[cfg(target_os = "linux")]
 #[rstest]
 fn an_interface_binds_its_device(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {
@@ -310,7 +306,7 @@ fn an_interface_binds_its_device(#[values(Stack::Reqwest, Stack::Wreq)] stack: S
 /// (`IP_BOUND_IF`): `lo0`'s address bound to `lo0` reaches the site from that
 /// address, and a missing interface fails before connecting.
 ///
-/// Covers: story:4-108, row:SA-25
+/// Covers: `story:4-108`, `row:SA-25`
 #[cfg(target_os = "macos")]
 #[rstest]
 fn an_interface_binds_its_device_on_macos(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {
@@ -364,7 +360,7 @@ fn an_interface_binds_its_device_on_macos(#[values(Stack::Reqwest, Stack::Wreq)]
 /// An interface name binds the socket by its local address on Windows
 /// (strong host model, ADR 0044), reaching the site from that address.
 ///
-/// Covers: story:4-108, row:SA-25
+/// Covers: `story:4-108`, `row:SA-25`
 #[cfg(windows)]
 #[rstest]
 fn an_interface_binds_its_address_on_windows(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {

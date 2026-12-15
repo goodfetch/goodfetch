@@ -29,7 +29,6 @@ describe(
       { tags: ["adapter:ai-sdk", "story:11-241", "story:11-245", "story:11-246"] },
       async ({ env, provingGround }) => {
         const productUrl = await taskStartUrl(provingGround, "catalog/2");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env });
         const tools = collieTools(collie, { profile: "browser" });
 
@@ -123,7 +122,6 @@ describe(
       { tags: ["adapter:ai-sdk", "story:11-241", "story:11-246"] },
       async ({ env, provingGround }) => {
         const startUrl = await taskStartUrl(provingGround, "statuses/1");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env });
         const tools = collieTools(collie, { profile: "browser" });
 

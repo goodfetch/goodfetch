@@ -16,7 +16,6 @@ use crate::files::{FileDestination, FileProbe, PutOutcome, probe_from_keys};
 
 /// Errors returned by [`FtpDestination`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum FtpSinkError {
     /// Invalid FTP destination URL.
     #[error("invalid FTP Sink configuration: {0}")]

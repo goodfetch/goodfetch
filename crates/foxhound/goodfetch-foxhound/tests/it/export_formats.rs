@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray as _;
@@ -468,14 +464,14 @@ fn typed_columns(columns: &[&str]) -> Vec<Value> {
 }
 
 /// CO-27's acceptance test: each of the twelve formats, plain, gzip and
-/// zstd, opens in a reference reader (serde_json, a CSV reader, the
+/// zstd, opens in a reference reader (`serde_json`, a CSV reader, the
 /// workbook's ZIP and XML, an HTML parser, a Markdown parser, quick-xml for
 /// XML and the feeds, arrow-rs for Parquet and Arrow IPC, apache-avro) and
 /// gives the Records back, the Unicode record's every field among them in
 /// the text formats; a compressed Export is the plain one's bytes, as gzip
 /// and zstd give them back.
 ///
-/// Covers: story:6-276, story:6-277, operation:run.export, operation:export.save_as, format:export
+/// Covers: `story:6-276`, `story:6-277`, `operation:run.export`, `operation:export.save_as`, `format:export`
 #[test]
 fn every_format_plain_gzip_and_zstd_opens_in_a_reference_reader_and_gives_the_records_back() {
     let env = TestEnv::new();
@@ -625,7 +621,7 @@ fn wall_in(format: &str, bytes: Vec<u8>) -> Value {
 /// take only the Records read past a Wall, and with `false` only the
 /// others.
 ///
-/// Covers: story:6-274, operation:run.records, operation:run.export
+/// Covers: `story:6-274`, `operation:run.records`, `operation:run.export`
 #[test]
 fn a_record_read_past_a_wall_carries_its_marker_in_every_format_and_filters() {
     let env = TestEnv::new();
@@ -676,7 +672,7 @@ fn a_record_read_past_a_wall_carries_its_marker_in_every_format_and_filters() {
 /// 8, a root that is no XML name and an empty feed field fail with
 /// `setting_invalid` naming the key.
 ///
-/// Covers: story:6-279, operation:run.export, setting:export.json.indent, setting:export.xml.root, setting:export.xml.record, setting:export.parquet.compression, setting:export.feed.title, setting:export.feed.link, setting:export.feed.published, setting:export.feed.summary, error:setting_invalid
+/// Covers: `story:6-279`, `operation:run.export`, `setting:export.json.indent`, `setting:export.xml.root`, `setting:export.xml.record`, `setting:export.parquet.compression`, `setting:export.feed.title`, `setting:export.feed.link`, `setting:export.feed.published`, `setting:export.feed.summary`, `error:setting_invalid`
 #[test]
 fn the_export_settings_shape_json_xml_parquet_and_the_feeds() {
     let env = TestEnv::new();

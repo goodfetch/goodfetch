@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -42,7 +38,7 @@ fn journal_mode(file: &Path) -> String {
         .unwrap()
 }
 
-/// Covers: story:3-25, story:3-28, operation:run.start, operation:run.finish
+/// Covers: `story:3-25`, `story:3-28`, `operation:run.start`, `operation:run.finish`
 #[test]
 fn a_run_on_collies_executable_keeps_its_own_wal_file_in_the_goodfetch_homes_per_major_folder() {
     let env = TestEnv::new();
@@ -86,7 +82,7 @@ fn a_run_on_collies_executable_keeps_its_own_wal_file_in_the_goodfetch_homes_per
 /// (ADR 0059). Windows' Known Folders ignore the environment, so the case
 /// runs where the environment moves the data folder.
 ///
-/// Covers: story:3-28
+/// Covers: `story:3-28`
 #[cfg(unix)]
 #[test]
 fn without_goodfetch_home_a_run_goes_to_the_oss_usual_data_folder() {
@@ -118,7 +114,7 @@ fn without_goodfetch_home_a_run_goes_to_the_oss_usual_data_folder() {
 /// the Connection, the one scope that sets it (ADR 0083), as every duration
 /// the engine waits on is a setting (ADR 0059).
 ///
-/// Covers: story:3-52, setting:timeout.run, operation:events.subscribe, event:run.axes_changed
+/// Covers: `story:3-52`, `setting:timeout.run`, `operation:events.subscribe`, `event:run.axes_changed`
 #[test]
 fn a_run_past_a_short_run_timeout_stops_with_the_stop_reason_timeout() {
     let env = TestEnv::new();
@@ -195,7 +191,7 @@ fn settled(mut progress: Value) -> Value {
 /// The program's own status line on Collie's executable (RT-15): carried
 /// on `run.progress`, in the Run's state and in its Run index row.
 ///
-/// Covers: story:3-129, operation:run.set_progress_message, event:run.progress
+/// Covers: `story:3-129`, `operation:run.set_progress_message`, `event:run.progress`
 #[test]
 fn a_progress_message_on_collies_executable_is_carried_on_progress_and_kept() {
     let env = TestEnv::new();
@@ -280,7 +276,7 @@ fn a_progress_message_on_collies_executable_is_carried_on_progress_and_kept() {
 /// `politeness.sharing`, which also governs its proxies' limits (ADR 0088),
 /// marked in its result when not `shared`.
 ///
-/// Covers: story:3-85, setting:politeness.sharing, format:politeness-file
+/// Covers: `story:3-85`, `setting:politeness.sharing`, `format:politeness-file`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -325,7 +321,7 @@ fn a_collie_run_leaves_the_politeness_files_domain_limits_untouched() {
     );
 }
 
-/// Covers: story:12-13
+/// Covers: `story:12-13`
 #[test]
 fn run_list_keeps_missing_and_erased_rows() {
     let env = TestEnv::new();
@@ -366,7 +362,7 @@ fn run_list_keeps_missing_and_erased_rows() {
     assert!(rows.contains(&("erased", "erased")), "{listed}");
 }
 
-/// Covers: story:6-20, story:6-22
+/// Covers: `story:6-20`, `story:6-22`
 #[test]
 fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     use goodfetch_protocol::download::DownloadId;
@@ -428,7 +424,7 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     assert!(!after_discard_path.exists());
 }
 
-/// Covers: story:3-38
+/// Covers: `story:3-38`
 #[test]
 fn run_resume_refuses_newer_checkpoint_format_and_older_major_names_upgrade_files() {
     use goodfetch_protocol::catalog::ProtocolVersion;
@@ -493,7 +489,7 @@ fn run_resume_refuses_newer_checkpoint_format_and_older_major_names_upgrade_file
     );
 }
 
-/// Covers: story:3-131
+/// Covers: `story:3-131`
 #[test]
 fn run_abort_and_migrate_emit_lifecycle_and_checkpoint_events() {
     let env = TestEnv::new();

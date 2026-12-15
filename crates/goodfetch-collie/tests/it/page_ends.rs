@@ -17,10 +17,6 @@
 //! body read is in flight once the engine's `$/log` at `debug` says it
 //! waits for its response to end.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test lists and signals its own browser's processes on its own thread, never an async worker"
 )]
@@ -186,7 +182,7 @@ pub(crate) fn crashes_counted(exchange: &mut Exchange, run_id: &str) -> Vec<Valu
         .collect()
 }
 
-/// Covers: story:5-27, event:page.crash
+/// Covers: `story:5-27`, `event:page.crash`
 #[test]
 fn a_renderer_killed_mid_call_raises_page_crashed_emits_crash_and_refuses_later_calls() {
     let env = TestEnv::new();
@@ -217,7 +213,7 @@ fn a_renderer_killed_mid_call_raises_page_crashed_emits_crash_and_refuses_later_
 /// a body that finished before the crash, rather than answering only once
 /// the Run ends; a body `page.wait_for_request_finished` kept still reads
 /// from the Run's folder (ADR 0085).
-/// Covers: story:5-27, operation:response.body, operation:page.wait_for_request_finished, error:page_crashed
+/// Covers: `story:5-27`, `operation:response.body`, `operation:page.wait_for_request_finished`, `error:page_crashed`
 #[test]
 fn a_renderer_killed_under_a_body_read_raises_page_crashed_for_it_and_for_later_reads() {
     let env = TestEnv::new();
@@ -292,7 +288,7 @@ fn a_renderer_killed_under_a_body_read_raises_page_crashed_for_it_and_for_later_
 /// shedding ladder and its note on #731): its Session stays `Crashed`, its
 /// pages and its new pages refused with how the browser exited.
 ///
-/// Covers: story:5-28, story:5-27, story:3-59, event:page.crash, operation:session.pages
+/// Covers: `story:5-28`, `story:5-27`, `story:3-59`, `event:page.crash`, `operation:session.pages`
 #[test]
 fn a_browser_killed_by_a_signal_raises_page_crashed_with_its_exit_and_its_session_stays_crashed() {
     let env = TestEnv::new();
@@ -346,7 +342,7 @@ const LEDGER_HELD: Duration = Duration::from_secs(2);
 /// cannot give yet, no page's `crash` goes out, so a call on the page's
 /// `crash` never finds the count still under way (ADR 0040).
 ///
-/// Covers: story:5-28, event:page.crash, operation:run.usage
+/// Covers: `story:5-28`, `event:page.crash`, `operation:run.usage`
 #[test]
 fn a_browsers_crash_counts_in_usage_before_any_of_its_pages_crash_goes_out() {
     let env = TestEnv::new();
@@ -387,7 +383,7 @@ fn a_browsers_crash_counts_in_usage_before_any_of_its_pages_crash_goes_out() {
 /// seated there that held no page crashes with it, and the Run's next
 /// Session opens in a new browser, its page loading (S9, ADR 0040).
 ///
-/// Covers: story:5-28, operation:run.new_session, operation:session.new_page
+/// Covers: `story:5-28`, `operation:run.new_session`, `operation:session.new_page`
 #[test]
 fn a_browser_killed_by_a_signal_leaves_its_runs_pool_and_the_next_session_opens_in_a_new_one() {
     let env = TestEnv::new();
@@ -429,7 +425,7 @@ fn a_browser_killed_by_a_signal_leaves_its_runs_pool_and_the_next_session_opens_
 /// A browser a person quits exits with status 0, as on `SIGTERM`: calls in
 /// flight raise `call_cancelled` naming the browser, and the Session ends.
 ///
-/// Covers: story:5-28
+/// Covers: `story:5-28`
 #[test]
 fn a_browser_quit_raises_call_cancelled_naming_the_browser_and_ends_its_session() {
     if skipped_without_gui_session(
@@ -467,7 +463,7 @@ fn a_browser_quit_raises_call_cancelled_naming_the_browser_and_ends_its_session(
 /// naming the program and the Session; the page emits `close`, and a later
 /// call raises `closed`.
 ///
-/// Covers: story:5-27, event:page.close
+/// Covers: `story:5-27`, `event:page.close`
 #[test]
 fn closing_a_session_under_a_call_raises_call_cancelled_naming_the_program() {
     let env = TestEnv::new();
@@ -501,7 +497,7 @@ fn closing_a_session_under_a_call_raises_call_cancelled_naming_the_program() {
 /// call in flight raises `call_cancelled` naming the program and the page,
 /// once the page let itself close (spec #594's P8 and P29).
 ///
-/// Covers: story:5-27, operation:page.close, event:page.close
+/// Covers: `story:5-27`, `operation:page.close`, `event:page.close`
 #[test]
 fn a_page_closed_running_its_before_unload_handlers_cancels_its_call_naming_the_program() {
     let env = TestEnv::new();
@@ -535,7 +531,7 @@ fn a_page_closed_running_its_before_unload_handlers_cancels_its_call_naming_the_
 /// the call raises `call_cancelled` naming the program and the Run (ADR
 /// 0113), never a retryable `page_crashed`, and the stop answers.
 ///
-/// Covers: story:5-27, story:11-48, operation:run.stop
+/// Covers: `story:5-27`, `story:11-48`, `operation:run.stop`
 #[test]
 fn stopping_a_run_under_a_call_raises_call_cancelled_naming_the_program_and_the_run() {
     let env = TestEnv::new();
@@ -565,7 +561,7 @@ fn stopping_a_run_under_a_call_raises_call_cancelled_naming_the_program_and_the_
 /// Client: the call raises `call_cancelled` naming the Client and the Run
 /// (ADR 0113), and the abort answers.
 ///
-/// Covers: story:11-48, operation:run.abort
+/// Covers: `story:11-48`, `operation:run.abort`
 #[test]
 fn aborting_a_run_under_a_call_raises_call_cancelled_naming_the_client_and_the_run() {
     let env = TestEnv::new();
@@ -596,7 +592,7 @@ fn aborting_a_run_under_a_call_raises_call_cancelled_naming_the_client_and_the_r
 /// the OS user of an engine without accounts, and the Run (ADRs 0031 and
 /// 0113).
 ///
-/// Covers: story:11-48, operation:run.abort
+/// Covers: `story:11-48`, `operation:run.abort`
 #[test]
 fn a_persons_abort_under_a_call_raises_call_cancelled_naming_the_person_and_the_run() {
     let env = TestEnv::new();

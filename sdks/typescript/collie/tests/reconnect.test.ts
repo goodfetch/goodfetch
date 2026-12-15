@@ -30,7 +30,6 @@ describe("a Connection to a remote Daemon whose link drops", { tags: ["hermetic"
         GOODFETCH_URL: `ws://${daemon.address}`,
         GOODFETCH_TOKEN: TOKEN,
       };
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start();
       const session = await run.newSession();
@@ -74,7 +73,6 @@ describe("a Connection to a remote Daemon whose link drops", { tags: ["hermetic"
         GOODFETCH_URL: `ws://${daemon.address}`,
         GOODFETCH_TOKEN: TOKEN,
       };
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start();
 

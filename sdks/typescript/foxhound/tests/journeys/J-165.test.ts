@@ -165,7 +165,6 @@ test(
         async () => {
           const home = run.env.GOODFETCH_HOME;
           if (home === undefined) throw new Error("GOODFETCH_HOME must be set");
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           foxhound = await Foxhound.connect({ env: run.env });
           liveRun = await foxhound.startCrawl(crawl, {
             runId: LIVE_RUN_ID,

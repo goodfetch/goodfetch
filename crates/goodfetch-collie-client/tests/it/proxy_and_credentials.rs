@@ -3,10 +3,6 @@
 //! conformance case played against the Scripted engine as a Daemon.
 //! TypeScript's `proxy-and-credentials.test.ts` and Python's
 //! `test_proxy_and_credentials.py` are its twins.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::settings::{Settings, proxy, session};
 use goodfetch_collie_client::transport::{Endpoint, Network};
@@ -116,7 +112,7 @@ async fn play(endpoint: DaemonEndpoint) -> Outcomes {
 /// `proxy.server` or `session.http_credentials` fail `setting_locked`, and no
 /// password canary leaks into errors or Debug representations.
 ///
-/// Covers: story:11-103, setting:proxy.server, setting:proxy.bypass, setting:proxy.username, setting:proxy.password, setting:session.http_credentials, error:setting_locked, error:setting_invalid
+/// Covers: `story:11-103`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.username`, `setting:proxy.password`, `setting:session.http_credentials`, `error:setting_locked`, `error:setting_invalid`
 #[test]
 fn session_proxy_and_http_credentials() {
     let _case = ClientCaseRun::start(

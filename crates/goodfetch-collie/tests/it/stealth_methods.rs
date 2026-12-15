@@ -4,10 +4,6 @@
 //! and browser process sharing across methods (ADR 0035, 0075; spec #599,
 //! #913).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "reads Run trace and Audit export files once the engine stopped"
 )]
@@ -120,7 +116,7 @@ fn assert_runtime_refused(env: &TestEnv, cache: &Path, proving_ground: &ProvingG
 /// emitting `stealth_runtime_allowed` and recording `runtime_allowed: true`
 /// in Provenance and the Audit log (spec #599 Q2, #913).
 ///
-/// Covers: setting:stealth.allow_runtime
+/// Covers: `setting:stealth.allow_runtime`
 #[test]
 fn stealth_allow_runtime_gates_console_and_records_warning_and_audit() {
     let env = TestEnv::new();
@@ -272,7 +268,7 @@ fn assert_methods_reported(env: &TestEnv, finished: &Value) {
 ///   `fingerprint_method_chosen` Audit entry, and
 /// - all three methods share a single Chromium browser process (ADR 0035, #913).
 ///
-/// Covers: story:8-12, story:8-14, story:8-94, story:8-107
+/// Covers: `story:8-12`, `story:8-14`, `story:8-94`, `story:8-107`
 #[test]
 fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
     let env = TestEnv::new();
@@ -351,7 +347,7 @@ fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
 /// site and raises `challenge_unsolved` again (ADRs 0035, 0046, 0092; #871,
 /// #1058).
 ///
-/// Covers: story:8-65
+/// Covers: `story:8-65`
 #[test]
 fn blocked_page_never_enters_response_cache_and_replay_reaches_site() {
     let env = TestEnv::new();

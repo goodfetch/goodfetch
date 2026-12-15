@@ -3,10 +3,6 @@
 //! forwarding, Live view single-use token redirect and peer relay, headroom
 //! reporting, and `_meta` Trace context propagation (ADRs 0055, 0056, 0132,
 //! 0140 and 0149, issue 244).
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -303,7 +299,7 @@ async fn lead_with_index(clock: crate::clock::Clock) -> (Lead, RunIndex, Arc<Tas
 /// and when the Run moves, the former owner answers `run_moved` so the
 /// receiving Group member refreshes its cache and retries once.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: `story:3-109`, `story:3-110`
 fn sample_progress_call(run_id: &RunId, traceparent: &str) -> ForwardedCall {
     let raw_params = json!({
         "run_id": run_id.as_str(),
@@ -683,7 +679,7 @@ async fn assert_events_redirect_and_forward(
 /// Live view token verified in the owner's memory) and forward/relay over the
 /// peer link when `advertise_url` is unset.
 ///
-/// Covers: story:3-109, story:3-110, setting:daemon.advertise_url
+/// Covers: `story:3-109`, `story:3-110`, `setting:daemon.advertise_url`
 #[test]
 fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
     goodfetch_test_support::runtime().block_on(async {
@@ -789,7 +785,7 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
 /// A Run recorded in Lead's Run index with `RunOwner::Daemon(_)` resolves to
 /// Lead's own route on `lookup_run_owner`.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn lead_lookup_routes_lead_owned_daemon_run() {
     goodfetch_test_support::runtime().block_on(async {
@@ -823,7 +819,7 @@ fn lead_lookup_routes_lead_owned_daemon_run() {
 /// Once Lead marks a `RunOwner::Daemon(_)` Run as moved, `lookup_run_owner`
 /// stops routing it to Lead.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
     goodfetch_test_support::runtime().block_on(async {
@@ -859,7 +855,7 @@ fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
 /// engine-generated `result.run_id` and caches its route so an immediate
 /// follow-up call forwards to the placed owner before any Run index report.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn placed_run_start_caches_engine_generated_run_id_route() {
     goodfetch_test_support::runtime().block_on(async {
@@ -928,7 +924,7 @@ fn placed_run_start_caches_engine_generated_run_id_route() {
 /// Forwarding a placed `run.start` that answers with a JSON-RPC `error` does
 /// not cache a route for the requested Run ID.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn placed_run_start_error_reply_does_not_cache_route() {
     goodfetch_test_support::runtime().block_on(async {
@@ -998,7 +994,7 @@ fn placed_run_start_error_reply_does_not_cache_route() {
 /// source keys in `MemberCapabilities.session_sources` (deduplicated against
 /// `session.source`).
 ///
-/// Covers: story:6-252, story:6-254
+/// Covers: `story:6-252`, `story:6-254`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -1090,7 +1086,7 @@ domains = ["example.com"]
 /// emits `group_member_unreachable` with member-scoped prose rather than
 /// `group_lead_unreachable`.
 ///
-/// Covers: error:group_member_unreachable
+/// Covers: `error:group_member_unreachable`
 #[test]
 fn unreachable_group_member_dials_emit_group_member_unreachable() {
     goodfetch_test_support::runtime().block_on(async {

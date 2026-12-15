@@ -274,7 +274,6 @@ struct Entry {
 /// Why the cache could not be read or written: logged, never a fetch's
 /// failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ResponseCacheError {
     /// SQLite failed; a write committed nothing.
     #[error("the Response cache's index at `{path}`: {message}")]

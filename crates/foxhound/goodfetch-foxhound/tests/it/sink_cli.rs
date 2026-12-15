@@ -342,7 +342,7 @@ impl Drop for LocalWebhookStub {
 /// (`s3`) and a `webhook` Sink, changing nothing outside what they name
 /// (ADR 0026; ticket #1515).
 ///
-/// Covers: story:6-283, story:6-292, command:sink.list, command:sink.probe, command:sink.deliver.redeliver, command:sink.deliver.recover, command:sink.deliver.replay, command:sink.deliver.backfill
+/// Covers: `story:6-283`, `story:6-292`, `command:sink.list`, `command:sink.probe`, `command:sink.deliver.redeliver`, `command:sink.deliver.recover`, `command:sink.deliver.replay`, `command:sink.deliver.backfill`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end CLI test exercising crawl, sink probe, sink list, and all four sink deliver forms"
@@ -807,7 +807,7 @@ impl Drop for LocalOAuthIdp {
 /// stores no literal token; without a terminal (pipe, script, or `--json`)
 /// it fails `person_required` with exit `4` (ADR 0026; ticket #1515).
 ///
-/// Covers: command:auth, exit:refused
+/// Covers: `command:auth`, `exit:refused`
 #[test]
 fn auth_cli_completes_loopback_flow_at_terminal_and_refuses_non_person_calls() {
     const ACCESS_CANARY: &str = "gf-test-oauth-access-canary-1515";
@@ -919,7 +919,7 @@ fn auth_cli_completes_loopback_flow_at_terminal_and_refuses_non_person_calls() {
 /// from every Foxhound SDK generated surface, every MCP profile / Code mode
 /// declaration, and every agent skill (ADR 0016; ticket #1515).
 ///
-/// Covers: story:4-120, command:run.erase
+/// Covers: `story:4-120`, `command:run.erase`
 #[test]
 fn run_erase_is_absent_from_all_generated_surfaces() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))

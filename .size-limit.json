@@ -280,9 +280,9 @@
   },
   {
     "name": "website-route-js",
-    "path": "target/docs-site/budget/worst-route.js",
+    "path": "target/docs-site/budget/worst-route/*.js",
     "disablePlugins": ["@size-limit/esbuild"],
-    "limit": "82 KiB"
+    "limit": "83.9 kB"
   },
   {
     "name": "website-css",

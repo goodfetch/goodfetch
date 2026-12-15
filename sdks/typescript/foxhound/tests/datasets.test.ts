@@ -74,7 +74,6 @@ describe("a handler's push on an Attached engine", { tags: ["browser"] }, () => 
         escapedAttempts += 1;
         await context.push(products, { id: "P-4", name: "Kettle lid", price: "1.5" });
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(shop, {
@@ -146,7 +145,6 @@ describe("a handler's push on an Attached engine", { tags: ["browser"] }, () => 
           ])
           .catch(() => undefined);
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
       const run = await foxhound.startCrawl(shop, {
         seeds: [seed(start, listing)],

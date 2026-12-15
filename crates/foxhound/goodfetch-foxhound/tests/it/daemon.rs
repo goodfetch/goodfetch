@@ -8,10 +8,6 @@
 //! Foxhound started shares its Runs with both; and a Foxhound program a
 //! busy Collie Daemon refuses links its own engine at `auto` and fails at
 //! `daemon`. Collie's executable comes from the test tool manifest.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -87,7 +83,7 @@ impl Busy {
     }
 }
 
-/// Covers: story:3-5, story:3-137, story:3-138
+/// Covers: `story:3-5`, `story:3-137`, `story:3-138`
 #[test]
 fn a_foxhound_client_meeting_an_idle_collie_daemon_gets_a_foxhound_daemon() {
     let env = TestEnv::new();
@@ -110,7 +106,7 @@ fn a_foxhound_client_meeting_an_idle_collie_daemon_gets_a_foxhound_daemon() {
 /// `not_in_product`, which exits `11`, as a refused protocol version does,
 /// since the same `daemon restart` ends both (ticket #1183).
 ///
-/// Covers: story:3-5, story:3-137, story:3-138, error:not_in_product, command:daemon.restart
+/// Covers: `story:3-5`, `story:3-137`, `story:3-138`, `error:not_in_product`, `command:daemon.restart`
 #[test]
 fn a_foxhound_installed_but_never_run_becomes_the_pick_when_the_fixs_daemon_restart_runs() {
     let env = TestEnv::new();
@@ -135,7 +131,7 @@ fn a_foxhound_installed_but_never_run_becomes_the_pick_when_the_fixs_daemon_rest
     });
 }
 
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[test]
 fn clients_of_the_two_products_alternating_restart_the_daemon_at_most_once() {
     let env = TestEnv::new();
@@ -170,7 +166,7 @@ fn listed_on_the_daemon(executable: &Path, env: &TestEnv) -> Vec<Value> {
 /// nothing in it changed for Foxhound, and the Run it starts there is in
 /// the one Run index both Products' executables list (ADR 0098).
 ///
-/// Covers: story:11-289
+/// Covers: `story:11-289`
 #[test]
 fn a_collie_program_runs_on_the_daemon_foxhound_started_and_both_products_list_its_run() {
     let env = TestEnv::new();
@@ -212,7 +208,7 @@ fn a_collie_program_runs_on_the_daemon_foxhound_started_and_both_products_list_i
 /// too, since a Foxhound of the major counts as installed and its own
 /// executable would still not be the pick (ADR 0098).
 ///
-/// Covers: story:3-5
+/// Covers: `story:3-5`
 #[test]
 fn a_refused_collie_client_is_told_to_install_foxhound_while_a_foxhound_is_the_pick() {
     let env = TestEnv::new();
@@ -256,7 +252,7 @@ fn a_refused_collie_client_is_told_to_install_foxhound_while_a_foxhound_is_the_p
 /// naming this executable's `daemon restart` by its path, read from the
 /// Scripted engine playing a busy Collie Daemon (ticket #1183, ADR 0098).
 ///
-/// Covers: story:11-213, command:run.start, error:not_in_product
+/// Covers: `story:11-213`, `command:run.start`, `error:not_in_product`
 #[test]
 fn under_daemon_a_daemon_of_another_product_fails_with_exit_11_and_its_daemon_restart() {
     let env = TestEnv::new();
@@ -309,7 +305,7 @@ const FOXHOUND_RESTART: &str = "Install Foxhound's executable at 0.0.0 (`cargo i
 /// says why in `fallback`, one warning reaches `goodfetch::client`, and
 /// the Collie Daemon serves on (ADR 0098).
 ///
-/// Covers: story:11-1006, error:not_in_product
+/// Covers: `story:11-1006`, `error:not_in_product`
 #[test]
 fn a_foxhound_program_on_auto_links_its_own_engine_past_a_busy_collie_daemon() {
     let env = TestEnv::new();
@@ -356,7 +352,7 @@ fn a_foxhound_program_on_auto_links_its_own_engine_past_a_busy_collie_daemon() {
 /// install of Foxhound's executable and its `daemon restart`; nothing is
 /// warned (ADR 0098).
 ///
-/// Covers: story:11-1006, error:not_in_product
+/// Covers: `story:11-1006`, `error:not_in_product`
 #[test]
 fn a_foxhound_program_on_daemon_fails_past_a_busy_collie_daemon_with_its_daemon_restart() {
     let env = TestEnv::new();
@@ -389,7 +385,7 @@ fn a_foxhound_program_on_daemon_fails_past_a_busy_collie_daemon_with_its_daemon_
 /// peer link with `not_in_product`, naming both Products and carrying a `fix`
 /// (ADR 0055, ADR 0095).
 ///
-/// Covers: story:3-145, error:not_in_product
+/// Covers: `story:3-145`, `error:not_in_product`
 #[expect(
     clippy::disallowed_methods,
     reason = "sync test thread writes Operator policy fixture before starting the Daemon"
@@ -462,7 +458,7 @@ fn a_foxhound_daemon_joining_a_collie_group_is_refused_with_not_in_product() {
 /// `product: "foxhound"` and `run.report`), while Collie refuses `run.resume`
 /// on it with `not_in_product` (ADR 0084, ADR 0098).
 ///
-/// Covers: story:3-141
+/// Covers: `story:3-141`
 #[test]
 fn collie_reads_a_foxhound_crawl_run_and_refuses_to_resume_it_with_not_in_product() {
     use goodfetch_test_client::Attached;

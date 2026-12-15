@@ -11,10 +11,6 @@
 //!   interpreter, the pinned Chrome for Testing build, and Lightpanda (naming
 //!   `not_pinned_for_platform` when no Windows Lightpanda build is pinned), and
 //!   keeps the conformance report naming whether Smart App Control admits each.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,7 +41,7 @@ fn proving_ground_copy() -> ProvingGroundCopy {
 /// `executable_blocked_by_smart_app_control` naming the file, while unrelated
 /// spawn errors fail the check (ADR 0039, issue 873).
 ///
-/// Covers: story:7-105, error:executable_blocked_by_smart_app_control
+/// Covers: `story:7-105`, `error:executable_blocked_by_smart_app_control`
 #[rstest]
 #[case::policy_violation(4551)]
 #[case::reputation_4556(4556)]
@@ -113,7 +109,7 @@ fn smart_app_control_refusal_codes_become_named_outcomes_in_conformance_report(
 /// An unrelated spawn failure (such as `ENOENT`) fails the conformance case
 /// instead of being reported as Smart App Control (positive control, ADR 0039).
 ///
-/// Covers: story:7-105
+/// Covers: `story:7-105`
 #[test]
 fn an_unrelated_spawn_failure_fails_the_smart_app_control_conformance_report() {
     let missing = PathBuf::from("/nonexistent/goodfetch-missing-executable");
@@ -155,7 +151,7 @@ fn an_unrelated_spawn_failure_fails_the_smart_app_control_conformance_report() {
 /// produces a schema-valid document naming each executable's admission
 /// outcome (ADR 0039, issue 873).
 ///
-/// Covers: story:7-105, error:executable_blocked_by_smart_app_control
+/// Covers: `story:7-105`, `error:executable_blocked_by_smart_app_control`
 #[test]
 fn toy_plugin_and_interpreter_admission_report_is_schema_valid() {
     let toy = probe_executable(Path::new(TOY_PLUGIN), &[]);

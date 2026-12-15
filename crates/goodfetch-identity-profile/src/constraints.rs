@@ -23,7 +23,6 @@ pub struct Constraints {
 
 /// A non-fatal warning recorded while narrowing a population.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum NarrowingWarning {
     /// The caller explicitly requested a CPU ISA that differs from the
     /// compile-time host ISA, which can contradict host NaN sign-bit and
@@ -65,7 +64,6 @@ impl fmt::Display for NarrowingKey {
 
 /// Why a narrowing draws from nothing.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum NarrowingError {
     #[error(
         "`{value}` is no {key} of the {family} population, which holds {}",

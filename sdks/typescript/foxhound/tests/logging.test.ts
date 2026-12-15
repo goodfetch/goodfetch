@@ -193,7 +193,6 @@ describe(
 
         // 1. At `error`, engine WARN (`weakened`) and INFO logs are filtered out.
         const atError = capturingLogger("error");
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const errorConn = await Foxhound.connect({
           env,
           logger: atError.logger,
@@ -220,7 +219,6 @@ describe(
 
         // 2. At `warn`, engine WARN (`weakened`) arrives while INFO and DEBUG stay filtered out.
         const atWarn = capturingLogger("warn");
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const warnConn = await Foxhound.connect({
           env,
           logger: atWarn.logger,

@@ -11,10 +11,6 @@
 //! Dataset and in its rejection table alike, and the Secret canary is
 //! found nowhere in the Run's folder nor in an Export of the Dataset,
 //! JSON, a gzip CSV or an XLSX workbook (ADR 0067).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -102,7 +98,7 @@ fn read_records(engine: &mut Attached, params: &Value) -> Vec<Value> {
 /// trace names; with no Wall, payment, replayed response or Value
 /// transform met, it names none.
 ///
-/// Covers: story:6-273, story:6-265, operation:run.records, setting:fetch.tier
+/// Covers: `story:6-273`, `story:6-265`, `operation:run.records`, `setting:fetch.tier`
 #[test]
 fn every_record_names_its_request_tier_encoding_and_clean_up_rules_in_its_provenance() {
     let env = TestEnv::new();
@@ -284,7 +280,7 @@ fn decompressed_exports(
 /// compressed with gzip, and an XLSX workbook, each part of it read
 /// decompressed, each holding the placeholder instead (ticket #972).
 ///
-/// Covers: story:6-275, operation:crawl_request.push, operation:run.records, operation:run.export, operation:export.save_as
+/// Covers: `story:6-275`, `operation:crawl_request.push`, `operation:run.records`, `operation:run.export`, `operation:export.save_as`
 #[test]
 fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
     let env = TestEnv::new();
@@ -683,7 +679,7 @@ fn run_cleaned_exact_crawl(
 /// assembly, preserving Audit events, warnings, Verdict, and independent
 /// `fetch.block_classification` behavior (#4887).
 ///
-/// Covers: setting:provenance.log, setting:extraction.removal_share, setting:dataset.records, setting:fetch.block_classification
+/// Covers: `setting:provenance.log`, `setting:extraction.removal_share`, `setting:dataset.records`, `setting:fetch.block_classification`
 #[test]
 fn provenance_log_off_skips_exact_share_and_trace_while_delivering_cleaned_markdown() {
     fn warning_codes(report: &Value) -> Vec<&str> {

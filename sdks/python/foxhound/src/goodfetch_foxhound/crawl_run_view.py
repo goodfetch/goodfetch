@@ -414,7 +414,7 @@ class CrawlRunView(RunView):
         self._crawl_view = view
 
     def progress(self) -> Sequence[CrawlRunProgress]:
-        """Follows the crawl Run's progress, as `AsyncCrawlRunView.progress`.
+        """Follows the crawl Run's progress (`run.progress`, ADRs 0102, 0120).
 
         Reads a Run's progress: what it does and why it waits. Without `after`,
         it answers at once; given `after`, the position of the value the reader
@@ -441,7 +441,7 @@ class CrawlRunView(RunView):
         return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
 
     def report(self) -> CrawlRunReport:
-        """Reads the crawl Run's report, as `AsyncCrawlRunView.report`.
+        """Reads the crawl Run's report (`run.report`, ADRs 0102, 0120).
 
         Reads a Run's report: at once for a Run that ended, and at its end for
         a live one, which the read never ends. A Run another engine works is
@@ -466,7 +466,7 @@ class CrawlRunView(RunView):
         through: int | None = None,
         wall: bool | None = None,
     ) -> Sequence[DatasetRecord[R]]:
-        """Reads `dataset`'s committed Records, as `AsyncCrawlRunView.records`.
+        """Reads the committed Records of `dataset` in number order (`run.records`).
 
         Reads the committed Records of one Dataset of a crawl's Run in number
         order, from the first, or after the number `after`, which resumes a
@@ -502,7 +502,7 @@ class CrawlRunView(RunView):
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
     ) -> Sequence[RejectedRecord]:
-        """Reads `dataset`'s rejection table, as `AsyncCrawlRunView` does.
+        """Reads `dataset`'s rejection table from committed state.
 
         Reads one Dataset's rejection table from a crawl's committed state:
         each Record rejected rather than committed, numbered from 1 in commit
@@ -542,7 +542,7 @@ class CrawlRunView(RunView):
         wall: bool | None = None,
         settings: CrawlSettings | None = None,
     ) -> Export:
-        """Exports `dataset`'s committed Records, as `AsyncCrawlRunView.export`.
+        """Exports `dataset`'s committed Records into an `Export` (`run.export`).
 
         Writes an Export of one Dataset of a crawl's Run: the Records it
         committed when the call is made, in number order, in the format named,
@@ -599,7 +599,7 @@ class CrawlRunView(RunView):
         codes: Iterable[str] | None = None,
         after: int | Literal["now"] | None = None,
     ) -> Sequence[CrawlRequestOutcome]:
-        """Reads the crawl's request outcomes, as `AsyncCrawlRunView.outcomes`.
+        """Reads the crawl's request outcomes in commit order (`run.outcomes`).
 
         Reads a crawl's outcomes from its committed state, in commit order: from
         the first, after a position, or with `after: "now"` from the next commit.
@@ -633,7 +633,7 @@ class CrawlRunView(RunView):
         return Sequence(self._loop, sequence, lambda: closed_error("run.outcomes"))
 
     def failed_requests(self, *, blocked: bool = False) -> list[CrawlRequestOutcome]:
-        """Lists failed (and optionally blocked) requests.
+        """Lists the requests whose latest outcome is `failed` (`run.failed_requests`).
 
         Reads from a crawl's committed state the requests whose latest outcome
         is `failed`, and with `blocked` also `blocked`, each with that outcome:

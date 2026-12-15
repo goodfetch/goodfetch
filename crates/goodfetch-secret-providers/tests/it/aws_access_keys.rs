@@ -440,7 +440,7 @@ fn run_settings(policy: Value, configuration: Value) -> Resolved {
 /// `GetSecretValue`, asked at its documented endpoint in its documented
 /// order; the value read is held for the run, and neither it nor any
 /// credential, the token files' included, is in any output.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::web_identity(Ambient::WebIdentity, &["POST /sts/"])]
 #[case::container_with_a_token_file(Ambient::ContainerTokenFile, &["GET /container/credentials"])]
@@ -481,7 +481,7 @@ fn each_ambient_source_signs_the_read_and_no_credential_reaches_an_output(
 /// what to fix, and no credential: a refused or unreadable token, an
 /// endpoint the egress policy or the plain-HTTP rule refuses, and a host
 /// whose instance metadata service is absent, silent or lists no role.
-/// Covers: story:4-50, error:secret_unavailable, setting:egress.no_private_endpoints
+/// Covers: `story:4-50`, `error:secret_unavailable`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::a_refused_web_identity_token(Ambient::WrongWebIdentity, Instance::WithRole, false, SecretFailure::ProviderFailed, &["AWS STS", "AWS_WEB_IDENTITY_TOKEN_FILE"])]
 #[case::a_missing_web_identity_token(Ambient::MissingWebIdentity, Instance::WithRole, false, SecretFailure::NotConfigured, &["AWS_WEB_IDENTITY_TOKEN_FILE", "cannot be read"])]

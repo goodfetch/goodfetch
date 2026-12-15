@@ -40,7 +40,7 @@ fn start_and_finish(env: &TestEnv, product: Product, params: Value) -> (Value, V
     })
 }
 
-/// Covers: story:3-88, error:setting_locked
+/// Covers: `story:3-88`, `error:setting_locked`
 #[test]
 fn a_run_whose_settings_an_operator_policy_locked_is_refused_before_it_begins() {
     let env = TestEnv::new();
@@ -76,16 +76,16 @@ fn a_run_whose_settings_an_operator_policy_locked_is_refused_before_it_begins() 
 /// and the layer that set it: the value would otherwise be ignored (ADR
 /// 0083).
 ///
-/// Covers: story:3-88, error:capability_unavailable
+/// Covers: `story:3-88`, `error:capability_unavailable`
 #[rstest]
-/// Covers: setting:timeout.agent
+/// Covers: `setting:timeout.agent`
 #[case::timeout_agent_in_configuration(
     "timeout.agent = 300000\n",
     json!({}),
     "timeout.agent",
     "user_configuration"
 )]
-/// Covers: setting:sample.echo_repeats
+/// Covers: `setting:sample.echo_repeats`
 #[case::the_sample_settings_repeats(
     "",
     json!({ "sample": { "echo_repeats": 2 } }),
@@ -130,7 +130,7 @@ fn a_run_setting_what_the_engine_does_not_build_yet_is_refused_before_it_begins(
 /// A setting whose feature is not built, left at its default or set to it,
 /// refuses nothing: the Run starts, and its report lists nothing weakened.
 ///
-/// Covers: story:3-88, setting:timeout.sink_write, setting:sample.echo_repeats
+/// Covers: `story:3-88`, `setting:timeout.sink_write`, `setting:sample.echo_repeats`
 #[rstest]
 #[case::left_alone(json!({}))]
 #[case::set_to_their_defaults(json!({
@@ -155,7 +155,7 @@ fn a_run_leaving_an_unbuilt_setting_at_its_default_starts(#[case] settings: Valu
     );
 }
 
-/// Covers: story:3-89, story:3-92, setting:tls.accept_invalid_certs
+/// Covers: `story:3-89`, `story:3-92`, `setting:tls.accept_invalid_certs`
 #[test]
 fn a_run_report_names_the_operator_policy_version_and_the_settings_that_weaken() {
     let env = TestEnv::new();
@@ -191,7 +191,7 @@ fn a_run_report_names_the_operator_policy_version_and_the_settings_that_weaken()
     );
 }
 
-/// Covers: story:3-142, error:not_in_product
+/// Covers: `story:3-142`, `error:not_in_product`
 #[test]
 fn a_foxhound_key_in_a_runs_settings_is_not_in_product_on_a_collie_engine() {
     let env = TestEnv::new();
@@ -226,7 +226,7 @@ fn a_sink() -> Value {
 /// `sinks.*`, Foxhound's, given in a Collie engine's Run's settings is
 /// `not_in_product`, naming Foxhound (ADR 0087).
 ///
-/// Covers: story:6-299, setting:sinks, error:not_in_product
+/// Covers: `story:6-299`, `setting:sinks`, `error:not_in_product`
 #[test]
 fn a_sinks_entry_in_a_runs_settings_is_not_in_product_on_a_collie_engine() {
     let env = TestEnv::new();
@@ -252,7 +252,7 @@ fn a_sinks_entry_in_a_runs_settings_is_not_in_product_on_a_collie_engine() {
 /// and a Collie engine's `config explain` lists it as Foxhound's, kept
 /// aside.
 ///
-/// Covers: story:6-299, setting:sinks, operation:config.explain, operation:run.start
+/// Covers: `story:6-299`, `setting:sinks`, `operation:config.explain`, `operation:run.start`
 #[rstest]
 #[case::collie(Product::Collie)]
 #[case::foxhound(Product::Foxhound)]
@@ -305,7 +305,7 @@ fn a_project_files_sinks_leave_a_collie_run_starting_on_either_products_engine(
     }
 }
 
-/// Covers: story:3-143, error:setting_not_applicable
+/// Covers: `story:3-143`, `error:setting_not_applicable`
 #[test]
 fn a_crawls_key_on_a_collie_run_of_a_foxhound_engine_is_not_applicable() {
     let env = TestEnv::new();
@@ -322,7 +322,7 @@ fn a_crawls_key_on_a_collie_run_of_a_foxhound_engine_is_not_applicable() {
     );
 }
 
-/// Covers: story:3-136, error:setting_not_applicable, setting:browser_cache.max_unused_age
+/// Covers: `story:3-136`, `error:setting_not_applicable`, `setting:browser_cache.max_unused_age`
 #[test]
 fn browser_cache_max_unused_age_in_a_runs_settings_is_not_applicable() {
     let env = TestEnv::new();
@@ -352,7 +352,7 @@ fn browser_cache_max_unused_age_in_a_runs_settings_is_not_applicable() {
     );
 }
 
-/// Covers: error:setting_not_applicable, setting:browser_cache.verify
+/// Covers: `error:setting_not_applicable`, `setting:browser_cache.verify`
 #[test]
 fn browser_cache_verify_in_a_runs_settings_is_not_applicable() {
     let env = TestEnv::new();
@@ -385,7 +385,7 @@ fn browser_cache_verify_in_a_runs_settings_is_not_applicable() {
 /// A program's code that declares a Notification channel is refused with
 /// the files that may hold it (ADR 0028).
 ///
-/// Covers: story:11-262, error:setting_not_applicable, setting:notifications.channels
+/// Covers: `story:11-262`, `error:setting_not_applicable`, `setting:notifications.channels`
 #[test]
 fn a_notification_channel_in_a_runs_settings_is_not_applicable_naming_the_files() {
     let env = TestEnv::new();
@@ -422,7 +422,7 @@ fn a_notification_channel_in_a_runs_settings_is_not_applicable_naming_the_files(
     );
 }
 
-/// Covers: story:3-86, error:setting_unknown
+/// Covers: `story:3-86`, `error:setting_unknown`
 #[test]
 fn a_user_configuration_that_does_not_read_refuses_the_run_with_its_error_code() {
     let env = TestEnv::new();
@@ -443,7 +443,7 @@ fn a_user_configuration_that_does_not_read_refuses_the_run_with_its_error_code()
     );
 }
 
-/// Covers: story:3-89, story:3-142, operation:config.explain, setting:timeout.first_byte
+/// Covers: `story:3-89`, `story:3-142`, `operation:config.explain`, `setting:timeout.first_byte`
 #[test]
 fn config_explain_shows_each_value_with_the_layer_that_set_it_and_the_layer_that_locked_it() {
     let env = TestEnv::new();
@@ -511,7 +511,7 @@ fn config_explain_shows_each_value_with_the_layer_that_set_it_and_the_layer_that
 /// turns it off is refused before it begins, and one that leaves it alone
 /// starts (ADRs 0043 and 0083).
 ///
-/// Covers: story:4-82, setting:egress.offline
+/// Covers: `story:4-82`, `setting:egress.offline`
 #[test]
 fn an_operator_policy_locking_egress_offline_refuses_a_run_turning_it_off() {
     let env = TestEnv::new();
@@ -546,7 +546,7 @@ fn an_operator_policy_locking_egress_offline_refuses_a_run_turning_it_off() {
 /// or the Operator policy: a run's own value is refused with
 /// `setting_locked` before the Run begins, and the same value in user
 /// configuration starts the Run.
-/// Covers: story:4-33, error:setting_locked, setting:tls.trusted_cas
+/// Covers: `story:4-33`, `error:setting_locked`, `setting:tls.trusted_cas`
 #[test]
 fn a_runs_trusted_cas_is_locked_and_the_same_value_from_configuration_starts_the_run() {
     let from_the_run = TestEnv::new();
@@ -655,37 +655,37 @@ fn sent_with_a_project(
 /// what ADR 0028 reserves to configuration is refused with
 /// `setting_locked`, on `run.start` as on `config.explain`.
 ///
-/// Covers: story:11-75, error:setting_locked
+/// Covers: `story:11-75`, `error:setting_locked`
 #[rstest]
-/// Covers: operation:config.explain, setting:tls.trusted_cas
+/// Covers: `operation:config.explain`, `setting:tls.trusted_cas`
 #[case::trusted_cas_explained(
     Product::Collie,
     "config.explain",
     json!({ "tls": { "trusted_cas": { "intranet.example": ["ca.pem"] } } }),
     "tls.trusted_cas"
 )]
-/// Covers: operation:run.start, setting:tls.trusted_cas
+/// Covers: `operation:run.start`, `setting:tls.trusted_cas`
 #[case::trusted_cas_started(
     Product::Collie,
     "run.start",
     json!({ "tls": { "trusted_cas": { "intranet.example": ["ca.pem"] } } }),
     "tls.trusted_cas"
 )]
-/// Covers: operation:config.explain, setting:tls.accept_invalid_certs
+/// Covers: `operation:config.explain`, `setting:tls.accept_invalid_certs`
 #[case::any_invalid_certificate_explained(
     Product::Collie,
     "config.explain",
     json!({ "tls": { "accept_invalid_certs": { "intranet.example": "any" } } }),
     "tls.accept_invalid_certs"
 )]
-/// Covers: operation:config.explain, setting:consent.domains
+/// Covers: `operation:config.explain`, `setting:consent.domains`
 #[case::consent_domains_explained(
     Product::Collie,
     "config.explain",
     json!({ "consent": { "domains": ["news.example"] } }),
     "consent.domains"
 )]
-/// Covers: operation:config.explain, setting:paid_fetch.domains
+/// Covers: `operation:config.explain`, `setting:paid_fetch.domains`
 #[case::paid_fetch_domains_explained(
     Product::Foxhound,
     "config.explain",
@@ -717,15 +717,15 @@ fn a_project_file_sent_to_an_exposed_daemon_widens_nothing_reserved_to_configura
 /// Exposed Daemon one the run layer may give, as a domain listed for trust
 /// on first use (ADR 0083).
 ///
-/// Covers: story:11-75, operation:config.explain
+/// Covers: `story:11-75`, `operation:config.explain`
 #[rstest]
-/// Covers: setting:tls.trusted_cas
+/// Covers: `setting:tls.trusted_cas`
 #[case::trusted_cas_on_the_machines_daemon(
     daemon_options(true, &no_handover()),
     json!({ "tls": { "trusted_cas": { "intranet.example": ["ca.pem"] } } }),
     "tls.trusted_cas"
 )]
-/// Covers: setting:tls.accept_invalid_certs
+/// Covers: `setting:tls.accept_invalid_certs`
 #[case::trust_on_first_use_on_an_exposed_daemon(
     exposed(),
     json!({ "tls": { "accept_invalid_certs": { "intranet.example": null } } }),

@@ -4,10 +4,6 @@
 //! answer as the engine reads any decoded input and accounts for every
 //! call it makes.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the test's Run records its calls behind a lock held for one push, never across an `.await`, outside any code loom checks (ADR 0060)"
 )]
@@ -140,7 +136,7 @@ fn content() -> Value {
 
 /// A result the Extractor answers is the call's.
 ///
-/// Covers: story:7-87
+/// Covers: `story:7-87`
 #[test]
 fn an_extractors_result_is_the_calls() {
     let (extracted, _) = extracted(&json!({ "result": content() }), PLUGIN_MILLIS);
@@ -159,7 +155,7 @@ fn an_extractors_result_is_the_calls() {
 /// An Error code of the catalog the Extractor answers is kept, with its
 /// message and details.
 ///
-/// Covers: story:7-113
+/// Covers: `story:7-113`
 #[test]
 fn an_extractors_known_error_code_is_kept() {
     let answer = json!({ "error": {
@@ -193,7 +189,7 @@ fn an_extractors_known_error_code_is_kept() {
 /// with `extract_handler_failed`, which names the Extractor and the page
 /// and holds none of its text; that text is logged at `warn`.
 ///
-/// Covers: story:7-113, error:extract_handler_failed
+/// Covers: `story:7-113`, `error:extract_handler_failed`
 #[rstest]
 #[case::unknown_code(
     json!({ "error": { "code": -32000, "message": CANARY, "data": { "code": "kettle_on_fire", "retryable": false } } }),
@@ -247,7 +243,7 @@ fn an_answer_the_driver_cannot_take_is_the_extractors_failure(
 /// An Extractor that leaves its call unanswered past `timeout.plugin`
 /// fails it with `deadline_exceeded`, which names the setting.
 ///
-/// Covers: setting:timeout.plugin, error:deadline_exceeded
+/// Covers: `setting:timeout.plugin`, `error:deadline_exceeded`
 #[test]
 fn an_unanswered_call_ends_at_timeout_plugin() {
     let (extracted, _) = extracted(&json!({ "silent": true }), 2_000);
@@ -270,7 +266,7 @@ fn an_unanswered_call_ends_at_timeout_plugin() {
 /// and method, with the class the engine gives `extract.content`, the time
 /// it took and the Error code it failed with.
 ///
-/// Covers: story:7-38, story:7-39
+/// Covers: `story:7-38`, `story:7-39`
 #[rstest]
 #[case::answered(json!({ "result": content() }), PLUGIN_MILLIS, None, 0)]
 #[case::known_code(
@@ -324,7 +320,7 @@ fn every_call_is_accounted_with_the_engines_class(
 /// A call its Run's Usage refuses fails with `limit_reached` before it
 /// goes: nothing records it as made.
 ///
-/// Covers: story:7-38, error:limit_reached
+/// Covers: `story:7-38`, `error:limit_reached`
 #[test]
 fn a_call_the_runs_usage_refuses_is_never_made() {
     let run = Recorded {

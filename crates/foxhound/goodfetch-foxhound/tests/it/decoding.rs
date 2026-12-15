@@ -20,10 +20,6 @@
 //! engine setting its charset at the interception, while its handler's
 //! response keeps the site's headers; Chrome alone would read such a page
 //! in its locale's default.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -193,9 +189,9 @@ fn seeds(
 /// naming `fetch.encoding` and `fetch.tier`; under a forced `browser` every
 /// page reads it as Chrome reads it.
 ///
-/// Covers: story:5-129, setting:fetch.tier, operation:page.formats
+/// Covers: `story:5-129`, `setting:fetch.tier`, `operation:page.formats`
 #[rstest::rstest]
-/// Covers: error:browser_required
+/// Covers: `error:browser_required`
 #[case::http("http", &[], json!([LEGACY]))]
 #[case::browser("browser", &[], json!([]))]
 fn every_encodings_page_reads_the_oracles_text_under_a_forced_tier(
@@ -254,7 +250,7 @@ fn every_encodings_page_reads_the_oracles_text_under_a_forced_tier(
 /// as escalating at `fetch.encoding`, its encoding `detected`, and no page
 /// fails.
 ///
-/// Covers: story:5-129, story:5-121, setting:fetch.tier
+/// Covers: `story:5-129`, `story:5-121`, `setting:fetch.tier`
 #[test]
 fn every_encodings_page_reads_the_same_text_on_browser_fetch_and_in_the_browser() {
     let env = TestEnv::new();
@@ -323,7 +319,7 @@ fn every_encodings_page_reads_the_same_text_on_browser_fetch_and_in_the_browser(
 /// two pages that declare nothing Chrome reads and are valid UTF-8 are read
 /// as UTF-8, from `utf8`.
 ///
-/// Covers: story:5-129, setting:fetch.tier, operation:page.formats
+/// Covers: `story:5-129`, `setting:fetch.tier`, `operation:page.formats`
 #[test]
 fn the_browser_reads_every_page_as_the_http_tier_does_and_keeps_the_sites_headers() {
     let env = TestEnv::new();
@@ -411,7 +407,7 @@ fn the_browser_reads_every_page_as_the_http_tier_does_and_keeps_the_sites_header
 /// `fetch.encoding` on a Label reads its page on a forced `http`, where it
 /// declares nothing, with the setting; a BOM still beats it.
 ///
-/// Covers: story:5-129, setting:fetch.encoding
+/// Covers: `story:5-129`, `setting:fetch.encoding`
 #[test]
 fn fetch_encoding_on_a_label_reads_an_undeclared_page_and_a_bom_still_wins() {
     let env = TestEnv::new();
@@ -450,7 +446,7 @@ fn fetch_encoding_on_a_label_reads_an_undeclared_page_and_a_bom_still_wins() {
 /// reads the same text on every tier, and under `auto` its sample's run on
 /// browser-fetch does not escalate.
 ///
-/// Covers: story:5-129
+/// Covers: `story:5-129`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -535,7 +531,7 @@ fn bytes(proving_ground: &ProvingGround, url: &str) -> Vec<u8> {
 /// judges: on a crawl handler's page the engine types such a response
 /// with the same sniffer at its interception.
 ///
-/// Covers: story:5-129
+/// Covers: `story:5-129`
 #[test]
 fn a_response_with_no_content_type_is_typed_as_the_pinned_chromium_sniffs_it() {
     let env = TestEnv::new();
@@ -606,7 +602,7 @@ fn a_response_with_no_content_type_is_typed_as_the_pinned_chromium_sniffs_it() {
 /// `Content-Type` nor a body, reaches its handler unfollowed: there is
 /// nothing to type.
 ///
-/// Covers: story:5-129, setting:crawl.handle_statuses
+/// Covers: `story:5-129`, `setting:crawl.handle_statuses`
 #[test]
 fn a_listed_301_with_no_type_and_no_body_reaches_its_handler() {
     let env = TestEnv::new();
@@ -648,7 +644,7 @@ fn a_listed_301_with_no_type_and_no_body_reaches_its_handler() {
 /// `response_truncated`, tried again too; an unknown coding passes its
 /// body through to the handler.
 ///
-/// Covers: story:5-128, story:5-129, setting:crawl.retry.max, error:navigation_failed, error:response_truncated
+/// Covers: `story:5-128`, `story:5-129`, `setting:crawl.retry.max`, `error:navigation_failed`, `error:response_truncated`
 #[test]
 fn content_codings_fail_as_chrome_fails_them_and_are_retried_on_the_crawl() {
     let env = TestEnv::new();

@@ -7,16 +7,12 @@
 //! Size: one cohesive concern — post-run gate verdict verification (including
 //! signed ancestor provenance for reused/scoped outcomes) and `T2` ratchet
 //! evaluation.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 
 use super::docs_axe::{self, SiteEntry};
 use super::plan::{GateRun, Layer, Outcome, Status, short, unit};
@@ -25,8 +21,7 @@ use super::steps::{self, Form, Reach, Step};
 use super::{evidence, head_members};
 use crate::affected::{Job, WorkspaceMembers};
 use crate::environment::Environment;
-use crate::junit::{self, Ending};
-use crate::known_failures::{self, Entry as KnownFailure};
+use crate::known_failures::{self, Entry as KnownFailure, ObservedOutcome, parse_junit_outcomes};
 use crate::{git, output};
 
 /// Checks the verdict of the run on `head`, checked out: each required unit of
@@ -770,14 +765,6 @@ impl<'a> Earlier<'a> {
     }
 }
 
-/// One observed test outcome from a runner's JUnit XML report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ObservedOutcome {
-    pub(crate) runner: String,
-    pub(crate) id: String,
-    pub(crate) passed: bool,
-}
-
 /// Result of judging observed test outcomes against `ci/known-failures.toml`
 /// in no-new-red ratchet mode (`D2`, spec `#4187` / `#4212`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -788,24 +775,25 @@ pub(crate) struct RatchetVerdict {
     /// Failures accounted for by `ci/known-failures.toml`: non-blocking under
     /// no-new-red mode.
     pub(crate) known_failures_hit: Vec<KnownFailure>,
-    /// Entries in `ci/known-failures.toml` that now passed: emit a reminder to
-    /// remove them from the ratchet.
+    /// Entries in `ci/known-failures.toml` that passed in every observed run:
+    /// fail closed until removed from `ci/known-failures.toml` (CH-19).
     pub(crate) newly_passing: Vec<KnownFailure>,
 }
 
 #[cfg(test)]
 impl RatchetVerdict {
     /// Whether this verdict blocks a merge in standard blocking `T2` mode
-    /// (`observe_t2 == false`).
+    /// (`observe_t2 == false`). Unexpected passes of recorded known failures
+    /// always block regardless of `observe_t2`.
     pub(crate) fn blocks_merge(&self, observe_t2: bool) -> bool {
-        !observe_t2 && !self.new_failures.is_empty()
+        !self.newly_passing.is_empty() || (!observe_t2 && !self.new_failures.is_empty())
     }
 }
 
 /// Evaluates `outcomes` against `known` in no-new-red ratchet mode:
 /// - failing tests in `known` are recorded in `known_failures_hit` (non-blocking);
 /// - failing tests not in `known` are recorded in `new_failures` (blocking);
-/// - passing tests in `known` are recorded in `newly_passing` (ratchet-cleanup reminder).
+/// - passing tests in `known` are recorded in `newly_passing` (unexpected-pass failure).
 pub(crate) fn evaluate_no_new_red(
     outcomes: &[ObservedOutcome],
     known: &[KnownFailure],
@@ -871,36 +859,6 @@ pub(crate) struct UnaccountedRunnerFailure {
     pub(crate) runner: String,
     pub(crate) exit_status: i32,
     pub(crate) reason: String,
-}
-
-fn parse_junit_outcomes(
-    xml_files: &[PathBuf],
-    forced_runner: Option<&str>,
-) -> Result<Vec<ObservedOutcome>> {
-    let mut outcomes = Vec::new();
-    for file in xml_files {
-        let text = std::fs::read_to_string(file)
-            .with_context(|| format!("reading JUnit XML {}", file.display()))?;
-        let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
-        for case in junit::test_case_outcomes(runner, &text)
-            .with_context(|| format!("parsing JUnit XML {}", file.display()))?
-        {
-            match case.ending {
-                Ending::Passed => outcomes.push(ObservedOutcome {
-                    runner: runner.to_owned(),
-                    id: case.test,
-                    passed: true,
-                }),
-                Ending::Failed => outcomes.push(ObservedOutcome {
-                    runner: runner.to_owned(),
-                    id: case.test,
-                    passed: false,
-                }),
-                Ending::Skipped => {}
-            }
-        }
-    }
-    Ok(outcomes)
 }
 
 /// Evaluates per-runner execution records so every non-zero runner exit must
@@ -1014,13 +972,16 @@ impl RatchetOutcome {
     }
 }
 
-/// Classifies a ratchet evaluation into its three-state outcome (`E7`).
+/// Classifies a ratchet evaluation into its three-state outcome (`E7`, CH-19).
+/// Unexpected passes of recorded known failures (`newly_passing`) fail closed
+/// even under `--observe-t2` so stale entries cannot linger in
+/// `ci/known-failures.toml`.
 pub(crate) fn classify_ratchet_outcome(
     verdict: &RatchetVerdict,
     observe_t2: bool,
     has_blocking_fault: bool,
 ) -> RatchetOutcome {
-    if has_blocking_fault {
+    if has_blocking_fault || !verdict.newly_passing.is_empty() {
         RatchetOutcome::Fail
     } else if verdict.new_failures.is_empty() {
         RatchetOutcome::Pass
@@ -1047,8 +1008,8 @@ pub(super) fn evaluate_ratchet(
     let known = known_failures::read(root)?;
     let (verdict, runner_unaccounted) = evaluate_runner_runs(runner_runs, junit_paths, &known)?;
     for entry in &verdict.newly_passing {
-        output::line(&format!(
-            "note[ratchet-cleanup] {} {}: listed in {} ({}) but now passes — remove it from the ratchet",
+        output::error(&format!(
+            "error[known-failure-unexpected-pass] {} {}: listed in {} ({}) but passed in all observed runs — remove it from the ratchet",
             entry.runner,
             entry.id,
             known_failures::MANIFEST,
@@ -1191,7 +1152,114 @@ reason = "Captured in D9 baseline."
             verdict.newly_passing[0].id,
             "sdks/typescript/collie/src/client.test.ts > reconnect"
         );
-        assert!(!verdict.blocks_merge(false));
+        assert!(verdict.blocks_merge(false));
+        assert!(verdict.blocks_merge(true));
+        assert_eq!(
+            classify_ratchet_outcome(&verdict, false, false),
+            RatchetOutcome::Fail
+        );
+        assert_eq!(
+            classify_ratchet_outcome(&verdict, true, false),
+            RatchetOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn evaluate_ratchet_fails_on_unexpected_pass_while_leaving_unobserved_windows_entry_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci_dir = dir.path().join("ci");
+        std::fs::create_dir_all(&ci_dir).unwrap();
+        std::fs::write(
+            ci_dir.join("known-failures.toml"),
+            r##"
+[[failure]]
+runner = "windows"
+id = "goodfetch-filter-broker::it"
+issue = "#4263"
+recorded_at = "2026-11-30"
+reason = "Pre-existing Wine test-listing failure."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::fixed_now"
+issue = "#4258"
+recorded_at = "2026-11-30"
+reason = "Previously broken."
+"##,
+        )
+        .unwrap();
+
+        // Linux nextest run where #4258 still fails and Windows #4263 is unobserved -> Pass (exit 0).
+        let still_failing = dir.path().join("nextest-fail.xml");
+        std::fs::write(
+            &still_failing,
+            r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase name="lease::fixed_now"><failure message="still broken"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let pass_on_linux = evaluate_ratchet(
+            dir.path(),
+            &[RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 100,
+                junit_files: vec![still_failing],
+            }],
+            &[],
+            false,
+            100,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pass_on_linux, ExitCode::SUCCESS);
+
+        // Linux nextest run where #4258 now passes -> Fail closed (exit 1) in both strict and observe-t2.
+        let unexpected_pass = dir.path().join("nextest-pass.xml");
+        std::fs::write(
+            &unexpected_pass,
+            r#"<testsuites><testsuite name="goodfetch-engine::it"><testcase name="lease::fixed_now"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let fail_strict = evaluate_ratchet(
+            dir.path(),
+            &[RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 0,
+                junit_files: vec![unexpected_pass.clone()],
+            }],
+            &[],
+            false,
+            0,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fail_strict, ExitCode::FAILURE);
+        let fail_observe = evaluate_ratchet(
+            dir.path(),
+            &[RunnerRun {
+                runner: "nextest".to_owned(),
+                exit_status: 0,
+                junit_files: vec![unexpected_pass],
+            }],
+            &[],
+            true,
+            0,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fail_observe, ExitCode::FAILURE);
+
+        // Explicit --junit windows-wine.xml reporting #4263 passing -> Fail closed (exit 1).
+        let windows_pass = dir.path().join("windows-wine.xml");
+        std::fs::write(
+            &windows_pass,
+            r#"<testsuites><testsuite name="windows"><testcase name="goodfetch-filter-broker::it"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let fail_windows =
+            evaluate_ratchet(dir.path(), &[], &[windows_pass], false, 0, false, false).unwrap();
+        assert_eq!(fail_windows, ExitCode::FAILURE);
     }
 
     #[test]

@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::collections::BTreeSet;
 
 use rstest::rstest;
@@ -68,7 +63,7 @@ fn hook_manifest(manifest_version: ProtocolVersion, protocol: PluginProtocolRang
 /// and a `hello` result in the case's version is refused with
 /// `plugin_protocol_unsupported` before the manifest is looked at.
 ///
-/// Covers: story:7-100, format:plugin-protocol, error:plugin_protocol_unsupported
+/// Covers: `story:7-100`, `format:plugin-protocol`, `error:plugin_protocol_unsupported`
 #[rstest]
 fn each_generated_refusal_of_the_plugin_protocol_is_settled_at_hello(
     #[files("generated/refusals/plugin-protocol/*.json")]
@@ -135,7 +130,7 @@ fn each_generated_refusal_of_the_plugin_protocol_is_settled_at_hello(
 /// case's verdict, so a newer manifest is refused for its version before
 /// any field of it is read.
 ///
-/// Covers: story:7-100, format:plugin-manifest
+/// Covers: `story:7-100`, `format:plugin-manifest`
 #[rstest]
 fn each_generated_refusal_of_the_plugin_manifest_is_settled_by_its_version(
     #[files("generated/refusals/plugin-manifest/*.json")]
@@ -164,7 +159,7 @@ fn each_generated_refusal_of_the_plugin_manifest_is_settled_by_its_version(
 /// issue 1662): its `format_version` is read before any field added by a newer
 /// version, and `PublishedCatalog::read` refuses every incompatible version.
 ///
-/// Covers: format:published-catalog
+/// Covers: `format:published-catalog`
 #[rstest]
 fn each_generated_refusal_of_the_published_catalog_is_settled_by_its_version(
     #[files("generated/refusals/published-catalog/*.json")]
@@ -207,7 +202,7 @@ fn each_generated_refusal_of_the_published_catalog_is_settled_by_its_version(
 /// `PublishedCatalog::read`, carry both Products' marks, and declare the
 /// current protocol version.
 ///
-/// Covers: format:published-catalog
+/// Covers: `format:published-catalog`
 #[test]
 fn published_catalog_head_and_generated_file_parse_with_both_product_marks() {
     const HEAD: &str = include_str!("../../../../compat/published-catalog/head/catalog.json");

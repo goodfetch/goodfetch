@@ -32,6 +32,7 @@ import {
   type BrowserContext,
   type Page,
   type PlaywrightTestArgs,
+  type PlaywrightTestConfig,
   type PlaywrightTestOptions,
   type PlaywrightWorkerArgs,
   type PlaywrightWorkerOptions,
@@ -40,7 +41,7 @@ import {
 } from "@playwright/test";
 import { auditAccessibility } from "./accessibility.ts";
 import { refuseBypassCSP } from "./bypass-csp.ts";
-import { refuseUnknownCovers } from "./features.ts";
+import { readFeatureIds, refuseUnknownCovers } from "./features.ts";
 import { refuseStorageState } from "./storage-state.ts";
 import { watchPageErrors, type PageErrorWatch } from "./page-errors.ts";
 import { emulateTranslation } from "./translation.ts";
@@ -130,7 +131,6 @@ export const test: TestType<
     { auto: true },
   ],
   coversKnownFeatures: [
-    // oxlint-disable-next-line no-empty-pattern -- Playwright reads a fixture's dependencies from its first parameter's pattern; this one has none.
     async ({}, use, testInfo) => {
       await use();
       // Checked after the body, so an annotation the test added is checked too.
@@ -178,6 +178,47 @@ async function resumeInstalledClock(page: Page): Promise<void> {
   if (await page.evaluate(() => "__pwClock" in globalThis)) {
     await page.clock.resume();
   }
+}
+
+export interface SharedPlaywrightConfigOptions {
+  /** Absolute repository root used to load and validate Feature inventory IDs. */
+  readonly repoRoot: string;
+  /** Output path for Playwright's JUnit XML report. */
+  readonly junitOutputFile: string;
+}
+
+export type SharedPlaywrightInvariants = Pick<
+  PlaywrightTestConfig,
+  | "retries"
+  | "failOnFlakyTests"
+  | "forbidOnly"
+  | "timeout"
+  | "reportSlowTests"
+  | "reporter"
+  | "metadata"
+  | "use"
+>;
+
+/**
+ * Shared Playwright Test invariants enforced across both root
+ * `playwright.config.ts` and `website/playwright.lab.config.ts` (ADRs 0064,
+ * 0068, 0072): zero retries, fail on flaky tests, forbid `.only`, 5-minute
+ * timeout, 30 s slow-test budget, list + JUnit reporting, validated Feature
+ * inventory metadata, and trace on failure.
+ */
+export function sharedPlaywrightInvariants(
+  options: SharedPlaywrightConfigOptions,
+): SharedPlaywrightInvariants {
+  return {
+    retries: 0,
+    failOnFlakyTests: true,
+    forbidOnly: true,
+    timeout: 300_000,
+    reportSlowTests: { max: 0, threshold: 30_000 },
+    reporter: [["list"], ["junit", { outputFile: options.junitOutputFile }]],
+    metadata: { features: readFeatureIds(options.repoRoot) },
+    use: { trace: "retain-on-failure" },
+  };
 }
 
 export { expect } from "@playwright/test";

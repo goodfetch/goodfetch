@@ -26,7 +26,6 @@ async function besideABusyCollieDaemon(
   body: (daemonUrl: string) => Promise<void>,
 ): Promise<void> {
   const collieEnv = productEnv(testEnv, "collie");
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   const busy = await Collie.connect({ env: collieEnv, engine: "daemon" });
   try {
     await body(busy.engine().url ?? "");
@@ -51,7 +50,6 @@ describe("Foxhound.connect() beside a busy Collie Daemon", { tags: ["hermetic"] 
       const { logger, logged } = startRecordingLogger();
 
       await besideABusyCollieDaemon(testEnv, processes, async (daemonUrl) => {
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const foxhound = await Foxhound.connect({ env, logger });
         const engine = foxhound.engine();
         await foxhound.close();
@@ -85,7 +83,6 @@ describe("Foxhound.connect() beside a busy Collie Daemon", { tags: ["hermetic"] 
       await besideABusyCollieDaemon(testEnv, processes, async () => {
         let error: unknown;
         try {
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
           await Foxhound.connect({ env, logger, engine: "daemon" });
         } catch (thrown) {
           error = thrown;

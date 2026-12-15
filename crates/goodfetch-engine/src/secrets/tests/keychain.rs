@@ -17,7 +17,7 @@ use crate::mask::Redaction;
 use crate::secrets::{Keychain, SecretError};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[test]
 fn a_value_stored_in_the_os_keychain_resolves_through_keychain_and_once_removed_is_missing() {
     let env = TestEnv::new();

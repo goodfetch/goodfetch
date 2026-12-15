@@ -225,11 +225,7 @@ describe("openRun, RunView, KV keys and Checkpoint/RunTrace copies", { tags: ["h
       const dir = testEnv.env.GOODFETCH_HOME ?? process.cwd();
       const script = scriptWithSavePaths(testEnv.folder, "run/run-view-and-copies.json", dir);
       const env = scriptedEngineEnv(testEnv, "collie", script);
-      const result = await played(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-        () => Collie.connect({ env }),
-        dir,
-      );
+      const result = await played(() => Collie.connect({ env }), dir);
       await checkPlayed(clientCase, result);
     },
   );
@@ -246,9 +242,7 @@ describe("openRun, RunView, KV keys and Checkpoint/RunTrace copies", { tags: ["h
       );
       const daemon = await startScriptedDaemon(testEnv, processes, script, "socket");
       const result = await played(
-        () =>
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-          Collie.connect({ env: testEnv.env, engine: "daemon" }),
+        () => Collie.connect({ env: testEnv.env, engine: "daemon" }),
         dir,
       );
       const exit = await daemon.exit;

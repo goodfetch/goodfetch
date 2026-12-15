@@ -430,15 +430,9 @@ fn client_identity_of(files: &IdentityFiles) -> Result<ClientIdentity, String> {
 /// `secret_error` for key resolution/refusal failures, `setting_invalid` for
 /// unreadable/mismatched files.
 fn client_certificate_error(failure: &ClientCertificateFailure) -> CallError {
-    if let Some(invalid) = failure.setting_invalid() {
-        return invalid;
-    }
     match failure {
         ClientCertificateFailure::Secret(error) => secret_error(error),
-        _ => CallError::protocol(
-            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-            failure.to_string(),
-        ),
+        ClientCertificateFailure::Unusable { .. } => failure.to_call_error(),
     }
 }
 

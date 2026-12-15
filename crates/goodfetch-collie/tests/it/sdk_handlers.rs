@@ -1,11 +1,7 @@
 //! SDK handlers end-to-end and conformance tests (spec #596, ticket #1029;
 //! ADRs 0033, 0104, 0109 and 0132).
 //!
-//! Covers: story:7-72, story:7-73, story:7-114, story:7-76, story:11-57, story:11-131
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:7-72`, `story:7-73`, `story:7-114`, `story:7-76`, `story:11-57`, `story:11-131`
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests set up homes, read Run traces and manage Daemon lifecycles on their own thread"
@@ -64,7 +60,7 @@ fn extractor_name(name: &str) -> ExtractorName {
 /// with `setting_invalid`; an unknown `content.extractor` fails when its scope
 /// opens (`connect()` or `run.start`).
 ///
-/// Covers: story:7-72, error:setting_invalid
+/// Covers: `story:7-72`, `error:setting_invalid`
 #[test]
 fn connect_and_run_start_refuse_ambiguous_clashing_and_unknown_extractors() {
     let env = TestEnv::new();
@@ -178,7 +174,7 @@ fn connect_and_run_start_refuse_ambiguous_clashing_and_unknown_extractors() {
 /// visible only to Client A's Runs: Client B's Run naming that handler is
 /// refused with `setting_invalid` and never routes to Client A.
 ///
-/// Covers: story:7-72, story:7-73, error:setting_invalid
+/// Covers: `story:7-72`, `story:7-73`, `error:setting_invalid`
 #[test]
 fn daemon_routes_sdk_handlers_only_to_the_client_that_registered_them() {
     let env = TestEnv::new();
@@ -357,7 +353,7 @@ fn assert_unconfined_report_and_provenance(env: &TestEnv, run_id: &str, report: 
 /// - resolves `HandlerCall::cancelled()` when `timeout.plugin` passes and the engine sends `$/cancel`;
 /// - makes the incoming `_meta` Trace context current via `HandlerCall::span()` so child spans nest under the engine's.
 ///
-/// Covers: story:7-72, story:7-73, story:7-114, story:7-76, error:extract_handler_failed, error:deadline_exceeded
+/// Covers: `story:7-72`, `story:7-73`, `story:7-114`, `story:7-76`, `error:extract_handler_failed`, `error:deadline_exceeded`
 #[test]
 fn sdk_extractor_serves_page_formats_records_unconfined_provenance_handles_errors_cancel_and_trace()
 {
@@ -511,7 +507,7 @@ fn block_on_without_executor<F: std::future::Future>(future: F) -> F::Output {
 /// - a call dropped unanswered fails `page.formats` with `extractor_unavailable` (retryable);
 /// - dropping the stream mid-Run holds no call open (subsequent call fails promptly with `extractor_unavailable`).
 ///
-/// Covers: story:7-74, error:setting_invalid, error:extractor_unavailable
+/// Covers: `story:7-74`, `error:setting_invalid`, `error:extractor_unavailable`
 #[test]
 fn rust_extractor_requests_event_stream_and_drop_unavailable() {
     let env = TestEnv::new();
@@ -609,7 +605,7 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
 /// `extract_requests`, running, and closing all complete on a bare
 /// `std::thread` with no Tokio runtime entered (the executor-free check).
 ///
-/// Covers: story:7-74, setting:browser.backend, setting:challenge.solver, setting:search.provider
+/// Covers: `story:7-74`, `setting:browser.backend`, `setting:challenge.solver`, `setting:search.provider`
 #[test]
 fn rust_handler_event_stream_is_executor_free() {
     let env = TestEnv::new();
@@ -689,7 +685,7 @@ fn rust_handler_event_stream_is_executor_free() {
 /// proxy, and the Session's navigation succeeds through that proxy
 /// (ADRs 0021, 0104 and 0129; issue 1354).
 ///
-/// Covers: plugin-kind:proxy
+/// Covers: `plugin-kind:proxy`
 #[test]
 fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials() {
     let env = TestEnv::new();
@@ -781,7 +777,7 @@ fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials
 /// refused with `proxy_handler_failed` and never leaks its returned `password`
 /// unmasked (ADRs 0015, 0021, 0067).
 ///
-/// Covers: plugin-kind:proxy, error:proxy_handler_failed
+/// Covers: `plugin-kind:proxy`, `error:proxy_handler_failed`
 #[test]
 fn rust_proxy_provider_sdk_handler_rejects_invalid_scheme_and_masks_password() {
     let env = TestEnv::new();
@@ -825,7 +821,7 @@ fn rust_proxy_provider_sdk_handler_rejects_invalid_scheme_and_masks_password() {
 /// Session loopback proxy relay, verified against `tls.trusted_cas` (ADR 0042),
 /// and relays navigation traffic inside TLS (spec #4615, ticket #4625).
 ///
-/// Covers: plugin-kind:proxy, setting:tls.trusted_cas
+/// Covers: `plugin-kind:proxy`, `setting:tls.trusted_cas`
 #[test]
 fn rust_proxy_provider_sdk_handler_accepts_https_proxy_with_trusted_ca() {
     let env = TestEnv::new();

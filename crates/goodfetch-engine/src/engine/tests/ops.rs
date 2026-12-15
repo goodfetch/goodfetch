@@ -95,7 +95,7 @@ fn with_counted_work<const N: usize>(series: [String; N]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Covers: story:3-102, story:3-104, operation:daemon.health
+/// Covers: `story:3-102`, `story:3-104`, `operation:daemon.health`
 #[test]
 fn a_daemon_that_can_take_a_run_is_live_and_ready() {
     let health = health_of(&TestEnv::new(), with_browsers(true, the_pick()));
@@ -115,7 +115,7 @@ enum Fault {
 
 /// A live Daemon that cannot take a Run says why, as `/readyz` checks it.
 ///
-/// Covers: story:3-102, story:3-104, operation:daemon.health
+/// Covers: `story:3-102`, `story:3-104`, `operation:daemon.health`
 #[rstest]
 #[case::browsers_missing(Fault::BrowsersMissing, "browsers_missing")]
 #[case::run_state_not_writable(Fault::RunStateNotWritable, "run_state_not_writable")]
@@ -147,7 +147,7 @@ fn a_daemon_that_cannot_take_a_run_is_live_and_not_ready_and_says_why(
 /// scrapes do not create a temporary file on every probe, while still
 /// detecting a newly unwritable or unmounted directory once the TTL elapses.
 ///
-/// Covers: story:3-102, operation:daemon.health
+/// Covers: `story:3-102`, `operation:daemon.health`
 #[test]
 fn readiness_caches_writability_within_ttl_and_detects_unwritable_directory_after_ttl() {
     let env = TestEnv::new();
@@ -197,7 +197,7 @@ fn readiness_caches_writability_within_ttl_and_detects_unwritable_directory_afte
 /// writability result so the very next readiness check re-probes without
 /// waiting for the TTL to expire.
 ///
-/// Covers: story:3-102, operation:daemon.health
+/// Covers: `story:3-102`, `operation:daemon.health`
 #[test]
 fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
     let env = TestEnv::new();
@@ -250,7 +250,7 @@ fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
 /// `/readyz` / `daemon.health` re-probes immediately instead of returning a
 /// stale `ready: true` for up to `WRITABILITY_CACHE_TTL` (spec #4662, #4700).
 ///
-/// Covers: story:3-102, operation:daemon.health
+/// Covers: `story:3-102`, `operation:daemon.health`
 #[rstest]
 #[case::run_storage_failed("run_storage_failed")]
 #[case::edit_with_checkpoint("edit_with_checkpoint")]
@@ -404,7 +404,7 @@ enum Critical {
 /// and in either layout the Goodfetch home's, which holds the Usage ledger
 /// and the Politeness file, without which no Run goes on.
 ///
-/// Covers: story:3-102, story:3-104, operation:daemon.health, setting:storage.critical_free
+/// Covers: `story:3-102`, `story:3-104`, `operation:daemon.health`, `setting:storage.critical_free`
 #[rstest]
 #[case::install_database(Critical::InstallDatabase)]
 #[case::home(Critical::Home)]
@@ -484,7 +484,7 @@ fn a_daemon_whose_essential_writes_are_on_a_critical_filesystem_is_not_ready(
 /// than wait for the governor's next sample: a filesystem that crossed
 /// `storage.critical_free` since the last sample fails it at once.
 ///
-/// Covers: story:3-102, operation:daemon.health, setting:storage.critical_free
+/// Covers: `story:3-102`, `operation:daemon.health`, `setting:storage.critical_free`
 #[test]
 fn readiness_reads_run_states_filesystem_afresh_between_two_samples() {
     let env = TestEnv::new();
@@ -526,7 +526,7 @@ fn readiness_reads_run_states_filesystem_afresh_between_two_samples() {
 /// A draining Daemon is live but takes no Run (ADR 0049), so it is not
 /// ready.
 ///
-/// Covers: story:3-102, operation:daemon.health
+/// Covers: `story:3-102`, `operation:daemon.health`
 #[test]
 fn a_draining_daemon_is_live_and_not_ready() {
     let engine = engine_with(Product::Collie, Some(stuck()));
@@ -615,7 +615,7 @@ fn metered() -> (Engine, prometheus::Registry, SdkMeterProvider) {
 /// axes, and whether the Daemon drains; Prometheus renders them under
 /// `goodfetch_*`.
 ///
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn the_daemon_records_its_clients_its_runs_and_its_drain_in_the_runtimes_metrics() {
     let (engine, registry, _provider) = metered();
@@ -679,7 +679,7 @@ fn the_daemon_records_its_clients_its_runs_and_its_drain_in_the_runtimes_metrics
 /// The meter counts a Kennel's Connection under its own `surface` label,
 /// beside a CLI command's, while each is connected (ADR 0141).
 ///
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn the_daemon_counts_a_kennel_under_its_own_surface_in_the_runtimes_metrics() {
     let (engine, registry, _provider) = metered();

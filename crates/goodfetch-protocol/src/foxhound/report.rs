@@ -125,50 +125,109 @@ pub const PAYMENT_REQUIRED: &str = "payment_required";
 /// `consent_required` (ADR 0048).
 pub const CONSENT_REQUIRED: &str = "consent_required";
 
-/// A crawl's Run report (ADR 0102): what a crawl adds to every Run's
-/// report, a part no area supplied being absent. On the wire, a crawl's
-/// parts sit beside every Run's, which a reader of [`RunReport`] keeps among
-/// its `kind_parts`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CrawlRunReport {
-    /// How its requests ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub requests: Option<RequestCounts>,
-    /// Its Records, per Dataset (ADR 0103).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub records: Option<Vec<DatasetRecords>>,
-    /// Each Sink that applies to it (ADRs 0026 and 0103).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sinks: Option<Vec<SinkReport>>,
-    /// Its Frontier's learned URL rules (ADR 0005).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub learned_rules: Option<Vec<LearnedRule>>,
-    /// Each sitemap seed's sitemaps, as its progress gives them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sitemaps: Option<Vec<SitemapReport>>,
-    /// Each syndication source's reads, failures and entry counts (ADR 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sources: Option<Vec<SourceReport>>,
-    /// URLs in a Continuous crawl changing faster than their Revisit policy's
-    /// `min` interval allows, each clamped to `min` (ADR 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub revisits_at_min: Option<Vec<String>>,
-    /// Freshness metrics of a Continuous crawl: revisits overdue, lag,
-    /// revisit outcome counts and trusted `<lastmod>` hosts, overall and
-    /// per domain (ADR 0139). Absent on a batch crawl.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub freshness: Option<FreshnessReport>,
-    /// What every Run's report holds.
-    #[serde(flatten)]
-    pub report: RunReport,
+/// Expands the crawl-specific report fields shared by [`CrawlRunReport`] and
+/// [`RunReportSoFar`] into a `tail { ... }` block passed to `$callback`
+/// (ADRs 0102 and 0139).
+macro_rules! with_crawl_report_fields {
+    (
+        $callback:path;
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            requests_doc = $requests_doc:literal,
+            records_doc = $records_doc:literal,
+            learned_rules_doc = $learned_rules_doc:literal,
+            sitemaps_doc = $sitemaps_doc:literal,
+            sources_doc = $sources_doc:literal,
+            revisits_at_min_doc = $revisits_at_min_doc:literal,
+            freshness_doc = $freshness_doc:literal,
+            prefix { $( $prefix:tt )* }
+        }
+    ) => {
+        $callback! {
+            $(#[$meta])*
+            pub struct $name {
+                $( $prefix )*
+                tail {
+                    #[doc = $requests_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub requests: Option<RequestCounts>,
+                    #[doc = $records_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub records: Option<Vec<DatasetRecords>>,
+                    /// Each Sink that applies to it (ADRs 0026 and 0103).
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub sinks: Option<Vec<SinkReport>>,
+                    #[doc = $learned_rules_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub learned_rules: Option<Vec<LearnedRule>>,
+                    #[doc = $sitemaps_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub sitemaps: Option<Vec<SitemapReport>>,
+                    #[doc = $sources_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub sources: Option<Vec<SourceReport>>,
+                    #[doc = $revisits_at_min_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub revisits_at_min: Option<Vec<String>>,
+                    #[doc = $freshness_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub freshness: Option<FreshnessReport>,
+                }
+            }
+        }
+    };
+}
+
+macro_rules! crawl_run_report_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            tail {
+                $(
+                    $(#[$field_meta:meta])*
+                    pub $field:ident: $ty:ty,
+                )*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct $name {
+            $(
+                $(#[$field_meta])*
+                pub $field: $ty,
+            )*
+            /// What every Run's report holds.
+            #[serde(flatten)]
+            pub report: RunReport,
+        }
+    };
+}
+
+with_crawl_report_fields! {
+    crawl_run_report_struct;
+    /// A crawl's Run report (ADR 0102): what a crawl adds to every Run's
+    /// report, a part no area supplied being absent. On the wire, a crawl's
+    /// parts sit beside every Run's, which a reader of [`RunReport`] keeps among
+    /// its `kind_parts`.
+    pub struct CrawlRunReport {
+        requests_doc = "How its requests ended.",
+        records_doc = "Its Records, per Dataset (ADR 0103).",
+        learned_rules_doc = "Its Frontier's learned URL rules (ADR 0005).",
+        sitemaps_doc = "Each sitemap seed's sitemaps, as its progress gives them.",
+        sources_doc = "Each syndication source's reads, failures and entry counts (ADR 0139).",
+        revisits_at_min_doc = "URLs in a Continuous crawl changing faster than their Revisit policy's\n`min` interval allows, each clamped to `min` (ADR 0139).",
+        freshness_doc = "Freshness metrics of a Continuous crawl: revisits overdue, lag,\nrevisit outcome counts and trusted `<lastmod>` hosts, overall and\nper domain (ADR 0139). Absent on a batch crawl.",
+        prefix {}
+    }
 }
 
 /// Freshness metrics of a Continuous crawl (ADR 0139): revisits overdue,
@@ -290,117 +349,35 @@ pub struct DomainFreshness {
     pub trusted_lastmod_hosts: Vec<String>,
 }
 
-// ADR 0139: `RunReportSoFar` carries the same parts as `RunReport` without
-// Verdict, Completeness, or `ended_at`, so `RunReport`'s fields stay required.
-// jscpd:ignore-start
-/// What `run.report_so_far` answers for a Continuous crawl while it runs
-/// (ADR 0139): built from the same parts as the Run report, with no Verdict
-/// and no Completeness.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunReportSoFar {
-    /// The Run's ID.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub run_id: RunId,
-    /// Where it stands in its lifecycle (`running` while live).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub lifecycle: Lifecycle,
-    /// Why it stopped, if it already ended stopped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub stop_reason: Option<StopReason>,
-    /// When it started.
-    #[serde(with = "crate::point_in_time")]
-    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
-    pub started_at: SystemTime,
-    /// What it has used so far, as the Usage ledger charged it, with the
-    /// Limits that apply to it (ADR 0101).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage: RunUsage,
-    /// Every setting that weakened a safeguard for it (ADR 0028).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub weakened: Vec<WeakenedSetting>,
-    /// What it did with its Plan file (ADR 0091).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub plan: Option<PlanReport>,
-    /// The version of the Operator policy it ran under, when one applied
-    /// (ADR 0031).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub policy_version: Option<String>,
-    /// Each effective value it runs with, when recorded (ADR 0028).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub settings: Option<Vec<ExplainedSetting>>,
-    /// Each Plugin that ran (ADRs 0016 and 0033).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub plugins: Option<Vec<PluginRun>>,
-    /// What the areas warn of so far, each with a code and a message.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub warnings: Vec<RunWarning>,
-    /// What it did with the Response recording its start named (ADR 0105).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording: Option<RecordingReport>,
-    /// The Clean-up rules version and publication date the Run holds to, and
-    /// any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
-    /// 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub clean_up_rules: Option<CleanUpRulesReport>,
-    /// The last Checkpoint written of it in this engine, when one was.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub checkpoint: Option<Checkpoint>,
-    /// Why the Run did nothing, if applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub nothing_done: Option<NothingDone>,
-    /// Each Effect left uncertain so far (ADR 0106).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub uncertain_effects: Option<Vec<UncertainEffect>>,
-    /// The error that ended it, if it already ended failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub error: Option<EndingError>,
-    /// How its requests ended so far.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub requests: Option<RequestCounts>,
-    /// Its Records so far, per Dataset (ADR 0103).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub records: Option<Vec<DatasetRecords>>,
-    /// Each Sink that applies to it (ADRs 0026 and 0103).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sinks: Option<Vec<SinkReport>>,
-    /// Its Frontier's learned URL rules so far (ADR 0005).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub learned_rules: Option<Vec<LearnedRule>>,
-    /// Each sitemap seed's sitemaps so far.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sitemaps: Option<Vec<SitemapReport>>,
-    /// Each syndication source's reads, failures and entry counts so far (ADR 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sources: Option<Vec<SourceReport>>,
-    /// URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub revisits_at_min: Option<Vec<String>>,
-    /// Freshness metrics overall and per domain (ADR 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub freshness: Option<FreshnessReport>,
+with_crawl_report_fields! {
+    crate::run::run_report_struct;
+    /// What `run.report_so_far` answers for a Continuous crawl while it runs
+    /// (ADR 0139): built from the same parts as the Run report, with no Verdict
+    /// and no Completeness.
+    pub struct RunReportSoFar {
+        requests_doc = "How its requests ended so far.",
+        records_doc = "Its Records so far, per Dataset (ADR 0103).",
+        learned_rules_doc = "Its Frontier's learned URL rules so far (ADR 0005).",
+        sitemaps_doc = "Each sitemap seed's sitemaps so far.",
+        sources_doc = "Each syndication source's reads, failures and entry counts so far (ADR 0139).",
+        revisits_at_min_doc = "URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139).",
+        freshness_doc = "Freshness metrics overall and per domain (ADR 0139).",
+        prefix {
+            lifecycle_doc = "Where it stands in its lifecycle (`running` while live).",
+            stop_reason_doc = "Why it stopped, if it already ended stopped.",
+            after_stop_reason {}
+            after_started_at {}
+            usage_doc = "What it has used so far, as the Usage ledger charged it, with the\nLimits that apply to it (ADR 0101).",
+            settings_doc = "Each effective value it runs with, when recorded (ADR 0028).",
+            warnings_doc = "What the areas warn of so far, each with a code and a message.",
+            clean_up_rules_doc = "The Clean-up rules version and publication date the Run holds to, and\nany switches adopted under `clean_up.follow_latest` (ADRs 0047 and\n0139).",
+            after_clean_up_rules {}
+            nothing_done_doc = "Why the Run did nothing, if applicable.",
+            uncertain_effects_doc = "Each Effect left uncertain so far (ADR 0106).",
+            error_doc = "The error that ended it, if it already ended failed.",
+        }
+    }
 }
-// jscpd:ignore-end
 
 impl RunReportSoFar {
     /// Projects a [`CrawlRunReport`] assembled from a Continuous crawl's
@@ -485,44 +462,16 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-/// How a crawl's requests ended (ADR 0079).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RequestCounts {
-    /// How many succeeded.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub succeeded: u64,
-    /// How many failed.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub failed: u64,
-    /// How many were skipped.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub skipped: u64,
-    /// How many a site blocked.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub blocked: u64,
-    /// How many Continuous crawl revisits ended unchanged (ADR 0139).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub unchanged: u64,
-    /// How many Continuous crawl URLs ended gone (ADR 0139).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub gone: u64,
-    /// How many were left pending.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub pending: u64,
-    /// The skipped ones, by skip reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_skip_reason: Vec<CountOf>,
-    /// The failed ones, by Error code.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_error_code: Vec<CountOf>,
-    /// The blocked ones, by Block cause.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_block_cause: Vec<CountOf>,
+super::request_counts_struct! {
+    /// How a crawl's requests ended (ADR 0079).
+    pub struct RequestCounts {
+        leading {}
+        middle {
+            /// How many were left pending.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub pending: u64,
+        }
+    }
 }
 
 /// How many requests ended for one reason, code or cause.

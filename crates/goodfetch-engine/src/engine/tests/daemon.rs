@@ -268,7 +268,7 @@ async fn answers(dialer: &InMemoryDialer) -> bool {
     answered
 }
 
-/// Covers: story:3-11, story:3-12
+/// Covers: `story:3-11`, `story:3-12`
 #[test]
 fn a_daemon_answers_a_hello_that_carries_its_token() {
     let (_, answer) = daemon(
@@ -301,7 +301,7 @@ fn a_daemon_answers_a_hello_that_carries_its_token() {
     );
 }
 
-/// Covers: story:3-12
+/// Covers: `story:3-12`
 #[rstest]
 #[case::no_token(hello_with("collie", "0.1", "cli", None))]
 #[case::another_token(hello_with("collie", "0.1", "cli", Some("a-guessed-token")))]
@@ -330,7 +330,7 @@ fn a_daemon_closes_unanswered_a_connection_that_does_not_open_with_hello_and_its
     assert_eq!(answer, None);
 }
 
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[test]
 fn a_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     let (end, (before, after)) = daemon(
@@ -355,7 +355,7 @@ fn a_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
 /// A Client keeps the Daemon past its idle timeout while it is connected
 /// (ADR 0024).
 ///
-/// Covers: story:3-18, story:3-19
+/// Covers: `story:3-18`, `story:3-19`
 #[rstest]
 #[case::the_cli("cli")]
 #[case::a_script("sdk_typescript")]
@@ -385,7 +385,7 @@ fn a_connected_client_keeps_the_daemon_past_its_idle_timeout(#[case] surface: &s
 /// whose `hello` asks to keep the Daemon alive holds it past its idle
 /// timeout as any other Client does.
 ///
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[rstest]
 #[case::observing(false, false)]
 #[case::keeping_it_alive(true, true)]
@@ -412,7 +412,7 @@ fn a_kennel_holds_off_the_idle_stop_only_when_it_asks_to_keep_the_daemon_alive(
     );
 }
 
-/// Covers: story:3-18
+/// Covers: `story:3-18`
 #[test]
 fn a_kept_alive_daemon_never_stops_idle_and_stops_when_asked() {
     let options = DaemonOptions {
@@ -445,7 +445,7 @@ fn a_kept_alive_daemon_never_stops_idle_and_stops_when_asked() {
 /// Client, or the person a person's Client acts for, the OS user of an
 /// engine without accounts, and the Connection closed under it (ADR 0113).
 ///
-/// Covers: story:11-48, operation:daemon.stop
+/// Covers: `story:11-48`, `operation:daemon.stop`
 #[rstest]
 #[case::by_a_persons_client(
     cli_hello(),
@@ -490,7 +490,7 @@ fn a_stop_from_another_client_cancels_a_call_in_flight_naming_its_connection(
 /// A Schedule's hold keeps the Daemon past its idle timeout until it drops
 /// (ADR 0036).
 ///
-/// Covers: story:3-18
+/// Covers: `story:3-18`
 #[test]
 fn a_hold_keeps_the_daemon_running_until_it_drops() {
     let holds = Holds::new();
@@ -519,7 +519,7 @@ fn a_hold_keeps_the_daemon_running_until_it_drops() {
     );
 }
 
-/// Covers: story:3-24, operation:daemon.status
+/// Covers: `story:3-24`, `operation:daemon.status`
 #[test]
 fn daemon_status_counts_its_clients_and_live_runs() {
     let (_, status) = daemon(
@@ -554,7 +554,7 @@ fn daemon_status_counts_its_clients_and_live_runs() {
 /// A Client's crash stops only the Runs it started; another Client's go on
 /// (ADR 0078).
 ///
-/// Covers: story:3-23, story:3-24
+/// Covers: `story:3-23`, `story:3-24`
 #[test]
 fn the_end_of_one_clients_connection_stops_only_its_runs() {
     let env = TestEnv::new();
@@ -591,7 +591,7 @@ fn the_end_of_one_clients_connection_stops_only_its_runs() {
 /// Connection starts outlive it: the next command finds them live (ADRs
 /// 0024 and 0088).
 ///
-/// Covers: story:11-199
+/// Covers: `story:11-199`
 #[test]
 fn the_runs_a_cli_connection_starts_outlive_it() {
     let env = TestEnv::new();
@@ -630,7 +630,7 @@ fn the_runs_a_cli_connection_starts_outlive_it() {
 /// Connection, as a CLI command's Runs do (ADR 0141): the next Client finds
 /// it live.
 ///
-/// Covers: story:11-199, operation:run.resume
+/// Covers: `story:11-199`, `operation:run.resume`
 #[test]
 fn a_run_a_kennel_connection_resumes_outlives_it() {
     let env = TestEnv::new();
@@ -669,7 +669,7 @@ fn a_run_a_kennel_connection_resumes_outlives_it() {
 /// started from the CLI runs to its end; once it ended, the Daemon stops
 /// idle as before (608-O1).
 ///
-/// Covers: story:3-18, story:11-199, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `story:11-199`, `setting:daemon.idle_timeout`
 #[test]
 fn a_run_that_outlived_its_cli_command_keeps_the_daemon_until_it_ends() {
     let env = TestEnv::new();
@@ -714,7 +714,7 @@ fn a_run_that_outlived_its_cli_command_keeps_the_daemon_until_it_ends() {
     );
 }
 
-/// Covers: error:not_a_daemon
+/// Covers: `error:not_a_daemon`
 #[test]
 fn an_attached_engine_answers_daemon_status_with_not_a_daemon() {
     let received = super::exchange(
@@ -732,7 +732,7 @@ fn an_attached_engine_answers_daemon_status_with_not_a_daemon() {
 /// only when it is not the pick and is idle; the refusal says so, and the
 /// Client waits for the pick (ADR 0098).
 ///
-/// Covers: story:3-5, story:3-138, error:not_in_product
+/// Covers: `story:3-5`, `story:3-138`, `error:not_in_product`
 #[rstest]
 #[case::idle_and_not_the_pick(false, false, true)]
 #[case::busy_and_not_the_pick(false, true, false)]
@@ -755,7 +755,7 @@ fn a_daemon_refusing_a_product_hands_over_only_when_idle_and_not_the_pick(
 /// A Daemon that refuses a Client by version hands over to its major's pick
 /// when it is not the pick and is idle; the refusal says so (ADR 0098).
 ///
-/// Covers: story:3-5, story:3-138, error:protocol_version_unsupported
+/// Covers: `story:3-5`, `story:3-138`, `error:protocol_version_unsupported`
 #[test]
 fn a_daemon_refusing_a_version_hands_over_when_idle_and_not_the_pick() {
     assert_eq!(
@@ -809,7 +809,7 @@ fn refusal(refused: Value, pick: bool, busy: bool) -> (Value, bool, u32) {
 /// after the refusal meets an open Connection, never a closed one: the
 /// Client reads the refusal and then the end (ADR 0066).
 ///
-/// Covers: story:3-132, error:protocol_version_unsupported
+/// Covers: `story:3-132`, `error:protocol_version_unsupported`
 #[test]
 fn a_call_written_after_a_refused_hello_meets_an_open_connection() {
     let (_, (code, ended, written)) = daemon(
@@ -841,7 +841,7 @@ fn a_call_written_after_a_refused_hello_meets_an_open_connection() {
 /// A refused Client that never closes is closed all the same: the Daemon
 /// stops reading what it sends.
 ///
-/// Covers: story:3-132
+/// Covers: `story:3-132`
 #[test]
 fn a_refused_client_that_never_closes_is_closed() {
     let (_, written) = daemon(
@@ -869,7 +869,7 @@ fn a_refused_client_that_never_closes_is_closed() {
 /// Kennel that only observes is left and no Run is live (ADRs 0098 and
 /// 0141).
 ///
-/// Covers: story:3-138
+/// Covers: `story:3-138`
 #[test]
 fn a_daemon_not_the_pick_hands_over_once_only_an_observing_kennel_is_left() {
     let handovers = no_handover();
@@ -903,7 +903,7 @@ fn a_daemon_not_the_pick_hands_over_once_only_an_observing_kennel_is_left() {
 /// Kennel whose `hello` asks to keep the Daemon alive holds the handover
 /// off while it stays connected.
 ///
-/// Covers: story:3-138
+/// Covers: `story:3-138`
 #[rstest]
 #[case::observing(false, 1)]
 #[case::keeping_it_alive(true, 0)]
@@ -943,9 +943,9 @@ fn a_daemon_not_the_pick_hands_over_with_only_a_kennel_left_unless_it_keeps_the_
 /// unraised its new Run starts, and it keeps its Client until the Client
 /// leaves (ADR 0098).
 ///
-/// Covers: story:3-144, story:3-138
+/// Covers: `story:3-144`, `story:3-138`
 #[rstest]
-/// Covers: error:format_version_unsupported
+/// Covers: `error:format_version_unsupported`
 #[case::raised(true, (Some("format_version_unsupported".to_owned()), true, 1))]
 #[case::unraised(false, (None, false, 0))]
 fn a_daemon_locked_out_of_the_run_index_hands_over_once_its_runs_end(
@@ -992,7 +992,7 @@ fn a_daemon_locked_out_of_the_run_index_hands_over_once_its_runs_end(
 /// rebuilds, from its run state, the row of the Run that ended after the
 /// lockout, which the index still listed as running (ADRs 0031 and 0098).
 ///
-/// Covers: story:3-144
+/// Covers: `story:3-144`
 #[test]
 fn the_pick_rebuilds_the_row_a_locked_out_daemon_could_not_write() {
     let env = TestEnv::new();
@@ -1071,7 +1071,7 @@ fn raise_the_run_index(major: &std::path::Path, lowest_minor: u16) {
 /// answered and changes nothing, and the Daemon ends handed over within a
 /// bound.
 ///
-/// Covers: story:3-138, operation:daemon.stop
+/// Covers: `story:3-138`, `operation:daemon.stop`
 #[test]
 fn a_stop_asked_while_a_handover_is_decided_ends_the_daemon_handed_over() {
     let env = TestEnv::new();
@@ -1144,7 +1144,7 @@ fn a_stop_asked_while_a_handover_is_decided_ends_the_daemon_handed_over() {
 /// more such ends than the Daemon holds never keep it from ending at its
 /// drain grace.
 ///
-/// Covers: story:3-99
+/// Covers: `story:3-99`
 #[test]
 fn connections_that_end_while_the_daemon_drains_never_keep_it_from_ending() {
     let env = TestEnv::new();
@@ -1276,7 +1276,7 @@ fn resumed(engine: &Engine, env: &TestEnv, run_id: &str) -> Value {
 /// next safe point with a Checkpoint, `stopped` for the drain and
 /// resumable by its Run ID on the next start, and the Daemon ends.
 ///
-/// Covers: story:3-99, operation:run.resume
+/// Covers: `story:3-99`, `operation:run.resume`
 #[test]
 fn a_drained_daemon_stops_each_live_run_with_a_checkpoint_resumable_by_its_run_id() {
     let env = TestEnv::new();
@@ -1317,7 +1317,7 @@ fn a_drained_daemon_stops_each_live_run_with_a_checkpoint_resumable_by_its_run_i
 /// then stays `running`, resumable from its run file (ADR 0049), and the
 /// Daemon logs how many it left so.
 ///
-/// Covers: story:3-99, error:daemon_draining
+/// Covers: `story:3-99`, `error:daemon_draining`
 #[test]
 fn a_draining_daemon_refuses_runs_and_ends_at_its_grace_leaving_a_stuck_run_resumable() {
     let env = TestEnv::new();

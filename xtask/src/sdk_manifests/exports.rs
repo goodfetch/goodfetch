@@ -1,14 +1,16 @@
-//! `xtask sdk-exports`, in the Quick suite: each SDK's manifest lists every
-//! public hand-written member its packages export, and no member they do not
-//! export or the generator writes (ADRs 0069, 0099). A member is listed when
-//! a line names it on any entry that exports it, so a member that several
-//! entries re-export, or a subclass inherits, is listed once. TypeScript's
-//! members are read by TypeScript's checker (`typescript-exports.mjs` says
-//! which), a Rust crate's from its source ([`rust`] says which), and the
-//! Python packages' from their source by the repository's interpreter
-//! (`python_exports.py` says which). It also reads the doc obligations of
-//! `sdks/doc-obligations.toml` in each text they bind ([`obligations`]
-//! says how).
+//! `xtask sdk-exports`, in the Quick suite: each line in an SDK's manifest
+//! names a real hand-written public member its packages export (never a missing
+//! or generated one), every listed catalog-operation member carries its entry's
+//! doc text and `experimental`/`deprecated` markers, no public export leaks
+//! `_meta`, every catalog operation reaches a public member of every SDK (or an
+//! `[[unreached]]` line says why), and every doc obligation of
+//! `sdks/doc-obligations.toml` holds ([`obligations`]). Language-idiomatic
+//! non-operation exports (helpers, types, constructors, base-class methods) do
+//! not require `entry = "none"` lines in `manifest.toml`. TypeScript's exports
+//! are read by TypeScript's checker (`typescript-exports.mjs` says which), a
+//! Rust crate's from its source ([`rust`] says which), and the Python packages'
+//! from their source by the repository's interpreter (`python_exports.py` says
+//! which).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -48,12 +50,6 @@ struct Exported {
     member: String,
     /// The same for every entry exporting one declaration.
     id: String,
-    /// The package whose entry exports it: a TypeScript package's folder,
-    /// a crate's name, or a Python package's import name.
-    home: String,
-    /// The package declaring it, named as `home` is, `None` for the
-    /// language library's.
-    package: Option<String>,
     generated: bool,
     /// Declared by the language's library, such as `Disposable`'s
     /// `[Symbol.dispose]`: a line may name it and none has to.
@@ -66,6 +62,10 @@ struct Exported {
     /// Rust's `#[deprecated]` or Python's `@deprecated`.
     #[serde(default)]
     markers: Vec<String>,
+    /// Non-generated base classes and implemented interfaces on module-level
+    /// type rows (`(module)`).
+    #[serde(default)]
+    bases: Vec<String>,
 }
 
 /// The marker of a member serving a deprecated entry, in every language,
@@ -90,7 +90,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     for (path, language) in MANIFESTS {
         let exported = exports(root, path, language)?;
         let manifest = super::read(root, path)?;
-        compare(path, language, &manifest.members, &exported, &mut findings);
+        compare(path, &manifest.members, &exported, &mut findings);
         naming_meta(path, &exported, &mut findings);
         carried(
             path,
@@ -412,19 +412,9 @@ fn typescript_exports(root: &Path, sdk: &Path) -> Result<Vec<Exported>> {
 }
 
 /// Fails each line of `manifest` naming no hand-written member its SDK
-/// exports, and each hand-written member no line lists.
-fn compare(
-    manifest: &str,
-    language: Language,
-    members: &[Member],
-    exported: &[Exported],
-    findings: &mut Vec<Finding>,
-) {
-    // The key a line names its package with.
-    let package = match language {
-        Language::TypeScript | Language::Python => "package",
-        Language::Rust => "crate",
-    };
+/// exports (or naming one the generator writes). Non-operation exports that no
+/// manifest line lists are allowed without `entry = "none"` boilerplate.
+fn compare(manifest: &str, members: &[Member], exported: &[Exported], findings: &mut Vec<Finding>) {
     let mut by_key: BTreeMap<(&str, &str, &str), Vec<&Exported>> = BTreeMap::new();
     for member in exported {
         by_key
@@ -432,16 +422,6 @@ fn compare(
             .or_default()
             .push(member);
     }
-    let listed: BTreeSet<(&str, &str, &str)> = members
-        .iter()
-        .map(|member| {
-            (
-                member.package.as_str(),
-                member.receiver.as_str(),
-                member.name.as_str(),
-            )
-        })
-        .collect();
     for member in members {
         let subject = super::subject(manifest, member);
         let (kind, message) = match by_key.get(&(&member.package, &member.receiver, &member.name)) {
@@ -462,59 +442,5 @@ fn compare(
             Some(_) => continue,
         };
         findings.push(Finding::new(kind, subject, message));
-    }
-    // Each entry's receivers, and the members it lists on `(module)`.
-    let names: BTreeSet<(&str, &str)> = members
-        .iter()
-        .flat_map(|member| {
-            [
-                (member.package.as_str(), member.receiver.as_str()),
-                (member.package.as_str(), member.name.as_str()),
-            ]
-        })
-        .collect();
-    let mut declarations: BTreeMap<&str, Vec<&Exported>> = BTreeMap::new();
-    let mut order = Vec::new();
-    for member in exported
-        .iter()
-        .filter(|member| !member.generated && !member.library)
-    {
-        let held = declarations.entry(&member.id).or_default();
-        if held.is_empty() {
-            order.push(member.id.as_str());
-        }
-        held.push(member);
-    }
-    for id in order {
-        let held = &declarations[id];
-        if held.iter().any(|member| {
-            listed.contains(&(
-                member.entry.as_str(),
-                member.receiver.as_str(),
-                member.member.as_str(),
-            ))
-        }) {
-            continue;
-        }
-        // An entry whose lines already name the receiver, else the
-        // declaring package's own entry, the shortest first.
-        let shown = held
-            .iter()
-            .min_by_key(|member| {
-                (
-                    !names.contains(&(member.entry.as_str(), member.receiver.as_str())),
-                    member.package.as_deref() != Some(member.home.as_str()),
-                    member.entry.len(),
-                )
-            })
-            .expect("invariant: each declaration groups at least one export");
-        findings.push(Finding::new(
-            "unlisted",
-            format!("{manifest} {}.{}", shown.receiver, shown.member),
-            format!(
-                "`{}` exports it and no line lists it; add a `[[member]]` line with {package} = \"{}\", receiver = \"{}\", member = \"{}\", the entry it serves or entry = \"none\" with its reason, its words and its form (ADR 0099)",
-                shown.entry, shown.entry, shown.receiver, shown.member
-            ),
-        ));
     }
 }

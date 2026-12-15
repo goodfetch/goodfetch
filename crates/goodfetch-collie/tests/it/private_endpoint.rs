@@ -73,7 +73,7 @@ fn socket_mode(private: &PrivateEndpoint) -> u32 {
     }
 }
 
-/// Covers: story:3-17
+/// Covers: `story:3-17`
 #[test]
 fn an_attached_engine_reports_its_private_endpoint_where_a_second_connection_with_its_token_is_accepted()
  {
@@ -101,7 +101,7 @@ fn an_attached_engine_reports_its_private_endpoint_where_a_second_connection_wit
 /// found in the Audit log: the token of an earlier Attached engine, which
 /// ended with it, is expired.
 ///
-/// Covers: story:3-17, story:4-21, story:4-24, story:4-90
+/// Covers: `story:3-17`, `story:4-21`, `story:4-24`, `story:4-90`
 #[test]
 fn the_private_endpoint_passes_its_endpoint_table_rows() {
     let env = TestEnv::new();
@@ -149,7 +149,7 @@ fn owner(env: &TestEnv, run_id: &str) -> Value {
     owner.map_or(Value::Null, |owner| serde_json::from_str(&owner).unwrap())
 }
 
-/// Covers: story:3-17, operation:run.abort
+/// Covers: `story:3-17`, `operation:run.abort`
 #[test]
 fn the_daemon_forwards_an_abort_of_an_attached_engines_run_to_its_private_endpoint() {
     let env = TestEnv::new();

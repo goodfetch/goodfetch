@@ -31,7 +31,6 @@ describe("A start on the Scripted engine as the Attached engine", { tags: ["herm
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/start-reaches-its-run.json");
       const { logger, logged, stderr } = startRecordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
 
       const begun = await collie.start({ runId: "nightly", tags: ["shop", "eu"] });
@@ -121,7 +120,6 @@ describe("A start on an Attached engine", { tags: ["hermetic"] }, () => {
     "begins, refuses a live Run, resumes, returns a finished Run ended, and refuses tags past their bounds",
     { tags: ["story:11-126", "story:11-127"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
 
       const begun = await collie.start({ runId: "held", tags: ["shop"] });

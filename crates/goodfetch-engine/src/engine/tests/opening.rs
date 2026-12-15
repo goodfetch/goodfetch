@@ -33,7 +33,7 @@ fn refusals(records: &[String], reason: &str) -> usize {
         .count()
 }
 
-/// Covers: setting:timeout.hello
+/// Covers: `setting:timeout.hello`
 #[test]
 fn a_client_that_never_says_hello_is_closed_at_the_deadline() {
     let mut closed = None;
@@ -59,7 +59,7 @@ fn a_client_that_never_says_hello_is_closed_at_the_deadline() {
     );
 }
 
-/// Covers: setting:network.max_hello_size
+/// Covers: `setting:network.max_hello_size`
 #[test]
 fn a_first_line_past_the_opening_bound_is_closed_before_it_ends_with_one_refusal() {
     let mut closed = None;
@@ -97,7 +97,7 @@ fn a_first_line_past_the_opening_bound_is_closed_before_it_ends_with_one_refusal
     );
 }
 
-/// Covers: setting:audit.refusals_per_minute
+/// Covers: `setting:audit.refusals_per_minute`
 #[test]
 fn a_thousand_wrong_tokens_record_the_minutes_limit_and_one_entry_that_counts_the_rest() {
     const TRIES: usize = 1000;

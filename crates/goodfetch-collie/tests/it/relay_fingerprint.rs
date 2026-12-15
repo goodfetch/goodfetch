@@ -7,10 +7,6 @@
 //! terminated by trusting its authority for them (`tls.trusted_cas`); its
 //! observations are the oracle.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the direct case launches the pinned build itself and waits for it on the test's own thread"
 )]
@@ -167,7 +163,7 @@ fn requests_for(proving_ground: &ProvingGround, host: &str, target: &str) -> Vec
 /// ALPS payload is the build's captured one, compared in process
 /// (`terminate_tests`), since the Proving ground accepts no ALPS.
 ///
-/// Covers: story:4-39, setting:tls.trusted_cas, operation:page.goto
+/// Covers: `story:4-39`, `setting:tls.trusted_cas`, `operation:page.goto`
 #[test]
 fn a_terminated_host_sees_the_fingerprint_the_build_shows_connecting_directly() {
     if skipped_without_gui_session(
@@ -218,7 +214,7 @@ fn a_terminated_host_sees_the_fingerprint_the_build_shows_connecting_directly() 
 /// handshake arrived: one the first Session had in flight as it closed, a
 /// favicon's retry say, may reach the site after `session.close` answered.
 ///
-/// Covers: story:4-39, operation:run.new_session, operation:session.close
+/// Covers: `story:4-39`, `operation:run.new_session`, `operation:session.close`
 #[test]
 fn a_returning_navigation_resumes_the_upstream_tls_session_and_a_new_session_does_not() {
     let env = TestEnv::new();

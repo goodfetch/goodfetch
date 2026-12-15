@@ -3,12 +3,6 @@
 //! interception's per-request pipeline.
 
 mod scenarios;
-#[path = "../src/sync.rs"]
-#[expect(
-    unused_imports,
-    reason = "the scenario's relay uses Mutex and MutexGuard from sync, not AsyncMutex"
-)]
-mod sync;
 
 use std::hint::black_box;
 
@@ -25,7 +19,7 @@ library_benchmark_group!(name = guard, benchmarks = check_and_arm);
 
 #[library_benchmark]
 #[bench::thousand_requests_with_filter_lists(args = (1000), setup = scenarios::filter_lists)]
-fn intercept((count, blocking): (usize, scenarios::steps::Blocking)) -> usize {
+fn intercept((count, blocking): (usize, scenarios::Blocking)) -> usize {
     black_box(scenarios::intercept(black_box(count), &blocking))
 }
 

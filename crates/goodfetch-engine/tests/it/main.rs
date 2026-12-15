@@ -8,10 +8,6 @@
 // A disallowed method is expected only on the item that calls it, so a new
 // call elsewhere, such as `Instant::now`, fails the lint.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]

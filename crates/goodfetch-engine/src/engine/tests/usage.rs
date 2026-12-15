@@ -475,7 +475,7 @@ pub(super) fn replies_from(
     })
 }
 
-/// Covers: story:3-71
+/// Covers: `story:3-71`
 #[test]
 fn a_run_that_cannot_take_another_slice_stops_at_its_next_safe_point_naming_the_limit() {
     let env = TestEnv::new();
@@ -509,7 +509,7 @@ fn a_run_that_cannot_take_another_slice_stops_at_its_next_safe_point_naming_the_
     );
 }
 
-/// Covers: story:3-71, error:limit_reached
+/// Covers: `story:3-71`, `error:limit_reached`
 #[test]
 fn a_new_run_is_refused_with_limit_reached_naming_the_scope_and_period() {
     let env = TestEnv::new();
@@ -538,7 +538,7 @@ fn a_new_run_is_refused_with_limit_reached_naming_the_scope_and_period() {
     );
 }
 
-/// Covers: story:3-79, operation:usage.list, operation:usage.set
+/// Covers: `story:3-79`, `operation:usage.list`, `operation:usage.set`
 #[test]
 fn usage_lists_the_usage_against_each_limit_by_scope() {
     let env = TestEnv::new();
@@ -613,7 +613,7 @@ fn paid_fetch_set_by(product: Product) -> Value {
 
 /// `paid_fetch` is a usage kind only Foxhound carries: a Collie engine
 /// refuses a Limit on it with `not_in_product`.
-/// Covers: story:3-67, error:not_in_product
+/// Covers: `story:3-67`, `error:not_in_product`
 #[test]
 fn a_collie_engine_refuses_a_paid_fetch_limit_with_not_in_product() {
     assert_eq!(paid_fetch_set_by(Product::Collie), json!("not_in_product"));
@@ -621,13 +621,13 @@ fn a_collie_engine_refuses_a_paid_fetch_limit_with_not_in_product() {
 
 /// `paid_fetch` is a usage kind only Foxhound carries: a Foxhound engine
 /// holds a Limit on it.
-/// Covers: story:3-67
+/// Covers: `story:3-67`
 #[test]
 fn a_foxhound_engine_holds_a_paid_fetch_limit() {
     assert_eq!(paid_fetch_set_by(Product::Foxhound), Value::Null);
 }
 
-/// Covers: story:3-74, error:limit_not_understood
+/// Covers: `story:3-74`, `error:limit_not_understood`
 #[test]
 fn a_limit_a_newer_engine_wrote_refuses_runs_with_limit_not_understood() {
     let env = TestEnv::new();
@@ -757,7 +757,7 @@ fn called_on(
 /// that needs another Slice still waits for a thread, and is made once one
 /// is let go.
 ///
-/// Covers: story:3-67
+/// Covers: `story:3-67`
 #[test]
 fn a_change_the_runs_slices_cover_makes_no_blocking_call_and_one_that_needs_a_slice_does() {
     let env = TestEnv::new();
@@ -810,7 +810,7 @@ fn runtime_of_several_threads() -> tokio::runtime::Runtime {
 /// state after a later one would leave a Slice's journaled Usage below
 /// what was journaled before, or below what the Run used of it.
 ///
-/// Covers: story:3-72
+/// Covers: `story:3-72`
 #[test]
 fn charges_of_several_tasks_at_once_are_journaled_in_the_order_they_were_made() {
     let env = TestEnv::new();
@@ -840,7 +840,7 @@ fn charges_of_several_tasks_at_once_are_journaled_in_the_order_they_were_made() 
 /// tell a process's death from a power cut (ADR 0138's note of #1926). A
 /// Limit is then over-charged, never under-charged.
 ///
-/// Covers: story:3-72
+/// Covers: `story:3-72`
 #[rstest]
 #[case::each_charge_journaled(json!({ "run_id": "orphan", "amount": 4 }), 4)]
 #[case::charges_journaled_in_one_write(json!({ "run_id": "orphan", "unjournaled": 4, "amount": 0 }), 10)]
@@ -874,7 +874,7 @@ fn the_next_engine_to_open_the_ledger_charges_a_dead_engines_slices_what_its_run
 /// be over-charged by as much as the reclaim charged past its journal (ADR
 /// 0138's note of #1926); one whose every charge was synced says nothing.
 ///
-/// Covers: story:3-72
+/// Covers: `story:3-72`
 #[rstest]
 #[case::charged_in_a_claims_write(json!({ "run_id": "orphan", "unjournaled": 4, "amount": 0 }), json!(["limit_may_be_over_charged"]))]
 #[case::each_charge_synced(json!({ "run_id": "orphan", "amount": 4 }), json!([]))]
@@ -921,7 +921,7 @@ fn dollars_a_month(amount: u64) -> Value {
     })
 }
 
-/// Covers: story:3-70
+/// Covers: `story:3-70`
 #[rstest]
 #[case::an_open_reservation_at_its_worst_case(json!({ "run_id": "solver", "worst": 50_000 }), 50_000)]
 #[case::a_settled_one_at_its_cost(json!({ "run_id": "solver", "worst": 50_000, "cost": 30_000 }), 30_000)]
@@ -947,7 +947,7 @@ fn the_next_engine_charges_a_dead_engines_reservations_as_its_run_journaled_them
     );
 }
 
-/// Covers: story:3-70
+/// Covers: `story:3-70`
 #[test]
 fn a_worst_case_beyond_what_a_currency_limit_has_left_is_refused_before_it_is_paid() {
     let env = TestEnv::new();
@@ -977,7 +977,7 @@ fn a_worst_case_beyond_what_a_currency_limit_has_left_is_refused_before_it_is_pa
     );
 }
 
-/// Covers: story:3-76
+/// Covers: `story:3-76`
 #[rstest]
 #[case::with_no_currency_limit(None, json!(true))]
 #[case::under_a_currency_limit(Some(dollars_a_month(1_000_000)), Value::Null)]
@@ -1004,7 +1004,7 @@ fn a_run_that_can_spend_money_no_limit_caps_is_marked_uncapped(
     );
 }
 
-/// Covers: story:3-74
+/// Covers: `story:3-74`
 #[test]
 fn a_live_run_meeting_a_limit_it_cannot_evaluate_stops_at_its_next_safe_point() {
     let env = TestEnv::new();
@@ -1042,7 +1042,7 @@ fn a_live_run_meeting_a_limit_it_cannot_evaluate_stops_at_its_next_safe_point() 
     );
 }
 
-/// Covers: story:3-75, operation:usage.raise, error:person_required
+/// Covers: `story:3-75`, `operation:usage.raise`, `error:person_required`
 #[rstest]
 #[case::from_an_sdk("sdk_typescript")]
 #[case::from_an_agent("mcp")]
@@ -1069,7 +1069,7 @@ fn raising_a_limit_is_refused_to_any_surface_but_a_persons(#[case] surface: &str
     );
 }
 
-/// Covers: story:3-75, operation:usage.raise
+/// Covers: `story:3-75`, `operation:usage.raise`
 #[test]
 fn a_person_raises_a_limit_in_place_keeping_the_usage_counted_against_it() {
     let env = TestEnv::new();
@@ -1099,7 +1099,7 @@ fn a_person_raises_a_limit_in_place_keeping_the_usage_counted_against_it() {
     );
 }
 
-/// Covers: story:3-75
+/// Covers: `story:3-75`
 #[test]
 fn a_client_lowering_a_persons_limit_adds_its_own_row_and_the_persons_stays() {
     let env = TestEnv::new();
@@ -1129,7 +1129,7 @@ fn a_client_lowering_a_persons_limit_adds_its_own_row_and_the_persons_stays() {
     );
 }
 
-/// Covers: story:3-75, operation:usage.set
+/// Covers: `story:3-75`, `operation:usage.set`
 #[test]
 fn a_client_sets_limits_only_on_its_own_work() {
     let env = TestEnv::new();
@@ -1151,7 +1151,7 @@ fn a_client_sets_limits_only_on_its_own_work() {
     assert_eq!(replies[0]["error"]["code"], json!(-32602));
 }
 
-/// Covers: story:3-77
+/// Covers: `story:3-77`
 #[test]
 fn an_engine_writes_the_install_limit_of_its_managed_operator_policy_when_it_starts() {
     let env = TestEnv::new();
@@ -1182,7 +1182,7 @@ fn an_engine_writes_the_install_limit_of_its_managed_operator_policy_when_it_sta
 /// straight into the file is here, refuses the Run's next charge; at an
 /// hour, the Slices the Run holds still cover it.
 ///
-/// Covers: story:3-71, setting:usage.ledger_read_interval
+/// Covers: `story:3-71`, `setting:usage.ledger_read_interval`
 #[rstest]
 #[case::at_every_charge(0, Some(json!("limit_reached")))]
 #[case::an_hour_later(3_600_000, None)]
@@ -1250,7 +1250,7 @@ fn engine_with_notifier(notifier: super::RecordingNotifier) -> crate::Engine {
 /// marked sent, then marks it sent so no later engine sends it again
 /// (ADR 0041).
 ///
-/// Covers: story:3-73
+/// Covers: `story:3-73`
 #[test]
 fn reclaiming_a_dead_engines_slices_sends_unsent_threshold_notifications_once() {
     let env = TestEnv::new();
@@ -1323,7 +1323,7 @@ fn reclaiming_a_dead_engines_slices_sends_unsent_threshold_notifications_once() 
 /// `100 %`) across all three engines, and "Needs you" lists one `limit_reached`
 /// item from the Usage ledger (ADR 0041).
 ///
-/// Covers: story:3-73, story:11-273, setting:usage.thresholds
+/// Covers: `story:3-73`, `story:11-273`, `setting:usage.thresholds`
 #[test]
 fn three_engines_crossing_one_limit_together_send_each_threshold_notification_once() {
     let env = TestEnv::new();
@@ -1431,7 +1431,7 @@ fn three_engines_crossing_one_limit_together_send_each_threshold_notification_on
 /// engine seam while 100 % still adds the ledger-kept "Needs you" item
 /// (ADR 0041).
 ///
-/// Covers: story:11-273, setting:usage.thresholds
+/// Covers: `story:11-273`, `setting:usage.thresholds`
 #[test]
 fn custom_usage_thresholds_in_user_configuration_control_limit_threshold_notifications() {
     let env = TestEnv::new();

@@ -100,7 +100,7 @@ fn abort_then_finish() -> Contribution {
 /// A driver's finish that reaches a Run whose abort is ending it is a late
 /// event: the Run stays `stopped` by the abort (ADR 0128).
 ///
-/// Covers: story:3-151
+/// Covers: `story:3-151`
 #[test]
 fn a_finish_racing_an_abort_leaves_the_run_stopped_by_the_abort() {
     let env = TestEnv::new();
@@ -135,7 +135,7 @@ fn a_finish_racing_an_abort_leaves_the_run_stopped_by_the_abort() {
 /// A pause, a migration or a finish of a Run that already ended changes
 /// nothing: each answers the Run's report (ADR 0128).
 ///
-/// Covers: story:3-151
+/// Covers: `story:3-151`
 #[rstest::rstest]
 #[case::pause("run.pause")]
 #[case::migrate("run.migrate")]
@@ -170,7 +170,7 @@ fn a_stop_or_finish_of_an_ended_run_answers_its_report_unchanged(#[case] method:
 /// refused with `run_in_use`, as the Run's table says of a writer found
 /// (ADR 0102), and its state is left as it was.
 ///
-/// Covers: story:3-151, error:run_in_use, operation:run.resume
+/// Covers: `story:3-151`, `error:run_in_use`, `operation:run.resume`
 #[test]
 fn a_resume_of_a_run_another_writer_holds_is_run_in_use_and_changes_nothing() {
     let env = TestEnv::new();
@@ -207,7 +207,7 @@ fn a_resume_of_a_run_another_writer_holds_is_run_in_use_and_changes_nothing() {
 /// A second `hello` on an open Connection is refused with
 /// `invalid_request`, and the Connection goes on serving (ADR 0128).
 ///
-/// Covers: story:3-152
+/// Covers: `story:3-152`
 #[test]
 fn a_second_hello_is_invalid_request_and_the_connection_goes_on() {
     let env = TestEnv::new();

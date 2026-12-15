@@ -17,10 +17,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_client::HomeLayout;
@@ -76,19 +72,19 @@ fn refusal(reply: &Value) -> Value {
 /// A crawl whose Datasets cannot be declared is refused before its Run
 /// begins, naming the Dataset and, for a key, the field.
 ///
-/// Covers: story:6-266, operation:crawl.start
+/// Covers: `story:6-266`, `operation:crawl.start`
 #[rstest]
-/// Covers: error:dataset_duplicate
+/// Covers: `error:dataset_duplicate`
 #[case::a_second_dataset_of_one_name(
     json!([{ "name": "books" }, { "name": "books", "schema": book_schema() }]),
     json!({ "code": "dataset_duplicate", "details": { "dataset": "books" } }),
 )]
-/// Covers: error:dataset_key_invalid
+/// Covers: `error:dataset_key_invalid`
 #[case::a_key_on_a_field_the_schema_does_not_require(
     json!([{ "name": "books", "schema": book_schema(), "key": ["isbn", "price"] }]),
     json!({ "code": "dataset_key_invalid", "details": { "dataset": "books", "reason": "not_required", "field": "price" } }),
 )]
-/// Covers: error:dataset_key_invalid
+/// Covers: `error:dataset_key_invalid`
 #[case::a_key_on_a_field_the_schema_does_not_have(
     json!([{ "name": "books", "schema": book_schema(), "key": ["author"] }]),
     json!({ "code": "dataset_key_invalid", "details": { "dataset": "books", "reason": "not_required", "field": "author" } }),
@@ -261,7 +257,7 @@ fn outcomes(engine: &mut Attached, run_id: &str) -> Vec<Value> {
 /// Dataset, with the rejections of the refused Records of a declared
 /// Dataset, and a request that pushed nothing says so.
 ///
-/// Covers: story:6-267, story:6-268, story:6-269, operation:crawl_request.push, error:record_invalid, error:dataset_unknown, operation:run.outcomes
+/// Covers: `story:6-267`, `story:6-268`, `story:6-269`, `operation:crawl_request.push`, `error:record_invalid`, `error:dataset_unknown`, `operation:run.outcomes`
 #[test]
 fn a_pushed_record_is_checked_against_its_dataset_and_only_one_that_holds_is_staged() {
     let env = TestEnv::new();
@@ -350,7 +346,7 @@ fn a_pushed_record_is_checked_against_its_dataset_and_only_one_that_holds_is_sta
 /// position in the list, each issue by its path; their rejections are
 /// staged in their place (ADR 0147).
 ///
-/// Covers: story:6-267, story:6-268, operation:crawl_request.push, error:record_invalid
+/// Covers: `story:6-267`, `story:6-268`, `operation:crawl_request.push`, `error:record_invalid`
 #[test]
 fn a_push_of_fifty_records_is_one_request_staging_those_that_hold_and_naming_each_other_by_position()
  {
@@ -413,7 +409,7 @@ fn a_push_of_fifty_records_is_one_request_staging_those_that_hold_and_naming_eac
 /// A push of no Record is refused with `invalid_params`, and the crawl
 /// still finishes.
 ///
-/// Covers: story:6-267, operation:crawl_request.push
+/// Covers: `story:6-267`, `operation:crawl_request.push`
 #[test]
 fn a_push_of_no_record_is_refused_as_invalid_params() {
     let env = TestEnv::new();
@@ -447,7 +443,7 @@ fn a_push_of_no_record_is_refused_as_invalid_params() {
 /// the request with `record_invalid`, not retried, and nothing the attempt
 /// staged commits, even Records it pushed earlier.
 ///
-/// Covers: story:6-267, error:record_invalid, operation:crawl_request.push
+/// Covers: `story:6-267`, `error:record_invalid`, `operation:crawl_request.push`
 #[test]
 fn an_escaped_record_invalid_fails_its_request_unretried_and_commits_nothing() {
     let env = TestEnv::new();
@@ -507,7 +503,7 @@ fn an_escaped_record_invalid_fails_its_request_unretried_and_commits_nothing() {
 /// Dataset numbers its committed Records from 1, in commit order, with
 /// no gaps, across the requests that committed.
 ///
-/// Covers: story:6-268, operation:crawl_request.push, error:attempt_ended
+/// Covers: `story:6-268`, `operation:crawl_request.push`, `error:attempt_ended`
 #[test]
 fn records_of_a_retried_request_commit_once_numbered_from_one_in_commit_order() {
     let env = TestEnv::new();
@@ -626,14 +622,14 @@ fn start_again((engine, site): (&mut Attached, &Site), run_id: &str, datasets: &
 /// changed with `dataset_key_invalid`, naming both keys; `notes`, which
 /// holds no Record, may be dropped or keyed anew.
 ///
-/// Covers: story:6-272, operation:crawl.start
+/// Covers: `story:6-272`, `operation:crawl.start`
 #[rstest]
-/// Covers: error:dataset_unknown
+/// Covers: `error:dataset_unknown`
 #[case::a_dataset_holding_records_dropped(
     json!([{ "name": "notes", "key": ["id"] }]),
     json!({ "code": "dataset_unknown", "details": { "dataset": "books", "declared": ["notes"] } }),
 )]
-/// Covers: error:dataset_unknown
+/// Covers: `error:dataset_unknown`
 #[case::a_dataset_holding_records_renamed(
     json!([
         { "name": "titles", "schema": book_schema(), "key": ["isbn"] },
@@ -641,7 +637,7 @@ fn start_again((engine, site): (&mut Attached, &Site), run_id: &str, datasets: &
     ]),
     json!({ "code": "dataset_unknown", "details": { "dataset": "books", "declared": ["titles", "notes"] } }),
 )]
-/// Covers: error:dataset_key_invalid
+/// Covers: `error:dataset_key_invalid`
 #[case::the_key_of_a_dataset_holding_records_changed(
     json!([
         { "name": "books", "schema": book_schema(), "key": ["title"] },
@@ -703,7 +699,7 @@ fn a_start_under_its_run_id_refuses_a_dataset_holding_records_dropped_or_keyed_a
 /// renamed with `dataset_unknown`, as it refuses a Dataset holding Records:
 /// `run.rejected_records` still reads its rejections under its name.
 ///
-/// Covers: story:6-272, operation:crawl.start, operation:run.rejected_records, error:dataset_unknown
+/// Covers: `story:6-272`, `operation:crawl.start`, `operation:run.rejected_records`, `error:dataset_unknown`
 #[test]
 fn a_start_under_its_run_id_refuses_a_dataset_holding_only_rejected_records_renamed() {
     let env = TestEnv::new();
@@ -797,7 +793,7 @@ fn books_hash(env: &TestEnv, run_id: &str) -> Option<String> {
 /// new schema takes, commits, and each Record keeps the hash of the schema
 /// it was committed under.
 ///
-/// Covers: story:6-272, story:3-166, operation:crawl.start
+/// Covers: `story:6-272`, `story:3-166`, `operation:crawl.start`
 #[test]
 fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_each_keeps_its_schemas_hash()
  {
@@ -905,7 +901,7 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
 /// staged as a rejection, whether the Dataset declares a schema or not; `#`
 /// inside a field name (`a#b`) or in a nested object's field is accepted.
 ///
-/// Covers: story:6-267, story:6-268, operation:crawl_request.push, error:record_invalid
+/// Covers: `story:6-267`, `story:6-268`, `operation:crawl_request.push`, `error:record_invalid`
 #[test]
 fn a_pushed_record_with_a_top_level_hash_field_is_refused_and_inner_or_nested_hashes_hold() {
     let env = TestEnv::new();

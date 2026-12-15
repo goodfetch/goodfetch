@@ -104,7 +104,6 @@ test(
       await run.step(
         "Connect to Foxhound registering one Fetch backend and one Sink by name, and call `explainSettings()`",
         async () => {
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
           foxhound = await Foxhound.connect({
             env: run.env,
             project: null,

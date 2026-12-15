@@ -108,9 +108,7 @@ export async function opened(): Promise<void> {
 // `connect()` takes the connection's settings, and refuses a key no
 // program's code sets.
 export async function connected(): Promise<void> {
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Collie.connect({ settings: { timeout: { run: 60_000 } } });
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Collie.connect({
     // @ts-expect-error configuration alone sets the proxy providers
     settings: { proxy: { providers: {} } },
@@ -125,17 +123,14 @@ export const connectionBounds: Settings = {
 // @ts-expect-error a Client's bound is set in `connect()`'s settings alone
 export const runBound: RunSettings = { connection: { maxPendingCalls: 100 } };
 export async function bounded(): Promise<void> {
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Collie.connect({
     // @ts-expect-error `maxPendingCalls` is `connection.maxPendingCalls` in `settings`
     maxPendingCalls: 100,
   });
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Collie.connect({
     // @ts-expect-error `maxQueuedWriteBytes` is `connection.maxQueuedWriteBytes` in `settings`
     maxQueuedWriteBytes: 1_048_576,
   });
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Collie.connect({
     // @ts-expect-error `maxListenerQueue` is `connection.maxListenerQueue` in `settings`
     maxListenerQueue: 64,

@@ -123,7 +123,7 @@ proptest! {
     /// bound of moves and fits the time the guard gives it, whatever the
     /// shapes; so does the next path, from where the first ended.
     ///
-    /// Covers: story:8-43, setting:stealth.human_input
+    /// Covers: `story:8-43`, `setting:stealth.human_input`
     #[test]
     fn a_path_ends_on_its_target_within_the_guards_deadline(
         seed: u64,
@@ -148,7 +148,7 @@ proptest! {
     /// distance, are at most the gesture's bound, anchor inside the viewport,
     /// and fit the time the guard gives them.
     ///
-    /// Covers: story:8-42
+    /// Covers: `story:8-42`
     #[test]
     fn a_scroll_adds_up_to_its_distance_within_the_deadline(
         seed: u64,
@@ -179,7 +179,7 @@ proptest! {
     /// For every seed, typing produces the requested text verbatim after
     /// any slipped-key corrections, within the guard's deadline.
     ///
-    /// Covers: story:8-42
+    /// Covers: `story:8-42`
     #[test]
     fn typing_reproduces_the_exact_text_within_the_deadline(
         seed: u64,
@@ -203,7 +203,7 @@ proptest! {
     /// micro-tremors inside the viewport and within the event bound, and
     /// finishes inside the guard's deadline.
     ///
-    /// Covers: story:8-42
+    /// Covers: `story:8-42`
     #[test]
     fn press_and_hold_stays_on_target_within_the_deadline(
         seed: u64,
@@ -242,7 +242,7 @@ proptest! {
 /// Typing occasionally makes a neighbouring-key slip and corrects it with
 /// `Backspace` before producing the requested text.
 ///
-/// Covers: story:8-42
+/// Covers: `story:8-42`
 #[test]
 fn typing_makes_and_corrects_neighbouring_key_slips() {
     let text = "the quick brown fox jumps over the lazy dog 1234567890";
@@ -310,7 +310,7 @@ fn decompression_bomb_is_refused_without_exhausting_memory() {
 /// Cursory's pinned artifact is a runtime Browser cache download of kind
 /// `mouse_movements` whose replacement path sits inside the cache.
 ///
-/// Covers: story:8-43
+/// Covers: `story:8-43`
 #[test]
 fn cursory_pin_targets_mouse_movements_cache_entry() {
     let pin = cursory_pin();
@@ -330,7 +330,7 @@ fn cursory_pin_targets_mouse_movements_cache_entry() {
 /// A long move is a curve, not a straight line, from the recordings and
 /// from the ghost-cursor port alike, and takes some time.
 ///
-/// Covers: story:8-43
+/// Covers: `story:8-43`
 #[rstest]
 fn a_long_move_is_not_a_straight_line(#[values(true, false)] recorded: bool) {
     let from = Point { x: 100.0, y: 600.0 };
@@ -699,7 +699,7 @@ fn press_and_hold_tremor_is_ou_correlated_and_updates_tracked_pointer() {
 /// inside both `[0, width) × [0, height)` and `TREMOR_RADIUS` around `target`,
 /// even where `Viewport::clamp` pulls points inward along a clamped axis.
 ///
-/// Covers: story:8-42
+/// Covers: `story:8-42`
 #[rstest]
 #[case::right_edge(
     4_170_671_347_749_085_156,

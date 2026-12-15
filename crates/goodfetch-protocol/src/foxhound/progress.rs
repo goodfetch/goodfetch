@@ -113,57 +113,25 @@ pub struct CrawlRunProgress {
     pub progress: RunProgress,
 }
 
-/// A crawl's requests by state (ADR 0102).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RequestProgress {
-    /// How many wait to be fetched.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub pending: u64,
-    /// How many are being fetched.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub fetching: u64,
-    /// How many a handler handles.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub handling: u64,
-    /// How many wait in a Human pause.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub in_human_pause: u64,
-    // ADR 0102 keeps `RequestProgress` and `RequestCounts` separate wire structs
-    // with the same ended-request counters (ADR 0079, ADR 0139).
-    // jscpd:ignore-start
-    /// How many succeeded.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub succeeded: u64,
-    /// How many failed.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub failed: u64,
-    /// How many were skipped.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub skipped: u64,
-    /// How many a site blocked.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub blocked: u64,
-    /// How many Continuous crawl revisits ended unchanged (ADR 0139).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub unchanged: u64,
-    /// How many Continuous crawl URLs ended gone (ADR 0139).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub gone: u64,
-    // jscpd:ignore-end
-    /// The skipped ones, by skip reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_skip_reason: Vec<CountOf>,
-    /// The failed ones, by Error code.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_error_code: Vec<CountOf>,
-    /// The blocked ones, by Block cause.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub by_block_cause: Vec<CountOf>,
+super::request_counts_struct! {
+    /// A crawl's requests by state (ADR 0102).
+    pub struct RequestProgress {
+        leading {
+            /// How many wait to be fetched.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub pending: u64,
+            /// How many are being fetched.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub fetching: u64,
+            /// How many a handler handles.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub handling: u64,
+            /// How many wait in a Human pause.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub in_human_pause: u64,
+        }
+        middle {}
+    }
 }
 
 /// The due requests one reason holds (ADR 0102).

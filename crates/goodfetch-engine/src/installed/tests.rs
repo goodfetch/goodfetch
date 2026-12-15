@@ -3,10 +3,6 @@
 //! executable of a major runs its Daemon, and a rewrite of the list that
 //! keeps what a newer engine wrote (ADR 0098).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests lay out and read the list's file themselves; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
@@ -83,7 +79,7 @@ fn seen(entry: &InstalledExecutable, at_path: bool, copy: bool) -> Seen<'_> {
     }
 }
 
-/// Covers: story:3-139, setting:browser_cache.max_unused_age
+/// Covers: `story:3-139`, `setting:browser_cache.max_unused_age`
 #[rstest]
 #[case::at_its_path_unseen_for_a_year(true, 365, MaxUnusedAge::default(), true)]
 #[case::gone_but_seen_within_the_age(false, 29, MaxUnusedAge::default(), true)]
@@ -107,7 +103,7 @@ fn version_of(picked: Option<&InstalledExecutable>) -> Option<(Product, String)>
     picked.map(|entry| (entry.product, entry.product_version.to_string()))
 }
 
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[test]
 fn the_pick_is_foxhound_whenever_one_of_the_major_counts_and_can_start() {
     let (collie, foxhound) = (
@@ -130,7 +126,7 @@ fn the_pick_is_foxhound_whenever_one_of_the_major_counts_and_can_start() {
     );
 }
 
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[test]
 fn the_pick_is_the_newest_version_of_the_fullest_product() {
     let versions = [
@@ -157,7 +153,7 @@ fn the_pick_is_the_newest_version_of_the_fullest_product() {
     );
 }
 
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[rstest]
 #[case::a_linked_program_is_never_the_pick(
     entry(Product::Foxhound, "1.6.0", ExecutableKind::LinkedProgram),
@@ -195,7 +191,7 @@ fn the_pick_passes_over_what_cannot_run_the_daemon(
     );
 }
 
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[test]
 fn an_executable_gone_from_its_path_runs_the_daemon_from_its_versioned_copy() {
     let foxhound = last_seen(executable(Product::Foxhound, "1.4.0"), 3);
@@ -219,7 +215,7 @@ fn an_executable_gone_from_its_path_runs_the_daemon_from_its_versioned_copy() {
 /// older executable: an older Foxhound then gives way to a newer Collie,
 /// and nothing older than the floor can be the pick (ADR 0098).
 ///
-/// Covers: story:3-137
+/// Covers: `story:3-137`
 #[rstest]
 #[case::below_the_floor_foxhound_gives_way("1.5", Some((Product::Collie, "1.5.0".to_owned())))]
 #[case::below_every_executable("1.6", None)]
@@ -245,7 +241,7 @@ fn the_pick_runs_no_executable_older_than_the_stores_lowest_minor(
     assert_eq!(version_of(picked), expected);
 }
 
-/// Covers: story:3-139, format:installed-executables
+/// Covers: `story:3-139`, `format:installed-executables`
 #[test]
 fn recording_an_executable_keeps_every_entry_and_field_a_newer_engine_wrote() {
     let env = TestEnv::new();
@@ -287,7 +283,7 @@ fn recording_an_executable_keeps_every_entry_and_field_a_newer_engine_wrote() {
     );
 }
 
-/// Covers: format:installed-executables
+/// Covers: `format:installed-executables`
 #[test]
 fn a_list_of_a_newer_major_is_read_as_empty_and_never_rewritten() {
     let env = TestEnv::new();
@@ -305,7 +301,7 @@ fn a_list_of_a_newer_major_is_read_as_empty_and_never_rewritten() {
     );
 }
 
-/// Covers: story:3-139
+/// Covers: `story:3-139`
 #[test]
 fn recording_the_same_executable_again_updates_its_one_entry() {
     let env = TestEnv::new();
@@ -327,7 +323,7 @@ fn recording_the_same_executable_again_updates_its_one_entry() {
 /// `daemon uninstall` forgets the copy its service ran, and only that
 /// entry, keeping what a newer engine wrote beside it.
 ///
-/// Covers: story:3-21, story:3-139
+/// Covers: `story:3-21`, `story:3-139`
 #[test]
 fn forgetting_an_executable_removes_its_one_entry_and_keeps_the_rest() {
     let env = TestEnv::new();
@@ -360,7 +356,7 @@ fn forgetting_an_executable_removes_its_one_entry_and_keeps_the_rest() {
 /// lowest minor the major's shared stores record, and the store that
 /// records it is named (ADR 0098).
 ///
-/// Covers: story:3-144
+/// Covers: `story:3-144`
 #[rstest]
 #[case::no_store_raised(None, None, None)]
 #[case::the_run_index(

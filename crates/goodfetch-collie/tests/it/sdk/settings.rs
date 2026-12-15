@@ -82,7 +82,7 @@ fn expected() -> (Vec<Value>, Vec<Value>) {
     )
 }
 
-/// Covers: story:11-70, story:11-72
+/// Covers: `story:11-70`, `story:11-72`
 #[test]
 fn a_runs_own_settings_inherit_clear_and_set_over_its_connections() {
     let _case = ClientCaseRun::start(
@@ -109,7 +109,7 @@ fn a_runs_own_settings_inherit_clear_and_set_over_its_connections() {
 }
 
 /// A program without async gives and explains the same settings.
-/// Covers: story:11-70, story:11-72
+/// Covers: `story:11-70`, `story:11-72`
 #[test]
 fn a_program_without_async_explains_its_connections_and_its_runs_settings() {
     let _case = ClientCaseRun::start(
@@ -132,7 +132,7 @@ fn a_program_without_async_explains_its_connections_and_its_runs_settings() {
 
 /// Explaining with no `keys` answers every key, and a closed connection's
 /// explanation fails with `closed`.
-/// Covers: story:11-72
+/// Covers: `story:11-72`
 #[test]
 fn explaining_every_key_answers_each_and_a_closed_connection_explains_nothing() {
     let env = TestEnv::new();
@@ -156,7 +156,7 @@ fn explaining_every_key_answers_each_and_a_closed_connection_explains_nothing() 
 
 /// A connection setting a key the Operator policy locked is refused at
 /// `hello`, and `connect` fails with the engine's `setting_locked`.
-/// Covers: story:11-70, error:setting_locked
+/// Covers: `story:11-70`, `error:setting_locked`
 #[test]
 fn a_connection_setting_a_locked_key_fails_to_connect_with_setting_locked() {
     let _case = ClientCaseRun::start(
@@ -222,7 +222,7 @@ fn sourced(explanation: &SettingsExplanation) -> Vec<Value> {
 /// on `run_state.durability` locks `run_state.batch.sync`, which its preset
 /// gives, and a key set in code names its origin, the connection's value
 /// under the Run's own.
-/// Covers: story:11-74, setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `story:11-74`, `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[test]
 fn explain_settings_names_each_keys_layer_origin_preset_and_lock() {
     let _case = ClientCaseRun::start(
@@ -293,7 +293,7 @@ fn explain_settings_names_each_keys_layer_origin_preset_and_lock() {
 /// that file, a key the Operator policy locked is explained as locked by
 /// it, and a Run setting that key is refused with `setting_locked` in the
 /// `refused` group, its `limit` naming the layer that locked it.
-/// Covers: story:11-71, story:11-76, error:setting_locked
+/// Covers: `story:11-71`, `story:11-76`, `error:setting_locked`
 #[test]
 fn a_configuration_only_key_is_explained_from_its_file_and_a_lock_names_its_layer() {
     let _case = ClientCaseRun::start(
@@ -476,7 +476,7 @@ fn play_linked_session_explain_blocking(
 /// `locked_by`, and `yields_to` naming the identity-fixing setting when an
 /// inherited `browser.*` setting yielded to it, and raises `closed` once the
 /// Session closes (ADR 0083; issue #3082).
-/// Covers: story:11-74
+/// Covers: `story:11-74`
 #[test]
 fn session_explain_settings_names_value_layer_origin_lock_and_yields_to_linked() {
     let _case = ClientCaseRun::start(

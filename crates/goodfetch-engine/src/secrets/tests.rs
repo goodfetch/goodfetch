@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock (ADR 0059) and read the Audit log's file"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -176,7 +172,7 @@ fn audit_entries(env: &TestEnv) -> Vec<Value> {
 
 /// A reference the Run's settings hold but the Run never resolves, here
 /// one `secrets.resolve_each_use` lists, is never asked of its provider.
-/// Covers: story:4-49
+/// Covers: `story:4-49`
 #[test]
 fn a_reference_the_run_never_uses_reaches_no_provider() {
     let env = TestEnv::new();
@@ -215,7 +211,7 @@ fn a_reference_the_run_never_uses_reaches_no_provider() {
     );
 }
 
-/// Covers: story:4-49
+/// Covers: `story:4-49`
 #[test]
 fn a_set_variable_resolves_through_env_and_is_held_for_the_run() {
     let env = TestEnv::new();
@@ -244,7 +240,7 @@ fn a_set_variable_resolves_through_env_and_is_held_for_the_run() {
 /// A value resolved again for the same placeholder, as each Session's open
 /// resolves the proxy password, is held once: 100 resolutions of one
 /// value leave one held value, and a value resolved after it comes last.
-/// Covers: story:4-49
+/// Covers: `story:4-49`
 #[test]
 fn a_value_resolved_again_for_its_placeholder_is_held_once() {
     let env = TestEnv::new();
@@ -274,7 +270,7 @@ fn a_value_resolved_again_for_its_placeholder_is_held_once() {
     );
 }
 
-/// Covers: story:4-60, error:secret_unavailable
+/// Covers: `story:4-60`, `error:secret_unavailable`
 #[rstest]
 #[case::an_unset_variable("env:SHOP_KEY", &[], SecretFailure::Missing)]
 #[case::an_empty_variable("env:SHOP_KEY", &[("SHOP_KEY", "")], SecretFailure::Missing)]
@@ -306,7 +302,7 @@ fn a_reference_that_gives_no_value_is_unavailable_naming_its_placeholder_and_fai
     );
 }
 
-/// Covers: story:4-60, error:secret_unavailable, setting:timeout.secret
+/// Covers: `story:4-60`, `error:secret_unavailable`, `setting:timeout.secret`
 #[test]
 fn a_provider_that_hangs_ends_at_its_timeout_as_timed_out() {
     let env = TestEnv::new();
@@ -349,7 +345,7 @@ impl SecretProvider for NoCode {
     }
 }
 
-/// Covers: story:4-60, error:secret_unavailable
+/// Covers: `story:4-60`, `error:secret_unavailable`
 #[test]
 fn a_provider_that_makes_no_one_time_code_is_unavailable_as_no_code_with_its_fix() {
     let env = TestEnv::new();
@@ -376,7 +372,7 @@ fn a_provider_that_makes_no_one_time_code_is_unavailable_as_no_code_with_its_fix
     );
 }
 
-/// Covers: story:4-62
+/// Covers: `story:4-62`
 #[test]
 fn each_resolution_is_recorded_with_its_placeholder_reference_and_domain_never_its_value() {
     let env = TestEnv::new();
@@ -417,7 +413,7 @@ fn each_resolution_is_recorded_with_its_placeholder_reference_and_domain_never_i
     );
 }
 
-/// Covers: error:secret_domain_not_allowed
+/// Covers: `error:secret_domain_not_allowed`
 #[rstest]
 #[case::a_bound_domain("shop.example", "shop.example", None)]
 #[case::a_subdomain_of_a_bound_domain("shop.example", "login.Shop.example", None)]
@@ -454,7 +450,7 @@ fn a_value_goes_only_to_a_domain_its_binding_allows(
 /// which resolve through `keychain:`; made again, the first key stays, and
 /// no encrypted local file is made. keyring-core's mock store stands in
 /// for the keychain, as its reads and writes are the real ones'.
-/// Covers: story:4-64, setting:run_state.key_reference
+/// Covers: `story:4-64`, `setting:run_state.key_reference`
 #[test]
 fn with_an_os_keychain_the_engines_own_key_is_made_once_there() {
     let env = TestEnv::new();

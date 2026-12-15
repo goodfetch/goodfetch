@@ -65,7 +65,6 @@ describe("Browser setup as typed SessionSettings (Scripted engine)", { tags: ["h
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/session-browser-setup-settings.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start();
       const session = await run.newSession({ settings: ALL_TWELVE_SETTINGS });
@@ -92,7 +91,6 @@ describe("Browser setup as typed SessionSettings (Scripted engine)", { tags: ["h
         "run/session-browser-setup-settings-from-a-daemon.json",
         "socket",
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
       const run = await collie.start();
       const session = await run.newSession({ settings: ALL_TWELVE_SETTINGS });
@@ -137,7 +135,6 @@ describe("Browser setup observed on a Proving ground page", { tags: ["browser"] 
     },
     async ({ env, provingGround, clientCase }) => {
       const product = await taskStartUrl(provingGround, "catalog/2");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const session = await run.newSession({

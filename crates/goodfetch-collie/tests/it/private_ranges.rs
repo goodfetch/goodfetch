@@ -8,10 +8,6 @@
 //! Operator policy that locks the check on refuses the switch. The Proving
 //! ground's request record is the oracle: a refused page reaches no site.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's Operator policy themselves"
 )]
@@ -102,7 +98,7 @@ fn weakened(report: &Value) -> Vec<Value> {
 /// `private_addresses_allowed` entry naming its ranges, and its Run report
 /// lists the setting in `weakened`.
 ///
-/// Covers: story:4-11, story:4-13, error:egress_refused, setting:egress.private_ranges, operation:page.goto, operation:run.finish
+/// Covers: `story:4-11`, `story:4-13`, `error:egress_refused`, `setting:egress.private_ranges`, `operation:page.goto`, `operation:run.finish`
 #[test]
 fn a_loopback_host_loads_only_where_its_range_is_listed_and_the_listing_is_recorded() {
     let env = TestEnv::new();
@@ -170,7 +166,7 @@ fn a_loopback_host_loads_only_where_its_range_is_listed_and_the_listing_is_recor
 /// loopback host loads: the switch is recorded once in the Audit log, the
 /// Run report lists it in `weakened`, and the engine warns once naming it.
 ///
-/// Covers: story:4-17, story:4-74, setting:security.resolved_ip_check, operation:page.goto, operation:run.finish
+/// Covers: `story:4-17`, `story:4-74`, `setting:security.resolved_ip_check`, `operation:page.goto`, `operation:run.finish`
 #[test]
 fn with_the_resolved_address_check_off_the_loopback_host_loads_and_the_switch_is_reported() {
     let env = TestEnv::new();
@@ -214,7 +210,7 @@ fn with_the_resolved_address_check_off_the_loopback_host_loads_and_the_switch_is
 /// An Operator policy that locks `security.resolved_ip_check` on refuses
 /// the Run that switches it off with `setting_locked` naming the lock.
 ///
-/// Covers: story:4-17, error:setting_locked, setting:security.resolved_ip_check, operation:run.start
+/// Covers: `story:4-17`, `error:setting_locked`, `setting:security.resolved_ip_check`, `operation:run.start`
 #[test]
 fn an_operator_policy_that_locks_the_check_refuses_the_switch() {
     let env = TestEnv::new();
@@ -254,7 +250,7 @@ fn an_operator_policy_that_locks_the_check_refuses_the_switch() {
 /// program's own `run.start` with the same value starts (positive
 /// control).
 ///
-/// Covers: story:4-11, error:setting_locked, setting:egress.private_ranges, operation:run.start
+/// Covers: `story:4-11`, `error:setting_locked`, `setting:egress.private_ranges`, `operation:run.start`
 #[test]
 fn a_client_acting_for_a_model_lists_no_private_range() {
     let env = TestEnv::new();

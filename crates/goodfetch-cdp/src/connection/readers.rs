@@ -56,7 +56,6 @@ pub struct Subscription {
 
 /// Why a subscription ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SubscriptionEnd {
     /// The browser detached its session's target: the target sends nothing
     /// more.

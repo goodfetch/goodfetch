@@ -7,10 +7,6 @@
 //! serving the handlers; with `blocked: true` it also takes the blocked
 //! ones; and with nothing to retry it answers 0 and leaves the Run as it
 //! is.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 
@@ -167,7 +163,7 @@ fn latest(outcomes: &Value) -> BTreeMap<String, Value> {
 /// keeping its depth, every Record committed once in `pages`; and a retry
 /// with nothing failed answers 0, the Run left finished.
 ///
-/// Covers: story:6-306, operation:run.retry_failed, operation:run.outcomes, operation:run.failed_requests, setting:crawl.retry.max
+/// Covers: `story:6-306`, `operation:run.retry_failed`, `operation:run.outcomes`, `operation:run.failed_requests`, `setting:crawl.retry.max`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -377,7 +373,7 @@ fn retry_failed_re_admits_only_the_failures_with_their_identity_and_a_fresh_retr
 /// live Run at once: its handler is asked for it again, under its ID, and
 /// the Run, let finish, commits its Record once.
 ///
-/// Covers: story:6-306, operation:run.retry_failed, setting:crawl.keep_alive
+/// Covers: `story:6-306`, `operation:run.retry_failed`, `setting:crawl.keep_alive`
 #[test]
 fn retry_failed_re_admits_a_failure_into_a_crawl_still_running() {
     let env = TestEnv::new();

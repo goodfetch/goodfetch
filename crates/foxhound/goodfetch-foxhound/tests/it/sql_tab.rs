@@ -8,10 +8,6 @@
 //! end a heavy query with their codes; rows past `dataset.query.max_rows`
 //! are counted, not returned.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "a test writes and reads back the file outside the runs, outside any async worker"
 )]
@@ -111,7 +107,7 @@ fn records(engine: &mut Attached, run_id: &str) -> Vec<Value> {
 /// those `run.records` reads; a run it did not select is refused with
 /// `query_invalid`, and one that does not exist with `run_not_found`.
 ///
-/// Covers: story:12-210, story:12-212, operation:dataset.query, error:query_invalid
+/// Covers: `story:12-210`, `story:12-212`, `operation:dataset.query`, `error:query_invalid`
 #[test]
 fn a_query_reads_the_records_run_records_reads_only_from_the_runs_it_selected() {
     let env = TestEnv::new();
@@ -193,7 +189,7 @@ fn target_connections(proving_ground: &ProvingGround) -> usize {
 /// the URL is the Proving ground's watched target, which no connection
 /// reaches, and no extension is fetched.
 ///
-/// Covers: story:12-211, operation:dataset.query, error:query_invalid
+/// Covers: `story:12-211`, `operation:dataset.query`, `error:query_invalid`
 #[rstest]
 #[case::insert("insert")]
 #[case::attach("attach")]
@@ -244,16 +240,16 @@ fn a_write_attach_install_or_outside_read_is_refused_beside_an_allowed_select(#[
 /// limit, so that its own time on a loaded host never meets a 200 ms one:
 /// a test asserts no duration (TESTING.md › No retries).
 ///
-/// Covers: story:12-211, setting:timeout.dataset_query, setting:dataset.query.memory_limit
+/// Covers: `story:12-211`, `setting:timeout.dataset_query`, `setting:dataset.query.memory_limit`
 #[rstest]
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[case::timeout(
     "timeout.dataset_query = 200\n",
     LONG,
     "deadline_exceeded",
     "timeout.dataset_query"
 )]
-/// Covers: error:query_memory_exceeded
+/// Covers: `error:query_memory_exceeded`
 #[case::memory(
     "dataset.query.memory_limit = 16777216\n",
     HEAVY,
@@ -296,7 +292,7 @@ fn a_heavy_query_ends_at_its_limit_with_its_code(
 /// value that cannot be cast, answers `query_failed`, and the engine goes on
 /// answering queries.
 ///
-/// Covers: story:12-211, error:query_failed
+/// Covers: `story:12-211`, `error:query_failed`
 #[test]
 fn an_unrecognised_failure_answers_query_failed() {
     let env = TestEnv::new();
@@ -327,7 +323,7 @@ fn an_unrecognised_failure_answers_query_failed() {
 /// Rows past `dataset.query.max_rows` are counted in `total`, not
 /// returned.
 ///
-/// Covers: story:12-211, setting:dataset.query.max_rows
+/// Covers: `story:12-211`, `setting:dataset.query.max_rows`
 #[test]
 fn rows_past_max_rows_are_counted_not_returned() {
     let env = TestEnv::new();

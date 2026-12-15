@@ -325,7 +325,7 @@ where
 
 /// `run.checkpoint` of a live Run owned by another engine is forwarded to the
 /// owner and answers the owner's Checkpoint (#1656).
-/// Covers: operation:run.checkpoint
+/// Covers: `operation:run.checkpoint`
 #[test]
 fn a_checkpoint_of_a_live_run_owned_by_another_engine_is_forwarded_to_its_owner() {
     let env = TestEnv::new();
@@ -371,7 +371,7 @@ fn a_checkpoint_of_a_live_run_owned_by_another_engine_is_forwarded_to_its_owner(
 /// `run.stop` of a live Run owned by another engine is forwarded to the owner
 /// as a safe-point stop (not an immediate abort) and answers the owner's
 /// Run report (#1656).
-/// Covers: operation:run.stop
+/// Covers: `operation:run.stop`
 #[test]
 fn a_stop_of_a_live_run_owned_by_another_engine_is_forwarded_to_its_owner() {
     let env = TestEnv::new();
@@ -421,7 +421,7 @@ fn a_stop_of_a_live_run_owned_by_another_engine_is_forwarded_to_its_owner() {
 
 /// `run.pause` of a live Run owned by another engine is forwarded to the owner
 /// and answers the owner's paused Run report with its Checkpoint (#1656).
-/// Covers: operation:run.pause
+/// Covers: `operation:run.pause`
 #[test]
 fn a_pause_of_a_live_run_owned_by_another_engine_is_forwarded_to_its_owner() {
     let env = TestEnv::new();
@@ -567,7 +567,7 @@ fn with_stand_in_owner(
 /// and `Default`/omitted) verbatim to the live owner, propagates the owner's
 /// `deadline_exceeded` error directly, and never escalates to `run.abort`
 /// (#1656).
-/// Covers: operation:run.stop, error:deadline_exceeded
+/// Covers: `operation:run.stop`, `error:deadline_exceeded`
 #[test]
 fn a_forwarded_stop_propagates_its_timeout_to_the_owner() {
     let env = TestEnv::new();
@@ -637,7 +637,7 @@ fn a_forwarded_stop_propagates_its_timeout_to_the_owner() {
 /// When the owner accepts `hello` and receives `run.stop` then disconnects
 /// without answering, the forwarder answers `run_busy` and never escalates to
 /// `run.abort` (#1656).
-/// Covers: operation:run.stop, error:run_busy
+/// Covers: `operation:run.stop`, `error:run_busy`
 #[test]
 fn a_forwarded_stop_whose_owner_disconnects_after_receiving_it_does_not_abort() {
     let env = TestEnv::new();
@@ -729,7 +729,7 @@ fn a_forwarded_stop_whose_owner_disconnects_after_receiving_it_does_not_abort() 
 /// `run.stop` of a Run whose recorded owner died (releasing `run.lock` while
 /// leaving the Run `running` with its stale `owner` in the Run index) falls
 /// back to local takeover at the next epoch (#1656).
-/// Covers: operation:run.stop
+/// Covers: `operation:run.stop`
 #[test]
 fn a_stop_of_a_run_whose_owner_died_falls_back_to_local_takeover() {
     let env = TestEnv::new();
@@ -769,7 +769,7 @@ fn a_stop_of_a_run_whose_owner_died_falls_back_to_local_takeover() {
 /// When another engine keeps `run.lock` on a live Run and the owner named in
 /// the Run index is unreachable, both `run.stop` and `run.pause` answer
 /// `run_busy` (never `run_not_found`) (#1656).
-/// Covers: operation:run.stop, operation:run.pause, error:run_busy
+/// Covers: `operation:run.stop`, `operation:run.pause`, `error:run_busy`
 #[test]
 fn a_stop_and_pause_of_a_locked_run_whose_owner_is_unreachable_answer_run_busy() {
     let env = TestEnv::new();

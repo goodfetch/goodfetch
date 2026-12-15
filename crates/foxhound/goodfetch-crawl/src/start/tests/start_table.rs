@@ -329,9 +329,9 @@ impl StateMachineTest for Subject {
     }
 }
 
-/// Covers: story:3-177, error:run_conflict, error:run_in_use,
-/// error:setting_not_applicable, error:run_state_unavailable,
-/// operation:crawl.start, setting:crawl.scope.strategy
+/// Covers: `story:3-177`, `error:run_conflict`, `error:run_in_use`,
+/// `error:setting_not_applicable`, `error:run_state_unavailable`,
+/// `operation:crawl.start`, `setting:crawl.scope.strategy`
 #[test]
 fn a_start_answers_as_the_start_table_says_through_pauses_finishes_crashes_and_power_cuts() {
     run_state_machine_sharded::<Subject>(

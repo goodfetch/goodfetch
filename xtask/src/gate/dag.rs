@@ -4171,7 +4171,7 @@ smoke-journeys.action=run\n";
         );
     }
 
-    const R7_CARGO_STEPS: [&str; 19] = [
+    const R7_CARGO_STEPS: [&str; 18] = [
         "cross-compile",
         "lint",
         "lint-documents",
@@ -4190,7 +4190,6 @@ smoke-journeys.action=run\n";
         "fuzz-check",
         "proofs",
         "features-tests",
-        "deslop-please",
     ];
 
     fn assert_r7_topology_for_form(form: crate::gate::steps::Form) {

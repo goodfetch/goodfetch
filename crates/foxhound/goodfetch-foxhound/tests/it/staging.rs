@@ -8,10 +8,6 @@
 //! and `effect.close` of an attempt, every call that would stage an output
 //! with that attempt fails with `effect_staging_refused`, and after
 //! `effect.close` the same calls stage and commit as before.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -125,7 +121,7 @@ pub(crate) fn record_the_page(inside: &mut crate::frontier::Inside<'_>, handle: 
 /// seed are added again, each fetched once, and its keys are the ones the
 /// run file holds. A read through the attempt sees what it staged.
 ///
-/// Covers: story:6-236, operation:crawl_request.enqueue, operation:run.add_seed, operation:key_value_store.set, operation:key_value_store.get, operation:key_value_store.delete
+/// Covers: `story:6-236`, `operation:crawl_request.enqueue`, `operation:run.add_seed`, `operation:key_value_store.set`, `operation:key_value_store.get`, `operation:key_value_store.delete`
 #[test]
 fn a_failed_attempts_enqueues_seeds_and_keys_are_discarded_and_its_retry_commits_its_own() {
     let env = TestEnv::new();
@@ -204,7 +200,7 @@ fn kept_bytes() -> String {
 /// them, the failed attempt leaves neither its row nor its kept file, and
 /// the retried attempt's bytes are the ones the run file holds.
 ///
-/// Covers: story:6-236, operation:key_value_store.set_bytes, operation:key_value_store.get_bytes
+/// Covers: `story:6-236`, `operation:key_value_store.set_bytes`, `operation:key_value_store.get_bytes`
 #[test]
 fn a_failed_attempts_bytes_inline_or_kept_are_discarded_and_its_retry_commits_its_own() {
     let env = TestEnv::new();
@@ -280,7 +276,7 @@ fn a_failed_attempts_bytes_inline_or_kept_are_discarded_and_its_retry_commits_it
 /// with its handler's own failure, leaves none of what it staged: no work
 /// item but its own, no key; the Records it never answered never commit.
 ///
-/// Covers: story:6-236, operation:crawl_request.enqueue, operation:run.add_seed, operation:key_value_store.set
+/// Covers: `story:6-236`, `operation:crawl_request.enqueue`, `operation:run.add_seed`, `operation:key_value_store.set`
 #[test]
 fn an_attempt_that_fails_for_good_leaves_no_link_seed_or_key() {
     let env = TestEnv::new();
@@ -315,7 +311,7 @@ fn an_attempt_that_fails_for_good_leaves_no_link_seed_or_key() {
 /// commit is the one that counts. Its HTTP leaves from the browser
 /// (`fetch.http_from: browser`), so no `browser_fetch` run follows.
 ///
-/// Covers: story:6-236, operation:crawl_request.enqueue, operation:locator.wait_for_count
+/// Covers: `story:6-236`, `operation:crawl_request.enqueue`, `operation:locator.wait_for_count`
 #[test]
 fn an_escalated_attempts_first_run_leaves_none_of_what_it_staged() {
     let env = TestEnv::new();
@@ -473,7 +469,7 @@ fn stage_four(site: &Site, inside: &mut Inside<'_>, handle: &Value, suffix: &str
 /// and commit nothing; after `effect.close`, the same four calls stage and
 /// commit with the attempt as before (ADR 0106).
 ///
-/// Covers: story:6-237, error:effect_staging_refused, operation:effect.open, operation:effect.close, operation:crawl_request.enqueue, operation:run.add_seed, operation:crawl_request.push, operation:key_value_store.set
+/// Covers: `story:6-237`, `error:effect_staging_refused`, `operation:effect.open`, `operation:effect.close`, `operation:crawl_request.enqueue`, `operation:run.add_seed`, `operation:crawl_request.push`, `operation:key_value_store.set`
 #[test]
 fn staging_inside_a_declared_effects_body_is_refused_and_commits_after_effect_close() {
     let env = TestEnv::new();
@@ -563,7 +559,7 @@ fn staging_inside_a_declared_effects_body_is_refused_and_commits_after_effect_cl
 /// attempt while the outer body is open and leaving prior staged writes
 /// intact (ADR 0106).
 ///
-/// Covers: story:6-237, error:effect_staging_refused, operation:effect.open, operation:effect.close, operation:crawl_request.enqueue, operation:key_value_store.set, operation:key_value_store.set_bytes, operation:key_value_store.delete
+/// Covers: `story:6-237`, `error:effect_staging_refused`, `operation:effect.open`, `operation:effect.close`, `operation:crawl_request.enqueue`, `operation:key_value_store.set`, `operation:key_value_store.set_bytes`, `operation:key_value_store.delete`
 #[test]
 fn nested_effect_keeps_staging_refused_until_outer_effect_closes() {
     let env = TestEnv::new();

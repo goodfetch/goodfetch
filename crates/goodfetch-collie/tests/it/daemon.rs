@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "the tests start processes, read the Daemon's files and logs and write its configuration themselves; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -124,7 +120,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// Covers: story:3-11, story:3-12, story:3-20, story:3-22, story:3-139, command:daemon.start, command:daemon.status, command:daemon.stop, operation:daemon.status, operation:daemon.stop
+/// Covers: `story:3-11`, `story:3-12`, `story:3-20`, `story:3-22`, `story:3-139`, `command:daemon.start`, `command:daemon.status`, `command:daemon.stop`, `operation:daemon.status`, `operation:daemon.stop`
 #[test]
 fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home() {
     let env = TestEnv::new();
@@ -173,7 +169,7 @@ fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home
 /// `daemon rotate-token` replaces the persistent token a foreground Daemon
 /// takes; neither touches a service manager.
 ///
-/// Covers: story:3-21, command:daemon.uninstall, command:daemon.rotate-token
+/// Covers: `story:3-21`, `command:daemon.uninstall`, `command:daemon.rotate-token`
 #[test]
 fn with_no_service_installed_uninstall_removes_nothing_and_rotate_token_replaces_the_persistent_token()
  {
@@ -204,7 +200,7 @@ fn with_no_service_installed_uninstall_removes_nothing_and_rotate_token_replaces
     );
 }
 
-/// Covers: story:3-11, story:3-12
+/// Covers: `story:3-11`, `story:3-12`
 #[cfg(unix)]
 #[test]
 fn the_runtime_file_and_the_socket_are_their_owners_alone() {
@@ -224,7 +220,7 @@ fn the_runtime_file_and_the_socket_are_their_owners_alone() {
     assert_eq!((mode(&runtime_file(&env)), mode(socket)), (0o600, 0o600));
 }
 
-/// Covers: story:3-11
+/// Covers: `story:3-11`
 #[test]
 fn two_starts_at_once_start_one_daemon() {
     let env = TestEnv::new();
@@ -286,7 +282,7 @@ impl Drop for Under<'_> {
 /// sandbox's or build tool's `TMPDIR` makes them, still serves, on a socket
 /// whose path the OS takes.
 ///
-/// Covers: story:3-11, command:daemon.start
+/// Covers: `story:3-11`, `command:daemon.start`
 #[cfg(unix)]
 #[test]
 fn a_daemon_under_a_deep_home_and_temporary_folder_serves_on_a_socket_the_os_takes() {
@@ -323,7 +319,7 @@ fn a_daemon_under_a_deep_home_and_temporary_folder_serves_on_a_socket_the_os_tak
     );
 }
 
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[test]
 fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     let env = TestEnv::new();
@@ -340,7 +336,7 @@ fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     );
 }
 
-/// Covers: story:3-19
+/// Covers: `story:3-19`
 #[test]
 fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnects() {
     const IDLE_TIMEOUT_MS: u64 = 1_000;
@@ -373,7 +369,7 @@ fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnect
 /// the Daemon: once it listens it prints the runtime file that `daemon
 /// status` reads, and it exits `0` when `daemon stop` stops it.
 ///
-/// Covers: command:daemon.launched
+/// Covers: `command:daemon.launched`
 #[test]
 fn daemon_launched_prints_its_runtime_file_once_it_serves_and_exits_0_when_stopped() {
     let env = TestEnv::new();
@@ -433,7 +429,7 @@ fn daemon_token(env: &TestEnv) -> String {
 /// the launch `daemon restart` replaced is revoked, and the operator's ops
 /// token, read-only on `/metrics`, is scoped elsewhere.
 ///
-/// Covers: story:3-12, story:4-21, story:4-24, story:4-90
+/// Covers: `story:3-12`, `story:4-21`, `story:4-24`, `story:4-90`
 #[test]
 fn the_daemon_socket_passes_its_endpoint_table_rows() {
     let env = TestEnv::new();
@@ -487,7 +483,7 @@ fn stderr_snapshot(env: &TestEnv, name: &str, stderr: &str) {
 /// fails `--daemon` with a `fix` naming this executable's `daemon restart`
 /// by its path (ADR 0098).
 ///
-/// Covers: story:3-5, story:3-4, error:protocol_version_unsupported
+/// Covers: `story:3-5`, `story:3-4`, `error:protocol_version_unsupported`
 #[test]
 fn a_daemon_refusing_the_clis_version_fails_it_with_a_fix_naming_its_daemon_restart() {
     let env = TestEnv::new();
@@ -505,7 +501,7 @@ fn a_daemon_refusing_the_clis_version_fails_it_with_a_fix_naming_its_daemon_rest
 
 /// A runtime file left by a Daemon that died is replaced by the next start.
 ///
-/// Covers: story:3-11
+/// Covers: `story:3-11`
 #[test]
 fn a_runtime_file_whose_daemon_died_is_replaced() {
     let env = TestEnv::new();
@@ -527,7 +523,7 @@ fn a_runtime_file_whose_daemon_died_is_replaced() {
 /// with `connection_lost`, exit `8`, as every command that reaches the
 /// Daemon does, rather than hanging it (ticket #1183).
 ///
-/// Covers: story:3-11
+/// Covers: `story:3-11`
 #[test]
 fn a_connection_dropped_mid_command_fails_the_command() {
     let env = TestEnv::new();
@@ -559,7 +555,7 @@ fn a_connection_dropped_mid_command_fails_the_command() {
 /// refused with that error, as a generated command does, rather than
 /// waiting for an answer that never comes.
 ///
-/// Covers: story:3-11, command:daemon.status
+/// Covers: `story:3-11`, `command:daemon.status`
 #[test]
 fn a_daemon_command_whose_hello_meets_an_error_without_id_ends_refused() {
     let env = TestEnv::new();
@@ -603,7 +599,7 @@ fn without_engine_instances(messages: &mut [Value]) -> Vec<bool> {
 /// the one recorded but for the engine instance its `hello` names
 /// (ADR 0066).
 ///
-/// Covers: format:protocol, story:3-4
+/// Covers: `format:protocol`, `story:3-4`
 #[test]
 fn the_protocols_client_transcript_replays_against_the_daemon() {
     let env = TestEnv::new();
@@ -640,7 +636,7 @@ fn the_protocols_client_transcript_replays_against_the_daemon() {
 /// The CLI's `--group-member` flag pins a Run start to the named Group member
 /// on the wire (ADR 0055, issue 1358).
 ///
-/// Covers: story:11-133
+/// Covers: `story:11-133`
 #[test]
 fn cli_group_member_flag_pins_run_start_on_the_wire() {
     let env = TestEnv::new();
@@ -714,7 +710,7 @@ fn hold_stopping_daemon(env: &TestEnv, found: &RuntimeFile) -> DaemonClient {
 /// that Daemon to finish stopping, then starts the next Daemon instead of
 /// failing.
 ///
-/// Covers: story:3-11
+/// Covers: `story:3-11`
 #[test]
 fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemon() {
     let env = TestEnv::new();
@@ -791,7 +787,7 @@ fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemo
 /// released once the parent and `daemon start` close their copies even while
 /// the Daemon keeps running.
 ///
-/// Covers: story:3-11
+/// Covers: `story:3-11`
 #[cfg(unix)]
 #[test]
 #[expect(

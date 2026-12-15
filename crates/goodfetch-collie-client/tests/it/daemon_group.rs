@@ -1,10 +1,6 @@
 //! Daemon groups from the client (ADR 0055; issue 1358): the
 //! `daemon-group-client` client conformance case and streaming `run_moved`
 //! redirect played against the Scripted engine in WebSocket mode.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::transport::Network;
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
@@ -53,7 +49,7 @@ fn load_script(script: &str, hello: &HelloParams, replacements: &[(&str, &str)])
 /// a second `run_moved` redirect raises `run_moved`, and a call needing an
 /// unreachable lead raises `lead_unreachable` (retryable, `Unavailable`).
 ///
-/// Covers: story:11-133, error:run_moved, error:lead_unreachable
+/// Covers: `story:11-133`, `error:run_moved`, `error:lead_unreachable`
 #[test]
 fn daemon_group_client_follows_run_moved_once_pins_member_and_surfaces_lead_unreachable() {
     let _case = ClientCaseRun::start(
@@ -147,7 +143,7 @@ fn daemon_group_client_follows_run_moved_once_pins_member_and_surfaces_lead_unre
 /// follow a `run_moved` redirect once, re-granting credits on the redirected
 /// member, and raise `run_moved` on a second redirect (ADR 0055, issue 1358).
 ///
-/// Covers: story:11-133, error:run_moved
+/// Covers: `story:11-133`, `error:run_moved`
 #[test]
 fn daemon_group_stream_follows_run_moved_once_and_raises_on_second() {
     let env = TestEnv::new();

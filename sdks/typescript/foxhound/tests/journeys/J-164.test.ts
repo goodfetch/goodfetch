@@ -205,7 +205,6 @@ test(
       await run.step(
         "Run one mixed-tier crawl with a single handler over static, script-rendered, pictured, scrolling, empty and robots-disallowed Proving ground pages with `browser.block_resources` blocking images and fonts",
         async () => {
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           foxhound = await Foxhound.connect({ env: run.env });
           crawlRun = await foxhound.startCrawl(crawl, {
             runId: RUN_ID,

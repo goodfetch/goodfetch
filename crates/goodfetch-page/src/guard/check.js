@@ -17,7 +17,6 @@
 // only observes the matches until they are in it. Non-waiting questions
 // (`is_visible`, `is_hidden`, `count_now`) answer immediately without waiting. CDP sends
 // this one function, so its helpers live inside it.
-/* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 async function check(
   {

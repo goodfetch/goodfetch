@@ -139,7 +139,6 @@ test(
             `\ntls.trusted_cas."2.incidents.test" = ['${provingGround.ca}']\n`,
           );
           const start = await taskStartUrl(provingGround, TASK);
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           foxhound = await Foxhound.connect({ env: run.env });
           crawlRun = await foxhound.startCrawl(crawl, {
             runId: RUN_ID,

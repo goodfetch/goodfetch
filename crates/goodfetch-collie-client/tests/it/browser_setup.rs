@@ -74,11 +74,7 @@ fn all_twelve_settings() -> Settings {
 /// a Session opens and serialize in their wire shape; Run-scope keys at
 /// `run.new_session` and Session-scope keys at `session.new_page` raise
 /// `setting_not_applicable` before sending.
-/// Covers: story:11-89, setting:browser.viewport, setting:browser.device_scale_factor, setting:browser.locale, setting:browser.timezone_id, setting:browser.color_scheme, setting:browser.java_script_enabled, setting:browser.geolocation, setting:browser.permissions, setting:browser.headless, setting:browser.block_resources, setting:browser.service_workers, setting:network.throttle
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:11-89`, `setting:browser.viewport`, `setting:browser.device_scale_factor`, `setting:browser.locale`, `setting:browser.timezone_id`, `setting:browser.color_scheme`, `setting:browser.java_script_enabled`, `setting:browser.geolocation`, `setting:browser.permissions`, `setting:browser.headless`, `setting:browser.block_resources`, `setting:browser.service_workers`, `setting:network.throttle`
 #[test]
 fn session_browser_setup_settings_and_scope_refusals() {
     let mut case = ClientCaseRun::start(

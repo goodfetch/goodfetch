@@ -12,10 +12,6 @@
     clippy::disallowed_types,
     reason = "test server request log read after the crawl finishes"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -152,7 +148,7 @@ fn push_room(inside: &mut Inside<'_>, handle: &Value) {
 /// discovers every script-only room without navigating away, and crawls all 12
 /// rooms whole so the Proving ground oracle accepts them.
 ///
-/// Covers: story:6-234, operation:crawl_request.enqueue_links_by_clicking_elements
+/// Covers: `story:6-234`, `operation:crawl_request.enqueue_links_by_clicking_elements`
 #[test]
 fn pitfall_u14_crawls_script_only_links_whole_escalating_from_http_under_auto() {
     let env = TestEnv::new();
@@ -259,7 +255,7 @@ fn pitfall_u14_crawls_script_only_links_whole_escalating_from_http_under_auto() 
 /// `unsafe_request_aborted` with method and URL, and report guard refusals
 /// for unclickable (disabled) elements.
 ///
-/// Covers: story:6-234, story:6-235, operation:crawl_request.enqueue_links_by_clicking_elements
+/// Covers: `story:6-234`, `story:6-235`, `operation:crawl_request.enqueue_links_by_clicking_elements`
 #[test]
 fn discovery_clicks_abort_unsafe_post_and_report_guard_refusal_without_navigating() {
     let env = TestEnv::new();
@@ -368,7 +364,7 @@ fn discovery_clicks_abort_unsafe_post_and_report_guard_refusal_without_navigatin
 /// Under a forced non-browser tier (`fetch.tier: http`), discovery clicks
 /// fail cleanly with `browser_required` instead of escalating.
 ///
-/// Covers: story:6-234, operation:crawl_request.enqueue_links_by_clicking_elements
+/// Covers: `story:6-234`, `operation:crawl_request.enqueue_links_by_clicking_elements`
 #[test]
 fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
     let env = TestEnv::new();
@@ -411,7 +407,7 @@ fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
 /// reject Playwright `>>` chains with `selector_invalid` (ADR 0085) and
 /// unparsable nested CSS selectors with `invalid_params` (#2329).
 ///
-/// Covers: operation:crawl_request.links, operation:crawl_request.enqueue_links, operation:crawl_request.enqueue_links_by_clicking_elements
+/// Covers: `operation:crawl_request.links`, `operation:crawl_request.enqueue_links`, `operation:crawl_request.enqueue_links_by_clicking_elements`
 fn call_composed_link_ops(
     inside: &mut Inside<'_>,
     handle: &Value,

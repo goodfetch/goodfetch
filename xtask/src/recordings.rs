@@ -437,22 +437,36 @@ fn check(root: &Path) -> Result<Checked> {
             .with_context(|| format!("reading {relative}"))?;
         findings.extend(file.check_recording(relative, &text));
     }
+    let sanitization_findings = findings.len();
     let committed: BTreeSet<&str> = recordings.iter().map(String::as_str).collect();
     let mut waiting: BTreeMap<(&str, Reason), Vec<&str>> = BTreeMap::new();
-    for (table, case, entry) in file.cells() {
+    let cells = file.cells();
+    let total_cells = cells.len();
+    let mut recorded_cells: usize = 0;
+    let mut waiting_cells: usize = 0;
+    let mut missing_cells: usize = 0;
+    for (table, case, entry) in cells {
         match entry {
-            Entry::Recorded(recording) if committed.contains(recording) => {}
-            Entry::Recorded(recording) => findings.push(Finding::new(
-                "missing-cell",
-                format!("{table}.{case}"),
-                format!(
-                    "names `{recording}`, which is no committed recording (a JSON file in a `{FOLDER}/` folder)"
-                ),
-            )),
-            Entry::Waits(reason) => waiting.entry((table, reason)).or_default().push(case),
+            Entry::Recorded(recording) if committed.contains(recording) => {
+                recorded_cells += 1;
+            }
+            Entry::Recorded(recording) => {
+                missing_cells += 1;
+                findings.push(Finding::new(
+                    "missing-cell",
+                    format!("{table}.{case}"),
+                    format!(
+                        "names `{recording}`, which is no committed recording (a JSON file in a `{FOLDER}/` folder)"
+                    ),
+                ));
+            }
+            Entry::Waits(reason) => {
+                waiting_cells += 1;
+                waiting.entry((table, reason)).or_default().push(case);
+            }
         }
     }
-    let waits = waiting
+    let mut waits: Vec<Finding> = waiting
         .into_iter()
         .map(|((table, reason), cases)| {
             Finding::new(
@@ -467,6 +481,30 @@ fn check(root: &Path) -> Result<Checked> {
             )
         })
         .collect();
+    let sanitization_status = if sanitization_findings == 0 {
+        "passed"
+    } else {
+        "failed"
+    };
+    waits.push(Finding::new(
+        "sanitization",
+        MATRIX,
+        format!(
+            "{sanitization_status} ({} committed recording{} checked, {} finding{})",
+            recordings.len(),
+            if recordings.len() == 1 { "" } else { "s" },
+            sanitization_findings,
+            if sanitization_findings == 1 { "" } else { "s" },
+        ),
+    ));
+    let coverage_message = if missing_cells == 0 {
+        format!("{recorded_cells}/{total_cells} matrix cells recorded ({waiting_cells} waiting)")
+    } else {
+        format!(
+            "{recorded_cells}/{total_cells} matrix cells recorded ({waiting_cells} waiting, {missing_cells} missing)"
+        )
+    };
+    waits.push(Finding::new("coverage", MATRIX, coverage_message));
     Ok(Checked { findings, waits })
 }
 

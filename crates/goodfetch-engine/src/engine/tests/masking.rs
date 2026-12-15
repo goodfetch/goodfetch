@@ -9,10 +9,6 @@
 //! logs that text, hands it over as a warning, writes it into the Run
 //! trace and returns it. With `security.redaction` off, the value stays in
 //! the Run trace alone.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::ffi::OsString;
 
@@ -220,7 +216,7 @@ fn relative(env: &TestEnv, output: &str) -> String {
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-/// Covers: story:4-56, setting:run_state.key_reference
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
 #[test]
 fn a_resolved_credential_is_masked_as_its_key_in_every_message_run_state_and_the_run_trace() {
     let env = TestEnv::new();
@@ -256,7 +252,7 @@ fn a_resolved_credential_is_masked_as_its_key_in_every_message_run_state_and_the
     );
 }
 
-/// Covers: story:4-76, setting:security.redaction
+/// Covers: `story:4-76`, `setting:security.redaction`
 #[test]
 fn with_redaction_off_a_resolved_credential_stays_only_in_the_run_trace() {
     let env = TestEnv::new();
@@ -299,7 +295,7 @@ fn with_redaction_off_a_resolved_credential_stays_only_in_the_run_trace() {
 /// its WAL, which its writer leaves beside it once the Run ended (#2117),
 /// and so is the Run index's row, whose connections leave their WAL as it
 /// is when they close (#2110).
-/// Covers: story:4-91
+/// Covers: `story:4-91`
 #[test]
 fn with_the_reflected_value_resolved_by_no_run_the_search_finds_it_in_every_output() {
     let env = TestEnv::new();
@@ -334,7 +330,7 @@ fn with_the_reflected_value_resolved_by_no_run_the_search_finds_it_in_every_outp
 /// masked in everything the engine keeps: run state, the Run index and the
 /// Run trace. The search reads the messages as page reads, so it finds no
 /// leak there, and every kept file as an output.
-/// Covers: story:4-91, setting:run_state.key_reference
+/// Covers: `story:4-91`, `setting:run_state.key_reference`
 #[test]
 fn a_short_resolved_value_stays_in_a_read_and_is_masked_in_what_the_engine_keeps() {
     let env = TestEnv::new();
@@ -409,7 +405,7 @@ async fn start_tagged(params: Value, context: CallContext) -> Result<Value, Call
 /// another Run resolved, its key-encryption key, is in no file once a Run
 /// tagged and seeded with it started, and the same start again still
 /// finds that Run, live, rather than a conflict.
-/// Covers: story:4-56, setting:run_state.key_reference
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
 #[test]
 fn a_runs_tags_and_inputs_are_masked_in_what_the_engine_keeps() {
     let env = TestEnv::new();
@@ -469,5 +465,106 @@ fn a_runs_tags_and_inputs_are_masked_in_what_the_engine_keeps() {
         (leaks(&canaries, &env, &[]), &answers[1..]),
         (Vec::<String>::new(), &[json!("new"), json!("live")][..]),
         "{answers:?}"
+    );
+}
+
+/// Stores a response body through `RunFiles::store_body` (`body::store`), as
+/// `page.request` and `response.body` do.
+const STORE_BODY: Operation = Operation {
+    name: "test.store_body",
+    description: "Stores a response body in the Run's folder and returns its BodyHandle.",
+    ..REFLECT
+};
+
+async fn store_body(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let text = params["text"].as_str().unwrap().to_owned();
+    let run = context.runs().live(run_id).await.unwrap();
+    let handle = run
+        .files
+        .store_body(text.into_bytes().into())
+        .await
+        .unwrap();
+    Ok(serde_json::to_value(handle).unwrap())
+}
+
+/// A response body stored on disk through `RunFiles::store_body` (`body::store`)
+/// passes through `Masks` at `Scope::Returned` before writing to
+/// `<run_folder>/bodies/<sha256>`, so neither disk contents nor local
+/// `ClientConnection::read_body` ever observe raw or encoded Secret values
+/// (ADR 0092, BUG-05).
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test reads back the stored body file directly from disk to verify local client reads"
+)]
+fn a_stored_response_body_masks_resolved_secrets_before_writing_to_disk() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let engine = engine_with(
+        Product::Collie,
+        Some(
+            Contribution::new("test-store-body")
+                .with_handler(Handler::new(&STORE_BODY, store_body)),
+        ),
+    );
+    let body_text = reflecting(&key);
+
+    let handle_value = attached_with(
+        &engine,
+        || keyed(&env, &key),
+        |mut client: Client| async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1", "surface": "sdk_typescript",
+                        "needs": "collie", "product_version": "1.4.0",
+                    },
+                })])
+                .await;
+            client.next().await;
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "run.start",
+                    "params": { "run_id": "body-masked" },
+                })])
+                .await;
+            loop {
+                let message = client.next().await.expect("run.start replies");
+                if message["id"] == json!(1) {
+                    break;
+                }
+            }
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "test.store_body",
+                    "params": { "run_id": "body-masked", "text": body_text },
+                })])
+                .await;
+            loop {
+                let message = client.next().await.expect("test.store_body replies");
+                if message["id"] == json!(2) {
+                    break message["result"].clone();
+                }
+            }
+        },
+    );
+
+    let path = handle_value["path"].as_str().expect("BodyHandle.path");
+    let size = handle_value["size"].as_u64().expect("BodyHandle.size");
+    let disk_bytes = std::fs::read(path).expect("stored body exists on disk");
+    assert_eq!(disk_bytes.len() as u64, size);
+    let disk_text = String::from_utf8(disk_bytes.clone()).expect("masked body is valid UTF-8");
+    assert!(
+        disk_text.contains("%run_state.key_reference%"),
+        "expected placeholder in stored body, got: {disk_text}"
+    );
+    assert_eq!(
+        leaks(&canaries, &env, &[]),
+        Vec::<String>::new(),
+        "canary leaked into stored body or run folder"
     );
 }

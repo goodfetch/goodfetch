@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "a test reads the files the writer wrote, outside any async worker"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::Write as _;
 use std::path::Path;
@@ -54,7 +50,7 @@ fn written(log: &LogFile, count: usize, width: usize) {
 /// `max_files` are kept, the one written included: the newest lines in the
 /// file of the plain name, the oldest files gone.
 ///
-/// Covers: row:RT-17, setting:log.file.max_size, setting:log.file.max_files
+/// Covers: `row:RT-17`, `setting:log.file.max_size`, `setting:log.file.max_files`
 #[test]
 fn a_log_file_rotates_at_its_size_and_keeps_its_count_of_files() {
     let env = TestEnv::new();
@@ -96,7 +92,7 @@ fn a_log_file_rotates_at_its_size_and_keeps_its_count_of_files() {
 /// A file opened again goes on from its size, so a Daemon started again
 /// keeps one set of files.
 ///
-/// Covers: row:RT-17, setting:log.file.max_size
+/// Covers: `row:RT-17`, `setting:log.file.max_size`
 #[test]
 fn a_log_file_opened_again_goes_on_from_its_size() {
     let env = TestEnv::new();
@@ -142,7 +138,7 @@ fn aged(folder: &Path, name: &str, age: u64) {
 /// folder stays bounded. The Daemon's set, another executable's and any
 /// other file are left as they are.
 ///
-/// Covers: row:RT-17, setting:log.file.max_files
+/// Covers: `row:RT-17`, `setting:log.file.max_files`
 #[test]
 fn a_process_keeps_the_newest_sets_of_its_executable_at_its_start() {
     let env = TestEnv::new();

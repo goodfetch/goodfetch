@@ -3,10 +3,6 @@
 //! source before the first release, and the copy itself from a table that
 //! lists one. Executables' versions are fabricated: no build carries a
 //! version override (ADR 0059).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -74,7 +70,7 @@ fn home_of_major_2(env: &TestEnv) -> Home {
 /// upgrade graph does (ADR 0066); before the first release the table lists
 /// none.
 ///
-/// Covers: story:3-96, error:upgrade_source_unsupported
+/// Covers: `story:3-96`, `error:upgrade_source_unsupported`
 #[test]
 fn a_source_the_table_does_not_list_is_refused_naming_the_release_to_upgrade_through() {
     let env = TestEnv::new();
@@ -102,7 +98,7 @@ fn a_source_the_table_does_not_list_is_refused_naming_the_release_to_upgrade_thr
 /// A newer major than the executable's is refused with a message to
 /// upgrade (ADR 0066).
 ///
-/// Covers: story:3-96, error:upgrade_source_unsupported
+/// Covers: `story:3-96`, `error:upgrade_source_unsupported`
 #[test]
 fn a_newer_major_is_refused_with_a_message_to_upgrade() {
     let env = TestEnv::new();
@@ -132,7 +128,7 @@ fn a_newer_major_is_refused_with_a_message_to_upgrade() {
 /// and per-install file but its Daemon's, the older major's files keep
 /// their bytes, and a second run changes nothing (ADRs 0030 and 0066).
 ///
-/// Covers: story:3-96
+/// Covers: `story:3-96`
 #[test]
 fn a_listed_source_gives_the_new_major_its_copy_and_leaves_the_older_majors_files() {
     let env = TestEnv::new();
@@ -185,7 +181,7 @@ fn a_listed_source_gives_the_new_major_its_copy_and_leaves_the_older_majors_file
 /// None of the older major's Daemon's own files reaches the new major: its
 /// runtime file, socket, locks, service record and its tokens, which grant access to that Daemon alone.
 ///
-/// Covers: story:3-96
+/// Covers: `story:3-96`
 #[test]
 fn no_file_of_the_older_majors_daemon_reaches_the_new_major() {
     let env = TestEnv::new();
@@ -217,7 +213,7 @@ fn no_file_of_the_older_majors_daemon_reaches_the_new_major() {
 /// The older major's Response cache is not copied: the new major's starts
 /// empty (ADR 0046).
 ///
-/// Covers: story:6-49
+/// Covers: `story:6-49`
 #[test]
 fn the_older_majors_response_cache_is_not_copied() {
     let env = TestEnv::new();
@@ -236,7 +232,7 @@ fn the_older_majors_response_cache_is_not_copied() {
 /// A Goodfetch home that cannot be read is an error, never "nothing to
 /// upgrade", which would leave the older major's files behind unsaid.
 ///
-/// Covers: story:3-96
+/// Covers: `story:3-96`
 #[test]
 fn a_goodfetch_home_that_cannot_be_read_is_an_error_not_nothing_to_upgrade() {
     let env = TestEnv::new();
@@ -255,7 +251,7 @@ fn a_goodfetch_home_that_cannot_be_read_is_an_error_not_nothing_to_upgrade() {
 /// A file the new major already holds, other than the older major's, is
 /// kept as it is (ADR 0030: never lose what the new major wrote).
 ///
-/// Covers: story:3-96
+/// Covers: `story:3-96`
 #[test]
 fn a_file_the_new_major_already_holds_is_kept() {
     let env = TestEnv::new();
@@ -283,7 +279,7 @@ fn a_file_the_new_major_already_holds_is_kept() {
 /// previous preview's files are an older major's, and a home with no older
 /// major's files has nothing to upgrade.
 ///
-/// Covers: story:3-96
+/// Covers: `story:3-96`
 #[test]
 fn each_preview_minor_upgrades_from_the_previous_preview() {
     let env = TestEnv::new();
@@ -311,7 +307,7 @@ fn each_preview_minor_upgrades_from_the_previous_preview() {
 /// with the new major's, and drops those of majors it no longer supports,
 /// so that an uninstalled major's cap does not linger (ADR 0041).
 ///
-/// Covers: story:3-77
+/// Covers: `story:3-77`
 #[test]
 fn the_new_major_takes_over_the_older_majors_managed_limits() {
     let env = TestEnv::new();

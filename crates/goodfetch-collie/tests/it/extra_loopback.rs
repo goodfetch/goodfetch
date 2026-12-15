@@ -10,10 +10,6 @@
 //! `disable_non_proxied_udp`, sends no UDP, which the Proving ground's UDP
 //! fixture's record of datagrams shows.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "the tests send the UDP record's control datagram from their own thread, never an async worker (ADR 0060)"
@@ -112,15 +108,15 @@ fn settle(program: &mut Program, page: &str) {
 /// would keep a relay anyway, keeps the binding (A04-23): a Session with a
 /// local address always goes through its relay.
 ///
-/// Covers: story:4-45, setting:egress.local_addresses, operation:page.goto
+/// Covers: `story:4-45`, `setting:egress.local_addresses`, `operation:page.goto`
 #[rstest]
-/// Covers: setting:tls.accept_invalid_certs
+/// Covers: `setting:tls.accept_invalid_certs`
 #[case::relay_on(
     "bound",
     json!({ "tls": { "accept_invalid_certs": { "catalog.test": null } } }),
     true
 )]
-/// Covers: setting:security.raw_cdp_egress_proxy
+/// Covers: `setting:security.raw_cdp_egress_proxy`
 #[case::switch_off(
     "bound-off",
     json!({ "security": { "raw_cdp_egress_proxy": false } }),
@@ -200,7 +196,7 @@ fn datagram_sources(proving_ground: &ProvingGround) -> Vec<String> {
 /// `disable_non_proxied_udp`, so its only route is TCP through the relay.
 /// The record's own control, a datagram the test sends, shows it records.
 ///
-/// Covers: story:4-45, setting:egress.local_addresses, operation:page.goto
+/// Covers: `story:4-45`, `setting:egress.local_addresses`, `operation:page.goto`
 #[test]
 fn webrtc_sends_no_udp_around_a_session_with_a_local_address() {
     let env = TestEnv::new();
@@ -282,7 +278,7 @@ fn session_mark(session: &Value) -> &str {
 /// its own, and keeps both once its Run resumes in another engine (#882,
 /// #891; ADR 0044).
 ///
-/// Covers: story:8-89, story:4-45, setting:proxy.provider, setting:egress.local_addresses, operation:run.new_session, operation:run.resume
+/// Covers: `story:8-89`, `story:4-45`, `setting:proxy.provider`, `setting:egress.local_addresses`, `operation:run.new_session`, `operation:run.resume`
 #[test]
 fn two_sessions_opened_at_once_keep_their_own_proxy_exit_and_local_address_across_a_resume() {
     let env = TestEnv::new();
@@ -387,7 +383,7 @@ fn two_sessions_opened_at_once_keep_their_own_proxy_exit_and_local_address_acros
 /// each, and a Session naming an address this host does not hold fails with
 /// `local_address_unavailable`.
 ///
-/// Covers: story:4-45, setting:egress.local_addresses, error:local_address_unavailable, operation:run.new_session, operation:page.goto
+/// Covers: `story:4-45`, `setting:egress.local_addresses`, `error:local_address_unavailable`, `operation:run.new_session`, `operation:page.goto`
 #[test]
 fn two_sessions_of_one_run_leave_from_their_own_local_addresses_and_unavailable_is_refused() {
     let env = TestEnv::new();
@@ -491,7 +487,7 @@ fn sources_for_mark(observations: &Value, mark: &str) -> BTreeSet<String> {
 /// An Operator policy that locks `egress.local_addresses` refuses a Session's
 /// own `egress.local_addresses` with `setting_locked` (ticket 1625).
 ///
-/// Covers: story:4-45, setting:egress.local_addresses, error:setting_locked, operation:run.new_session
+/// Covers: `story:4-45`, `setting:egress.local_addresses`, `error:setting_locked`, `operation:run.new_session`
 #[test]
 fn a_session_cannot_override_egress_local_addresses_locked_by_operator_policy() {
     let env = TestEnv::new();

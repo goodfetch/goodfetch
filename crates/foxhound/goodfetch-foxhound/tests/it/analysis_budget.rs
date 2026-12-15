@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "the fixed-size HTTP fixture listens outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -266,7 +262,7 @@ fn has_analysis_waiting_reason(progress: &Value) -> bool {
 /// for `crawl.analysis.budget_scope: all_bodies` in both human output and `--json`
 /// (#3247).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:config.explain
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:config.explain`
 #[test]
 fn config_explain_cli_shows_all_bodies_download_concurrency() {
     let env = TestEnv::new();
@@ -316,7 +312,7 @@ fn config_explain_cli_shows_all_bodies_download_concurrency() {
 ///   requests while handlers hold, peak metric stays `<= budget`, and all 8
 ///   finish once handlers reply (#3247 AC #1).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start, operation:run.progress
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`, `operation:run.progress`
 #[expect(
     clippy::too_many_lines,
     reason = "single end-to-end integration test covering refusals, waiting slow-analysis + oversized bypass, and all_bodies 4x bound with progress and metrics"
@@ -888,7 +884,7 @@ mod sampled_browser {
 /// and browser sample phases sequentially while keeping pending bytes bounded
 /// and returning to 0.
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
     use std::collections::BTreeMap;

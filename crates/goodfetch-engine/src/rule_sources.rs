@@ -37,7 +37,6 @@ pub struct Fetched {
 
 /// Why a source gave nothing.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SourceFailure {
     /// `egress.offline` refused it before it connected.
     #[error("`egress.offline` turns the fetching of the Clean-up rules off")]

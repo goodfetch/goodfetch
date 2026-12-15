@@ -362,7 +362,6 @@ pub async fn release_bridge_config(
 
 /// Errors returned by [`BridgeSink`] before mapping to [`Failure`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum BridgeSinkError {
     /// A container runtime failure translated via ADR 0127.
     #[error("{0}")]

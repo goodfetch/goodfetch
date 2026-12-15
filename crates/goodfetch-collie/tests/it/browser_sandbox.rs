@@ -12,10 +12,6 @@
 //! as a browser no AppArmor profile gives `userns` runs under), on Linux,
 //! where the boundary table schedules them (TESTING.md, Confinement).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads `/proc`, lists processes and writes the policy on its own thread, never an async worker"
 )]
@@ -111,7 +107,7 @@ fn fixed(environment: &str) -> fn(&mut Command) {
 /// `browser_sandbox_unavailable`, not retryable, naming the environment and
 /// a fix for it, and no browser starts; the same run on the host with the
 /// fix applied opens its page in a sandboxed browser (positive control).
-/// Covers: story:4-86, error:browser_sandbox_unavailable, operation:run.new_page, setting:security.browser_sandbox
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`, `operation:run.new_page`, `setting:security.browser_sandbox`
 #[rstest]
 #[case::dockers_default_seccomp("docker_default_seccomp", "--security-opt seccomp=")]
 #[case::kubernetes_runtime_default("kubernetes_runtime_default", "seccompProfile")]
@@ -203,7 +199,7 @@ fn sandbox_warnings(stderr: &str) -> usize {
 /// variable, the run proceeds with the sandbox off: its browser starts with
 /// `--no-sandbox`, and the switch is reported once, as one Audit log entry,
 /// in `weakened` and as one warning.
-/// Covers: story:4-86, setting:security.browser_sandbox, operation:run.new_page, command:audit.export
+/// Covers: `story:4-86`, `setting:security.browser_sandbox`, `operation:run.new_page`, `command:audit.export`
 #[test]
 fn on_a_platform_that_allows_no_sandbox_the_run_proceeds_with_it_off_and_reported() {
     let env = TestEnv::new();
@@ -253,7 +249,7 @@ fn locking_the_sandbox_on(env: &TestEnv) {
 /// with `browser_sandbox_unavailable`, starting no browser; without that lock,
 /// the same platform keeps its default-off behaviour (verified by
 /// [`on_a_platform_that_allows_no_sandbox_the_run_proceeds_with_it_off_and_reported`]).
-/// Covers: story:4-86, error:browser_sandbox_unavailable, setting:security.browser_sandbox, operation:run.new_page
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`, `setting:security.browser_sandbox`, `operation:run.new_page`
 #[rstest]
 #[case::aws_lambda("AWS_LAMBDA_FUNCTION_NAME", "shop", "AWS Lambda")]
 #[case::fargate("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE", "AWS Fargate")]
@@ -395,7 +391,7 @@ fn open_a_page_through_browser_host(
 /// `operator-policy.toml` into its ephemeral home rather than dropping it) and
 /// refuses Session browser launches with `browser_sandbox_unavailable`,
 /// starting no browser.
-/// Covers: story:4-86, error:browser_sandbox_unavailable, setting:security.browser_sandbox, command:browser-host, operation:run.new_page
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`, `setting:security.browser_sandbox`, `command:browser-host`, `operation:run.new_page`
 #[rstest]
 #[case::aws_lambda("AWS_LAMBDA_FUNCTION_NAME", "shop", "AWS Lambda")]
 #[case::fargate("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE", "AWS Fargate")]
@@ -448,7 +444,7 @@ fn browser_host_listen_refuses_launches_when_operator_policy_locks_sandbox_on_a_
 /// when Operator policy does not lock `security.browser_sandbox` on,
 /// `browser-host --listen` on a `NoSandbox` platform keeps the default-off
 /// auto-switch and launches Chromium with `--no-sandbox`.
-/// Covers: story:4-86, setting:security.browser_sandbox, command:browser-host, operation:run.new_page
+/// Covers: `story:4-86`, `setting:security.browser_sandbox`, `command:browser-host`, `operation:run.new_page`
 #[test]
 fn browser_host_listen_on_a_no_sandbox_platform_without_lock_proceeds_unsandboxed() {
     let host_env = TestEnv::new();
@@ -478,7 +474,7 @@ fn browser_host_listen_on_a_no_sandbox_platform_without_lock_proceeds_unsandboxe
 /// naming the environment and its fix and starting no browser; on a fixed
 /// host, the same Session opens its page in a sandboxed browser (positive
 /// control).
-/// Covers: story:4-86, error:browser_sandbox_unavailable, setting:security.browser_sandbox, command:browser-host, operation:run.new_page
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`, `setting:security.browser_sandbox`, `command:browser-host`, `operation:run.new_page`
 #[test]
 fn browser_host_listen_refuses_launches_where_a_fix_exists_and_starts_sandboxed_when_fixed() {
     let (refused_env, fixed_env) = (TestEnv::new(), TestEnv::new());
@@ -532,7 +528,7 @@ fn browser_host_listen_refuses_launches_where_a_fix_exists_and_starts_sandboxed_
 /// If the host's `operator-policy.toml` is malformed, `browser-host --listen`
 /// fails closed at startup without printing `BrowserHostReady` rather than
 /// starting an ephemeral home without the policy.
-/// Covers: story:4-86, command:browser-host
+/// Covers: `story:4-86`, `command:browser-host`
 #[test]
 fn browser_host_listen_refuses_to_start_when_operator_policy_is_invalid() {
     let host_env = TestEnv::new();
@@ -584,7 +580,7 @@ fn wait_for_listener(listen_addr: std::net::SocketAddr) {
 /// `security.browser_sandbox` on in Operator policy overrides the `NoSandbox`
 /// host default and refuses Session browser launches with
 /// `browser_sandbox_unavailable`, starting no browser.
-/// Covers: story:4-86, error:browser_sandbox_unavailable, setting:security.browser_sandbox, command:browser-host, operation:run.new_session
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`, `setting:security.browser_sandbox`, `command:browser-host`, `operation:run.new_session`
 #[test]
 #[expect(
     clippy::disallowed_types,
@@ -709,7 +705,7 @@ fn switching_the_sandbox_off(env: &TestEnv) {
 /// policy's layer. A Client that switches it off itself, with no such
 /// policy, is refused with `setting_locked` naming where it may be set;
 /// the same run with every control on starts (positive control).
-/// Covers: story:4-87, setting:security.browser_sandbox, error:setting_locked, operation:run.start, operation:run.new_page, command:audit.export
+/// Covers: `story:4-87`, `setting:security.browser_sandbox`, `error:setting_locked`, `operation:run.start`, `operation:run.new_page`, `command:audit.export`
 #[test]
 fn an_operator_policy_switches_the_sandbox_off_audited_and_a_clients_own_switch_is_locked() {
     let (policy_env, client_env) = (TestEnv::new(), TestEnv::new());
@@ -804,7 +800,7 @@ fn user_namespace_of(pid: u32) -> String {
 /// seccomp filter with `no_new_privs` (TESTING.md, Confinement), in a user
 /// namespace other than its browser's, and the browser was started without
 /// `--no-sandbox`.
-/// Covers: story:4-85, setting:security.browser_sandbox, operation:run.new_page, operation:page.goto
+/// Covers: `story:4-85`, `setting:security.browser_sandbox`, `operation:run.new_page`, `operation:page.goto`
 #[test]
 fn every_renderer_of_a_launched_chromium_is_sandboxed() {
     let env = TestEnv::new();

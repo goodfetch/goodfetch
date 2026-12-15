@@ -94,7 +94,6 @@ impl UpgradePaths {
 
 /// Why `upgrade-files` changed nothing.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum UpgradeError {
     /// An older major the table does not list.
     #[error("{}", not_listed(major, current, through.as_deref()))]

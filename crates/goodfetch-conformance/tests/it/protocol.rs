@@ -127,7 +127,7 @@ const PROVED: [(&str, Outcome); 4] = [
     ("cancellation", Outcome::Proved),
 ];
 
-/// Covers: story:2-50, story:2-53
+/// Covers: `story:2-50`, `story:2-53`
 #[test]
 fn the_scripted_engine_playing_the_suite_is_proved_in_every_capability() {
     let env = TestEnv::new();
@@ -141,7 +141,7 @@ fn the_scripted_engine_playing_the_suite_is_proved_in_every_capability() {
     assert_eq!(outcomes(&document), PROVED);
 }
 
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[test]
 fn a_target_that_drops_cancellation_mid_suite_fails_it_and_never_proves_it() {
     let env = TestEnv::new();
@@ -192,7 +192,7 @@ fn a_target_that_drops_cancellation_mid_suite_fails_it_and_never_proves_it() {
     );
 }
 
-/// Covers: story:2-50, story:2-53, story:2-54
+/// Covers: `story:2-50`, `story:2-53`, `story:2-54`
 #[test]
 fn the_document_names_the_engine_hello_reported_and_carries_each_cases_evidence() {
     let env = TestEnv::new();
@@ -264,7 +264,7 @@ fn the_document_names_the_engine_hello_reported_and_carries_each_cases_evidence(
     );
 }
 
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[test]
 fn the_harness_announces_the_suites_product_in_hello() {
     let env = TestEnv::new();
@@ -280,7 +280,7 @@ fn the_harness_announces_the_suites_product_in_hello() {
     );
 }
 
-/// Covers: story:2-50, story:2-53
+/// Covers: `story:2-50`, `story:2-53`
 #[test]
 fn the_scripted_engine_as_a_daemon_playing_the_suite_is_proved_in_every_capability() {
     let env = TestEnv::new();
@@ -299,7 +299,7 @@ fn the_scripted_engine_as_a_daemon_playing_the_suite_is_proved_in_every_capabili
 /// scan refused it there (ADR 0067). The evidence keeps the message, the
 /// token's value redacted.
 ///
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[test]
 fn a_daemons_token_reaches_no_document_and_its_hello_keeps_the_rest() {
     let env = TestEnv::new();
@@ -342,7 +342,7 @@ fn a_daemons_token_reaches_no_document_and_its_hello_keeps_the_rest() {
 /// The suite unchanged against Collie's executable, given by path, as an
 /// Attached engine, as a Daemon, and as a Browser host (`browser-host`).
 ///
-/// Covers: story:2-50, story:2-53, story:2-54, story:5-108
+/// Covers: `story:2-50`, `story:2-53`, `story:2-54`, `story:5-108`
 #[rstest::rstest]
 fn the_suite_runs_unchanged_against_collies_attached_engine_and_daemon(
     #[values(EngineMode::Attached, EngineMode::Daemon, EngineMode::BrowserHost)] mode: EngineMode,
@@ -433,7 +433,7 @@ const FETCH_CASES: [&str; 34] = [
 /// deletes that domain's and its subdomains' entries while non-subdomain
 /// hosts and other domains stay served.
 ///
-/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:5-139, story:6-249, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44, story:6-45, story:6-52, story:6-53
+/// Covers: `story:5-124`, `story:5-125`, `story:5-126`, `story:5-127`, `story:5-128`, `story:5-139`, `story:6-249`, `story:6-307`, `story:6-36`, `story:6-37`, `story:6-38`, `story:6-42`, `story:6-43`, `story:6-44`, `story:6-45`, `story:6-52`, `story:6-53`
 #[test]
 fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
     let env = TestEnv::new();
@@ -469,7 +469,7 @@ fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
 /// once, a late answer changes nothing, and a fabricated `hello` is refused
 /// on a Connection of its own.
 ///
-/// Covers: story:3-3, story:3-40, story:3-41, story:3-132
+/// Covers: `story:3-3`, `story:3-40`, `story:3-41`, `story:3-132`
 #[rstest::rstest]
 fn the_delivery_suite_is_proved_against_foxhounds_attached_engine_and_daemon(
     #[values(EngineMode::Attached, EngineMode::Daemon)] mode: EngineMode,
@@ -538,7 +538,7 @@ enum Layout {
 /// missing build fails at once rather than fetching some 150 MB within the
 /// harness's wait for `run.new_page` (fix-queue 124).
 ///
-/// Covers: story:3-39, story:4-65, operation:run.discard
+/// Covers: `story:3-39`, `story:4-65`, `operation:run.discard`
 #[rstest::rstest]
 #[case::attached_per_run(EngineMode::Attached, Layout::PerRun)]
 #[case::daemon_per_run(EngineMode::Daemon, Layout::PerRun)]
@@ -594,7 +594,7 @@ fn the_reset_gate_is_proved_against_collie_in_either_layout(
 /// under a live Run's ID is `run_in_use`, and one under a listed Run's ID
 /// whose run file is gone is `run_state_unavailable`.
 ///
-/// Covers: story:3-166, story:3-167
+/// Covers: `story:3-166`, `story:3-167`
 #[test]
 fn the_start_table_is_proved_against_collie() {
     let env = TestEnv::new();
@@ -645,7 +645,7 @@ fn the_start_table_is_proved_against_collie() {
 /// it names fails with `run_conflict` listing what differs, and a start
 /// under a crawl its Limit stopped fails with `limit_reached`.
 ///
-/// Covers: story:3-166, story:3-167
+/// Covers: `story:3-166`, `story:3-167`
 #[test]
 fn the_start_table_of_a_crawl_is_proved_against_foxhound() {
     let env = TestEnv::new();
@@ -690,7 +690,7 @@ fn the_start_table_of_a_crawl_is_proved_against_foxhound() {
 /// run epoch, a destination that compares and sets refuses the first
 /// copy's Checkpoints and Exports.
 ///
-/// Covers: story:3-43
+/// Covers: `story:3-43`
 #[test]
 fn the_fenced_copy_has_its_writes_refused_against_foxhound() {
     let env = TestEnv::new();
@@ -738,7 +738,7 @@ impl Drop for StopsTheDaemon<'_> {
 /// an Attached engine, which forwards each call to the major's Daemon,
 /// starting it when none runs.
 ///
-/// Covers: story:10-1, story:10-13
+/// Covers: `story:10-1`, `story:10-13`
 #[rstest::rstest]
 fn the_schedule_store_is_proved_against_collies_attached_engine_and_daemon(
     #[values(EngineMode::Attached, EngineMode::Daemon)] mode: EngineMode,
@@ -793,7 +793,7 @@ fn the_schedule_store_is_proved_against_collies_attached_engine_and_daemon(
 /// `TZ=Pacific/Chatham` and `LANG=tr_TR.UTF-8`, the Schedule suite still
 /// proves every case, both DST transitions in `Europe/Paris` included.
 ///
-/// Covers: story:10-9, story:10-15, story:10-16, story:10-17, operation:schedule.preview
+/// Covers: `story:10-9`, `story:10-15`, `story:10-16`, `story:10-17`, `operation:schedule.preview`
 #[test]
 fn the_schedule_suite_is_independent_of_the_hosts_time_zone_and_locale() {
     let env = TestEnv::new()
@@ -826,11 +826,7 @@ fn the_schedule_suite_is_independent_of_the_hosts_time_zone_and_locale() {
 /// `schedule_cap_exceeded` and allow a Schedule within caps, in both
 /// `Attached` and `Daemon` modes.
 ///
-/// Covers: story:10-10, error:schedule_cap_exceeded
-#[expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
+/// Covers: `story:10-10`, `error:schedule_cap_exceeded`
 #[rstest::rstest]
 fn the_schedule_caps_are_proved_against_collies_attached_engine_and_daemon(
     #[values(EngineMode::Attached, EngineMode::Daemon)] mode: EngineMode,
@@ -963,7 +959,7 @@ fn foxhound_suite() -> ProtocolSuite {
     .unwrap()
 }
 
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[rstest::rstest]
 fn a_suite_that_needs_foxhound_runs_on_foxhounds_executable(
     #[values(EngineMode::Attached, EngineMode::Daemon)] mode: EngineMode,
@@ -984,7 +980,7 @@ fn a_suite_that_needs_foxhound_runs_on_foxhounds_executable(
     );
 }
 
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[test]
 fn collies_executable_refuses_a_suite_that_needs_foxhound_with_not_in_product() {
     let env = TestEnv::new();
@@ -1000,7 +996,7 @@ fn collies_executable_refuses_a_suite_that_needs_foxhound_with_not_in_product() 
     assert_eq!(error["data"]["code"], json!("not_in_product"));
 }
 
-/// Covers: story:2-50
+/// Covers: `story:2-50`
 #[rstest::rstest]
 fn a_suite_whose_contract_collie_carries_is_not_run_on_foxhounds_executable(
     #[values(EngineMode::Attached, EngineMode::Daemon)] mode: EngineMode,

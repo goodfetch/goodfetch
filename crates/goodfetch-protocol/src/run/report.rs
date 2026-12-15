@@ -23,117 +23,195 @@ use crate::settings::{ExplainedSetting, SettingLimit, WeakenedSetting};
 use super::{Checkpoint, Completeness, Lifecycle, LimitScope, Period, RunId};
 use super::{StopReason, Verdict};
 
-/// What a Run states about itself when it ends (ADR 0102). A part no area
-/// supplied is absent, never zero.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunReport {
-    /// The Run's ID.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub run_id: RunId,
-    /// Where it ended.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub lifecycle: Lifecycle,
-    /// Why it stopped, when it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub stop_reason: Option<StopReason>,
-    /// Whether its own checks prove what it committed.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub verdict: Verdict,
-    /// Why it is not `verified`, when it is not.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub verdict_reasons: Vec<AxisReason>,
-    /// Whether its results cover its scope.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub completeness: Completeness,
-    /// Why it is not `complete`, when it is not.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub completeness_reasons: Vec<AxisReason>,
-    /// When it started.
-    #[serde(with = "crate::point_in_time")]
-    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
-    pub started_at: SystemTime,
-    /// When it ended.
-    #[serde(with = "crate::point_in_time")]
-    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
-    pub ended_at: SystemTime,
-    /// What it used, as the Usage ledger charged it, with the Limits that
-    /// apply to it (ADR 0101).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage: RunUsage,
-    /// Every setting that weakened a safeguard for it (ADR 0028).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub weakened: Vec<WeakenedSetting>,
-    /// What it did with its Plan file (ADR 0091).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub plan: Option<PlanReport>,
-    /// The version of the Operator policy it ran under, when one applied
-    /// (ADR 0031).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub policy_version: Option<String>,
-    /// Each effective value it ran with, the layer that set it and the one
-    /// that locked it, as `config.explain` gives them (ADR 0028).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub settings: Option<Vec<ExplainedSetting>>,
-    /// Each Plugin that ran (ADRs 0016 and 0033).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub plugins: Option<Vec<PluginRun>>,
-    /// What the areas warn of, each with a code and a message.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub warnings: Vec<RunWarning>,
-    /// What it did with the Response recording its start named (ADR 0105).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub recording: Option<RecordingReport>,
-    /// The Clean-up rules version and publication date the Run held to, and
-    /// any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
-    /// 0139).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub clean_up_rules: Option<CleanUpRulesReport>,
-    /// Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
-    /// absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub cache_mode: Option<String>,
-    /// The last Checkpoint written of it in this engine, when one was.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub checkpoint: Option<Checkpoint>,
-    /// Why the call that answered it did nothing, when it did nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub nothing_done: Option<NothingDone>,
-    /// Each Effect it left uncertain, until a person reconciles it (ADR
-    /// 0106).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub uncertain_effects: Option<Vec<UncertainEffect>>,
-    /// The error the call that ends it raises: the one that failed a
-    /// `failed` Run, or a write at its end that failed, such as its Plan
-    /// file's (ADR 0116).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub error: Option<EndingError>,
-    /// How much work a resumed Run redid after its prior epoch stopped with
-    /// uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
-    /// and 0142). Absent when nothing was redone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub redone: Option<RedoneReport>,
-    /// What its kind adds, such as a crawl's `requests`, `records`,
-    /// `sinks`, `learned_rules` and `sitemaps` (Foxhound's
-    /// `CrawlRunReport`), kept as the engine sent them.
-    #[serde(flatten)]
-    pub kind_parts: Map<String, Value>,
+/// Declares a flat Run report struct (`RunReport` or `RunReportSoFar`) sharing
+/// the common Run report fields while letting `RunReport` keep Verdict,
+/// Completeness, and `ended_at` required (ADRs 0102 and 0139).
+macro_rules! run_report_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            lifecycle_doc = $lifecycle_doc:literal,
+            stop_reason_doc = $stop_reason_doc:literal,
+            after_stop_reason {
+                $(
+                    $(#[$after_stop_meta:meta])*
+                    pub $after_stop_field:ident: $after_stop_ty:ty,
+                )*
+            }
+            after_started_at {
+                $(
+                    $(#[$after_start_meta:meta])*
+                    pub $after_start_field:ident: $after_start_ty:ty,
+                )*
+            }
+            usage_doc = $usage_doc:literal,
+            settings_doc = $settings_doc:literal,
+            warnings_doc = $warnings_doc:literal,
+            clean_up_rules_doc = $clean_up_rules_doc:literal,
+            after_clean_up_rules {
+                $(
+                    $(#[$after_cleanup_meta:meta])*
+                    pub $after_cleanup_field:ident: $after_cleanup_ty:ty,
+                )*
+            }
+            nothing_done_doc = $nothing_done_doc:literal,
+            uncertain_effects_doc = $uncertain_effects_doc:literal,
+            error_doc = $error_doc:literal,
+            tail {
+                $(
+                    $(#[$tail_meta:meta])*
+                    pub $tail_field:ident: $tail_ty:ty,
+                )*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct $name {
+            /// The Run's ID.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub run_id: RunId,
+            #[doc = $lifecycle_doc]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub lifecycle: Lifecycle,
+            #[doc = $stop_reason_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub stop_reason: Option<StopReason>,
+            $(
+                $(#[$after_stop_meta])*
+                pub $after_stop_field: $after_stop_ty,
+            )*
+            /// When it started.
+            #[serde(with = "crate::point_in_time")]
+            #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
+            pub started_at: SystemTime,
+            $(
+                $(#[$after_start_meta])*
+                pub $after_start_field: $after_start_ty,
+            )*
+            #[doc = $usage_doc]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub usage: RunUsage,
+            /// Every setting that weakened a safeguard for it (ADR 0028).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub weakened: Vec<WeakenedSetting>,
+            /// What it did with its Plan file (ADR 0091).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub plan: Option<PlanReport>,
+            /// The version of the Operator policy it ran under, when one applied
+            /// (ADR 0031).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub policy_version: Option<String>,
+            #[doc = $settings_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub settings: Option<Vec<ExplainedSetting>>,
+            /// Each Plugin that ran (ADRs 0016 and 0033).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub plugins: Option<Vec<PluginRun>>,
+            #[doc = $warnings_doc]
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub warnings: Vec<RunWarning>,
+            /// What it did with the Response recording its start named (ADR 0105).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub recording: Option<RecordingReport>,
+            #[doc = $clean_up_rules_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub clean_up_rules: Option<CleanUpRulesReport>,
+            $(
+                $(#[$after_cleanup_meta])*
+                pub $after_cleanup_field: $after_cleanup_ty,
+            )*
+            /// The last Checkpoint written of it in this engine, when one was.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub checkpoint: Option<Checkpoint>,
+            #[doc = $nothing_done_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub nothing_done: Option<NothingDone>,
+            #[doc = $uncertain_effects_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub uncertain_effects: Option<Vec<UncertainEffect>>,
+            #[doc = $error_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub error: Option<EndingError>,
+            $(
+                $(#[$tail_meta])*
+                pub $tail_field: $tail_ty,
+            )*
+        }
+    };
+}
+
+pub(crate) use run_report_struct;
+
+run_report_struct! {
+    /// What a Run states about itself when it ends (ADR 0102). A part no area
+    /// supplied is absent, never zero.
+    pub struct RunReport {
+        lifecycle_doc = "Where it ended.",
+        stop_reason_doc = "Why it stopped, when it did.",
+        after_stop_reason {
+            /// Whether its own checks prove what it committed.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub verdict: Verdict,
+            /// Why it is not `verified`, when it is not.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub verdict_reasons: Vec<AxisReason>,
+            /// Whether its results cover its scope.
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub completeness: Completeness,
+            /// Why it is not `complete`, when it is not.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub completeness_reasons: Vec<AxisReason>,
+        }
+        after_started_at {
+            /// When it ended.
+            #[serde(with = "crate::point_in_time")]
+            #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
+            pub ended_at: SystemTime,
+        }
+        usage_doc = "What it used, as the Usage ledger charged it, with the Limits that\napply to it (ADR 0101).",
+        settings_doc = "Each effective value it ran with, the layer that set it and the one\nthat locked it, as `config.explain` gives them (ADR 0028).",
+        warnings_doc = "What the areas warn of, each with a code and a message.",
+        clean_up_rules_doc = "The Clean-up rules version and publication date the Run held to, and\nany switches adopted under `clean_up.follow_latest` (ADRs 0047 and\n0139).",
+        after_clean_up_rules {
+            /// Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
+            /// absent otherwise.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub cache_mode: Option<String>,
+        }
+        nothing_done_doc = "Why the call that answered it did nothing, when it did nothing.",
+        uncertain_effects_doc = "Each Effect it left uncertain, until a person reconciles it (ADR\n0106).",
+        error_doc = "The error the call that ends it raises: the one that failed a\n`failed` Run, or a write at its end that failed, such as its Plan\nfile's (ADR 0116).",
+        tail {
+            /// How much work a resumed Run redid after its prior epoch stopped with
+            /// uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+            /// and 0142). Absent when nothing was redone.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub redone: Option<RedoneReport>,
+            /// What its kind adds, such as a crawl's `requests`, `records`,
+            /// `sinks`, `learned_rules` and `sitemaps` (Foxhound's
+            /// `CrawlRunReport`), kept as the engine sent them.
+            #[serde(flatten)]
+            pub kind_parts: Map<String, Value>,
+        }
+    }
 }
 
 /// How much work a resumed Run redid after its prior run epoch stopped on a

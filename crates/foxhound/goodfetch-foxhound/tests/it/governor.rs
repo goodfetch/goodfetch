@@ -3,10 +3,6 @@
 //! and due requests, handlers, and `client.new_page` calls waiting for an
 //! HTTP admission report their governor wait. The two-crawl admission
 //! turn-taking soak lives in `foxhound_heavy`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -170,7 +166,7 @@ pub(crate) fn wait_group(engine: &mut Attached, run_id: &str, reason: &str) -> V
 /// with one request in flight, says that its due request waits under
 /// `governor`.
 ///
-/// Covers: story:3-162, operation:run.progress
+/// Covers: `story:3-162`, `operation:run.progress`
 #[test]
 fn a_crawl_the_governor_admits_nothing_more_for_says_its_due_requests_wait_under_governor() {
     let env = TestEnv::new();
@@ -224,7 +220,7 @@ fn a_crawl_the_governor_admits_nothing_more_for_says_its_due_requests_wait_under
 /// being analysed or handled holds no place among the requests in flight
 /// (ADRs 0004 and 0138), and the second request is fetched meanwhile.
 ///
-/// Covers: setting:fetch.tier, operation:crawl.start, operation:run.progress
+/// Covers: `setting:fetch.tier`, `operation:crawl.start`, `operation:run.progress`
 #[test]
 fn a_fetched_page_holds_no_http_admission_while_it_is_handled() {
     let env = TestEnv::new();
@@ -317,7 +313,7 @@ fn wait_for_in_flight_phase(engine: &mut Attached, run_id: &str, phase: &str) ->
 /// shows `waiting_for_admission` in `run.progress`, and ends `handler_lost`
 /// whose details name `waiting_for_admission` and `browser_page` (ADR 0040).
 ///
-/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, error:handler_lost, operation:run.progress, event:governor.waiting_for_admission
+/// Covers: `setting:governor.pressure`, `setting:governor.browser_page.floor`, `error:handler_lost`, `operation:run.progress`, `event:governor.waiting_for_admission`
 #[test]
 fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_lost() {
     let env = TestEnv::new();
@@ -432,7 +428,7 @@ fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_los
 /// `governor.waiting_for_admission` within the Client's first deadline and
 /// proceeds once the first page closes (ADR 0040, FQ107).
 ///
-/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page
+/// Covers: `setting:governor.pressure`, `setting:governor.browser_page.floor`, `event:governor.waiting_for_admission`, `operation:run.new_page`
 #[test]
 fn a_client_new_page_waiting_for_governor_admission_emits_waiting_event_before_deadline() {
     let env = TestEnv::new();
@@ -539,7 +535,7 @@ fn a_client_new_page_waiting_for_governor_admission_emits_waiting_event_before_d
 /// still emits `governor.waiting_for_admission` rather than silently looping
 /// on the startup guard (ADR 0040, FQ107).
 ///
-/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page
+/// Covers: `setting:governor.pressure`, `setting:governor.browser_page.floor`, `event:governor.waiting_for_admission`, `operation:run.new_page`
 #[test]
 fn a_client_new_page_waiting_under_floor_zero_pressure_emits_waiting_event() {
     let env = TestEnv::new();

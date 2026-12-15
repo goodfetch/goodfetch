@@ -30,7 +30,7 @@ use goodfetch_protocol::foxhound::outcomes::AttemptError;
 use goodfetch_protocol::foxhound::record::RecordData;
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::page::{BLOCKED, PageAttempt, PageId, SessionId};
+use goodfetch_protocol::page::{BLOCKED, PageAttempt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -251,22 +251,13 @@ impl DeliveredHook {
             lease_epoch: params.lease_epoch,
         };
         let page = params
-            .page_id
+            .page
             .clone()
-            .map(|page_id| run.page_of(page_id, SessionId(String::new()), Some(page_attempt)));
-        let response = params.response.clone().map(|wire_response| {
-            let page_for_response = page.clone().unwrap_or_else(|| {
-                run.page_of(
-                    PageId(String::new()),
-                    SessionId(String::new()),
-                    Some(PageAttempt {
-                        crawl_request_id: params.crawl_request.id.clone(),
-                        lease_epoch: params.lease_epoch,
-                    }),
-                )
-            });
-            page_for_response.response_of(wire_response)
-        });
+            .map(|page_ref| run.page_of(page_ref.page_id, page_ref.session_id, Some(page_attempt)));
+        let response = params
+            .response
+            .clone()
+            .and_then(|wire_response| page.as_ref().map(|page| page.response_of(wire_response)));
         let (record_dataset, record_value, record_raw) = match params.record.take() {
             Some(pushed) => {
                 let value =
@@ -628,9 +619,14 @@ pub struct AfterResponseContext<P> {
 impl<P> AfterResponseContext<P> {
     pub(super) fn new(delivered: DeliveredHook, payload: P) -> Result<Self, Error> {
         let Some(response) = delivered.response else {
+            let reason = if delivered.params.response.is_some() && delivered.page.is_none() {
+                "an `after_response` Hook call carried no `page`"
+            } else {
+                "an `after_response` Hook call carried no `response`"
+            };
             return Err(Error::refused(
                 CRAWL_HOOK_HANDLE.name,
-                "an `after_response` Hook call carried no `response`",
+                reason,
                 "Use an engine of this SDK's own version.",
             ));
         };
@@ -758,7 +754,7 @@ impl<P> PageHookContext<P> {
         let Some(page) = delivered.page else {
             return Err(Error::refused(
                 CRAWL_HOOK_HANDLE.name,
-                "a page Hook call carried no `page_id`",
+                "a page Hook call carried no `page`",
                 "Use an engine of this SDK's own version.",
             ));
         };

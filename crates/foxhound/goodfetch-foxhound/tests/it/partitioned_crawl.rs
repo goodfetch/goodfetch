@@ -220,17 +220,13 @@ fn code_free_start_params(
 ///   `browser_borrowed`; `partitions = "auto"` places 2 Partitions on distinct
 ///   Group members and finishes cleanly.
 ///
-/// Covers: story:3-116, story:3-120, error:partitions_need_group, error:partitions_exceed_group_members, error:session_bound_to_machine, error:browser_borrowed
+/// Covers: `story:3-116`, `story:3-120`, `error:partitions_need_group`, `error:partitions_exceed_group_members`, `error:session_bound_to_machine`, `error:browser_borrowed`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end live multi-Daemon refusal matrix and auto placement test"
 )]
-/// Covers: story:3-36
+/// Covers: `story:3-36`
 fn partitioned_crawl_refusals_and_auto_placement() {
     let solo = TestEnv::new();
     let _stop_solo = StopsDaemon(&solo);
@@ -373,7 +369,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
 /// Above-unit Foxhound IT for Partitioned `run.checkpoint`, `run.abort`, and a
 /// binding `partitioned_crawl` Limit across a 2-member Foxhound Daemon group.
 ///
-/// Covers: story:3-116, story:3-117, story:3-119
+/// Covers: `story:3-116`, `story:3-117`, `story:3-119`
 #[test]
 fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
     let lead = TestEnv::new();

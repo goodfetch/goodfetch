@@ -47,7 +47,7 @@ fn run_file() -> Connection {
 /// The `www.` and `https` pairs, subdomains and `all` are the properties'
 /// below; these cases hold the hosts their generators never draw.
 ///
-/// Covers: story:6-224, story:6-226, setting:crawl.scope.strategy
+/// Covers: `story:6-224`, `story:6-226`, `setting:crawl.scope.strategy`
 #[rstest]
 #[case::the_same_host_by_hostname(
     Strategy::SameHostname,
@@ -140,7 +140,7 @@ fn a_strategy_reaches(
 /// `include` and `exclude` narrow the strategy and never replace it; an
 /// `enqueueLinks` call's own patterns narrow it further (ADR 0093).
 ///
-/// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude
+/// Covers: `story:6-225`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`
 #[rstest]
 #[case::no_pattern(&[], &[], &[], &[], "http://shop.test/cart", true)]
 #[case::an_include_match(&["**/cart"], &[], &[], &[], "http://shop.test/cart", true)]
@@ -176,7 +176,7 @@ fn the_patterns_narrow_the_strategy(
 /// A crawl of several seeds is measured against every seed, and a scope of
 /// none admits nothing (ADR 0093).
 ///
-/// Covers: story:6-224
+/// Covers: `story:6-224`
 #[test]
 fn the_scope_is_measured_against_every_seed() {
     let connection = run_file();
@@ -209,7 +209,7 @@ fn the_scope_is_measured_against_every_seed() {
 /// back, its strategy, patterns and seeds, so it stays fixed for the Run's
 /// life (ADR 0102).
 ///
-/// Covers: story:6-224, setting:crawl.scope.strategy
+/// Covers: `story:6-224`, `setting:crawl.scope.strategy`
 #[test]
 fn the_scope_a_run_recorded_is_the_one_it_reads_back() {
     let connection = run_file();
@@ -289,7 +289,7 @@ proptest! {
     /// does, what `same_hostname` reaches `same_domain` does, and `all`
     /// reaches every URL.
     ///
-    /// Covers: story:6-224
+    /// Covers: `story:6-224`
     #[test]
     fn the_strategies_nest(seed in site_url(), link in site_url()) {
         let reaches = |strategy: Strategy| strategy.reaches(&seed, &link);
@@ -303,7 +303,7 @@ proptest! {
     /// subdomain stays in a `same_domain` one and a sister domain does not
     /// (pitfall U15).
     ///
-    /// Covers: story:6-224
+    /// Covers: `story:6-224`
     #[test]
     fn neither_a_subdomain_nor_a_sister_domain_leaks(
         domain in label(),
@@ -329,7 +329,7 @@ proptest! {
     /// origin on its port, while an `https` seed's never admits `http`
     /// (ADR 0120).
     ///
-    /// Covers: story:6-226
+    /// Covers: `story:6-226`
     #[test]
     fn one_www_label_and_the_https_upgrade_never_wait_for_evidence(
         labels in proptest::collection::vec(label(), 1..=3),
@@ -353,7 +353,7 @@ proptest! {
     /// a URL the scope admits is one its strategy reaches from a seed, and
     /// one an `exclude` pattern matches is never admitted.
     ///
-    /// Covers: story:6-225
+    /// Covers: `story:6-225`
     #[test]
     fn patterns_never_widen_the_strategy(
         seed in site_url(),
@@ -387,7 +387,7 @@ proptest! {
     /// what the strategy's own comparison with each seed does, under every
     /// strategy, so a scope never needs to read every seed.
     ///
-    /// Covers: story:6-224
+    /// Covers: `story:6-224`
     #[test]
     fn the_seeds_lookup_answers_as_the_strategy_reaches(
         seeds in proptest::collection::vec(site_url(), 1..4),

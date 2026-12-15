@@ -5,7 +5,6 @@ use crate::sync::Count;
 /// Why the run-state writer sealed one physical open batch transaction
 /// (ADR 0140, ADR 0142).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum BatchSeal {
     /// Reached a planned trigger (`run_state.batch.pages`,
     /// `run_state.batch.bytes`, `run_state.batch.interval`, or a scheduled

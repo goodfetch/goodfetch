@@ -55,7 +55,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/closed-with-its-children.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start();
       const session = await run.newSession();
@@ -98,7 +97,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/closed-then-resumed.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const first = await collie.start({ runId: "nightly" });
 
@@ -121,7 +119,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/closed-during-a-finish.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start({ runId: "nightly" });
       const finished = failure(run.finish());
@@ -170,7 +167,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
         "run/abort-refused.json",
         join(testEnv.folder, "scoped"),
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: closedEnv, logger });
       await collie.start({ runId: "nightly" });
       const closed = await failure(collie.close());
@@ -178,7 +174,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
       const thrown = new Error("the program failed");
       const unwound = await failure(
         (async (): Promise<void> => {
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           await using scoped = await Collie.connect({ env: scopedEnv, logger });
           await scoped.start({ runId: "nightly" });
           throw thrown;
@@ -215,7 +210,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
         "run/closed-while-running.json",
         join(testEnv.folder, "closing"),
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: closingEnv });
       const run = await collie.start({ runId: "nightly", tags: ["shop"] });
       await collie.close();
@@ -228,7 +222,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
         "connect/exit-with-a-canary-on-stderr.json",
         join(testEnv.folder, "crashing"),
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const crashing = await Collie.connect({ env: crashingEnv });
       const inFlight = await goodfetchFailure(crashing.start());
       const later = await goodfetchFailure(crashing.call("sample.echo", {}));
@@ -303,7 +296,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
         "run/dropped-during-a-start.json",
         "socket",
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const inFlight = await goodfetchFailure(collie.start());
       const later = await goodfetchFailure(collie.explainSettings());
@@ -344,7 +336,6 @@ describe("closing a Collie Connection's values", { tags: ["hermetic"] }, () => {
         "run/detached-closed-then-stopped.json",
         "socket",
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
       const run = await collie.startRecipe("shop-prices", {
         runId: "nightly-prices",
@@ -397,13 +388,11 @@ describe("Closing a Connection to a Daemon", { tags: ["hermetic"] }, () => {
       tags: ["client_case/connection-close-stops-its-engine", "daemon", "story:11-19"],
     },
     async ({ testEnv, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
       const run = await collie.start({ runId: "nightly" });
 
       await collie.close();
       const afterClose = await failure(run.finish());
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const again = await Collie.connect({ env: testEnv.env, engine: "daemon" });
       const resumed = await again.start({ runId: "nightly" });
       await resumed.finish();

@@ -4,6 +4,7 @@
 // `hook_ineffective` at Run start.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { idOfSession } from "@goodfetch/collie-client/generated";
 import {
   Crawl,
   Foxhound,
@@ -90,7 +91,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         installSettingsHookPlugin(home, scriptedBin, "ts-order-probe", "settings_first");
       }
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({ env });
       try {
         // 1. Navigation Hook on a Label forcing `http` fails start with `hook_ineffective`
@@ -115,6 +115,8 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
 
         // 2. Scoped + union + unscoped Hooks run after settings Hooks in declaration order
         const events: string[] = [];
+        let hookSessionId = "";
+        let handlerSessionId = "";
         const crawl = new Crawl();
         const book = crawl.label("book", { payload: z.object({ shelf: z.number() }) });
         const author = crawl.label("author", { payload: z.object({ code: z.string() }) });
@@ -152,6 +154,7 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         );
         crawl.pageReady(
           (ctx) => {
+            hookSessionId = idOfSession(ctx.page.session());
             events.push(`page_ready:${String(ctx.request.payload.shelf)}`);
           },
           { labels: [book], name: "ready_book" },
@@ -163,6 +166,7 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
           { datasets: [titles], labels: [book], name: "check_title" },
         );
         crawl.handle(book, async (ctx) => {
+          handlerSessionId = idOfSession(ctx.page.session());
           await ctx.push(titles, { title: `shelf-${String(ctx.request.payload.shelf)}` });
         });
         crawl.handle(author, () => undefined);
@@ -191,6 +195,8 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         expect(events).toContain("before:both:author");
         expect(events).toContain("after:author:200");
         expect(events.filter((e) => e.startsWith("before:first_book"))).toHaveLength(1);
+        expect(hookSessionId).not.toBe("");
+        expect(hookSessionId).toBe(handlerSessionId);
       } finally {
         await foxhound.close();
       }
@@ -214,7 +220,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
       const childUrl = new URL("/catalog/99", base).href;
       const outOfScopeUrl = "https://out-of-scope.example/page";
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({
         env: {
           ...env,
@@ -421,7 +426,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
     async ({ env, provingGround }) => {
       const start = await taskStartUrl(provingGround, "catalog/1");
       const base = new URL(start).origin;
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({ env });
       try {
         const crawl = new Crawl();

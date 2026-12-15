@@ -12,13 +12,6 @@
     clippy::disallowed_methods,
     reason = "the tests read the user's session from their own process, and the service's files themselves"
 )]
-#![cfg_attr(
-    unix,
-    expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )
-)]
 
 #[cfg(unix)]
 use std::path::Path;
@@ -122,7 +115,7 @@ fn mode(path: &Path) -> u32 {
 /// idle timeout, from the versioned copy the service names; `daemon
 /// uninstall` stops it and removes every file the service had.
 ///
-/// Covers: story:3-21, story:3-18, command:daemon.install, command:daemon.uninstall, command:daemon.status
+/// Covers: `story:3-21`, `story:3-18`, `command:daemon.install`, `command:daemon.uninstall`, `command:daemon.status`
 #[cfg(unix)]
 #[test]
 fn the_first_connection_to_the_installed_services_socket_starts_the_daemon() {
@@ -218,7 +211,7 @@ fn the_first_connection_to_the_installed_services_socket_starts_the_daemon() {
 /// Daemon. That socket's folder, of its own then, goes at `daemon
 /// uninstall`.
 ///
-/// Covers: story:3-21, command:daemon.uninstall
+/// Covers: `story:3-21`, `command:daemon.uninstall`
 #[cfg(target_os = "linux")]
 #[test]
 fn a_reload_of_the_users_systemd_keeps_the_services_socket() {
@@ -254,7 +247,7 @@ fn a_reload_of_the_users_systemd_keeps_the_services_socket() {
 /// user's own folders and the service's name) redacted by the shared
 /// snapshot filters; a second install replaces the first.
 ///
-/// Covers: story:3-21, command:daemon.install
+/// Covers: `story:3-21`, `command:daemon.install`
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_install_prints_the_service_it_registered() {
@@ -290,7 +283,7 @@ fn daemon_install_prints_the_service_it_registered() {
 /// old token is closed unanswered, and one with the new token starts the
 /// next Daemon.
 ///
-/// Covers: story:3-21, command:daemon.rotate-token
+/// Covers: `story:3-21`, `command:daemon.rotate-token`
 #[cfg(unix)]
 #[test]
 fn after_a_rotation_only_the_new_token_opens_a_connection() {
@@ -326,7 +319,7 @@ fn after_a_rotation_only_the_new_token_opens_a_connection() {
 /// with their Error code's row and what it says of the fault, and
 /// connects to nothing.
 ///
-/// Covers: story:3-21, command:daemon.start, error:setting_unknown
+/// Covers: `story:3-21`, `command:daemon.start`, `error:setting_unknown`
 #[cfg(unix)]
 #[test]
 fn a_command_that_would_start_the_installed_service_fails_on_unreadable_settings() {
@@ -361,7 +354,7 @@ fn a_command_that_would_start_the_installed_service_fails_on_unreadable_settings
 /// On Windows the logon task starts the Daemon at logon, and the
 /// installed service keeps it running past its idle timeout.
 ///
-/// Covers: story:3-21, command:daemon.install, command:daemon.uninstall
+/// Covers: `story:3-21`, `command:daemon.install`, `command:daemon.uninstall`
 #[cfg(windows)]
 #[test]
 fn the_installed_logon_task_keeps_the_daemon_running() {

@@ -4,10 +4,6 @@
 //! stays paused, and the Run trace records the close once. The whole engine
 //! runs over [`CertifiedFakeCdp`] on loopback WebSocket, which floods the
 //! page's session as its navigation starts.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
@@ -184,7 +180,7 @@ fn flooded() -> Flooded {
 /// flight and its later call raise `page_events_lost`, naming the page, its
 /// target closes, which ends the request it paused that the engine never
 /// read, and the Run trace records the close once.
-/// Covers: error:page_events_lost
+/// Covers: `error:page_events_lost`
 #[test]
 fn a_page_that_fell_behind_is_closed_with_page_events_lost() {
     let _env = TestEnv::new();

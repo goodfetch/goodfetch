@@ -6,10 +6,6 @@
 //! `retry_failed()` returns an ended Run to `running` whose new outcome
 //! supersedes the earlier one by `request.id`.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests track per-request handler attempts outside loom"
 )]
@@ -252,7 +248,7 @@ fn build_outcomes_crawl(
     (crawl, main_label, extra_label)
 }
 
-/// Covers: story:6-238, story:6-306, story:12-219, operation:run.outcomes, operation:run.failed_requests, operation:run.retry_failed
+/// Covers: `story:6-238`, `story:6-306`, `story:12-219`, `operation:run.outcomes`, `operation:run.failed_requests`, `operation:run.retry_failed`
 #[test]
 fn outcomes_filter_stalled_reader_and_retry_failed_supersedes_by_request_id() {
     let env = TestEnv::new();
@@ -332,7 +328,7 @@ fn outcomes_filter_stalled_reader_and_retry_failed_supersedes_by_request_id() {
     });
 }
 
-/// Covers: story:6-306, operation:run.outcomes, operation:run.failed_requests, operation:run.retry_failed
+/// Covers: `story:6-306`, `operation:run.outcomes`, `operation:run.failed_requests`, `operation:run.retry_failed`
 #[test]
 fn blocking_outcomes_failed_requests_and_retry_failed_match() {
     let env = TestEnv::new();

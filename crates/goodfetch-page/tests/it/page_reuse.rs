@@ -25,10 +25,6 @@
     reason = "integration tests read Run trace files and stand-in /proc files on the test thread"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "end-to-end Spare-page integration scenarios assert full lifecycles in sequence"
 )]
@@ -829,7 +825,7 @@ async fn run_engine_with_client<F, Fut>(
     engine_ended.expect("invariant: engine ran cleanly");
 }
 
-/// Covers: setting:crawl.browser.page_reuse
+/// Covers: `setting:crawl.browser.page_reuse`
 #[test]
 fn reused_page_sends_no_setup_commands_and_old_page_id_raises_closed() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -1299,7 +1295,7 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
     ));
 }
 
-/// Covers: setting:crawl.browser.spare_page
+/// Covers: `setting:crawl.browser.spare_page`
 #[test]
 fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -1414,7 +1410,7 @@ fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
     );
 }
 
-/// Covers: setting:crawl.browser.spare_page_idle
+/// Covers: `setting:crawl.browser.spare_page_idle`
 #[test]
 fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
     let home = tempfile::tempdir().expect("tempdir");

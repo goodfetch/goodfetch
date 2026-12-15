@@ -3,10 +3,6 @@
 //! message and then closed (ADR 0066), the Product check before the version
 //! check (ADR 0095), `$/cancel`, and every failure's shape (ADR 0038).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059); its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
@@ -458,7 +454,7 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap()
 }
 
-/// Covers: story:3-3
+/// Covers: `story:3-3`
 #[test]
 fn an_accepted_hello_answers_the_engines_product_and_versions_and_instance() {
     let mut received = exchange(&engine(Product::Collie), &[hello("collie", "0.1")]);
@@ -482,7 +478,7 @@ fn an_accepted_hello_answers_the_engines_product_and_versions_and_instance() {
     );
 }
 
-/// Covers: story:3-132, error:protocol_version_unsupported, format:protocol
+/// Covers: `story:3-132`, `error:protocol_version_unsupported`, `format:protocol`
 #[rstest]
 #[case::newer_preview("0.2")]
 #[case::newer_major("1.0")]
@@ -501,7 +497,7 @@ fn a_hello_of_another_version_is_refused_before_any_other_message_and_closed(
     );
 }
 
-/// Covers: story:3-135, error:not_in_product
+/// Covers: `story:3-135`, `error:not_in_product`
 #[rstest]
 #[case::same_version("0.1")]
 #[case::before_the_version_check("0.2")]
@@ -524,7 +520,7 @@ fn a_collie_engine_refuses_a_client_that_needs_foxhound_and_closes(#[case] proto
     );
 }
 
-/// Covers: story:3-135
+/// Covers: `story:3-135`
 #[rstest]
 #[case::collie_client("collie")]
 #[case::foxhound_client("foxhound")]
@@ -564,7 +560,7 @@ fn a_clients_hello_without_the_product_it_needs_is_invalid_and_closed() {
     );
 }
 
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[test]
 fn behind_the_gateway_not_in_product_gives_the_gateways_fix() {
     let mut gateway = hello("collie", "0.1");
@@ -625,7 +621,7 @@ fn a_client_surface_only_a_gateway_names_for_a_client_is_invalid_and_closed(
 /// carries for the gateway behind it, naming no install (ADR 0096), and
 /// names the install command, as data, everywhere else.
 ///
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[rstest]
 #[case::behind_the_gateway("cloud", None)]
 #[case::a_local_client(
@@ -655,7 +651,7 @@ fn a_setting_only_foxhound_carries_is_worded_for_the_gateway_on_every_call_behin
     );
 }
 
-/// Covers: story:3-136, error:not_in_product
+/// Covers: `story:3-136`, `error:not_in_product`
 #[test]
 fn a_call_only_foxhound_carries_is_refused_on_a_collie_engine_naming_foxhounds_install() {
     let received = exchange(
@@ -666,7 +662,7 @@ fn a_call_only_foxhound_carries_is_refused_on_a_collie_engine_naming_foxhounds_i
     insta::assert_snapshot!(pretty(&received[1]));
 }
 
-/// Covers: story:3-7
+/// Covers: `story:3-7`
 #[test]
 fn a_call_of_an_operation_no_product_carries_is_method_not_found() {
     let received = exchange(
@@ -705,7 +701,7 @@ fn a_connection_that_does_not_open_with_hello_is_refused_and_closed() {
     );
 }
 
-/// Covers: operation:engine.info
+/// Covers: `operation:engine.info`
 #[test]
 fn engine_info_answers_the_product_its_version_and_major_and_the_protocol_version() {
     let received = exchange(
@@ -724,7 +720,7 @@ fn engine_info_answers_the_product_its_version_and_major_and_the_protocol_versio
     );
 }
 
-/// Covers: story:3-6, error:call_cancelled
+/// Covers: `story:3-6`, `error:call_cancelled`
 #[test]
 fn cancel_answers_the_call_in_flight_with_call_cancelled_and_leaves_the_others() {
     let replies = attached(&engine(Product::Collie), |mut client| async move {
@@ -754,7 +750,7 @@ fn cancel_answers_the_call_in_flight_with_call_cancelled_and_leaves_the_others()
     );
 }
 
-/// Covers: story:3-6
+/// Covers: `story:3-6`
 #[test]
 fn cancel_of_a_finished_call_changes_nothing() {
     let replies = attached(&engine(Product::Collie), |mut client| async move {
@@ -988,7 +984,7 @@ fn dispatch_records_each_requests_method_and_its_error_code() {
 /// A method no catalog holds is a value its Client wrote, which may hold a
 /// Secret: its record names none (ADR 0132's bounded values).
 ///
-/// Covers: story:3-105
+/// Covers: `story:3-105`
 #[test]
 fn dispatch_records_a_method_no_catalog_holds_without_its_name() {
     let records = dispatch_records(|| {

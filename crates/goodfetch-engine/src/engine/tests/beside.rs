@@ -41,7 +41,7 @@ fn params(method: &str, run_id: &str) -> Value {
 /// progress message, the report of an ended Run and a resume reading the
 /// stored key each wait beside the registry, whatever they answer.
 ///
-/// Covers: operation:run.set_progress_message
+/// Covers: `operation:run.set_progress_message`
 #[rstest]
 #[case::start_found(&["run.finish"], "run.start")]
 #[case::progress_message(&[], "run.set_progress_message")]

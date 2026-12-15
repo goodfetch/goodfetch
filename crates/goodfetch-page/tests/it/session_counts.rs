@@ -3,10 +3,6 @@
 //! a plant of one extra unit shows in the count. Its figures against the
 //! register's limits are `xtask counts`', and `--prove` runs the plant
 //! through it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 #[path = "../../benches/session.rs"]
 pub(crate) mod session;
@@ -78,7 +74,7 @@ fn live_view_frames(work: &goodfetch_counted_work::CountedWork) -> [u64; 5] {
 /// engine acknowledges to the browser with one command, sent as any other
 /// (C1): nothing is opened, compiled, spawned or sealed per frame. With no
 /// viewer, none of it happens.
-/// Covers: story:12-38
+/// Covers: `story:12-38`
 #[test]
 fn a_viewer_gets_a_frame_per_navigation_each_acknowledged_with_one_command() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -229,7 +225,7 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
 /// a page with a `page.on("request")` listener formats only its 36 request
 /// events across the 6 navigations (`C1.page_events_no_listener`, ADR 0140,
 /// #2374).
-/// Covers: story:5-48
+/// Covers: `story:5-48`
 #[test]
 fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_its_own() {
     let unheard = run(None);
@@ -271,7 +267,7 @@ fn a_planted_unit_adds_one_a_command(#[case] row: Row, #[case] per_command: u64)
 /// With `browser.cdp_command_log` off, its default, no command's method goes
 /// to the Run trace's writer and the log's file is never written, however
 /// many browsers the Run launches and closes.
-/// Covers: setting:browser.cdp_command_log
+/// Covers: `setting:browser.cdp_command_log`
 #[test]
 fn the_command_log_off_writes_no_file() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -289,7 +285,7 @@ fn the_command_log_off_writes_no_file() {
 /// With `browser.cdp_command_log` on, every command the Run's browsers read
 /// is on file by its method, each launched browser's `Browser.close`
 /// included, as each is sent to its writer once.
-/// Covers: setting:browser.cdp_command_log
+/// Covers: `setting:browser.cdp_command_log`
 #[test]
 fn the_command_log_on_holds_every_commands_method() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -649,7 +645,7 @@ fn an_all_off_session_counts_no_filter_list_matches_or_stand_ins() {
 /// An `identified` Session signs each request it continues (#1551): its key
 /// was resolved as it opened, so signing compiles nothing and each pause is
 /// still answered once (C5). A Session that is not identified signs none.
-/// Covers: setting:identified.signing_key
+/// Covers: `setting:identified.signing_key`
 #[test]
 fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled() {
     let standard = run_in(Browsers::Pool, Map::new(), None);
@@ -1130,7 +1126,7 @@ fn a_session_makes_its_browser_context_once(#[case] browsers: Browsers, #[case] 
 /// user configuration digests once per launch (`C7.cache_digests == 1`)
 /// (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous test setup writes configuration.toml before the engine runtime starts"
@@ -1293,7 +1289,7 @@ fn a_planted_unit_adds_one_stealth_setup_command_a_command() {
 /// standard click, fill and press figures are unchanged and human-like
 /// input counts zero commands (ADR 0140, #1018).
 ///
-/// Covers: story:8-42, setting:stealth.human_input
+/// Covers: `story:8-42`, `setting:stealth.human_input`
 #[test]
 fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
     let settings = Map::from_iter([
@@ -1328,7 +1324,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
 /// while direct `Action::Press` keeps its standard `C3.commands.press` row
 /// (ADR 0140, #1018).
 ///
-/// Covers: story:8-42, setting:stealth.human_input
+/// Covers: `story:8-42`, `setting:stealth.human_input`
 #[test]
 fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -1386,7 +1382,7 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
 /// detector and Consent first-pass (`2 * navigations`) (ADR 0138, ADR 0140,
 /// #857, #3239).
 ///
-/// Covers: setting:browser.block_classification
+/// Covers: `setting:browser.block_classification`
 #[test]
 fn browser_block_classification_off_makes_no_block_detection_reads() {
     let pool_on = run_in(
@@ -1438,7 +1434,7 @@ fn browser_block_classification_off_makes_no_block_detection_reads() {
 /// register figures even with a cacheable subresource on every page
 /// (ADR 0140, #796).
 ///
-/// Covers: story:6-41, setting:cache.mode
+/// Covers: `story:6-41`, `setting:cache.mode`
 #[test]
 fn cache_off_does_no_cache_work_and_keeps_c5_figures() {
     let Counted {
@@ -1480,7 +1476,7 @@ fn cache_off_does_no_cache_work_and_keeps_c5_figures() {
 /// one lookup per consulted request (`C5.cache_lookups`) and one body-file
 /// open per hit (`C5.cache_file_opens`) (ADR 0140, #796).
 ///
-/// Covers: story:6-41, setting:cache.mode
+/// Covers: `story:6-41`, `setting:cache.mode`
 #[test]
 fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
     let settings = Map::from_iter([("cache".to_owned(), json!({ "mode": "revalidate" }))]);
@@ -1533,7 +1529,7 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
 /// `C5.compilations` and `C5.file_opens` stay zero, and `C5.matches` skips the
 /// routed requests settled before Filter lists (ADR 0140's C5, #2064).
 ///
-/// Covers: operation:page.route, operation:route.fulfill
+/// Covers: `operation:page.route`, `operation:route.fulfill`
 #[test]
 fn a_page_route_fulfills_its_request_and_counts_on_c5_answers_and_fetch_messages() {
     let _env = goodfetch_test_support::TestEnv::new();
@@ -1624,7 +1620,7 @@ fn a_planted_unit_on_the_routed_cell_adds_one_a_command(#[case] row: Row) {
 /// file opens, zero compilations, zero off-kind formatting, and one CDP answer
 /// per pause (ADRs 0121 and 0140, #2375).
 ///
-/// Covers: setting:browser.service_workers
+/// Covers: `setting:browser.service_workers`
 #[expect(
     clippy::disallowed_methods,
     reason = "reads the Run trace request log once its engine ended"
@@ -1685,7 +1681,7 @@ fn a_service_workers_requests_pass_interception_and_run_trace_within_c5_and_e5_l
 /// unit of `C5.fetch_messages_no_rule` adds one per command (ADRs 0121 and
 /// 0140, #2375).
 ///
-/// Covers: setting:browser.service_workers
+/// Covers: `setting:browser.service_workers`
 #[test]
 fn a_blocked_service_worker_costs_zero_fetch_messages_and_a_plant_fails_it() {
     let settings = Map::from_iter([
@@ -1763,7 +1759,7 @@ fn a_blocked_service_worker_costs_zero_fetch_messages_and_a_plant_fails_it() {
 /// and holds `C5.spawns`, `C5.file_opens`, `E6.transactions`, and per-permit
 /// `E6.opens` to zero (ADRs 0053, 0088, 0140, and 0142, #2376).
 ///
-/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+/// Covers: `setting:proxy.server`, `setting:politeness.proxy.concurrency`
 #[test]
 fn a_proxied_session_answers_407_and_holds_interception_and_proxy_permits_to_their_rows() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -1816,7 +1812,7 @@ fn a_proxied_session_answers_407_and_holds_interception_and_proxy_permits_to_the
 /// actor round trips per proxy Permit (1 `take` + 1 `give_back`, within ADR
 /// 0142's `<= 2` `F3.politeness_read_round_trips` cap; #2376).
 ///
-/// Covers: setting:proxy.server, setting:politeness.sharing
+/// Covers: `setting:proxy.server`, `setting:politeness.sharing`
 #[test]
 fn a_proxied_session_with_no_proxy_limit_or_run_sharing_keeps_politeness_within_contract() {
     let unlimited_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -1878,7 +1874,7 @@ fn a_proxied_session_with_no_proxy_limit_or_run_sharing_keeps_politeness_within_
 /// engine's one Delegation in memory with zero `E6.transactions` and a single
 /// `E6.opens` (ADR 0142, #2376).
 ///
-/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+/// Covers: `setting:proxy.server`, `setting:politeness.proxy.concurrency`
 #[test]
 fn two_proxied_runs_on_one_engine_share_one_delegation_with_zero_transactions() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");

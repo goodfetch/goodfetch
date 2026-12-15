@@ -11,10 +11,6 @@
     clippy::disallowed_methods,
     reason = "the person's steps write the settings and fields files"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -224,7 +220,7 @@ fn assert_proxy_usage_and_report(usage: &Value, report: &Value) {
     );
 }
 
-/// Covers: story:8-209, story:8-218, story:8-219, story:8-224, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
+/// Covers: `story:8-209`, `story:8-218`, `story:8-219`, `story:8-224`, `row:SA-22`, `row:ST-08`, `row:ST-09`, `row:CO-12`, `setting:escalation.proxy_kinds`
 #[test]
 #[expect(
     clippy::too_many_lines,

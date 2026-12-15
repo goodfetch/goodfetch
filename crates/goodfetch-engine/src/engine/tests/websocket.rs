@@ -124,7 +124,7 @@ pub(super) async fn same_origin(dialer: &InMemoryDialer) -> WebSocketClient {
     .unwrap_or_else(|status| panic!("the handshake was refused with {status}"))
 }
 
-/// Covers: story:3-13
+/// Covers: `story:3-13`
 #[test]
 fn an_exposed_daemon_serves_the_protocol_over_websocket_and_lines_on_one_address() {
     let (_, (over_websocket, over_lines)) = served(
@@ -156,7 +156,7 @@ fn an_exposed_daemon_serves_the_protocol_over_websocket_and_lines_on_one_address
     );
 }
 
-/// Covers: story:3-13, story:3-11
+/// Covers: `story:3-13`, `story:3-11`
 #[test]
 fn a_websocket_that_opens_without_the_token_is_closed_unanswered() {
     let (_, answer) = served(
@@ -175,7 +175,7 @@ fn a_websocket_that_opens_without_the_token_is_closed_unanswered() {
     assert_eq!(answer, None);
 }
 
-/// Covers: story:3-13, operation:events.subscribe, operation:page.body, event:run.axes_changed
+/// Covers: `story:3-13`, `operation:events.subscribe`, `operation:page.body`, `event:run.axes_changed`
 #[test]
 fn credits_positions_and_page_bodies_work_over_websocket_unchanged() {
     const SIZE: usize = 150 * 1024;
@@ -264,7 +264,7 @@ fn credits_positions_and_page_bodies_work_over_websocket_unchanged() {
     );
 }
 
-/// Covers: story:3-13
+/// Covers: `story:3-13`
 #[rstest]
 #[case::host_foreign("foreign.invalid", Some("http://127.0.0.1:7900"), "host_foreign")]
 #[case::origin_foreign("127.0.0.1:7900", Some("https://foreign.invalid"), "origin_foreign")]
@@ -301,7 +301,7 @@ fn a_handshake_with_a_foreign_host_or_a_foreign_or_missing_origin_is_refused_wit
     );
 }
 
-/// Covers: story:3-13
+/// Covers: `story:3-13`
 #[test]
 fn a_handshake_that_names_the_daemon_as_localhost_is_accepted() {
     let (_, opened) = served(
@@ -321,7 +321,7 @@ fn a_handshake_that_names_the_daemon_as_localhost_is_accepted() {
     assert!(opened);
 }
 
-/// Covers: story:3-13
+/// Covers: `story:3-13`
 #[test]
 fn a_handshake_that_offers_the_protocols_major_as_subprotocol_is_answered_with_it() {
     let subprotocol = PROTOCOL_VERSION.websocket_subprotocol();
@@ -350,7 +350,7 @@ fn a_handshake_that_offers_the_protocols_major_as_subprotocol_is_answered_with_i
     assert_eq!(answered, Some(subprotocol));
 }
 
-/// Covers: story:3-13
+/// Covers: `story:3-13`
 #[test]
 fn a_message_longer_than_the_limit_is_answered_message_too_large_and_the_websocket_closes() {
     let (_, (answer, after)) = served(

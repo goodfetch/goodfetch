@@ -277,7 +277,6 @@ pub fn verify<T: SignedSetPayload>(
 /// Why fetching a signed set from its HTTPS URL did not produce a decoded
 /// [`SignedBundle`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum FetchError {
     /// Transport, offline, egress or size failure from `rule_sources`.
     #[error("{0}")]

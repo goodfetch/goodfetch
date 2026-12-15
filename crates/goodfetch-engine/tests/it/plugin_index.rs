@@ -190,7 +190,7 @@ fn test_manifest(name: &str) -> PluginManifest {
 /// `plugin_index_stale` and leaves the stored index and last-seen version
 /// untouched.
 ///
-/// Covers: story:7-8, story:7-115, error:plugin_index_stale
+/// Covers: `story:7-8`, `story:7-115`, `error:plugin_index_stale`
 #[test]
 fn index_refuses_bad_signature_untrusted_signer_stale_version_and_expired() {
     let env = TestEnv::new();
@@ -278,7 +278,7 @@ fn index_refuses_bad_signature_untrusted_signer_stale_version_and_expired() {
 /// `plugin_index_stale` even when Operator policy allows the Plugin, while
 /// a first-party Plugin still passes index and policy admission.
 ///
-/// Covers: story:7-8
+/// Covers: `story:7-8`
 #[test]
 fn expired_index_blocks_third_party_loading_while_first_party_still_loads() {
     let env = TestEnv::new();
@@ -391,7 +391,7 @@ fn spawn_hello_peer(owner: &TaskOwner, mut peer: InMemoryPeer) {
 /// starts with `plugin_revoked`, and records `plugin_revoked` in the Audit
 /// log.
 ///
-/// Covers: story:7-8, error:plugin_revoked
+/// Covers: `story:7-8`, `error:plugin_revoked`
 #[test]
 fn revoked_digest_stops_running_instance_refuses_start_and_audits() {
     let env = TestEnv::new();
@@ -568,7 +568,7 @@ fn assert_signed_set_verdicts<T: SignedSetPayload + Clone>(
 /// valid, bad signature, untrusted signer, stale version and expired sets
 /// (ADR 0047).
 ///
-/// Covers: story:7-8
+/// Covers: `story:7-8`
 #[test]
 fn signed_set_check_serves_plugin_index_and_clean_up_rules_alike() {
     let (signer, trust) = test_signer();
@@ -601,7 +601,7 @@ fn signed_set_check_serves_plugin_index_and_clean_up_rules_alike() {
 /// joining the revocation list, so it remains installable by exact digest
 /// and loadable where Operator policy allows it (ADR 0052).
 ///
-/// Covers: story:7-115
+/// Covers: `story:7-115`
 #[test]
 fn delisted_plugin_stays_installable_by_exact_digest_and_joins_no_revocation() {
     let env = TestEnv::new();
@@ -664,7 +664,7 @@ fn delisted_plugin_stays_installable_by_exact_digest_and_joins_no_revocation() {
 /// verifies the signature and freshness against the injected trust root
 /// through the engine's own HTTP client.
 ///
-/// Covers: story:7-8, setting:plugin.index.url
+/// Covers: `story:7-8`, `setting:plugin.index.url`
 #[test]
 fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
     let env = TestEnv::new();
@@ -739,7 +739,7 @@ fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
 /// a Plugin whose signer is resolved from the store/index and stops a running
 /// instance tracked with that signer (ADR 0033, issue 911).
 ///
-/// Covers: story:7-8, story:7-11
+/// Covers: `story:7-8`, `story:7-11`
 #[test]
 fn signer_only_revocation_blocks_start_and_stops_running_instance() {
     let env = TestEnv::new();

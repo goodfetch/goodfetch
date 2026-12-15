@@ -225,19 +225,16 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, ()
 
   test("refuses plain ws:// beyond loopback and non-WebSocket schemes", async () => {
     const clearRemote = await goodfetchFailure(
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       Collie.connect({ engine: { url: "ws://example.com:7878", token: TEST_TOKEN }, env: {} }),
     );
     expect(clearRemote).toBeInstanceOf(SettingInvalidError);
 
     const httpsUrl = await goodfetchFailure(
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       Collie.connect({ engine: { url: "https://127.0.0.1:7878", token: TEST_TOKEN }, env: {} }),
     );
     expect(httpsUrl).toBeInstanceOf(SettingInvalidError);
 
     const withPath = await goodfetchFailure(
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       Collie.connect({ engine: { url: "wss://127.0.0.1:7878/ws", token: TEST_TOKEN }, env: {} }),
     );
     expect(withPath).toBeInstanceOf(SettingInvalidError);

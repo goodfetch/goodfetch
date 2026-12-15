@@ -92,7 +92,6 @@ impl StoreKind {
 ///
 /// Never carries raw credential values or authorization headers.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum StoreError {
     /// Invalid object-storage URL.
     #[error("{0}")]

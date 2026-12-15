@@ -6,10 +6,6 @@
 //! `progress` hands a [`CrawlRunProgress`]; a `finish` whose timeout passes
 //! ends only its wait; a failed Run makes `finish` and `stop` fail with its
 //! error; and `start_crawl` takes the Run's own settings, Limits and tags.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::future::IntoFuture as _;
 use std::sync::Arc;
@@ -138,7 +134,7 @@ fn reasons(report: &CrawlRunReport) -> Vec<(&str, Option<u64>)> {
 /// Records per Dataset and `complete`, each point in time a `SystemTime`,
 /// and the oracle verifies the Records it counts.
 ///
-/// Covers: story:11-1080, operation:run.finish, operation:run.report
+/// Covers: `story:11-1080`, `operation:run.finish`, `operation:run.report`
 #[test]
 fn finish_answers_a_crawls_report_typed() {
     let Finished {
@@ -179,7 +175,7 @@ fn finish_answers_a_crawls_report_typed() {
 /// naming the setting and counting the URLs it refused, as the oracle
 /// finds its Records.
 ///
-/// Covers: story:11-1081, setting:crawl.max_requests
+/// Covers: `story:11-1081`, `setting:crawl.max_requests`
 #[test]
 fn a_crawl_max_requests_cut_short_is_incomplete_naming_the_setting() {
     let Finished {
@@ -209,7 +205,7 @@ fn a_crawl_max_requests_cut_short_is_incomplete_naming_the_setting() {
 /// the catalog crawl reads nine listing pages, the next one's URL being
 /// longer.
 ///
-/// Covers: story:11-1081, setting:crawl.max_url_length
+/// Covers: `story:11-1081`, `setting:crawl.max_url_length`
 #[test]
 fn a_crawl_whose_cap_refused_a_url_is_unverified_naming_the_setting() {
     let Finished {
@@ -240,7 +236,7 @@ fn a_crawl_whose_cap_refused_a_url_is_unverified_naming_the_setting() {
 /// idle; `stop` then stops it with a Checkpoint, its report `stopped`,
 /// and its serve returns. The start carries its own tags and Limits.
 ///
-/// Covers: story:11-1080, story:11-1082, story:3-153, operation:run.stop, operation:run.progress, setting:crawl.keep_alive
+/// Covers: `story:11-1080`, `story:11-1082`, `story:3-153`, `operation:run.stop`, `operation:run.progress`, `setting:crawl.keep_alive`
 #[test]
 fn stop_stops_an_idle_keep_alive_crawl_with_a_checkpoint() {
     let env = TestEnv::new();
@@ -318,7 +314,7 @@ fn stop_stops_an_idle_keep_alive_crawl_with_a_checkpoint() {
 /// fails `deadline_exceeded` and ends only its own wait: the crawl goes
 /// on, and a `finish` after the handler returns answers it `finished`.
 ///
-/// Covers: story:11-1082, story:3-153, operation:run.finish
+/// Covers: `story:11-1082`, `story:3-153`, `operation:run.finish`
 #[test]
 fn a_finish_whose_timeout_passes_ends_only_its_wait() {
     let env = TestEnv::new();
@@ -363,7 +359,7 @@ fn a_finish_whose_timeout_passes_ends_only_its_wait() {
 /// A crawl whose Run failed: its `finish` and its `stop` fail with the
 /// error that failed it.
 ///
-/// Covers: story:11-1082, story:3-153, operation:run.finish, operation:run.stop
+/// Covers: `story:11-1082`, `story:3-153`, `operation:run.finish`, `operation:run.stop`
 #[test]
 fn a_failed_crawl_makes_finish_and_stop_fail_with_its_error() {
     let env = TestEnv::new();
@@ -406,7 +402,7 @@ fn a_failed_crawl_makes_finish_and_stop_fail_with_its_error() {
 /// A crawl none of whose seeds reached a handler finishes saying so,
 /// counting its seeds by why.
 ///
-/// Covers: story:11-1081, operation:run.finish
+/// Covers: `story:11-1081`, `operation:run.finish`
 #[test]
 fn a_crawl_that_handled_no_seed_says_nothing_done() {
     let env = TestEnv::new();

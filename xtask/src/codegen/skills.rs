@@ -37,7 +37,7 @@ use goodfetch_protocol::catalog::Reach;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::check::Finding;
+use crate::check::{self, Finding};
 use crate::docs_samples::render;
 use crate::features::{CommandLines, CommandTree};
 use crate::products::{self, Product};
@@ -97,7 +97,8 @@ pub(super) fn files(
     catalog: &Value,
     command_lines: Option<&CommandLines>,
 ) -> Result<Files> {
-    let (files, findings) = rendered(root, catalog, command_lines)?;
+    let (files, findings, notes) = rendered(root, catalog, command_lines)?;
+    check::note(&notes);
     if !findings.is_empty() {
         let lines: Vec<String> = findings
             .iter()
@@ -189,14 +190,15 @@ fn embedded(files: &Files) -> Files {
     .collect()
 }
 
-/// Every rendering, and every finding, one per kind and line.
+/// Every rendering, blocking finding, and non-blocking note, one per kind and line.
 fn rendered(
     root: &Path,
     catalog: &Value,
     command_lines: Option<&CommandLines>,
-) -> Result<(Files, Vec<Finding>)> {
+) -> Result<(Files, Vec<Finding>, Vec<Finding>)> {
     let mut files = BTreeMap::new();
     let mut findings = Vec::new();
+    let mut notes = Vec::new();
     let topics = folders(root, SOURCES, &[FOXHOUND_TOPICS])?
         .into_iter()
         .map(|folder| (folder, Product::ALL.to_vec()))
@@ -209,12 +211,22 @@ fn rendered(
         for &product in &carriers {
             let reachable = Reachable::of(catalog, command_lines, product)?;
             let first = carriers[0] == product;
-            render_skill(root, &folder, &reachable, first, &mut files, &mut findings)?;
+            render_skill(
+                root,
+                &folder,
+                &reachable,
+                first,
+                &mut files,
+                &mut findings,
+                &mut notes,
+            )?;
         }
     }
-    let mut seen = BTreeSet::new();
-    findings.retain(|finding| seen.insert((finding.kind, finding.subject.clone())));
-    Ok((files, findings))
+    let mut seen_findings = BTreeSet::new();
+    findings.retain(|finding| seen_findings.insert((finding.kind, finding.subject.clone())));
+    let mut seen_notes = BTreeSet::new();
+    notes.retain(|note| seen_notes.insert((note.kind, note.subject.clone())));
+    Ok((files, findings, notes))
 }
 
 /// The folders directly in `folder` that hold a [`SKILL_FILE`], by path from
@@ -287,6 +299,7 @@ fn render_skill(
     first: bool,
     files: &mut Files,
     findings: &mut Vec<Finding>,
+    notes: &mut Vec<Finding>,
 ) -> Result<()> {
     let product = reachable.product;
     let source = format!("{folder}/{SKILL_FILE}");
@@ -344,11 +357,9 @@ fn render_skill(
             written.push_str(&line.text);
             written.push('\n');
         }
-        findings.extend(wording::rendered_skill(
-            &output,
-            product == Product::Collie,
-            &written,
-        ));
+        let checked = wording::rendered_skill(&output, product == Product::Collie, &written);
+        findings.extend(checked.findings);
+        notes.extend(checked.notes);
         files.insert(output, written.into_bytes());
     }
     Ok(())

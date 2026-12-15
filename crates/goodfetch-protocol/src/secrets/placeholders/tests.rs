@@ -14,7 +14,7 @@ fn checked(bound: &Value) -> Result<(), String> {
 /// A Secret reference, or registrable domains only, each name of a
 /// multi-label public suffix's included, is bound.
 #[rstest]
-/// Covers: setting:secrets.placeholders
+/// Covers: `setting:secrets.placeholders`
 #[case::a_reference(json!({ "reference": "env:GITHUB_PASSWORD", "domains": ["github.com"] }))]
 #[case::a_totp_seed(json!({ "reference": "op://vault/github/otp", "domains": ["github.com"], "totp": true }))]
 #[case::a_code_source(json!({ "code_source": "inbox", "domains": ["example.com"] }))]
@@ -29,7 +29,7 @@ fn a_placeholder_bound_to_registrable_domains_is_accepted(#[case] bound: Value) 
 /// domain, a public suffix, a value in place of a reference, or both
 /// sources, is refused with what makes it right.
 #[rstest]
-/// Covers: setting:secrets.placeholders
+/// Covers: `setting:secrets.placeholders`
 #[case::no_domains(json!({ "reference": "env:GITHUB_PASSWORD" }), "`domains`")]
 #[case::empty_domains(json!({ "reference": "env:GITHUB_PASSWORD", "domains": [] }), "at least one")]
 #[case::a_subdomain(json!({ "reference": "env:GITHUB_PASSWORD", "domains": ["www.example.com"] }), "`example.com`")]

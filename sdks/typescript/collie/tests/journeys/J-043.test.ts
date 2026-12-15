@@ -87,7 +87,6 @@ test(
         const started = await run.step(
           "Start a run with nothing configured to leave the machine, on a Browser cache that holds no browser",
           async (): Promise<Run> => {
-            // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
             collie = await Collie.connect({ env: run.env });
             return collie.start();
           },

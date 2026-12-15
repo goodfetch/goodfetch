@@ -16,6 +16,8 @@
 mod access_mode;
 mod approvals;
 pub mod aria_snapshot;
+#[doc(hidden)]
+pub mod bench_api;
 pub mod blocks;
 mod browser_fetch;
 mod browser_host;

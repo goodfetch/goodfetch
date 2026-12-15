@@ -362,7 +362,7 @@ fn with_echo(test: impl FnOnce(&mut Echo, &Fixture, &Canaries)) {
 /// the `authorization` header's template, in the query parameter and in
 /// the form field the operator set, after the request's own; the Audit log
 /// records each of the three uses for the host.
-/// Covers: story:7-43, setting:secrets.placeholders
+/// Covers: `story:7-43`, `setting:secrets.placeholders`
 #[test]
 fn a_plugin_secret_goes_in_its_header_query_and_form_field_toward_a_bound_domain() {
     with_echo(|echo, fixture, canaries| {
@@ -420,7 +420,7 @@ fn a_plugin_secret_goes_in_its_header_query_and_form_field_toward_a_bound_domain
 /// its headers and its body; the Plugin's answer holds it in none of them,
 /// while the server did receive it. The URL the value was inserted in, as
 /// the trace, Usage and the journal keep it, holds it in no encoding.
-/// Covers: story:7-44
+/// Covers: `story:7-44`
 #[test]
 fn a_plugin_secret_is_scrubbed_from_the_response_and_masked_in_the_url_it_went_in() {
     with_echo(|echo, fixture, canaries| {
@@ -476,7 +476,7 @@ fn a_plugin_secret_is_scrubbed_from_the_response_and_masked_in_the_url_it_went_i
 /// not approved, one no placeholder binds, a template without its `{}`, a
 /// header the request sets already, and any Secret outside a Run. None
 /// reaches the server, and the Audit log records no use.
-/// Covers: story:7-43, error:secret_domain_not_allowed, error:secret_unbound, error:plugin_permission_denied, error:plugin_call_back_refused
+/// Covers: `story:7-43`, `error:secret_domain_not_allowed`, `error:secret_unbound`, `error:plugin_permission_denied`, `error:plugin_call_back_refused`
 #[test]
 fn a_plugin_secret_is_refused_toward_an_unbound_domain_and_unless_declared_approved_and_bound() {
     with_echo(|echo, fixture, _| {

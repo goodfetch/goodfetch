@@ -10,10 +10,6 @@
 //! 2970), and a test counts the workers with [`workers_once`]. Linux only,
 //! where `/proc` lists a process's threads with their names.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads `/proc` and writes its script on its own thread, never an async worker"
 )]
@@ -85,7 +81,7 @@ fn per_core() -> usize {
 
 /// An Attached engine has 2 workers by default, the count
 /// `governor.worker_threads` gives, or one a core under `per_core`.
-/// Covers: setting:governor.worker_threads, command:attached-engine
+/// Covers: `setting:governor.worker_threads`, `command:attached-engine`
 #[rstest]
 #[case::by_default("", 2)]
 #[case::at_a_count("governor.worker_threads = 3\n", 3)]
@@ -110,7 +106,7 @@ fn an_attached_engine_has_the_workers_the_setting_says(
 /// caps, one a core by default. A blocking thread outlives its work by Tokio's
 /// keep-alive of 10 seconds, longer than the calls take, so the threads
 /// alive once they are answered are every one they started.
-/// Covers: setting:governor.blocking_threads, operation:usage.list
+/// Covers: `setting:governor.blocking_threads`, `operation:usage.list`
 #[rstest]
 #[case::by_default("", per_core())]
 #[case::at_a_count("governor.blocking_threads = 2\n", 2)]
@@ -140,7 +136,7 @@ fn blocking_work_never_takes_more_threads_than_the_cap(#[case] settings: &str, #
 /// A Daemon that `daemon start` launched, and one `daemon run` runs in the
 /// foreground under its reaper, have the workers `governor.worker_threads`
 /// gives.
-/// Covers: setting:governor.worker_threads, command:daemon.start, command:daemon.run
+/// Covers: `setting:governor.worker_threads`, `command:daemon.start`, `command:daemon.run`
 #[test]
 fn a_daemon_launched_or_in_the_foreground_has_the_workers_the_setting_says() {
     let launched = TestEnv::new();
@@ -203,7 +199,7 @@ fn daemon_holding_its_call(env: &TestEnv) -> goodfetch_test_support::Process {
 
 /// A command's Connection to the Daemon runs on a runtime with the workers
 /// `governor.worker_threads` gives.
-/// Covers: setting:governor.worker_threads, command:config.explain
+/// Covers: `setting:governor.worker_threads`, `command:config.explain`
 #[test]
 fn a_commands_connection_runs_on_the_workers_the_setting_says() {
     let env = TestEnv::new();
@@ -225,7 +221,7 @@ fn a_commands_connection_runs_on_the_workers_the_setting_says() {
 /// 0 starts no thread: either setting at 0 is `setting_invalid`, which
 /// `config explain` exits with, and an Attached engine started on it keeps
 /// the default workers and refuses its Client's calls with that code.
-/// Covers: setting:governor.worker_threads, setting:governor.blocking_threads, error:setting_invalid
+/// Covers: `setting:governor.worker_threads`, `setting:governor.blocking_threads`, `error:setting_invalid`
 #[rstest]
 #[case::worker_threads("governor.worker_threads")]
 #[case::blocking_threads("governor.blocking_threads")]
@@ -268,7 +264,7 @@ fn either_setting_at_0_is_setting_invalid(#[case] key: &str) {
 
 /// `config explain` shows both settings at their defaults, and the
 /// Operator policy can lock them.
-/// Covers: setting:governor.worker_threads, setting:governor.blocking_threads, command:config.explain
+/// Covers: `setting:governor.worker_threads`, `setting:governor.blocking_threads`, `command:config.explain`
 #[test]
 fn config_explain_shows_both_and_the_operator_policy_locks_them() {
     let shown = |env: &TestEnv| {

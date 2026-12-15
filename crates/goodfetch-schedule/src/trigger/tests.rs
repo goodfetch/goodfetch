@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
-
 use std::time::{Duration, SystemTime};
 
 use croner::errors::CronError;
@@ -78,7 +73,7 @@ fn an_interval_of_zero_is_out_of_range() {
 /// Five fields, optional seconds, `L`, `W`, `#` and the `@daily`-style macros
 /// all parse and produce structured plus English descriptions.
 ///
-/// Covers: story:10-9, story:10-15
+/// Covers: `story:10-9`, `story:10-15`
 #[rstest]
 #[case::five_fields("0 9 * * MON-FRI", true, None)]
 #[case::six_fields_with_seconds("15 0 9 * * *", true, Some("15"))]
@@ -124,7 +119,7 @@ fn cron_forms_parse_and_describe(
 /// never leaks into the Error's message, Debug output or wire details
 /// (ADR 0127).
 ///
-/// Covers: story:10-15, error:schedule_trigger_invalid
+/// Covers: `story:10-15`, `error:schedule_trigger_invalid`
 #[rstest]
 #[case::empty_pattern("", CronError::EmptyPattern, TriggerInvalidReason::FieldCount, 0, None)]
 #[case::invalid_date(
@@ -346,7 +341,7 @@ fn croner_errors_translate_without_leaking_party_text(
 /// Real malformed expressions parsed end-to-end report the exact character
 /// position where reading failed and the expected stable reason.
 ///
-/// Covers: story:10-15, error:schedule_trigger_invalid
+/// Covers: `story:10-15`, `error:schedule_trigger_invalid`
 #[rstest]
 #[case::empty("", TriggerInvalidReason::FieldCount, 0)]
 #[case::too_few("0 9 * *", TriggerInvalidReason::FieldCount, 7)]
@@ -438,7 +433,7 @@ fn dst_zones() -> Vec<(TimeZone, Date, Date)> {
 /// Every zone in test support's shared table yields strictly increasing
 /// occurrences in that zone, independent of any host zone (ADR 0073).
 ///
-/// Covers: story:10-15, story:10-17
+/// Covers: `story:10-15`, `story:10-17`
 #[test]
 fn every_shared_table_zone_evaluates_triggers_in_its_own_zone() {
     let parsed_cron = parse(&cron("30 9 * * *")).unwrap();
@@ -481,7 +476,7 @@ proptest! {
     /// expressions inside an autumn overlap fire once on the earlier pass
     /// (ADR 0036).
     ///
-    /// Covers: story:10-17
+    /// Covers: `story:10-17`
     #[test]
     fn fixed_time_cron_fires_once_after_spring_gap_and_once_in_autumn_overlap(
         zone_index in 0usize..2,
@@ -519,7 +514,7 @@ proptest! {
     /// Wildcard/step cron expressions skip a DST spring gap and fire at each
     /// matching wall-clock time on BOTH passes of an autumn overlap (ADR 0036).
     ///
-    /// Covers: story:10-17
+    /// Covers: `story:10-17`
     #[test]
     fn step_cron_skips_spring_gap_and_fires_on_both_passes_of_autumn_overlap(
         zone_index in 0usize..2,
@@ -575,7 +570,7 @@ proptest! {
     /// stay anchored to `anchor` regardless of `after`, and apply the exact
     /// same fixed jitter offset to every Occurrence (ADR 0036).
     ///
-    /// Covers: story:10-16, story:10-17, story:10-18
+    /// Covers: `story:10-16`, `story:10-17`, `story:10-18`
     #[test]
     fn anchored_intervals_count_elapsed_time_and_apply_fixed_jitter(
         zone_index in 0usize..2,
@@ -653,7 +648,7 @@ proptest! {
     /// Occurrence, including when `after` falls between the unjittered match
     /// and the jittered firing time (ADR 0036).
     ///
-    /// Covers: story:10-18
+    /// Covers: `story:10-18`
     #[test]
     fn cron_applies_the_same_fixed_jitter_to_every_occurrence(
         jitter_bound_ms in 1u64..300_000,

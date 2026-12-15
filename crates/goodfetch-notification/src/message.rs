@@ -27,7 +27,6 @@ pub struct EventId(String);
 #[error(
     "an event ID is 1 to {EVENT_ID_MAX} ASCII letters, digits, `_` or `-`, so a webhook signs it unambiguously"
 )]
-#[non_exhaustive]
 pub struct EventIdInvalid;
 
 impl EventId {

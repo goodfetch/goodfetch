@@ -6,10 +6,6 @@
 //! capped. That the policy's lock on `site_preferences.respect_robots_txt`
 //! refuses a crawl turning it off is `robots_txt`'s case.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's Operator policy themselves"
 )]
@@ -68,7 +64,7 @@ fn started_asking(
 /// no bound, is refused at its start with `setting_locked` naming the cap;
 /// one asking for fewer starts (positive control).
 ///
-/// Covers: story:6-314, setting:crawl.max_requests, error:setting_locked, operation:crawl.start, story:3-88
+/// Covers: `story:6-314`, `setting:crawl.max_requests`, `error:setting_locked`, `operation:crawl.start`, `story:3-88`
 #[test]
 fn a_cap_on_crawl_max_requests_refuses_a_crawl_asking_for_more() {
     let env = TestEnv::new();
@@ -106,7 +102,7 @@ fn a_cap_on_crawl_max_requests_refuses_a_crawl_asking_for_more() {
 /// `config explain` names the Operator policy as the layer of the value it
 /// capped and of the one it locked, with the cap and the lock.
 ///
-/// Covers: story:6-314, command:config.explain, setting:crawl.max_requests, setting:site_preferences.respect_robots_txt
+/// Covers: `story:6-314`, `command:config.explain`, `setting:crawl.max_requests`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn config_explain_names_the_operator_policy_as_the_layer_of_a_capped_and_a_locked_key() {
     let env = TestEnv::new();

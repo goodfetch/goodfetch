@@ -1031,7 +1031,6 @@ pub type HolderGone = fn(&Path, u64) -> bool;
 
 /// Why the Politeness file did not open, or a take or a give back failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum PolitenessError {
     /// SQLite failed; the transaction changed nothing.
     #[error("the Politeness file at `{path}`: {message}")]

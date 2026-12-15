@@ -6,10 +6,6 @@
 //! links only its script adds stays on the browser, as does a page a
 //! script redirects; Records that differ only in whitespace match;
 //! and `fetch.sample.count` below 3 is a weakened control.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -103,7 +99,7 @@ fn raw_html(inside: &mut Inside<'_>, handle: &Value) -> String {
 /// Label stays on the browser; the pages it links, which stage the same
 /// nothing on both tiers, are learned onto `http` (ADR 0103).
 ///
-/// Covers: story:5-114, story:5-116, operation:crawl_request.enqueue, operation:page.formats
+/// Covers: `story:5-114`, `story:5-116`, `operation:crawl_request.enqueue`, `operation:page.formats`
 #[test]
 fn a_listing_whose_links_appear_only_after_script_enqueues_nothing_over_http_and_stays_on_the_browser()
  {
@@ -195,7 +191,7 @@ fn a_listing_whose_links_appear_only_after_script_enqueues_nothing_over_http_and
 /// `duplicate`. Only the browser's run commits, and it teaches nothing, so
 /// the fourth page is crawled in the browser.
 ///
-/// Covers: story:5-114, story:5-116
+/// Covers: `story:5-114`, `story:5-116`
 #[test]
 fn a_samples_discarded_http_run_teaches_the_frontier_nothing() {
     let env = TestEnv::new();
@@ -282,7 +278,7 @@ fn a_samples_discarded_http_run_teaches_the_frontier_nothing() {
 /// commits its browser run's Records alone, and a request on `http` its
 /// own (ADR 0103).
 ///
-/// Covers: story:5-114, story:5-116, operation:crawl_request.push
+/// Covers: `story:5-114`, `story:5-116`, `operation:crawl_request.push`
 #[test]
 fn records_that_differ_only_in_whitespace_match_and_the_browsers_run_commits_either_way() {
     let env = TestEnv::new();
@@ -356,7 +352,7 @@ fn records_that_differ_only_in_whitespace_match_and_the_browsers_run_commits_eit
 /// document came from, so its samples never match though they push the
 /// same Record, and its Label stays on the browser (ADR 0118).
 ///
-/// Covers: story:5-117, operation:page.wait_for_load_state
+/// Covers: `story:5-117`, `operation:page.wait_for_load_state`
 #[test]
 fn a_script_redirect_keeps_the_label_on_the_browser() {
     let env = TestEnv::new();
@@ -415,7 +411,7 @@ fn a_script_redirect_keeps_the_label_on_the_browser() {
 /// `weakened` names, and a Label takes that many samples: with one, its
 /// first matching sample moves it to `http` (ADR 0023).
 ///
-/// Covers: story:5-114, setting:fetch.sample.count
+/// Covers: `story:5-114`, `setting:fetch.sample.count`
 #[test]
 fn a_sample_count_below_three_is_a_weakened_control() {
     let env = TestEnv::new();
@@ -470,7 +466,7 @@ fn a_sample_count_below_three_is_a_weakened_control() {
 /// choice served is a sample on both tiers again, neither a retry nor a
 /// failure, every request succeeding at its first attempt (ADR 0020).
 ///
-/// Covers: story:5-114, setting:fetch.sample.refresh_after
+/// Covers: `story:5-114`, `setting:fetch.sample.refresh_after`
 #[test]
 fn a_choice_that_served_its_requests_is_sampled_again() {
     let env = TestEnv::new();
@@ -538,7 +534,7 @@ fn a_choice_that_served_its_requests_is_sampled_again() {
 /// HTTP samples come from the transport or `browser_fetch`) nor a forced
 /// `browser` run asks for an image or a font (ADR 0117; issue 1636).
 ///
-/// Covers: story:5-114, setting:browser.block_resources
+/// Covers: `story:5-114`, `setting:browser.block_resources`
 #[rstest::rstest]
 #[case::auto_default(json!({ "tier": "auto" }), 6)]
 #[case::auto_browser_fetch(json!({ "tier": "auto", "http_from": "browser" }), 6)]
@@ -621,7 +617,7 @@ fn stored_tier_choice(env: &TestEnv, run_id: &str, label: &str, domain_key: &str
 /// alongside its tier choice in the run file so subsequent requests load with blocking off on the
 /// first try (ADRs 0047 and 0103; issue 1637).
 ///
-/// Covers: story:5-117, setting:fetch.tier
+/// Covers: `story:5-117`, `setting:fetch.tier`
 #[test]
 fn a_page_that_needs_an_ad_script_keeps_blocking_off_for_its_label() {
     let env = TestEnv::new();
@@ -712,7 +708,7 @@ fn a_page_that_needs_an_ad_script_keeps_blocking_off_for_its_label() {
 /// extracted results keeps Filter-list blocking on and commits its blocking-on
 /// browser attempt during sampling (ADR 0047; issue 1637).
 ///
-/// Covers: story:5-117
+/// Covers: `story:5-117`
 #[test]
 fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
     let env = TestEnv::new();
@@ -771,7 +767,7 @@ fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
 /// invalidates the choice when it stops matching so the very next request
 /// runs as a sample again (ADR 0020; issue 1639).
 ///
-/// Covers: story:5-114, story:5-116
+/// Covers: `story:5-114`, `story:5-116`
 #[test]
 fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_request() {
     let env = TestEnv::new();
@@ -840,7 +836,7 @@ fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_r
 /// that request and every later request answer `blocked` with
 /// `consent_required`, without fetching later pages.
 ///
-/// Covers: story:5-118, setting:fetch.tier, block-cause:consent_required
+/// Covers: `story:5-118`, `setting:fetch.tier`, `block-cause:consent_required`
 #[test]
 fn a_forced_http_tier_still_takes_one_browser_wall_probe_and_blocks_walled_domains_as_consent_required()
  {
@@ -930,7 +926,7 @@ fn a_forced_http_tier_still_takes_one_browser_wall_probe_and_blocks_walled_domai
 /// serves that request and later requests on the forced `http` tier (ADR
 /// 0048; issue 1638).
 ///
-/// Covers: story:5-118, setting:fetch.tier, setting:consent.domains
+/// Covers: `story:5-118`, `setting:fetch.tier`, `setting:consent.domains`
 #[test]
 fn a_forced_http_tier_proceeds_when_consent_domains_accepts_the_wall() {
     const CONSENT_HOST: &str = "consent.test";
@@ -989,7 +985,7 @@ fn a_forced_http_tier_proceeds_when_consent_domains_accepts_the_wall() {
 /// records `no_wall_test: true` in the Run trace's `fetch_tier` Provenance
 /// entry (ADR 0048; issue 1638).
 ///
-/// Covers: story:5-118, setting:fetch.tier
+/// Covers: `story:5-118`, `setting:fetch.tier`
 #[test]
 fn a_forced_http_tier_without_an_installed_browser_records_no_wall_test_in_provenance() {
     let env = TestEnv::new();

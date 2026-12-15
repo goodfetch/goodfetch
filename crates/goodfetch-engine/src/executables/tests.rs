@@ -1,9 +1,5 @@
 //! The reading of a failed start through its interface: the OS error a
 //! start returned, as `std::process::Command` gives it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io;
 use std::path::Path;
@@ -14,7 +10,7 @@ use super::blocked_by_smart_app_control;
 
 /// Windows' code-integrity refusals, by their `WinError.h` names.
 ///
-/// Covers: error:executable_blocked_by_smart_app_control
+/// Covers: `error:executable_blocked_by_smart_app_control`
 #[rstest]
 #[case::policy_violation(4551)]
 #[case::reputation_malicious(4556)]

@@ -218,12 +218,12 @@ elif ! grep -q 'bare/right.rs:5: the marker has no comment above it' <<<"$output
   fail copies "the bare marker failed for another reason: $output"
 elif ! copies pair pair >/dev/null; then
   fail copies "a listed copy was refused"
-elif output=$(copies marked pair); then
-  fail copies "a list that holds a copy the tree lacks passed"
-elif ! grep -q 'are gone from the tree' <<<"$output"; then
-  fail copies "the stale list failed for another reason: $output"
+elif ! output=$(copies marked pair); then
+  fail copies "a pure shrink (listed copy gone from tree) failed: $output"
+elif ! grep -q 'note\[copies\].*are gone from the tree' <<<"$output"; then
+  fail copies "the pure shrink did not report the shrink note: $output"
 else
-  pass "the copy check refuses an unlisted copy, an unexplained marker and a stale list, and allows an explained or a listed copy"
+  pass "the copy check refuses an unlisted copy and an unexplained marker, allows an explained or listed copy, and passes pure shrinks with a note"
 fi
 
 # The TypeScript escapes: an explicit `any`, a non-null assertion, and a
@@ -234,6 +234,17 @@ if [[ "$codes" == "2 typescript(ban-ts-comment) 1 typescript(no-explicit-any) 1 
   pass "oxlint refuses an explicit any, a non-null assertion, @ts-ignore and an unexplained @ts-expect-error, and allows an explained one"
 else
   fail oxlint-escapes "findings: ${codes:-none}"
+fi
+
+# ADR 0073's JSX accessibility lint for `website/` JSX/TSX: refuses missing
+# alt text, ambiguous link text, non-interactive tabIndex on a div, and
+# redundant ARIA roles, while allowing a focusable scrollable `<figure>`.
+codes=$(pnpm exec oxlint -c ci/proofs/oxlint/proof.oxlintrc.json --format json ci/proofs/oxlint/website/a11y.tsx 2>/dev/null |
+  jq -r '.diagnostics[].code | select(startswith("jsx-a11y("))' | tally | tr '\n' ' ')
+if [[ "$codes" == "1 jsx-a11y(alt-text) 1 jsx-a11y(anchor-ambiguous-text) 1 jsx-a11y(no-noninteractive-tabindex) 1 jsx-a11y(prefer-tag-over-role) " ]]; then
+  pass "oxlint jsx-a11y refuses missing alt text, ambiguous link text, non-interactive div tabIndex and role=\"group\" in website TSX, and allows a focusable scrollable figure"
+else
+  fail oxlint-a11y "findings: ${codes:-none}"
 fi
 
 codes=$(uv run ruff check --no-cache --output-format json ci/proofs/ruff/mocking.py 2>/dev/null | jq -r '.[].code' | tally)

@@ -104,7 +104,7 @@ fn approvals(env: &TestEnv) -> Vec<Value> {
 /// digest and approves each permission on its own, the entry's own
 /// settings kept, and the Audit log records the approval.
 ///
-/// Covers: story:7-16, story:7-17, story:7-18, story:7-20, operation:plugin.add
+/// Covers: `story:7-16`, `story:7-17`, `story:7-18`, `story:7-20`, `operation:plugin.add`
 #[test]
 fn an_approval_is_written_in_the_operator_policy_and_audited() {
     let env = TestEnv::new();
@@ -164,7 +164,7 @@ fn an_approval_is_written_in_the_operator_policy_and_audited() {
 /// Without `approve`, the answer states the permissions and the Operator
 /// policy is not written.
 ///
-/// Covers: story:7-18
+/// Covers: `story:7-18`
 #[test]
 fn an_add_without_approval_writes_no_policy() {
     let env = TestEnv::new();
@@ -183,7 +183,7 @@ fn an_add_without_approval_writes_no_policy() {
 /// An Operator policy managed elsewhere is left as it is: the answer
 /// carries the entry to add there, and nothing is audited as written.
 ///
-/// Covers: story:7-109
+/// Covers: `story:7-109`
 #[test]
 fn a_managed_policy_is_left_as_it_is_and_the_entry_answered() {
     let env = TestEnv::new();

@@ -13,7 +13,7 @@ fn checked(value: &Value) -> Result<(), String> {
 /// A store reached over TLS, with its namespace, its user and its password
 /// as a Secret reference, reads back as the configuration it names.
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[test]
 fn a_store_over_tls_with_a_password_reference_is_read() {
     let value = json!({
@@ -46,7 +46,7 @@ fn a_store_over_tls_with_a_password_reference_is_read() {
 /// for a loopback host or a Unix socket only, since it would carry the
 /// password and every key in clear (ADR 0053).
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[rstest]
 #[case::tls_anywhere("rediss://valkey.example:6380", true)]
 #[case::loopback_v4("redis://127.0.0.1:6379", true)]
@@ -76,7 +76,7 @@ fn a_plaintext_address_is_taken_on_loopback_only(#[case] url: &str, #[case] take
 /// The password is a Secret reference, never a value, and no refusal
 /// repeats a password given in its place or inside an address (ADR 0015).
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[rstest]
 #[case::raw_password(json!({
     "namespace": "crawl",
@@ -116,7 +116,7 @@ fn a_password_is_a_secret_reference_and_never_repeated(#[case] value: Value) {
 /// its nodes by host and port and reaches each one as its first. Each
 /// address follows the TLS rule, and neither list is empty.
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[rstest]
 #[case::sentinel(json!({
     "kind": "sentinel",

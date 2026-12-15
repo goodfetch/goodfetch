@@ -320,7 +320,6 @@ describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, (
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/errors-and-outcomes.json");
       const { logger, logged, warned } = loggingEverything();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const answered = await played(await Collie.connect({ env, logger }));
 
       await checkPlayed(clientCase, answered, logged);
@@ -354,7 +353,6 @@ describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, (
         "socket",
       );
       const { logger, logged } = loggingEverything();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon", logger });
       const answered = await played(collie);
       const exit = await daemon.exit;

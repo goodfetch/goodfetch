@@ -261,7 +261,7 @@ fn notes(path: &Path) -> Vec<i64> {
         .unwrap()
 }
 
-/// Covers: story:3-29, setting:run_state.layout
+/// Covers: `story:3-29`, `setting:run_state.layout`
 #[test]
 fn a_daemon_in_the_per_install_layout_keeps_its_runs_in_the_install_database() {
     let env = TestEnv::new();
@@ -293,7 +293,7 @@ fn a_daemon_in_the_per_install_layout_keeps_its_runs_in_the_install_database() {
 /// and back: the same steps from the same Checkpoint give the same
 /// Checkpoint, byte for byte, in either layout.
 ///
-/// Covers: story:3-29, operation:run.resume, operation:run.checkpoint
+/// Covers: `story:3-29`, `operation:run.resume`, `operation:run.checkpoint`
 #[test]
 fn a_run_round_trips_between_the_layouts_through_the_same_per_run_file() {
     let (origin, installed, per_run_copy, back) = (
@@ -369,7 +369,7 @@ fn a_run_round_trips_between_the_layouts_through_the_same_per_run_file() {
 /// Daemon, adding the Daemon's token to the Client's `hello`: the Run it
 /// starts is the Daemon's, in the install database.
 ///
-/// Covers: story:3-29
+/// Covers: `story:3-29`
 #[test]
 fn an_attached_engine_in_the_per_install_layout_hands_its_runs_to_the_daemon() {
     let env = TestEnv::new();

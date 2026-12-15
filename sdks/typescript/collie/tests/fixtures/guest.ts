@@ -78,7 +78,6 @@ const { Collie } = await import("@goodfetch/collie");
 const afterImport = state();
 const readAtImport = [...new Set(reads)].filter((key) => !loaderReads.has(key));
 stage = "connect";
-// oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
 const collie = await Collie.connect({ env });
 // A warning comes on the next tick of the call that emits it.
 await setImmediate();

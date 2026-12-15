@@ -189,12 +189,8 @@ describe("SDK handlers conformance on the Scripted engine", { tags: ["hermetic"]
         join(testEnv.folder, "main"),
       );
       const answered = await play(
-        (extractors, logger) =>
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-          Collie.connect({ env: refusedEnv, extractors, logger }),
-        (handlers, logger) =>
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-          Collie.connect({ env: mainEnv, ...handlers, logger }),
+        (extractors, logger) => Collie.connect({ env: refusedEnv, extractors, logger }),
+        (handlers, logger) => Collie.connect({ env: mainEnv, ...handlers, logger }),
       );
 
       await checkPlayed(clientCase, answered);
@@ -216,7 +212,6 @@ describe("SDK handlers conformance on the Scripted engine", { tags: ["hermetic"]
             "socket",
           );
           try {
-            // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
             return await Collie.connect({ env: testEnv.env, engine: "daemon", extractors, logger });
           } finally {
             await refusedDaemon.exit;
@@ -229,7 +224,6 @@ describe("SDK handlers conformance on the Scripted engine", { tags: ["hermetic"]
             "run/sdk-handlers-from-a-daemon.json",
             "socket",
           );
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           return Collie.connect({ env: testEnv.env, engine: "daemon", ...handlers, logger });
         },
       );
@@ -246,7 +240,6 @@ describe("detached on the Collie engine of the same commit", { tags: ["hermetic"
     "refuses detached on an Attached engine with detach_unsupported naming engine: daemon",
     { tags: ["story:11-131"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using attached = await Collie.connect({ env, engine: "attached" });
       const replay = { kind: "plan_replay", plan: "plans/checkout.json" } as const;
       const detachedRecipe = await goodfetchFailure(
@@ -270,7 +263,6 @@ describe("detached on the Collie engine of the same commit", { tags: ["hermetic"
     "refuses detached on a Daemon Run using a registered SDK handler with detach_unsupported naming content.extractor",
     { tags: ["story:11-131"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using withHandler = await Collie.connect({
         env,
         engine: "daemon",

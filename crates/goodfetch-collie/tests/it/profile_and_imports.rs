@@ -1,10 +1,6 @@
 //! Real-browser Collie executable tests for Profile directories (#737; D4/D5/D6),
 //! run-only imports (#735; D7), and Brave `consent.gpc: auto` (#758; D8/D27).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "synchronous integration test prepares profile directories and inspects files on disk"
 )]
@@ -30,7 +26,7 @@ const FAKE_PASSPHRASE: &str = "gf-fake-import-passphrase-0002";
 /// browser major than the pinned Chrome for Testing build, and Chrome's default
 /// OS user data directory (pointing to `running_browser`).
 ///
-/// Covers: story:5-66, error:profile_directory_in_use, error:profile_directory_browser_mismatch, error:profile_directory_newer_than_browser
+/// Covers: `story:5-66`, `error:profile_directory_in_use`, `error:profile_directory_browser_mismatch`, `error:profile_directory_newer_than_browser`
 #[test]
 fn profile_directory_refuses_all_four_ac1_hazards_on_collie_executable() {
     let env = TestEnv::new();
@@ -196,7 +192,7 @@ fn profile_directory_refuses_all_four_ac1_hazards_on_collie_executable() {
 ///   service worker non-controlling (`navigator.serviceWorker.controller === null`)
 ///   under `browser.service_workers: "block"`.
 ///
-/// Covers: story:5-66, story:5-51, story:5-76
+/// Covers: `story:5-66`, `story:5-51`, `story:5-76`
 #[test]
 fn profile_directory_persists_across_close_and_erase_and_blocks_registered_service_workers() {
     let env = TestEnv::new();
@@ -339,7 +335,7 @@ fn profile_directory_persists_across_close_and_erase_and_blocks_registered_servi
 /// for run-only `storageState`, `cookie_header` (plain HTTP + single-domain
 /// isolation), and encrypted `session-export` + `run.erase` reset gate.
 ///
-/// Covers: story:5-62, setting:session.source
+/// Covers: `story:5-62`, `setting:session.source`
 #[test]
 fn run_only_imports_work_end_to_end_on_proving_ground_with_domain_isolation_and_erase() {
     let env = TestEnv::new();
@@ -497,7 +493,7 @@ fn run_only_imports_work_end_to_end_on_proving_ground_with_domain_isolation_and_
 /// NO `gpc_forced` warning — both on `run.new_session` and on the default
 /// Session (`run.new_page`).
 ///
-/// Covers: setting:consent.gpc
+/// Covers: `setting:consent.gpc`
 #[test]
 fn brave_saved_identity_sends_gpc_under_auto_without_warning_in_default_and_explicit_sessions() {
     let env = TestEnv::new();

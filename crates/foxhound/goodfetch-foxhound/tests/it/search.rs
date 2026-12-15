@@ -111,7 +111,7 @@ fn refusal(reply: &Value) -> (Value, Value) {
 /// once, in number order; text with no word and a limit past the most are
 /// `invalid_params`, and a run that does not exist is `run_not_found`.
 ///
-/// Covers: story:12-208, operation:dataset.search
+/// Covers: `story:12-208`, `operation:dataset.search`
 #[test]
 fn a_search_in_a_run_finds_a_record_by_any_word_and_pages_by_number() {
     let env = TestEnv::new();
@@ -187,7 +187,7 @@ fn a_search_in_a_run_finds_a_record_by_any_word_and_pages_by_number() {
 /// it selects only, in the Datasets it names; more than 100 runs are
 /// `invalid_params`, and a run that does not exist is `run_not_found`.
 ///
-/// Covers: story:12-209, operation:record.search
+/// Covers: `story:12-209`, `operation:record.search`
 #[test]
 fn a_search_across_runs_finds_records_in_the_selected_runs_only() {
     let env = TestEnv::new();
@@ -245,7 +245,7 @@ fn a_search_across_runs_finds_records_in_the_selected_runs_only() {
 /// With `dataset.search.index` off, a crawl keeps its Records, which
 /// `dataset.query` reads, and indexes none: neither search finds them.
 ///
-/// Covers: setting:dataset.search.index, story:12-208
+/// Covers: `setting:dataset.search.index`, `story:12-208`
 #[test]
 fn a_crawl_with_indexing_off_keeps_its_records_and_indexes_none() {
     let env = TestEnv::new();

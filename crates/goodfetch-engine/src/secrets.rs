@@ -285,7 +285,6 @@ pub struct Purpose<'a> {
 /// Why a reference gave no value. Each names the placeholder and the
 /// reference, never a value (ADR 0092).
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SecretError {
     /// No scope binds the placeholder: `secret_unbound`.
     #[error("no scope binds the Secret placeholder `{placeholder}`; bind it in `secrets.placeholders` of the connection, the Run or the Session (bound: {})", bound.join(", "))]

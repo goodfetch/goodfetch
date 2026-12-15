@@ -1,10 +1,6 @@
 //! The Run index's lowest-minor marker (ADR 0098), from fabricated
 //! versions: no build carries a version override (ADR 0059), so each engine
 //! here is an [`Opener`] of a fabricated format and Product version.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::point_in_time;
 use std::path::{Path, PathBuf};
@@ -101,7 +97,7 @@ fn marker(path: &PathBuf) -> Option<Marker> {
 /// and the older engine reads the Foxhound row as it was written (ADRs
 /// 0094 and 0098).
 ///
-/// Covers: story:3-144, format:run-index
+/// Covers: `story:3-144`, `format:run-index`
 #[test]
 fn a_newer_minor_that_adds_a_row_an_older_engine_reads_leaves_the_marker_unchanged() {
     let (_folder, path) = index();
@@ -125,7 +121,7 @@ fn a_newer_minor_that_adds_a_row_an_older_engine_reads_leaves_the_marker_unchang
 /// raised past itself while it runs stops using the index with the version
 /// refusal, naming the version to install (ADR 0098).
 ///
-/// Covers: story:3-144, format:run-index
+/// Covers: `story:3-144`, `format:run-index`
 #[test]
 fn an_engine_that_finds_the_lowest_minor_raised_stops_using_the_index() {
     let (_folder, path) = index();
@@ -161,7 +157,7 @@ fn an_engine_that_finds_the_lowest_minor_raised_stops_using_the_index() {
 /// engine the case names, or this one: the rule's verdict, each refusal's
 /// Error code and message snapshotted.
 ///
-/// Covers: story:3-95, story:3-144, format:run-index, error:format_version_unsupported
+/// Covers: `story:3-95`, `story:3-144`, `format:run-index`, `error:format_version_unsupported`
 #[rstest::rstest]
 fn each_generated_refusal_of_the_run_index_gets_its_verdict(
     #[files("../goodfetch-protocol/generated/refusals/run-index/*.json")]
@@ -214,7 +210,7 @@ fn each_generated_refusal_of_the_run_index_gets_its_verdict(
 /// memory, where it was red before the fix (2367d7ee2): on a busy disk their
 /// synced creations passed the Quick kill (fix-queue 123).
 ///
-/// Covers: format:run-index
+/// Covers: `format:run-index`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -254,7 +250,7 @@ fn engines_that_open_a_new_index_at_once_each_open_it() {
 /// A read takes no write lock, so it answers while another engine holds it,
 /// where it would otherwise wait out the busy timeout and fail.
 ///
-/// Covers: format:run-index
+/// Covers: `format:run-index`
 #[test]
 fn a_read_answers_while_another_engine_holds_the_write_lock() {
     let (_folder, path) = index();
@@ -267,7 +263,7 @@ fn a_read_answers_while_another_engine_holds_the_write_lock() {
 
 /// A first open records the marker, whether a read or a write makes it.
 ///
-/// Covers: format:run-index
+/// Covers: `format:run-index`
 #[test]
 fn a_read_that_opens_a_new_index_records_its_marker() {
     let (_folder, path) = index();

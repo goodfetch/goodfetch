@@ -69,6 +69,7 @@ from goodfetch_foxhound._handler_server import (
 from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
 )
+from goodfetch_foxhound._internal import FoxhoundInternals, register_foxhound
 from goodfetch_foxhound.crawl_run import CrawlRuns
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
@@ -184,6 +185,9 @@ class AsyncFoxhound(AsyncConnection):
         self._crawls = CrawlRuns(connection)
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
+        register_foxhound(
+            self, FoxhoundInternals(connection=connection, crawls=self._crawls)
+        )
         self._schedules = AsyncSchedules(connection)
         self._identities = AsyncIdentities(connection)
 
@@ -649,6 +653,10 @@ class Foxhound(Connection):
         self._loop = loop
         self._connection = connection
         self._crawls = CrawlRuns(connection)
+        register_foxhound(
+            self,
+            FoxhoundInternals(connection=connection, crawls=self._crawls, loop=loop),
+        )
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
         self._schedules = Schedules(loop, connection)

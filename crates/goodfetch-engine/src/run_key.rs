@@ -87,7 +87,6 @@ impl rusqlite::types::FromSql for Sealed {
 
 /// Why a key was not made, or a value did not open.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum KeyError {
     /// The OS generator gave no random bytes.
     #[error("the OS generator gave no random bytes: {0}")]

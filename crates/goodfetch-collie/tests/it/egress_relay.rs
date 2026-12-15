@@ -15,10 +15,6 @@
 //! `localhost` and literal addresses, resolved and judged as any name is,
 //! stay refused.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests read the Run trace and run the ClientHello stand-in on their own threads, never an async worker"
 )]
@@ -189,7 +185,7 @@ fn failed_requests(env: &TestEnv, run_id: &str, host: &str) -> Vec<(Value, Value
 /// connection, and the Run trace records the refusal. Positive control: a
 /// page the Run's mapping names goes through the same relay to its site.
 ///
-/// Covers: story:4-10, story:4-8, error:egress_refused, operation:page.goto
+/// Covers: `story:4-10`, `story:4-8`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn on_chromium_a_page_reaches_no_private_address_through_the_relay() {
     let env = TestEnv::new();
@@ -245,7 +241,7 @@ fn on_chromium_a_page_reaches_no_private_address_through_the_relay() {
 /// next navigation, to a URL that does not parse, is refused by the domain
 /// policy naming that URL.
 ///
-/// Covers: error:egress_refused, operation:page.goto
+/// Covers: `error:egress_refused`, `operation:page.goto`
 #[test]
 fn after_a_refused_link_local_navigation_the_pages_next_navigation_raises_its_own_refusal() {
     let env = TestEnv::new();
@@ -300,7 +296,7 @@ fn answered_status(relay: &str, request: &str) -> String {
 /// relayed byte, with no credentials or with wrong ones, for a tunnel or a
 /// plain request, while the Session itself goes through.
 ///
-/// Covers: story:4-10, operation:page.goto
+/// Covers: `story:4-10`, `operation:page.goto`
 #[test]
 fn another_local_process_without_the_sessions_credentials_is_refused_and_the_session_works() {
     let env = TestEnv::new();
@@ -374,11 +370,11 @@ fn relays(proving_ground: &ProvingGround) -> Vec<(String, String)> {
 /// chained through it: its page reaches the site through the proxy, and a
 /// page naming a private address is refused before the proxy sees it.
 ///
-/// Covers: story:4-10, story:4-12, error:egress_refused, setting:proxy.server
+/// Covers: `story:4-10`, `story:4-12`, `error:egress_refused`, `setting:proxy.server`
 #[cfg(unix)]
 #[rstest]
 #[case::http("http", "open", false)]
-/// Covers: setting:proxy.username, setting:proxy.password
+/// Covers: `setting:proxy.username`, `setting:proxy.password`
 #[case::socks5_with_credentials("socks5", "socks5", true)]
 fn a_session_with_an_upstream_proxy_is_chained_through_it_and_the_address_check_holds(
     #[case] scheme: &str,
@@ -445,7 +441,7 @@ fn a_session_with_an_upstream_proxy_is_chained_through_it_and_the_address_check_
 /// that carries nothing; the SSRF table's `launched_without_relay` layer
 /// counts the requests that reach a site.
 ///
-/// Covers: story:4-10, setting:security.raw_cdp_egress_proxy, operation:page.goto, error:egress_refused
+/// Covers: `story:4-10`, `setting:security.raw_cdp_egress_proxy`, `operation:page.goto`, `error:egress_refused`
 #[test]
 fn with_the_switch_off_the_session_connects_directly_and_provenance_names_the_gap() {
     let env = TestEnv::new();
@@ -541,7 +537,7 @@ fn grease(value: u16) -> bool {
     value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
 }
 
-/// The JA4 fingerprint (FoxIO's specification) of the ClientHello in
+/// The JA4 fingerprint (`FoxIO`'s specification) of the ClientHello in
 /// `record`, the first TLS record of a connection.
 fn ja4(record: &[u8]) -> String {
     let u16_at = |bytes: &[u8], at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
@@ -677,7 +673,7 @@ fn went_through_the_relay(env: &TestEnv, run_id: &str) -> bool {
 /// JA4 is the same through the relay as with the Session connecting
 /// directly.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn the_relay_leaves_the_browsers_client_hello_unchanged() {
     let env = TestEnv::new();
@@ -707,7 +703,7 @@ fn the_relay_leaves_the_browsers_client_hello_unchanged() {
 /// relay's answer: a name with no address is `net::ERR_NAME_NOT_RESOLVED`,
 /// over a tunnel and over plain HTTP alike.
 ///
-/// Covers: story:4-10, error:navigation_failed, operation:page.goto
+/// Covers: `story:4-10`, `error:navigation_failed`, `operation:page.goto`
 #[test]
 fn a_site_the_relay_cannot_reach_fails_as_the_browser_names_it() {
     let env = TestEnv::new();

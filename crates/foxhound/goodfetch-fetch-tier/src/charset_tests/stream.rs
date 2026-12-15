@@ -213,7 +213,7 @@ proptest! {
     /// encoding, invalid bytes included: a body only a guess reads stays
     /// one, which escalates.
     ///
-    /// Covers: story:5-129, setting:fetch.encoding
+    /// Covers: `story:5-129`, `setting:fetch.encoding`
     #[test]
     fn a_document_read_as_it_arrives_reads_as_the_whole_body_does(
         document in document(),
@@ -260,7 +260,7 @@ const PRIVET: &[u8] = &[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2];
 /// 1,024 bytes of head tags is, however the bytes arrive; an undeclared
 /// body that is no UTF-8 is only a guess.
 ///
-/// Covers: story:5-129
+/// Covers: `story:5-129`
 #[rstest]
 #[case::after_an_8_kb_inline_script(
     format!("<!doctype html><head><script>{}</script><meta charset=windows-1251>", filled("var x = 1;", 8 * 1024)),

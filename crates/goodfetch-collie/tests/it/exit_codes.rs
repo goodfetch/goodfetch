@@ -14,10 +14,6 @@
     clippy::disallowed_methods,
     reason = "a test writes the script its Scripted engine plays itself"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::process::Stdio;
 
@@ -58,7 +54,7 @@ fn unanswered_address(proving_ground: &ProvingGround) -> std::net::SocketAddr {
 /// do: `{ "error" }` under `--json`, exit `8`, never exit `1` with a log
 /// line alone.
 ///
-/// Covers: story:11-199, story:11-205, command:engine.info, error:daemon_unreachable, exit:unavailable
+/// Covers: `story:11-199`, `story:11-205`, `command:engine.info`, `error:daemon_unreachable`, `exit:unavailable`
 #[test]
 fn a_command_that_reaches_no_daemon_prints_daemon_unreachable_and_exits_8() {
     let env = TestEnv::new();
@@ -88,7 +84,7 @@ fn a_command_that_reaches_no_daemon_prints_daemon_unreachable_and_exits_8() {
 /// before any Connection, exit `3`, as the Daemon refuses such an address
 /// until it terminates TLS: its token would travel in clear (608-O2).
 ///
-/// Covers: story:11-199, command:engine.info, error:setting_invalid, exit:program
+/// Covers: `story:11-199`, `command:engine.info`, `error:setting_invalid`, `exit:program`
 #[test]
 fn a_goodfetch_url_that_is_not_loopback_is_refused_with_setting_invalid() {
     let env = TestEnv::new();
@@ -114,9 +110,9 @@ fn a_goodfetch_url_that_is_not_loopback_is_refused_with_setting_invalid() {
 /// row: whether clap read the command line, or refused what only Foxhound
 /// carries.
 ///
-/// Covers: story:11-205, error:setting_invalid, exit:program
+/// Covers: `story:11-205`, `error:setting_invalid`, `exit:program`
 #[rstest]
-/// Covers: command:engine.info
+/// Covers: `command:engine.info`
 #[case::a_command_it_reads(&["engine", "info", "--json", "--color", "never"])]
 #[case::what_only_foxhound_carries(&["crawl", "start", "https://example.com/", "--json", "--color=never"])]
 fn a_bad_deployment_variable_fails_as_every_failure_prints(#[case] arguments: &[&str]) {
@@ -140,11 +136,11 @@ fn a_bad_deployment_variable_fails_as_every_failure_prints(#[case] arguments: &[
 /// command's refusal prints, its `fix` naming this executable's `daemon
 /// restart`, exit `11`.
 ///
-/// Covers: story:11-199, error:protocol_version_unsupported, exit:protocol_version_unsupported
+/// Covers: `story:11-199`, `error:protocol_version_unsupported`, `exit:protocol_version_unsupported`
 #[rstest]
-/// Covers: command:audit.export
+/// Covers: `command:audit.export`
 #[case::export("export")]
-/// Covers: command:audit.verify
+/// Covers: `command:audit.verify`
 #[case::verify("verify")]
 fn a_refused_audit_command_shows_the_refusals_fix(#[case] command: &str) {
     let env = TestEnv::new();
@@ -175,15 +171,15 @@ fn a_refused_audit_command_shows_the_refusals_fix(#[case] command: &str) {
 /// and `certs forget` on the call that reads the pin, each with its `fix`
 /// line and exit `11`.
 ///
-/// Covers: story:11-199, error:protocol_version_unsupported, exit:protocol_version_unsupported
+/// Covers: `story:11-199`, `error:protocol_version_unsupported`, `exit:protocol_version_unsupported`
 #[rstest]
-/// Covers: command:usage.raise
+/// Covers: `command:usage.raise`
 #[case::usage_raise(&["usage", "raise", "--scope", "install", "--usage-kind", "requests", "--amount", "1000", "--daemon"], Some("y"))]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::certs_accept(&["certs", "accept", "example.com", "--daemon"], None)]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::certs_forget(&["certs", "forget", "example.com", "--daemon"], None)]
-/// Covers: command:plugin.add
+/// Covers: `command:plugin.add`
 #[case::plugin_add(&["plugin", "add", "registry.example.com/goodfetch-plugin-kettle@sha256:1111111111111111111111111111111111111111111111111111111111111111", "--daemon"], Some("y"))]
 fn a_refused_person_command_shows_the_refusals_fix(
     #[case] arguments: &[&str],
@@ -259,35 +255,35 @@ fn daemon_failing_with(env: &TestEnv, class: i64, code: &str) -> Process {
 /// with its group's; `person_required` is a refusal, `4`, and a code this
 /// executable does not know, from a newer engine, takes its group's.
 ///
-/// Covers: story:11-205, command:config.explain
+/// Covers: `story:11-205`, `command:config.explain`
 #[rstest]
-/// Covers: exit:internal
+/// Covers: `exit:internal`
 #[case::internal(-32603, "internal_error", 1)]
-/// Covers: exit:program
+/// Covers: `exit:program`
 #[case::program(-32001, "run_not_found", 3)]
-/// Covers: exit:refused
+/// Covers: `exit:refused`
 #[case::refused(-32002, "person_required", 4)]
-/// Covers: exit:page
+/// Covers: `exit:page`
 #[case::page(-32003, "navigation_failed", 5)]
-/// Covers: exit:model
+/// Covers: `exit:model`
 #[case::model(-32004, "model_answer_unusable", 6)]
-/// Covers: exit:deadline_exceeded
+/// Covers: `exit:deadline_exceeded`
 #[case::deadline_exceeded(-32005, "deadline_exceeded", 7)]
-/// Covers: exit:unavailable
+/// Covers: `exit:unavailable`
 #[case::unavailable(-32006, "run_state_unavailable", 8)]
-/// Covers: exit:not_in_product
+/// Covers: `exit:not_in_product`
 #[case::not_in_product(-32006, "not_in_product", 10)]
-/// Covers: exit:protocol_version_unsupported
+/// Covers: `exit:protocol_version_unsupported`
 #[case::protocol_version_unsupported(-32006, "protocol_version_unsupported", 11)]
-/// Covers: exit:browser_host_outdated
+/// Covers: `exit:browser_host_outdated`
 #[case::browser_host_outdated(-32006, "browser_host_outdated", 12)]
-/// Covers: exit:path_not_writable
+/// Covers: `exit:path_not_writable`
 #[case::path_not_writable(-32001, "path_not_writable", 13)]
-/// Covers: exit:file_write_failed
+/// Covers: `exit:file_write_failed`
 #[case::file_write_failed(-32006, "file_write_failed", 14)]
-/// Covers: exit:resources_exhausted
+/// Covers: `exit:resources_exhausted`
 #[case::resources_exhausted(-32006, "resources_exhausted", 15)]
-/// Covers: exit:limit_reached
+/// Covers: `exit:limit_reached`
 #[case::limit_reached(-32002, "limit_reached", 16)]
 fn a_failed_call_exits_with_its_codes_row_else_its_groups(
     #[case] class: i64,
@@ -311,7 +307,7 @@ fn a_failed_call_exits_with_its_codes_row_else_its_groups(
     );
 }
 
-/// Covers: story:11-205, command:engine.info, exit:usage
+/// Covers: `story:11-205`, `command:engine.info`, `exit:usage`
 #[test]
 fn a_command_line_with_an_unknown_flag_exits_2_before_any_engine_call() {
     let env = TestEnv::new();
@@ -331,7 +327,7 @@ fn a_command_line_with_an_unknown_flag_exits_2_before_any_engine_call() {
 
 /// A Run that ended `stopped` goes on by its Run ID.
 ///
-/// Covers: story:11-206, command:run.start, command:run.resume
+/// Covers: `story:11-206`, `command:run.start`, `command:run.resume`
 #[test]
 fn a_run_that_ended_stopped_resumes_by_its_run_id() {
     let env = TestEnv::new();
@@ -358,7 +354,7 @@ fn a_run_that_ended_stopped_resumes_by_its_run_id() {
 /// `--require-verified` on a Run that ended `stopped` keeps `20`: its
 /// Verdict is not its last, and a resume goes on with it.
 ///
-/// Covers: story:11-206, command:run.start, command:run.finish, exit:run_stopped
+/// Covers: `story:11-206`, `command:run.start`, `command:run.finish`, `exit:run_stopped`
 #[test]
 fn a_stopped_run_exits_20_under_require_verified() {
     let env = TestEnv::new();
@@ -380,7 +376,7 @@ fn a_stopped_run_exits_20_under_require_verified() {
 /// Run again above one is refused, `limit_raise_refused`, exit `4`
 /// (ADR 0102).
 ///
-/// Covers: story:11-206, command:run.start, exit:refused
+/// Covers: `story:11-206`, `command:run.start`, `exit:refused`
 #[test]
 fn a_run_start_raising_a_limit_the_run_was_given_exits_4() {
     let env = TestEnv::new();
@@ -416,7 +412,7 @@ const SUBSCRIBE: [&str; 6] = [
 /// `SIGTERM` cancels the call in flight, as `SIGINT` does, and the command
 /// exits `143`.
 ///
-/// Covers: story:11-206, command:events.subscribe, exit:terminated
+/// Covers: `story:11-206`, `command:events.subscribe`, `exit:terminated`
 #[cfg(unix)]
 #[test]
 fn sigterm_cancels_the_call_and_exits_143() {

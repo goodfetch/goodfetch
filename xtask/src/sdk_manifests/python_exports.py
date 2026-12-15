@@ -56,7 +56,6 @@ class Module:
     """One module of a package, parsed."""
 
     name: str
-    package: str
     generated: bool
     is_package: bool
     tree: ast.Module
@@ -91,7 +90,6 @@ def read_modules(sdk: Path) -> dict[str, Module]:
                 parts = parts[:-1]
             modules[".".join(parts)] = Module(
                 name=".".join(parts),
-                package=parts[0],
                 generated=GENERATED in parts,
                 is_package=is_package,
                 tree=ast.parse(path.read_text(encoding="utf-8"), filename=str(path)),
@@ -350,6 +348,7 @@ def row(
     declared: Declared | Library,
     identity: str,
     nodes: list[ast.stmt],
+    bases: list[str] | None = None,
 ) -> dict[str, object]:
     """One exported member, as `exports.rs` reads it, `nodes` its statements."""
     library = isinstance(declared, Library) or is_dunder(member)
@@ -359,12 +358,11 @@ def row(
         "receiver": receiver,
         "member": member,
         "id": identity,
-        "home": entry.package,
-        "package": declared.module.package if isinstance(declared, Declared) else None,
         "generated": isinstance(declared, Declared) and declared.module.generated,
         "library": library,
         "doc": doc,
         "markers": markers,
+        "bases": bases or [],
     }
 
 
@@ -432,11 +430,20 @@ def exports(sdk: Path) -> list[dict[str, object]]:
                 if isinstance(declared, Declared)
                 else []
             )
-            rows.append(row(module, MODULE, name, declared, identity, nodes))
             if isinstance(declared, Declared) and isinstance(
                 declared.node, ast.ClassDef
             ):
+                bases = list(
+                    dict.fromkeys(
+                        base.name
+                        for base in reader.bases(declared)[1:]
+                        if not base.module.generated and base.name != name
+                    )
+                )
+                rows.append(row(module, MODULE, name, declared, identity, nodes, bases))
                 rows += class_rows(reader, module, name, declared)
+            else:
+                rows.append(row(module, MODULE, name, declared, identity, nodes))
     return rows
 
 

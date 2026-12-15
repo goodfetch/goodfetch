@@ -8,16 +8,13 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::sync::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use btls::pkey::PKey;
@@ -404,7 +401,7 @@ enum Passed {
     Through(ExceptionUsed),
 }
 
-/// Covers: story:4-40, setting:tls.accept_invalid_certs
+/// Covers: `story:4-40`, `setting:tls.accept_invalid_certs`
 #[test]
 fn a_listed_hosts_invalid_certificate_passes_under_its_exception_and_the_bytes_go_unchanged() {
     let stores = stores();
@@ -450,7 +447,7 @@ fn a_listed_hosts_invalid_certificate_passes_under_its_exception_and_the_bytes_g
 /// host, while the requests before it, a body naming a cookie in its bytes
 /// and a WebSocket's frames after its upgrade go up unchanged.
 ///
-/// Covers: story:4-38
+/// Covers: `story:4-38`
 #[rstest]
 #[case::a_request_with_no_cookie(REQUEST, REQUEST, true)]
 #[case::a_request_carrying_a_cookie(
@@ -508,7 +505,7 @@ fn no_request_carrying_a_cookie_reaches_a_host_an_exception_lists(
     );
 }
 
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn a_listed_host_whose_certificate_verifies_passes_with_no_exception() {
     let stores = stores();
@@ -537,7 +534,7 @@ fn a_listed_host_whose_certificate_verifies_passes_with_no_exception() {
 
 /// A04-18: a pinned host presenting another key is stopped, and nothing of
 /// the browser's reaches it.
-/// Covers: error:certificate_changed
+/// Covers: `error:certificate_changed`
 #[test]
 fn a_pinned_host_that_presents_another_key_is_stopped_and_receives_nothing() {
     let stores = stores();
@@ -575,7 +572,7 @@ fn a_pinned_host_that_presents_another_key_is_stopped_and_receives_nothing() {
 /// Story 4-43: a pin row damaged on disk, its key's bytes cut short, stops
 /// the host as a changed key whose pin cannot be read, never let through
 /// as unpinned, and nothing of the browser's reaches it.
-/// Covers: story:4-43, error:certificate_changed, format:known-certificates
+/// Covers: `story:4-43`, `error:certificate_changed`, `format:known-certificates`
 #[test]
 fn a_damaged_pin_row_stops_the_host_as_a_changed_key() {
     let stores = stores();
@@ -627,7 +624,7 @@ fn a_damaged_pin_row_stops_the_host_as_a_changed_key() {
 /// ADR 0127's table for the relay: how each certificate fails the per-host
 /// decision, read from the chain the site's handshake presented, and a
 /// handshake BoringSSL ended for another reason, as its reason in text.
-/// Covers: error:certificate_invalid
+/// Covers: `error:certificate_invalid`
 #[rstest]
 #[case::expired(Made::Expired, KnownCertificateFailure::Expired)]
 #[case::not_yet_valid(Made::NotYetValid, KnownCertificateFailure::NotYetValid)]
@@ -669,7 +666,7 @@ fn each_known_failure_of_a_sites_certificate_is_named_as_the_wire_names_it(
     );
 }
 
-/// Covers: error:certificate_invalid
+/// Covers: `error:certificate_invalid`
 #[test]
 fn a_handshake_that_ends_for_another_reason_is_named_by_boringssls_reason() {
     let opened = runtime().block_on(async {
@@ -695,7 +692,7 @@ fn a_handshake_that_ends_for_another_reason_is_named_by_boringssls_reason() {
 
 /// The relay's upstream ClientHello carries the browser's own values, in
 /// the browser's order, the trust anchor IDs Chromium asks for among them.
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn the_upstream_client_hello_mirrors_the_browsers() {
     let (browser_hello, relay_hello) = runtime().block_on(async {
@@ -781,7 +778,7 @@ fn the_upstream_client_hello_mirrors_the_browsers() {
 /// ML-DSA signature algorithm, as Chrome for Testing offers, or a group,
 /// cipher suite, extension or certificate compression it does not send
 /// would show the site another fingerprint.
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn a_client_hello_is_mirrored_whole_only_when_boringssl_sends_each_of_its_values() {
     let browser = ClientHello {
@@ -815,7 +812,7 @@ fn a_client_hello_is_mirrored_whole_only_when_boringssl_sends_each_of_its_values
 
 /// Story 4-40: the authority signs for any host, but a verifier that reads
 /// its name constraints takes its leaf only for a listed domain.
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn the_authoritys_leaf_for_a_host_outside_its_domains_is_rejected_by_a_verifier() {
     use rustls::client::WebPkiServerVerifier;
@@ -971,7 +968,7 @@ impl Observe for Stopping {
 /// it end: the browser fails its load only then, and the navigation that
 /// waits on it finds its own refusal kept, never an earlier one of another
 /// host's (fix-queue 83).
-/// Covers: error:certificate_invalid
+/// Covers: `error:certificate_invalid`
 #[test]
 fn a_stopped_connection_is_told_before_the_browser_sees_it_end() {
     let stores = stores();
@@ -1146,7 +1143,7 @@ const CAPTURED: &[u8] = b"\x00\x01\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00";
 /// when it was pinned, never the empty one `btls` sends, and never the
 /// browser's own of the moment, which reaches the relay only after its
 /// upstream handshake (ADR 0042's conformance comparison includes it).
-/// Covers: story:4-39
+/// Covers: `story:4-39`
 #[test]
 fn the_relay_sends_the_site_the_alps_payload_captured_from_the_pinned_build() {
     let stores = stores();
@@ -1168,7 +1165,7 @@ fn the_relay_sends_the_site_the_alps_payload_captured_from_the_pinned_build() {
 /// browser resumes: the Session's second connection to a site resumes the
 /// first's session, while a new Session's first connection does not, its
 /// tickets dropped with the Session that got them.
-/// Covers: story:4-39
+/// Covers: `story:4-39`
 #[test]
 fn a_returning_connection_resumes_the_sessions_upstream_tls_session_and_a_new_session_does_not() {
     let stores = stores();
@@ -1271,7 +1268,7 @@ fn client_certificates_for(host: &str, stores: &Stores) -> ClientCertificates {
 /// (`secret_input_refused`) rather than falling back to `certificate_invalid`
 /// (ADR 0042).
 ///
-/// Covers: error:certificate_changed, error:secret_input_refused
+/// Covers: `error:certificate_changed`, `error:secret_input_refused`
 #[test]
 fn mtls_server_abort_after_pin_withholds_client_cert_reports_changed_or_refused() {
     let host = "expired.listed.test";

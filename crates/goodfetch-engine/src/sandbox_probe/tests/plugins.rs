@@ -11,7 +11,7 @@ use crate::sandbox_probe::{Facts, HostFacts, NoSandboxPlatform, UserNamespace, j
 /// One named case per refusal the probe knows, and one it does not: each
 /// is `confinement_unavailable` naming the environment that refuses the
 /// browser's sandbox too, and a fix that names the remedy.
-/// Covers: story:7-27, error:confinement_unavailable
+/// Covers: `story:7-27`, `error:confinement_unavailable`
 #[rstest]
 #[case::wsl1(facts(wsl1()), "wsl1", "wsl --set-version <distribution> 2")]
 #[case::dockers_default_seccomp_before_6_12(
@@ -62,7 +62,7 @@ fn a_host_that_cannot_confine_refuses_a_plugin_naming_its_environment_and_fix(
 
 /// The browser's refusal and the Plugin's name one environment, from one
 /// reading of the host.
-/// Covers: story:7-27
+/// Covers: `story:7-27`
 #[rstest]
 #[case::wsl1(facts(wsl1()))]
 #[case::dockers_default_seccomp(facts(seccomp_refusing()))]
@@ -81,7 +81,7 @@ fn the_browsers_refusal_and_the_plugins_name_the_same_environment(#[case] facts:
 /// Landlock ABI 6 (Linux 6.12) confines a Plugin without a user namespace,
 /// even under Docker's default seccomp profile, and a namespace made
 /// confines one on an older kernel: neither refuses a Plugin.
-/// Covers: story:7-27
+/// Covers: `story:7-27`
 #[rstest]
 #[case::landlock_6_under_dockers_default_seccomp(facts(HostFacts {
     landlock_abi: 6,
@@ -104,7 +104,7 @@ fn a_host_that_confines_refuses_no_plugin(#[case] facts: Facts) {
 /// `plugin setup` until `goodfetch-sandbox` is installed (`sandbox_helper =
 /// true`), after which `proxy_tcp` is accepted and routed through the helper
 /// (ADRs 0033 and 0039, issue 884).
-/// Covers: story:7-23, error:confinement_unavailable
+/// Covers: `story:7-23`, `error:confinement_unavailable`
 #[test]
 fn apparmor_restriction_refuses_proxy_tcp_naming_plugin_setup_until_helper_is_installed() {
     let without_helper = facts(HostFacts {
@@ -150,7 +150,7 @@ fn apparmor_restriction_refuses_proxy_tcp_naming_plugin_setup_until_helper_is_in
 /// A macOS host where Seatbelt (`sandbox_init`) is refused rejects Plugins
 /// with non-retryable `confinement_unavailable` at every network level and
 /// never runs them weakened (ADR 0033, issue 867).
-/// Covers: story:7-22, error:confinement_unavailable
+/// Covers: `story:7-22`, `error:confinement_unavailable`
 #[rstest]
 #[case::none(goodfetch_protocol::plugin::NetworkLevel::None)]
 #[case::proxy_tcp(goodfetch_protocol::plugin::NetworkLevel::ProxyTcp)]
@@ -176,12 +176,12 @@ fn macos_host_that_refuses_seatbelt_refuses_plugins_with_confinement_unavailable
     );
 }
 
-/// On Windows, `none` is confined by AppContainer without the filter broker,
+/// On Windows, `none` is confined by `AppContainer` without the filter broker,
 /// while `proxy_tcp` and `direct` wait for the filter broker (`plugin setup`)
 /// and refuse with `confinement_unavailable` until it is installed; if
-/// AppContainer itself is unavailable, every level is refused (ADR 0033,
+/// `AppContainer` itself is unavailable, every level is refused (ADR 0033,
 /// issue 873).
-/// Covers: story:7-105, error:confinement_unavailable
+/// Covers: `story:7-105`, `error:confinement_unavailable`
 #[test]
 fn windows_none_confines_without_broker_and_proxy_tcp_direct_wait_for_filter_broker() {
     let windows_without_broker = facts(HostFacts {

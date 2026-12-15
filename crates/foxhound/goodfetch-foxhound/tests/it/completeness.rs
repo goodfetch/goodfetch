@@ -7,10 +7,6 @@
 //! `incomplete`; each reason is listed
 //! in the report with its count, the same when an engine started afterwards
 //! reads the report back. A crawl of nothing says why it did nothing.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
@@ -121,7 +117,7 @@ fn finished(
 /// Each reason gives its Completeness, listed with its count; none leaves
 /// the crawl `complete`, and a reason of each kind leaves it `incomplete`.
 ///
-/// Covers: story:6-309, operation:run.finish, block-cause:payment_required, block-cause:consent_required
+/// Covers: `story:6-309`, `operation:run.finish`, `block-cause:payment_required`, `block-cause:consent_required`
 #[rstest]
 #[case::none(&["a", "b"], json!({}), "complete", Value::Null)]
 #[case::payment_required(
@@ -131,7 +127,7 @@ fn finished(
     json!([left_at("payment_required", 2)]),
 )]
 #[case::consent_required(&["consent_required", "a"], json!({}), "unverified", json!([left_at("consent_required", 1)]))]
-/// Covers: error:handler_failed
+/// Covers: `error:handler_failed`
 #[case::failed(
     &["handler_failed", "a"],
     json!({}),
@@ -142,7 +138,7 @@ fn finished(
         1,
     )]),
 )]
-/// Covers: setting:crawl.max_requests
+/// Covers: `setting:crawl.max_requests`
 #[case::both(
     &["payment_required", "consent_required", "a"],
     json!({ "max_requests": 2 }),
@@ -172,7 +168,7 @@ fn each_reason_gives_its_completeness_with_its_count(
 /// A stopped crawl is `incomplete`, its `stopped` reason counting the
 /// requests it left pending.
 ///
-/// Covers: story:6-309, operation:run.abort
+/// Covers: `story:6-309`, `operation:run.abort`
 #[test]
 fn a_stopped_crawl_is_incomplete_counting_the_requests_it_left() {
     let env = TestEnv::new();
@@ -213,7 +209,7 @@ fn a_stopped_crawl_is_incomplete_counting_the_requests_it_left() {
 /// A crawl none of whose seeds reached a handler reports `nothingDone`,
 /// counting its seeds by why each did not.
 ///
-/// Covers: story:6-309, story:3-156, setting:crawl.max_requests
+/// Covers: `story:6-309`, `story:3-156`, `setting:crawl.max_requests`
 #[test]
 fn a_crawl_of_nothing_says_why_it_did_nothing() {
     let seeds = |site: &Site| {

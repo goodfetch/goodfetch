@@ -6461,6 +6461,7 @@ impl Registry {
             identity.clone(),
             self.setup.governor.storage(),
             state.clone(),
+            self.setup.masks.clone(),
         );
         let send_window = RunSendWindow::new(
             self.setup.send_window.clone(),

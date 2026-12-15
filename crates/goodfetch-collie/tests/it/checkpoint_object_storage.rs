@@ -1,15 +1,11 @@
 //! Object-storage Checkpoints on Collie's executable (issue 3472, ADR 0094):
-//! `s3://` (RustFS), `gs://` (fake-gcs-server), and `az://` (Azurite), plus
+//! `s3://` (`RustFS`), `gs://` (fake-gcs-server), and `az://` (Azurite), plus
 //! secret-reference canary masking (ADR 0067), unresolved credential refusal
 //! before any request is sent, and failed/cut-off upload leaving no object.
 //!
 //! Linux-only, driven through Docker or Podman using the digest-pinned images
 //! of `ci/object-storage/images.toml`. A missing container engine or unpulled
 //! image fails the test, never skips it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests manage containers and probe TCP ports on the real clock outside async workers (ADR 0062)"
@@ -420,7 +416,7 @@ fn round_trip_object_checkpoint(
     cp
 }
 
-/// Covers: story:3-31, setting:checkpoint.object_storage.s3.endpoint, setting:checkpoint.object_storage.s3.region, setting:checkpoint.object_storage.s3.access_key_id, setting:checkpoint.object_storage.s3.secret_access_key, setting:checkpoint.object_storage.s3.session_token
+/// Covers: `story:3-31`, `setting:checkpoint.object_storage.s3.endpoint`, `setting:checkpoint.object_storage.s3.region`, `setting:checkpoint.object_storage.s3.access_key_id`, `setting:checkpoint.object_storage.s3.secret_access_key`, `setting:checkpoint.object_storage.s3.session_token`
 #[test]
 fn checkpoint_and_resume_through_rustfs_s3() {
     let canary_id = "canary-rustfs-key-id-9f2a1b";
@@ -469,7 +465,7 @@ fn checkpoint_and_resume_through_rustfs_s3() {
     );
 }
 
-/// Covers: story:3-31, setting:checkpoint.object_storage.gs.endpoint, setting:checkpoint.object_storage.gs.access_token
+/// Covers: `story:3-31`, `setting:checkpoint.object_storage.gs.endpoint`, `setting:checkpoint.object_storage.gs.access_token`
 #[test]
 fn checkpoint_and_resume_through_fake_gcs() {
     let canary_token = "canary-gcs-oauth-token-3c9e7f12";
@@ -502,7 +498,7 @@ fn checkpoint_and_resume_through_fake_gcs() {
     );
 }
 
-/// Covers: story:3-31, setting:checkpoint.object_storage.az.endpoint, setting:checkpoint.object_storage.az.account, setting:checkpoint.object_storage.az.account_key, setting:checkpoint.object_storage.az.sas_token
+/// Covers: `story:3-31`, `setting:checkpoint.object_storage.az.endpoint`, `setting:checkpoint.object_storage.az.account`, `setting:checkpoint.object_storage.az.account_key`, `setting:checkpoint.object_storage.az.sas_token`
 #[test]
 fn checkpoint_and_resume_through_azurite_blob() {
     let azurite = Container::start(
@@ -550,7 +546,7 @@ fn checkpoint_and_resume_through_azurite_blob() {
 /// A Run-layer object-storage endpoint targeting loopback is judged under
 /// `PageReachable` egress and refused before connecting (ADRs 0017 and 0043).
 ///
-/// Covers: story:3-31, setting:checkpoint.object_storage.gs.endpoint
+/// Covers: `story:3-31`, `setting:checkpoint.object_storage.gs.endpoint`
 #[test]
 fn run_layer_loopback_object_storage_endpoint_is_refused_by_page_reachable_egress() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -618,7 +614,7 @@ fn run_layer_loopback_object_storage_endpoint_is_refused_by_page_reachable_egres
     );
 }
 
-/// Covers: story:3-31
+/// Covers: `story:3-31`
 #[test]
 fn unresolved_credential_fails_before_sending_any_request() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -683,7 +679,7 @@ fn unresolved_credential_fails_before_sending_any_request() {
     );
 }
 
-/// Covers: story:3-31
+/// Covers: `story:3-31`
 #[test]
 fn failed_upload_returns_file_write_failed_and_leaves_no_object() {
     let gcs = Container::start("fake_gcs", 4443, &[], &["-scheme", "http", "-port", "4443"]);
@@ -729,7 +725,7 @@ fn failed_upload_returns_file_write_failed_and_leaves_no_object() {
 /// Run, and `run.checkpoint` to object storage also works on an already-stopped
 /// Run (falling back to machine settings and engine Secrets, issue 3472).
 ///
-/// Covers: story:3-31, operation:run.migrate, operation:run.checkpoint
+/// Covers: `story:3-31`, `operation:run.migrate`, `operation:run.checkpoint`
 #[test]
 fn migrate_and_stopped_run_checkpoint_round_trip_through_fake_gcs() {
     let gcs = Container::start("fake_gcs", 4443, &[], &["-scheme", "http", "-port", "4443"]);

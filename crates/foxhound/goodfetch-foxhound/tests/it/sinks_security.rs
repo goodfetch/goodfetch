@@ -11,10 +11,6 @@
 //! - Sink-credential, webhook-signing-secret and Hook-header Secret canaries
 //!   appear nowhere in Datasets, Exports, Sink deliveries or Notifications.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "integration tests run a local loopback HTTP webhook receiver, write Operator policy files and walk their own test folder"
 )]
@@ -330,7 +326,7 @@ fn ssrf_webhook_case(proving_ground: &ProvingGround, case: &SsrfCase, refusing: 
 /// control (loopback webhook with the switch off) reaches the target
 /// (ADRs 0017 and 0067).
 ///
-/// Covers: story:4-113, story:4-121, error:egress_refused, setting:egress.no_private_endpoints
+/// Covers: `story:4-113`, `story:4-121`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 #[test]
 fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_for_sink_webhooks() {
     let env = TestEnv::new();
@@ -603,7 +599,7 @@ fn assert_blocked_under_no_private_endpoints(page1: &str, v1_secret: &str, crawl
 /// 2. Under an Operator policy setting `egress.no_private_endpoints = true`,
 ///    the same private Sink webhook is refused with zero connections recorded.
 ///
-/// Covers: story:4-113, story:4-116, setting:egress.no_private_endpoints
+/// Covers: `story:4-113`, `story:4-116`, `setting:egress.no_private_endpoints`
 #[test]
 fn sink_webhook_e2e_local_allowed_no_private_endpoints_refused_and_resumed_run_increments_epoch() {
     let env = TestEnv::new();
@@ -694,7 +690,7 @@ fn crawl_start_with_sink(run_id: &str, sink: &Value) -> Value {
 /// `webhook.signing_secret`) is refused with `setting_invalid` and never
 /// echoed in the error or stderr (ADR 0015).
 ///
-/// Covers: story:4-113, setting:sinks
+/// Covers: `story:4-113`, `setting:sinks`
 #[test]
 fn raw_sink_credential_refused_with_setting_invalid_without_echoing_value() {
     let env = TestEnv::new();
@@ -973,7 +969,7 @@ fn assert_no_canary_leaks(
 /// Datasets, Exports, Sink deliveries and Notifications (plus replies, stderr
 /// and every file in the test folder) and found nowhere (ADR 0067).
 ///
-/// Covers: story:4-122
+/// Covers: `story:4-122`
 #[test]
 fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports_deliveries_and_notifications()
  {
@@ -1074,7 +1070,7 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
 /// signing key signs deliveries using the Sink name as the endpoint ID, and
 /// verifies under the matching Ed25519 verifying key (ADRs 0008 and 0017).
 ///
-/// Covers: story:4-116
+/// Covers: `story:4-116`
 #[test]
 fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
     let env = TestEnv::new();
@@ -1145,7 +1141,7 @@ fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
 /// refused under `egress.no_private_endpoints = true` before connecting
 /// (ADR 0017).
 ///
-/// Covers: story:4-113, setting:egress.no_private_endpoints
+/// Covers: `story:4-113`, `setting:egress.no_private_endpoints`
 #[test]
 fn non_webhook_sink_hostnames_resolving_to_private_addresses_are_refused() {
     let env = TestEnv::new();

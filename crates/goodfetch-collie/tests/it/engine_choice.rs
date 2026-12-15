@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the tests read the Daemon's log files in their own Goodfetch home"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{
     DISPATCH_TARGET, RuntimeFile, SnapshotValues, TestEnv, cli, redact, snapshot_settings,
@@ -83,7 +79,7 @@ pub(crate) fn daemon_dispatched(env: &TestEnv, method: &str) -> bool {
 /// on after the command ended; the same command under `--attached` runs in
 /// the executable's own process and starts none.
 ///
-/// Covers: story:11-199, command:run.start
+/// Covers: `story:11-199`, `command:run.start`
 #[test]
 fn an_opener_starts_the_daemon_its_run_outlives_the_command_on_and_attached_starts_none() {
     let env = TestEnv::new();
@@ -117,7 +113,7 @@ fn an_opener_starts_the_daemon_its_run_outlives_the_command_on_and_attached_star
 /// A command with no value outliving it runs on an Attached engine when no
 /// Daemon runs, and on the Daemon once one runs.
 ///
-/// Covers: story:11-199, command:engine.info
+/// Covers: `story:11-199`, `command:engine.info`
 #[test]
 fn a_command_with_no_lasting_value_runs_attached_unless_a_daemon_runs() {
     let env = TestEnv::new();
@@ -147,7 +143,7 @@ fn a_command_with_no_lasting_value_runs_attached_unless_a_daemon_runs() {
 /// an Attached engine, after a warning that names the refusal and its fix,
 /// as `engine: "auto"` does (ADR 0098).
 ///
-/// Covers: story:11-199, command:engine.info
+/// Covers: `story:11-199`, `command:engine.info`
 #[test]
 fn by_default_a_daemon_refusing_the_version_leaves_a_passing_command_to_an_attached_engine() {
     let env = TestEnv::new();
@@ -183,7 +179,7 @@ fn by_default_a_daemon_refusing_the_version_leaves_a_passing_command_to_an_attac
 /// `fix`, exit `11`, as under `--daemon`: an Attached engine would stop its
 /// Run with the command, after printing its Run ID (608-O6).
 ///
-/// Covers: story:11-199, command:run.start, error:protocol_version_unsupported
+/// Covers: `story:11-199`, `command:run.start`, `error:protocol_version_unsupported`
 #[test]
 fn by_default_a_daemon_refusing_the_version_ends_a_lasting_command_with_exit_11() {
     let env = TestEnv::new();
@@ -214,7 +210,7 @@ fn by_default_a_daemon_refusing_the_version_ends_a_lasting_command_with_exit_11(
 /// A runtime file whose Daemon died is replaced: a command whose value
 /// outlives it starts a new Daemon, where its Run goes on.
 ///
-/// Covers: story:11-213, command:run.start
+/// Covers: `story:11-213`, `command:run.start`
 #[test]
 fn a_dead_pid_in_the_runtime_file_is_replaced_by_the_daemon_a_command_starts() {
     let env = TestEnv::new();
@@ -245,7 +241,7 @@ fn a_dead_pid_in_the_runtime_file_is_replaced_by_the_daemon_a_command_starts() {
 /// A Connection to the Daemon that drops before the call is answered fails
 /// the command with `connection_lost`, an `UnavailableError`: exit `8`.
 ///
-/// Covers: story:11-213, command:run.start, error:connection_lost
+/// Covers: `story:11-213`, `command:run.start`, `error:connection_lost`
 #[test]
 fn a_connection_dropped_mid_command_is_reported_and_exits_8() {
     let env = TestEnv::new();
@@ -275,7 +271,7 @@ fn a_connection_dropped_mid_command_is_reported_and_exits_8() {
 /// No command takes the Daemon's token as a flag, so a token never sits in
 /// a process list: `--token` is a usage error, before any engine call.
 ///
-/// Covers: story:11-199, command:run.start
+/// Covers: `story:11-199`, `command:run.start`
 #[test]
 fn a_token_flag_is_a_usage_error() {
     let env = TestEnv::new();
@@ -299,7 +295,7 @@ fn a_token_flag_is_a_usage_error() {
 /// Daemon's settings, as every command under `--daemon` reaches it, and
 /// starts no Daemon of the major (608-6).
 ///
-/// Covers: story:11-199, command:config.explain
+/// Covers: `story:11-199`, `command:config.explain`
 #[cfg(unix)]
 #[test]
 fn config_explain_under_daemon_reaches_the_remote_daemon_goodfetch_url_names() {
@@ -338,7 +334,7 @@ fn config_explain_under_daemon_reaches_the_remote_daemon_goodfetch_url_names() {
 /// a command whose value outlives it runs there, and starts no Daemon of
 /// the major.
 ///
-/// Covers: story:11-199, command:run.start
+/// Covers: `story:11-199`, `command:run.start`
 #[cfg(unix)]
 #[test]
 fn goodfetch_url_and_goodfetch_token_reach_a_remote_daemon() {
@@ -371,7 +367,7 @@ fn goodfetch_url_and_goodfetch_token_reach_a_remote_daemon() {
 /// `daemon_unreachable`, exit `8`, its `fix` naming `GOODFETCH_TOKEN`, and
 /// the token's value is in no output, log or error (ADR 0083).
 ///
-/// Covers: story:11-199, command:engine.info, error:daemon_unreachable
+/// Covers: `story:11-199`, `command:engine.info`, `error:daemon_unreachable`
 #[cfg(unix)]
 #[test]
 fn goodfetch_tokens_value_appears_in_no_output_log_or_error() {

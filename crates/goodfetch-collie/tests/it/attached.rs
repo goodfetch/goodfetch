@@ -2,10 +2,6 @@
 //! and then closed, `engine.info`, `$/cancel` and every failure's shape,
 //! read through `StrictStdout` with the engine's `log.level` at `trace`,
 //! so a log line on stdout fails the test (ADRs 0024, 0066 and 0095).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_client::{Attached, Hello, hello, newer_minor};
@@ -18,7 +14,7 @@ fn request(id: i64, method: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })
 }
 
-/// Covers: story:3-1, story:3-3, command:attached-engine
+/// Covers: `story:3-1`, `story:3-3`, `command:attached-engine`
 #[test]
 fn an_attached_engine_answers_hello_over_stdio_and_stops_at_the_end_of_its_input() {
     let env = TestEnv::new();
@@ -62,7 +58,7 @@ fn an_attached_engine_answers_hello_over_stdio_and_stops_at_the_end_of_its_input
     assert_eq!(engine.finish(), (vec![], true));
 }
 
-/// Covers: story:3-132, error:protocol_version_unsupported
+/// Covers: `story:3-132`, `error:protocol_version_unsupported`
 #[test]
 fn a_hello_of_a_newer_minor_is_refused_before_any_other_message_and_stdout_closes() {
     let env = TestEnv::new();
@@ -83,7 +79,7 @@ fn a_hello_of_a_newer_minor_is_refused_before_any_other_message_and_stdout_close
     assert_eq!(engine.finish(), (vec![], true));
 }
 
-/// Covers: story:3-135, error:not_in_product
+/// Covers: `story:3-135`, `error:not_in_product`
 #[test]
 fn collies_engine_refuses_a_client_that_needs_foxhound_and_stdout_closes() {
     let env = TestEnv::new();
@@ -104,7 +100,7 @@ fn collies_engine_refuses_a_client_that_needs_foxhound_and_stdout_closes() {
     assert_eq!(engine.finish(), (vec![], true));
 }
 
-/// Covers: operation:engine.info
+/// Covers: `operation:engine.info`
 #[test]
 fn engine_info_answers_collie_and_its_versions() {
     let env = TestEnv::new();
@@ -127,7 +123,7 @@ fn engine_info_answers_collie_and_its_versions() {
     let _ = engine.finish();
 }
 
-/// Covers: story:3-136, error:not_in_product
+/// Covers: `story:3-136`, `error:not_in_product`
 #[test]
 fn an_operation_only_foxhound_carries_is_refused_naming_foxhound_and_its_install() {
     let env = TestEnv::new();
@@ -158,7 +154,7 @@ fn an_operation_only_foxhound_carries_is_refused_naming_foxhound_and_its_install
     let _ = engine.finish();
 }
 
-/// Covers: story:3-6
+/// Covers: `story:3-6`
 #[test]
 fn cancel_of_a_finished_call_leaves_the_connection_answering() {
     let env = TestEnv::new();
@@ -189,7 +185,7 @@ const REUSES: usize = 5_000;
 /// Client that sends each call under the id of the one it just got the
 /// answer of, as the SDKs' and the tests' Clients do, gets every call
 /// answered, never refused as still in flight.
-/// Covers: story:3-1
+/// Covers: `story:3-1`
 #[test]
 fn an_id_is_free_again_once_its_call_was_answered() {
     let env = TestEnv::new();
@@ -208,7 +204,7 @@ fn an_id_is_free_again_once_its_call_was_answered() {
     assert_eq!(engine.finish(), (vec![], true));
 }
 
-/// Covers: story:3-7
+/// Covers: `story:3-7`
 #[test]
 fn a_failure_carries_its_error_code_and_retryable_flag_under_its_json_rpc_class() {
     let env = TestEnv::new();

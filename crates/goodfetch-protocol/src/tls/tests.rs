@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -66,7 +61,7 @@ fn a_failure_the_wire_does_not_name_travels_as_its_text_and_reads_back() {
 /// Every `tls.` setting maps a domain to a value, so an exception is always
 /// one domain's; no switch's key names turning checks off; and no
 /// deployment variable is about certificates or TLS at all.
-/// Covers: story:4-31, setting:tls.trusted_cas, setting:tls.accept_invalid_certs
+/// Covers: `story:4-31`, `setting:tls.trusted_cas`, `setting:tls.accept_invalid_certs`
 #[test]
 fn no_setting_or_deployment_variable_switches_certificate_verification_off() {
     let settings: Vec<_> = MODULES
@@ -110,7 +105,7 @@ const RAW_KEY: &str = "-----BEGIN PRIVATE KEY-----\nc4n4ryk3yAgEAMBMGByqGSM49AgE
 
 /// Story 4-34: a domain's client certificate is a certificate file and the
 /// Secret reference of its key, and nothing else.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn a_client_certificate_is_a_file_and_the_secret_reference_of_its_key() {
     let entry = json!({ "certificate": "client.pem", "key": "env:CLIENT_KEY" });
@@ -135,7 +130,7 @@ fn a_client_certificate_is_a_file_and_the_secret_reference_of_its_key() {
 /// Story 4-34: a key given as a raw value, or an entry that is not a
 /// certificate file and a Secret reference, is refused, and the refusal,
 /// which a `setting_invalid` message carries, never repeats the value.
-/// Covers: story:4-34, setting:tls.client_certificates, error:setting_invalid
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `error:setting_invalid`
 #[rstest]
 #[case::a_raw_key(json!({ "certificate": "client.pem", "key": RAW_KEY }), "`key`")]
 #[case::a_key_that_is_no_text(json!({ "certificate": "client.pem", "key": [RAW_KEY] }), "`key`")]

@@ -7,10 +7,6 @@
 //! and a start under the ID of a Run whose Label's Payload schema changed
 //! is refused with `payload_schema_changed` when a pending Payload fails
 //! the new schema.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
@@ -68,7 +64,7 @@ fn answer(reply: &Value) -> Value {
     })
 }
 
-/// Covers: story:6-223, error:payload_invalid, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-223`, `error:payload_invalid`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[test]
 fn a_payload_reaches_its_handler_as_given_apart_from_its_identity_and_one_that_does_not_fit_its_label_is_refused()
  {
@@ -154,7 +150,7 @@ fn holding(handled: &mut Vec<Value>) -> impl FnMut(&Value) -> Option<Value> + '_
 /// attempt after `crawl.start` replies, so the later starts wait for its
 /// `crawl_request.handle` (ADR 0064).
 ///
-/// Covers: story:6-223, error:payload_schema_changed, operation:crawl.start
+/// Covers: `story:6-223`, `error:payload_schema_changed`, `operation:crawl.start`
 #[test]
 fn a_start_under_its_run_id_after_a_payload_schema_changed_is_refused_when_a_pending_payload_fails_it()
  {
@@ -240,7 +236,7 @@ fn too_long(size: u64, max_size: u64) -> Value {
     })
 }
 
-/// Covers: story:6-223, error:payload_invalid, setting:crawl.payload.max_size, operation:crawl_request.enqueue, operation:run.add_seed
+/// Covers: `story:6-223`, `error:payload_invalid`, `setting:crawl.payload.max_size`, `operation:crawl_request.enqueue`, `operation:run.add_seed`
 #[test]
 fn a_payload_longer_than_crawl_payload_max_size_is_refused_at_enqueue_naming_the_setting() {
     let env = TestEnv::new();
@@ -286,7 +282,7 @@ fn a_payload_longer_than_crawl_payload_max_size_is_refused_at_enqueue_naming_the
     );
 }
 
-/// Covers: story:6-223, error:payload_invalid, setting:crawl.payload.max_size, operation:crawl.start
+/// Covers: `story:6-223`, `error:payload_invalid`, `setting:crawl.payload.max_size`, `operation:crawl.start`
 #[test]
 fn a_seed_past_the_default_64_kib_is_refused_before_its_run_begins() {
     let env = TestEnv::new();

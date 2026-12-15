@@ -699,10 +699,532 @@ fn smoke_test_shell_installer(product: &str, target: &str) {
     let _ = server.join();
 }
 
+/// Strips a PowerShell `# ...` comment outside single- or double-quoted strings.
+fn strip_ps1_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (byte_idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '`' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '#' => return &line[..byte_idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+/// Replaces single- and double-quoted PowerShell string literals with spaces so
+/// keyword/operator checks never match text inside string literals.
+fn mask_ps1_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            out.push(' ');
+            continue;
+        }
+        if in_double {
+            match ch {
+                '`' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            out.push(' ');
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            out.push(' ');
+        } else {
+            match ch {
+                '\'' => {
+                    in_single = true;
+                    out.push(' ');
+                }
+                '"' => {
+                    in_double = true;
+                    out.push(' ');
+                }
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+/// Whether `code` (already comment-stripped and trimmed) is a pure PowerShell
+/// variable assignment whose RHS cannot invoke an external command and clobber
+/// `$LASTEXITCODE`.
+fn is_pure_ps1_assignment(code: &str) -> bool {
+    let Some((lhs, rhs)) = code.split_once('=') else {
+        return false;
+    };
+    if rhs.starts_with('=') {
+        return false;
+    }
+    let lhs = lhs.trim();
+    let Some(var_name) = lhs.strip_prefix('$') else {
+        return false;
+    };
+    if var_name.is_empty()
+        || !var_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return false;
+    }
+    let masked_rhs = mask_ps1_strings(rhs);
+    if masked_rhs.contains('&')
+        || masked_rhs.contains('|')
+        || masked_rhs.contains(';')
+        || masked_rhs.contains("$(")
+    {
+        return false;
+    }
+    let first_token = masked_rhs
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !matches!(
+        first_token.as_str(),
+        "tar" | "curl" | "curl.exe" | "pixz" | "xz" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
+    )
+}
+
+/// Extracts `(condition, body)` from a PowerShell `if (...) { ... }` guard
+/// starting at `guard_idx`, stopping at the guard's matching closing `}`.
+fn extract_ps1_if_guard(code_lines: &[&str], guard_idx: usize) -> Result<(String, String), String> {
+    let guard_line = code_lines[guard_idx];
+    let after_if = guard_line
+        .strip_prefix("if")
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+        .ok_or_else(|| format!("expected `if (...)` guard, got {guard_line:?}"))?
+        .trim_start();
+    if !after_if.starts_with('(') {
+        return Err(format!("expected `(` after `if` in guard {guard_line:?}"));
+    }
+
+    let masked_first = mask_ps1_strings(after_if);
+    let mut paren_depth = 0usize;
+    let mut cond_end = None;
+    for (idx, ch) in masked_first.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    cond_end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(cond_end) = cond_end else {
+        return Err(format!(
+            "unclosed `(` in `$LASTEXITCODE` guard {guard_line:?}"
+        ));
+    };
+    let condition = after_if[1..cond_end].trim().to_owned();
+
+    // Scan strictly from after `)` for the opening `{` and its matching `}`.
+    let mut rest = &after_if[cond_end + 1..];
+    let mut line_idx = guard_idx;
+    let mut brace_depth = 0usize;
+    let mut body = String::new();
+    loop {
+        let masked = mask_ps1_strings(rest);
+        for (raw_ch, masked_ch) in rest.chars().zip(masked.chars()) {
+            if brace_depth == 0 {
+                if masked_ch.is_ascii_whitespace() {
+                    continue;
+                }
+                if masked_ch == '{' {
+                    brace_depth = 1;
+                    continue;
+                }
+                return Err(format!(
+                    "expected `{{` opening `$LASTEXITCODE` guard body after `if (...)`, got {rest:?}"
+                ));
+            }
+            match masked_ch {
+                '{' => {
+                    brace_depth += 1;
+                    body.push(raw_ch);
+                }
+                '}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        return Ok((condition, body));
+                    }
+                    body.push(raw_ch);
+                }
+                _ => body.push(raw_ch),
+            }
+        }
+        if brace_depth > 0 {
+            body.push('\n');
+        }
+        line_idx += 1;
+        let Some(next) = code_lines.get(line_idx) else {
+            return Err(format!(
+                "unclosed `{{ ... }}` block for `$LASTEXITCODE` guard on line {}",
+                guard_idx + 1
+            ));
+        };
+        rest = next;
+    }
+}
+
+/// Whether `body` (already comment-stripped) contains an executable `throw`
+/// statement outside string literals.
+fn ps1_body_throws(body: &str) -> bool {
+    let masked = mask_ps1_strings(body);
+    masked.split(['\n', ';']).any(|stmt| {
+        let trimmed = stmt.trim();
+        trimmed == "throw"
+            || trimmed
+                .strip_prefix("throw")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+    })
+}
+
+/// Verifies that every external command invocation in a PowerShell installer
+/// (`curl.exe`, `pixz`, `xz`, `tar`) is immediately followed by an explicit
+/// `$LASTEXITCODE` guard with the right exit-code polarity, and that fatal
+/// downloads and fallback extraction throw inside that guard's own `{ ... }`
+/// block on non-zero exit.
+fn verify_ps1_checks_every_external_command_exit(ps1: &str) -> Result<usize, String> {
+    let code_lines: Vec<&str> = ps1
+        .lines()
+        .map(|line| strip_ps1_comment(line).trim())
+        .collect();
+    let mut checked_invocations = 0usize;
+
+    for (idx, line) in code_lines.iter().enumerate() {
+        let is_curl = line.starts_with("& $CurlCmd.Source ");
+        let is_fallback_tar = line.starts_with("tar -xJf ");
+        let is_external = is_curl
+            || is_fallback_tar
+            || line.starts_with("& $PixzCmd.Source ")
+            || line.starts_with("& $XzCmd.Source ")
+            || line.starts_with("tar -xf ");
+        if !is_external {
+            continue;
+        }
+        checked_invocations += 1;
+
+        let mut guard_idx = None;
+        for (offset, next) in code_lines.iter().enumerate().skip(idx + 1) {
+            if next.is_empty() || is_pure_ps1_assignment(next) {
+                continue;
+            }
+            guard_idx = Some(offset);
+            break;
+        }
+        let Some(guard_idx) = guard_idx else {
+            return Err(format!(
+                "line {}: external command {line:?} has no following `$LASTEXITCODE` guard",
+                idx + 1
+            ));
+        };
+        let guard = code_lines[guard_idx];
+        let (condition, body) = extract_ps1_if_guard(&code_lines, guard_idx).map_err(|err| {
+            format!(
+                "line {}: external command {line:?} is followed by {guard:?} ({err})",
+                idx + 1
+            )
+        })?;
+        let norm_cond = condition.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !norm_cond.contains("$LASTEXITCODE") {
+            return Err(format!(
+                "line {}: external command {line:?} guard {guard:?} does not check `$LASTEXITCODE`",
+                idx + 1
+            ));
+        }
+
+        if is_curl || is_fallback_tar {
+            if !norm_cond.contains("$LASTEXITCODE -ne 0")
+                || norm_cond.contains("$LASTEXITCODE -eq 0")
+            {
+                return Err(format!(
+                    "line {}: fatal external command {line:?} must guard on `$LASTEXITCODE -ne 0`, got {guard:?}",
+                    idx + 1
+                ));
+            }
+            if !ps1_body_throws(&body) {
+                return Err(format!(
+                    "line {}: fatal external command {line:?} must throw inside its `$LASTEXITCODE` guard block",
+                    idx + 1
+                ));
+            }
+        } else if !norm_cond.contains("$LASTEXITCODE -eq 0")
+            || norm_cond.contains("$LASTEXITCODE -ne 0")
+        {
+            return Err(format!(
+                "line {}: non-fatal external command {line:?} must guard on `$LASTEXITCODE -eq 0`, got {guard:?}",
+                idx + 1
+            ));
+        }
+    }
+    if checked_invocations == 0 {
+        return Err("installer contains no external command invocations".to_owned());
+    }
+    Ok(checked_invocations)
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn find_in_path(orig_path: &str, tool: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::env::split_paths(orig_path).find_map(|dir| {
+        let candidate = dir.join(tool);
+        let meta = std::fs::metadata(&candidate).ok()?;
+        (meta.is_file() && (meta.permissions().mode() & 0o111 != 0)).then_some(candidate)
+    })
+}
+
+#[cfg(unix)]
+fn symlink_posix_installer_tools(dir: &Path, orig_path: &str) {
+    for tool in [
+        "sh", "env", "uname", "mktemp", "rm", "curl", "awk", "mkdir", "install",
+    ] {
+        let src = find_in_path(orig_path, tool)
+            .unwrap_or_else(|| panic!("expected host utility {tool:?} on PATH={orig_path}"));
+        std::os::unix::fs::symlink(src, dir.join(tool)).unwrap();
+    }
+    let mut linked_hasher = false;
+    for hasher in ["sha256sum", "shasum"] {
+        if let Some(src) = find_in_path(orig_path, hasher) {
+            std::os::unix::fs::symlink(src, dir.join(hasher)).unwrap();
+            linked_hasher = true;
+        }
+    }
+    assert!(
+        linked_hasher,
+        "expected sha256sum or shasum on PATH={orig_path}"
+    );
+}
+
+#[cfg(unix)]
+fn run_shell_installer_with_path(
+    product: &str,
+    base_url: &str,
+    install_dir: &Path,
+    path_env: &str,
+) -> std::process::Output {
+    std::process::Command::new("sh")
+        .arg(root().join(format!("install/{product}.sh")))
+        .env("GOODFETCH_RELEASE_BASE", base_url)
+        .env("GOODFETCH_INSTALL_DIR", install_dir)
+        .env("PATH", path_env)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+struct InstallerFailureCase<'a> {
+    name: &'a str,
+    stubs: &'a [(&'a str, &'a str)],
+    orig_path_suffix: Option<&'a str>,
+    expected_stderr: &'a str,
+}
+
+#[cfg(unix)]
+fn assert_installer_fails_with_stubs(
+    stage: &Path,
+    product: &str,
+    base_url: &str,
+    case: &InstallerFailureCase<'_>,
+) {
+    let stub_dir = stage.join(format!("stubs-{}", case.name));
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    for (exe, script) in case.stubs {
+        write_executable(&stub_dir.join(exe), script);
+    }
+    let path_env = match case.orig_path_suffix {
+        Some(orig) => format!("{}:{orig}", stub_dir.display()),
+        None => stub_dir.display().to_string(),
+    };
+    let install_dir = stage.join(format!("installed-{}", case.name));
+    let out = run_shell_installer_with_path(product, base_url, &install_dir, &path_env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "install/{product}.sh must fail on {}; stderr={stderr}",
+        case.name
+    );
+    assert!(
+        stderr.contains(case.expected_stderr),
+        "install/{product}.sh on {} must report {:?} on stderr, got: {stderr}",
+        case.name,
+        case.expected_stderr
+    );
+    assert!(
+        !install_dir.join(format!("goodfetch-{product}")).exists(),
+        "install/{product}.sh must not install binary on {}",
+        case.name
+    );
+}
+
+#[cfg(unix)]
+fn verify_shell_installer_rejects_failures(product: &str, target: &str) {
+    use std::sync::atomic::Ordering;
+
+    let stage = tempfile::tempdir().unwrap();
+    let bin_name = format!("goodfetch-{product}");
+    let archive_name = format!("{bin_name}-{target}.tar.xz");
+    let (archive_bytes, sums_bytes) =
+        build_installer_archive(stage.path(), &bin_name, &archive_name);
+    let (addr, stop, server) =
+        start_installer_http_server(format!("/{archive_name}"), archive_bytes, sums_bytes);
+    let base_url = format!("http://{addr}");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let real_curl = find_in_path(&orig_path, "curl")
+        .expect("curl must be on PATH")
+        .display()
+        .to_string();
+
+    // 1. Archive download exits non-zero even after SHA256SUMS succeeds.
+    let fail_archive_curl = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *\"{archive_name}\") echo 'simulated curl archive failure' >&2; exit 22 ;; esac; done\nexec \"{real_curl}\" \"$@\"\n"
+    );
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        product,
+        &base_url,
+        &InstallerFailureCase {
+            name: "archive-download-fail",
+            stubs: &[("curl", &fail_archive_curl)],
+            orig_path_suffix: Some(&orig_path),
+            expected_stderr: "simulated curl archive failure",
+        },
+    );
+
+    // 2. SHA256SUMS download exits non-zero.
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        product,
+        &base_url,
+        &InstallerFailureCase {
+            name: "sums-download-fail",
+            stubs: &[(
+                "curl",
+                "#!/bin/sh\necho 'simulated curl sums failure' >&2\nexit 22\n",
+            )],
+            orig_path_suffix: Some(&orig_path),
+            expected_stderr: "simulated curl sums failure",
+        },
+    );
+
+    // 3. Fallback `tar -xJf` extraction fails when `pixz` is absent from PATH
+    //    and `xz -T0 --version` exits non-zero.
+    let fallback_stub_dir = stage.path().join("stubs-extract-fallback-fail");
+    std::fs::create_dir_all(&fallback_stub_dir).unwrap();
+    symlink_posix_installer_tools(&fallback_stub_dir, &orig_path);
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        product,
+        &base_url,
+        &InstallerFailureCase {
+            name: "extract-fallback-fail",
+            stubs: &[
+                (
+                    "xz",
+                    "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-T0\" ] && exit 1; done\nexit 1\n",
+                ),
+                (
+                    "tar",
+                    "#!/bin/sh\nfound_xjf=0\nfor a in \"$@\"; do [ \"$a\" = \"-xJf\" ] && found_xjf=1; done\nif [ \"$found_xjf\" -ne 1 ]; then echo \"unexpected tar invocation without -xJf: $*\" >&2; exit 99; fi\necho 'simulated tar -xJf failure' >&2\nexit 2\n",
+                ),
+            ],
+            orig_path_suffix: None,
+            expected_stderr: "simulated tar -xJf failure",
+        },
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // 4. Checksum mismatch (corrupted archive bytes against valid SHA256SUMS).
+    let (bad_addr, bad_stop, bad_server) = start_installer_http_server(
+        format!("/{archive_name}"),
+        b"corrupted-archive-bytes".to_vec(),
+        format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  {archive_name}\n"
+        )
+        .into_bytes(),
+    );
+    let install_checksum_fail = stage.path().join("installed-checksum-fail");
+    let out = run_shell_installer_with_path(
+        product,
+        &format!("http://{bad_addr}"),
+        &install_checksum_fail,
+        &orig_path,
+    );
+    assert!(
+        !out.status.success(),
+        "install/{product}.sh must fail on SHA-256 mismatch"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"),
+        "expected checksum mismatch on stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!install_checksum_fail.join(&bin_name).exists());
+
+    bad_stop.store(true, Ordering::Relaxed);
+    let _ = bad_server.join();
+}
+
+#[cfg(unix)]
+fn host_linux_musl_target() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        "aarch64" => "aarch64-unknown-linux-musl",
+        other => panic!("unexpected test arch {other}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompression_fallback() {
-    for product in ["collie", "foxhound"] {
+    let products = ["collie", "foxhound"];
+    for product in products {
         let ps1 = std::fs::read_to_string(root().join(format!("install/{product}.ps1"))).unwrap();
         assert!(
             ps1.contains("--connect-timeout") && ps1.contains("--max-time") && ps1.contains("300"),
@@ -720,10 +1242,12 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
             ps1.contains("-T0 --version"),
             "install/{product}.ps1 must probe `xz -T0 --version` before parallel xz extraction"
         );
-        let exit_checks = ps1.matches("$LASTEXITCODE").count();
-        assert!(
-            exit_checks >= 8,
-            "install/{product}.ps1 must check $LASTEXITCODE after curl, pixz, xz, and tar calls (found {exit_checks})"
+        let guarded = verify_ps1_checks_every_external_command_exit(&ps1).unwrap_or_else(|err| {
+            panic!("install/{product}.ps1 failed per-command $LASTEXITCODE check: {err}")
+        });
+        assert_eq!(
+            guarded, 8,
+            "install/{product}.ps1 must guard all 8 external command invocations"
         );
         assert!(
             ps1.contains("if (-not $Extracted)") && ps1.contains("Failed to extract $Archive"),
@@ -731,12 +1255,97 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
         );
     }
 
-    let target = match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        other => panic!("unexpected test arch {other}"),
-    };
-    for product in ["collie", "foxhound"] {
+    let target = host_linux_musl_target();
+    for product in products {
         smoke_test_shell_installer(product, target);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_installers_exit_nonzero_on_download_checksum_and_extract_failures() {
+    let target = host_linux_musl_target();
+    let products = ["collie", "foxhound"];
+    for product in products {
+        verify_shell_installer_rejects_failures(product, target);
+    }
+}
+
+#[test]
+fn powershell_installer_exit_check_catches_removed_archive_download_guard() {
+    let products = ["collie", "foxhound"];
+    for product in products {
+        let ps1 = std::fs::read_to_string(root().join(format!("install/{product}.ps1"))).unwrap();
+        let archive_guard = "        if ($LASTEXITCODE -ne 0) { throw \"Failed to download $Archive (exit $LASTEXITCODE)\" }\n";
+        assert!(
+            ps1.contains(archive_guard),
+            "install/{product}.ps1 must contain the archive download guard"
+        );
+        let broken = ps1.replacen(archive_guard, "", 1);
+        let err = verify_ps1_checks_every_external_command_exit(&broken)
+            .expect_err("removing archive download $LASTEXITCODE guard must fail verification");
+        assert!(err.contains("$CurlCmd.Source"), "{err}");
+    }
+}
+
+#[test]
+fn powershell_installer_exit_check_catches_swallowed_inverted_commented_and_clobbered_guards() {
+    let ps1 = std::fs::read_to_string(root().join("install/collie.ps1")).unwrap();
+
+    // 1. Swallowing SHA256SUMS failure must not bleed into the next curl's `throw`.
+    let sums_guard =
+        "if ($LASTEXITCODE -ne 0) { throw \"Failed to download SHA256SUMS (exit $LASTEXITCODE)\" }";
+    let swallowed = ps1.replacen(
+        sums_guard,
+        "if ($LASTEXITCODE -ne 0) { Write-Warning \"ignored\" }",
+        1,
+    );
+    assert_ne!(swallowed, ps1);
+    let err = verify_ps1_checks_every_external_command_exit(&swallowed)
+        .expect_err("swallowing SHA256SUMS download failure must fail verification");
+    assert!(err.contains("must throw"), "{err}");
+
+    // 2. Inverting fatal guard polarity (`-ne 0` -> `-eq 0`) must fail.
+    let inverted_fatal = ps1.replacen(
+        sums_guard,
+        "if ($LASTEXITCODE -eq 0) { throw \"Failed to download SHA256SUMS (exit $LASTEXITCODE)\" }",
+        1,
+    );
+    let err = verify_ps1_checks_every_external_command_exit(&inverted_fatal)
+        .expect_err("inverted fatal guard polarity must fail verification");
+    assert!(err.contains("$LASTEXITCODE -ne 0"), "{err}");
+
+    // 3. Inverting non-fatal guard polarity (`-eq 0` -> `-ne 0`) must fail.
+    let tar_guard = "if ($LASTEXITCODE -eq 0) {\n                $Extracted = $true";
+    let inverted_nonfatal = ps1.replacen(
+        tar_guard,
+        "if ($LASTEXITCODE -ne 0) {\n                $Extracted = $true",
+        1,
+    );
+    assert_ne!(inverted_nonfatal, ps1);
+    let err = verify_ps1_checks_every_external_command_exit(&inverted_nonfatal)
+        .expect_err("inverted non-fatal guard polarity must fail verification");
+    assert!(err.contains("$LASTEXITCODE -eq 0"), "{err}");
+
+    // 4. Commenting out `throw` inside the guard block must fail.
+    let commented_throw = ps1.replacen(
+        "throw \"Failed to extract $Archive (exit $LASTEXITCODE)\"",
+        "# throw \"Failed to extract $Archive (exit $LASTEXITCODE)\"",
+        1,
+    );
+    assert_ne!(commented_throw, ps1);
+    let err = verify_ps1_checks_every_external_command_exit(&commented_throw)
+        .expect_err("commented-out throw must fail verification");
+    assert!(err.contains("must throw"), "{err}");
+
+    // 5. An assignment running an external command before the guard clobbers `$LASTEXITCODE`.
+    let clobbered = ps1.replacen(
+        "$TarPath = Join-Path $Scratch \"$BinName-$Target.tar\"",
+        "$Ignored = & $XzCmd.Source --version",
+        1,
+    );
+    assert_ne!(clobbered, ps1);
+    let err = verify_ps1_checks_every_external_command_exit(&clobbered)
+        .expect_err("external-command assignment before guard must fail verification");
+    assert!(err.contains("$XzCmd.Source"), "{err}");
 }

@@ -17,10 +17,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 
@@ -105,7 +101,7 @@ fn listed_both_ways(env: &TestEnv) -> (Value, Value) {
 
 /// Stories 4-35 and 4-43: the caller's pins, with the SHA-256 of the key
 /// each one holds, and none of the other person's on the same store.
-/// Covers: story:4-35, story:4-43, command:certs.list, operation:certs.list
+/// Covers: `story:4-35`, `story:4-43`, `command:certs.list`, `operation:certs.list`
 #[test]
 fn certs_list_shows_the_callers_pins_and_nothing_of_another_persons() {
     let env = TestEnv::new();
@@ -128,7 +124,7 @@ fn certs_list_shows_the_callers_pins_and_nothing_of_another_persons() {
     );
 }
 
-/// Covers: format:known-certificates, error:format_version_unsupported
+/// Covers: `format:known-certificates`, `error:format_version_unsupported`
 #[test]
 fn certs_list_refuses_a_store_of_a_newer_major() {
     let env = TestEnv::new();
@@ -245,9 +241,9 @@ fn answers_from(env: &TestEnv, surface: Surface, calls: &[(&str, Value)]) -> Vec
 /// both keys; a yes pins the changed key in place of the old one, records
 /// the accepted change in the Audit log, which verifies, and no change
 /// waits any more; a no changes nothing, calling nothing.
-/// Covers: story:4-36, story:11-209, command:certs.accept
+/// Covers: `story:4-36`, `story:11-209`, `command:certs.accept`
 #[rstest::rstest]
-/// Covers: operation:certs.accept
+/// Covers: `operation:certs.accept`
 #[case::answered_yes("y", Some((json!(CHANGED), Value::Null)), 1)]
 #[case::answered_no("n", Some((json!(PINNED), json!(CHANGED))), 0)]
 fn certs_accept_asks_the_person_at_the_terminal(
@@ -298,15 +294,15 @@ fn certs_accept_asks_the_person_at_the_terminal(
 /// the Daemon of the major, which they start, under `--daemon`; either
 /// answers the person's yes the same (ticket #1183).
 ///
-/// Covers: story:4-36, story:4-37, story:11-199
+/// Covers: `story:4-36`, `story:4-37`, `story:11-199`
 #[rstest::rstest]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept_attached("accept", On::Attached, Some((json!(CHANGED), Value::Null)))]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept_daemon("accept", On::Daemon, Some((json!(CHANGED), Value::Null)))]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget_attached("forget", On::Attached, None)]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget_daemon("forget", On::Daemon, None)]
 fn certs_accept_and_forget_run_on_the_engine_their_flags_choose(
     #[case] command: &str,
@@ -347,19 +343,19 @@ fn certs_accept_and_forget_run_on_the_engine_their_flags_choose(
 /// as they were. The CLI refuses them itself, so no reply carries the code:
 /// `a_person_only_certs_call_is_refused_to_every_surface_but_a_persons`
 /// reaches `error:person_required` over the protocol.
-/// Covers: story:4-36, story:4-37, story:11-210, exit:refused
+/// Covers: `story:4-36`, `story:4-37`, `story:11-210`, `exit:refused`
 #[rstest::rstest]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept_under_json("accept", true, Some("y\n"))]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept_from_a_pipe("accept", false, Some("y\n"))]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept_from_a_script("accept", false, None)]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget_under_json("forget", true, Some("y\n"))]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget_from_a_pipe("forget", false, Some("y\n"))]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget_from_a_script("forget", false, None)]
 fn certs_accept_and_forget_are_refused_where_no_person_answers(
     #[case] command: &str,
@@ -407,20 +403,20 @@ fn certs_accept_and_forget_are_refused_where_no_person_answers(
 /// person's, are answered (positive controls) with the writes a prompt's
 /// yes makes: the change accepted, then the pin removed, each recorded in
 /// the Audit log as the person's. The refused calls changed nothing.
-/// Covers: story:4-36, story:4-37, operation:certs.accept, operation:certs.forget
+/// Covers: `story:4-36`, `story:4-37`, `operation:certs.accept`, `operation:certs.forget`
 #[rstest::rstest]
-/// Covers: error:person_required
+/// Covers: `error:person_required`
 #[case::from_an_agent(Surface::Mcp, "person_required", Some((json!(PINNED), json!(CHANGED))), &[])]
-/// Covers: error:person_required
+/// Covers: `error:person_required`
 #[case::from_the_typescript_sdk(
     Surface::SdkTypescript,
     "person_required",
     Some((json!(PINNED), json!(CHANGED))),
     &[]
 )]
-/// Covers: error:person_required
+/// Covers: `error:person_required`
 #[case::from_the_python_sdk(Surface::SdkPython, "person_required", Some((json!(PINNED), json!(CHANGED))), &[])]
-/// Covers: error:person_required
+/// Covers: `error:person_required`
 #[case::from_a_rust_program(Surface::Rust, "person_required", Some((json!(PINNED), json!(CHANGED))), &[])]
 #[case::from_the_cli(Surface::Cli, "answered", None, ANSWERED)]
 #[case::from_the_kennel(Surface::Kennel, "answered", None, ANSWERED)]
@@ -474,7 +470,7 @@ const ANSWERED: &[(&str, &str)] = &[
 
 /// Story 4-36: a key other than the one that stopped the host is not
 /// accepted, even by a person; the pin stays.
-/// Covers: story:4-36, operation:certs.accept
+/// Covers: `story:4-36`, `operation:certs.accept`
 #[test]
 fn certs_accept_refuses_a_key_that_did_not_stop_the_host() {
     let env = TestEnv::new();
@@ -500,9 +496,9 @@ fn certs_accept_refuses_a_key_that_did_not_stop_the_host() {
 /// Story 4-37: `certs forget` asks the person at the terminal; a yes
 /// removes the caller's pin and its waiting change, and nothing of another
 /// person's; a no keeps it, calling nothing.
-/// Covers: story:4-37, story:11-209, command:certs.forget
+/// Covers: `story:4-37`, `story:11-209`, `command:certs.forget`
 #[rstest::rstest]
-/// Covers: operation:certs.forget
+/// Covers: `operation:certs.forget`
 #[case::answered_yes("y", None)]
 #[case::answered_no("n", Some((json!(PINNED), json!(CHANGED))))]
 fn certs_forget_asks_the_person_at_the_terminal(
@@ -543,11 +539,11 @@ fn certs_forget_asks_the_person_at_the_terminal(
 /// `certs forget` are refused before any engine call, so the refusal never
 /// depends on the store: of a host without a pin, too, it is
 /// `person_required` and exit 4, never the engine's answer about the pin.
-/// Covers: story:4-36, story:4-37, exit:refused
+/// Covers: `story:4-36`, `story:4-37`, `exit:refused`
 #[rstest::rstest]
-/// Covers: command:certs.accept
+/// Covers: `command:certs.accept`
 #[case::accept("accept")]
-/// Covers: command:certs.forget
+/// Covers: `command:certs.forget`
 #[case::forget("forget")]
 fn a_person_only_certs_command_from_a_pipe_is_refused_before_reading_the_store(
     #[case] command: &str,

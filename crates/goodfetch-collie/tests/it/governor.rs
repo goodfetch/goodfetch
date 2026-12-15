@@ -8,10 +8,6 @@
 //! user's systemd, which the Pre-merge suite's Linux host runs (TESTING.md,
 //! Storage, network and OS services).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads the user's session from its own process, and runs the user's service manager"
 )]
@@ -80,7 +76,7 @@ fn needs_user_scopes(env: &TestEnv) {
 /// from the engine's own cgroup; raised in place to 384 MiB, the next
 /// samples carry the new limit; the engine's own memory, as PSS, is in use.
 ///
-/// Covers: story:3-56, story:3-58, story:3-131, event:engine.system_info, operation:events.subscribe
+/// Covers: `story:3-56`, `story:3-58`, `story:3-131`, `event:engine.system_info`, `operation:events.subscribe`
 #[test]
 fn in_a_memory_limited_cgroup_the_allowance_is_its_limit_and_follows_a_change_in_place() {
     let env = TestEnv::new();

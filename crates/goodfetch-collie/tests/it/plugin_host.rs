@@ -7,10 +7,6 @@
     reason = "the tests lay out a Plugin's folders and start processes outside any async worker"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "a Plugin's `net.fetch` reaches stand-in endpoints on loopback sockets (ADR 0062)"
 )]
@@ -255,7 +251,7 @@ impl Connection {
 /// nothing the engine holds and no loader variable, works from its
 /// private temporary folder and holds no handle beyond stdio.
 ///
-/// Covers: story:7-30
+/// Covers: `story:7-30`
 #[tokio::test]
 async fn a_started_plugin_holds_its_declared_variables_alone() {
     let plugin = Plugin::new();
@@ -286,7 +282,7 @@ async fn a_started_plugin_holds_its_declared_variables_alone() {
 /// What the Plugin writes in its private temporary folder is gone once it
 /// stops.
 ///
-/// Covers: story:7-30
+/// Covers: `story:7-30`
 #[tokio::test]
 async fn a_stopped_plugins_temporary_folder_is_gone() {
     let plugin = Plugin::new();
@@ -313,7 +309,7 @@ async fn a_stopped_plugins_temporary_folder_is_gone() {
 /// A Plugin started without the plugin protocol's cookie, as a program
 /// run by hand, refuses to run and says nothing on the protocol's pipe.
 ///
-/// Covers: story:7-31
+/// Covers: `story:7-31`
 #[test]
 fn a_plugin_started_without_the_cookie_refuses_to_run() {
     let plugin = Plugin::new();
@@ -333,7 +329,7 @@ fn a_plugin_started_without_the_cookie_refuses_to_run() {
 /// as every end of a Run stops it: its process, its private temporary
 /// folder and the calls made after.
 ///
-/// Covers: story:7-28
+/// Covers: `story:7-28`
 #[tokio::test]
 async fn a_runs_instance_is_gone_once_its_run_ends() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -366,7 +362,7 @@ async fn a_runs_instance_is_gone_once_its_run_ends() {
 /// runs a process of its own, says `hello` for no Run, and is killed when
 /// its task ends while the Run's instance still answers.
 ///
-/// Covers: story:7-29
+/// Covers: `story:7-29`
 #[tokio::test]
 async fn a_tasks_instance_shares_no_process_with_a_run_and_ends_with_its_task() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -397,7 +393,7 @@ async fn a_tasks_instance_shares_no_process_with_a_run_and_ends_with_its_task() 
 /// manifest is stopped with `plugin_manifest_mismatch`, which the call made
 /// while it started fails with.
 ///
-/// Covers: story:7-31, error:plugin_manifest_mismatch
+/// Covers: `story:7-31`, `error:plugin_manifest_mismatch`
 #[tokio::test]
 async fn an_instance_whose_hello_differs_from_its_manifest_is_stopped() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -427,7 +423,7 @@ async fn an_instance_whose_hello_differs_from_its_manifest_is_stopped() {
 /// `warn` as malformed answers and change nothing: the instance still
 /// answers, and no transition is refused.
 ///
-/// Covers: story:7-28
+/// Covers: `story:7-28`
 #[tokio::test]
 async fn a_plugins_stray_answers_are_malformed_answers_not_events() {
     let (subscriber, log) = capturing(&[("goodfetch_engine::plugin_host", Level::WARN)]);
@@ -495,7 +491,7 @@ async fn answering_once(owner: &TaskOwner) -> String {
 /// id: a `net.fetch` it sends before any call, or naming an id it does not
 /// serve, is refused with `plugin_call_back_refused`, and reaches nothing.
 ///
-/// Covers: story:7-53, error:plugin_call_back_refused
+/// Covers: `story:7-53`, `error:plugin_call_back_refused`
 #[tokio::test]
 async fn a_call_back_outside_the_call_it_names_is_refused() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -541,7 +537,7 @@ async fn a_call_back_outside_the_call_it_names_is_refused() {
 /// response; to a loopback address that is none of them, checked as a
 /// page's, it is refused with `egress_refused` before any connection.
 ///
-/// Covers: story:7-53, story:7-57, story:7-58, error:egress_refused
+/// Covers: `story:7-53`, `story:7-57`, `story:7-58`, `error:egress_refused`
 #[tokio::test]
 async fn a_call_back_during_its_call_reaches_an_endpoint_and_no_other_loopback_address() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -592,7 +588,7 @@ impl UncertainReporter for RecordedUncertain {
 /// Plugin at its concurrency limit can still call back `net.fetch` without
 /// deadlocking.
 ///
-/// Covers: story:7-32
+/// Covers: `story:7-32`
 #[tokio::test]
 async fn calls_beyond_concurrency_wait_in_order_and_call_back_at_limit_over_collie() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -682,7 +678,7 @@ async fn calls_beyond_concurrency_wait_in_order_and_call_back_at_limit_over_coll
 /// once, releases its credit, and its late reply triggered by `$/cancel` is
 /// refused as `late_result`.
 ///
-/// Covers: story:7-33
+/// Covers: `story:7-33`
 #[tokio::test]
 async fn a_call_past_its_deadline_cancels_refuses_late_result_and_reports_uncertain_over_collie() {
     let (subscriber, log) = capturing(&[("goodfetch_engine::plugin_host", Level::WARN)]);
@@ -823,7 +819,7 @@ fn proxy_tcp_plugin() -> Plugin {
 /// per-instance credentials, is refused any other destination, and a second
 /// instance receives distinct credentials.
 ///
-/// Covers: story:7-55, story:7-61
+/// Covers: `story:7-55`, `story:7-61`
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confined_proxy_tcp_plugin_reaches_allowed_destination_through_shim_relay_with_distinct_credentials()
@@ -1002,7 +998,7 @@ fn plugin_with_limits(limits: &Value, script: &Value) -> Plugin {
 ///   `plugin_quarantined` in the Audit log, fail later calls with
 ///   `plugin_quarantined`, and send one Notification.
 ///
-/// Covers: story:7-34, story:7-35
+/// Covers: `story:7-34`, `story:7-35`
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn confined_crashing_plugin_retries_under_lease_and_quarantines_with_audit_and_notification()
@@ -1110,7 +1106,7 @@ async fn confined_crashing_plugin_retries_under_lease_and_quarantines_with_audit
 /// Real Linux confined Plugins exceeding `memory`, `cpu_time` and `open_files`
 /// are killed with non-retryable `plugin_limit_exceeded` under the crash rules.
 ///
-/// Covers: story:7-37, error:plugin_limit_exceeded
+/// Covers: `story:7-37`, `error:plugin_limit_exceeded`
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn confined_linux_plugin_resource_limits_kill_with_plugin_limit_exceeded() {
@@ -1243,7 +1239,7 @@ fn write_proc_footprint(proc_dir: &Path, pid: u32, pss_bytes: u64) {
 /// `plugin_limit_exceeded` on the governor's sample without any per-instance
 /// sampling task or timer (ADRs 0033 and 0040, issue 867).
 ///
-/// Covers: story:7-22, error:plugin_limit_exceeded
+/// Covers: `story:7-22`, `error:plugin_limit_exceeded`
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn governor_footprint_sampling_enforces_memory_limit_and_leaves_under_limit_untouched() {
@@ -1354,7 +1350,7 @@ async fn governor_footprint_sampling_enforces_memory_limit_and_leaves_under_limi
 /// returning non-retryable `executable_blocked_by_smart_app_control` naming
 /// the blocked file path (ADR 0039, issue 873).
 ///
-/// Covers: story:7-105, error:executable_blocked_by_smart_app_control
+/// Covers: `story:7-105`, `error:executable_blocked_by_smart_app_control`
 #[cfg(unix)]
 #[tokio::test]
 async fn smart_app_control_block_from_launcher_fails_with_named_file_and_is_not_retryable() {
@@ -1398,7 +1394,7 @@ async fn smart_app_control_block_from_launcher_fails_with_named_file_and_is_not_
 /// with non-retryable `plugin_limit_exceeded` naming that resource (ADR 0033,
 /// issue 873).
 ///
-/// Covers: story:7-105, error:plugin_limit_exceeded
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`
 #[cfg(unix)]
 #[tokio::test]
 async fn job_object_limit_exit_statuses_end_in_plugin_limit_exceeded() {

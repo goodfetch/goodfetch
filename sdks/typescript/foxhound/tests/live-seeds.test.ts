@@ -53,7 +53,6 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
       const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=1");
       const secondUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=2");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
         env,
         settings: fastSiteSettings(provingGround),
@@ -149,7 +148,6 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         await keepRun.close();
 
         // 4. Idle time under `crawl.keep_alive` counts toward `timeout.run`.
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const timeoutFoxhound = await Foxhound.connect({
           env,
           settings: {
@@ -208,7 +206,6 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
       const committedSingle = provingGroundUrl(provingGround, host, "/corpus/article?n=12");
       const committedStream = provingGroundUrl(provingGround, host, "/corpus/article?n=13");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
         env,
         settings: fastSiteSettings(provingGround),

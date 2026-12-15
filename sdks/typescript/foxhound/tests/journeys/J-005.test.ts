@@ -205,7 +205,6 @@ test(
         "Start a Crawl of the catalog on the Daemon, reading its Records as they arrive",
         async () => {
           const start = await taskStartUrl(provingGround, "catalog/1");
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           firstClient = await Foxhound.connect({ engine: "daemon", env: run.env });
           const started = await firstClient.startCrawl(
             { extraction: catalogExtraction() },
@@ -245,7 +244,6 @@ test(
       await run.step("Start the Daemon again and resume the Crawl by its Run ID", async () => {
         const start = await taskStartUrl(provingGround, "catalog/1");
         pid2 = await daemonStartPid((args) => run.command(args));
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         secondClient = await Foxhound.connect({ engine: "daemon", env: run.env });
         resumedRun = await secondClient.startCrawl(
           { extraction: catalogExtraction() },

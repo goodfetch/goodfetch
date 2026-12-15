@@ -19,10 +19,6 @@
     clippy::disallowed_types,
     reason = "tests bind local echo listeners for proxy_tcp confinement verification (ADR 0062)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -160,7 +156,7 @@ fn install_proxy_tcp_extractor(home: &Path, endpoint_url: &str) {
 /// Plugin confinement (`form: process`, `network_level: proxy_tcp`,
 /// `confinement: full`).
 ///
-/// Covers: story:7-107
+/// Covers: `story:7-107`
 #[test]
 fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
     if !require_user_namespaces("linked_engine_env_var_shim") {
@@ -278,7 +274,7 @@ fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
 /// starting a process Plugin with `artifact_unavailable_offline`, naming the
 /// `engine_executable` artifact and Collie's version.
 ///
-/// Covers: story:7-107, error:artifact_unavailable_offline
+/// Covers: `story:7-107`, `error:artifact_unavailable_offline`
 #[test]
 fn linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline() {
     if !require_user_namespaces(
@@ -464,7 +460,7 @@ fn build_proxy_tcp_launch() -> (tempfile::TempDir, PluginManifest, Launch) {
 /// allowed destinations connect with 200 and forbidden destinations are
 /// refused with 403.
 ///
-/// Covers: story:7-107
+/// Covers: `story:7-107`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downloaded_shim_confines_proxy_tcp_plugin_and_enforces_destinations() {
     if !require_user_namespaces(

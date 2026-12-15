@@ -49,7 +49,6 @@ describe(
         const edgeHost = "fetch-edge.test";
 
         // 1. Default one-request-per-domain politeness + concurrency details.
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({
           env,
           settings: resolveSettings(provingGround),
@@ -178,7 +177,6 @@ describe(
       async ({ env, provingGround }) => {
         const sitemapHost = "sitemap-seed.test";
 
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({
           env,
           settings: {

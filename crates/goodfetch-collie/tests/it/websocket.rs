@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "a test opens its own WebSocket to the Daemon, outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{SocketAddr, TcpStream};
 
@@ -92,7 +88,7 @@ fn listener_name(kind: ListenerKind) -> &'static str {
 /// endpoint table's two columns: each passes every row, a Connection in
 /// plain among them, each refusal logged with its listener and reason.
 ///
-/// Covers: story:3-13, command:daemon.run
+/// Covers: `story:3-13`, `command:daemon.run`
 #[test]
 fn the_daemons_websocket_and_the_exposed_daemon_pass_their_endpoint_table_rows() {
     let env = TestEnv::new();
@@ -198,7 +194,7 @@ fn call(id: i64, method: &str, params: &Value) -> Value {
 /// and reads the Run's axis change at its position, as over any other
 /// transport.
 ///
-/// Covers: story:3-13, operation:events.subscribe, event:run.axes_changed, operation:run.start
+/// Covers: `story:3-13`, `operation:events.subscribe`, `event:run.axes_changed`, `operation:run.start`
 #[test]
 fn a_client_calls_daemon_run_over_websocket_with_events_and_credits() {
     let env = TestEnv::new();

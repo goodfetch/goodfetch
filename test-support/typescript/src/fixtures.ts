@@ -88,7 +88,6 @@ export const test: TestAPI<TestSupportFixtures> = base.extend<TestSupportFixture
   withHttpListener: false,
   withBrowser: false,
   browserDownload: undefined,
-  // oxlint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   processes: async ({}, use) => {
     const processes = new ProcessRecord();
     await use(processes);

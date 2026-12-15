@@ -13,7 +13,6 @@ if (out === undefined) {
   throw new TypeError("the environment program takes the file it writes as its argument");
 }
 
-// oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
 const collie = await Collie.connect();
 await collie.close();
 writeFileSync(out, JSON.stringify(process.env));

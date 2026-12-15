@@ -84,7 +84,7 @@ fn row_of(folder: &Path, key: &str) -> (bool, Option<String>) {
     .unwrap()
 }
 
-/// Covers: story:6-30, operation:key_value_store.set_bytes, operation:key_value_store.get_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.set_bytes`, `operation:key_value_store.get_bytes`
 #[test]
 fn get_bytes_answers_the_bytes_and_content_type_set_bytes_stored() {
     let stored = b"\x89PNG\r\n\x1a\n\x00\xff".to_vec();
@@ -116,7 +116,7 @@ fn get_bytes_answers_the_bytes_and_content_type_set_bytes_stored() {
     );
 }
 
-/// Covers: story:6-30, operation:key_value_store.get_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.get_bytes`
 #[test]
 fn get_bytes_on_an_absent_key_answers_null() {
     let got = per_run_on(&collie(), &TestEnv::new(), |mut talk| async move {
@@ -143,7 +143,7 @@ fn get_bytes_on_an_absent_key_answers_null() {
     "`getBytes`"
 )]
 #[case::get_bytes_on_json("set", json!({ "value": { "page": 2 } }), "get_bytes", "value_json", "`get`")]
-/// Covers: story:6-30, error:value_invalid
+/// Covers: `story:6-30`, `error:value_invalid`
 fn reading_a_value_with_the_other_method_fails_with_value_invalid_naming_the_right_one(
     #[case] setter: &str,
     #[case] value: Value,
@@ -205,7 +205,7 @@ fn reading_a_value_with_the_other_method_fails_with_value_invalid_naming_the_rig
     true,
     (false, Some("16b632f11cf950dda67dc4c184a3f9e0aa1ffa4c18927bb8977e7da97ca25bca"))
 )]
-/// Covers: story:6-30, operation:key_value_store.set_bytes, operation:key_value_store.get_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.set_bytes`, `operation:key_value_store.get_bytes`
 fn bytes_over_1_mib_are_kept_as_a_content_addressed_file_referenced_from_the_row(
     #[case] size: usize,
     #[case] in_a_file: bool,
@@ -246,7 +246,7 @@ fn bytes_over_1_mib_are_kept_as_a_content_addressed_file_referenced_from_the_row
 
 /// A Run paused on one machine and resumed from its Checkpoint on another,
 /// which never saw its folder, reads its 5 MiB value back byte for byte.
-/// Covers: story:6-30, operation:key_value_store.get_bytes, operation:run.resume
+/// Covers: `story:6-30`, `operation:key_value_store.get_bytes`, `operation:run.resume`
 #[test]
 fn a_5_mib_value_reads_back_byte_for_byte_after_a_resume_on_another_machine() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -291,11 +291,11 @@ fn a_5_mib_value_reads_back_byte_for_byte_after_a_resume_on_another_machine() {
 
 /// What replaces or removes a key's large bytes.
 #[rstest]
-/// Covers: story:6-30, operation:key_value_store.delete
+/// Covers: `story:6-30`, `operation:key_value_store.delete`
 #[case::delete("delete", json!({}))]
-/// Covers: story:6-30, operation:key_value_store.set
+/// Covers: `story:6-30`, `operation:key_value_store.set`
 #[case::set_json("set", json!({ "value": "done" }))]
-/// Covers: story:6-30, operation:key_value_store.set_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.set_bytes`
 #[case::set_other_bytes("set_bytes", json!({ "content": "AAE=", "content_type": "text/plain" }))]
 fn deleting_or_replacing_the_key_removes_its_file(#[case] verb: &str, #[case] params: Value) {
     let env = TestEnv::new();
@@ -331,7 +331,7 @@ fn deleting_or_replacing_the_key_removes_its_file(#[case] verb: &str, #[case] pa
 
 /// Two keys holding the same large bytes share their file, which stays
 /// until the last of them goes.
-/// Covers: story:6-30, operation:key_value_store.delete
+/// Covers: `story:6-30`, `operation:key_value_store.delete`
 #[test]
 fn a_file_two_keys_share_stays_until_the_last_key_goes() {
     let env = TestEnv::new();
@@ -384,7 +384,7 @@ fn a_file_two_keys_share_stays_until_the_last_key_goes() {
 }
 
 /// Content that is no Base64 is refused before anything is stored.
-/// Covers: story:6-30, operation:key_value_store.set_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.set_bytes`
 #[test]
 fn content_that_is_no_base64_is_refused_as_invalid_params() {
     let (set, got) = per_run_on(&collie(), &TestEnv::new(), |mut talk| async move {
@@ -444,9 +444,9 @@ async fn discard_after_setting(mut talk: Talk, bytes: Vec<u8>) -> Value {
 /// text, a Secret canary repeated past 1 MiB, is found nowhere in the
 /// Goodfetch home.
 #[rstest]
-/// Covers: story:6-30, operation:run.discard
+/// Covers: `story:6-30`, `operation:run.discard`
 #[case::per_run(discarded_per_run)]
-/// Covers: story:6-30, operation:run.discard, setting:run_state.layout
+/// Covers: `story:6-30`, `operation:run.discard`, `setting:run_state.layout`
 #[case::per_install(discarded_per_install)]
 fn a_discarded_runs_large_bytes_are_gone_from_the_home(#[case] layout: Layout) {
     let env = TestEnv::new();

@@ -18,7 +18,6 @@ describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, (
     { tags: ["client_case/partial-results", "attached", "story:11-35"] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/partial-results.json");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
 
       const run = await collie.start();

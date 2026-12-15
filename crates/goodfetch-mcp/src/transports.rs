@@ -18,7 +18,6 @@ pub use http::{
 
 /// Errors serving the MCP server over a transport.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum TransportError {
     /// The MCP service failed to initialize or run over the transport.
     #[error("MCP transport failed: {0}")]

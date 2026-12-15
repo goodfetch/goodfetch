@@ -43,7 +43,7 @@ const WHICH_ANSWER: &str = "Which answer? Its number, or Enter for the list:";
 /// What ends a session whose list holds nothing any more.
 const NOTHING: &str = "Nothing waits for a person.";
 
-/// Covers: command:needs-you.list, command:needs-you.dismiss
+/// Covers: `command:needs-you.list`, `command:needs-you.dismiss`
 #[test]
 fn needs_you_lists_nothing_on_a_fresh_home_and_dismisses_no_item_it_does_not_hold() {
     let env = TestEnv::new();
@@ -119,7 +119,7 @@ fn accept_question() -> String {
 /// its answers, kept by a no, accepted by a yes, and leaves the list, on the
 /// engine the flags choose.
 ///
-/// Covers: story:12-139, story:12-23, story:12-32, command:needs-you.answer, story:12-28
+/// Covers: `story:12-139`, `story:12-23`, `story:12-32`, `command:needs-you.answer`, `story:12-28`
 #[rstest::rstest]
 #[case::attached(On::Attached)]
 #[case::daemon(On::Daemon)]
@@ -167,7 +167,7 @@ fn a_person_answers_a_changed_certificate_from_the_list(#[case] on: On) {
 /// `needs-you answer <item>` goes straight to one item, and ends once it is
 /// answered.
 ///
-/// Covers: story:12-139, command:needs-you.answer
+/// Covers: `story:12-139`, `command:needs-you.answer`
 #[test]
 fn a_person_goes_straight_to_one_item() {
     let env = TestEnv::new();
@@ -201,7 +201,7 @@ fn a_person_goes_straight_to_one_item() {
 
 /// An item the list does not hold is refused, asking nothing.
 ///
-/// Covers: story:12-139, command:needs-you.answer
+/// Covers: `story:12-139`, `command:needs-you.answer`
 #[test]
 fn an_item_that_is_not_listed_is_refused() {
     let env = TestEnv::new();
@@ -224,7 +224,7 @@ fn an_item_that_is_not_listed_is_refused() {
 /// What another person resolves leaves the list while it is open, and an
 /// item chosen meanwhile is not answered.
 ///
-/// Covers: story:12-32, story:12-139
+/// Covers: `story:12-32`, `story:12-139`
 #[test]
 fn an_item_another_person_resolves_leaves_the_open_list() {
     let env = TestEnv::new();
@@ -276,7 +276,7 @@ fn stopped_run(env: &TestEnv, run_id: &str, stop_reason: &Value) {
 /// amount is refused, and the Run leaves the list once the Limit has
 /// something left.
 ///
-/// Covers: story:12-139, story:12-32
+/// Covers: `story:12-139`, `story:12-32`
 #[test]
 fn a_person_raises_the_limit_that_stopped_a_run_from_the_list() {
     let env = TestEnv::new();
@@ -329,7 +329,7 @@ fn a_person_raises_the_limit_that_stopped_a_run_from_the_list() {
 /// A Run stopped by storage is listed with the space to free, and leaves
 /// the list when the person dismisses it.
 ///
-/// Covers: story:12-139, story:12-32, story:12-25
+/// Covers: `story:12-139`, `story:12-32`, `story:12-25`
 #[test]
 fn a_person_dismisses_a_run_stopped_by_storage_from_the_list() {
     let env = TestEnv::new();
@@ -370,7 +370,7 @@ fn a_person_dismisses_a_run_stopped_by_storage_from_the_list() {
 /// session's list or after; the certificate, waiting since longer, keeps the
 /// session open until then.
 ///
-/// Covers: story:12-139, story:12-23
+/// Covers: `story:12-139`, `story:12-23`
 #[test]
 fn a_kind_with_no_prompt_is_listed_with_what_can_be_done() {
     let env = TestEnv::new();
@@ -396,7 +396,7 @@ fn a_kind_with_no_prompt_is_listed_with_what_can_be_done() {
 /// `person_required` before any engine call, exit `4`, its `fix` naming the
 /// exact command, while `needs-you list` reads normally; nothing changed.
 ///
-/// Covers: story:12-140, command:needs-you.answer, exit:refused
+/// Covers: `story:12-140`, `command:needs-you.answer`, `exit:refused`
 #[rstest::rstest]
 #[case::under_json(&[], true, Some("1\n"), "`goodfetch-collie needs-you answer`")]
 #[case::from_a_pipe(&[], false, Some("1\n"), "`goodfetch-collie needs-you answer`")]
@@ -444,7 +444,7 @@ fn needs_you_answer_is_refused_where_no_person_answers(
 
 /// `needs-you answer --json` is refused at a terminal too, asking nothing.
 ///
-/// Covers: story:12-140, command:needs-you.answer
+/// Covers: `story:12-140`, `command:needs-you.answer`
 #[test]
 fn needs_you_answer_under_json_is_refused_at_a_terminal() {
     let env = TestEnv::new();

@@ -10,7 +10,6 @@ use crate::rules::FilterLists;
 
 /// The kind of resource a request loads, as the browser names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum ResourceKind {
     /// A top-level document.
     Document,
@@ -121,7 +120,6 @@ impl Choices {
 
 /// What the interception does with a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Verdict {
     /// It goes on: nothing blocks it.
     Allowed,

@@ -92,7 +92,6 @@ describe(
           "page/locators-constructors-combinators-and-errors.json",
         );
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         const collie = await Collie.connect({ env, logger });
         const result = await exerciseLocators(collie);
         await collie.close();
@@ -158,7 +157,6 @@ describe(
           "page/locators-constructors-combinators-and-errors-from-a-daemon.json",
           "socket",
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
         const result = await exerciseLocators(collie);
         await collie.close();

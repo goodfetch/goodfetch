@@ -69,7 +69,7 @@ fn configure(env: &TestEnv, text: &str) {
 /// (ADRs 0138 and 0142): `fast` with `synchronous=NORMAL`, `off` with `OFF`.
 /// `periodic` commits on either of its writer's connections as its interval
 /// says, which no one pragma shows, so its case asserts the report only.
-/// Covers: story:3-27, setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `story:3-27`, `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest::rstest]
 #[case::fast(
     "fast",
@@ -181,7 +181,7 @@ fn a_run_in_default_durability_commits_with_full_synchronous() {
 /// `config.explain` labels the sync each level below `full` sets as one that
 /// weakens a guarantee and names its preset as its source, and labels the
 /// level itself only at `off` (ADRs 0138 and 0142).
-/// Covers: story:3-27, setting:run_state.batch.sync
+/// Covers: `story:3-27`, `setting:run_state.batch.sync`
 #[rstest::rstest]
 #[case::fast("fast", "never", false)]
 #[case::periodic("periodic", "interval", false)]
@@ -270,7 +270,7 @@ fn paused_at_off(env: &TestEnv, run_id: &str) -> Value {
 
 /// A Run paused at `off`, a clean stop, leaves no "unclean" mark, so it
 /// resumes in another engine and goes on to its end (ADR 0138).
-/// Covers: story:3-27, operation:run.pause, operation:run.resume
+/// Covers: `story:3-27`, `operation:run.pause`, `operation:run.resume`
 #[test]
 fn a_run_paused_at_off_resumes_in_another_engine() {
     let env = TestEnv::new();
@@ -301,7 +301,7 @@ fn a_run_paused_at_off_resumes_in_another_engine() {
 /// A run file a crash left at `off`, its "unclean" mark still set, is
 /// discarded rather than read (ADR 0138): a resume finds no Run, and a
 /// start starts it again from nothing.
-/// Covers: story:3-27, operation:run.start, operation:run.resume
+/// Covers: `story:3-27`, `operation:run.start`, `operation:run.resume`
 #[test]
 fn a_run_file_a_crash_left_at_off_is_discarded_and_the_run_starts_again() {
     let env = TestEnv::new();
@@ -341,9 +341,9 @@ fn a_run_file_a_crash_left_at_off_is_discarded_and_the_run_starts_again() {
 /// accepting positive budget with all thresholds `none` on the batched path
 /// (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.pages, setting:run_state.batch.interval,
-/// setting:run_state.batch.bytes, setting:run_state.batch.per_attempt,
-/// setting:run_state.memory.budget
+/// Covers: `setting:run_state.batch.pages`, `setting:run_state.batch.interval`,
+/// `setting:run_state.batch.bytes`, `setting:run_state.batch.per_attempt`,
+/// `setting:run_state.memory.budget`
 #[test]
 fn batch_threshold_and_memory_budget_rules_enforce_batched_path_and_allow_per_attempt() {
     let env = TestEnv::new();
@@ -543,8 +543,8 @@ fn prepare_crashed_off_run_with_live_checkpoint(
 /// durability policy (`full`) while preserving the earlier `weakened` record
 /// (spec #4746, #4781).
 ///
-/// Covers: story:3-27, story:3-30, story:3-70, operation:run.checkpoint,
-/// operation:run.resume, operation:usage.list
+/// Covers: `story:3-27`, `story:3-30`, `story:3-70`, `operation:run.checkpoint`,
+/// `operation:run.resume`, `operation:usage.list`
 #[test]
 fn unclean_off_exit_refuses_offline_checkpoint_and_restores_independent_live_checkpoint_with_stronger_policy()
  {

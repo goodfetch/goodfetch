@@ -2,11 +2,7 @@
 //! URL before any lookup, then every address its host resolves to before
 //! any connection, in that order, for each egress class.
 //!
-//! Covers: error:egress_refused, setting:egress.private_ranges, setting:egress.no_private_endpoints
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `error:egress_refused`, `setting:egress.private_ranges`, `setting:egress.no_private_endpoints`
 
 use std::cell::Cell;
 use std::net::SocketAddr;

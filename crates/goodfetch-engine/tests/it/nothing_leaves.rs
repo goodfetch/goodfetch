@@ -170,7 +170,7 @@ fn connections_to(observations: &Value, name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: story:4-81, row:SC-10
+/// Covers: `story:4-81`, `row:SC-10`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -203,7 +203,7 @@ fn a_first_use_download_sends_one_plain_get_naming_nothing_about_the_install() {
     );
 }
 
-/// Covers: story:4-81, row:SDK-08
+/// Covers: `story:4-81`, `row:SDK-08`
 #[test]
 fn browsers_install_sends_the_same_plain_get_for_each_pinned_build() {
     let env = TestEnv::new();
@@ -239,7 +239,7 @@ fn browsers_install_sends_the_same_plain_get_for_each_pinned_build() {
 /// Product version's build in a copy prepared beforehand, as
 /// `GOODFETCH_BROWSERS_PATH` points at, still runs (ADRs 0043 and 0115).
 ///
-/// Covers: story:4-82, error:artifact_unavailable_offline, setting:egress.offline
+/// Covers: `story:4-82`, `error:artifact_unavailable_offline`, `setting:egress.offline`
 #[test]
 fn under_egress_offline_a_missing_build_is_refused_before_any_connection() {
     let env = TestEnv::new();
@@ -328,7 +328,7 @@ impl opentelemetry_sdk::trace::SpanExporter for Collector {
 /// sends the same plain GET: no `traceparent`, `tracestate` or `baggage`
 /// header reaches a site from the engine's HTTP client (ADR 0132).
 ///
-/// Covers: story:3-146
+/// Covers: `story:3-146`
 #[test]
 fn with_spans_exported_a_download_in_a_requests_span_sends_no_trace_header() {
     use opentelemetry::trace::TracerProvider as _;

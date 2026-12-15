@@ -277,7 +277,7 @@ fn events_ended(end: Option<SubscriptionEnd>) -> WatchFailure {
     match end {
         Some(SubscriptionEnd::Detached) => WatchFailure::PageGone,
         Some(SubscriptionEnd::FellBehind) => WatchFailure::FellBehind,
-        _ => WatchFailure::BrowserGone,
+        Some(SubscriptionEnd::Disconnected) | None => WatchFailure::BrowserGone,
     }
 }
 
@@ -294,6 +294,8 @@ fn watch_failure(failure: &Failure) -> WatchFailure {
         }
         Failure::TimedOut { .. } => WatchFailure::CaptureTimedOut,
         Failure::Disconnected => WatchFailure::BrowserGone,
-        _ => WatchFailure::Unrecognized(Diagnosis::new(failure.to_string())),
+        Failure::TooLarge { .. } | Failure::Unreadable { .. } => {
+            WatchFailure::Unrecognized(Diagnosis::new(failure.to_string()))
+        }
     }
 }

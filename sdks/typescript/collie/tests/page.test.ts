@@ -37,7 +37,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["client_case/page-form-program", "attached", "story:11-77"] },
     async ({ env, provingGround, clientCase }) => {
       const form = await taskStartUrl(provingGround, "actionability/20");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
 
       const filled = await fillTheForm(collie, form);
@@ -57,7 +56,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["client_case/goto-404-returns-the-response", "attached", "story:11-84"] },
     async ({ env, provingGround, clientCase }) => {
       const missing = new URL("/errors/404", await taskStartUrl(provingGround, "statuses/1")).href;
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -79,7 +77,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["client_case/second-new-page-in-the-default-session", "attached", "story:11-77"] },
     async ({ env, provingGround, clientCase }) => {
       const form = await taskStartUrl(provingGround, "actionability/20");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const first = await run.newPage();
@@ -106,7 +103,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["client_case/page-read-fields", "attached", "story:11-77", "operation:page.read"] },
     async ({ env, provingGround, clientCase }) => {
       const product = await taskStartUrl(provingGround, "catalog/2");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -144,7 +140,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["client_case/closed-page-raises-closed", "attached", "error:closed"] },
     async ({ env, provingGround, clientCase }) => {
       const form = await taskStartUrl(provingGround, "actionability/20");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -193,7 +188,6 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
       const action9 = await taskStartUrl(provingGround, "actionability/9");
       const action34 = await taskStartUrl(provingGround, "actionability/34");
       const action35 = await taskStartUrl(provingGround, "actionability/35");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -414,7 +408,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
     { tags: ["attached", "story:11-84", "story:11-85", "operation:response.body"] },
     async ({ env, provingGround }) => {
       const product = await taskStartUrl(provingGround, "catalog/2");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -450,7 +443,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
       const target = provingGroundUrl(provingGround, FETCH_EDGE, "/target");
       const document = await taskStartUrl(provingGround, "catalog/2");
       const file = new URL("/files/report.pdf", await taskStartUrl(provingGround, "files/2")).href;
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -486,7 +478,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
     async ({ env, provingGround }) => {
       const shiftJis = provingGroundUrl(provingGround, FETCH_EDGE, "/text/shift-jis");
       const bom = provingGroundUrl(provingGround, FETCH_EDGE, "/json/bom");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -506,7 +497,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
     { tags: ["attached", "story:11-85", "operation:response.body", "error:response_truncated"] },
     async ({ env, provingGround }) => {
       const cut = provingGroundUrl(provingGround, FETCH_EDGE, "/cut/content-length");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -530,7 +520,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
     async ({ env, provingGround }) => {
       const first = await taskStartUrl(provingGround, "catalog/2");
       const then = await taskStartUrl(provingGround, "actionability/20");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -555,7 +544,6 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
     async ({ env, provingGround }) => {
       const first = await taskStartUrl(provingGround, "catalog/2");
       const then = await taskStartUrl(provingGround, "actionability/20");
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();
@@ -592,7 +580,6 @@ describe(
         const openProxy = provingGround.fixtures.proxies["open"];
         const storage = provingGroundUrl(provingGround, "scope.test", "/storage?mark=page-request");
         const about = provingGroundUrl(provingGround, "scope.test", "/about?by=page-request");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env });
         const run = await collie.start({ settings: { proxy: { server: `http://${openProxy}` } } });
         const page = await run.newPage();
@@ -641,7 +628,6 @@ describe(
       },
       async ({ env, provingGround, clientCase }) => {
         const chain = provingGroundUrl(provingGround, FETCH_EDGE, "/redirect/hops/5");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env });
         const run = await collie.start();
         const page = await run.newPage();
@@ -689,7 +675,6 @@ describe(
         const interstitial = new URL("/corpus/interstitial", corpusBase).href;
         const rateLimit = new URL("/corpus/rate-limit", corpusBase).href;
         const article = new URL("/corpus/article", corpusBase).href;
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env });
         const run = await collie.start({
           settings: {

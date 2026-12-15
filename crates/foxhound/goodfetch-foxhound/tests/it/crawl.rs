@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -32,7 +28,7 @@ fn seeds(site: &Site) -> Value {
     ])
 }
 
-/// Covers: story:3-25, story:3-28, story:3-41, operation:crawl.start
+/// Covers: `story:3-25`, `story:3-28`, `story:3-41`, `operation:crawl.start`
 #[test]
 fn a_crawl_on_foxhounds_executable_commits_its_handlers_records_once_in_its_own_run_file() {
     let env = TestEnv::new();
@@ -105,7 +101,7 @@ fn a_crawl_on_foxhounds_executable_commits_its_handlers_records_once_in_its_own_
 /// `run.finish` on a crawl waits for its work items; `$/cancel` ends only
 /// the wait, with `call_cancelled`, and the Connection goes on answering.
 ///
-/// Covers: story:3-6, error:call_cancelled
+/// Covers: `story:3-6`, `error:call_cancelled`
 #[test]
 fn cancel_of_run_finish_in_flight_answers_call_cancelled() {
     let env = TestEnv::new();
@@ -183,7 +179,7 @@ fn push_held_url(
 /// concurrently, so a subscription sent before `crawl.start` may still be
 /// armed after the Run's first axis change.
 ///
-/// Covers: story:3-8, event:run.axes_changed
+/// Covers: `story:3-8`, `event:run.axes_changed`
 #[test]
 fn a_slow_handler_holds_the_crawl_back_and_a_slow_subscriber_loses_no_record_or_axis_change() {
     const SEEDS: usize = HANDLER_CONCURRENCY + 4;
@@ -290,7 +286,7 @@ fn a_slow_handler_holds_the_crawl_back_and_a_slow_subscriber_loses_no_record_or_
 /// and `run.failed_requests` with `blocked`, which lists the failed and the
 /// blocked requests and never the skipped one.
 ///
-/// Covers: story:3-149, story:3-150, operation:run.outcomes, operation:run.failed_requests
+/// Covers: `story:3-149`, `story:3-150`, `operation:run.outcomes`, `operation:run.failed_requests`
 #[test]
 fn a_crawls_outcomes_and_failed_requests_are_read_on_foxhounds_executable() {
     let env = TestEnv::new();
@@ -422,7 +418,7 @@ fn start_keep_alive(engine: &mut Attached, site: &Site, run_id: &str) {
 /// sets stops it; a crawl without `crawl.keep_alive` would have finished
 /// at once.
 ///
-/// Covers: story:3-128, setting:crawl.keep_alive, operation:crawl.serve
+/// Covers: `story:3-128`, `setting:crawl.keep_alive`, `operation:crawl.serve`
 #[test]
 fn a_keep_alive_crawl_on_foxhounds_executable_waits_for_new_work_until_its_run_timeout() {
     let env = TestEnv::new();
@@ -458,7 +454,7 @@ fn a_keep_alive_crawl_on_foxhounds_executable_waits_for_new_work_until_its_run_t
 /// `run.finish` lets an idle keep-alive crawl on Foxhound's executable
 /// end, `finished` and `complete`.
 ///
-/// Covers: story:3-128, setting:crawl.keep_alive, operation:run.finish
+/// Covers: `story:3-128`, `setting:crawl.keep_alive`, `operation:run.finish`
 #[test]
 fn run_finish_ends_a_keep_alive_crawl_on_foxhounds_executable_once_drained() {
     let env = TestEnv::new();

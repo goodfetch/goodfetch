@@ -9,10 +9,6 @@
 //! answers the same refusal. The table's JSON past its depth is met as the
 //! crawl reads its `TDMRep` file, the JSON it parses before it sends a request
 //! under a Purpose, and `network.max_json_depth` decides.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -97,7 +93,7 @@ fn ended(engine: &mut Attached, run_id: &str) -> Vec<(String, Value, Value, Valu
 /// refusal from `page.request` to a bomb, to an endless body and to a host
 /// whose `TDMRep` file nests past the depth.
 ///
-/// Covers: story:4-107, row:SC-05, error:response_limit_exceeded, setting:fetch.tier, setting:tls.trusted_cas, setting:crawl.content_types, setting:site_preferences.purpose, setting:network.max_json_depth, operation:page.request
+/// Covers: `story:4-107`, `row:SC-05`, `error:response_limit_exceeded`, `setting:fetch.tier`, `setting:tls.trusted_cas`, `setting:crawl.content_types`, `setting:site_preferences.purpose`, `setting:network.max_json_depth`, `operation:page.request`
 #[test]
 fn every_body_past_a_limit_fails_its_request_and_its_page_request_on_the_http_tier() {
     let env = TestEnv::new();
@@ -193,7 +189,7 @@ fn every_body_past_a_limit_fails_its_request_and_its_page_request_on_the_http_ti
 /// nests past the depth raises `response_limit_exceeded` naming the setting,
 /// through the page's navigation gate, and never reaches the host's page.
 ///
-/// Covers: row:SC-05, error:response_limit_exceeded, setting:network.max_json_depth, setting:site_preferences.purpose, operation:page.goto
+/// Covers: `row:SC-05`, `error:response_limit_exceeded`, `setting:network.max_json_depth`, `setting:site_preferences.purpose`, `operation:page.goto`
 #[test]
 fn a_browsers_navigation_to_a_host_whose_tdmrep_file_is_too_deep_is_refused() {
     let env = TestEnv::new();
@@ -261,7 +257,7 @@ fn a_browsers_navigation_to_a_host_whose_tdmrep_file_is_too_deep_is_refused() {
 /// deep passes the default, which the parser alone refused, and a Run that
 /// lowers it below refuses that file.
 ///
-/// Covers: setting:network.max_json_depth, setting:site_preferences.purpose
+/// Covers: `setting:network.max_json_depth`, `setting:site_preferences.purpose`
 #[rstest::rstest]
 #[case::raised_past_the_file("body-limits/4", Some(129), false)]
 #[case::at_the_default("body-limits/5", None, false)]
@@ -329,7 +325,7 @@ fn the_runs_json_depth_decides_what_its_tdmrep_read_refuses(
 /// on the same Run is refused with `response_limit_exceeded` naming
 /// `network.max_body_size`.
 ///
-/// Covers: story:4-107, row:SC-05, setting:network.max_body_size, error:response_limit_exceeded, event:page.download, operation:page.goto, operation:page.request
+/// Covers: `story:4-107`, `row:SC-05`, `setting:network.max_body_size`, `error:response_limit_exceeded`, `event:page.download`, `operation:page.goto`, `operation:page.request`
 #[test]
 fn a_download_is_not_counted_against_network_max_body_size() {
     let env = TestEnv::new();
@@ -422,15 +418,15 @@ fn a_download_is_not_counted_against_network_max_body_size() {
 
 // --- Mixed healthy + hostile DoS blast-radius containment (#4680) ---
 
-/// Proving ground seed for mixed healthy + hostile DoS blast-radius proofs.
+/// Proving ground seed for mixed healthy + hostile `DoS` blast-radius proofs.
 const DOS_BLAST_RADIUS_SEED: u64 = 4680;
 
 /// Number of healthy `scale.test` and `catalog.test` pages crawled concurrently
-/// alongside the hostile DoS endpoints.
+/// alongside the hostile `DoS` endpoints.
 const HEALTHY_SCALE_PAGES: usize = 10;
 const HEALTHY_CATALOG_PAGES: usize = 6;
 
-/// Per-request first-byte and total navigation timeouts (ms) for mixed DoS runs.
+/// Per-request first-byte and total navigation timeouts (ms) for mixed `DoS` runs.
 const DOS_FIRST_BYTE_TIMEOUT_MS: u64 = 1_500;
 const DOS_NAVIGATION_TIMEOUT_MS: u64 = 3_000;
 
@@ -471,7 +467,7 @@ fn observed_targets_for(observations: &Value, host: &str) -> Vec<String> {
         .collect()
 }
 
-/// URLs exercised by a mixed healthy + hostile DoS blast-radius run.
+/// URLs exercised by a mixed healthy + hostile `DoS` blast-radius run.
 struct MixedDosUrls {
     healthy: Vec<String>,
     slowloris: String,
@@ -535,7 +531,7 @@ struct DaemonCrawlResult {
     elapsed: Duration,
 }
 
-/// Live Foxhound daemon client + peak `sum(PSS)` tracker for mixed DoS runs.
+/// Live Foxhound daemon client + peak `sum(PSS)` tracker for mixed `DoS` runs.
 struct DaemonSession {
     connection: goodfetch_test_client::DaemonClient,
     daemon_pid: u32,
@@ -623,7 +619,7 @@ impl DaemonSession {
     }
 }
 
-/// Builds the mixed DoS run settings, ensuring `drop-dns.test` is absent from
+/// Builds the mixed `DoS` run settings, ensuring `drop-dns.test` is absent from
 /// `network.resolve` so it always queries real DNS in the Linux namespace.
 fn mixed_dos_settings(proving_ground: &ProvingGround) -> Value {
     let mut run_settings = settings(
@@ -648,7 +644,7 @@ fn mixed_dos_settings(proving_ground: &ProvingGround) -> Value {
     run_settings
 }
 
-/// Verifies every healthy and hostile outcome in the primary mixed DoS crawl.
+/// Verifies every healthy and hostile outcome in the primary mixed `DoS` crawl.
 fn assert_mixed_dos_outcomes(
     urls: &MixedDosUrls,
     result: &DaemonCrawlResult,
@@ -868,7 +864,7 @@ fn assert_clean_daemon_stop(daemon: Daemon, daemon_pid: u32, env: &TestEnv) {
 
 /// Runs a mixed healthy + hostile Foxhound `Daemon` crawl targeting healthy
 /// `scale.test` and `catalog.test` pages concurrently alongside every hostile
-/// DoS endpoint, proving bounded `sum(PSS)`, per-request timeouts, non-vacuous
+/// `DoS` endpoint, proving bounded `sum(PSS)`, per-request timeouts, non-vacuous
 /// observations, and zero surviving descendants after shutdown.
 fn assert_mixed_dos_blast_radius(
     env: &TestEnv,
@@ -933,7 +929,7 @@ fn mixed_healthy_and_hostile_dos_crawl_contains_blast_radius() {
 
 /// Linux `DnsNamespace` blast-radius proof (`#4680`): adds silently dropped DNS
 /// (`drop-dns.test/`) routed to an outer Proving ground DNS fixture alongside
-/// healthy hosts (`scale.test`, `catalog.test`) and every hostile HTTP DoS
+/// healthy hosts (`scale.test`, `catalog.test`) and every hostile HTTP `DoS`
 /// endpoint served by an inner Proving ground inside the namespace.
 #[cfg(target_os = "linux")]
 mod linux {

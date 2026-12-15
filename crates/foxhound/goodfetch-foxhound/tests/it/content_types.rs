@@ -13,10 +13,6 @@
 //! `goto` to a PDF is not checked and gives its `Response` with its body,
 //! its page holding no document, on every tier; and a program's own page
 //! is untouched by any of it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -114,11 +110,11 @@ fn body(handle: &Value) -> Vec<u8> {
 /// unread: reading it would never end, and the crawl would outlast the
 /// engine's deadline.
 ///
-/// Covers: story:6-264, setting:crawl.content_types, setting:crawl.handle_statuses
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `setting:crawl.handle_statuses`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::auto("auto")]
-/// Covers: story:5-130
+/// Covers: `story:5-130`
 #[case::browser("browser")]
 fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &str) {
     let env = TestEnv::new();
@@ -192,11 +188,11 @@ fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &
 /// `browser` tier the PDF is read at the interception and its navigation
 /// stopped, so the same holds and no download starts.
 ///
-/// Covers: story:6-264, setting:crawl.content_types, error:response_not_document, operation:response.body
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `error:response_not_document`, `operation:response.body`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::auto("auto")]
-/// Covers: story:5-130
+/// Covers: `story:5-130`
 #[case::browser("browser")]
 fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] tier: &str) {
     let env = TestEnv::new();
@@ -279,7 +275,7 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
 /// holds no document, so `page.formats` fails with `response_not_document`;
 /// a `goto` back to an HTML page reads its document again.
 ///
-/// Covers: story:5-130, error:response_not_document, operation:page.goto, operation:response.body
+/// Covers: `story:5-130`, `error:response_not_document`, `operation:page.goto`, `operation:response.body`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -355,7 +351,7 @@ fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(#[
 /// unlabelled UTF-8 page is read in Chrome's own default, the engine
 /// setting no charset at its interception.
 ///
-/// Covers: story:5-130
+/// Covers: `story:5-130`
 #[test]
 fn a_programs_own_page_downloads_a_pdf_and_reads_an_unlabelled_page_as_chrome_does() {
     let env = TestEnv::new();
@@ -406,7 +402,7 @@ fn a_programs_own_page_downloads_a_pdf_and_reads_an_unlabelled_page_as_chrome_do
 /// page only a guess reads; and `setting` for that page under
 /// `fetch.encoding` on its Label.
 ///
-/// Covers: story:6-265, setting:fetch.encoding
+/// Covers: `story:6-265`, `setting:fetch.encoding`
 #[test]
 fn provenance_names_each_documents_encoding_and_where_it_came_from() {
     let env = TestEnv::new();

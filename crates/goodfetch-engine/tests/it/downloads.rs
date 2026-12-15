@@ -300,7 +300,7 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("invariant: the stand-in and its fixtures set up")
 }
 
-/// Covers: row:SDK-08, story:3-140, event:browser_cache.download_progress
+/// Covers: `row:SDK-08`, `story:3-140`, `event:browser_cache.download_progress`
 #[test]
 fn first_use_downloads_a_missing_build_with_a_plain_get_and_reports_its_progress() {
     let env = TestEnv::new();
@@ -354,7 +354,7 @@ fn first_use_downloads_a_missing_build_with_a_plain_get_and_reports_its_progress
 /// below it is fetched from the mirror, whose certificate chains to the
 /// authority trusted for its domain alone, and the progress names it.
 ///
-/// Covers: setting:browser.mirror
+/// Covers: `setting:browser.mirror`
 #[test]
 fn a_chrome_for_testing_build_downloads_below_the_mirror() {
     let env = TestEnv::new();
@@ -411,7 +411,7 @@ fn a_chrome_for_testing_build_downloads_below_the_mirror() {
 /// is refused before any connection, and the download fails as the
 /// network's would, its message naming the refusal.
 ///
-/// Covers: setting:browser.mirror, setting:egress.no_private_endpoints
+/// Covers: `setting:browser.mirror`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_mirror_on_a_private_address_is_refused_under_no_private_endpoints() {
     let env = TestEnv::new();
@@ -503,7 +503,7 @@ fn a_download_under_inline_blocking_takes_no_thread_of_the_runtime() {
     );
 }
 
-/// Covers: row:SDK-08
+/// Covers: `row:SDK-08`
 #[test]
 fn browsers_install_fetches_each_pinned_build_once() {
     let env = TestEnv::new();
@@ -551,7 +551,7 @@ fn browsers_install_fetches_each_pinned_build_once() {
     });
 }
 
-/// Covers: error:artifact_download_failed
+/// Covers: `error:artifact_download_failed`
 #[test]
 fn a_download_answered_with_an_error_status_fails_naming_the_host_and_status() {
     let env = TestEnv::new();
@@ -581,7 +581,7 @@ fn a_download_answered_with_an_error_status_fails_naming_the_host_and_status() {
     });
 }
 
-/// Covers: error:artifact_download_failed
+/// Covers: `error:artifact_download_failed`
 #[test]
 fn a_download_whose_bytes_are_not_the_pinned_ones_is_refused() {
     let env = TestEnv::new();
@@ -619,7 +619,7 @@ fn a_download_whose_bytes_are_not_the_pinned_ones_is_refused() {
 /// cannot be written out, as on a full disk, fails as the cache's own
 /// failure, naming the OS's reason, not as a tampered download.
 ///
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn an_archive_that_cannot_be_unpacked_is_the_caches_failure_not_a_tampered_download() {
     let env = TestEnv::new();
@@ -663,7 +663,7 @@ fn an_archive_that_cannot_be_unpacked_is_the_caches_failure_not_a_tampered_downl
     });
 }
 
-/// Covers: error:artifact_download_failed
+/// Covers: `error:artifact_download_failed`
 #[test]
 fn a_download_nothing_answers_fails_on_the_network_and_is_retryable() {
     let env = TestEnv::new();
@@ -695,7 +695,7 @@ fn a_download_nothing_answers_fails_on_the_network_and_is_retryable() {
     });
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn the_daily_clean_up_after_a_download_deletes_an_unpinned_build_unused_for_the_age() {
     let env = TestEnv::new();
@@ -755,7 +755,7 @@ fn the_daily_clean_up_after_a_download_deletes_an_unpinned_build_unused_for_the_
 /// executable, its digest the tree of that one file, so the light-browser
 /// tier runs it from the cache (ADR 0020).
 ///
-/// Covers: row:SDK-08, story:5-120
+/// Covers: `row:SDK-08`, `story:5-120`
 #[test]
 fn a_pinned_single_executable_is_placed_under_its_name_and_runs() {
     let env = TestEnv::new();

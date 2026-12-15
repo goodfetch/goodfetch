@@ -9,7 +9,6 @@ use goodfetch_protocol::connection::{NotInProductDetails, ProductVersion};
 
 /// The channel a Product's executable was installed from (ADR 0090).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Channel {
     /// npm.
     Npm,

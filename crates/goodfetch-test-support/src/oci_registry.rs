@@ -61,22 +61,16 @@ impl OciRegistryStandIn {
         .expect("invariant: host SANs are valid")
         .signed_by(&leaf_key, &issuer)
         .expect("invariant: test leaf certificate signs");
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
         let config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("invariant: default TLS protocol versions are valid")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .expect("invariant: generated certificate and key match"),
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("invariant: default TLS protocol versions are valid")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+                )
+                .expect("invariant: generated certificate and key match"),
         );
         let listener = TcpListener::bind("127.0.0.1:0").expect("invariant: loopback port 0 binds");
         let port = listener

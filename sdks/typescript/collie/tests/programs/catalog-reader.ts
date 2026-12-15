@@ -86,7 +86,6 @@ async function raise(collie: Collie): Promise<void> {
 }
 
 const [command, start, runId] = process.argv.slice(2);
-// oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
 const collie = await Collie.connect();
 try {
   if (command === "read" && start !== undefined && runId !== undefined) {

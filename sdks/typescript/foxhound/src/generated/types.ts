@@ -1808,10 +1808,11 @@ export interface CrawlHookHandleParams {
    */
   leaseEpoch: number;
   /**
-   * At `before_navigation`, `after_navigation` and `page_ready`, Collie's
-   * page ID for this attempt (ADR 0104).
+   * At `after_response`, `before_navigation`, `after_navigation` and
+   * `page_ready`, Collie's page and owning Session for this attempt
+   * (ADR 0104).
    */
-  pageId?: PageId | null;
+  page?: HookPageRef | null;
   /**
    * At `before_request`, the error of the attempt before; absent on the
    * first attempt (ADR 0104).
@@ -1894,6 +1895,30 @@ export interface CrawlRequest {
    * Its URL.
    */
   url: string;
+}
+/**
+ * The page and owning Session passed to a Hook call that operates on a
+ * page (`after_response`, `before_navigation`, `after_navigation`, and
+ * `page_ready`; ADR 0104).
+ *
+ * Pairing `page_id` and `session_id` in one struct keeps a page reference
+ * from reaching a Hook without its Session so `page.session()` always names
+ * the real Session without an extra RPC.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "HookPageRef".
+ */
+export interface HookPageRef {
+  /**
+   * Collie's page ID for this attempt.
+   */
+  pageId: PageId;
+  /**
+   * The Session that owns the page.
+   */
+  sessionId: SessionId;
 }
 /**
  * One Record a handler pushed into a Dataset (ADR 0103).

@@ -14,7 +14,6 @@ describe(
       { tags: ["attached", "story:11-91"] },
       async ({ testEnv }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/points-in-time.json");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env });
 
         const report = await (await collie.start()).finish();

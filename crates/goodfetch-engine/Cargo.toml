@@ -200,6 +200,8 @@ prometheus.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
 rstest.workspace = true
+# `composition/tests.rs` parses `CallContext` and `RunParts` structurally (ADR 0145).
+syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

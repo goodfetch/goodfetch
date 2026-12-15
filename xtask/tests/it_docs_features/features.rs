@@ -168,6 +168,49 @@ fn scan_reads_a_covers_declaration_wrapped_over_several_doc_lines() {
     );
 }
 
+/// Feature IDs on `Covers:` lines may be wrapped in Markdown code backticks
+/// (satisfying `clippy::doc_markdown`) or written bare, including across
+/// continuation lines and mixed on the same line.
+#[test]
+fn scan_reads_backticked_and_bare_covers_feature_ids() {
+    let workspace = Workspace::from_fixture("features");
+    workspace.append("crates/sample/src/store/tests.rs", "mod backticks;\n");
+    workspace.write(
+        "crates/sample/src/store/tests/backticks.rs",
+        b"//! Covers: `story:1-1`\n\
+          \n\
+          /// Covers: `operation:sample.echo`, story:1-2,\n\
+          /// `operation:sample.crawl`\n\
+          #[test]\n\
+          fn reads_backticked_and_bare() {}\n\
+          \n\
+          /// Covers: `story:1-2`\n\
+          /// It keeps `operation:sample.echo` in prose apart.\n\
+          /// `operation:sample.crawl`\n\
+          #[test]\n\
+          fn stops_at_backticked_prose() {}\n",
+    );
+
+    let outcome = workspace.xtask(&["features", "scan", "--package", "sample"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome
+            .stdout
+            .lines()
+            .filter(|line| line.contains("store::tests::backticks::") && !line.starts_with("event:"))
+            .collect::<Vec<_>>(),
+        vec![
+            "operation:sample.crawl\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "operation:sample.echo\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-1\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-1\tunit\tnextest\tsample store::tests::backticks::stops_at_backticked_prose",
+            "story:1-2\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-2\tunit\tnextest\tsample store::tests::backticks::stops_at_backticked_prose",
+        ]
+    );
+}
+
 /// `prop_state_machine!` and `proptest!` each turn the `fn` items written
 /// inside them into tests of the module that invokes them, under the same
 /// names: a `Covers:` line on such an item declares for that test, as on a
@@ -846,4 +889,147 @@ fn check_fails_on_a_row_with_an_unknown_milestone() {
         outcome.stderr
     );
     assert_eq!(outcome.code, 1);
+}
+
+fn add_excepted_feature(workspace: &Workspace, id: &str, kind: &str, area: Option<u32>) {
+    let inventory_path = workspace.path().join("features/inventory.json");
+    let mut inventory: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&inventory_path).unwrap()).unwrap();
+    inventory["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "area": area,
+            "milestone": null,
+            "status": "active",
+            "products": ["collie", "foxhound"],
+        }));
+    workspace.write(
+        "features/inventory.json",
+        serde_json::to_string_pretty(&inventory).unwrap().as_bytes(),
+    );
+    workspace.append(
+        EXCEPTIONS,
+        &format!(
+            "\n[[exception]]\nfeature = \"{id}\"\nevidence = \"none\"\nreason = \"Area-resolution fixture entry.\"\nlink = \"https://example.invalid/{kind}\"\n"
+        ),
+    );
+}
+
+/// Generated Features derive their owning area structurally from kind, dotted
+/// namespace, CLI command group, and protocol source modules without entries
+/// in `features/areas.toml`; `#[cfg(test)]` definitions in protocol sources
+/// are ignored so they still fail closed with `no-area`.
+#[test]
+fn check_auto_derives_areas_from_kind_namespace_command_and_protocol_module() {
+    let workspace = Workspace::from_fixture("features");
+    workspace.write(
+        "crates/goodfetch-protocol/Cargo.toml",
+        b"[package]\nname = \"goodfetch-protocol\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    workspace.write("crates/goodfetch-protocol/src/lib.rs", b"mod schedule;\n");
+    workspace.write(
+        "crates/goodfetch-protocol/src/schedule.rs",
+        br#"const PAUSED: ErrorCodeDefinition = ErrorCodeDefinition { name: "schedule_paused" };
+
+#[cfg(test)]
+mod tests {
+    const IGNORED: ErrorCodeDefinition = ErrorCodeDefinition { name: "schedule_test_only" };
+}
+"#,
+    );
+    add_excepted_feature(&workspace, "sink:jsonl", "sink", Some(6));
+    add_excepted_feature(&workspace, "plugin-kind:browser", "plugin-kind", Some(7));
+    add_excepted_feature(
+        &workspace,
+        "operation:schedule.create",
+        "operation",
+        Some(10),
+    );
+    add_excepted_feature(&workspace, "command:schedule.list", "command", Some(10));
+    add_excepted_feature(&workspace, "error:schedule_paused", "error", Some(10));
+
+    let outcome = workspace.xtask(&["features", "check", "--listings", LISTINGS]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert_eq!(outcome.notes(), vec![], "{}", outcome.stdout);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+
+    add_excepted_feature(&workspace, "error:schedule_test_only", "error", None);
+    let test_only = workspace.xtask(&["features", "check", "--listings", LISTINGS]);
+
+    assert_eq!(
+        test_only.findings(),
+        vec![finding("no-area", "error:schedule_test_only")],
+        "{}",
+        test_only.stdout
+    );
+    assert_eq!(test_only.code, 1, "{}", test_only.stderr);
+}
+
+/// An explicit `features/areas.toml` entry overrides a derived default without
+/// triggering `two-areas`, while two overlapping explicit entries still fail
+/// with `two-areas`.
+#[test]
+fn check_allows_explicit_areas_override_over_derived_default_without_two_areas() {
+    let workspace = Workspace::from_fixture("features");
+    add_excepted_feature(&workspace, "sink:jsonl", "sink", Some(12));
+    add_excepted_feature(
+        &workspace,
+        "operation:schedule.create",
+        "operation",
+        Some(3),
+    );
+    workspace.append(
+        AREAS,
+        "\n[[area]]\nnumber = 12\nkind = \"sink\"\nprefix = \"jsonl\"\n\n[[area]]\nnumber = 3\nkind = \"operation\"\nprefix = \"schedule.\"\n",
+    );
+
+    let single = workspace.xtask(&["features", "check", "--listings", LISTINGS]);
+
+    assert_eq!(single.findings(), vec![], "{}", single.stdout);
+    assert_eq!(single.notes(), vec![], "{}", single.stdout);
+    assert_eq!(single.code, 0, "{}", single.stderr);
+
+    workspace.append(
+        AREAS,
+        "\n[[area]]\nnumber = 11\nkind = \"sink\"\nprefix = \"json\"\n",
+    );
+    let overlap = workspace.xtask(&["features", "check", "--listings", LISTINGS]);
+
+    assert_eq!(
+        overlap.findings(),
+        vec![finding("two-areas", "sink:jsonl")],
+        "{}",
+        overlap.stdout
+    );
+    assert_eq!(overlap.code, 1, "{}", overlap.stderr);
+}
+
+/// A generated Feature whose kind, namespace, command group, format slug, or
+/// protocol module has no derived owner and no explicit `areas.toml` override
+/// still fails closed with `no-area`.
+#[rstest]
+#[case::unknown_namespace("operation:mystery.ping", "operation")]
+#[case::unknown_command_group("command:mystery.run", "command")]
+#[case::unindexed_error("error:mystery_failed", "error")]
+#[case::unknown_format("format:mystery-file", "format")]
+fn check_fails_closed_with_no_area_for_unmapped_generated_features(
+    #[case] id: &str,
+    #[case] kind: &str,
+) {
+    let workspace = Workspace::from_fixture("features");
+    add_excepted_feature(&workspace, id, kind, None);
+
+    let outcome = workspace.xtask(&["features", "check", "--listings", LISTINGS]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("no-area", id)],
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
 }

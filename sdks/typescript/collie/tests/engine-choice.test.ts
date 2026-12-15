@@ -83,7 +83,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
       const { logger, logged } = keepingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const engine = collie.engine();
       await collie.close();
@@ -137,7 +136,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       );
       const { logger, logged } = keepingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const engine = collie.engine();
       await collie.close();
@@ -186,7 +184,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       };
       const { logger, logged } = keepingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const engine = collie.engine();
       await collie.close();
@@ -233,7 +230,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       };
       const url = `ws://localhost:${daemon.address.slice(daemon.address.lastIndexOf(":") + 1)}`;
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, engine: { url, token: CANARY.value } });
       const engine = collie.engine();
       await collie.close();
@@ -260,7 +256,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
         "socket",
       );
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, engine: "attached" });
       const engine = collie.engine();
       await collie.close();
@@ -279,7 +274,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       const { logger, logged } = keepingLogger();
 
       const error = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         Collie.connect({ env, logger, engine: { url: "ws://127.0.0.1:1", token: CANARY.value } }),
       );
 
@@ -316,7 +310,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
         GOODFETCH_TOKEN: "a-token-it-does-not-take",
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env }));
       // The script expected another token: the Scripted engine fails its play.
       const exit = await daemon.exit;
@@ -348,10 +341,7 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       const url = `ws://${daemon.address}`;
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
 
-      const error = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-        Collie.connect({ env, engine: { url, token: CANARY.value } }),
-      );
+      const error = await failure(Collie.connect({ env, engine: { url, token: CANARY.value } }));
       // The script expected `hello`: the Scripted engine fails its play.
       const exit = await daemon.exit;
 
@@ -385,7 +375,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       );
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const engine = collie.engine();
       await collie.close();
@@ -406,7 +395,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       await writeRuntimeFile(testEnv.home, "{ half-written");
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const engine = collie.engine();
       await collie.close();
@@ -425,7 +413,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
         GOODFETCH_COLLIE_ENGINE_PATH: missing,
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env, engine: "daemon" }));
 
       expect(error).toMatchObject({
@@ -447,7 +434,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       };
       const { logger, logged } = keepingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env, logger }));
 
       expect(error).toMatchObject({ code: "setting_invalid", details: { key: "GOODFETCH_URL" } });
@@ -494,7 +480,6 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
         ...variables,
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env }));
 
       expect(error).toMatchObject({ code: "setting_invalid", details: { key } });
@@ -568,7 +553,6 @@ describe(
         );
         const { logger, logged } = keepingLogger();
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const engine = collie.engine();
         await collie.close();
@@ -675,7 +659,6 @@ describe(
         );
         const { logger, logged } = keepingLogger();
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const error = await failure(Collie.connect({ env, logger, engine: "daemon" }));
         const exit = await daemon.exit;
 
@@ -711,7 +694,6 @@ describe(
         );
         await installFoxhound(testEnv.home);
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const error = await failure(Collie.connect({ env, engine: "daemon" }));
 
         expect({ daemon: await daemon.exit, error }).toMatchObject({
@@ -745,7 +727,6 @@ describe(
         const { logger, logged } = keepingLogger();
 
         const error = await failure(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({
             env,
             logger,
@@ -772,7 +753,6 @@ describe(
         );
         const { logger, logged } = keepingLogger();
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const connecting = Collie.connect({ env, logger });
         expect(await handing.exit).toMatchObject({ code: 0 });
         // The pick starts once the Daemon that handed over has stopped.
@@ -806,7 +786,6 @@ describe(
           "socket",
         );
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const error = await failure(Collie.connect({ env, timeout: 300 }));
 
         expect(await handing.exit).toMatchObject({ code: 0 });
@@ -827,9 +806,7 @@ describe("Collie.connect() and the Daemon of the same commit", { tags: ["hermeti
     "reaches the running Daemon with engine left at auto, and an Attached engine when asked",
     { tags: ["story:11-2", "story:11-4"] },
     async ({ env, daemon, testEnv }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const onDaemon = await Collie.connect({ env });
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const attached = await Collie.connect({ env, engine: "attached" });
       const engines = [onDaemon.engine(), attached.engine()];
       await Promise.all([onDaemon.close(), attached.close()]);
@@ -862,7 +839,6 @@ describe("Collie.connect() and the Daemon of the same commit", { tags: ["hermeti
         GOODFETCH_FOXHOUND_ENGINE_PATH: "/nonexistent/goodfetch-foxhound",
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: foxhoundsOnly });
       const engine = collie.engine();
       await collie.close();
@@ -879,7 +855,6 @@ describe("Collie.connect() with engine daemon", { tags: ["hermetic"] }, () => {
     async ({ env, testEnv, processes }) => {
       const executable = toolPath(testEnv.tools, "collie");
       try {
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, engine: "daemon" });
         const engine = collie.engine();
         await collie.close();

@@ -990,10 +990,42 @@ fn size_limit_absolute_ceiling_breach_in_head_report_fails_closed() {
         br#"[{"name":"collie-client","passed":false,"size":90000,"sizeLimit":83968}]"#,
     );
 
-    let outcome = compare(&workspace, &["--size-head", "perf/size-head.json"]);
+    let outcome = compare(
+        &workspace,
+        &["--size-head", "perf/size-head.json", "--gating", "enforced"],
+    );
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
     assert_eq!(
         outcome.findings(),
+        vec![finding(
+            "size-limit-ceiling",
+            "size-limit/collie-client brotli"
+        )]
+    );
+}
+
+#[test]
+fn size_limit_absolute_ceiling_breach_in_informational_mode_is_noted_and_passes() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("perf/head.jsonl", b"");
+    workspace.write(
+        "perf/size-head.json",
+        br#"[{"name":"collie-client","passed":false,"size":90000,"sizeLimit":83968}]"#,
+    );
+
+    let outcome = compare(
+        &workspace,
+        &[
+            "--size-head",
+            "perf/size-head.json",
+            "--gating",
+            "informational",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert_eq!(
+        outcome.notes(),
         vec![finding(
             "size-limit-ceiling",
             "size-limit/collie-client brotli"

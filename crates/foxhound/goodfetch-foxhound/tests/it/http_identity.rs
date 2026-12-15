@@ -86,7 +86,7 @@ fn reads_nothing() -> impl FnMut(&mut Inside<'_>, &Value) -> Value {
 /// one a Label forced onto `browser` navigates to, the `User-Agent` among
 /// them.
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[rstest]
 #[case::a_plain_http_site("access.test")]
 #[case::a_site_in_a_secure_context("access.localhost")]
@@ -129,7 +129,7 @@ fn a_standard_sessions_http_tier_sends_its_browsers_document_request(#[case] hos
 /// order as the one a Label forced onto `browser` navigates to, `priority`
 /// included (ADR 0021; issue 2534).
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_standard_sessions_http_tier_sends_its_browsers_document_request_over_tls_http2() {
     const HOST: &str = "fetch-edge.test";
@@ -190,7 +190,7 @@ fn a_standard_sessions_http_tier_sends_its_browsers_document_request_over_tls_ht
 /// keeps it; over HTTP/1.1 (plain or over TLS), no `priority` is added
 /// (ADR 0021; issue 2534).
 ///
-/// Covers: story:5-121, story:5-124
+/// Covers: `story:5-121`, `story:5-124`
 #[test]
 fn http2_priority_follows_protocol_hops_and_caller_override() {
     const H2_HOST: &str = "fetch-edge.test";
@@ -287,7 +287,7 @@ fn http2_priority_follows_protocol_hops_and_caller_override() {
 /// read before it, its first hop and the hop its redirect leads to each
 /// carry the Session's `User-Agent` and one header set.
 ///
-/// Covers: story:5-121, story:5-124
+/// Covers: `story:5-121`, `story:5-124`
 #[test]
 fn the_robots_txt_read_and_each_redirect_hop_carry_the_sessions_identity() {
     const HOST: &str = "fetch-edge.test";
@@ -324,7 +324,7 @@ fn the_robots_txt_read_and_each_redirect_hop_carry_the_sessions_identity() {
 /// header of its own: the site receives both as the request set them, and
 /// the Session's `User-Agent` beside them.
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_requests_own_headers_stay_over_the_sessions() {
     const HOST: &str = "access.test";
@@ -383,7 +383,7 @@ fn a_requests_own_headers_stay_over_the_sessions() {
 /// and order from a page served on `http` as from a browser page (ADR 0021;
 /// issue 2536).
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[rstest]
 #[case::a_plain_http_site("access.test")]
 #[case::a_site_in_a_secure_context("access.localhost")]
@@ -490,11 +490,7 @@ fn observed(proving_ground: &ProvingGround, host: &str, target: &str) -> Vec<Obs
 /// signature on its document, its redirect hops and its robots.txt read
 /// (ADRs 0021, 0045 and 0090; issue 2497).
 ///
-/// Covers: setting:identified.contact, setting:identified.signing_key, setting:identified.signature_agent, story:5-121
-#[expect(
-    clippy::doc_markdown,
-    reason = "Covers: lists bare Feature IDs (ADR 0072)"
-)]
+/// Covers: `setting:identified.contact`, `setting:identified.signing_key`, `setting:identified.signature_agent`, `story:5-121`
 #[rstest]
 #[case::without_contact(None)]
 #[case::with_contact(Some("https://bot.example/contact"))]
@@ -616,11 +612,7 @@ fn an_identified_sessions_http_tier_sends_the_product_user_agent_and_signature(
 /// `("@authority" "signature-agent";key="sig1")`, verified by the Proving ground
 /// on robots.txt, redirect hops, and the target document (ADR 0045; #4611).
 ///
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
-#[expect(
-    clippy::doc_markdown,
-    reason = "Covers: lists bare Feature IDs (ADR 0072)"
-)]
+/// Covers: `setting:identified.signing_key`, `setting:identified.signature_agent`, `setting:identified.signature_profile`
 #[test]
 fn an_identified_sessions_http_tier_with_ietf_01_profile_sends_dictionary_signature() {
     const REDIRECT_HOST: &str = "fetch-edge.test";
@@ -693,7 +685,7 @@ fn an_identified_sessions_http_tier_with_ietf_01_profile_sends_dictionary_signat
 /// robots.txt read and redirect hops carry the same value while a request's
 /// own `Accept-Language` stays over the Session's (ADR 0021; issue 2533).
 ///
-/// Covers: story:5-121, setting:browser.locale
+/// Covers: `story:5-121`, `setting:browser.locale`
 #[test]
 fn a_standard_sessions_http_tier_matches_browser_accept_language_for_locale() {
     const HOST: &str = "access.test";
@@ -777,7 +769,7 @@ fn a_standard_sessions_http_tier_matches_browser_accept_language_for_locale() {
 /// request forced onto `http` sends the same `Accept-Language` as a Label
 /// forced onto `browser` (ADR 0021; issue 2533).
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_standard_sessions_http_tier_matches_browser_accept_language_for_host_lang() {
     const HOST: &str = "access.test";
@@ -829,11 +821,7 @@ fn a_standard_sessions_http_tier_matches_browser_accept_language_for_host_lang()
 /// rather than starting and failing asynchronously with `run_state_unavailable`
 /// (ADRs 0021 and 0045; issue 2497).
 ///
-/// Covers: setting:browser.access_mode, setting:identified.signing_key
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:browser.access_mode`, `setting:identified.signing_key`
 #[rstest]
 #[case::unsigned_identified(json!({
     "fetch": { "tier": "http" },
@@ -879,11 +867,7 @@ fn identified_crawl_with_invalid_access_mode_settings_fails_crawl_start_synchron
 /// provider's own error code rather than `run_state_unavailable` (ADR 0045;
 /// issue 2497).
 ///
-/// Covers: setting:identified.signing_key
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:identified.signing_key`
 #[test]
 fn identified_http_crawl_with_missing_signing_secret_fails_with_secret_error() {
     const HOST: &str = "access.test";
@@ -935,7 +919,7 @@ fn identified_http_crawl_with_missing_signing_secret_fails_with_secret_error() {
 /// Excluded by `.config/nextest.toml` outside `linux-arm64-gnu`,
 /// `linux-arm64-musl` and `linux-x64-musl`.
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[rstest]
 #[case::a_plain_http_site("access.test")]
 #[case::a_site_in_a_secure_context("access.localhost")]

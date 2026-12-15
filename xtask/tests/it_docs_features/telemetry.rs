@@ -1,7 +1,7 @@
 //! The no-telemetry check (ADR 0043): no key of the settings catalog could
 //! turn telemetry on, and no lockfile of the Rust, Python or pnpm workspace
 //! holds an analytics client.
-//! Covers: story:4-80, row:SC-10
+//! Covers: `story:4-80`, `row:SC-10`
 
 use rstest::rstest;
 

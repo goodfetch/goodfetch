@@ -1,0 +1,145 @@
+# OSV-Scanner advisory exceptions scoped solely to the isolated Airbyte CDK
+# runtime validation environment (`integrations/foxhound/airbyte/runtime`),
+# which is never built or published. `ci/audit.sh` runs this lockfile in its
+# own OSV-Scanner invocation so none of these exceptions reach any workspace
+# or shipped package lockfile.
+#
+# `airbyte-cdk==7.49.0` pins `nltk==3.9.4` upstream; remove when `airbyte-cdk`
+# moves to `nltk>=3.10.4` (and upstream fixes the remaining 3 `nltk` advisories).
+# Agent decision, pending owner review.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-2078"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3581"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3582"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3583"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3584"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3722"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3723"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3728"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3730"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3731"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3733"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3734"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3735"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3736"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3737"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3738"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3739"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3740"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3741"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3748"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3749"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3750"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3751"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3752"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3790"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3868"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3869"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3870"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3871"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3954"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-3955"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0 (no upstream fix)"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4318"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0 (no upstream fix)"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-597"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0 (no upstream fix)"
+
+[[IgnoredVulns]]
+id = "GHSA-j456-xh4h-cpf2"
+reason = "isolated test-only Airbyte CDK runtime (never shipped); nltk 3.9.4 pinned upstream by airbyte-cdk==7.49.0"

@@ -353,7 +353,7 @@ fn assert_no_canary_leaks(
 /// or page content, nor the webhook signing secret, proven by a canary search
 /// across every delivered header and body (#1385, #3955).
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`
 #[test]
 fn notification_delivery_carries_no_session_cookie_record_page_content_or_secret() {
     let env = TestEnv::new();

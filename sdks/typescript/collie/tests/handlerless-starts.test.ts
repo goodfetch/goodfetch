@@ -62,7 +62,6 @@ describe("A handler-less start on the Scripted engine as a Daemon", { tags: ["he
       );
       const daemon = await startScriptedDaemon(testEnv, processes, scriptPath, "socket");
       const { logger, logged } = startRecordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon", logger });
       const recipe = await collie.startRecipe("shop-prices", {
         runId: "nightly-prices",
@@ -166,7 +165,6 @@ describe(
         const scriptPath = replayWarcScript(testEnv, "run/handlerless-starts.json", replayPath);
         const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
         const { logger, logged, stderr } = startRecordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const begun = await collie.startRecipe("shop-prices", {
@@ -220,7 +218,6 @@ async function refusedTags(
   env: Record<string, string>,
   engine: "attached" | "daemon",
 ): Promise<Record<"tooMany" | "tooLong" | "unbuilt", unknown>> {
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await using collie = await Collie.connect({ env, engine });
   const replay = { kind: "plan_replay", plan: "plans/checkout.json" } as const;
   const tooMany = await failure(

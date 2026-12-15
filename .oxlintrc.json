@@ -44,7 +44,7 @@
   },
   "overrides": [
     {
-      "files": ["**/*.test.ts", "**/*.test.tsx", "**/tests/**/*.ts", "**/tests/**/*.tsx"],
+      "files": ["**/*.spec.ts", "website/tests/**/*.ts", "website/tests/**/*.tsx"],
       "rules": {
         "no-restricted-properties": [
           "error",
@@ -68,6 +68,88 @@
           {
             "property": "connect",
             "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright. A Node socket uses net.createConnection."
+          },
+          {
+            "property": "connectOverCDP",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "property": "waitForTimeout",
+            "message": "Sleeps (ADR 0068); wait with a web-first assertion or expect.poll."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperties",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Reflect",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "property": "addCookies",
+            "message": "Writes a cookie the page did not set (ADR 0068); a test starts with no cookie."
+          },
+          {
+            "property": "setStorageState",
+            "message": "Writes cookies and storage the page did not set (ADR 0068); a test starts with none."
+          },
+          {
+            "object": "document",
+            "property": "cookie",
+            "message": "Touches a cookie in the page (ADR 0068); a test starts with no cookie."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/tests/**/*.ts", "**/tests/**/*.tsx"],
+      "excludeFiles": [
+        "**/*.spec.ts",
+        "website/tests/**/*.ts",
+        "website/tests/**/*.tsx",
+        "sdks/typescript/**"
+      ],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "property": "newContext",
+            "message": "Makes a context of its own, or an API request context (ADR 0068); take the context or request fixture of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "browser",
+            "property": "newPage",
+            "message": "Makes a context of its own (ADR 0068); take the page fixture, or call context.newPage()."
+          },
+          {
+            "property": "launchPersistentContext",
+            "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "property": "launch",
+            "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "chromium",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "firefox",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "webkit",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
             "property": "connectOverCDP",
@@ -114,7 +196,13 @@
       }
     },
     {
-      "files": ["**/*.spec.ts"],
+      "files": [
+        "sdks/typescript/**/*.test.ts",
+        "sdks/typescript/**/*.test.tsx",
+        "sdks/typescript/**/tests/**/*.ts",
+        "sdks/typescript/**/tests/**/*.tsx"
+      ],
+      "excludeFiles": ["**/*.spec.ts"],
       "rules": {
         "no-restricted-properties": [
           "error",
@@ -136,8 +224,19 @@
             "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
+            "object": "chromium",
             "property": "connect",
-            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright. A Node socket uses net.createConnection."
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "firefox",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "webkit",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
             "property": "connectOverCDP",
@@ -163,6 +262,7 @@
             "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
           },
           {
+            "object": "context",
             "property": "addCookies",
             "message": "Writes a cookie the page did not set (ADR 0068); a test starts with no cookie."
           },
@@ -174,8 +274,91 @@
             "object": "document",
             "property": "cookie",
             "message": "Touches a cookie in the page (ADR 0068); a test starts with no cookie."
+          },
+          {
+            "object": "expect",
+            "property": "poll",
+            "message": "Polls in-process state (docs/testing/flaky-tests-and-live-checks.md); await the stand-in's signal instead, or disable with why no signal exists."
           }
         ]
+      }
+    },
+    {
+      "files": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.spec.ts",
+        "**/tests/**/*.ts",
+        "**/tests/**/*.tsx",
+        "test-support/typescript/src/fixtures.ts",
+        "test-support/typescript/src/playwright.ts"
+      ],
+      "rules": {
+        "no-empty-pattern": "off"
+      }
+    },
+    {
+      "files": ["crates/goodfetch-page/src/**/*.js"],
+      "rules": {
+        "unicorn/consistent-function-scoping": "off"
+      }
+    },
+    {
+      "files": ["website/**/*.jsx", "website/**/*.tsx"],
+      "plugins": [
+        "eslint",
+        "typescript",
+        "unicorn",
+        "oxc",
+        "import",
+        "promise",
+        "node",
+        "vitest",
+        "jsx-a11y"
+      ],
+      "rules": {
+        "jsx-a11y/alt-text": "error",
+        "jsx-a11y/anchor-ambiguous-text": "error",
+        "jsx-a11y/anchor-has-content": "error",
+        "jsx-a11y/anchor-is-valid": "error",
+        "jsx-a11y/aria-activedescendant-has-tabindex": "error",
+        "jsx-a11y/aria-props": "error",
+        "jsx-a11y/aria-proptypes": "error",
+        "jsx-a11y/aria-role": "error",
+        "jsx-a11y/aria-unsupported-elements": "error",
+        "jsx-a11y/autocomplete-valid": "error",
+        "jsx-a11y/click-events-have-key-events": "error",
+        "jsx-a11y/control-has-associated-label": "error",
+        "jsx-a11y/heading-has-content": "error",
+        "jsx-a11y/html-has-lang": "error",
+        "jsx-a11y/iframe-has-title": "error",
+        "jsx-a11y/img-redundant-alt": "error",
+        "jsx-a11y/interactive-supports-focus": "error",
+        "jsx-a11y/label-has-associated-control": "error",
+        "jsx-a11y/lang": "error",
+        "jsx-a11y/media-has-caption": "error",
+        "jsx-a11y/mouse-events-have-key-events": "error",
+        "jsx-a11y/no-access-key": "error",
+        "jsx-a11y/no-aria-hidden-on-focusable": "error",
+        "jsx-a11y/no-autofocus": "error",
+        "jsx-a11y/no-distracting-elements": "error",
+        "jsx-a11y/no-interactive-element-to-noninteractive-role": "error",
+        "jsx-a11y/no-noninteractive-element-interactions": "error",
+        "jsx-a11y/no-noninteractive-element-to-interactive-role": "error",
+        "jsx-a11y/no-noninteractive-tabindex": [
+          "error",
+          {
+            "tags": ["figure"],
+            "roles": ["tabpanel"]
+          }
+        ],
+        "jsx-a11y/no-redundant-roles": "error",
+        "jsx-a11y/no-static-element-interactions": "error",
+        "jsx-a11y/prefer-tag-over-role": "error",
+        "jsx-a11y/role-has-required-aria-props": "error",
+        "jsx-a11y/role-supports-aria-props": "error",
+        "jsx-a11y/scope": "error",
+        "jsx-a11y/tabindex-no-positive": "error"
       }
     }
   ],

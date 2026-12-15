@@ -201,7 +201,7 @@ fn most_in_flight_while_others_wait(requests: &[Answered], host: &str) -> usize 
         .unwrap_or_default()
 }
 
-/// Covers: story:3-47, setting:crawl.domain_order
+/// Covers: `story:3-47`, `setting:crawl.domain_order`
 #[rstest]
 #[case::by_default(None)]
 #[case::round_robin(Some("round_robin"))]
@@ -238,7 +238,7 @@ fn a_heavy_domain_listed_first_lets_the_small_ones_take_their_turns(#[case] orde
     );
 }
 
-/// Covers: story:3-49
+/// Covers: `story:3-49`
 #[test]
 fn a_seeds_priority_orders_its_domain_and_never_another() {
     let env = TestEnv::new();
@@ -270,7 +270,7 @@ fn a_seeds_priority_orders_its_domain_and_never_another() {
     );
 }
 
-/// Covers: story:3-51, setting:admission.max_requests_per_minute
+/// Covers: `story:3-51`, `setting:admission.max_requests_per_minute`
 #[test]
 fn a_rate_cap_spaces_a_crawls_requests_whatever_its_concurrency() {
     let env = TestEnv::new();
@@ -292,7 +292,7 @@ fn a_rate_cap_spaces_a_crawls_requests_whatever_its_concurrency() {
     );
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_crawls_work_items_are_journaled_with_their_domain_and_its_drained_queues_released() {
     let env = TestEnv::new();
@@ -330,7 +330,7 @@ fn a_crawls_work_items_are_journaled_with_their_domain_and_its_drained_queues_re
 /// the domain holds no turn for 2 s while the others go, and its retry
 /// waits them out (ADRs 0004, 0021 and 0086).
 ///
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_domain_whose_first_byte_timed_out_backs_off_while_the_others_go() {
     let env = TestEnv::new();
@@ -404,7 +404,7 @@ fn a_domain_whose_first_byte_timed_out_backs_off_while_the_others_go() {
 /// the domain's next request waits its first backoff, from 2 s to 6 s,
 /// while the others go (ADRs 0021, 0053 and 0118).
 ///
-/// Covers: story:3-80, setting:politeness.sharing
+/// Covers: `story:3-80`, `setting:politeness.sharing`
 #[rstest::rstest]
 fn a_429_a_handler_met_backs_its_domain_off_while_the_others_go(
     #[values("shared", "run")] sharing: &str,
@@ -556,12 +556,12 @@ fn after_a_429(env: &TestEnv, run_id: &str, settings: &Value) -> Vec<(String, Du
 /// `politeness.backoff.enabled` off the domain's next request goes at once
 /// (ADRs 0118 and 0138).
 #[rstest::rstest]
-/// Covers: story:3-80, setting:politeness.backoff.initial
+/// Covers: `story:3-80`, `setting:politeness.backoff.initial`
 #[case::backoff_on(
     json!({ "politeness": { "backoff": { "initial": 10_000, "max": 60_000 } } }),
     Duration::from_secs(10)..=Duration::from_secs(30),
 )]
-/// Covers: setting:politeness.backoff.enabled
+/// Covers: `setting:politeness.backoff.enabled`
 #[case::backoff_off(
     json!({ "politeness": { "backoff": { "enabled": false } } }),
     Duration::ZERO..=Duration::ZERO,
@@ -640,7 +640,7 @@ fn crawled_with(
 /// itself in memory (#2171): nothing more is sent to it before then, while
 /// the other domains go (ADR 0118).
 ///
-/// Covers: story:3-159, setting:politeness.sharing
+/// Covers: `story:3-159`, `setting:politeness.sharing`
 #[rstest::rstest]
 #[case::too_many_requests(("blocked", false, json!({ "cause": "rate_limit", "retry_after": "2026-01-05T09:00:30Z" })))]
 #[case::unavailable(("response_unavailable", true, json!({ "status": 503, "retry_after": "2026-01-05T09:00:30Z" })))]
@@ -675,7 +675,7 @@ fn a_retry_after_a_handler_met_holds_its_domain_until_the_time_the_site_asked(
 /// its 429 still holds the domain until the time the site asked, 30 s,
 /// while the other domains go (ADRs 0118 and 0138).
 ///
-/// Covers: story:3-159
+/// Covers: `story:3-159`
 #[test]
 fn with_politeness_off_a_retry_after_still_holds_its_domain_until_the_time_the_site_asked() {
     let env = TestEnv::new();
@@ -769,7 +769,7 @@ fn crawled_at(
 /// the value as the site sent it; it adds no wait, so after the 503 the
 /// domain's next request waits only its first backoff (ADR 0118).
 ///
-/// Covers: story:3-159
+/// Covers: `story:3-159`
 #[rstest]
 fn a_retry_after_that_does_not_parse_is_noted_and_adds_no_wait(#[values(503, 302)] status: u16) {
     let env = TestEnv::new();
@@ -805,7 +805,7 @@ fn a_retry_after_that_does_not_parse_is_noted_and_adds_no_wait(#[values(503, 302
 /// wait and the Run trace notes nothing; nor does it note one the engine
 /// does not read, on a document's 200 (ADR 0118).
 ///
-/// Covers: story:3-159
+/// Covers: `story:3-159`
 #[rstest]
 #[case::zero_on_a_503(503, "zero")]
 #[case::a_past_date_on_a_503(503, "past")]
@@ -824,7 +824,7 @@ fn a_retry_after_that_asks_no_wait_is_not_noted(#[case] status: u16, #[case] for
 /// on its 302 that does not parse is noted once, naming the sitemap's
 /// crawl request (ADR 0118).
 ///
-/// Covers: story:3-159
+/// Covers: `story:3-159`
 #[test]
 fn a_sitemap_s_redirect_notes_a_retry_after_that_does_not_parse() {
     let env = TestEnv::new();
@@ -872,7 +872,7 @@ fn a_sitemap_s_redirect_notes_a_retry_after_that_does_not_parse() {
 /// the setting, the other domains go, and the Run finishes `incomplete`
 /// with both listed for `run.retry_failed` (ADR 0118).
 ///
-/// Covers: story:3-160, setting:politeness.retry_after.max, error:response_unavailable, operation:run.failed_requests
+/// Covers: `story:3-160`, `setting:politeness.retry_after.max`, `error:response_unavailable`, `operation:run.failed_requests`
 #[test]
 fn a_retry_after_past_the_bound_ends_its_domains_requests_failed_unsent() {
     let env = TestEnv::new();
@@ -943,7 +943,7 @@ fn a_retry_after_past_the_bound_ends_its_domains_requests_failed_unsent() {
 /// `failed` unsent, though the site's time is by then within the bound,
 /// while the other domains go (ADR 0118).
 ///
-/// Covers: story:3-160, setting:politeness.retry_after.max, error:response_unavailable, operation:run.failed_requests
+/// Covers: `story:3-160`, `setting:politeness.retry_after.max`, `error:response_unavailable`, `operation:run.failed_requests`
 #[test]
 fn a_retry_after_past_the_bound_is_judged_when_the_site_asked_however_late_its_failure_comes() {
     let env = TestEnv::new();
@@ -1011,7 +1011,7 @@ fn a_slow_domain_among_fast_ones() -> (Value, impl Fn(&str) -> Duration) {
 /// one goes to the domain with the fewest in flight; at `round_robin` it
 /// takes one each turn and comes to hold all four, today's order (#2197).
 ///
-/// Covers: story:3-47, setting:crawl.domain_order
+/// Covers: `story:3-47`, `setting:crawl.domain_order`
 #[rstest]
 #[case::by_default(None, 1)]
 #[case::fewest_in_flight(Some("fewest_in_flight"), 1)]
@@ -1049,7 +1049,7 @@ fn a_slow_domain_holds_its_share_of_the_requests_in_flight(
 /// waits for it, so every key a free request goes to has none: both
 /// orders send the same requests at the same moments (#2197).
 ///
-/// Covers: story:3-47, setting:crawl.domain_order, setting:politeness.domain.concurrency
+/// Covers: `story:3-47`, `setting:crawl.domain_order`, `setting:politeness.domain.concurrency`
 #[test]
 fn one_request_per_domain_key_in_flight_gives_the_same_order_either_way() {
     let sent = |order: &str| {
@@ -1079,7 +1079,7 @@ fn one_request_per_domain_key_in_flight_gives_the_same_order_either_way() {
 /// reports unreadable feeds in `sources` with their URL and why while the
 /// others go on (ADR 0139, issue 1851).
 ///
-/// Covers: row:CO-101
+/// Covers: `row:CO-101`
 #[test]
 fn syndication_seeds_read_all_three_formats_and_report_unreadable_sources() {
     let env = TestEnv::new();
@@ -1262,7 +1262,7 @@ fn code_free_declaration_accepts_syndication_seed() {
 /// 0105, #239, #1024); missing crawl requests fail with `response_not_recorded`
 /// without retry and appear in the Run report's `recording.misses`.
 ///
-/// Covers: story:6-249, story:6-52, story:6-53
+/// Covers: `story:6-249`, `story:6-52`, `story:6-53`
 #[test]
 fn a_replaying_crawl_takes_no_politeness_permit_delay_or_backoff() {
     let env = TestEnv::new();
@@ -1448,7 +1448,7 @@ fn write_replay_robots_warc(path: &std::path::Path) {
 /// reads as no rules and is listed in `recording.misses` (ADRs 0086 and 0105,
 /// #1024).
 ///
-/// Covers: story:6-249, story:6-52, story:6-53
+/// Covers: `story:6-249`, `story:6-52`, `story:6-53`
 #[test]
 fn a_replaying_crawl_reads_robots_txt_sitemaps_and_redirects_at_zero_delay() {
     let env = TestEnv::new();

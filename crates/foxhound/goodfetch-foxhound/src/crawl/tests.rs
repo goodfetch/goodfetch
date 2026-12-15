@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::any::Any;
 
 use goodfetch_protocol::foxhound::crawl::HandlerFailedDetails;
@@ -35,7 +30,7 @@ fn editions(key: &str) -> DatasetDeclaration<Edition> {
 /// crawl declares the others alone, a Dataset without a schema keyed by
 /// any field.
 ///
-/// Covers: story:11-1057, error:dataset_duplicate, error:dataset_key_invalid
+/// Covers: `story:11-1057`, `error:dataset_duplicate`, `error:dataset_key_invalid`
 #[test]
 fn a_second_dataset_and_a_key_its_schema_does_not_require_are_refused_as_declared() {
     let mut crawl = Crawl::new();
@@ -113,7 +108,7 @@ fn a_handlers_panic_is_handler_failed_of_the_exception_type_panic() {
 /// raises it itself, so no exercise record of a test that connects can show it (ADR
 /// 0072): this test, which never reaches `rpc`, declares it.
 ///
-/// Covers: error:label_unhandled
+/// Covers: `error:label_unhandled`
 #[test]
 fn a_label_left_unhandled_beside_a_handled_one_refuses_the_start_with_label_unhandled() {
     let mut crawl = Crawl::new();
@@ -438,6 +433,171 @@ fn async_crawl_handler_attaches_attempt_pair_on_session_new_page() {
     });
 
     assert_attempt_new_pages(&seen, &[("req-a", 1), ("req-b", 2)]);
+}
+
+async fn run_fake_hook_session_engine(
+    mut lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    run_id: &str,
+) -> Vec<(String, Value)> {
+    let mut recorded = Vec::new();
+    let mut hook_answered = false;
+    let mut finish_id: Option<Value> = None;
+
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let id = message["id"].clone();
+        match message["method"].as_str() {
+            Some("hello") => {
+                write_result(
+                    &mut writer,
+                    &id,
+                    &json!({
+                        "protocol_version": "0.1", "product": "foxhound",
+                        "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                    }),
+                )
+                .await;
+            }
+            Some("crawl.start") => {
+                write_result(
+                    &mut writer,
+                    &id,
+                    &json!({
+                        "run_id": run_id, "lifecycle": "running", "needs": "foxhound",
+                        "started_as": "new", "seeds": [],
+                    }),
+                )
+                .await;
+                write_json(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": "hook-req-1",
+                        "method": "crawl_hook.handle",
+                        "params": {
+                            "run_id": run_id,
+                            "hook": "open_sibling",
+                            "stage": "page_ready",
+                            "crawl_request": {
+                                "id": "req-hook",
+                                "url": "https://shop.test/req-hook",
+                                "label": "page",
+                                "method": "GET",
+                            },
+                            "attempt": 1,
+                            "lease_epoch": 3,
+                            "page": {
+                                "page_id": "page-req-hook",
+                                "session_id": "session-hook-7",
+                            },
+                            "tier": "browser",
+                        },
+                    }),
+                )
+                .await;
+            }
+            Some("session.new_page") => {
+                recorded.push(("session.new_page".to_owned(), message["params"].clone()));
+                write_result(
+                    &mut writer,
+                    &id,
+                    &json!({ "page_id": "opened-sibling", "session_id": "session-hook-7" }),
+                )
+                .await;
+            }
+            Some("page.close") => write_result(&mut writer, &id, &json!({})).await,
+            Some("run.report" | "run.finish") if hook_answered => {
+                write_result(&mut writer, &id, &finished_crawl_report(run_id)).await;
+            }
+            Some("run.report" | "run.finish") => finish_id = Some(id),
+            Some("run.abort") => {
+                write_result(&mut writer, &id, &finished_crawl_report(run_id)).await;
+            }
+            None if id == json!("hook-req-1") => {
+                assert!(
+                    message.get("error").is_none(),
+                    "hook returned error instead of result: {message}"
+                );
+                hook_answered = true;
+                if let Some(pending) = finish_id.take() {
+                    write_result(&mut writer, &pending, &finished_crawl_report(run_id)).await;
+                }
+            }
+            _ => {}
+        }
+    }
+    recorded
+}
+
+/// Async page Hooks wire `HookPageRef`'s real `session_id` (never empty `""`)
+/// and attempt lease onto `ctx.page().session().new_page()` (BUG-01).
+#[test]
+fn async_page_hook_wires_real_session_id_and_attempt_on_session_new_page() {
+    use std::sync::Arc;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+
+    use super::{HookOn, PageHookContext, Seed, StartCrawl};
+    use crate::crawl_requests::CrawlRequests;
+
+    let (network, lines, writer) = scripted_network();
+    let runtime = goodfetch_test_support::runtime();
+    let seen = runtime.block_on(async {
+        let peer = run_fake_hook_session_engine(lines, writer, "run-async-hook");
+        let program = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                foxhound_hello(),
+            )
+            .await
+            .unwrap();
+            let requests = Arc::new(CrawlRequests::default());
+            let mut crawl = Crawl::new();
+            let page = crawl.label::<Value>("page").unwrap();
+            crawl
+                .page_ready(
+                    HookOn::from(&page).named("open_sibling"),
+                    |ctx: PageHookContext<Value>| async move {
+                        assert_eq!(ctx.page().session().id().0, "session-hook-7");
+                        let sibling = ctx.page().session().new_page().await?;
+                        assert_eq!(sibling.session().id().0, "session-hook-7");
+                        sibling.close().await?;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            crawl
+                .handle(&page, |_ctx: CrawlContext<Value>| async { Ok(()) })
+                .unwrap();
+
+            let run = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/req-hook", &page, Value::Null)],
+            )
+            .await
+            .unwrap();
+            let report = crawl.serve(&run).await.unwrap();
+            assert_eq!(
+                report.report.lifecycle,
+                goodfetch_protocol::run::Lifecycle::Finished
+            );
+            connection.close().await.unwrap();
+        };
+        let (recorded, ()) = tokio::join!(peer, program);
+        recorded
+    });
+
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "session.new_page");
+    assert_eq!(seen[0].1["session_id"], json!("session-hook-7"));
+    assert_eq!(seen[0].1["attempt"]["crawl_request_id"], json!("req-hook"));
+    assert_eq!(seen[0].1["attempt"]["lease_epoch"], json!(3));
 }
 
 #[expect(

@@ -1,4 +1,4 @@
-//! Covers: row:SC-05
+//! Covers: `row:SC-05`
 
 use std::io::Write as _;
 
@@ -106,12 +106,8 @@ fn the_limits_are_read_from_a_runs_settings() {
 /// refused when it is set, so `config explain` never shows a limit the
 /// engine does not apply; 1024 itself is taken.
 ///
-/// Covers: setting:network.max_json_depth, error:setting_invalid
+/// Covers: `setting:network.max_json_depth`, `error:setting_invalid`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn a_json_depth_past_one_thousand_twenty_four_is_setting_invalid() {
     let read = |depth: u64| {
         let Value::Object(given) = json!({ "network": { "max_json_depth": depth } }) else {

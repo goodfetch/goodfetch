@@ -6,10 +6,6 @@
 //! Run's writer lock and never resumes it; and a key out of shape is
 //! refused with `value_invalid` naming it.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests hold the Run's lock file and read its run file themselves; their SQL statement is their own, on no Shared path (ADR 0140)"
 )]
@@ -69,7 +65,7 @@ fn run_row(folder: &Path) -> Value {
 /// naming the key and what is wrong with it. Each way a key is out of shape
 /// is a case of the engine's own tests; one stands for them here.
 ///
-/// Covers: story:6-32, story:6-34, operation:run.resume, operation:key_value_store.set, operation:key_value_store.get, error:value_invalid
+/// Covers: `story:6-32`, `story:6-34`, `operation:run.resume`, `operation:key_value_store.set`, `operation:key_value_store.get`, `error:value_invalid`
 #[test]
 fn a_value_set_before_a_kill_is_found_by_the_run_resumed_by_its_id_and_from_its_checkpoint_elsewhere()
  {
@@ -143,7 +139,7 @@ fn a_value_set_before_a_kill_is_found_by_the_run_resumed_by_its_id_and_from_its_
 /// answer what was set, a write is refused with `run_not_found`, and the
 /// Run stays as it was, in its first run epoch and running.
 ///
-/// Covers: story:6-35, operation:key_value_store.get, operation:key_value_store.keys
+/// Covers: `story:6-35`, `operation:key_value_store.get`, `operation:key_value_store.keys`
 #[test]
 fn a_view_of_a_run_no_process_holds_reads_its_store_without_its_writer_lock_and_never_resumes_it() {
     let env = TestEnv::new();

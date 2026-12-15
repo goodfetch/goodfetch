@@ -2,10 +2,6 @@
 //! `interception.spec.ts` "should work with glob", without a base URL),
 //! each expected value the one Playwright 1.64.1's `urlMatches` gives, and
 //! the rules every glob keeps, as properties.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::page::PatternConstruct;
@@ -14,7 +10,7 @@ use rstest::rstest;
 
 use super::UrlPattern;
 
-/// Covers: story:5-43
+/// Covers: `story:5-43`
 #[rstest]
 #[case::double_star_then_extension("**/*.js", "https://localhost:8080/foo.js", true)]
 #[case::another_extension("**/*.css", "https://localhost:8080/foo.js", false)]
@@ -123,7 +119,7 @@ fn a_glob_matches_the_urls_playwright_matches(
     assert_eq!(pattern.matches(url), matches);
 }
 
-/// Covers: story:5-43
+/// Covers: `story:5-43`
 #[rstest]
 #[case::unmatched_opening_brace("**/{a,b", PatternConstruct::UnmatchedBrace)]
 #[case::unmatched_closing_brace("**/a}", PatternConstruct::UnmatchedBrace)]
@@ -134,7 +130,7 @@ fn a_glob_playwright_refuses_is_refused(#[case] glob: &str, #[case] construct: P
     assert_eq!(refused.construct(), construct);
 }
 
-/// Covers: error:pattern_unsupported
+/// Covers: `error:pattern_unsupported`
 #[test]
 fn a_refused_pattern_raises_pattern_unsupported() {
     let refused = UrlPattern::regex("a(?=b)").unwrap_err();
@@ -142,7 +138,7 @@ fn a_refused_pattern_raises_pattern_unsupported() {
     assert_eq!(CallError::from(refused).code(), "pattern_unsupported");
 }
 
-/// Covers: error:pattern_unsupported
+/// Covers: `error:pattern_unsupported`
 #[rstest]
 #[case::named_backreference_python("(?P<x>a)(?P=x)", PatternConstruct::Backreference)]
 #[case::named_backreference_js(r"(?<x>a)\k<x>", PatternConstruct::Backreference)]
@@ -175,7 +171,7 @@ fn refused_regex_construct_classification_handles_classes_and_utf8(
     assert_eq!(refused.construct(), expected);
 }
 
-/// Covers: error:pattern_unsupported
+/// Covers: `error:pattern_unsupported`
 #[test]
 fn cached_regex_compiles_once_and_reuses_the_engine_cache() {
     let work = goodfetch_counted_work::CountedWork::default();
@@ -242,7 +238,7 @@ fn url() -> impl Strategy<Value = (String, Vec<String>, String)> {
 proptest! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: story:5-43
+    /// Covers: `story:5-43`
     #[test]
     fn a_double_star_matches_every_url((_, _, url) in url()) {
         let pattern = UrlPattern::glob("**").unwrap();
@@ -250,7 +246,7 @@ proptest! {
         prop_assert!(pattern.matches(&url));
     }
 
-    /// Covers: story:5-43
+    /// Covers: `story:5-43`
     #[test]
     fn a_double_star_then_the_last_segment_matches_the_url((_, segments, url) in url()) {
         let glob = format!("**/{}", segments.last().unwrap());
@@ -259,7 +255,7 @@ proptest! {
         prop_assert!(pattern.matches(&url));
     }
 
-    /// Covers: story:5-43
+    /// Covers: `story:5-43`
     #[test]
     fn a_single_star_matches_one_path_segment_only((host, segments, url) in url()) {
         let glob = format!("https://{host}/*");
@@ -268,7 +264,7 @@ proptest! {
         prop_assert_eq!(pattern.matches(&url), segments.len() == 1);
     }
 
-    /// Covers: story:5-43
+    /// Covers: `story:5-43`
     #[test]
     fn a_glob_of_a_url_matches_that_url_and_not_a_longer_one((_, _, url) in url()) {
         let longer = url.clone() + "x";

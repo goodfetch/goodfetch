@@ -6,10 +6,6 @@
 //! positive control, succeeds; under its domain's exception the same
 //! request succeeds, and the Provenance of its Records marks the exception
 //! with the key it accepted.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
@@ -159,7 +155,7 @@ fn requests_to(proving_ground: &ProvingGround, host: &str) -> usize {
 /// is marked in Provenance with the exception and the key it pinned; the
 /// verified host's Record carries no mark.
 ///
-/// Covers: story:4-104, story:4-106, error:certificate_invalid, setting:tls.accept_invalid_certs, setting:tls.trusted_cas, setting:fetch.tier
+/// Covers: `story:4-104`, `story:4-106`, `error:certificate_invalid`, `setting:tls.accept_invalid_certs`, `setting:tls.trusted_cas`, `setting:fetch.tier`
 #[test]
 fn an_invalid_certificate_fails_its_request_unretried_and_its_exception_marks_the_records() {
     let env = TestEnv::new();
@@ -226,7 +222,7 @@ fn an_invalid_certificate_fails_its_request_unretried_and_its_exception_marks_th
 /// key it pinned, as on `http`; the verified host's Record, terminated for
 /// its trusted authority with no exception, carries no mark.
 ///
-/// Covers: story:4-106, setting:tls.accept_invalid_certs, setting:fetch.tier
+/// Covers: `story:4-106`, `setting:tls.accept_invalid_certs`, `setting:fetch.tier`
 #[test]
 fn a_browser_page_fetched_under_an_exception_marks_its_records() {
     let env = TestEnv::new();

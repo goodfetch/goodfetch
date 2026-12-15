@@ -1,11 +1,11 @@
 //! The tests the base lists and the head does not: the Floor's "no skipped
 //! or deleted test without a `Quality-change` trailer" (`TESTING.md`), read
-//! from what each runner collects rather than from the diff's lines. A test
-//! removed from one file and another of its name added elsewhere then no
-//! longer cancel out, as they do for the floor guard; a test renamed, moved
-//! to another module or file, or no longer compiled in is deleted under the
-//! ID it had. Each fails the selection unless a trailer of the change from
-//! the base to HEAD names that ID.
+//! from what each runner collects and unified with `floor_guard::moves` for
+//! 1-for-1 cross-file/cross-module move cancellation. A test moved to another
+//! file or module keeping the same leaf name cancels out once; a test deleted,
+//! renamed, collapsed (2-to-1), or no longer compiled in fails the selection
+//! unless a trailer names that ID, a module/suite prefix, or a bulk-deletion
+//! manifest.
 //!
 //! An rstest case is matched on its description, not its number: rstest
 //! names each case `case_<n>_<description>`, `<n>` its position zero-padded
@@ -22,6 +22,7 @@ use anyhow::Result;
 
 use crate::check::Finding;
 use crate::floor_guard::Trailers;
+use crate::floor_guard::moves::filter_unmoved_deleted;
 use crate::runners::{Runner, TestId};
 
 /// What the trailers make of the deleted tests.
@@ -47,25 +48,39 @@ pub(super) fn judge(
         let Some(base_tests) = at_base.get(runner) else {
             continue;
         };
-        let listed: BTreeSet<Cow<'_, str>> = head
+        let head_listed: BTreeSet<Cow<'_, str>> = head
             .iter()
             .map(|test| matched_name(*runner, test))
             .collect();
-        deleted.extend(
-            base_tests
-                .iter()
-                .filter(|test| !listed.contains(&matched_name(*runner, test)))
-                .map(|test| {
-                    Finding::new(
-                        "deleted-test",
-                        test.to_string(),
-                        format!(
-                            "{} lists it at the base and not at the head (range `{range}`; inspect with `git log --stat {range}`); a `Quality-change` trailer naming this test ID records why, and names its replacement",
-                            runner.name()
-                        ),
-                    )
-                }),
-        );
+        let base_listed: BTreeSet<Cow<'_, str>> = base_tests
+            .iter()
+            .map(|test| matched_name(*runner, test))
+            .collect();
+        let removed: Vec<(&TestId, String)> = base_tests
+            .iter()
+            .filter_map(|test| {
+                let matched = matched_name(*runner, test);
+                (!head_listed.contains(&matched)).then(|| (test, matched.into_owned()))
+            })
+            .collect();
+        let added: Vec<String> = head
+            .iter()
+            .filter_map(|test| {
+                let matched = matched_name(*runner, test);
+                (!base_listed.contains(&matched)).then(|| matched.into_owned())
+            })
+            .collect();
+        let unmoved = filter_unmoved_deleted(*runner, removed, added);
+        deleted.extend(unmoved.into_iter().map(|test| {
+            Finding::new(
+                "deleted-test",
+                test.to_string(),
+                format!(
+                    "{} lists it at the base and not at the head (range `{range}`; inspect with `git log --stat {range}`); a `Quality-change` trailer naming this test ID, a module prefix, or a bulk-deletion manifest records why and names its replacement",
+                    runner.name()
+                ),
+            )
+        }));
     }
     if deleted.is_empty() {
         return Ok(Judged {

@@ -4,10 +4,6 @@
 //! given as the connection's environment map; and the members generated
 //! from the catalog (ADR 0099), the `catalog-mapping` client conformance
 //! case in `linked` mode.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -65,7 +61,7 @@ fn options(env: &TestEnv) -> ConnectOptions {
     ConnectOptions::default().environment(env.env_os())
 }
 
-/// Covers: story:11-3, story:11-11, story:11-59
+/// Covers: `story:11-3`, `story:11-11`, `story:11-59`
 #[test]
 fn a_program_connects_starts_a_run_finishes_it_and_closes_on_a_single_threaded_runtime() {
     let env = TestEnv::new();
@@ -89,7 +85,7 @@ fn a_program_connects_starts_a_run_finishes_it_and_closes_on_a_single_threaded_r
     });
 }
 
-/// Covers: story:11-3, story:11-59
+/// Covers: `story:11-3`, `story:11-59`
 #[test]
 fn a_scope_lends_its_connection_to_the_body_and_closes_it_after() {
     let env = TestEnv::new();
@@ -110,7 +106,7 @@ fn a_scope_lends_its_connection_to_the_body_and_closes_it_after() {
     );
 }
 
-/// Covers: story:11-3
+/// Covers: `story:11-3`
 #[test]
 fn a_program_without_async_connects_starts_a_run_finishes_it_and_closes() {
     let env = TestEnv::new();
@@ -133,7 +129,7 @@ fn a_program_without_async_connects_starts_a_run_finishes_it_and_closes() {
 /// `blocking` inside an async runtime hands each call to the connection's
 /// own runtime and waits on a channel: it never enters a runtime, which
 /// would panic here, and blocks only the thread that calls it.
-/// Covers: story:11-59
+/// Covers: `story:11-59`
 #[test]
 fn blocking_inside_an_async_runtime_never_nests_a_runtime() {
     let env = TestEnv::new();
@@ -151,7 +147,7 @@ fn blocking_inside_an_async_runtime_never_nests_a_runtime() {
 /// member a Run takes from the catalog reaches its operation, and once the
 /// connection is closed every member fails with `closed` before it is
 /// sent.
-/// Covers: story:11-178
+/// Covers: `story:11-178`
 #[test]
 fn the_members_generated_from_the_catalog_reach_the_engine() {
     let _case =
@@ -204,7 +200,7 @@ fn the_members_generated_from_the_catalog_reach_the_engine() {
 /// `a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up`.
 /// A `Duration` is never negative nor infinite, so zero is the one value to
 /// refuse.
-/// Covers: story:11-40, setting:timeout.run, operation:run.finish
+/// Covers: `story:11-40`, `setting:timeout.run`, `operation:run.finish`
 #[test]
 fn a_run_finishes_with_its_timeout_left_out_or_given_as_a_duration() {
     let _case = ClientCaseRun::start(
@@ -237,7 +233,7 @@ fn a_run_finishes_with_its_timeout_left_out_or_given_as_a_duration() {
 /// The case's refusal: a call's `Duration::ZERO` is refused with
 /// `setting_invalid` naming the setting it would set, given as an argument,
 /// and the null form (ADR 0080).
-/// Covers: story:11-42, error:setting_invalid, setting:timeout.close, operation:run.stop
+/// Covers: `story:11-42`, `error:setting_invalid`, `setting:timeout.close`, `operation:run.stop`
 #[test]
 fn a_zero_duration_is_refused_naming_the_setting_and_the_null_form() {
     let env = TestEnv::new();
@@ -272,7 +268,7 @@ fn a_zero_duration_is_refused_naming_the_setting_and_the_null_form() {
 /// The case's null form: `.no_timeout()` sends `null`, so the call waits
 /// with no deadline of its own, in place of the Run's `timeout.close` (ADR
 /// 0080).
-/// Covers: story:11-40, setting:timeout.close, operation:run.stop
+/// Covers: `story:11-40`, `setting:timeout.close`, `operation:run.stop`
 #[test]
 fn no_timeout_waits_for_the_stop_with_no_deadline() {
     let env = TestEnv::new();
@@ -293,7 +289,7 @@ fn no_timeout_waits_for_the_stop_with_no_deadline() {
 /// engine starts (ADRs 0080 and 0083). A linked engine always answers
 /// `hello`, so the deadline passing is `goodfetch-collie-client`'s
 /// `an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states`.
-/// Covers: story:11-41, story:11-42, setting:timeout.connect
+/// Covers: `story:11-41`, `story:11-42`, `setting:timeout.connect`
 #[test]
 fn connect_takes_its_timeout_left_out_given_or_none_and_refuses_zero() {
     let _case = ClientCaseRun::start(
@@ -334,7 +330,7 @@ fn connect_takes_its_timeout_left_out_given_or_none_and_refuses_zero() {
 }
 
 /// The same members, through `blocking`, under the same names.
-/// Covers: story:11-178
+/// Covers: `story:11-178`
 #[test]
 fn blocking_repeats_the_members_generated_from_the_catalog() {
     let env = TestEnv::new();

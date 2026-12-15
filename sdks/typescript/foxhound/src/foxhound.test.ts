@@ -30,7 +30,6 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
 
 /** The error `Foxhound.connect()` fails with when `env` is its environment map. */
 function connectFailure(env: Readonly<Record<string, string>>): Promise<unknown> {
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   return failure(Foxhound.connect({ env }));
 }
 
@@ -412,7 +411,6 @@ describe("Foxhound on edge runtimes", { tags: ["story:13-43"] }, () => {
       const remote = { url: "ws://127.0.0.1:1", token: "unused-token" };
 
       const fetchErr = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         Foxhound.connect({
           engine: remote,
           env: envCase.env,
@@ -431,7 +429,6 @@ describe("Foxhound on edge runtimes", { tags: ["story:13-43"] }, () => {
       });
 
       const sinkErr = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         Foxhound.connect({
           engine: remote,
           env: envCase.env,
@@ -451,7 +448,6 @@ describe("Foxhound on edge runtimes", { tags: ["story:13-43"] }, () => {
       for (const choice of ["attached", "daemon", "auto", undefined] as const) {
         const expectedKind = choice ?? "auto";
         const engineErr = await failure(
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Foxhound.connect({
             ...(choice === undefined ? {} : { engine: choice }),
             env: envCase.env,

@@ -78,7 +78,7 @@ fn metered_site(
 /// of the attempt's task) returns its pending bytes to 0, and the peak metric
 /// reports the highest pending bytes observed (#3244).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn every_end_of_an_attempt_returns_its_pending_bytes_to_zero() {
     let env = TestEnv::new();
@@ -174,7 +174,7 @@ fn every_end_of_an_attempt_returns_its_pending_bytes_to_zero() {
 
 /// Aborting a Run while a page is served returns its pending bytes to 0 (#3244).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:run.abort
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:run.abort`
 #[test]
 fn aborting_a_run_while_a_page_is_served_returns_pending_bytes_to_zero() {
     let env = TestEnv::new();
@@ -239,7 +239,7 @@ fn aborting_a_run_while_a_page_is_served_returns_pending_bytes_to_zero() {
 /// (`null`), rejects invalid values, is locked by Operator policy, and carries
 /// spec #2194's explain description (#3244).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:config.explain, error:setting_invalid, error:setting_locked
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:config.explain`, `error:setting_invalid`, `error:setting_locked`
 #[test]
 fn max_pending_bytes_is_validated_layered_locked_and_explained() {
     assert!(
@@ -379,7 +379,7 @@ fn max_pending_bytes_is_validated_layered_locked_and_explained() {
 /// time spent held, and releasing held handlers lets the remaining pages
 /// proceed (#3245).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start, operation:run.progress
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`, `operation:run.progress`
 #[test]
 fn past_max_pending_bytes_no_new_lease_is_issued_until_handlers_catch_up() {
     let env = TestEnv::new();
@@ -509,7 +509,7 @@ fn past_max_pending_bytes_no_new_lease_is_issued_until_handlers_catch_up() {
 /// Under `waiting`, a body larger than `crawl.analysis.max_pending_bytes` still
 /// goes through when nothing is pending and nothing is in flight (#3245).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn a_body_larger_than_max_pending_bytes_still_goes_through_when_idle() {
     let env = TestEnv::new();
@@ -585,7 +585,7 @@ fn a_body_larger_than_max_pending_bytes_still_goes_through_when_idle() {
 /// Unsetting `crawl.analysis.max_pending_bytes` (`null`) reproduces today's
 /// handler-concurrency-only bound (#3244, #3245).
 ///
-/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn unset_max_pending_bytes_reproduces_today_behaviour() {
     let env = TestEnv::new();
@@ -659,7 +659,7 @@ fn unset_max_pending_bytes_reproduces_today_behaviour() {
 /// `all_bodies`), and refuses invalid `all_bodies` combinations at crawl start
 /// naming both settings and their layers (#3247).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:config.explain, operation:crawl.start, error:setting_invalid, error:setting_locked
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:config.explain`, `operation:crawl.start`, `error:setting_invalid`, `error:setting_locked`
 #[test]
 fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinations() {
     let env = TestEnv::new();
@@ -908,7 +908,7 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
 /// pending bytes never exceed the budget, and the peak reads at most the budget
 /// (#3247).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn all_bodies_bounds_pending_bytes_and_in_flight_requests_to_budget() {
     let env = TestEnv::new();
@@ -1086,7 +1086,7 @@ impl goodfetch_fetch_tier::Transport for GatedTransport {
 ///   before any attempt ends;
 /// - `F3.actor_round_trips` stays at most 1 per page (#3248).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
     let env = TestEnv::new();
@@ -1415,7 +1415,7 @@ fn run_hedge_under_budget(budget: u64, max_body: usize) -> (usize, usize, f64, f
 /// - at budget 2 × `network.max_body_size`, a 2nd copy IS sent, and both a
 ///   winning 2nd copy and a cancelled 2nd copy return pending bytes to 0 (#3249).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:fetch.hedge.enabled, operation:crawl.start
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:fetch.hedge.enabled`, `operation:crawl.start`
 #[test]
 fn all_bodies_hedge_second_copy_respects_budget_room_and_returns_on_cancel() {
     let max_body: usize = 4_096;
@@ -1491,7 +1491,7 @@ impl goodfetch_fetch_tier::Transport for FailingTransport {
 /// a 403/500 refusal, a failed connection, and a sampled Label all stay within
 /// the budget and return pending bytes to 0 (#3249).
 ///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`
 #[test]
 fn all_bodies_cut_refused_failed_and_sampled_return_pending_bytes_to_zero() {
     let env = TestEnv::new();

@@ -28,7 +28,7 @@ fn field<'a>(stdout: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no `{name}:` line in:\n{stdout}"))
 }
 
-/// Covers: story:11-207, command:run.finish
+/// Covers: `story:11-207`, `command:run.finish`
 #[test]
 fn two_time_zones_print_one_instant_with_their_offsets_and_json_prints_it_in_utc() {
     let env = TestEnv::new();
@@ -67,7 +67,7 @@ fn two_time_zones_print_one_instant_with_their_offsets_and_json_prints_it_in_utc
     );
 }
 
-/// Covers: story:11-207, command:run.finish
+/// Covers: `story:11-207`, `command:run.finish`
 #[rstest]
 #[case::de_de("de-DE")]
 #[case::fr_fr("fr-FR")]
@@ -96,7 +96,7 @@ fn human_output_reads_no_locale(#[case] locale: &str) {
     );
 }
 
-/// Covers: story:11-208, command:engine.info
+/// Covers: `story:11-208`, `command:engine.info`
 #[rstest]
 #[case::no_color_empty(&[])]
 #[case::color_auto(&["--color", "auto"])]
@@ -125,7 +125,7 @@ fn without_trace_lines() -> TestEnv {
     env
 }
 
-/// Covers: story:11-208, command:engine.info
+/// Covers: `story:11-208`, `command:engine.info`
 #[rstest]
 #[case::stripped_colour_equals_no_color(ColourProperty::StrippedColourEqualsNoColor)]
 #[case::empty_no_color_keeps_colour(ColourProperty::EmptyNoColorKeepsColour)]
@@ -138,7 +138,7 @@ fn a_results_colour_never_carries_meaning_alone(#[case] property: ColourProperty
     assert!(checked.is_ok(), "{checked:?}");
 }
 
-/// Covers: story:11-208, command:run.finish
+/// Covers: `story:11-208`, `command:run.finish`
 #[rstest]
 #[case::stripped_colour_equals_no_color(ColourProperty::StrippedColourEqualsNoColor)]
 #[case::empty_no_color_keeps_colour(ColourProperty::EmptyNoColorKeepsColour)]
@@ -151,7 +151,7 @@ fn a_failures_colour_never_carries_meaning_alone(#[case] property: ColourPropert
     assert!(checked.is_ok(), "{checked:?}");
 }
 
-/// Covers: story:11-208, command:engine.info
+/// Covers: `story:11-208`, `command:engine.info`
 #[test]
 fn progress_shows_on_a_terminal_and_is_erased_before_the_result() {
     let env = without_trace_lines();
@@ -165,7 +165,7 @@ fn progress_shows_on_a_terminal_and_is_erased_before_the_result() {
     );
 }
 
-/// Covers: story:11-208, command:engine.info
+/// Covers: `story:11-208`, `command:engine.info`
 #[test]
 fn progress_never_reaches_a_pipe() {
     let env = TestEnv::new();

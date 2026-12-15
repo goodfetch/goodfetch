@@ -51,7 +51,7 @@ fn platform(text: &str) -> keyring_core::error::PlatformError {
     Box::new(io::Error::other(text.to_owned()))
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::no_entry(Error::NoEntry, Meaning::Missing)]
 #[case::no_storage_access(Error::NoStorageAccess(platform("locked")), Meaning::Refused)]
@@ -67,7 +67,7 @@ fn the_keychains_failures_translate_each_to_its_meaning(
     assert_eq!(meaning(&keychain::translate(error)), expected);
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[cfg(target_os = "linux")]
 #[rstest]
 #[case::service_unknown(
@@ -118,7 +118,7 @@ fn the_secret_services_failures_translate_each_to_its_meaning(
     assert_eq!(meaning(&failure), expected);
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::no_matching_keys(DecryptError::NoMatchingKeys, Meaning::Refused)]
 #[case::unknown_format(DecryptError::UnknownFormat, Meaning::Refused)]
@@ -147,7 +147,7 @@ fn the_encrypted_local_files_failures_translate_each_to_its_meaning(
     assert_eq!(meaning(&failure), expected);
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[test]
 fn a_partys_own_text_is_in_no_log_line_and_no_formatted_failure() {
     let env = TestEnv::new();
@@ -239,7 +239,7 @@ fn through(
         .block_on(secrets.resolve(&reference(text), &for_the_key(None, &[])))
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[test]
 fn a_keychain_item_resolves_through_keychain_and_a_missing_one_is_missing() {
     let env = TestEnv::new();
@@ -267,7 +267,7 @@ fn a_keychain_item_resolves_through_keychain_and_a_missing_one_is_missing() {
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[test]
 fn a_keychain_reference_on_a_host_with_no_keychain_is_not_configured_naming_secretfile() {
     let env = TestEnv::new();

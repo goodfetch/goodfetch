@@ -11,10 +11,6 @@
     clippy::too_many_lines,
     reason = "end-to-end stdio JSON-RPC session exercises initialize, list, success call, error call, and clean EOF"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::Stdio;
@@ -28,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
 
-/// Covers: story:11-222, story:11-229, command:mcp
+/// Covers: `story:11-222`, `story:11-229`, `command:mcp`
 #[test]
 fn mcp_stdio_strict_stdout_serves_tools_and_error_result_under_trace_logging() {
     let env = TestEnv::new();
@@ -189,7 +185,7 @@ fn mcp_stdio_strict_stdout_serves_tools_and_error_result_under_trace_logging() {
     assert!(status.success(), "mcp server exited cleanly: {status}");
 }
 
-/// Covers: story:11-222, story:11-229, command:mcp
+/// Covers: `story:11-222`, `story:11-229`, `command:mcp`
 #[test]
 fn mcp_stdio_rmcp_client_connects_and_calls_tools_on_binary() {
     let env = TestEnv::new();
@@ -242,7 +238,7 @@ fn mcp_stdio_rmcp_client_connects_and_calls_tools_on_binary() {
     });
 }
 
-/// Covers: story:11-223, story:11-224, setting:mcp.profile
+/// Covers: `story:11-223`, `story:11-224`, `setting:mcp.profile`
 #[test]
 fn mcp_stdio_profile_flag_and_setting_select_profile() {
     let env = TestEnv::new();
@@ -315,7 +311,7 @@ fn mcp_stdio_profile_flag_and_setting_select_profile() {
     });
 }
 
-/// Covers: story:11-234
+/// Covers: `story:11-234`
 #[test]
 fn mcp_stdio_serves_embedded_docs_and_skills_matching_skill_install_digests() {
     use std::collections::BTreeMap;
@@ -421,7 +417,7 @@ fn mcp_stdio_serves_embedded_docs_and_skills_matching_skill_install_digests() {
     });
 }
 
-/// Covers: story:11-220, command:mcp
+/// Covers: `story:11-220`, `command:mcp`
 #[test]
 fn mcp_http_startup_record_pure_stdout_and_endpoint_table() {
     use std::io::{BufRead as _, BufReader, Read as _};
@@ -568,7 +564,7 @@ fn mcp_http_startup_record_pure_stdout_and_endpoint_table() {
     );
 }
 
-/// Covers: story:11-231
+/// Covers: `story:11-231`
 #[test]
 fn mcp_http_two_concurrent_sessions_run_independently_on_binary() {
     use std::io::{BufRead as _, BufReader};
@@ -677,7 +673,7 @@ fn reqwest_client(extra_roots: &[rustls::pki_types::CertificateDer<'static>]) ->
         .unwrap()
 }
 
-/// Covers: story:11-221, setting:mcp.oauth.issuer, setting:mcp.oauth.audience, setting:daemon.tls.cert_file, setting:daemon.tls.key_file, error:setting_invalid
+/// Covers: `story:11-221`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`, `setting:daemon.tls.cert_file`, `setting:daemon.tls.key_file`, `error:setting_invalid`
 #[test]
 fn mcp_http_non_loopback_refuses_without_tls_or_oauth_keys() {
     let run_remote = |config_toml: &str| {
@@ -838,7 +834,7 @@ fn sign_test_jwt(key: &ed25519_dalek::SigningKey, kid: &str, claims: &Value) -> 
     format!("{input}.{}", BASE64URL_NOPAD.encode(&sig.to_bytes()))
 }
 
-/// Covers: story:11-221, setting:mcp.oauth.issuer, setting:mcp.oauth.audience, setting:daemon.tls.cert_file, setting:daemon.tls.key_file
+/// Covers: `story:11-221`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`, `setting:daemon.tls.cert_file`, `setting:daemon.tls.key_file`
 #[test]
 fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_scripted_engine() {
     use std::io::{BufRead as _, BufReader};
@@ -1136,7 +1132,7 @@ fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_script
     }
 }
 
-/// Covers: story:11-234
+/// Covers: `story:11-234`
 #[test]
 fn mcp_embeds_every_collie_docs_page_including_index_and_mcp_frameworks() {
     let env = TestEnv::new();
@@ -1272,7 +1268,7 @@ fn mcp_embeds_every_collie_docs_page_including_index_and_mcp_frameworks() {
 /// Regression test for S4: `mcp --http <occupied-addr>` fails to bind and
 /// exits promptly without hanging on `wait_for_shutdown_signal()` / `audit_owner.stop()`.
 ///
-/// Covers: story:11-220
+/// Covers: `story:11-220`
 #[test]
 fn mcp_http_bind_error_exits_promptly_without_hanging() {
     let env = TestEnv::new();
@@ -1314,7 +1310,7 @@ fn mcp_http_bind_error_exits_promptly_without_hanging() {
 /// (renewing its *group redirect* row in `usage-ledger.sqlite`) before emitting
 /// its `{ address, token }` startup record on stdout.
 ///
-/// Covers: story:11-220, command:mcp
+/// Covers: `story:11-220`, `command:mcp`
 #[test]
 fn mcp_http_in_process_announces_readiness_only_after_group_resume_completes() {
     use std::io::Read as _;
@@ -1389,7 +1385,7 @@ fn mcp_http_in_process_announces_readiness_only_after_group_resume_completes() {
 /// proves `notifications/cancelled` sends `$/cancel` to the Scripted engine and
 /// a `progressToken` receives `run.progress` and `warning` notifications.
 ///
-/// Covers: story:11-222, story:11-229
+/// Covers: `story:11-222`, `story:11-229`
 #[test]
 fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binary() {
     let env = TestEnv::new();

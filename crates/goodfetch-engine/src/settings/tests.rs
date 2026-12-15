@@ -1,9 +1,5 @@
 //! The settings resolver through its interface, in process (spec #213's
 //! module seam): layers given as the files and values each layer writes.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -133,7 +129,7 @@ fn every_layer_sets_navigation() -> Layers {
     }
 }
 
-/// Covers: story:3-86, setting:timeout.navigation
+/// Covers: `story:3-86`, `setting:timeout.navigation`
 #[test]
 fn the_highest_layer_that_sets_a_value_wins_where_nothing_locked_it() {
     let effective = resolved(&every_layer_sets_navigation());
@@ -157,7 +153,7 @@ fn the_highest_layer_that_sets_a_value_wins_where_nothing_locked_it() {
     );
 }
 
-/// Covers: story:3-86
+/// Covers: `story:3-86`
 #[rstest]
 #[case::the_default(SettingsLayer::Default, json!(30_000))]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, json!(1_000))]
@@ -180,7 +176,7 @@ fn a_value_set_in_one_layer_is_the_effective_one_with_that_layer(
 /// `null` clears a setting that can be cleared, over a lower layer's value
 /// (ADR 0083's three states).
 ///
-/// Covers: story:3-86, setting:timeout.run
+/// Covers: `story:3-86`, `setting:timeout.run`
 #[test]
 fn null_from_the_run_clears_a_lower_layers_value() {
     let mut layers = only(SettingsLayer::Run, "timeout.run", &Value::Null);
@@ -198,7 +194,7 @@ fn null_from_the_run_clears_a_lower_layers_value() {
 /// A setting reads as its kind's type: a clearable one as an `Option`,
 /// `None` once a layer cleared it.
 ///
-/// Covers: story:3-86, setting:timeout.run, setting:timeout.navigation
+/// Covers: `story:3-86`, `setting:timeout.run`, `setting:timeout.navigation`
 #[test]
 fn a_setting_reads_as_its_kind_and_a_cleared_one_as_none() {
     let set = resolved(&only(SettingsLayer::Run, "timeout.run", &json!(3_600_000)));
@@ -221,7 +217,7 @@ fn a_setting_reads_as_its_kind_and_a_cleared_one_as_none() {
 /// A Run of a Product that does not honour a key reads its catalog
 /// default, as a scope that resolved no settings does.
 ///
-/// Covers: story:3-86, setting:provenance.log, setting:crawl.max_requests
+/// Covers: `story:3-86`, `setting:provenance.log`, `setting:crawl.max_requests`
 #[test]
 fn a_key_the_runs_product_does_not_honour_reads_as_its_catalog_default() {
     let collie = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
@@ -242,7 +238,7 @@ fn a_key_the_runs_product_does_not_honour_reads_as_its_catalog_default() {
 /// Reading a setting as a type its kind is not is a mistake of the
 /// reading code, refused at once rather than read as some default.
 ///
-/// Covers: story:3-86, setting:timeout.navigation
+/// Covers: `story:3-86`, `setting:timeout.navigation`
 #[test]
 fn a_setting_read_as_another_kind_is_refused() {
     let effective = resolved(&Layers::default());
@@ -254,7 +250,7 @@ fn a_setting_read_as_another_kind_is_refused() {
     assert!(read.is_err(), "{read:?}");
 }
 
-/// Covers: story:3-86, setting:egress.offline
+/// Covers: `story:3-86`, `setting:egress.offline`
 #[rstest]
 #[case::by_default(None, false)]
 #[case::from_user_configuration(Some(true), true)]
@@ -275,7 +271,7 @@ fn offline_is_off_unless_a_layer_turns_it_on(#[case] set: Option<bool>, #[case] 
     );
 }
 
-/// Covers: story:3-86, story:3-88
+/// Covers: `story:3-86`, `story:3-88`
 #[rstest]
 #[case::user_configuration(SettingsLayer::UserConfiguration)]
 #[case::project_configuration(SettingsLayer::ProjectConfiguration)]
@@ -423,7 +419,7 @@ fn every_other_run_layer_value_replaces_a_registered_one(#[case] origin: RunOrig
     );
 }
 
-/// Covers: story:3-88, story:3-89
+/// Covers: `story:3-88`, `story:3-89`
 #[test]
 fn a_locked_value_says_the_layer_that_locked_it() {
     let layers = Layers {
@@ -448,7 +444,7 @@ fn a_locked_value_says_the_layer_that_locked_it() {
     );
 }
 
-/// Covers: story:3-134, setting:network.resolve
+/// Covers: `story:3-134`, `setting:network.resolve`
 #[test]
 fn resolve_gives_each_host_its_addresses_for_a_resolvers_mapping() {
     let effective = resolved(&only(
@@ -469,7 +465,7 @@ fn resolve_gives_each_host_its_addresses_for_a_resolvers_mapping() {
     );
 }
 
-/// Covers: story:3-134, setting:network.resolve
+/// Covers: `story:3-134`, `setting:network.resolve`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy)]
 #[case::user_configuration(SettingsLayer::UserConfiguration)]
@@ -484,7 +480,7 @@ fn resolve_maps_host_names_from_every_layer(#[case] layer: SettingsLayer) {
     assert_eq!(effective.value(catalog_key("network.resolve")), &mapping);
 }
 
-/// Covers: story:3-87
+/// Covers: `story:3-87`
 #[test]
 fn a_recipes_declared_setting_is_locked_for_its_users() {
     let layers = Layers {
@@ -501,7 +497,7 @@ fn a_recipes_declared_setting_is_locked_for_its_users() {
     assert_eq!(refused.code(), "setting_locked");
 }
 
-/// Covers: story:3-87
+/// Covers: `story:3-87`
 #[test]
 fn a_recipes_declared_setting_says_the_recipe_locked_it() {
     let layers = Layers {
@@ -528,7 +524,7 @@ fn bounded() -> Exposure {
     }
 }
 
-/// Covers: story:3-87
+/// Covers: `story:3-87`
 #[rstest]
 #[case::within_its_bounds(json!(7_000), true)]
 #[case::at_its_maximum(json!(10_000), true)]
@@ -555,7 +551,7 @@ fn a_recipes_exposed_setting_takes_a_value_within_its_bounds(
     assert_eq!(outcome.is_ok(), accepted);
 }
 
-/// Covers: story:3-87
+/// Covers: `story:3-87`
 #[test]
 fn a_value_outside_a_recipes_bounds_names_the_bounds_as_its_limit() {
     let layers = Layers {
@@ -587,7 +583,7 @@ fn a_value_outside_a_recipes_bounds_names_the_bounds_as_its_limit() {
 /// on, keeps its runs from switching it off; one that exposes it unbounded
 /// lets the run switch it off, which then weakens the run (positive
 /// control).
-/// Covers: story:4-75, setting:security.audit_chain, error:setting_locked
+/// Covers: `story:4-75`, `setting:security.audit_chain`, `error:setting_locked`
 #[rstest]
 #[case::declared_on(recipe(json!({ "security": { "audit_chain": true } }), &[]), Err("setting_locked"))]
 #[case::exposed_held_on(
@@ -635,7 +631,7 @@ fn a_recipe_caps_a_security_control_its_runs_would_switch_off(
 /// run from turning robots.txt off (ADRs 0028 and 0086), so a shared
 /// Daemon can forbid it; a Recipe that exposes it unbounded lets the run
 /// turn it off, which then weakens the run (positive control).
-/// Covers: story:4-119, setting:site_preferences.respect_robots_txt, error:setting_locked
+/// Covers: `story:4-119`, `setting:site_preferences.respect_robots_txt`, `error:setting_locked`
 #[rstest]
 #[case::locked_by_the_operator_policy(
     Some(policy(json!({}), json!({ "site_preferences": { "respect_robots_txt": true } }), json!({}))),
@@ -693,7 +689,7 @@ fn a_policy_or_a_recipe_keeps_a_run_from_turning_robots_txt_off(
 
 /// The keys a Recipe and the run only narrow, or never set (spec #213's
 /// story 90): each refused when it widens or sets what is reserved.
-/// Covers: story:3-90, story:5-101, setting:paid_fetch.domains, setting:paid_fetch.max_price_per_page, setting:consent.domains, setting:wall.domains, setting:wall.refetch_domains, setting:wall.denied_domains, setting:tls.trusted_cas, setting:tls.accept_invalid_certs, setting:paid_fetch.exchange_rates, setting:paid_fetch.chain_rpc_endpoints
+/// Covers: `story:3-90`, `story:5-101`, `setting:paid_fetch.domains`, `setting:paid_fetch.max_price_per_page`, `setting:consent.domains`, `setting:wall.domains`, `setting:wall.refetch_domains`, `setting:wall.denied_domains`, `setting:tls.trusted_cas`, `setting:tls.accept_invalid_certs`, `setting:paid_fetch.exchange_rates`, `setting:paid_fetch.chain_rpc_endpoints`
 #[rstest]
 #[case::paid_fetch_domains_widened_by_the_run(
     "paid_fetch.domains", json!(["shop.example"]), SettingsLayer::Run, json!(["shop.example", "other.example"])
@@ -755,7 +751,7 @@ fn a_key_reserved_to_lower_layers_refuses_a_wider_value_from_above(
 /// and a run that list a domain with it are refused, whatever the lower
 /// layers set, and user and project configuration set it (positive
 /// control).
-/// Covers: story:4-37, setting:tls.accept_invalid_certs
+/// Covers: `story:4-37`, `setting:tls.accept_invalid_certs`
 #[rstest]
 #[case::from_a_recipe(SettingsLayer::Recipe, false)]
 #[case::from_the_run(SettingsLayer::Run, false)]
@@ -781,7 +777,7 @@ fn any_is_taken_from_configuration_only(#[case] layer: SettingsLayer, #[case] ta
 
 /// Story 4-34 (ADR 0042): a Recipe and a run set a domain's client
 /// certificate as configuration does, unlike `tls.trusted_cas`.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[rstest]
 #[case::from_a_recipe(SettingsLayer::Recipe)]
 #[case::from_the_run(SettingsLayer::Run)]
@@ -802,7 +798,7 @@ fn a_client_certificate_is_taken_from_a_recipe_and_the_run(#[case] layer: Settin
 /// Story 4-34: a client certificate's key given as a raw value, from any
 /// layer, is refused with `setting_invalid` naming the setting, and
 /// neither the error's message nor its reason repeats the key.
-/// Covers: story:4-34, setting:tls.client_certificates, error:setting_invalid
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `error:setting_invalid`
 #[rstest]
 #[case::from_the_run(SettingsLayer::Run)]
 #[case::from_user_configuration(SettingsLayer::UserConfiguration)]
@@ -832,7 +828,7 @@ fn a_raw_client_key_is_refused_with_setting_invalid_without_its_value(
     );
 }
 
-/// Covers: story:3-90, setting:paid_fetch.domains, setting:paid_fetch.max_price_per_page, setting:consent.domains, setting:wall.domains, setting:wall.refetch_domains, setting:tls.accept_invalid_certs
+/// Covers: `story:3-90`, `setting:paid_fetch.domains`, `setting:paid_fetch.max_price_per_page`, `setting:consent.domains`, `setting:wall.domains`, `setting:wall.refetch_domains`, `setting:tls.accept_invalid_certs`
 #[rstest]
 #[case::paid_fetch_domains_narrowed(
     "paid_fetch.domains", json!(["shop.example", "other.example"]), SettingsLayer::Run, json!(["shop.example"])
@@ -872,7 +868,7 @@ fn a_key_reserved_to_lower_layers_takes_a_narrower_value_from_above(
     );
 }
 
-/// Covers: story:3-90, setting:filter_lists.extra
+/// Covers: `story:3-90`, `setting:filter_lists.extra`
 #[rstest]
 #[case::from_configuration(SettingsLayer::UserConfiguration, true)]
 #[case::from_the_run(SettingsLayer::Run, false)]
@@ -896,7 +892,7 @@ fn a_filter_lists_scriptlets_run_only_when_configuration_set_it(
     );
 }
 
-/// Covers: story:3-90, setting:session.source
+/// Covers: `story:3-90`, `setting:session.source`
 #[test]
 fn a_recipe_never_sets_session_source() {
     let layers = only(
@@ -910,7 +906,7 @@ fn a_recipe_never_sets_session_source() {
     assert_eq!(refused.code(), "setting_locked");
 }
 
-/// Covers: story:6-252, setting:session.pool.sources
+/// Covers: `story:6-252`, `setting:session.pool.sources`
 #[test]
 fn a_plugin_manifest_cannot_set_session_pool_sources() {
     let refused = serde_json::from_value::<goodfetch_protocol::plugin::PluginManifest>(json!({
@@ -935,7 +931,7 @@ fn a_plugin_manifest_cannot_set_session_pool_sources() {
     );
 }
 
-/// Covers: story:6-252, setting:session.pool.sources
+/// Covers: `story:6-252`, `setting:session.pool.sources`
 #[test]
 fn a_recipe_never_sets_session_pool_sources() {
     let layers = only(
@@ -952,7 +948,7 @@ fn a_recipe_never_sets_session_pool_sources() {
     assert_eq!(refused.code(), "setting_locked");
 }
 
-/// Covers: story:6-252, setting:session.pool.sources
+/// Covers: `story:6-252`, `setting:session.pool.sources`
 #[test]
 fn a_recipe_exposes_session_pool_sources_for_its_users_to_set() {
     let sources = json!([
@@ -985,7 +981,7 @@ fn a_recipe_exposes_session_pool_sources_for_its_users_to_set() {
     );
 }
 
-/// Covers: story:6-252, setting:session.pool.sources, error:setting_invalid
+/// Covers: `story:6-252`, `setting:session.pool.sources`, `error:setting_invalid`
 #[test]
 fn session_pool_sources_refuses_a_subdomain_in_domains() {
     let refused = Values::read(
@@ -1024,7 +1020,7 @@ fn session_pool_sources_refuses_a_subdomain_in_domains() {
     );
 }
 
-/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+/// Covers: `story:6-252`, `story:6-254`, `setting:session.pool.sources`, `error:setting_invalid`
 #[test]
 fn session_pool_sources_refuses_exempt_sources_in_multi_entry_list_and_allows_single_entry() {
     for list in [
@@ -1078,7 +1074,7 @@ fn session_pool_sources_refuses_exempt_sources_in_multi_entry_list_and_allows_si
     .expect("single-entry exempt session.pool.sources remains valid");
 }
 
-/// Covers: story:3-90, setting:session.source
+/// Covers: `story:3-90`, `setting:session.source`
 #[test]
 fn a_recipe_exposes_session_source_for_its_users_to_set() {
     let layers = Layers {
@@ -1107,7 +1103,7 @@ fn a_recipe_exposes_session_source_for_its_users_to_set() {
     );
 }
 
-/// Covers: story:3-91, setting:delivery.write_ids_and_epochs, setting:delivery.report_guarantee_class, setting:webhook.signing, setting:secrets.by_reference
+/// Covers: `story:3-91`, `setting:delivery.write_ids_and_epochs`, `setting:delivery.report_guarantee_class`, `setting:webhook.signing`, `setting:secrets.by_reference`
 #[rstest]
 fn an_honesty_guarantee_stays_locked_whatever_the_layer(
     #[values(
@@ -1144,7 +1140,7 @@ fn an_honesty_guarantee_stays_locked_whatever_the_layer(
     );
 }
 
-/// Covers: story:3-91
+/// Covers: `story:3-91`
 #[test]
 fn an_honesty_guarantee_says_the_default_locked_it() {
     let effective = resolved(&Layers::default());
@@ -1156,7 +1152,7 @@ fn an_honesty_guarantee_says_the_default_locked_it() {
     );
 }
 
-/// Covers: story:3-136, setting:browser_cache.max_unused_age
+/// Covers: `story:3-136`, `setting:browser_cache.max_unused_age`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1177,7 +1173,7 @@ fn browser_cache_max_unused_age_is_set_only_by_the_machines_own_layers(
 /// `browser_cache.verify` has `Authority::Machine` so a project file, Recipe,
 /// or run cannot weaken or override the machine's verification policy (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1199,7 +1195,7 @@ fn browser_cache_verify_is_set_only_by_the_machines_own_layers(
 /// so a program or Recipe cannot suppress a user's Limit threshold
 /// Notifications (ADR 0041).
 ///
-/// Covers: story:3-73, story:11-273, setting:usage.thresholds
+/// Covers: `story:3-73`, `story:11-273`, `setting:usage.thresholds`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1221,7 +1217,7 @@ fn usage_thresholds_is_set_only_by_the_machines_own_layers(
 /// `null`, and is set only in user configuration or an Operator policy so a
 /// program or Recipe cannot suppress cookie-expiry warnings (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[test]
 fn saved_identity_cookie_expiry_window_defaults_to_three_days_and_clears_to_null() {
     use goodfetch_protocol::page::identity::{
@@ -1248,7 +1244,7 @@ fn saved_identity_cookie_expiry_window_defaults_to_three_days_and_clears_to_null
     );
 }
 
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1272,7 +1268,7 @@ fn saved_identity_cookie_expiry_window_is_set_only_by_the_machines_own_layers(
 /// it, so only the machine's own layers set one (ADR 0028): a project file,
 /// a Recipe and a Run are refused.
 ///
-/// Covers: story:11-262, setting:notifications.channels
+/// Covers: `story:11-262`, `setting:notifications.channels`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1297,7 +1293,7 @@ fn notifications_channels_is_set_only_by_the_machines_own_layers(
     assert_eq!(outcome.err().map(|error| error.code()), refused);
 }
 
-/// Covers: setting:stealth.allowed_builds
+/// Covers: `setting:stealth.allowed_builds`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, Some("setting_not_applicable"))]
@@ -1325,7 +1321,7 @@ fn stealth_allowed_builds_is_set_only_in_an_operator_policy(
 /// Recipe and a `settings` option are refused naming the project file
 /// (ADR 0083).
 ///
-/// Covers: setting:timeout.connect
+/// Covers: `setting:timeout.connect`
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, Some("setting_not_applicable"))]
 #[case::user_configuration(SettingsLayer::UserConfiguration, Some("setting_not_applicable"))]
@@ -1358,7 +1354,7 @@ fn timeout_connect_is_set_only_in_the_project_file(
 /// configuration and an Operator policy, and refused from the project file,
 /// a Recipe and a Run, naming where they are set (ADR 0046).
 ///
-/// Covers: setting:cache.max_size, setting:cache.max_age_ceiling, error:setting_not_applicable
+/// Covers: `setting:cache.max_size`, `setting:cache.max_age_ceiling`, `error:setting_not_applicable`
 #[rstest]
 fn the_response_caches_bounds_are_set_in_configuration_or_policy_only(
     #[values(("cache.max_size", json!(1_000_000)), ("cache.max_age_ceiling", json!(60_000)))]
@@ -1395,7 +1391,7 @@ fn the_response_caches_bounds_are_set_in_configuration_or_policy_only(
 /// reach the Client's transport, so each is refused naming `connect()`
 /// (issue 2518).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue, error:setting_not_applicable
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`, `error:setting_not_applicable`
 #[rstest]
 fn a_clients_own_bound_is_refused_outside_connect(
     #[values(
@@ -1430,7 +1426,7 @@ fn a_clients_own_bound_is_refused_outside_connect(
 /// A Client's own bound set in `connect()`'s own `settings`, the run
 /// layer, is taken there (issue 2518).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`
 #[rstest]
 fn a_clients_own_bound_set_in_connect_is_taken(
     #[values(
@@ -1449,7 +1445,7 @@ fn a_clients_own_bound_set_in_connect_is_taken(
 /// With nothing set, a Client's own bound keeps its default: 10,000 calls,
 /// 64 MiB and 1,024 events (issue 2518).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`
 #[rstest]
 #[case::pending_calls("connection.max_pending_calls", 10_000)]
 #[case::queued_write_bytes("connection.max_queued_write_bytes", 67_108_864)]
@@ -1467,7 +1463,7 @@ fn a_clients_own_bound_keeps_its_default(#[case] key: &str, #[case] default: u64
 /// `timeout.connect` is 30 s by default, which `config explain` shows set
 /// by the default layer (ADR 0083).
 ///
-/// Covers: setting:timeout.connect
+/// Covers: `setting:timeout.connect`
 #[test]
 fn timeout_connect_is_thirty_seconds_by_default() {
     let effective = resolved(&Layers::default());
@@ -1489,7 +1485,7 @@ fn user_and_run(set: Value, run: Value) -> Layers {
     }
 }
 
-/// Covers: story:8-5, story:8-6, setting:stealth.human_input
+/// Covers: `story:8-5`, `story:8-6`, `setting:stealth.human_input`
 #[rstest]
 #[case::set_for_the_run_of_a_standard_session(
     user_and_run(json!({}), json!({ "stealth.human_input": true })),
@@ -1534,7 +1530,7 @@ fn an_inherited_stealth_item_yields_to_an_access_mode_that_is_not_stealth(
     assert_eq!(setting.get("yields_to").cloned(), yields_to);
 }
 
-/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id, setting:browser.headless, setting:browser.viewport, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+/// Covers: `story:11-74`, `setting:session.source`, `setting:browser.locale`, `setting:browser.timezone_id`, `setting:browser.headless`, `setting:browser.viewport`, `setting:browser.access_mode`, `setting:stealth.human_input`, `setting:stealth.fingerprint_method`
 #[test]
 fn session_explain_overlays_own_settings_and_source_with_locks_and_yielding() {
     use goodfetch_protocol::settings::session_source::SessionSource;
@@ -1644,7 +1640,7 @@ fn session_explain_overlays_own_settings_and_source_with_locks_and_yielding() {
     );
 }
 
-/// Covers: story:11-74, setting:session.source, setting:browser.headless, setting:browser.viewport, setting:browser.locale, setting:stealth.human_input
+/// Covers: `story:11-74`, `setting:session.source`, `setting:browser.headless`, `setting:browser.viewport`, `setting:browser.locale`, `setting:stealth.human_input`
 #[test]
 fn session_explain_marks_inherited_browser_settings_yielding_to_borrowed_source() {
     use goodfetch_protocol::settings::session_source::SessionSource;
@@ -1699,7 +1695,7 @@ fn session_explain_marks_inherited_browser_settings_yielding_to_borrowed_source(
     }
 }
 
-/// Covers: story:11-74, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+/// Covers: `story:11-74`, `setting:browser.access_mode`, `setting:stealth.human_input`, `setting:stealth.fingerprint_method`
 #[test]
 fn session_explain_lets_session_fingerprint_method_overrule_run_access_mode() {
     let run = resolved(&Layers {
@@ -1727,7 +1723,7 @@ fn session_explain_lets_session_fingerprint_method_overrule_run_access_mode() {
     assert_eq!(explained.settings[0].yields_to, None);
 }
 
-/// Covers: story:11-74, setting:session.source, setting:browser.locale
+/// Covers: `story:11-74`, `setting:session.source`, `setting:browser.locale`
 #[test]
 fn session_explain_clears_inherited_run_source_when_session_passes_null() {
     let run = resolved(&Layers {
@@ -1765,7 +1761,7 @@ fn session_explain_clears_inherited_run_source_when_session_passes_null() {
 
 const COOKIE_HEADER_CANARY: &str = "goodfetch-test-cookie-header-canary";
 
-/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id
+/// Covers: `story:11-74`, `setting:session.source`, `setting:browser.locale`, `setting:browser.timezone_id`
 #[test]
 fn session_explain_redacts_cookie_header_in_source_and_yields_to() {
     use goodfetch_protocol::settings::session_source::SessionSource;
@@ -1822,7 +1818,7 @@ fn session_explain_redacts_cookie_header_in_source_and_yields_to() {
     }
 }
 
-/// Covers: setting:session.source, setting:browser.locale, setting:browser.timezone_id
+/// Covers: `setting:session.source`, `setting:browser.locale`, `setting:browser.timezone_id`
 #[test]
 fn run_explain_redacts_cookie_header_in_source_and_yields_to() {
     let header = format!("sid={COOKIE_HEADER_CANARY}");
@@ -1915,7 +1911,7 @@ fn session_for_session_keeps_source_for_model_in_sync(
     assert_eq!(effective.for_model, session_for_model);
 }
 
-/// Covers: story:3-88, setting:crawl.handler.concurrency
+/// Covers: `story:3-88`, `setting:crawl.handler.concurrency`
 #[test]
 fn a_default_above_an_operator_policy_cap_takes_the_cap() {
     let layers = Layers {
@@ -1940,7 +1936,7 @@ fn a_default_above_an_operator_policy_cap_takes_the_cap() {
 
 /// An unset clearable key is no bound, so an Operator policy cap bounds it.
 ///
-/// Covers: story:3-51, setting:admission.max_requests_per_minute
+/// Covers: `story:3-51`, `setting:admission.max_requests_per_minute`
 #[test]
 fn an_unset_rate_cap_under_an_operator_policy_cap_takes_the_cap() {
     let layers = Layers {
@@ -1963,7 +1959,7 @@ fn an_unset_rate_cap_under_an_operator_policy_cap_takes_the_cap() {
     );
 }
 
-/// Covers: story:3-92, setting:tls.accept_invalid_certs
+/// Covers: `story:3-92`, `setting:tls.accept_invalid_certs`
 #[test]
 fn a_setting_that_weakens_a_guarantee_is_marked_on_the_results() {
     let effective = resolved(&only(
@@ -2012,7 +2008,7 @@ fn a_value_not_of_its_keys_kind_is_invalid(#[case] settings: Value) {
     assert_eq!(read.map(|_| ()).unwrap_err().code(), "setting_invalid");
 }
 
-/// Covers: story:3-142
+/// Covers: `story:3-142`
 #[rstest]
 #[case::user_configuration(SettingsLayer::UserConfiguration)]
 #[case::project_configuration(SettingsLayer::ProjectConfiguration)]
@@ -2048,7 +2044,7 @@ fn a_configuration_file_of_a_collie_engine_keeps_foxhounds_keys_unapplied(
     );
 }
 
-/// Covers: story:3-142
+/// Covers: `story:3-142`
 #[rstest]
 #[case::the_recipe(SettingsLayer::Recipe)]
 #[case::the_run(SettingsLayer::Run)]
@@ -2073,7 +2069,7 @@ fn a_foxhound_key_given_explicitly_to_a_collie_engine_is_not_in_product(
 /// A channel's Foxhound event given to a Collie engine outside its
 /// configuration answers `not_in_product`, naming the event (ADR 0095).
 ///
-/// Covers: story:11-265, setting:notifications.channels, error:not_in_product
+/// Covers: `story:11-265`, `setting:notifications.channels`, `error:not_in_product`
 #[test]
 fn a_channels_foxhound_event_given_to_a_collie_engine_is_not_in_product() {
     let read = Values::read(
@@ -2098,7 +2094,7 @@ fn a_channels_foxhound_event_given_to_a_collie_engine_is_not_in_product() {
 /// an event neither Product knows kept as a newer engine's (ADRs 0079 and
 /// 0095).
 ///
-/// Covers: story:11-265, setting:notifications.channels
+/// Covers: `story:11-265`, `setting:notifications.channels`
 #[test]
 fn a_collie_configuration_file_lists_a_channels_foxhound_events_as_foxhounds() {
     let layer = SettingsLayer::UserConfiguration;
@@ -2146,7 +2142,7 @@ fn a_collie_configuration_file_lists_a_channels_foxhound_events_as_foxhounds() {
 /// A `Retry-After`'s bound is a crawl's key (ADR 0118), which a Collie
 /// engine refuses.
 ///
-/// Covers: story:3-160, setting:politeness.retry_after.max, error:not_in_product
+/// Covers: `story:3-160`, `setting:politeness.retry_after.max`, `error:not_in_product`
 #[test]
 fn the_bound_on_a_sites_retry_after_is_not_in_product_on_a_collie_engine() {
     let read = Values::read(
@@ -2167,13 +2163,13 @@ fn the_bound_on_a_sites_retry_after_is_not_in_product_on_a_collie_engine() {
 /// A crawl's pacing keys (spec #582's Settings) are a crawl's, which a
 /// Collie engine refuses.
 ///
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[rstest]
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`
 #[case::the_adaptive_delay(json!({ "adaptive_delay": true }), "politeness.domain.adaptive_delay")]
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[case::the_rate(json!({ "rate": 30 }), "politeness.domain.rate")]
-/// Covers: story:6-248, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.burst`
 #[case::the_burst(json!({ "burst": 2 }), "politeness.domain.burst")]
 fn a_crawls_pacing_key_is_not_in_product_on_a_collie_engine(
     #[case] domain: Value,
@@ -2198,23 +2194,23 @@ fn a_crawls_pacing_key_is_not_in_product_on_a_collie_engine(
 /// opens, a run asking for none taking the cap and one asking for more
 /// refused with `setting_locked` (spec #582's Settings; ADRs 0028 and 0138).
 ///
-/// Covers: story:3-88
+/// Covers: `story:3-88`
 #[rstest]
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[case::an_unset_rate(
     json!({ "politeness": { "domain": { "rate": 30 } } }),
     json!({}),
     "politeness.domain.rate",
     Ok(json!(30))
 )]
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[case::a_higher_rate(
     json!({ "politeness": { "domain": { "rate": 30 } } }),
     json!({ "politeness": { "domain": { "rate": 600 } } }),
     "politeness.domain.rate",
     Err("setting_locked")
 )]
-/// Covers: story:6-248, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.burst`
 #[case::a_larger_burst(
     json!({ "politeness": { "domain": { "burst": 1 } } }),
     json!({ "politeness": { "domain": { "burst": 10 } } }),
@@ -2245,7 +2241,7 @@ fn an_operator_policy_caps_a_crawls_pacing(
     );
 }
 
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`
 #[test]
 fn an_operator_policy_locks_the_adaptive_delay_on() {
     let locked = json!({ "politeness": { "domain": { "adaptive_delay": true } } });
@@ -2261,7 +2257,7 @@ fn an_operator_policy_locks_the_adaptive_delay_on() {
     assert_eq!(refusal(&layers).code(), "setting_locked");
 }
 
-/// Covers: story:3-143
+/// Covers: `story:3-143`
 #[test]
 fn a_crawls_key_on_a_collie_run_of_a_foxhound_engine_is_not_applicable() {
     let layers = only(SettingsLayer::Run, "crawl.retry.max", &json!(5));
@@ -2271,7 +2267,7 @@ fn a_crawls_key_on_a_collie_run_of_a_foxhound_engine_is_not_applicable() {
     assert_eq!(refused.code(), "setting_not_applicable");
 }
 
-/// Covers: story:3-143
+/// Covers: `story:3-143`
 #[test]
 fn a_collie_engine_refuses_a_recipe_that_names_foxhound() {
     let manifest = RecipeManifest {
@@ -2295,7 +2291,7 @@ fn a_collie_engine_refuses_a_recipe_that_names_foxhound() {
     );
 }
 
-/// Covers: story:3-89
+/// Covers: `story:3-89`
 #[test]
 fn an_explanation_lists_each_effective_value_with_its_layers() {
     let explained = resolved(&every_layer_sets_navigation()).explain(
@@ -2342,7 +2338,7 @@ fn engine() -> ProductVersion {
     ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
 
-/// Covers: format:user-configuration
+/// Covers: `format:user-configuration`
 #[rstest]
 #[case::no_version("[settings.timeout]\nnavigation = 2000\n")]
 #[case::an_entry_outside_settings("version = \"0.1\"\ntimeout = 1\n")]
@@ -2370,7 +2366,7 @@ fn an_operator_policy_version_is_its_digest() {
     assert_eq!(read.version.as_deref(), Some("sha256:0227dc879fda140d"));
 }
 
-/// Covers: story:3-77
+/// Covers: `story:3-77`
 #[rstest]
 #[case::unmanaged("version = \"0.1\"\n", None)]
 #[case::managed(
@@ -2410,7 +2406,7 @@ fn a_managed_limit_that_does_not_read_is_refused() {
     );
 }
 
-/// Covers: story:3-142
+/// Covers: `story:3-142`
 #[test]
 fn rewriting_a_shared_file_keeps_every_other_entry_byte_for_byte() {
     let text = "version = \"0.1\"\n# Foxhound's, kept by Collie.\n[settings.crawl.retry]\nmax = 5 # five\n\n[settings.timeout]\nnavigation = 2000 # two seconds\n";
@@ -2451,7 +2447,7 @@ fn a_write_to_the_test_homes_user_configuration_keeps_every_other_byte(
     );
 }
 
-/// Covers: story:3-133
+/// Covers: `story:3-133`
 #[rstest]
 #[case::the_home("GOODFETCH_HOME")]
 #[case::collies_engine_path("GOODFETCH_COLLIE_ENGINE_PATH")]
@@ -2463,7 +2459,7 @@ fn a_deployment_variable_of_either_product_is_on_the_closed_list(#[case] name: &
     assert_eq!(check_environment(&environment), Ok(()));
 }
 
-/// Covers: story:3-133, error:setting_unknown
+/// Covers: `story:3-133`, `error:setting_unknown`
 #[test]
 fn an_unknown_goodfetch_variable_names_the_closest_deployment_variable() {
     let environment = std::collections::BTreeMap::from([("GOODFETCH_HOMES".into(), "/opt".into())]);
@@ -2478,7 +2474,7 @@ fn an_unknown_goodfetch_variable_names_the_closest_deployment_variable() {
     );
 }
 
-/// Covers: story:3-133, error:setting_invalid
+/// Covers: `story:3-133`, `error:setting_invalid`
 #[test]
 fn an_empty_deployment_variable_is_invalid() {
     let environment = std::collections::BTreeMap::from([("GOODFETCH_HOME".into(), "".into())]);
@@ -2492,7 +2488,7 @@ fn an_empty_deployment_variable_is_invalid() {
 /// `GOODFETCH_EKS_FARGATE_PROFILE` is the pod's Fargate profile label, which
 /// the downward API gives as an empty value on a node of any other kind, so
 /// it alone may be empty.
-/// Covers: story:4-86
+/// Covers: `story:4-86`
 #[test]
 fn an_empty_eks_fargate_profile_is_a_pod_off_fargate() {
     let environment =
@@ -2513,7 +2509,7 @@ fn the_channels_are_the_protocols_list() {
 
 /// A value the engine parses later is parsed here, so a bad one is
 /// refused before any engine starts (ADR 0083).
-/// Covers: story:11-73, error:setting_invalid
+/// Covers: `story:11-73`, `error:setting_invalid`
 #[rstest]
 #[case::no_channel(
     "GOODFETCH_CHANNEL",
@@ -2596,7 +2592,7 @@ mod settings_file {
 proptest! {
     /// A higher layer wins only where no lower layer locked the value
     /// (ADR 0028), for any layers that set, lock or leave a duration.
-    /// Covers: story:3-86
+    /// Covers: `story:3-86`
     #[test]
     fn a_higher_layer_wins_only_where_no_lower_layer_locked(
         policy_value in proptest::option::of(0_u64..100_000),
@@ -2645,7 +2641,7 @@ mod scopes;
 mod unbuilt;
 mod versions;
 
-/// Covers: setting:run_state.key_reference
+/// Covers: `setting:run_state.key_reference`
 #[rstest]
 #[case::the_catalogs_where_the_host_gives_none(None, None, json!("keychain:goodfetch/run-state-key"), SettingsLayer::Default)]
 #[case::the_hosts_in_its_place(Some("secretfile:run-state-key"), None, json!("secretfile:run-state-key"), SettingsLayer::Default)]
@@ -2678,7 +2674,7 @@ fn a_default_is_the_hosts_where_it_gives_one_and_still_the_default_layers(
 
 /// A Recipe's Run is known as one, so the rules that hold a Recipe to less
 /// than the program's own code, such as the `file:` rule, can read it.
-/// Covers: story:4-6
+/// Covers: `story:4-6`
 #[rstest]
 #[case::a_recipes_run(Some(recipe(json!({}), &[])), true)]
 #[case::the_programs_own_run(None, false)]
@@ -2698,7 +2694,7 @@ fn the_resolved_settings_say_whether_the_run_is_a_recipes(
 /// policy's alone, as Goodfetch Cloud sets it: from any other layer it is
 /// refused with `setting_locked`, and the policy's own value is taken
 /// (positive control).
-/// Covers: story:4-16, error:setting_locked, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `error:setting_locked`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::from_a_recipe(SettingsLayer::Recipe, false)]
 #[case::from_the_run(SettingsLayer::Run, false)]
@@ -2729,7 +2725,7 @@ fn no_private_endpoints_is_taken_from_the_operator_policy_alone(
 /// own code, configuration and the Operator policy; a Client acting for a
 /// model is refused with `setting_locked`, and so is a Recipe unless the
 /// Operator policy's `egress.recipe_private_ranges` allows it.
-/// Covers: story:4-11, error:setting_locked, setting:egress.private_ranges, setting:egress.recipe_private_ranges
+/// Covers: `story:4-11`, `error:setting_locked`, `setting:egress.private_ranges`, `setting:egress.recipe_private_ranges`
 #[rstest]
 #[case::from_the_programs_own_code(SettingsLayer::Run, false, false, true)]
 #[case::from_a_model(SettingsLayer::Run, true, false, false)]
@@ -2787,7 +2783,7 @@ fn private_ranges_are_never_a_models_and_a_recipes_only_where_the_operator_polic
 /// A run that lists private ranges is weakened: its Run report's
 /// `weakened` names `egress.private_ranges` and the layer that set it,
 /// and one that lists none is not (positive control).
-/// Covers: story:4-11, setting:egress.private_ranges
+/// Covers: `story:4-11`, `setting:egress.private_ranges`
 #[test]
 fn listing_private_ranges_weakens_the_run_and_listing_none_does_not() {
     let listed = resolved(&only(
@@ -2820,7 +2816,7 @@ fn listing_private_ranges_weakens_the_run_and_listing_none_does_not() {
 
 /// Each entry is a CIDR range, an address or a host name; any other value
 /// is `setting_invalid` naming the key.
-/// Covers: story:4-11, error:setting_invalid, setting:egress.private_ranges
+/// Covers: `story:4-11`, `error:setting_invalid`, `setting:egress.private_ranges`
 #[rstest]
 #[case::a_range_too_long(json!(["10.0.0.0/33"]))]
 #[case::a_path(json!(["intranet.example/admin"]))]
@@ -2848,7 +2844,7 @@ fn a_private_range_that_is_no_range_address_or_host_is_invalid(#[case] value: Va
 /// A Session source's `domains` are registrable domains (ADR 0056): a host
 /// below one, from any layer, is `setting_invalid` naming the registrable
 /// domain to give instead.
-/// Covers: story:5-62, setting:session.source, error:setting_invalid
+/// Covers: `story:5-62`, `setting:session.source`, `error:setting_invalid`
 #[rstest]
 #[case::a_subdomain_from_the_run(
     SettingsLayer::Run,
@@ -2889,7 +2885,7 @@ fn a_session_source_domain_below_its_registrable_domain_is_invalid(
 
 /// Registrable domains, an address and a single-label host are taken as
 /// written, and a source without `domains` has none to check.
-/// Covers: setting:session.source
+/// Covers: `setting:session.source`
 #[rstest]
 #[case::registrable_domains(json!({ "kind": "state_file", "path": "state.json", "domains": ["example.com", "shop.test", "example.co.uk"] }))]
 #[case::an_address_and_a_single_label(json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222", "domains": ["127.0.0.1", "localhost"] }))]
@@ -2908,7 +2904,7 @@ fn a_session_source_of_registrable_domains_is_taken(#[case] source: Value) {
 /// A `state_file`'s `key`, which opens a session export bundle, is a Secret
 /// reference (ADRs 0015 and 0092): a passphrase written in its place is
 /// `setting_invalid`, whose message never repeats it.
-/// Covers: story:4-68, setting:session.source, error:setting_invalid
+/// Covers: `story:4-68`, `setting:session.source`, `error:setting_invalid`
 #[rstest]
 #[case::a_passphrase_with_spaces("c4n4ry horse battery staple")]
 #[case::a_word_without_a_provider("c4n4rypassphrase")]
@@ -2938,7 +2934,7 @@ fn a_state_file_key_given_as_a_passphrase_is_invalid(#[case] passphrase: &str) {
 }
 
 /// A `state_file`'s `key` that is a Secret reference is taken.
-/// Covers: story:4-68, setting:session.source
+/// Covers: `story:4-68`, `setting:session.source`
 #[test]
 fn a_state_file_key_given_as_a_secret_reference_is_taken() {
     let source = json!({
@@ -2987,7 +2983,7 @@ fn over_configuration(
 /// `egress.blocked_domains`. A widening value from them is
 /// `setting_locked` naming the key, and the program's own code and
 /// configuration still widen it (positive control).
-/// Covers: story:4-4, error:setting_locked, setting:egress.allowed_domains, setting:egress.blocked_domains
+/// Covers: `story:4-4`, `error:setting_locked`, `setting:egress.allowed_domains`, `setting:egress.blocked_domains`
 #[rstest]
 #[case::allowed_every_host_narrowed_by_a_model("egress.allowed_domains", json!(["*"]), SettingsLayer::Run, true, json!(["scope.test"]), Ok(json!(["scope.test"])))]
 #[case::allowed_narrowed_to_a_subdomain_by_a_model("egress.allowed_domains", json!(["scope.test", "elsewhere.test"]), SettingsLayer::Run, true, json!(["www.scope.test"]), Ok(json!(["www.scope.test"])))]
@@ -3030,7 +3026,7 @@ fn a_model_and_a_recipe_only_narrow_the_domain_policy(
 /// layers below already give it, which changes nothing; `answer` and
 /// `detect` stay open to them, and the program's own code and
 /// configuration set `off` (positive controls).
-/// Covers: story:5-100, error:setting_locked, setting:consent.handling
+/// Covers: `story:5-100`, `error:setting_locked`, `setting:consent.handling`
 #[rstest]
 #[case::off_from_a_recipe(
     "answer",
@@ -3077,7 +3073,7 @@ fn a_model_and_a_recipe_never_switch_consent_handling_off(
 /// configuration and from an Operator policy resolves, and the Run report's
 /// `weakened` names the key and the layer that set it; `detect` weakens
 /// nothing (positive control).
-/// Covers: story:5-100, setting:consent.handling
+/// Covers: `story:5-100`, `setting:consent.handling`
 #[rstest]
 #[case::the_programs_own_code(SettingsLayer::Run)]
 #[case::user_configuration(SettingsLayer::UserConfiguration)]
@@ -3104,7 +3100,7 @@ fn consent_handling_off_weakens_the_run_and_detect_does_not(#[case] layer: Setti
 /// security control off unless the layers below already do; they switch one
 /// on, and the program's own code and configuration switch one off
 /// (positive controls).
-/// Covers: story:4-74, error:setting_locked, setting:security.field_encryption, setting:security.secure_delete, setting:security.resolved_ip_check, setting:security.raw_cdp_egress_proxy, setting:security.audit_chain, setting:security.redaction
+/// Covers: `story:4-74`, `error:setting_locked`, `setting:security.field_encryption`, `setting:security.secure_delete`, `setting:security.resolved_ip_check`, `setting:security.raw_cdp_egress_proxy`, `setting:security.audit_chain`, `setting:security.redaction`
 #[rstest]
 #[case::off_from_a_recipe(true, SettingsLayer::Recipe, false, false, None)]
 #[case::off_from_a_model(true, SettingsLayer::Run, true, false, None)]
@@ -3160,7 +3156,7 @@ fn a_model_and_a_recipe_never_switch_a_security_control_off(
 
 /// #2445: an Operator policy switches a security control off, and the Run
 /// report's `weakened` names the key and its layer.
-/// Covers: story:4-74, setting:security.field_encryption, setting:security.secure_delete, setting:security.resolved_ip_check, setting:security.raw_cdp_egress_proxy, setting:security.audit_chain, setting:security.redaction
+/// Covers: `story:4-74`, `setting:security.field_encryption`, `setting:security.secure_delete`, `setting:security.resolved_ip_check`, `setting:security.raw_cdp_egress_proxy`, `setting:security.audit_chain`, `setting:security.redaction`
 #[rstest]
 fn an_operator_policy_switches_a_security_control_off(
     #[values(
@@ -3217,7 +3213,7 @@ fn over_optional_configuration(
 /// harder), every other layer including a Recipe sets them as before,
 /// `politeness.sharing` is outside the rule, and the person's own-data
 /// switches stay open to a model.
-/// Covers: story:4-117, error:setting_locked, setting:politeness.domain.concurrency, setting:politeness.domain.delay, setting:politeness.backoff.enabled, setting:politeness.backoff.initial, setting:politeness.backoff.max, setting:site_preferences.respect_robots_txt, setting:site_preferences.robots_txt_user_agent, setting:politeness.sharing, setting:run_state.durability, setting:provenance.log, setting:frontier.learning
+/// Covers: `story:4-117`, `error:setting_locked`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.enabled`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.robots_txt_user_agent`, `setting:politeness.sharing`, `setting:run_state.durability`, `setting:provenance.log`, `setting:frontier.learning`
 #[rstest]
 #[case::concurrency_16_with_nothing_below("politeness.domain.concurrency", None, SettingsLayer::Run, true, json!(16), locked("politeness.domain.concurrency"))]
 #[case::concurrency_1_with_nothing_below("politeness.domain.concurrency", None, SettingsLayer::Run, true, json!(1), Ok(json!(1)))]
@@ -3308,7 +3304,7 @@ fn a_model_never_presses_a_site_harder_than_built_in_and_layers_below(
 /// #2446 (owner, 2026-11-11): the program's own `null` over configured
 /// `politeness.domain.concurrency: 4` resolves and lists the key in
 /// `weakened`; a crawl that sets neither per-domain cap lists neither.
-/// Covers: story:4-117, setting:politeness.domain.concurrency, setting:politeness.domain.delay
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`
 #[test]
 fn clearing_a_politeness_cap_from_code_weakens_and_unset_defaults_do_not() {
     let mut cleared = only(
@@ -3349,7 +3345,7 @@ fn clearing_a_politeness_cap_from_code_weakens_and_unset_defaults_do_not() {
 /// is never a model's even when it lists fewer ranges than configuration
 /// does; the same narrower value from the program's own code is taken
 /// (positive control).
-/// Covers: story:4-4, error:setting_locked, setting:egress.private_ranges
+/// Covers: `story:4-4`, `error:setting_locked`, `setting:egress.private_ranges`
 #[rstest]
 #[case::fewer_from_a_model(true, locked("egress.private_ranges"))]
 #[case::fewer_from_the_programs_own_code(false, Ok(json!(["127.0.0.0/8"])))]
@@ -3372,7 +3368,7 @@ fn a_model_never_sets_the_private_ranges_even_to_fewer(
 /// locked for a Client acting for a model, even to a narrower value,
 /// unless the Recipe exposes it; exposed, the model narrows it further
 /// and still never widens it.
-/// Covers: story:4-4, story:3-87, error:setting_locked, setting:egress.allowed_domains
+/// Covers: `story:4-4`, `story:3-87`, `error:setting_locked`, `setting:egress.allowed_domains`
 #[rstest]
 #[case::narrower_where_unexposed(false, json!(["www.scope.test"]), locked("egress.allowed_domains"))]
 #[case::narrower_where_exposed(true, json!(["www.scope.test"]), Ok(json!(["www.scope.test"])))]
@@ -3427,7 +3423,7 @@ fn over_layers(layers: &Layers, key: &str) -> Result<Value, (&'static str, Strin
 /// by an order of magnitude, so a model never picks a dearer kind with the
 /// person's money; a Recipe still sets it, as the spec has it, and the
 /// program's own code and configuration do (positive controls).
-/// Covers: story:8-93, error:setting_locked, setting:proxy.kind
+/// Covers: `story:8-93`, `error:setting_locked`, `setting:proxy.kind`
 #[rstest]
 #[case::from_the_programs_own_code(SettingsLayer::Run, false, Ok(json!("mobile")))]
 #[case::from_a_model(SettingsLayer::Run, true, locked("proxy.kind"))]
@@ -3461,7 +3457,7 @@ fn a_model_never_sets_the_proxy_kind_a_recipe_and_the_program_do(
 /// project's configuration is a file of its repository. A project's entry
 /// with a `price` is `setting_locked`, its fix naming `price`; one without
 /// is taken as before.
-/// Covers: setting:proxy.providers, error:setting_locked
+/// Covers: `setting:proxy.providers`, `error:setting_locked`
 #[rstest]
 #[case::priced_in_user_configuration(SettingsLayer::UserConfiguration, true, true)]
 #[case::priced_in_the_operator_policy(SettingsLayer::OperatorPolicy, true, true)]
@@ -3505,7 +3501,7 @@ fn a_proxy_providers_price_comes_only_from_user_configuration_and_the_operator_p
 /// it, whoever opens the Session; the same value from the program's own
 /// project configuration, from user configuration and from the Operator
 /// policy is not (positive controls).
-/// Covers: story:4-15, setting:session.source
+/// Covers: `story:4-15`, `setting:session.source`
 #[rstest]
 #[case::a_models_project_configuration(SettingsLayer::ProjectConfiguration, true, true)]
 #[case::a_models_run_layer(SettingsLayer::Run, true, true)]
@@ -3538,7 +3534,7 @@ fn an_effective_value_names_whether_a_model_gave_it(
 /// the project configuration a Client acting for a model sent stays the
 /// model's, and the same entry set again by the program's own run layer is
 /// no longer, while the layer that set each one is the nearest.
-/// Covers: story:7-57, setting:plugins
+/// Covers: `story:7-57`, `setting:plugins`
 #[test]
 fn each_plugin_entry_names_whether_a_model_gave_it_across_the_layers() {
     let plugins = catalog_key("plugins");
@@ -4269,5 +4265,55 @@ fn collie_recipe_expose_crawl_key_returns_not_applicable_on_foxhound_engine() {
             key: "sinks".to_owned(),
             needs: Product::Foxhound,
         })
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test creates a temporary group-store.sqlite fixture to exercise SettingsFiles::load"
+)]
+fn settings_files_load_reads_stored_group_member_via_cached_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let major_dir = home.per_major(&version);
+    std::fs::create_dir_all(&major_dir).unwrap();
+    std::fs::write(
+        major_dir.join(goodfetch_protocol::home::USER_CONFIGURATION_FILE),
+        "version = \"0.1\"\n\n[settings]\ntimeout.navigation = 10000\n\n[group_member.worker-a]\nbrowser.executable_path = \"/opt/worker-a/chromium\"\n",
+    )
+    .unwrap();
+
+    // Without group-store.sqlite, only the base user configuration applies.
+    let files = SettingsFiles::of(&home, &version);
+    let without_store = files.load(Product::Collie).unwrap();
+    assert_eq!(without_store.group_member.as_deref(), None);
+    let resolved_without = without_store.resolve(Product::Collie).unwrap();
+    assert_eq!(
+        resolved_without.get::<Duration>(&TIMEOUT_NAVIGATION),
+        Duration::from_millis(10_000)
+    );
+    assert_eq!(
+        resolved_without.get::<Option<&str>>(catalog_key("browser.executable_path")),
+        None
+    );
+
+    // With group-store.sqlite populated, SettingsFiles::load reads the member
+    // identity via prepare_cached and applies its [group_member.<name>] scope.
+    let store_path = major_dir.join(goodfetch_protocol::home::GROUP_STORE);
+    let conn = rusqlite::Connection::open(&store_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE identity (name TEXT NOT NULL); INSERT INTO identity (name) VALUES ('worker-a');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let with_store = files.load(Product::Collie).unwrap();
+    assert_eq!(with_store.group_member.as_deref(), Some("worker-a"));
+    let resolved_with = with_store.resolve(Product::Collie).unwrap();
+    assert_eq!(
+        resolved_with.get::<Option<&str>>(catalog_key("browser.executable_path")),
+        Some("/opt/worker-a/chromium")
     );
 }

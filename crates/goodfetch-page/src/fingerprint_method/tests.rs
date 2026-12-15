@@ -3,10 +3,6 @@
 //! Identity profile, the warning each one leaves, what its record says,
 //! the script `js_injection` writes, and what a page's out-of-process
 //! frames and dedicated workers take before they run.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_identity_profile::{
     Architecture, Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
@@ -211,7 +207,7 @@ fn each_method_fills_its_own_primitive(
 /// `basic` shows the profile's user agent and client hints at the
 /// browser's own version, which no built method changes, and its locale,
 /// core count, screen, and the exit's time zone and geolocation.
-/// Covers: story:8-13
+/// Covers: `story:8-13`
 #[test]
 fn basic_shows_the_profile_at_the_browsers_version() {
     let identity = at_the_exit();
@@ -299,9 +295,9 @@ fn an_unread_version_keeps_the_drawn_one(#[case] product: Option<&str>) {
 /// show the browser's own values, naming `stealth.generated_identity`, and
 /// one whose profile has no exit's time zone says its time zone stays the
 /// machine's.
-/// Covers: story:8-12
-/// Covers: story:8-14
-/// Covers: story:8-107
+/// Covers: `story:8-12`
+/// Covers: `story:8-14`
+/// Covers: `story:8-107`
 #[rstest]
 #[case::none(Method::None, SET, Some(at_the_exit()), FINGERPRINT_NONE, true, &[], (false, false))]
 #[case::js_injection(Method::JsInjection, SET, Some(at_the_exit()), FINGERPRINT_JS_INJECTION, false, &["session-1"], (false, false))]
@@ -347,7 +343,7 @@ fn each_method_leaves_its_warning(
 /// The record of a Session's choice names its method, whether it fell
 /// back, and the layer that chose the method: the one that set it, or the
 /// one that chose `stealth` for the fallback.
-/// Covers: story:8-94
+/// Covers: `story:8-94`
 #[rstest]
 #[case::set_in_the_user_configuration(
     Method::JsInjection,
@@ -382,7 +378,7 @@ fn the_record_names_the_layer_that_chose_the_method(
 /// domain, naming `stealth.allow_runtime`; once it allows the domain, they
 /// refuse nothing, the Session's Run report carries its warning and its
 /// record says so (#599's Q2).
-/// Covers: setting:stealth.allow_runtime
+/// Covers: `setting:stealth.allow_runtime`
 #[rstest]
 #[case::kept_off(
     RuntimeDomain::Refused,
@@ -479,7 +475,7 @@ fn taken_by_child(
 /// takes the user agent through `Network`, the time zone and the core
 /// count, and no script; a Session with no method has its children take
 /// nothing (ADR 0035's rows).
-/// Covers: story:8-13
+/// Covers: `story:8-13`
 #[rstest]
 #[case::basic_in_a_frame(Method::Basic, ChildKind::Frame, &[
     "Emulation.setUserAgentOverride",
@@ -686,7 +682,7 @@ fn changing_the_wpt_identity_seed_changes_the_generated_launch_args() {
 
 /// `wpt_launch_args` pins `Architecture::X86` rather than inheriting the
 /// build host's compile-time ISA (`Architecture::host()`), so
-/// `chromium/launch-args.json` stays byte-for-byte identical on x86_64 and
+/// `chromium/launch-args.json` stays byte-for-byte identical on `x86_64` and
 /// aarch64 hosts even at seeds where the `X86` and `Arm` candidate pools draw
 /// different profiles (ADR 0074).
 #[test]
@@ -807,7 +803,7 @@ fn reapplied(
 /// Each Fingerprint method's re-apply step restores its overrides after a
 /// Lent page's attach ends and records `fingerprint_reapplied` in Provenance
 /// (ADR 0089; ticket #921).
-/// Covers: story:8-101
+/// Covers: `story:8-101`
 #[rstest]
 #[case::basic(
     Method::Basic,

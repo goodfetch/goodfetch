@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 29] = [
+const ALL_HOST_CALLS: [&str; 28] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -53,7 +53,6 @@ const ALL_HOST_CALLS: [&str; 29] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -81,12 +80,11 @@ fn is_split_non_rust_call(call: &str) -> bool {
         || call.ends_with(" --pytest-only")
 }
 
-const STAGE2_CALL_ANCHORS: [&str; 13] = [
+const STAGE2_CALL_ANCHORS: [&str; 12] = [
     "cross-compile",
     "lint",
     "lint-documents",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -97,12 +95,11 @@ const STAGE2_CALL_ANCHORS: [&str; 13] = [
     "codegen-tests",
 ];
 
-const STAGE2_RECORD_ANCHORS: [&str; 13] = [
+const STAGE2_RECORD_ANCHORS: [&str; 12] = [
     "cross-compile",
     "lint",
     "lint-documents",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -235,7 +232,7 @@ fn normalize_recorded_steps(mut recorded: Vec<&str>) -> Vec<&str> {
 }
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 22] = [
+const CHANGED_HOST_CALLS: [&str; 21] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -245,7 +242,6 @@ const CHANGED_HOST_CALLS: [&str; 22] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -1014,7 +1010,7 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 30] = [
+const RECORDED_STEPS: [&str; 29] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -1024,7 +1020,6 @@ const RECORDED_STEPS: [&str; 30] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -1050,7 +1045,7 @@ const RECORDED_STEPS: [&str; 30] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 28] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 27] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -1060,7 +1055,6 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 28] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "msrv",
@@ -1341,7 +1335,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    18,
+    17,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -1353,7 +1347,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    27,
+    26,
     "`stress.members=`"
 )]
 #[case::no_action_for_a_step_beside("perf.action=run\n", "", 17, "`perf.action=`")]
@@ -3096,9 +3090,8 @@ reason = "Captured in D9 baseline."
 fn t2_ratchet_allows_known_failures_and_emits_cleanup_reminder() {
     let known_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
-  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
     <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
-    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
   </testsuite>
 </testsuites>"#;
     let pass_known = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, known_only_xml, 100, false);
@@ -3110,20 +3103,40 @@ fn t2_ratchet_allows_known_failures_and_emits_cleanup_reminder() {
         pass_known.stderr
     );
     assert!(
-        pass_known.stdout.contains("note[ratchet-cleanup]")
-            && pass_known.stdout.contains("lease::fixed_now")
-            && pass_known.stdout.contains("(#4258)"),
-        "expected ratchet cleanup reminder with Display IssueRef:\nstdout:{}\nstderr:{}",
-        pass_known.stdout,
-        pass_known.stderr
-    );
-    assert!(
         pass_known.stdout.contains("note[known-failure]")
             && pass_known.stdout.contains("lease::known_bug")
             && pass_known.stdout.contains("(#4257)"),
         "expected known-failure note with Display IssueRef:\nstdout:{}\nstderr:{}",
         pass_known.stdout,
         pass_known.stderr
+    );
+
+    // When a recorded known failure (`lease::fixed_now`) passes in every observed run,
+    // `evaluate-ratchet` must fail closed with `error[known-failure-unexpected-pass]` (CH-19).
+    let unexpected_pass_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
+    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
+  </testsuite>
+</testsuites>"#;
+    let unexpected = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, unexpected_pass_xml, 100, false);
+    assert_ne!(
+        unexpected.code,
+        Some(0),
+        "unexpected pass of recorded known failure must fail closed in T2:\nstdout:{}\nstderr:{}",
+        unexpected.stdout,
+        unexpected.stderr
+    );
+    assert!(
+        unexpected
+            .stderr
+            .contains("error[known-failure-unexpected-pass]")
+            && unexpected.stderr.contains("lease::fixed_now")
+            && unexpected.stderr.contains("(#4258)"),
+        "expected known-failure-unexpected-pass error with Display IssueRef:\nstdout:{}\nstderr:{}",
+        unexpected.stdout,
+        unexpected.stderr
     );
 }
 

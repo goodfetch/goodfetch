@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -26,7 +21,7 @@ fn refused_field(toml_text: &str) -> String {
         .field
 }
 
-/// Covers: format:recipe-manifest
+/// Covers: `format:recipe-manifest`
 #[test]
 fn a_program_manifest_reads_with_its_runtime_and_settings() {
     let manifest = read(document(
@@ -63,7 +58,7 @@ fn a_program_manifest_reads_with_its_runtime_and_settings() {
 
 /// A Recipe made of data holds no source and names no runtime.
 ///
-/// Covers: format:recipe-manifest
+/// Covers: `format:recipe-manifest`
 #[rstest]
 #[case::steps("collie", "steps", RecipeEntry::Steps("login.steps.json".to_owned()))]
 #[case::crawl("foxhound", "crawl", RecipeEntry::Crawl("shop.crawl.json".to_owned()))]
@@ -81,7 +76,7 @@ fn a_data_entry_reads_with_no_runtime(
     assert_eq!((manifest.entry, manifest.runtime), (expected, None));
 }
 
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[rstest]
 #[case::two_entries(
     "entry = { program = \"main.py\", steps = \"s.json\" }\nruntime = { language = \"python\", version = \"3.12\" }",
@@ -115,7 +110,7 @@ fn a_faulty_manifest_is_refused_naming_its_field(#[case] rest: &str, #[case] fie
     assert_eq!(refused_field(&manifest), field, "{manifest}");
 }
 
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[rstest]
 #[case::name(
     "version = \"0.1\"\nproduct = \"collie\"\nentry.steps = \"s.json\"",
@@ -137,7 +132,7 @@ fn a_missing_or_malformed_required_field_is_refused_naming_it(
     assert_eq!(refused_field(manifest), field);
 }
 
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[test]
 fn a_crawl_declaration_for_collie_is_refused_with_the_fix_naming_foxhound() {
     let details = read(document(
@@ -169,7 +164,7 @@ fn version_of_reads_a_newer_manifest_whose_fields_it_does_not_know() {
 /// The bundle's schema of the manifest accepts what `read` accepts and
 /// refuses an unknown field, so an editor flags it as the engine does.
 ///
-/// Covers: format:recipe-manifest
+/// Covers: `format:recipe-manifest`
 #[test]
 #[expect(
     clippy::disallowed_methods,

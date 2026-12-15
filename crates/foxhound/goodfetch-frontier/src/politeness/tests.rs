@@ -14,10 +14,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -263,7 +259,7 @@ fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_hours(491_001) + Duration::from_secs(seconds)
 }
 
-/// Covers: story:3-81, setting:politeness.domain.concurrency
+/// Covers: `story:3-81`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_stricter_run_waits_while_a_looser_one_goes_up_to_its_own_cap() {
     let file = file();
@@ -277,7 +273,7 @@ fn a_stricter_run_waits_while_a_looser_one_goes_up_to_its_own_cap() {
     assert_eq!(verdicts, (Verdict::Busy, Verdict::Go, Verdict::Busy));
 }
 
-/// Covers: story:3-80, setting:politeness.domain.delay
+/// Covers: `story:3-80`, `setting:politeness.domain.delay`
 #[test]
 fn each_run_waits_its_own_delay_after_any_sharing_runs_last_start() {
     let file = file();
@@ -293,7 +289,7 @@ fn each_run_waits_its_own_delay_after_any_sharing_runs_last_start() {
     assert_eq!(verdicts, (Verdict::Go, Verdict::Until(at(12), Hold::Delay)));
 }
 
-/// Covers: story:3-80, story:3-159
+/// Covers: `story:3-80`, `story:3-159`
 #[rstest]
 #[case::retry_after(Ending::Until(at(30)), (at(30), at(30)))]
 #[case::backoff(Ending::BackOff(None), (at(2), at(6)))]
@@ -322,7 +318,7 @@ fn what_one_run_met_holds_every_run_sharing_the_key(
 /// A `Retry-After` shorter than the backoff it came with adds no wait: the
 /// domain waits the longer of the two (ADR 0118).
 ///
-/// Covers: story:3-159
+/// Covers: `story:3-159`
 #[test]
 fn a_retry_after_shorter_than_the_backoff_leaves_the_backoff() {
     let file = file();
@@ -338,7 +334,7 @@ fn a_retry_after_shorter_than_the_backoff_leaves_the_backoff() {
 /// Backoffs in a row grow from 2 s toward 60 s, and a success resets them:
 /// the wait after it is drawn as a first one again.
 ///
-/// Covers: story:3-80, story:3-158
+/// Covers: `story:3-80`, `story:3-158`
 #[test]
 fn backoffs_in_a_row_grow_toward_a_minute_and_a_success_resets_them() {
     let file = file();
@@ -377,7 +373,7 @@ fn backoffs_in_a_row_grow_toward_a_minute_and_a_success_resets_them() {
 /// A run's `politeness.backoff.initial` sets the shortest wait its
 /// backoff draws, the first spread up to three times it.
 ///
-/// Covers: story:3-158, setting:politeness.backoff.initial
+/// Covers: `story:3-158`, `setting:politeness.backoff.initial`
 #[test]
 fn a_runs_initial_wait_bounds_its_first_backoff() {
     let file = file();
@@ -394,7 +390,7 @@ fn a_runs_initial_wait_bounds_its_first_backoff() {
 /// A `Retry-After` of ten minutes holds every sharing run past
 /// `politeness.backoff.max`, within `politeness.retry_after.max`.
 ///
-/// Covers: story:3-159, setting:politeness.backoff.max
+/// Covers: `story:3-159`, `setting:politeness.backoff.max`
 #[test]
 fn a_retry_after_past_the_backoffs_longest_wait_holds_every_run_until_then() {
     let file = file();
@@ -412,7 +408,7 @@ fn a_retry_after_past_the_backoffs_longest_wait_holds_every_run_until_then() {
 /// the bound, then wait for it; a run whose bound is longer waits at once
 /// (ADR 0118).
 ///
-/// Covers: story:3-160, setting:politeness.retry_after.max
+/// Covers: `story:3-160`, `setting:politeness.retry_after.max`
 #[test]
 fn a_retry_after_past_a_runs_bound_refuses_its_requests_until_the_time_is_within_it() {
     let file = file();
@@ -446,7 +442,7 @@ fn a_retry_after_past_a_runs_bound_refuses_its_requests_until_the_time_is_within
 /// A run with `politeness.backoff.enabled` off ignores the backoffs and the
 /// `Retry-After` any run met, and adds none of its own (ADRs 0023 and 0118).
 ///
-/// Covers: story:3-159, setting:politeness.backoff.enabled
+/// Covers: `story:3-159`, `setting:politeness.backoff.enabled`
 #[test]
 fn a_run_with_backoff_off_ignores_backoffs_and_retry_after() {
     let (file, untouched) = (file(), file());
@@ -473,7 +469,7 @@ proptest! {
     /// Whatever a site asked and whatever a run's bound, the domain admits
     /// no request before the time the site asked (ADR 0118's G5).
     ///
-    /// Covers: story:3-159, story:3-160
+    /// Covers: `story:3-159`, `story:3-160`
     #[test]
     fn nothing_is_admitted_before_the_time_the_site_asked(
         asked in 1_u64..20_000,
@@ -495,7 +491,7 @@ proptest! {
 /// backoff (at most 6 s) ended, and a quiet ten seconds later each success
 /// raises it by one.
 ///
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn a_429_halves_the_keys_concurrency_for_every_run_and_it_grows_back() {
     let file = file();
@@ -545,7 +541,7 @@ const WWW: &str = "https://www.shop.test/robots.txt";
 /// `site_preferences.respect_robots_txt` off none applies; and a host that
 /// stops asking no longer raises it.
 ///
-/// Covers: story:6-243, setting:site_preferences.max_crawl_delay, setting:politeness.domain.delay
+/// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`, `setting:politeness.domain.delay`
 #[rstest]
 #[case::raises_the_delay(json!({}), &[(SHOP, Some(5))], at(15))]
 #[case::the_largest_host_applies(json!({}), &[(SHOP, Some(2)), (WWW, Some(4))], at(14))]
@@ -559,7 +555,7 @@ const WWW: &str = "https://www.shop.test/robots.txt";
     &[(SHOP, Some(5)), (WWW, Some(2))],
     at(12)
 )]
-/// Covers: setting:site_preferences.respect_robots_txt
+/// Covers: `setting:site_preferences.respect_robots_txt`
 #[case::not_with_robots_txt_off(
     json!({ "site_preferences": { "respect_robots_txt": false } }),
     &[(SHOP, Some(5))],
@@ -600,7 +596,7 @@ fn a_hosts_crawl_delay_is_folded_into_its_keys_delay_for_every_sharing_run(
 /// apart, the second after the first's, and a third run's admission waits
 /// a Crawl-delay after the later.
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[test]
 fn documents_after_robots_txt_fetched_at_once_start_a_delay_apart() {
     let file = file();
@@ -636,7 +632,7 @@ fn documents_after_robots_txt_fetched_at_once_start_a_delay_apart() {
 /// milliseconds is never sooner than the Crawl-delay after it: the
 /// Politeness file keeps whole milliseconds, so the start is the next one.
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[test]
 fn a_start_after_a_moment_inside_a_millisecond_is_never_sooner_than_the_delay_after_it() {
     let file = file();
@@ -655,7 +651,7 @@ fn a_start_after_a_moment_inside_a_millisecond_is_never_sooner_than_the_delay_af
 /// that fetch, and the run that fetched it the Crawl-delay after that.
 /// (The copy keeps whole milliseconds, so the fetch counts from the next.)
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[test]
 fn a_document_after_a_copy_another_run_fetched_within_the_delay_starts_the_delay_after_that_fetch()
 {
@@ -694,7 +690,7 @@ fn a_document_after_a_copy_another_run_fetched_within_the_delay_starts_the_delay
 /// A document after a copy fetched at least the delay before takes no
 /// start of its own: its admission already kept the delay.
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[test]
 fn a_document_after_a_copy_fetched_a_delay_or_more_before_takes_no_start() {
     let file = file();
@@ -716,7 +712,7 @@ proptest! {
     /// within the bound ago, and until then holds it to that moment: one
     /// above the bound never holds it.
     ///
-    /// Covers: story:6-243, setting:site_preferences.max_crawl_delay
+    /// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`
     #[test]
     fn the_key_is_held_until_its_delay_and_every_crawl_delay_within_the_bound_passed(
         delay in 0_u64..10_000,
@@ -764,7 +760,7 @@ proptest! {
     /// `politeness.backoff.initial` and three times the previous wait, and
     /// none is above `politeness.backoff.max` (ADR 0118).
     ///
-    /// Covers: story:3-158, setting:politeness.backoff.initial, setting:politeness.backoff.max
+    /// Covers: `story:3-158`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`
     #[test]
     fn each_wait_stays_within_initial_max_and_three_times_the_previous(
         seed: u64,
@@ -790,7 +786,7 @@ proptest! {
     /// waits apart, spread over 2 s to 6 s, so they do not come back
     /// together (ADR 0118).
     ///
-    /// Covers: story:3-158
+    /// Covers: `story:3-158`
     #[test]
     fn domains_backing_off_together_draw_first_waits_spread_over_initial_to_three_times_it(
         seed: u64,
@@ -939,7 +935,7 @@ mod held_in_memory {
         answered
     }
 
-    /// Covers: story:3-81, story:3-159, setting:politeness.sharing
+    /// Covers: `story:3-81`, `story:3-159`, `setting:politeness.sharing`
     #[test]
     fn a_runs_own_politeness_keeps_the_caps_delays_backoff_and_429_halving_of_the_file() {
         let on_file = steps(&mut file());

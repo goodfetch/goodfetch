@@ -4,10 +4,6 @@
 //! comes out of it as out of a file of its own. Its crashes are in
 //! `run_state`'s model-based test.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests list the run folders on disk themselves; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
@@ -94,7 +90,7 @@ fn files_under(folder: &Path) -> Vec<String> {
     found
 }
 
-/// Covers: story:3-29, setting:run_state.layout
+/// Covers: `story:3-29`, `setting:run_state.layout`
 #[test]
 fn run_files_of_the_per_install_layout_live_in_the_one_database_each_apart() {
     let env = TestEnv::new();
@@ -177,7 +173,7 @@ fn a_run_file_copied_out_of_the_install_database_is_a_file_of_its_own() {
 /// that write ends: its switch of the file to WAL waits, as SQLite answers
 /// that switch busy at once (#1773's class).
 ///
-/// Covers: story:3-29, setting:run_state.layout
+/// Covers: `story:3-29`, `setting:run_state.layout`
 #[test]
 fn the_install_database_opens_beside_another_write_of_its_new_file() {
     let env = TestEnv::new();
@@ -282,7 +278,7 @@ fn erasing_a_runs_files_searches_their_names_and_leaves_every_other_run() {
 /// that needs a sync syncs it once, whatever the other Runs sharing it
 /// wrote in between, so one Run's commit is never weakened by another's.
 ///
-/// Covers: story:3-29, setting:run_state.layout, setting:run_state.durability
+/// Covers: `story:3-29`, `setting:run_state.layout`, `setting:run_state.durability`
 #[test]
 fn the_install_database_syncs_once_per_synced_group_of_each_run_whatever_the_others_write() {
     let env = TestEnv::new();

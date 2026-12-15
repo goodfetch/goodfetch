@@ -3,10 +3,6 @@
 //! played against the Scripted engine as a Daemon. TypeScript's
 //! `cookies-and-storage.test.ts` and Python's `test_cookies_and_storage.py` are
 //! its twins.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -180,7 +176,7 @@ async fn play(endpoint: DaemonEndpoint) -> Outcomes {
 /// `session_storage` round-trip every action, and a cookie outside a bound
 /// source's `domains` fails with `domain_not_allowed`.
 ///
-/// Covers: story:11-100, operation:session.cookies, operation:session.add_cookies, operation:session.clear_cookies, operation:page.local_storage, operation:page.session_storage, error:domain_not_allowed
+/// Covers: `story:11-100`, `operation:session.cookies`, `operation:session.add_cookies`, `operation:session.clear_cookies`, `operation:page.local_storage`, `operation:page.session_storage`, `error:domain_not_allowed`
 #[test]
 fn cookies_and_page_storage_sdk_only() {
     let _case = ClientCaseRun::start(

@@ -123,21 +123,21 @@ fn attached_call(env: &TestEnv, method: &str, params: Value) -> Value {
 /// start from a Client that carries one, whichever start, is refused before
 /// any Run begins; a Recipe's tag and any other tag are not.
 ///
-/// Covers: story:3-173
+/// Covers: `story:3-173`
 #[rstest]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::schedule("run.start", "goodfetch.schedule:nightly")]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::occurrence("run.start", "goodfetch.occurrence:2026-11-23T04:00:00Z")]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::trigger("run.start", "goodfetch.trigger:time")]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::creator("run.start", "goodfetch.creator:ada")]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::role("run.start", "goodfetch.role:watch")]
-/// Covers: operation:recipe.start
+/// Covers: `operation:recipe.start`
 #[case::recipe_start("recipe.start", "goodfetch.schedule:nightly")]
-/// Covers: operation:catalog_run.start
+/// Covers: `operation:catalog_run.start`
 #[case::catalog_run_start("catalog_run.start", "goodfetch.role:target")]
 fn a_start_from_a_client_with_a_schedules_reserved_tag_is_invalid_params_and_starts_no_run(
     #[case] method: &str,
@@ -168,7 +168,7 @@ fn a_start_from_a_client_with_a_schedules_reserved_tag_is_invalid_params_and_sta
 /// A Recipe's tag, which its starter sets, and a tag that only looks
 /// reserved start the Run.
 ///
-/// Covers: story:3-173
+/// Covers: `story:3-173`
 #[rstest]
 #[case::recipe("goodfetch.recipe:nightly-prices")]
 #[case::no_key("goodfetch.schedule")]
@@ -197,7 +197,7 @@ fn a_start_with_a_tag_the_scheduler_does_not_reserve_starts(#[case] tag: &str) {
 /// start fails with `detach_unsupported` whose `fix` names `engine:
 /// daemon`, before any Run begins.
 ///
-/// Covers: story:3-174, error:detach_unsupported
+/// Covers: `story:3-174`, `error:detach_unsupported`
 #[rstest]
 #[case::recipe_start(json!({ "recipe": "prices", "detached": true }), "recipe.start")]
 #[case::catalog_run_start(
@@ -231,7 +231,7 @@ fn a_detached_start_on_an_attached_engine_is_detach_unsupported_naming_the_daemo
 /// incomplete, and a start that resumes it counts its own on a fresh clock
 /// (ADRs 0080 and 0102).
 ///
-/// Covers: operation:run.start, setting:timeout.run
+/// Covers: `operation:run.start`, `setting:timeout.run`
 #[test]
 fn a_starts_own_timeout_stops_the_run_with_a_checkpoint_and_a_resume_counts_it_afresh() {
     let env = TestEnv::new();
@@ -295,7 +295,7 @@ fn a_starts_own_timeout_stops_the_run_with_a_checkpoint_and_a_resume_counts_it_a
 /// A start's `timeout` of `null` gives the Run none, whatever its
 /// Connection's `timeout.run` says.
 ///
-/// Covers: operation:run.start, setting:timeout.run
+/// Covers: `operation:run.start`, `setting:timeout.run`
 #[test]
 fn a_starts_null_timeout_runs_past_the_timeout_its_settings_give() {
     let env = TestEnv::new();
@@ -323,7 +323,7 @@ fn a_starts_null_timeout_runs_past_the_timeout_its_settings_give() {
 /// `setting_invalid`, whose `limit` comes from the argument and whose
 /// `fix` gives the null form, and no Run begins.
 ///
-/// Covers: operation:run.start, error:setting_invalid
+/// Covers: `operation:run.start`, `error:setting_invalid`
 #[test]
 fn a_starts_zero_timeout_is_setting_invalid_from_the_argument_and_starts_no_run() {
     let env = TestEnv::new();
@@ -364,7 +364,7 @@ fn a_starts_zero_timeout_is_setting_invalid_from_the_argument_and_starts_no_run(
 /// Minimal valid WARC 1.1 file with one `warcinfo` record.
 const MINIMAL_WARC: &[u8] = b"WARC/1.1\r\nWARC-Type: warcinfo\r\nWARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000001>\r\nWARC-Date: 2026-01-05T09:00:00Z\r\nContent-Type: application/warc-fields\r\nContent-Length: 23\r\n\r\nsoftware: goodfetch/0.1\r\n\r\n";
 
-/// Covers: operation:run.start, error:run_conflict
+/// Covers: `operation:run.start`, `error:run_conflict`
 #[rstest]
 #[case::same(json!({}), json!(null), json!("resumed"))]
 #[case::other_plan(json!({ "plan": "other.plan.json" }), json!(["plan"]), json!(null))]
@@ -440,7 +440,7 @@ fn a_start_naming_a_run_again_gives_its_plan_and_recording_unchanged(
 /// program's Connection that started it leaves it running on the Daemon,
 /// while the Run it started attached stops with it (ADRs 0078 and 0102).
 ///
-/// Covers: story:3-174
+/// Covers: `story:3-174`
 #[test]
 fn a_detached_run_on_the_daemon_outlives_the_connection_that_started_it() {
     let env = TestEnv::new();
@@ -478,7 +478,7 @@ fn a_detached_run_on_the_daemon_outlives_the_connection_that_started_it() {
 /// the resumed Run belonging to no Connection, so closing the SDK
 /// Connection that resumed it leaves it running (ADRs 0078 and 0102).
 ///
-/// Covers: story:3-174
+/// Covers: `story:3-174`
 #[test]
 fn a_detached_start_resuming_an_interrupted_run_on_the_daemon_outlives_its_connection() {
     let env = TestEnv::new();
@@ -546,7 +546,7 @@ fn a_detached_start_resuming_an_interrupted_run_on_the_daemon_outlives_its_conne
 /// `partitioned_crawl` Limit scope on `usage.set` with `not_in_product`
 /// (ADRs 0054, 0087 and 0095).
 ///
-/// Covers: story:3-120
+/// Covers: `story:3-120`
 #[test]
 fn collie_refuses_partitions_and_partitioned_crawl_limit_scope_with_not_in_product() {
     let env = TestEnv::new();
@@ -606,7 +606,7 @@ fn collie_refuses_partitions_and_partitioned_crawl_limit_scope_with_not_in_produ
 /// read each fail `run.start` with `recording_invalid` (`ProgramError`),
 /// naming the recording path and reason, and start no Run.
 ///
-/// Covers: story:6-61, error:recording_invalid, operation:run.start
+/// Covers: `story:6-61`, `error:recording_invalid`, `operation:run.start`
 #[rstest]
 #[case::unreadable(None)]
 #[case::not_warc(Some(b"not a warc file at all\r\n".as_slice()))]
@@ -659,7 +659,7 @@ fn an_unreadable_non_warc_or_unsupported_version_recording_fails_start(
 
 /// Finishing a Run started in replay mode includes `recording` in its report.
 ///
-/// Covers: story:6-52, operation:run.start, operation:run.finish
+/// Covers: `story:6-52`, `operation:run.start`, `operation:run.finish`
 #[test]
 fn a_replaying_run_includes_its_recording_in_its_report() {
     let env = TestEnv::new();

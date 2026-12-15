@@ -35,7 +35,6 @@ impl fmt::Display for PartyText {
 
 /// What a refusal of the browser's says, by its message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Refusal {
     /// The page or Session the command named is gone: closed, or its
     /// renderer crashed.
@@ -62,7 +61,6 @@ pub enum Refusal {
 
 /// Why a command failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Failure {
     /// The browser answered with an error.
     #[error("the browser refused `{method}` ({code}): {message}")]

@@ -88,11 +88,7 @@ fn scripted_daemon_with_paths(
 
 /// The `response-recordings-daemon` client conformance case, played by the
 /// Scripted engine as the Daemon.
-/// Covers: story:11-161, story:11-162, operation:recording.save_as
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:11-161`, `story:11-162`, `operation:recording.save_as`
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture setup and file assertions in an integration test"

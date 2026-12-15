@@ -39,7 +39,7 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// Foxhound's executable installs Foxhound's skills, not Collie's.
 ///
-/// Covers: story:11-237, command:skill.install
+/// Covers: `story:11-237`, `command:skill.install`
 #[test]
 fn skill_install_writes_foxhounds_skills() {
     let env = TestEnv::new();

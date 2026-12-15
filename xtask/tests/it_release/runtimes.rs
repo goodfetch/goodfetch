@@ -1,12 +1,13 @@
 //! Seam A of #412: the runtime matrix `ci/runtimes.toml` held to ADR 0069's
 //! placement. A runtime the ADR lists that is missing, or a runtime in a
 //! suite the ADR does not run it in, fails the check; so does a pin that
-//! does not match its line, a set the bash reader cannot read, and a job
-//! step that names no set or installs no runtime of one.
+//! does not match its line, and a job step that names no set or installs no
+//! runtime of one. Both `xtask runtimes export` and `ci/host/runtimes.sh`
+//! read the matrix via TOML parsing rather than line-oriented text scraping.
 
 use rstest::rstest;
 
-use crate::common::workspace::{Workspace, finding};
+use crate::common::workspace::{Workspace, finding, repo_root};
 
 const FILE: &str = "ci/runtimes.toml";
 const KIND: &str = "runtime-matrix";
@@ -159,21 +160,102 @@ fn a_runtime_that_is_not_pinned_to_its_line_fails(
 }
 
 #[test]
-fn a_set_over_several_lines_fails() {
+fn multiline_matrix_passes_and_exports_via_toml_parser() {
     let workspace = Workspace::from_fixture("runtimes");
     workspace.edit(
         FILE,
         "nightly = [\"cpython-3.14t\"]",
         "nightly = [\n  \"cpython-3.14t\",\n]",
     );
-
-    let outcome = workspace.xtask(&["runtimes"]);
-
-    assert_eq!(
-        outcome.findings(),
-        vec![finding(KIND, &format!("{FILE}#nightly"))]
+    workspace.edit(FILE, "bun-1 = { version = \"1.4.2\" }\n", "");
+    workspace.edit(
+        FILE,
+        "[sets]",
+        "[runtimes.bun-1]\nversion = \"1.4.2\"\n\n[sets]",
     );
-    assert_eq!(outcome.code, 1);
+
+    let check = workspace.xtask(&["runtimes"]);
+    assert_eq!(check.findings(), vec![], "{}", check.stderr);
+    assert_eq!(check.code, 0);
+
+    let ids = workspace.xtask(&["runtimes", "export", "ids", "nightly"]);
+    assert_eq!(ids.code, 0, "{}", ids.stderr);
+    assert_eq!(ids.stdout, "cpython-3.14t\n");
+
+    let version = workspace.xtask(&["runtimes", "export", "version", "bun-1"]);
+    assert_eq!(version.code, 0, "{}", version.stderr);
+    assert_eq!(version.stdout, "1.4.2\n");
+
+    let unpinned = workspace.xtask(&["runtimes", "export", "version", "workerd"]);
+    assert_eq!(unpinned.code, 0, "{}", unpinned.stderr);
+    assert_eq!(unpinned.stdout, "");
+
+    let outputs = workspace.xtask(&["runtimes", "export", "outputs", "pre-merge"]);
+    assert_eq!(outputs.code, 0, "{}", outputs.stderr);
+    assert_eq!(outputs.stdout, "node-26=26.13.0\ncpython-3.14=3.14.2\n");
+
+    let missing_set = workspace.xtask(&["runtimes", "export", "ids", "no-such-set"]);
+    assert_eq!(missing_set.code, 2, "{}", missing_set.stdout);
+}
+
+#[rstest]
+#[case::via_xtask(true)]
+#[case::via_python_fallback(false)]
+fn runtimes_shell_script_exports_multiline_toml(#[case] use_xtask: bool) {
+    let workspace = Workspace::from_fixture("runtimes");
+    workspace.edit(
+        FILE,
+        "nightly = [\"cpython-3.14t\"]",
+        "nightly = [\n  \"cpython-3.14t\",\n]",
+    );
+    workspace.edit(
+        FILE,
+        "pre-merge = [\"node-26\", \"cpython-3.14\"]",
+        "pre-merge = [\n  \"node-26\",\n  \"cpython-3.14\",\n]",
+    );
+    let script_src = std::fs::read(repo_root().join("ci/host/runtimes.sh")).unwrap();
+    workspace.write("ci/host/runtimes.sh", &script_src);
+
+    let run = |args: &[&str]| {
+        let mut command = workspace.command("bash");
+        command
+            .arg(workspace.path().join("ci/host/runtimes.sh"))
+            .args(args)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env_remove("CARGO_TARGET_DIR");
+        if use_xtask {
+            command.env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"));
+        } else {
+            command.env_remove("GOODFETCH_XTASK_BIN");
+        }
+        command.output().unwrap()
+    };
+
+    let ids = run(&["ids", "nightly"]);
+    assert!(
+        ids.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&ids.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ids.stdout), "cpython-3.14t\n");
+
+    let version = run(&["version", "node-26"]);
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8_lossy(&version.stdout), "26.13.0\n");
+
+    let unpinned = run(&["version", "workerd"]);
+    assert!(unpinned.status.success());
+    assert_eq!(String::from_utf8_lossy(&unpinned.stdout), "");
+
+    let outputs = run(&["outputs", "pre-merge"]);
+    assert!(outputs.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&outputs.stdout),
+        "node-26=26.13.0\ncpython-3.14=3.14.2\n"
+    );
+
+    let unknown = run(&["ids", "no-such-set"]);
+    assert_eq!(unknown.status.code(), Some(2));
 }
 
 #[test]

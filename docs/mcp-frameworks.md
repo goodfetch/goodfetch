@@ -23,7 +23,7 @@ Every example below launches `goodfetch-collie mcp --profile browser`, which exp
 ## OpenAI Agents SDK
 
 ```python no_run
-"""Connect OpenAI Agents SDK's MCPServerStdio to `goodfetch-collie mcp` without a model."""
+"""Connect OpenAI Agents SDK's MCPServerStdio to `goodfetch-collie mcp`."""
 
 import asyncio
 import os

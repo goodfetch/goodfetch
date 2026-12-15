@@ -72,11 +72,7 @@ fn a_header_value_is_its_prefix_and_the_value_or_basic_credentials() {
     );
 }
 
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-/// Covers: story:5-84, error:secret_input_refused
+/// Covers: `story:5-84`, `error:secret_input_refused`
 #[test]
 fn other_code_guard_toggles_other_code_may_read_and_builds_refusal() {
     use goodfetch_protocol::secrets::{SECRET_INPUT_REFUSED, SecretInputRefusedReason};

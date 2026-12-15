@@ -4,10 +4,6 @@
 //! them, before request and before navigation before the site sees the
 //! request, after response and after navigation once it answered, and page
 //! ready just before the handler.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -29,13 +25,53 @@ const SEED: u64 = 767;
 const HOST: &str = "catalog.test";
 const PATH: &str = "/catalog/1";
 
+fn record_hook_page_ref(params: &Value, refs: &mut Vec<(String, String, String)>) {
+    assert!(
+        params.get("page_id").is_none(),
+        "crawl_hook.handle must carry `page`, never top-level `page_id`: {params}"
+    );
+    let stage = params["stage"].as_str().unwrap_or_default();
+    if stage == "before_request" {
+        assert!(
+            params.get("page").is_none(),
+            "before_request must not carry `page`: {params}"
+        );
+        return;
+    }
+    let page_id = params["page"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing page.page_id on {stage}: {params}"))
+        .to_owned();
+    let session_id = params["page"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing page.session_id on {stage}: {params}"))
+        .to_owned();
+    assert!(!page_id.is_empty(), "empty page.page_id on {stage}");
+    assert!(!session_id.is_empty(), "empty page.session_id on {stage}");
+    refs.push((stage.to_owned(), page_id, session_id));
+}
+
+fn extract_handler_page_ref(params: &Value) -> (String, String) {
+    let page_id = params["page_id"].as_str().unwrap_or_default().to_owned();
+    let session_id = params["session"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!page_id.is_empty(), "handler must carry non-empty page_id");
+    assert!(
+        !session_id.is_empty(),
+        "handler must carry non-empty session.id"
+    );
+    (page_id, session_id)
+}
+
 /// A request on a forced `browser` tier goes through a Hook at each of the
 /// five request and page stages, two at before request, in the order
 /// declared, each seeing the site as its stage says: the request not yet
 /// sent before request and before navigation, answered from after
 /// response on; then the handler, once.
 ///
-/// Covers: story:3-168
+/// Covers: `story:3-168`
 #[test]
 fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
     let env = TestEnv::new();
@@ -44,6 +80,8 @@ fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
     let hook = |name: &str, stage: &str| json!({ "name": name, "stage": stage });
 
     let mut seen = Vec::new();
+    let mut hook_page_refs = Vec::new();
+    let mut handler_page_ref = None;
     crawl_from(
         &mut engine,
         &json!({
@@ -69,16 +107,36 @@ fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
         &mut |_, params| {
             let sent = requests_for(&proving_ground, HOST, PATH).len();
             if params.get("hook").is_some() {
+                record_hook_page_ref(params, &mut hook_page_refs);
                 seen.push((params["stage"].clone(), params["hook"].clone(), sent));
-                json!({ "result": {} })
             } else {
+                handler_page_ref = Some(extract_handler_page_ref(params));
                 seen.push((json!("handler"), Value::Null, sent));
-                json!({ "result": {} })
             }
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "hooks-browser");
     assert!(engine.finished());
+
+    let (handler_page_id, handler_session_id) =
+        handler_page_ref.expect("handler ran and recorded page_id and session.id");
+    let expected_refs: Vec<_> = [
+        "before_navigation",
+        "after_response",
+        "after_navigation",
+        "page_ready",
+    ]
+    .into_iter()
+    .map(|stage| {
+        (
+            stage.to_owned(),
+            handler_page_id.clone(),
+            handler_session_id.clone(),
+        )
+    })
+    .collect();
+    assert_eq!(hook_page_refs, expected_refs);
 
     assert_eq!(
         (seen, ended),
@@ -248,7 +306,7 @@ fn assert_no_secret_leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value],
 /// read or overwrite the resolved value, and the value leaks into no reply,
 /// log, Run trace, Dataset or file in the test folder (ADRs 0067, 0092, 0104).
 ///
-/// Covers: story:4-111, setting:secrets.placeholders
+/// Covers: `story:4-111`, `setting:secrets.placeholders`
 #[test]
 fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks_cannot_read_or_overwrite_it()
  {
@@ -346,7 +404,7 @@ fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks
 /// anonymous Label's redirect without the secret both succeed (ADRs 0092,
 /// 0104).
 ///
-/// Covers: story:4-111, error:secret_domain_not_allowed
+/// Covers: `story:4-111`, `error:secret_domain_not_allowed`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -503,7 +561,7 @@ fn sign_api_token_hook(params: &Value) -> Value {
 /// inherits an authenticated Label's placeholder bindings even when both
 /// Labels open pooled browser Sessions concurrently (ADRs 0092 and 0093).
 ///
-/// Covers: story:4-111, setting:secrets.placeholders
+/// Covers: `story:4-111`, `setting:secrets.placeholders`
 #[test]
 fn concurrent_multi_label_browser_sessions_isolate_secrets_placeholders() {
     let env = TestEnv::new();
@@ -605,7 +663,7 @@ fn concurrent_multi_label_browser_sessions_isolate_secrets_placeholders() {
 /// in `secret_headers` fails the attempt with `invalid_params` instead of
 /// silently dropping one key (ADR 0092).
 ///
-/// Covers: story:4-111
+/// Covers: `story:4-111`
 #[test]
 fn single_before_request_hook_duplicate_secret_headers_fails_with_invalid_params() {
     let env = TestEnv::new();
@@ -849,7 +907,7 @@ fn drive_bearer_crawl(
 /// view, reply, log or file on disk, and resolves once per Run (ADRs 0092,
 /// 0104, 0118).
 ///
-/// Covers: story:5-139, setting:secrets.placeholders
+/// Covers: `story:5-139`, `setting:secrets.placeholders`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -981,7 +1039,7 @@ fn bearer_placeholder_from_enqueue_and_hook_reaches_api_drops_cross_origin_and_n
 /// raises `secret_domain_not_allowed` without sending a request (ADRs 0033,
 /// 0092, 0104).
 ///
-/// Covers: story:5-139, error:header_forbidden, error:secret_domain_not_allowed
+/// Covers: `story:5-139`, `error:header_forbidden`, `error:secret_domain_not_allowed`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -1541,7 +1599,7 @@ fn assert_route_own_fetch_outcomes(
     );
 }
 
-/// Covers: story:5-140, error:page_value_invalid
+/// Covers: `story:5-140`, `error:page_value_invalid`
 #[test]
 fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unchanged() {
     let env = TestEnv::new();
@@ -1611,7 +1669,7 @@ fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unc
 /// `timeout.hook` receives `$/cancel` and is retried, committing only the
 /// succeeding retry's record.
 ///
-/// Covers: story:3-169
+/// Covers: `story:3-169`
 #[test]
 fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
     let env = TestEnv::new();
@@ -1939,7 +1997,7 @@ fn drive_hook_fail_with_rollback(
 /// and rolls back everything staged by the failed attempt: pushed records,
 /// enqueued URLs, and Key-value store writes.
 ///
-/// Covers: story:3-170, story:3-171
+/// Covers: `story:3-170`, `story:3-171`
 #[test]
 fn a_failed_before_record_commit_hook_rolls_back_staged_writes_and_respects_handler_failed_retry() {
     let env = TestEnv::new();

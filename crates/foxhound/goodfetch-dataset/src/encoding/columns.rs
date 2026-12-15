@@ -6,9 +6,11 @@
 
 use std::collections::HashMap;
 
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
+
+use super::EncodingError;
 
 /// How a field whose value is an object is written, `export.csv.nested`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +118,14 @@ impl Columns {
 
     /// Adds the fields of the Record whose committed JSON text is `json`
     /// that no Record seen before had, after those.
-    pub(crate) fn see(&mut self, json: &str) {
-        self.records += 1;
-        for (name, value) in self.fields(json) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError::InvalidRecordJson`] when `json` is not valid JSON.
+    pub(crate) fn see(&mut self, json: &str) -> Result<(), EncodingError> {
+        let fields = self.fields(json)?;
+        for (name, value) in fields {
+            let (cell, kind) = read(value)?;
             let column = if let Some(&column) = self.index.get(&name) {
                 column
             } else {
@@ -128,10 +135,11 @@ impl Columns {
                 self.kinds.push(Kind::Unseen);
                 self.names.len() - 1
             };
-            let (cell, kind) = read(value);
             self.measure(cell.text());
             self.kinds[column] = self.kinds[column].with(kind);
         }
+        self.records += 1;
+        Ok(())
     }
 
     /// Counts `text` in the longest cell's length when it is longer.
@@ -172,25 +180,29 @@ impl Columns {
     /// The cells of the Record whose committed JSON text is `json`, one per
     /// column; a field no column names, which [`Columns::see`] never saw,
     /// is left out.
-    pub(crate) fn row(&self, json: &str) -> Vec<Cell> {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError::InvalidRecordJson`] when `json` is not valid JSON.
+    pub(crate) fn row(&self, json: &str) -> Result<Vec<Cell>, EncodingError> {
         let mut cells = vec![Cell::Empty; self.names.len()];
-        for (name, value) in self.fields(json) {
+        for (name, value) in self.fields(json)? {
             if let Some(&column) = self.index.get(&name) {
-                cells[column] = read(value).0;
+                cells[column] = read(value)?.0;
             }
         }
-        cells
+        Ok(cells)
     }
 
     /// The fields of the Record whose committed JSON text is `json` as
     /// columns, in the order the text holds them: its own, or under
     /// [`Nested::Flatten`] each leaf of its objects by its dotted path.
-    fn fields<'a>(&self, json: &'a str) -> Vec<(String, &'a RawValue)> {
+    fn fields<'a>(&self, json: &'a str) -> Result<Vec<(String, &'a RawValue)>, EncodingError> {
         let mut fields = Vec::new();
-        for (name, value) in members(json).unwrap_or_default() {
-            self.field(name, value, &mut fields);
+        for (name, value) in members(json)?.unwrap_or_default() {
+            self.field(name, value, &mut fields)?;
         }
-        fields
+        Ok(fields)
     }
 
     fn field<'a>(
@@ -198,34 +210,34 @@ impl Columns {
         name: String,
         value: &'a RawValue,
         fields: &mut Vec<(String, &'a RawValue)>,
-    ) {
+    ) -> Result<(), EncodingError> {
         let object = match self.nested {
-            Nested::Flatten => members(value.get()).filter(|object| !object.is_empty()),
+            Nested::Flatten => members(value.get())?.filter(|object| !object.is_empty()),
             Nested::Json => None,
         };
         match object {
             Some(object) => {
                 for (inner, value) in object {
-                    self.field(format!("{name}.{inner}"), value, fields);
+                    self.field(format!("{name}.{inner}"), value, fields)?;
                 }
             }
             None => fields.push((name, value)),
         }
+        Ok(())
     }
 }
 
 /// The members of `json`, a committed Record's text or a field's within
 /// it, in the order the text holds them, each with its value's text; none
-/// when it is no JSON object.
-fn members(json: &str) -> Option<Vec<(String, &RawValue)>> {
+/// when it is valid JSON other than an object.
+fn members(json: &str) -> Result<Option<Vec<(String, &RawValue)>>, EncodingError> {
     if !json.starts_with('{') {
-        return None;
+        serde_json::from_str::<IgnoredAny>(json).map_err(EncodingError::InvalidRecordJson)?;
+        return Ok(None);
     }
-    Some(
-        serde_json::from_str::<Members<'_>>(json)
-            .expect("invariant: a committed Record's text is JSON")
-            .0,
-    )
+    serde_json::from_str::<Members<'_>>(json)
+        .map(|parsed| Some(parsed.0))
+        .map_err(EncodingError::InvalidRecordJson)
 }
 
 /// A JSON object's members, in the order its text holds them.
@@ -257,12 +269,13 @@ impl<'de> Visitor<'de> for MembersVisitor {
 
 /// A field's cell, from its value's committed text, and the kind of
 /// column its value alone makes: [`Kind::Unseen`] for `null`.
-fn read(value: &RawValue) -> (Cell, Kind) {
+fn read(value: &RawValue) -> Result<(Cell, Kind), EncodingError> {
     let text = value.get();
     if text.starts_with(['{', '[']) {
-        return (Cell::Json(text.to_owned()), Kind::Text);
+        return Ok((Cell::Json(text.to_owned()), Kind::Text));
     }
-    match serde_json::from_str(text).expect("invariant: a committed Record's text is JSON") {
+    let parsed = serde_json::from_str(text).map_err(EncodingError::InvalidRecordJson)?;
+    Ok(match parsed {
         Value::Null => (Cell::Empty, Kind::Unseen),
         Value::String(text) => (Cell::Text(text), Kind::Text),
         Value::Bool(boolean) => (Cell::Boolean(boolean), Kind::Boolean),
@@ -277,5 +290,5 @@ fn read(value: &RawValue) -> (Cell, Kind) {
             (Cell::Number(number.to_string()), kind)
         }
         Value::Array(_) | Value::Object(_) => (Cell::Json(text.to_owned()), Kind::Text),
-    }
+    })
 }

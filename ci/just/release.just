@@ -169,7 +169,8 @@ artifacts:
 # reads a change's base listings (ADR 0064).
 warm:
     pnpm exec tsc -p tsconfig.json
-    cargo clippy --workspace --all-targets --all-features
+    cargo clippy --workspace --lib --bins --all-features -- -D warnings
+    cargo clippy --workspace --tests --benches --examples --all-features -- -D warnings -A clippy::unwrap_used -A clippy::too_many_lines -A clippy::print_stdout -A clippy::print_stderr
     cargo build --bin xtask
     cargo nextest run --workspace --profile ci --cargo-profile ci-test --no-run
     {{ just_executable() }} _test-tools

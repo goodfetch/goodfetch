@@ -564,7 +564,7 @@ fn loading_finished_marks_cut_on_zero_encoded_or_cut_or_short_staged_body() {
         };
         let bodies = events.bodies();
         // req-2: explicitly marked Cut (e.g. cached.rs short body).
-        bodies.stage("req-2".to_owned(), StagedBody::Cut);
+        bodies.stage("req-2".to_owned(), StagedBody::Cut(0));
         // req-3: staged bytes shorter than declared Content-Length.
         bodies.stage(
             "req-3".to_owned(),
@@ -626,6 +626,115 @@ fn loading_finished_marks_cut_on_zero_encoded_or_cut_or_short_staged_body() {
             "response_truncated"
         ]
     );
+}
+
+/// A cut response detected from a short staged body reports the observed
+/// `received` and declared `expected` counts on `response.body()`, delivers
+/// zero partial bodies to observers or `requestfinished` listeners, while a
+/// subsequent valid empty response with counted headers is delivered whole
+/// (#4912).
+#[test]
+fn cut_staged_body_reports_received_expected_and_withholds_observer_and_finished_events() {
+    let (error, observed, finished_urls, empty_bytes) = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(RecordingObserver {
+            kept: Kept {
+                urls: vec![UrlPattern::glob("https://site.test/**").unwrap()],
+                byte_cap: 1024,
+            },
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+        let bodies = events.bodies();
+        bodies.stage(
+            "req-short".to_owned(),
+            StagedBody::Whole(Bytes::from_static(b"short")),
+        );
+        bodies.stage("req-empty".to_owned(), StagedBody::Whole(Bytes::new()));
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let mut finished_listener = events.listen(PageEventName::RequestFinished, false);
+            let mut batch = Vec::new();
+            batch.extend(network_events(
+                "req-short",
+                "https://site.test/short",
+                &json!({ "content-length": "100" }),
+                120.0,
+            ));
+            batch.extend(network_events(
+                "req-empty",
+                "https://site.test/empty",
+                &json!({ "content-length": "0" }),
+                67.0,
+            ));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            let error = events
+                .body("req-short", Form::Catalog, deadline())
+                .await
+                .expect_err("short staged response must fail with response_truncated");
+            let empty_handle = events
+                .body("req-empty", Form::Catalog, deadline())
+                .await
+                .expect("valid empty response with counted headers must stay readable");
+            let empty_bytes = read_body_handle(&live, &empty_handle).await;
+
+            // Drain the single RequestFinished event (only /empty, never /short).
+            let first_finished = finished_listener
+                .heard()
+                .await
+                .expect("empty request must emit requestfinished");
+            let finished_urls = vec![
+                first_finished["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ];
+            let first_observed = seen_rx.recv().await.expect("observer receives /empty");
+            let mut seen_list = vec![first_observed];
+            while let Ok(item) = seen_rx.try_recv() {
+                seen_list.push(item);
+            }
+            (error, seen_list, finished_urls, empty_bytes)
+        };
+        let result = tokio::select! {
+            biased;
+            result = check => result,
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        };
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        result
+    });
+
+    assert_eq!(error.code(), "response_truncated");
+    let details: goodfetch_protocol::page::ResponseTruncatedDetails = serde_json::from_value(
+        Value::Object(error.details().expect("response_truncated details").clone()),
+    )
+    .expect("typed ResponseTruncatedDetails");
+    assert_eq!(details.url, "https://site.test/short");
+    assert_eq!(details.received, 5);
+    assert_eq!(details.expected, Some(100));
+    assert_eq!(finished_urls, vec!["https://site.test/empty".to_owned()]);
+    assert_eq!(
+        observed,
+        vec![("https://site.test/empty".to_owned(), Some(Vec::new()))]
+    );
+    assert_eq!(empty_bytes, [] as [u8; 0]);
 }
 
 /// A `StagedBody::PastLimit` sentinel surfaces `response_limit_exceeded`

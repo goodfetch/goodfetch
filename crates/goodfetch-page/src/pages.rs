@@ -1308,6 +1308,7 @@ struct SettledNav {
     operation: &'static str,
     navigated: Navigated,
     consent_observed: ConsentObserved,
+    wait_until: WaitUntil,
 }
 
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
@@ -2568,6 +2569,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                wait_until,
             },
             provenance,
             context,
@@ -2672,6 +2674,7 @@ impl Pages {
             operation,
             navigated,
             consent_observed,
+            wait_until,
         } = settled;
         let NavProvenance {
             blocked_before,
@@ -2687,7 +2690,14 @@ impl Pages {
             return Err(error);
         }
         self.wall_ask_verdict(page_id, page, Some(context)).await?;
-        page.owner.interception().commit_cached_navigation().await;
+        if wait_until == WaitUntil::Commit {
+            // `WaitUntil::Commit` returns before the document body finishes
+            // transferring; discard any held cache entry so an unfinished or
+            // cut document cannot enter the Response cache (ADR 0118, #4912).
+            page.owner.interception().discard_cached_navigation();
+        } else {
+            page.owner.interception().commit_cached_navigation().await;
+        }
         record_navigation_provenance(
             page_id,
             page,
@@ -2772,6 +2782,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                wait_until,
             },
             provenance,
             context,

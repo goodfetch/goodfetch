@@ -215,9 +215,9 @@ pub(crate) enum StagedBody {
     /// The whole content-decoded body bytes, verified within the Run's
     /// response limits.
     Whole(Bytes),
-    /// The body broke off before its declared length at the response stage:
-    /// `response_truncated`.
-    Cut,
+    /// The body broke off before its declared length at the response stage,
+    /// carrying the decoded bytes observed there: `response_truncated`.
+    Cut(u64),
     /// The body passed the Run's response limits (or one CDP message's
     /// size), so its bytes were not kept: `response_limit_exceeded`.
     PastLimit(CallError),
@@ -228,7 +228,7 @@ impl StagedBody {
     fn byte_weight(&self) -> usize {
         match self {
             Self::Whole(bytes) => bytes.len(),
-            Self::Cut | Self::PastLimit(_) => 0,
+            Self::Cut(_) | Self::PastLimit(_) => 0,
         }
     }
 }
@@ -1329,7 +1329,7 @@ impl PageEvents {
             .cloned();
         let bytes = match staged {
             Some(StagedBody::Whole(bytes)) => bytes.to_vec(),
-            Some(StagedBody::PastLimit(_) | StagedBody::Cut) => return None,
+            Some(StagedBody::PastLimit(_) | StagedBody::Cut(_)) => return None,
             None => body_bytes(&self.shared, request_id, None).await.ok()??,
         };
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -1486,7 +1486,7 @@ async fn judged_body(
             bytes
         }
         Some(StagedBody::PastLimit(error)) => return Err(Unread::PastLimit(error)),
-        Some(StagedBody::Cut) => return Err(Unread::Gone),
+        Some(StagedBody::Cut(_)) => return Err(Unread::Gone),
         None => match body_bytes(shared, request_id, count_row).await {
             Ok(Some(bytes)) => Bytes::from(bytes),
             Ok(None) => return Err(Unread::Gone),
@@ -2063,29 +2063,38 @@ fn finished_request(
     network_id: &str,
     encoded_length: f64,
 ) -> Option<(Arc<Observing>, ObserveJob)> {
-    let cut = state.requests.get(network_id).is_some_and(|tracked| {
-        tracked.response.as_ref().is_some_and(|response| {
-            cut_though_finished(
-                Some(&tracked.request.method),
-                response.status,
-                tracked.from_the_network,
-                encoded_length,
-            ) || match state.staged.get(network_id) {
-                Some(StagedBody::Cut) => true,
-                Some(StagedBody::Whole(bytes)) => short_of_declared(
+    let cut_received = state.requests.get(network_id).and_then(|tracked| {
+        tracked.response.as_ref().and_then(|response| {
+            let staged_cut = match state.staged.get(network_id) {
+                Some(StagedBody::Cut(received)) => Some(*received),
+                Some(StagedBody::Whole(bytes))
+                    if short_of_declared(
+                        Some(&tracked.request.method),
+                        response.status,
+                        &response.headers,
+                        bytes.len(),
+                    ) =>
+                {
+                    Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+                }
+                Some(StagedBody::Whole(_) | StagedBody::PastLimit(_)) | None => None,
+            };
+            staged_cut.or_else(|| {
+                cut_though_finished(
                     Some(&tracked.request.method),
                     response.status,
-                    &response.headers,
-                    bytes.len(),
-                ),
-                Some(StagedBody::PastLimit(_)) | None => false,
-            }
+                    tracked.from_the_network,
+                    encoded_length,
+                )
+                .then_some(0)
+            })
         })
     });
     let mut job = None;
-    if cut {
+    if let Some(staged_received) = cut_received {
         state.staged.remove(network_id);
         if let Some(tracked) = state.requests.get_mut(network_id) {
+            tracked.received = tracked.received.max(staged_received);
             tracked.ended = Some(Ended::Cut);
         }
     } else if let Some(tracked) = state.requests.get_mut(network_id) {

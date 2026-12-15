@@ -1133,7 +1133,7 @@ impl PageContext {
                     &headers,
                     read.len(),
                 ) {
-                    StagedBody::Cut
+                    StagedBody::Cut(decoded)
                 } else {
                     StagedBody::Whole(read.clone())
                 };
@@ -2876,7 +2876,7 @@ impl PageContext {
                     headers,
                     bytes.len(),
                 ) {
-                    StagedBody::Cut
+                    StagedBody::Cut(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
                 } else {
                     if !self.should_stage_whole(self.main_document(paused), paused.url()) {
                         return;

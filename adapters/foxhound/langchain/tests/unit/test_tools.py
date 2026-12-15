@@ -208,7 +208,6 @@ def _call(
     [
         pytest.param("omitted", {}, id="omitted"),
         pytest.param("null", {"timeout": None}, id="null"),
-        pytest.param("zero", {"timeout": 0}, id="zero"),
         pytest.param("positive", {"timeout": 1500}, id="positive"),
     ],
 )
@@ -224,20 +223,17 @@ def test_page_goto_preserves_timeout(
         {"page_id": "page-1", "url": "https://shop.test/missing", **options},
     )
 
-    if case == "zero":
-        assert payload["ok"] is False
-        assert payload["error"]["code"] == "setting_invalid"
-    else:
-        assert payload["ok"] is True
-        assert payload["result"]["response"]["status"] == 404
+    assert payload["ok"] is True
+    assert payload["result"]["response"]["status"] == 404
 
 
 @pytest.mark.covers("adapter:langchain", "story:11-1137")
-def test_zero_timeout_returns_the_setting_error_and_limit() -> None:
+@pytest.mark.parametrize("dispatch", ["invoke", "ainvoke", "offload"])
+def test_zero_timeout_returns_the_setting_error_and_limit(dispatch: Dispatch) -> None:
     """Expose the engine's setting error and the rejected argument in tool JSON."""
     payload = _call(
         "sdk-python/langchain/foxhound-goto-zero.json",
-        "invoke",
+        dispatch,
         "page_goto",
         {"page_id": "page-1", "url": "https://shop.test/missing", "timeout": 0},
     )

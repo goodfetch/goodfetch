@@ -557,6 +557,24 @@ fn states(stdout: &str) -> BTreeMap<&str, &str> {
         .collect()
 }
 
+// Both downloads must work on their own under curl | sh or irm | iex.
+// Match the complete scripts so a change to extraction, verification or
+// installation always reaches both Products.
+#[rstest]
+#[case::shell("sh")]
+#[case::powershell("ps1")]
+fn standalone_installers_differ_only_in_product_name(#[case] extension: &str) {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../install");
+    let normalized = |name: &str| {
+        let key = name.to_ascii_lowercase();
+        std::fs::read_to_string(scripts.join(format!("{key}.{extension}")))
+            .unwrap()
+            .replace(name, "{Product}")
+            .replace(&key, "{product}")
+    };
+    assert_eq!(normalized("Collie"), normalized("Foxhound"));
+}
+
 #[test]
 fn plan_orders_every_step_of_both_products_for_publishing() {
     let workspace = prepared("1.4.0");

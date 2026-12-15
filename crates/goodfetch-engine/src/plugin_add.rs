@@ -18,6 +18,7 @@
 //! `plugin_approved`; a policy managed elsewhere is left as it is and the
 //! answer carries the entry to add there.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -33,7 +34,7 @@ use goodfetch_protocol::plugin::add::{
     PLUGIN_INSTALLED, PluginAddParams, PluginAdded, PluginApproval, PluginDigestMismatchDetails,
 };
 use goodfetch_protocol::plugin::approvals::{
-    Approvals, Origin, PLUGIN_APPROVED, Permission, stated,
+    Approvals, Origin, PLUGIN_APPROVED, Permission, StatedPermission, stated,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
 use goodfetch_protocol::plugin::lockfile::LockedPlugin;
@@ -198,30 +199,28 @@ async fn approve(added: &PluginAdded, context: &CallContext) -> Result<PluginApp
         added.name.clone(),
         added.digest.clone(),
         added.permissions.clone(),
+        ApprovalScope::Add,
         context,
     )
     .await
 }
 
-/// Writes the person's approval of `name` at `digest` with `permissions` into
-/// the Operator policy's `plugins.<name>` entry (preserving any existing
-/// Plugin `settings`), audited as `plugin_approved` (ADR 0033, issues 900
-/// and 924).
+/// Adding approves loading and every stated permission. Updating approves
+/// only the permissions added or widened in the diff (ADR 0033).
+pub(crate) enum ApprovalScope {
+    Add,
+    Update(BTreeSet<Permission>),
+}
+
+/// Writes or proposes the approved subset of the target permissions,
+/// recording that same subset in the Audit log when written.
 pub(crate) async fn approve_permissions(
     name: String,
     digest: String,
-    permissions: Vec<goodfetch_protocol::plugin::approvals::StatedPermission>,
+    mut permissions: Vec<StatedPermission>,
+    scope: ApprovalScope,
     context: &CallContext,
 ) -> Result<PluginApproval, CallError> {
-    let mut approved = Approvals::default();
-    for stated in &permissions {
-        approved.approve(&stated.permission);
-    }
-    let details = json!({
-        "plugin": name,
-        "digest": digest,
-        "permissions": permissions,
-    });
     let path = context.engine().settings().files().operator_policy();
     let policy = path.display().to_string();
     SettingsEditor::of(context)
@@ -236,13 +235,32 @@ pub(crate) async fn approve_permissions(
                 .get(&name)
                 .and_then(|entry| PluginEntry::read(entry).ok())
                 .unwrap_or_default();
+            // Read grants under the editor's lock so an update cannot
+            // restore a permission revoked while the artifact downloaded.
+            let allow = match scope {
+                ApprovalScope::Add => Some(true),
+                ApprovalScope::Update(changes) => {
+                    permissions.retain(|item| {
+                        existing.approved.covers(&item.permission)
+                            || changes.contains(&item.permission)
+                    });
+                    existing.allow
+                }
+            };
+            let mut approved = Approvals::default();
+            for stated in &permissions {
+                approved.approve(&stated.permission);
+            }
+            let details = json!({
+                "plugin": name,
+                "digest": digest,
+                "permissions": permissions,
+            });
             let entry = PluginEntry {
-                settings: existing.settings,
-                allow: Some(true),
+                allow,
                 digest: Some(digest),
                 approved,
-                spend: existing.spend,
-                reduced_confinement: existing.reduced_confinement,
+                ..existing
             };
             let entry = serde_json::to_value(&entry)
                 .expect("invariant: a Plugin's entry serializes to JSON");

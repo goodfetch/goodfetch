@@ -6,12 +6,15 @@
 //! - Any added or widened permission requires explicit approval (`approve:
 //!   true`), else the apply is refused with `plugin_permission_denied` and the
 //!   store, lockfile and Operator policy stay untouched.
+//! - Approval covers only the additions and widenings shown. Other rights
+//!   carry forward only if the Operator policy still grants them.
 //! - A release whose verified signer differs from the previously recorded
 //!   signer is refused with `plugin_signer_changed` until explicitly approved
 //!   (`approve_signer_change: true`).
 //! - Plugins are never updated automatically on engine start, Run start or
 //!   Plugin index refresh.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -83,16 +86,21 @@ async fn update_operation(
         ctx.now,
     )
     .await?;
-    // An allowance for an unattested digest does not approve any of
-    // the manifest's permissions, including previously withheld ones.
-    let by_digest =
-        updated.signer.is_none() && provenance.allows_exact_digest(&updated.name, &updated.digest);
-    if updated.applied && (params.approve || !by_digest) {
+    if updated.applied {
+        // The CLI confirms even an empty diff. Only statements in an
+        // approved addition or widening can authorize a new grant.
+        let changes: BTreeSet<_> = approval_statements(&updated.diff)
+            .map(|item| item.permission.clone())
+            .collect();
+        if changes.is_empty() && provenance.allows_exact_digest(&updated.name, &updated.digest) {
+            return Ok(updated);
+        }
         updated.approval = Some(
             plugin_add::approve_permissions(
                 updated.name.clone(),
                 updated.digest.clone(),
                 target_permissions,
+                plugin_add::ApprovalScope::Update(changes),
                 &context,
             )
             .await?,
@@ -359,17 +367,18 @@ fn signer_changed_error(
     )
 }
 
+fn approval_statements(diff: &PermissionDiff) -> impl Iterator<Item = &StatedPermission> {
+    let widened = diff
+        .widened
+        .iter()
+        .filter_map(|item| item.statement.as_ref());
+    diff.added.iter().chain(widened)
+}
+
 fn permission_approval_required(name: &str, diff: &PermissionDiff) -> CallError {
-    let first = diff
-        .added
-        .first()
-        .map(|s| s.permission.clone())
-        .or_else(|| {
-            diff.widened
-                .iter()
-                .find_map(|w| w.statement.as_ref().map(|s| s.permission.clone()))
-        })
-        .unwrap_or(Permission::Direct);
+    let first = approval_statements(diff)
+        .next()
+        .map_or(Permission::Direct, |item| item.permission.clone());
     let details = PluginPermissionDeniedDetails {
         plugin: name.to_owned(),
         fix: fix(name, first.field()),

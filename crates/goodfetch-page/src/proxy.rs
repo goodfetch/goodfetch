@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use data_encoding::BASE64;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::Mutex;
 use tokio::time::Instant;
 
 use goodfetch_engine::client::Client;
@@ -859,11 +859,9 @@ impl SessionProxy {
         let Some(warning) = provided.chosen.exit_warning(&session.0, lived) else {
             return;
         };
-        let mut warned = provided.warned.lock().await;
-        if std::mem::replace(&mut *warned, true) {
+        if std::mem::replace(&mut *provided.warned.lock(), true) {
             return;
         }
-        drop(warned);
         if let Err(error) = warnings.warn(warning).await {
             tracing::warn!(%error, "the warning that a Session's proxy exit may change was not kept");
         }

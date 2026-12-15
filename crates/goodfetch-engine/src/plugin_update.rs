@@ -133,6 +133,14 @@ async fn update_operation(
 /// - `invalid_params` when the Plugin is not installed or the reference is
 ///   malformed,
 /// - plus download, artifact and file-write errors from `plugin.add`.
+///
+/// # Cancel safety
+///
+/// A preview leaves the store and lockfile unchanged. On apply, blocking
+/// work already started runs to completion. The runtime may be installed
+/// and the Plugin replaced in the store while the lockfile still holds
+/// the old pin. Once the lockfile is renamed, the new pin may be visible
+/// even if syncing its parent folder fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "each dependency (provenance policy, registry, runtime cache, catalog, lockfile, clock timestamp) is injected explicitly for testing (ADR 0059)"

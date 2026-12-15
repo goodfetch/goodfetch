@@ -8,8 +8,8 @@ use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{WriteExportError, write_export};
-use crate::encoding::ExportOptions;
+use super::{PartColumns, PartRecord, WriteExportError, write_export};
+use crate::encoding::{EncodingError, ExportOptions};
 
 /// A run file in memory holding `pages`' Records 1 through `count`, each
 /// its number and a title with accents.
@@ -177,4 +177,81 @@ fn an_xlsx_sheet_past_what_excel_opens_is_refused(
         })
     );
     assert!(csv.is_ok(), "{:?}", csv.err());
+}
+
+/// Exporting a run file whose committed Record JSON is corrupted returns
+/// `WriteExportError::Encode(EncodingError::InvalidRecordJson(_))` instead of
+/// panicking across both table-pass and streaming-encode formats.
+#[rstest]
+#[case::csv(ExportFormat::Csv)]
+#[case::xml(ExportFormat::Xml)]
+#[case::rss(ExportFormat::Rss)]
+fn write_export_returns_typed_error_on_corrupt_record_json(#[case] format: ExportFormat) {
+    let connection = run_file_of(vec!["{corrupt".to_owned()]);
+
+    let result = export_of(&connection, format);
+
+    assert!(matches!(
+        result,
+        Err(WriteExportError::Encode(EncodingError::InvalidRecordJson(
+            _
+        )))
+    ));
+}
+
+/// Exporting a run file whose extracted Provenance Wall marker is not valid
+/// JSON returns `WriteExportError::Encode(EncodingError::InvalidWallJson(_))`
+/// instead of panicking.
+#[rstest]
+#[case::json(ExportFormat::Json)]
+#[case::csv(ExportFormat::Csv)]
+fn write_export_returns_typed_error_on_corrupt_wall_json(#[case] format: ExportFormat) {
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in crate::TABLES.statements {
+        connection.execute(statement, []).unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO records VALUES ('pages', 1, '1', 'https://shop.test/', '2026-01-05T09:00:00Z', '{\"title\":\"T1\"}', NULL, '{\"wall\":\"{corrupt\"}')",
+            [],
+        )
+        .unwrap();
+
+    let result = export_of(&connection, format);
+
+    assert!(matches!(
+        result,
+        Err(WriteExportError::Encode(EncodingError::InvalidWallJson(_)))
+    ));
+}
+
+/// `PartColumns::see` and `PartEncoder::write_record` propagate typed
+/// `EncodingError::InvalidRecordJson` on malformed JSON input.
+#[test]
+fn part_columns_and_encoder_return_typed_error_on_malformed_json() {
+    let options = ExportOptions::of("pages");
+    let bad = PartRecord {
+        number: 1,
+        value: "{corrupt",
+        committed_at: "2026-01-05T09:00:00Z",
+    };
+
+    let mut columns = PartColumns::new(ExportFormat::Csv, &options);
+    assert!(matches!(
+        columns.see(std::slice::from_ref(&bad)),
+        Err(EncodingError::InvalidRecordJson(_))
+    ));
+
+    let mut encoder = columns
+        .begin_part(
+            "pages",
+            ExportFormat::Xml,
+            &options,
+            ExportCompression::None,
+        )
+        .unwrap();
+    assert!(matches!(
+        encoder.write_record(&bad),
+        Err(EncodingError::InvalidRecordJson(_))
+    ));
 }

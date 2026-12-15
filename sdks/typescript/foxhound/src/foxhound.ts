@@ -7,30 +7,19 @@
 // starts a code-free crawl from a `CrawlDeclaration` or an `extraction`.
 // Everything else is the client package's common Connection, whose members
 // `Collie` carries under the same names.
-import type {
-  CatalogTarget,
-  ConnectOptions,
-  ConnectOverOptions,
-  Connection,
-  EngineInfo,
-  HandlerlessStartOptions,
-  Identities,
-  JSONValue,
-  Limits,
-  Money,
-  RawCallOptions,
-  RawParams,
-  Recording,
-  Run,
-  RunView,
-  Schedules,
-  SettingsExplanation,
-  StartOptions,
+import {
+  BaseConnection,
+  RunNotFoundError,
+  type ConnectOptions,
+  type ConnectOverOptions,
+  type HandlerlessStartOptions,
+  type Limits,
+  type Money,
+  type Recording,
+  type StartOptions,
 } from "@goodfetch/collie-client";
-import { RunNotFoundError } from "@goodfetch/collie-client";
 import {
   fromWire,
-  holdInRealm,
   limitList,
   openEngine,
   openOver,
@@ -202,7 +191,10 @@ let prepareRecordingVia: (
  * own (ADR 0081). A helper typed for `Connection` takes it as it takes a
  * `Collie`.
  */
-export class Foxhound implements Connection {
+export class Foxhound extends BaseConnection<
+  FoxhoundStartOptions,
+  FoxhoundHandlerlessStartOptions
+> {
   static {
     open = (connection) => new Foxhound(connection);
     runHandlerVia = (connection, crawl, params) => connection.#runHandler(crawl, params);
@@ -223,22 +215,10 @@ export class Foxhound implements Connection {
   /** Ephemeral `crawl.run_hook` calls currently in flight on this Connection, keyed by correlation request ID. */
   readonly #pendingRunHooks = new Map<string, Crawl>();
   #nextRunHookId = 0;
-  /**
-   * The Schedules of the engine's major: create, list and get each one
-   * (spec 589). Reached without a round trip.
-   */
-  readonly schedules: Schedules;
-  /**
-   * The Saved identities of the engine's major: list, import, delete and
-   * export as an encrypted bundle (ADRs 0035 and 0056). Reached without a
-   * round trip.
-   */
-  readonly identities: Identities;
 
   private constructor(connection: ClientConnection) {
+    super(connection);
     this.#connection = connection;
-    this.schedules = connection.schedules;
-    this.identities = connection.identities;
     const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
     this.#crawlHost = {
       connection,
@@ -274,7 +254,6 @@ export class Foxhound implements Connection {
         foxhoundWire.types,
       ),
     );
-    holdInRealm(this);
   }
 
   /**
@@ -289,74 +268,6 @@ export class Foxhound implements Connection {
    */
   static async connect(options: FoxhoundConnectOptions = {}): Promise<Foxhound> {
     return open(await openEngine(foxhound, options, foxhoundExtraHandlers(options)));
-  }
-
-  /** The engine reached: its kind, Product, Product version and protocol version. Read without a round trip. */
-  engine(): EngineInfo {
-    return this.#connection.engine();
-  }
-
-  /**
-   * Leaving the scope or `close()` stops the Run with a Checkpoint.
-   * `finish()` ends it.
-   *
-   * In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs
-   * no signal handler, and a signal the program does not handle ends it as a
-   * crash would (ADRs 0078, 0093).
-   *
-   * Starts a Run its program drives, and answers once it is started. A Run
-   * ID names the Run for good, and a start under one acts on what the Run
-   * index holds (ADR 0102): no such Run begins it, `new`; an interrupted
-   * Run, stopped, failed, or running with no live writer, resumes from its
-   * committed state at the next run epoch, `resumed`, as `run.resume` does;
-   * a finished Run is answered as it ended with no handler called, `ended`.
-   * A Run live with a writer, in this engine or another, fails with
-   * `run_in_use`; a Run started with other inputs or by another caller with
-   * `run_conflict` listing each difference; a Run the Run index lists whose
-   * state is missing or unreadable with `run_state_unavailable`, never
-   * starting afresh. A stopped Run resumes under its Run ID.
-   *
-   * @experimental
-   */
-  start(options?: FoxhoundStartOptions): Promise<Run> {
-    return this.#connection.start(options);
-  }
-
-  /**
-   * Starts a Recipe's run, a Run with no handler in the program, and answers
-   * once it is started. Its Run ID works as `run.start`'s. With `detached`,
-   * the Run outlives the program that started it: closing its value frees
-   * only the value, `run.finish` waits for its end and `run.stop` stops it.
-   *
-   * @experimental
-   */
-  startRecipe(recipe: string, options?: FoxhoundHandlerlessStartOptions): Promise<Run> {
-    return this.#connection.startRecipe(recipe, options);
-  }
-
-  /**
-   * Starts a code-free catalog run, a Run with no handler in the program
-   * whose verbs come from the catalog (ADR 0036): an Extraction of a page by
-   * a schema, `extract`, an Agent task, `agent`, or a Plan replayed with no
-   * model call, `plan_replay`; and answers once it is started. Its Run ID
-   * works as `run.start`'s. With `detached`, the Run outlives the program
-   * that started it: closing its value frees only the value, `run.finish`
-   * waits for its end and `run.stop` stops it.
-   *
-   * @experimental
-   */
-  startCatalogRun(target: CatalogTarget, options?: FoxhoundHandlerlessStartOptions): Promise<Run> {
-    return this.#connection.startCatalogRun(target, options);
-  }
-
-  /**
-   * Opens a view of the Run `runId` names, one another program started such
-   * as a detached Run, with no round trip (ADR 0102). The view takes no
-   * writer role, and closing it frees only the view. Fails with `closed`
-   * once the Connection is closed.
-   */
-  openRun(runId: string): Promise<RunView> {
-    return this.#connection.openRun(runId);
   }
 
   /**
@@ -526,51 +437,6 @@ export class Foxhound implements Connection {
       }
     }
     return run;
-  }
-
-  /**
-   * Sends `operation`, one the SDK may not generate that acts on no value
-   * or whose `params` name every value, with `params` as the wire's JSON in
-   * snake_case, and answers its result as the engine sent it (ADR 0099).
-   * `timeout` is sent as the operation's own; `signal` cancels the call. It
-   * fails with the same classes as any call, `closed` once the Connection
-   * is closed, and is never retried.
-   */
-  call(operation: string, params?: RawParams, options?: RawCallOptions): Promise<JSONValue> {
-    return this.#connection.call(operation, params, options);
-  }
-
-  /**
-   * Shows each setting's effective value, the layer that set it and the layer
-   * that locked it, from the built-in defaults, the Operator policy, user
-   * configuration, the project configuration given and the run layer: the
-   * Connection's own settings with the run values given over them, a live Run's
-   * as it opened when `run_id` names one, or an open Session's over its Run's
-   * and Connection's when `session_id` names one; and lists the keys only the
-   * other Product honours as that Product's.
-   *
-   * What the Connection runs with (ADR 0083), which each Run it starts
-   * inherits: each setting under `keys`, each a key or a prefix of keys
-   * such as `timeout`, every one when left out, with the origin that set
-   * it too, as `goodfetch config explain` shows them, the project file
-   * `connect()` read as the project configuration. Fails with `closed`
-   * once the Connection is closed.
-   */
-  explainSettings(keys?: readonly string[]): Promise<SettingsExplanation> {
-    return this.#connection.explainSettings(keys);
-  }
-
-  /**
-   * Closes the Connection; idempotent. Closes every Run it opened first,
-   * stopping one still running, cancels the calls in flight, then stops the
-   * Attached engine and waits for it. Any later call fails with `closed`.
-   */
-  close(): Promise<void> {
-    return this.#connection.close();
-  }
-
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
   }
 
   /** Runs one ephemeral `crawl.run_handler` attempt on this Connection (ADR 0105). */

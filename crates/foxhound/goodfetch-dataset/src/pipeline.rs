@@ -12,7 +12,8 @@ use goodfetch_protocol::foxhound::export::{
 use rusqlite::Connection;
 
 use crate::encoding::{
-    Columns, Compressor, ExportEncoder, ExportOptions, Exported, SheetCapacityExceeded, sheet_fits,
+    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported,
+    SheetCapacityExceeded, sheet_fits,
 };
 use crate::records::{CommittedText, Pages, last_number};
 
@@ -51,10 +52,17 @@ impl Pipeline {
 
     /// Sees the fields of `page`'s Records, each with its Wall marker, for
     /// a table's columns.
-    pub(crate) fn see(&mut self, page: &[CommittedText]) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when a committed Record's value or Wall marker is
+    /// not valid JSON.
+    pub(crate) fn see(&mut self, page: &[CommittedText]) -> Result<(), EncodingError> {
         for record in page {
-            self.columns.see(&exported(record).marked());
+            let marked = exported(record).marked()?;
+            self.columns.see(&marked)?;
         }
+        Ok(())
     }
 
     /// Its encoding of the Dataset `dataset`, with the Export's first bytes
@@ -87,11 +95,17 @@ pub(crate) struct Encoding {
 
 impl Encoding {
     /// Encodes `page`'s Records, after those before.
-    pub(crate) fn write(&mut self, page: &[CommittedText]) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when a committed Record's value or Wall marker
+    /// cannot be parsed or formatted as JSON.
+    pub(crate) fn write(&mut self, page: &[CommittedText]) -> Result<(), EncodingError> {
         let out = self.compressor.input();
         for record in page {
-            self.encoder.value(&exported(record), out);
+            self.encoder.value(&exported(record), out)?;
         }
+        Ok(())
     }
 
     /// Compresses what it encoded since it last did, after the file's
@@ -153,6 +167,9 @@ pub enum WriteExportError {
     /// The run file could not be read.
     #[error("the run file could not be read: {0}")]
     Read(#[from] rusqlite::Error),
+    /// A committed Record's JSON or Wall marker could not be decoded or encoded.
+    #[error(transparent)]
+    Encode(#[from] EncodingError),
     /// The Export was refused, as `run.export` refuses it:
     /// `sheet_capacity_exceeded` for an XLSX sheet past what Excel opens.
     #[error(transparent)]
@@ -167,8 +184,9 @@ pub enum WriteExportError {
 ///
 /// # Errors
 ///
-/// The run file's, when it cannot be read, and an XLSX Export's whose
-/// sheet would pass what Excel opens.
+/// The run file's, when it cannot be read, [`WriteExportError::Encode`] when a
+/// committed Record's value or Wall marker is not valid JSON, and an XLSX
+/// Export's whose sheet would pass what Excel opens.
 pub fn write_export(
     connection: &Connection,
     dataset: &str,
@@ -182,7 +200,7 @@ pub fn write_export(
         let mut pages = Pages::new(dataset, 0, through, None);
         loop {
             let (page, full) = pages.values(connection)?;
-            pipeline.see(&page);
+            pipeline.see(&page)?;
             if !full {
                 break;
             }
@@ -192,7 +210,7 @@ pub fn write_export(
     let mut pages = Pages::new(dataset, 0, through, None);
     loop {
         let (page, full) = pages.values(connection)?;
-        encoding.write(&page);
+        encoding.write(&page)?;
         if !full {
             break;
         }
@@ -236,14 +254,18 @@ pub struct PartEncoder {
 
 impl PartEncoder {
     /// Encodes one Record into the active part stream.
-    pub fn write_record(&mut self, record: &PartRecord<'_>) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when the Record's value is not valid JSON.
+    pub fn write_record(&mut self, record: &PartRecord<'_>) -> Result<(), EncodingError> {
         let exported = Exported {
             number: record.number,
             value: record.value,
             wall: None,
             committed_at: record.committed_at,
         };
-        self.encoder.value(&exported, self.compressor.input());
+        self.encoder.value(&exported, self.compressor.input())
     }
 
     /// Compresses buffered input and drains any ready output bytes once
@@ -274,7 +296,11 @@ impl PartColumns {
     }
 
     /// Incorporates every Record's fields from `records` into the union.
-    pub fn see(&mut self, records: &[PartRecord<'_>]) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when any Record's value is not valid JSON.
+    pub fn see(&mut self, records: &[PartRecord<'_>]) -> Result<(), EncodingError> {
         for record in records {
             let exported = Exported {
                 number: record.number,
@@ -282,8 +308,10 @@ impl PartColumns {
                 wall: None,
                 committed_at: record.committed_at,
             };
-            self.columns.see(&exported.marked());
+            let marked = exported.marked()?;
+            self.columns.see(&marked)?;
         }
+        Ok(())
     }
 
     /// Starts a streaming [`PartEncoder`] for one Export part in `format` with
@@ -316,7 +344,8 @@ impl PartColumns {
     ///
     /// # Errors
     ///
-    /// [`WriteExportError::Refused`] for an XLSX part exceeding Excel limits.
+    /// [`WriteExportError::Refused`] for an XLSX part exceeding Excel limits,
+    /// or [`WriteExportError::Encode`] when a Record's value is not valid JSON.
     pub fn encode(
         &self,
         dataset: &str,
@@ -327,7 +356,7 @@ impl PartColumns {
     ) -> Result<Vec<u8>, WriteExportError> {
         let mut part = self.begin_part(dataset, format, options, compression)?;
         for record in records {
-            part.write_record(record);
+            part.write_record(record)?;
             if part.compressor.input().len() >= PART_COMPRESS_THRESHOLD {
                 part.compressor.compress();
             }

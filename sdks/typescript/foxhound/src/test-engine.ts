@@ -14,8 +14,8 @@ import type {
   TestEngineOptions,
 } from "@goodfetch/collie-client/testing";
 import {
+  assertJsonObject,
   makeHome,
-  nonJSON,
   partsOf,
   reconcileRunEffect,
   removeHome,
@@ -403,8 +403,7 @@ async function prepareHandlerPayload(
       },
     );
   }
-  const refusal = nonJSON(payload);
-  if (refusal !== undefined) {
+  assertJsonObject(payload, (refusal) => {
     throw new PayloadInvalidError(
       `the Payload for the Label ${labelName} was not sent: ${refusal.path || "its root"}: ${refusal.found} is not JSON`,
       {
@@ -415,11 +414,9 @@ async function prepareHandlerPayload(
         },
       },
     );
-  }
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `nonJSON` verified JSON value above.
-  await checkPayload(label, payload as Readonly<Record<string, unknown>> | undefined);
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `checkPayload` validated Payload object above.
-  return payload as Record<string, unknown> | undefined;
+  });
+  await checkPayload(label, payload);
+  return { ...payload };
 }
 
 async function prepareSavedResponse(input: SavedResponseInput): Promise<SavedResponse> {

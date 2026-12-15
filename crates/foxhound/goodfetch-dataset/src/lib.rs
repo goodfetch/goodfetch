@@ -37,7 +37,7 @@ use goodfetch_engine::Contribution;
 use goodfetch_engine::run_state::RunStateTables;
 
 pub use declaration::{Datasets, Declarations, Refused, counted_validator, required_fields};
-pub use encoding::ExportOptions;
+pub use encoding::{EncodingError, ExportOptions};
 pub use open::{open_dataset, open_run};
 pub use pipeline::{PartColumns, PartEncoder, PartRecord, WriteExportError, write_export};
 pub use records::{

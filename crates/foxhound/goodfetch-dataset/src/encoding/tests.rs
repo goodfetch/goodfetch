@@ -4,8 +4,8 @@ use goodfetch_protocol::foxhound::export::{
 use rstest::rstest;
 
 use super::{
-    Columns, Compressor, ExportEncoder, ExportOptions, Exported, FeedFields, Nested, OptionRefused,
-    ParquetCodec, csv_delimiter, feed_field, json_indent, sheet_name, xml_name,
+    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported, FeedFields, Nested,
+    OptionRefused, ParquetCodec, csv_delimiter, feed_field, json_indent, sheet_name, xml_name,
 };
 
 /// When the test's Records were committed: ADR 0059's test `Clock` start.
@@ -32,14 +32,14 @@ fn bytes_of(
     let mut columns = Columns::new(options.nested(format));
     if format.is_table() {
         for record in &records {
-            columns.see(&record.marked());
+            columns.see(&record.marked().unwrap()).unwrap();
         }
     }
     let mut encoder = ExportEncoder::new(format, options, columns);
     let mut out = Vec::new();
     encoder.begin(&mut out);
     for record in &records {
-        encoder.value(record, &mut out);
+        encoder.value(record, &mut out).unwrap();
     }
     encoder.end(&mut out);
     out
@@ -578,4 +578,81 @@ fn each_choice_of_the_catalog_names_its_own_way() {
             ],
         )
     );
+}
+
+/// Malformed Wall marker JSON or malformed Record JSON in `Exported::marked`
+/// returns a typed `EncodingError` instead of panicking.
+#[test]
+fn marked_returns_typed_error_on_malformed_json() {
+    let bad_wall = Exported {
+        number: 1,
+        value: r#"{"title":"T1"}"#,
+        wall: Some("{not-json"),
+        committed_at: COMMITTED_AT,
+    };
+    let bad_record = Exported {
+        number: 2,
+        value: "{not-json",
+        wall: Some(r#"{"kind":"paywall"}"#),
+        committed_at: COMMITTED_AT,
+    };
+
+    assert!(matches!(
+        bad_wall.marked(),
+        Err(EncodingError::InvalidWallJson(_))
+    ));
+    assert!(matches!(
+        bad_record.marked(),
+        Err(EncodingError::InvalidRecordJson(_))
+    ));
+}
+
+/// Malformed Record JSON returns a typed `EncodingError::InvalidRecordJson`
+/// across formats that parse JSON without panicking or advancing the count.
+#[rstest]
+#[case::indented_json(ExportFormat::Json, 2)]
+#[case::xml(ExportFormat::Xml, 0)]
+#[case::rss(ExportFormat::Rss, 0)]
+#[case::atom(ExportFormat::Atom, 0)]
+#[case::csv(ExportFormat::Csv, 0)]
+fn encoder_returns_typed_error_on_malformed_record_json(
+    #[case] format: ExportFormat,
+    #[case] json_indent: usize,
+) {
+    let options = ExportOptions {
+        json_indent,
+        ..ExportOptions::of("books")
+    };
+    let columns = Columns::new(options.nested(format));
+    let mut encoder = ExportEncoder::new(format, &options, columns);
+    let mut out = Vec::new();
+    encoder.begin(&mut out);
+    let before_len = out.len();
+    let corrupt = Exported {
+        number: 1,
+        value: "{not-json",
+        wall: None,
+        committed_at: COMMITTED_AT,
+    };
+
+    let result = encoder.value(&corrupt, &mut out);
+
+    assert!(matches!(result, Err(EncodingError::InvalidRecordJson(_))));
+    assert_eq!(encoder.values(), 0);
+    assert_eq!(out.len(), before_len);
+}
+
+/// Malformed Record JSON handed to `Columns::see` returns a typed
+/// `EncodingError::InvalidRecordJson` without panicking or advancing count.
+#[rstest]
+#[case::corrupt_object("{not-json")]
+#[case::corrupt_nested(r#"{"a": not-json}"#)]
+#[case::corrupt_non_object("not-json")]
+fn columns_see_returns_typed_error_on_malformed_json(#[case] json: &str) {
+    let mut columns = Columns::new(Nested::Flatten);
+
+    let result = columns.see(json);
+
+    assert!(matches!(result, Err(EncodingError::InvalidRecordJson(_))));
+    assert_eq!(columns.records(), 0);
 }

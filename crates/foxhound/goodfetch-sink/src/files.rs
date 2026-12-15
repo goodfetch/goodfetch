@@ -316,7 +316,7 @@ impl PartBuffer {
                         committed_at: r.committed_at.as_str(),
                     })
                     .collect();
-                self.columns.see(&part_records);
+                self.columns.see(&part_records)?;
                 let mut enc = self.columns.begin_part(
                     dataset,
                     config.format,
@@ -325,7 +325,7 @@ impl PartBuffer {
                 )?;
                 let mut out = Vec::new();
                 for record in &part_records {
-                    enc.write_record(record);
+                    enc.write_record(record)?;
                     if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
                         out.push(Bytes::from(chunk));
                     }
@@ -374,7 +374,7 @@ impl PartBuffer {
                     number: record.number,
                     value: value_json.as_str(),
                     committed_at: record.committed_at.as_str(),
-                });
+                })?;
                 if let Some(chunk) = encoder.take_chunk(STREAM_CHUNK_BYTES) {
                     chunks.push(Bytes::from(chunk));
                 }

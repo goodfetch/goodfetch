@@ -1191,17 +1191,10 @@ pub(crate) fn run(
                             // Unix-socket I/O (docs/testing/injection-and-determinism.md)
                             // so Valgrind slowdown or host load cannot auto-advance
                             // `idle_timeout` or `timeout.hello` early.
-                            let (release, released) = std::sync::mpsc::channel::<()>();
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "holding the paused clock still during real OS UDS I/O follows docs/testing/injection-and-determinism.md"
-                            )]
-                            let clock_hold =
-                                tokio::task::spawn_blocking(move || released.recv().is_err());
+                            let clock_hold = goodfetch_test_support::HeldClock::acquire();
                             let (sending, receiving) = connect_unix(&endpoint).await;
                             let sent = drive_client(sending, receiving, traffic, &lines).await;
-                            drop(release);
-                            let _ = clock_hold.await;
+                            clock_hold.finish().await;
                             drop(client_hold);
                             sent
                         }

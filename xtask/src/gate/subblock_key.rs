@@ -72,7 +72,7 @@ const SHARED_HARNESS_INPUTS: [&str; 23] = [
 
 /// Runner-affecting `xtask` files and module folders hashed into every
 /// sub-block key (sub-blocks owning `xtask` additionally hash all of `xtask/`).
-const XTASK_RUNNER_INPUTS: [&str; 27] = [
+const XTASK_RUNNER_INPUTS: [&str; 28] = [
     "xtask/Cargo.toml",
     "xtask/src/quarantine.rs",
     "xtask/src/quarantine",
@@ -96,6 +96,7 @@ const XTASK_RUNNER_INPUTS: [&str; 27] = [
     "xtask/src/gate/subblock_cache.rs",
     "xtask/src/gate/subblock_exec.rs",
     "xtask/src/gate/dag_exec.rs",
+    "xtask/src/gate/dag_exec",
     "xtask/src/gate/journal.rs",
     "xtask/src/gate/verdict.rs",
     "xtask/src/gate/inventory.rs",
@@ -5079,6 +5080,11 @@ edition = "2021"
         write(root, "xtask/src/junit.rs", "// junit v1\n");
         write(root, "xtask/src/gate/verdict.rs", "// verdict v1\n");
         write(root, "xtask/src/gate/dag_exec.rs", "// dag executor v1\n");
+        write(
+            root,
+            "xtask/src/gate/dag_exec/suite.rs",
+            "// dag executor suite v1\n",
+        );
         write(root, "xtask/src/gate/t3_sched.rs", "// t3_sched v1\n");
         let (h1, t1, idx1) = commit_all(root, "seed expanded harness inputs");
         (dir, workspace, h1, t1, idx1)
@@ -5087,16 +5093,35 @@ edition = "2021"
     #[test]
     fn every_gate_executor_is_a_runner_input() {
         let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gate");
+        let mut checked_executor_dir = false;
         for entry in std::fs::read_dir(gate).unwrap() {
-            let name = entry.unwrap().file_name().into_string().unwrap();
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            let name = entry.file_name().into_string().unwrap();
             if name.ends_with("_exec.rs") {
                 let path = format!("xtask/src/gate/{name}");
                 assert!(
                     XTASK_RUNNER_INPUTS.contains(&path.as_str()),
                     "{path} must invalidate cached verdicts when its execution changes"
                 );
+            } else if file_type.is_dir() {
+                let root_file = format!("xtask/src/gate/{name}.rs");
+                if name.ends_with("_exec") || XTASK_RUNNER_INPUTS.contains(&root_file.as_str()) {
+                    let path = format!("xtask/src/gate/{name}");
+                    assert!(
+                        XTASK_RUNNER_INPUTS.contains(&path.as_str()),
+                        "{path} must invalidate cached verdicts when any child module changes"
+                    );
+                    if name.ends_with("_exec") {
+                        checked_executor_dir = true;
+                    }
+                }
             }
         }
+        assert!(
+            checked_executor_dir,
+            "expected at least one directory-split gate executor (xtask/src/gate/dag_exec)"
+        );
     }
 
     #[test]
@@ -5131,6 +5156,7 @@ edition = "2021"
     #[case::junit_rs("xtask/src/junit.rs", "// junit v2\n")]
     #[case::verdict_rs("xtask/src/gate/verdict.rs", "// verdict v2\n")]
     #[case::dag_exec_rs("xtask/src/gate/dag_exec.rs", "// dag executor v2\n")]
+    #[case::dag_exec_submodule("xtask/src/gate/dag_exec/suite.rs", "// dag executor suite v2\n")]
     fn v2_content_key_invalidates_independently_on_registered_harness_input(
         #[case] path: &str,
         #[case] content: &str,

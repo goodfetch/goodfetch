@@ -443,3 +443,9 @@ mcp-inspector artifact="all":
         ;;
     esac
     node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
+
+# Refreshes the embedded browser release schedule table
+# (`crates/goodfetch-page/src/version_check/browser-releases.toml`) from
+# Chromium Dash and Mozilla's release calendar (ADR 0035; spec #599).
+browser-releases *arguments:
+    {{ _xtask }} browser-releases {{ arguments }}

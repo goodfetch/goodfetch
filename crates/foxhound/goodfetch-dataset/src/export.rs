@@ -15,7 +15,7 @@
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use goodfetch_engine::run::{run_error, settings_error};
+use goodfetch_engine::run::{run_error, settings_error, state_unavailable};
 use goodfetch_engine::run_files::export_file;
 use goodfetch_engine::run_files_operations::{keep_error, kept_size, save_kept, send_kept};
 use goodfetch_engine::run_state::run_row;
@@ -39,8 +39,8 @@ use tokio::sync::mpsc;
 
 use crate::declaration::Declarations;
 use crate::encoding::{
-    ExportOptions, Nested, ParquetCodec, csv_delimiter, feed_field, json_indent, sheet_name,
-    xml_name,
+    EncodingError, ExportOptions, Nested, ParquetCodec, csv_delimiter, feed_field, json_indent,
+    sheet_name, xml_name,
 };
 use crate::open::{open_dataset, open_run};
 use crate::pipeline::{Encoding, Pipeline};
@@ -133,7 +133,9 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
         let mut pages = Pages::new(&params.dataset, 0, Some(through), params.wall);
         loop {
             let (page, full) = pages.next_values(&mut reader).await.map_err(failed)?;
-            pipeline.see(&page);
+            if let Err(error) = pipeline.see(&page) {
+                return Err(encoding_error(&params.run_id, &context, error).await);
+            }
             if !full {
                 break;
             }
@@ -147,7 +149,13 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
             .keep_export(params.run_id.clone(), run_epoch, source),
         encode(&mut reader, pages, encoding, send),
     );
-    let (records, last_number) = written.map_err(failed)?;
+    let (records, last_number) = match written {
+        Ok(written) => written,
+        Err(EncodeFailure::Read(error)) => return Err(failed(error)),
+        Err(EncodeFailure::Encode(error)) => {
+            return Err(encoding_error(&params.run_id, &context, error).await);
+        }
+    };
     let kept = match kept {
         Ok(kept) => kept,
         Err(error) => {
@@ -172,6 +180,21 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
     })
 }
 
+/// Failure while reading or encoding Records during `run.export`.
+enum EncodeFailure {
+    Read(RunError),
+    Encode(EncodingError),
+}
+
+/// Maps an [`EncodingError`] encountered while reading committed Run records
+/// into `run_state_unavailable`, matching `run.records`.
+async fn encoding_error(run_id: &RunId, context: &CallContext, error: EncodingError) -> CallError {
+    match context.runs().folder(run_id.clone()).await {
+        Ok(folder) => state_unavailable(run_id.clone(), &folder, &error.to_string()),
+        Err(run_err) => run_error(run_err, context),
+    }
+}
+
 /// Reads the Records `pages` takes, a page at a time, and sends their
 /// compressed bytes as `encoding` writes them to `send`, then the end;
 /// answers how many it encoded and the last one's number. It stops,
@@ -181,10 +204,13 @@ async fn encode(
     mut pages: Pages,
     mut encoding: Encoding,
     send: mpsc::Sender<Part>,
-) -> Result<(u64, u64), RunError> {
+) -> Result<(u64, u64), EncodeFailure> {
     loop {
-        let (page, full) = pages.next_values(reader).await?;
-        encoding.write(&page);
+        let (page, full) = pages
+            .next_values(reader)
+            .await
+            .map_err(EncodeFailure::Read)?;
+        encoding.write(&page).map_err(EncodeFailure::Encode)?;
         if !full {
             break;
         }

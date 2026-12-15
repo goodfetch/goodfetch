@@ -94,6 +94,82 @@ pub async fn with_the_blocking_pool_held<F: Future>(work: F) -> (F::Output, bool
     (output, held_throughout)
 }
 
+/// Holds Tokio's paused current-thread clock still during real I/O (sockets,
+/// subprocesses, OS pipes) so paused-clock auto-advance never fires timers
+/// early while real I/O is in flight (ADR 0059;
+/// `docs/testing/injection-and-determinism.md`).
+///
+/// The blocking task waits on an explicit release channel with a bounded
+/// watchdog timeout so it cannot leak forever even if a guard is forgotten.
+/// Prefer [`Self::run`] for a single future or [`Self::finish`] to await
+/// blocking-task completion before leaving the test.
+pub struct HeldClock {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldClock {
+    /// Maximum wall-clock duration a single hold waits before its watchdog
+    /// releases the blocking thread if the guard was leaked without dropping.
+    const WATCHDOG: Duration = Duration::from_secs(60);
+
+    /// Acquires a paused-clock hold on the current Tokio runtime and waits
+    /// until the blocking task has started running.
+    #[must_use]
+    pub fn acquire() -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (holding, holds) = std::sync::mpsc::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holding the paused clock still is the blocking task's whole job (ADR 0059)"
+        )]
+        let task = tokio::runtime::Handle::current().spawn_blocking(move || {
+            let _ = holding.send(());
+            let _ = released.recv_timeout(Self::WATCHDOG);
+        });
+        let _ = holds.recv();
+        Self {
+            release: Some(release),
+            task: Some(task),
+        }
+    }
+
+    /// Runs `future` while the paused clock is held still, then releases the
+    /// hold and awaits the blocking task's completion.
+    pub async fn run<F: Future>(future: F) -> F::Output {
+        let hold = Self::acquire();
+        let output = future.await;
+        hold.finish().await;
+        output
+    }
+
+    /// Releases the hold, awaits the blocking task, advances Tokio's paused
+    /// clock by `duration`, and re-acquires the hold for subsequent real I/O.
+    pub async fn advance(&mut self, duration: Duration) {
+        self.release_and_join().await;
+        tokio::time::advance(duration).await;
+        *self = Self::acquire();
+    }
+
+    /// Releases the hold and awaits the blocking task's completion.
+    pub async fn finish(mut self) {
+        self.release_and_join().await;
+    }
+
+    async fn release_and_join(&mut self) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
+
 /// Minimum `proptest` case count enforced during `T3` rotating-seed exploration
 /// (`GOODFETCH_PROPTEST_ROTATING=1`; spec `#4188` / `#4216`).
 pub const T3_MIN_PROPTEST_CASES: u32 = 256;

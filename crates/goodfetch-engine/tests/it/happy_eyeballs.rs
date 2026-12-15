@@ -19,10 +19,8 @@ use goodfetch_engine::dns::{Dns, HostMapping, IpFamily, ResolverConfiguration};
 use goodfetch_engine::happy_eyeballs::{Delays, FamilyUnavailable, RaceError};
 use goodfetch_engine::http_client::{Connecting, Egress, connect};
 use goodfetch_protocol::dns::NameResolver;
-use goodfetch_test_support::{ProvingGround, TestEnv};
+use goodfetch_test_support::{HeldClock, ProvingGround, TestEnv};
 use tokio::net::TcpListener;
-
-use crate::held_clock::held;
 
 const SEED: u64 = 1542;
 const NAME: &str = "dual.proving.test";
@@ -112,7 +110,8 @@ fn a_name_whose_every_address_failed_is_resolved_again_on_the_next_attempt() {
         let connecting = connecting(&proving_ground, HostMapping::default(), clock);
         let mut outcomes = Vec::new();
         for _ in 0..2 {
-            let outcome = held(connect(name, down.port(), &bound_to_ipv4(), &connecting)).await;
+            let outcome =
+                HeldClock::run(connect(name, down.port(), &bound_to_ipv4(), &connecting)).await;
             outcomes.push(outcome.map(|connected| connected.peer));
         }
         outcomes
@@ -153,7 +152,8 @@ fn a_name_whose_address_connected_keeps_its_answer() {
         let connecting = connecting(&proving_ground, HostMapping::default(), clock);
         let mut peers = Vec::new();
         for _ in 0..2 {
-            let connected = held(connect(name, port, &bound_to_ipv4(), &connecting)).await;
+            let connected =
+                HeldClock::run(connect(name, port, &bound_to_ipv4(), &connecting)).await;
             peers.push(connected.map(|connected| connected.peer));
         }
         peers
@@ -273,7 +273,7 @@ fn behind_a_proxy_the_race_is_to_the_address_of_the_proxy() {
             HostMapping::new([("proxy.proving.test", vec![proxy.ip()])]),
             clock,
         );
-        held(connect("unknown.proving.test", 443, &egress, &connecting))
+        HeldClock::run(connect("unknown.proving.test", 443, &egress, &connecting))
             .await
             .map(|connected| connected.peer)
     });

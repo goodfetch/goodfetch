@@ -18,7 +18,10 @@ import {
 import { Client as V1Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport as V1HttpTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport as V1Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { JSONRPCMessage as V1JsonRpcMessage } from "@modelcontextprotocol/sdk/types.js";
+import {
+  JSONRPCMessageSchema as V1JsonRpcMessageSchema,
+  type JSONRPCMessage as V1JsonRpcMessage,
+} from "@modelcontextprotocol/sdk/types.js";
 
 export type TsClientKind = "typescript-v1" | "typescript-v2";
 export type McpTransportKind = "stdio" | "http";
@@ -158,8 +161,8 @@ export function makeTraceHome(
   };
 }
 
-/** Validates that a single stdio stdout line is a well-formed JSON-RPC 2.0 object. */
-export function validateJsonRpcLine(line: string): Record<string, unknown> {
+/** Validates that a single stdio stdout line is a well-formed JSON-RPC 2.0 message. */
+export function validateJsonRpcLine(line: string): V1JsonRpcMessage {
   if (line.length === 0 || line !== line.trim()) {
     throw new StrictStdoutError(line, "empty or whitespace-padded stdout line");
   }
@@ -175,7 +178,14 @@ export function validateJsonRpcLine(line: string): Record<string, unknown> {
   if (parsed["jsonrpc"] !== "2.0") {
     throw new StrictStdoutError(line, "stdout JSON object missing jsonrpc: '2.0'");
   }
-  return parsed;
+  const checked = V1JsonRpcMessageSchema.safeParse(parsed);
+  if (!checked.success) {
+    throw new StrictStdoutError(
+      line,
+      `stdout JSON object is not a valid JSON-RPC 2.0 message: ${checked.error.message}`,
+    );
+  }
+  return checked.data;
 }
 
 interface StartedHttpServer {
@@ -317,12 +327,10 @@ class StrictStdioTransport {
     rl.on("line", (line) => {
       try {
         const parsed = validateJsonRpcLine(line);
-        const resultObj = parsed["result"];
-        if (isRecord(resultObj) && typeof resultObj["protocolVersion"] === "string") {
-          this.negotiatedVersionValue = resultObj["protocolVersion"];
+        if ("result" in parsed && typeof parsed.result["protocolVersion"] === "string") {
+          this.negotiatedVersionValue = parsed.result["protocolVersion"];
         }
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validateJsonRpcLine already verified JSON-RPC 2.0 object shape.
-        this.onmessage?.(parsed as unknown as V1JsonRpcMessage);
+        this.onmessage?.(parsed);
       } catch (err) {
         const strictErr =
           err instanceof StrictStdoutError ? err : new StrictStdoutError(line, String(err));

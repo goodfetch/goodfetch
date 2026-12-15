@@ -7,20 +7,15 @@
 // Records against the oracle.
 //
 // Covers: story:3-128, story:6-210, row:RT-12
-import { setTimeout as delay } from "node:timers/promises";
 import {
   Crawl,
   Foxhound,
   seed,
-  type CrawlContext,
   type CrawlRun,
   type CrawlRunProgress,
   type CrawlRunReport,
   type CrawlSettings,
-  type Dataset,
   type Enqueued,
-  type Label,
-  type PageRead,
 } from "@goodfetch/foxhound";
 import {
   journey,
@@ -29,14 +24,9 @@ import {
   type ProvingGroundDescription,
 } from "@goodfetch/test-support";
 import { expect } from "vitest";
+import { crawlListing, type Product } from "../programs/catalog.ts";
 
-const IDLE_WAIT_MS = 250;
-
-interface Product {
-  readonly id: string;
-  readonly name: string;
-  readonly price: string;
-}
+const IDLE_PROGRESS_MESSAGE = "waiting for work";
 
 function crawlSettings(provingGround: ProvingGroundDescription): CrawlSettings {
   const resolve: Record<string, readonly string[]> = {};
@@ -52,61 +42,23 @@ function crawlSettings(provingGround: ProvingGroundDescription): CrawlSettings {
   };
 }
 
-function readTexts(values: PageRead["values"], field: string): string[] {
-  const list = values[field];
-  if (!Array.isArray(list) || !list.every((value) => typeof value === "string")) {
-    throw new TypeError(`the listing page gave no string list for ${field}`);
-  }
-  return list;
-}
-
-async function crawlListing(
-  context: CrawlContext<unknown>,
-  label: Label,
-  into: Dataset<Product>,
-): Promise<void> {
-  const { values } = await context.page.read({
-    ids: { list: { locator: { kind: "css", selector: "li.product" }, attribute: "data-id" } },
-    names: { list: { locator: { kind: "css", selector: "li.product a" } } },
-    prices: {
-      list: {
-        locator: { kind: "css", selector: "li.product span.price" },
-        match: { pattern: "([0-9]+\\.[0-9]{2})" },
-      },
-    },
-    next: { locator: { kind: "css", selector: "a[rel=next]" }, attribute: "href" },
-  });
-  const ids = readTexts(values, "ids");
-  const names = readTexts(values, "names");
-  const prices = readTexts(values, "prices");
-  if (names.length !== ids.length || prices.length !== ids.length) {
-    throw new Error(
-      `the page lists ${String(ids.length)} products but ${String(names.length)} names and ${String(prices.length)} prices`,
-    );
-  }
-  for (const [index, id] of ids.entries()) {
-    await context.push(into, {
-      id,
-      name: names[index] ?? "",
-      price: prices[index] ?? "",
-    });
-  }
-  const next = values["next"];
-  if (typeof next === "string") {
-    await context.enqueue(next, label);
-  }
-}
-
-async function readCurrentProgress(crawlRun: CrawlRun): Promise<CrawlRunProgress> {
-  const stream = crawlRun.progress();
-  try {
-    const first = await stream[Symbol.asyncIterator]().next();
-    if (first.done) {
-      throw new Error("progress stream ended without yielding a snapshot");
+async function readNextProgressMatching(
+  iterator: AsyncIterator<CrawlRunProgress>,
+  predicate: (snapshot: CrawlRunProgress) => boolean,
+  endedMessage: string,
+): Promise<CrawlRunProgress> {
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) {
+      throw new Error(`progress stream ended early: ${endedMessage}`);
     }
-    return first.value;
-  } finally {
-    stream.close();
+    const snapshot = next.value;
+    if (snapshot.last) {
+      throw new Error(`${endedMessage}: ${snapshot.lifecycle}`);
+    }
+    if (predicate(snapshot)) {
+      return snapshot;
+    }
   }
 }
 
@@ -134,6 +86,7 @@ test(
     let crawlRun: CrawlRun | undefined;
     let initialSeeds: readonly Enqueued[] = [];
     let idleBeforeWait: CrawlRunProgress | undefined;
+    let idleProbe: Enqueued | undefined;
     let idleAfterWait: CrawlRunProgress | undefined;
     let handledBeforeSeed = 0;
     let addedSeed: Enqueued | undefined;
@@ -159,9 +112,28 @@ test(
         if (crawlRun === undefined) {
           throw new Error("keep-alive crawl not started");
         }
-        idleBeforeWait = await readCurrentProgress(crawlRun);
-        await delay(IDLE_WAIT_MS);
-        idleAfterWait = await readCurrentProgress(crawlRun);
+        const progress = crawlRun.progress();
+        try {
+          const iterator = progress[Symbol.asyncIterator]();
+          idleBeforeWait = await readNextProgressMatching(
+            iterator,
+            (snapshot) => snapshot.idle === true,
+            "keep-alive crawl ended before entering idle",
+          );
+          // Round-trip through `delivery::drive`'s `arrivals` loop after `Idle::Done`:
+          // a non-keep-alive crawl closes intake (`run_not_found`) instead of answering.
+          idleProbe = await crawlRun.addSeed("/still-no-work", listing);
+          // Also bump the Run's live progress stream via `run.set_progress_message`
+          // (fails with `run_not_found` if ended) and observe the later idle snapshot.
+          await crawlRun.setProgressMessage(IDLE_PROGRESS_MESSAGE);
+          idleAfterWait = await readNextProgressMatching(
+            iterator,
+            (snapshot) => snapshot.message === IDLE_PROGRESS_MESSAGE,
+            "keep-alive crawl ended while idle",
+          );
+        } finally {
+          progress.close();
+        }
         handledBeforeSeed = handledUrls.length;
       });
 
@@ -216,11 +188,18 @@ test(
             idle: true,
             last: false,
           });
+          expect(idleProbe).toMatchObject({ kind: "not_added", reason: "invalid_url" });
           expect(idleAfterWait).toMatchObject({
             lifecycle: "running",
             idle: true,
             last: false,
+            message: IDLE_PROGRESS_MESSAGE,
           });
+          expect(idleAfterWait?.requests).toMatchObject({ succeeded: 0, pending: 0 });
+          if (idleBeforeWait === undefined || idleAfterWait === undefined) {
+            throw new Error("missing idle progress snapshots");
+          }
+          expect(idleAfterWait.position).toBeGreaterThan(idleBeforeWait.position);
           expect(handledBeforeSeed).toBe(0);
         },
       );

@@ -180,11 +180,10 @@ use crate::trace;
 /// What the page crate adds to every run file: each Session the Run opened,
 /// by its position among them, whether it is the Run's default Session,
 /// whether it is closed, its own settings, as a JSON object by key, its
-/// identity seed, its 64 bits as SQLite's signed integer, for one on a
-/// Borrowed browser, its `cdp_url` and who gave it (`source`, null for a
-/// fresh Session), sealed under the Run's data key ([`SOURCE`]), and, for
-/// a fresh Session, its kept cookies and `localStorage` (`state`, null when
-/// empty or closed), sealed under the Run's data key ([`SESSION_STATE`]).
+/// identity seed, its 64 bits as SQLite's signed integer, its source metadata
+/// (`source`, null when absent), and, for a fresh Session, its kept cookies
+/// and `localStorage` (`state`, null when empty or closed). Both [`SOURCE`]
+/// and [`SESSION_STATE`] are sealed under the Run's data key.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
     name: "page-sessions",
     statements: &[
@@ -5382,13 +5381,22 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let opened = &resolved.opened;
-        let encoded_source = encode_recorded_source(resolved, own_source, machine_binding);
-        let source = Some(
-            run.keys
-                .seal(&SOURCE, &position.to_string(), encoded_source.as_bytes())
-                .await
-                .map_err(|error| no_source(run, error, context))?,
-        );
+        // A fresh Session with no source argument has no metadata to seal
+        // (ADR 0015). An explicit `source: null` still records the clear.
+        let source = if matches!(opened, OpenedSource::Fresh)
+            && own_source.is_none()
+            && machine_binding.is_none()
+        {
+            None
+        } else {
+            let encoded_source = encode_recorded_source(resolved, own_source, machine_binding);
+            Some(
+                run.keys
+                    .seal(&SOURCE, &position.to_string(), encoded_source.as_bytes())
+                    .await
+                    .map_err(|error| no_source(run, error, context))?,
+            )
+        };
         let sealed_state = match opened.carried().filter(|carried| !carried.is_empty()) {
             Some(carried) => {
                 let bytes = carried.to_bytes().map_err(|error| {
@@ -6442,7 +6450,12 @@ async fn reopened_session(
     let session = session_id(run.identity.id(), position);
     let mut reopened_source = match source {
         Some(sealed) => opened_source(&sealed, position, run, context).await?,
-        None => ReopenedSource::default(),
+        // SQL NULL records no source. Only an older sealed payload without
+        // `reimport_source_known` may consult the Run default (ADR 0092).
+        None => ReopenedSource {
+            reimport: RecordedReimport::Recorded(None),
+            ..ReopenedSource::default()
+        },
     };
     for domain in audit_consent_domains.for_session(&session) {
         if !reopened_source.accepted_consent.is_verified(&domain) {

@@ -22,10 +22,12 @@ goodfetch-extractor.workspace = true
 goodfetch-fetch-tier.workspace = true
 goodfetch-frontier.workspace = true
 goodfetch-protocol.workspace = true
+goodfetch-saved-file.workspace = true
 goodfetch-session-pool.workspace = true
 # The Sinks a crawl's Run delivers its Records to (ADR 0026).
 goodfetch-sink.workspace = true
 icu_normalizer.workspace = true
+lol_html.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +36,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+url.workspace = true
 goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 

@@ -54,6 +54,7 @@ mod servable;
 mod serving;
 mod staging;
 mod start;
+mod static_export;
 mod sync;
 mod tier_choice;
 mod tier_race;

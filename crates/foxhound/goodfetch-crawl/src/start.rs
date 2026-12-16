@@ -932,6 +932,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
+    let [run_export_static, static_export_save_as] = crate::static_export::handlers();
     // A per-page feature switched off is recorded once per Run (ADR 0138).
     let contribution = SWITCHED_OFF_FEATURES.into_iter().fold(
         Contribution::new("goodfetch-crawl"),
@@ -978,7 +979,9 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
-        .with_handler(crate::report::handler());
+        .with_handler(crate::report::handler())
+        .with_handler(run_export_static)
+        .with_handler(static_export_save_as);
     attach_tables_and_driver(contribution, runtime)
 }
 

@@ -11,9 +11,14 @@
 //! engine.
 
 mod failure;
+mod folder;
 mod partial;
 mod path;
 
 pub use failure::{blames_path, os_code, reason_of, unix_code};
+pub use folder::{
+    FOLDER_BUNDLE_MAGIC, FolderBundleDecoder, FolderError, PartialFolder, StagedFile,
+    unpack_bundle_to_folder, write_bundle_entry, write_bundle_header, write_bundle_trailer,
+};
 pub use partial::{PartialSave, persist, sync_folder};
 pub use path::{PathIssue, PathShape, check_path};

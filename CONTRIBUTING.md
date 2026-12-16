@@ -14,7 +14,7 @@ This adds a `Signed-off-by: Your Name <you@example.com>` line, which certifies t
 
 ## No solving logic
 
-The framework accepts no logic that solves a site's challenges: no scripted challenge steps, no puzzle solving, no code that computes the sensor data a bot-detection script expects, and no adapter to a solving service (ADR 0150). The Challenge solver Plugin kind, the Human pause, block detection and the typed stop `challenge_unsolved` are the framework's whole part. Maintainers close a pull request that adds such logic and point to this rule. Describe challenge handling as consistency, privacy, testing and authorised automation, never as a way past a site's defences (`wording.toml`).
+Goodfetch accepts no logic that solves a site's challenges: no scripted challenge steps, no puzzle solving, no code that computes the sensor data a bot-detection script expects, and no adapter to a solving service (ADR 0150). The Challenge solver Plugin kind, the Human pause, block detection and the typed stop `challenge_unsolved` are Goodfetch's whole part. Maintainers close a pull request that adds such logic and point to this rule. Describe challenge handling as consistency, privacy, testing and authorised automation, never as a way past a site's defences (`wording.toml`).
 
 ## Write Conventional Commits
 

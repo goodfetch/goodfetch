@@ -18,7 +18,7 @@ Decided in [ADR 0059](../adr/0059-dependencies-are-injected-as-values-and-only-t
 
 - **A dependency with a local stand-in gets no handle.** Only `Clock` and `Entropy` are swapped in tests, and, in the [Simulation](simulation-model-checking-and-crash-testing.md#simulation) alone, `transport`'s network (ADR 0060). That network is a value with product adapters, the OS and the in-memory pair the Products' embeddable crates use, so its interface is public for them, not for tests, and it is not a third handle.
   _Why:_ a fake passes where the real thing fails, and a stand-in tests what users run.
-- **Nothing reads time, chooses at random or reads the environment through a global.** `disallowed-methods` refuses `SystemTime::now`, std and Tokio `Instant::now` and constructors such as `Ulid::new` outside `Clock` and `Entropy`, and `std::env::var` outside `main`; `std::env::set_var` is `unsafe`.
+- **Nothing reads time, chooses at random or reads the environment through a global.** `disallowed-methods` refuses `SystemTime::now`, std and Tokio `Instant::now` and constructors such as `Ulid::new` and `Ulid::from_parts` outside `Clock` and `Entropy`, and `std::env::var` outside `main`; `std::env::set_var` is `unsafe`.
 
 ### Time
 

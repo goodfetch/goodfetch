@@ -16,3 +16,5 @@ Every action an AI decides (built-in agent, MCP, function tools, code mode, `act
 - Model calls are journaled too, so a resumed run reuses a journaled answer instead of calling the model again.
 - A Consent prompt answer that a Decision provider chose is not an Effect: the model call is journaled, and the click is recorded in Provenance and the Run trace (ADR 0048).
 - ADR 0051 replays a corrected or resumed code-mode program against the journal by position, carries out one program's Effects one at a time, and stops a diverging program with `effect_diverged`.
+
+> Amended by [ADR 0029](0029-runs-reported-on-three-axes-and-uncertain-effects-reconciled-by-a-person.md) (a person's "it did not happen" reconciliation is the one way to redo an unverifiable Effect), [ADR 0051](0051-scripts-run-in-jitless-v8-inside-a-confined-worker-per-run.md) (code-mode positional journaling), and [ADR 0106](0106-a-program-declares-an-effect-as-a-keyed-block-whose-output-the-effect-journal-keeps-judged-by-what-the-engine-sent.md) (program-declared `run.effect` blocks with `repeatable` and key-based replay).

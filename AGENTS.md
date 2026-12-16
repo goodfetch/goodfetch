@@ -6,7 +6,7 @@ Goodfetch ships two Products from one repository: Collie (browser automation) an
 
 Release status: `pre-release`. Follow the global pre-release policy. Nothing is published yet, so no contract format changes version before the first publish (ADR 0066). Product-promised compatibility follows ADRs 0030, 0041, and 0047 (versioned format readers, `upgrade-files`, published-version semantics).
 
-- **Previews and nightlies:** both count as publication. Once a preview is published while `pre-release` remains set, breaks between previews follow ADR 0030's 2026-11-11 note: the next preview's `upgrade-files` upgrades every file the previous preview wrote, its release PR lists every break for owner approval, a preview patch breaks nothing, and the five add-only files only add. Nightlies freeze nothing (ADR 0066) and get no upgrade of their own.
+- **Previews and nightlies:** both count as publication. Once a preview is published while `pre-release` remains set, breaks between previews follow ADR 0030's 2026-11-11 note: the next preview's `upgrade-files` upgrades every file the previous preview wrote, its release PR lists every break for owner approval, a preview patch breaks nothing, and the seven add-only (`FrozenMajor`) formats only add. Nightlies freeze nothing (ADR 0066) and get no upgrade of their own.
 
 ## Money
 

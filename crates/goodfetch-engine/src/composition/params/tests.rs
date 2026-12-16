@@ -725,18 +725,19 @@ fn snapshot(preamble: super::Preamble<'_>) -> PreambleSnapshot {
     }
 }
 
-fn error_snapshot(error: &crate::call_error::CallError) -> (String, String) {
+type ErrorSnapshot = (String, String);
+type StrictOutcome<P> = (
+    Result<P, ErrorSnapshot>,
+    Result<PreambleSnapshot, ErrorSnapshot>,
+);
+
+fn error_snapshot(error: &crate::call_error::CallError) -> ErrorSnapshot {
     (error.code().to_owned(), error.to_string())
 }
 
 /// Runs the `Strict` + `MetaSeed` path directly, bypassing `parse_simple_meta_only`,
 /// for exact parity comparisons against the fast path and fallback paths.
-fn read_via_strict_meta_seed<P: serde::de::DeserializeOwned>(
-    json: &str,
-) -> (
-    Result<P, (String, String)>,
-    Result<PreambleSnapshot, (String, String)>,
-) {
+fn read_via_strict_meta_seed<P: serde::de::DeserializeOwned>(json: &str) -> StrictOutcome<P> {
     let mut noted = super::Noted::default();
     let mut de = serde_json::Deserializer::from_str(json);
     let read = P::deserialize(super::Strict::new(

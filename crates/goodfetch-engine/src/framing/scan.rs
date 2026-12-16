@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::MAX_DEPTH;
+use crate::wire::string_stop_mask_exact;
 
 /// What a JSON line's top-level value is.
 pub(super) enum TopLevel {
@@ -48,7 +49,7 @@ impl RawKey {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     if bytes.get(i).is_none_or(|&b| b > b' ') {
         return i;
@@ -80,25 +81,6 @@ const fn string_stop_mask_fast(word: u64) -> u64 {
     (low | slash) & HIGHS
 }
 
-/// Exact 8-byte SWAR stop mask setting bit 7 only on control bytes (`< 0x20`),
-/// `"` (`0x22`), or `\` (`0x5C`), used in [`scan_string_slow`] so strings with
-/// spaces or `!` still advance 8 bytes at a time.
-#[inline]
-const fn string_stop_mask_exact(word: u64) -> u64 {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    const CTRL: u64 = 0x2020_2020_2020_2020;
-    const QUOTE: u64 = 0x2222_2222_2222_2222;
-    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
-
-    let ctrl = word.wrapping_sub(CTRL) & !word;
-    let quote_xor = word ^ QUOTE;
-    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
-    let slash_xor = word ^ SLASH;
-    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
-    (ctrl | quote | slash) & HIGHS
-}
-
 /// Lookup table marking bytes that terminate a plain JSON string run:
 /// unescaped control bytes (`< 0x20`), `"` (`0x22`), and `\` (`0x5C`).
 const STRING_STOP: [bool; 256] = {
@@ -113,7 +95,7 @@ const STRING_STOP: [bool; 256] = {
 
 /// Scans a JSON string starting at `bytes[pos] == b'"'`, rejecting unescaped
 /// control characters and malformed escapes. Returns `(next_pos, escaped)`.
-#[inline(always)]
+#[inline]
 fn scan_string(bytes: &[u8], pos: usize) -> Result<(usize, bool), ScanError> {
     let Some((&b'"', mut rest)) = bytes.get(pos..).and_then(<[u8]>::split_first) else {
         return Err(ScanError::Syntax("expected a JSON string"));
@@ -164,7 +146,7 @@ fn scan_string_slow(bytes: &[u8], mut i: usize) -> Result<(usize, bool), ScanErr
             Some(_) => {
                 i += 1;
                 let mut rest = bytes.get(i..).unwrap_or(&[]);
-                let found = loop {
+                loop {
                     if let Some((&chunk, next)) = rest.split_first_chunk::<8>() {
                         let mask = string_stop_mask_exact(u64::from_le_bytes(chunk));
                         if mask != 0 {
@@ -185,8 +167,7 @@ fn scan_string_slow(bytes: &[u8], mut i: usize) -> Result<(usize, bool), ScanErr
                             .get(i)
                             .ok_or(ScanError::Syntax("EOF while parsing a string"))?;
                     }
-                };
-                found
+                }
             }
             None => return Err(ScanError::Syntax("EOF while parsing a string")),
         };
@@ -268,7 +249,7 @@ fn scan_number(bytes: &[u8], start: usize) -> Result<usize, ScanError> {
     Ok(i)
 }
 
-#[inline(always)]
+#[inline]
 fn scan_object_key(bytes: &[u8], pos: usize) -> Result<usize, ScanError> {
     let (next, _) = scan_string(bytes, pos)?;
     let next = skip_ws(bytes, next);

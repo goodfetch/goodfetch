@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 
 use crate::call_error::CallError;
 use crate::trace;
-use crate::wire::{Key, KeySeed};
+use crate::wire::{Key, KeySeed, string_stop_mask_exact};
 
 /// The members a request's `_meta` may carry, matching [`RequestMeta`].
 const META_FIELDS: &[&str] = &["traceparent", "tracestate", "raw", "form"];
@@ -197,7 +197,7 @@ pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
     })
 }
 
-#[inline(always)]
+#[inline]
 fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
     if bytes.get(i).is_none_or(|&b| b > b' ') {
         return i;
@@ -211,26 +211,10 @@ fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-#[inline(always)]
-const fn meta_str_stop_mask(word: u64) -> u64 {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    const CTRL: u64 = 0x2020_2020_2020_2020;
-    const QUOTE: u64 = 0x2222_2222_2222_2222;
-    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
-
-    let ctrl = word.wrapping_sub(CTRL) & !word;
-    let quote_xor = word ^ QUOTE;
-    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
-    let slash_xor = word ^ SLASH;
-    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
-    (ctrl | quote | slash) & HIGHS
-}
-
 /// Scans an unescaped JSON string starting at `bytes[pos] == b'"'`, returning
 /// `(inner_start, closing_quote_pos)`. Returns `None` on escapes, control
 /// bytes, or EOF.
-#[inline(always)]
+#[inline]
 fn scan_plain_str(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     let (&b'"', mut rest) = bytes.get(pos..).and_then(<[u8]>::split_first)? else {
         return None;
@@ -238,7 +222,7 @@ fn scan_plain_str(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     let start = pos + 1;
     let total = bytes.len();
     while let Some((&chunk, next)) = rest.split_first_chunk::<8>() {
-        let mask = meta_str_stop_mask(u64::from_le_bytes(chunk));
+        let mask = string_stop_mask_exact(u64::from_le_bytes(chunk));
         if mask != 0 {
             let offset = ((mask.trailing_zeros() >> 3) as usize) & 7;
             if chunk[offset] == b'"' {
@@ -261,7 +245,7 @@ fn scan_plain_str(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     None
 }
 
-#[inline(always)]
+#[inline]
 fn parse_opt_plain_str<'a>(
     json: &'a str,
     bytes: &[u8],
@@ -277,7 +261,7 @@ fn parse_opt_plain_str<'a>(
     }
 }
 
-#[inline(always)]
+#[inline]
 fn parse_json_bool(bytes: &[u8], pos: usize) -> Option<(bool, usize)> {
     let rest = bytes.get(pos..)?;
     if rest.starts_with(b"true") {

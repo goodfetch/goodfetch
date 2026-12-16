@@ -214,6 +214,26 @@ impl Received {
     }
 }
 
+/// Exact 8-byte SWAR stop mask setting bit 7 only on JSON string stop bytes:
+/// unescaped control bytes (`< 0x20`), `"` (`0x22`), or `\` (`0x5C`). Shared
+/// between framing and `_meta` fast-path string scanning so strings containing
+/// spaces or `!` still advance 8 bytes at a time.
+#[inline(always)]
+pub(crate) const fn string_stop_mask_exact(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let ctrl = word.wrapping_sub(CTRL) & !word;
+    let quote_xor = word ^ QUOTE;
+    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
+    let slash_xor = word ^ SLASH;
+    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
+    (ctrl | quote | slash) & HIGHS
+}
+
 /// The string a JSON value holds: where it is, when it holds no escape.
 pub(crate) fn text(value: &RawValue) -> Option<Cow<'_, str>> {
     let json = value.get();

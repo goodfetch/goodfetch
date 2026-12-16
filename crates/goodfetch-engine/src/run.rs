@@ -2211,11 +2211,11 @@ async fn abort(params: RunAbortParams, context: CallContext) -> Result<RunReport
         .abort(params.run_id, by, forwarded)
         .await
         .map_err(|error| run_error(error, &context))?;
-    // On a clean abort whose end-of-run file publication failed (ADR 0116),
-    // raise the file error so `run.close()` matches `run.finish()`, `run.stop()`,
-    // and Daemon `close()`, without turning an already-failed Run's report into
-    // an error on `run.abort`.
-    if report.lifecycle != goodfetch_protocol::run::Lifecycle::Failed
+    // On a clean abort (`Stopped`) whose end-of-run file publication failed
+    // (ADR 0116), raise the file error so `run.close()` matches `run.finish()`,
+    // `run.stop()`, and Daemon `close()`, without turning an already-ended
+    // (`Finished` or `Failed`) Run's report into an error on `run.abort`.
+    if report.lifecycle == goodfetch_protocol::run::Lifecycle::Stopped
         && report.error.as_ref().is_some_and(|error| {
             error.code == goodfetch_protocol::checkpoint::PATH_NOT_WRITABLE.name
                 || error.code == goodfetch_protocol::checkpoint::FILE_WRITE_FAILED.name

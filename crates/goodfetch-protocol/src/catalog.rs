@@ -395,9 +395,9 @@ impl Operation {
             )) => GroupRouting::Local,
             // Placement follows the registered name. An Opener can also open a
             // different kind of handle, and a contributed handler can be a round trip.
-            Some(("run" | "crawl" | "recipe" | "catalog_run", "start") | ("run", "resume")) => {
-                GroupRouting::Placement
-            }
+            Some(
+                ("run" | "crawl" | "batch" | "recipe" | "catalog_run", "start") | ("run", "resume"),
+            ) => GroupRouting::Placement,
             _ => GroupRouting::RunOwner,
         }
     }

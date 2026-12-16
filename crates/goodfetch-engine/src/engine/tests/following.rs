@@ -6,6 +6,7 @@
 //! ended.
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::run::RunInstance;
 use serde_json::{Value, json};
 
 use super::run::call;
@@ -30,38 +31,57 @@ fn settled(progress: &Value) -> Value {
 /// Covers: `story:3-161`, `operation:run.progress`
 #[test]
 fn the_first_progress_value_comes_at_once_with_the_writer_epoch_checkpoint_pauses_and_message() {
-    let (checkpoint, progress) = attached(&engine(Product::Collie), |mut client| async move {
-        client.send(&[hello("collie", "0.1")]).await;
-        client.next().await.unwrap();
-        call(&mut client, 1, "run.start", json!({ "run_id": "followed" })).await;
-        call(
-            &mut client,
-            2,
-            "run.set_progress_message",
-            json!({ "run_id": "followed", "message": "Half way" }),
-        )
-        .await;
-        let checkpoint = call(
-            &mut client,
-            3,
-            "run.checkpoint",
-            json!({ "run_id": "followed" }),
-        )
-        .await;
-        let progress = call(
-            &mut client,
-            4,
-            "run.progress",
-            json!({ "run_id": "followed" }),
-        )
-        .await;
-        (checkpoint["result"].clone(), progress["result"].clone())
-    });
+    let (checkpoint, listed, progress) =
+        attached(&engine(Product::Collie), |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await.unwrap();
+            call(&mut client, 1, "run.start", json!({ "run_id": "followed" })).await;
+            call(
+                &mut client,
+                2,
+                "run.set_progress_message",
+                json!({ "run_id": "followed", "message": "Half way" }),
+            )
+            .await;
+            let checkpoint = call(
+                &mut client,
+                3,
+                "run.checkpoint",
+                json!({ "run_id": "followed" }),
+            )
+            .await;
+            let listed = call(
+                &mut client,
+                4,
+                "run.list",
+                json!({ "run_ids": ["followed"] }),
+            )
+            .await;
+            let progress = call(
+                &mut client,
+                5,
+                "run.progress",
+                json!({ "run_id": "followed" }),
+            )
+            .await;
+            (
+                checkpoint["result"].clone(),
+                listed["result"].clone(),
+                progress["result"].clone(),
+            )
+        });
 
+    let run_instance = RunInstance::parse(
+        listed["runs"][0]["run_instance"]
+            .as_str()
+            .expect("run.list carries run_instance"),
+    )
+    .expect("valid run_instance");
     assert_eq!(
         settled(&progress),
         json!({
             "run_id": "followed",
+            "run_instance": run_instance,
             "lifecycle": "running",
             "writer": "live",
             "epoch": 1,
@@ -124,7 +144,7 @@ fn a_later_progress_value_is_the_latest_after_a_change_coalescing_those_between(
 /// Covers: `story:3-161`, `operation:run.progress`
 #[test]
 fn the_last_progress_value_says_how_the_run_ended() {
-    let last = attached(&engine(Product::Collie), |mut client| async move {
+    let (first, last) = attached(&engine(Product::Collie), |mut client| async move {
         client.send(&[hello("collie", "0.1")]).await;
         client.next().await.unwrap();
         call(&mut client, 1, "run.start", json!({ "run_id": "ending" })).await;
@@ -150,15 +170,22 @@ fn the_last_progress_value_says_how_the_run_ended() {
         loop {
             let message = client.next().await.unwrap();
             if message["id"] == 3 {
-                return message["result"].clone();
+                return (first["result"].clone(), message["result"].clone());
             }
         }
     });
 
+    let run_instance = RunInstance::parse(
+        first["run_instance"]
+            .as_str()
+            .expect("first progress carries run_instance"),
+    )
+    .expect("valid run_instance");
     assert_eq!(
         settled(&last),
         json!({
             "run_id": "ending",
+            "run_instance": run_instance,
             "lifecycle": "stopped",
             "writer": "none",
             "epoch": 1,

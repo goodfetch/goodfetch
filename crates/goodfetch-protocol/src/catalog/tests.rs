@@ -262,15 +262,14 @@ fn every_catalog_operation_has_a_daemon_group_route() {
 
     for operation in crate::entries::operations_of(Product::Foxhound) {
         let expected = match operation.name {
-            "run.start" | "run.resume" | "crawl.start" | "recipe.start" | "catalog_run.start" => {
-                GroupRouting::Placement
-            }
+            "run.start" | "run.resume" | "crawl.start" | "batch.start" | "recipe.start"
+            | "catalog_run.start" => GroupRouting::Placement,
             name => match name.split_once('.').unwrap().0 {
                 "audit" | "cache" | "certs" | "config" | "connection" | "daemon" | "group"
                 | "needs_you" | "usage" => GroupRouting::Local,
-                "catalog_run" | "cdp_endpoint" | "cdp_session" | "checkpoint" | "crawl"
-                | "crawl_request" | "dataset" | "dialog" | "download" | "effect" | "engine"
-                | "events" | "export" | "identity" | "key_value_store" | "locator"
+                "batch" | "catalog_run" | "cdp_endpoint" | "cdp_session" | "checkpoint"
+                | "crawl" | "crawl_request" | "dataset" | "dialog" | "download" | "effect"
+                | "engine" | "events" | "export" | "identity" | "key_value_store" | "locator"
                 | "notification" | "page" | "plugin" | "recipe" | "record" | "recording"
                 | "response" | "route" | "run" | "sample" | "schedule" | "session"
                 | "signing_key" | "sink" | "trace" => GroupRouting::RunOwner,

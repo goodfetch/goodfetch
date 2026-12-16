@@ -7,6 +7,7 @@
 //! index is what the engine wrote.
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::run::RunInstance;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use rusqlite::Connection;
@@ -33,6 +34,24 @@ fn in_run_state(env: &TestEnv, run_id: &str) -> Option<String> {
         "SELECT progress_message FROM run WHERE run_id = ?1",
         run_id,
     )
+}
+
+fn instance_in_run_state(env: &TestEnv, run_id: &str) -> RunInstance {
+    let bytes: Vec<u8> = Connection::open(
+        env.home()
+            .join("1")
+            .join("runs")
+            .join(run_id)
+            .join("run.sqlite"),
+    )
+    .unwrap()
+    .query_row(
+        "SELECT instance_id FROM run WHERE run_id = ?1",
+        [run_id],
+        |row| row.get(0),
+    )
+    .unwrap();
+    RunInstance::from_bytes(<[u8; 16]>::try_from(bytes.as_slice()).expect("16-byte instance_id"))
 }
 
 fn in_run_index(env: &TestEnv, run_id: &str) -> Option<String> {
@@ -93,6 +112,7 @@ fn a_progress_message_is_kept_in_run_state_carried_on_progress_and_in_the_run_in
 
     let progress = json!({
         "run_id": "noted",
+        "run_instance": instance_in_run_state(&env, "noted"),
         "position": 4_294_967_297_u64,
         "at": "2026-01-05T09:00:00Z",
         "lifecycle": "running",

@@ -1413,7 +1413,10 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                         "product": "collie",
                         "product_version": env!("CARGO_PKG_VERSION"),
                         "engine_instance": "01scriptedcancelprogress000",
-                        "max_calls_in_flight": 16,
+                        // Two in-flight slots: one for `events.subscribe` (id 2) and one for
+                        // tool calls, so a follow-up tool call queues until the engine answers
+                        // the cancelled `run.finish` (id 3) and the MCP actor reads that reply.
+                        "max_calls_in_flight": 2,
                         "timeouts": []
                     }
                 }
@@ -1506,6 +1509,22 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                             "retryable": false,
                             "fix": "Retry the operation if you still need its result."
                         }
+                    }
+                }
+            },
+            {
+                "expect": {
+                    "method": "run.progress",
+                    "params": {
+                        "run_id": "run-cancel-progress"
+                    }
+                }
+            },
+            {
+                "reply": {
+                    "result": {
+                        "run_id": "run-cancel-progress",
+                        "lifecycle": "cancelled"
                     }
                 }
             }
@@ -1678,14 +1697,59 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         }),
     );
 
-    // Drain any final response or close cleanly.
+    // Synchronize deterministically before closing MCP stdin: because `hello`
+    // advertised `max_calls_in_flight: 2` (1 for `events.subscribe`, 1 for
+    // `run.finish`), the MCP engine actor retains the cancelled call's slot
+    // until it sends `$/cancel`, the Scripted engine writes the `-32002`
+    // reply, and the actor reads that reply off the socket. Only then can this
+    // follow-up `run_progress` call dispatch and return, guaranteeing the
+    // socket has no unread reply bytes (no EPIPE/ECONNRESET race) on teardown.
+    write_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_progress",
+                "arguments": { "run_id": "run-cancel-progress" }
+            }
+        }),
+    );
+    let mut after_cancel = None;
+    for _ in 0..8 {
+        let msg = read_msg(&line_rx, &mut scripted_stderr_pipe, &mut mcp_stderr_pipe);
+        if msg.get("id") == Some(&json!(3)) {
+            after_cancel = Some(msg);
+            break;
+        }
+    }
+    let after_cancel = after_cancel.expect("MCP server must answer follow-up call after cancel");
+    assert!(
+        after_cancel.get("result").is_some(),
+        "follow-up call after cancel must succeed: {after_cancel}"
+    );
+    assert_ne!(
+        after_cancel["result"].get("isError"),
+        Some(&Value::Bool(true)),
+        "follow-up call after cancel must not be an MCP tool error: {after_cancel}"
+    );
+
+    // Close MCP stdin cleanly once all scripted steps have been read by MCP.
     drop(stdin);
     let _ = mcp_proc.child().wait();
     let scripted_status = scripted_proc.child().wait().unwrap();
-    assert!(
-        scripted_status.success(),
-        "scripted engine must observe $/cancel and exit 0: {scripted_status}"
-    );
+    if !scripted_status.success() {
+        use std::io::Read as _;
+        let mut s_err = String::new();
+        let mut m_err = String::new();
+        let _ = scripted_stderr_pipe.read_to_string(&mut s_err);
+        let _ = mcp_stderr_pipe.read_to_string(&mut m_err);
+        let rec = std::fs::read_to_string(&record_path).unwrap_or_default();
+        panic!(
+            "scripted engine must observe $/cancel and exit 0: {scripted_status}\nscripted stderr:\n{s_err}\nmcp stderr:\n{m_err}\nrecord:\n{rec}"
+        );
+    }
     let recorded = std::fs::read_to_string(&record_path).unwrap();
     assert!(
         recorded.contains("\"$/cancel\""),

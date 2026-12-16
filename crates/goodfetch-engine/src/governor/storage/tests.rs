@@ -6,7 +6,7 @@ use goodfetch_protocol::storage::StorageLevel;
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::{FilesystemInodes, FilesystemReading, Thresholds, level};
+use super::{Disks, FilesystemInodes, FilesystemReading, Settled, Thresholds, level};
 
 const GIB: u64 = 1 << 30;
 
@@ -150,4 +150,32 @@ proptest! {
         let critical = reading.free < GIB.min(size / 50);
         prop_assert_eq!(level(&reading, &DEFAULTS) == StorageLevel::Critical, critical);
     }
+}
+
+/// On the OS filesystem source, a nonexistent destination resolves through its
+/// nearest existing parent and shares a single filesystem sample with other
+/// paths on the same device or volume (ADR 0122).
+///
+/// Covers: `row:RT-03`
+#[test]
+fn disks_os_resolves_nonexistent_folder_through_nearest_existing_parent_and_deduplicates_per_device()
+ {
+    let env = goodfetch_test_support::TestEnv::new();
+    let existing = env.home().to_owned();
+    let nonexistent = existing.join("not-yet").join("nested").join("destination");
+    assert!(!nonexistent.exists());
+
+    let sample = Disks::Os.sample(
+        1,
+        &[existing.clone(), nonexistent.clone()],
+        &Settled::built_in(),
+    );
+    assert_eq!(
+        sample.filesystems.len(),
+        1,
+        "expected both paths on one OS device to share a single sample: {sample:?}"
+    );
+    assert!(sample.of(&existing).is_some());
+    assert!(sample.of(&nonexistent).is_some());
+    assert_eq!(sample.of(&existing), sample.of(&nonexistent));
 }

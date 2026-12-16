@@ -91,6 +91,22 @@ ledger_read_interval = 100
 
 Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. If the state is unreadable, a whole outstanding Slice can remain charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
+## Storage pressure thresholds
+
+The Resource governor samples each filesystem holding run state, the Goodfetch home, temporary storage, Run traces, and configured WARC folders once per device or volume, resolving nonexistent destinations through their nearest existing parent. To override the built-in `low` (min of 5 GiB or 10 %) and `critical` (min of 1 GiB or 2 %) thresholds, set `[settings.storage]` in user configuration or an Operator policy:
+
+```toml
+version = "0.1"
+
+[settings.storage]
+low_free = 5368709120
+critical_free = 1073741824
+```
+
+Setting either threshold to `0` switches that level off and records it under the Run report's `weakened` list. While a filesystem is below `storage.low_free`, live progress reports the current worst affected folder and free space, and each affected device keeps one `storage_low` warning across resumes. In `needs_you`, `storage_level` reports only the current filesystem condition and clears once space recovers; check `run_stopped_by_storage` or the Run's own state separately before resuming any Run.
+
+When an essential destination (run state, the Goodfetch home holding the Usage ledger and Politeness file, or an applicable WARC output folder) reaches `critical`, affected Runs stop admitting new work and reach a safe stop while unaffected Runs continue; a Page under a person's control keeps the handback rule until release unless an essential write fails first, while a page waiting in a Human pause with nobody on it ends with its Run without inferring approval. A durably recorded stop commits the Run's final batch into its run state (`run.sqlite` in the default per-run layout), reports `stopped` / `incomplete` through progress, Run reads, and `run_stopped_by_storage`, and stays stopped until an explicit resume passes a fresh storage check. If the final stop write itself fails, the waiting call receives `resources_exhausted`, progress and Run reads report the Run as interrupted (`running` with `writer: none`, or `run_interrupted` on reopen) with no `run_stopped_by_storage` entry. After a confirmed stop, the run state (`run.sqlite` in the default per-run layout) holds the recoverable evidence independently of any optional Checkpoint copy, and `run.checkpoint` evaluates storage at its own target destination (succeeding on a separate healthy filesystem and refusing a critical target without writing a copy).
+
 ## The age notice
 
 An executable more than three months past its own release date prints one line a day on stderr. The line says that newer versions carry security fixes and a current Chrome, and gives the upgrade command. It compares dates only and makes no network call. It never appears in `--json` output or on a protocol stream, and the Daemon process `daemon start` launches in the background, which has no terminal, does not print it. `daemon run` prints it when it starts, at most once a day, so it shows in the platform's logs above. The day it was last shown is kept per user in the Goodfetch home.

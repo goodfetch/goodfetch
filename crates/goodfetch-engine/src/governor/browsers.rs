@@ -53,8 +53,23 @@ pub struct BrowserFootprint {
 }
 
 /// Every browser that joined, which clones share.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Browsers(Arc<Mutex<Table>>);
+#[derive(Clone, Debug)]
+pub(crate) struct Browsers {
+    table: Arc<Mutex<Table>>,
+    /// Incremented whenever any browser enters or leaves `PageHold::Person`
+    /// (or drops while holding one), so storage safe-point stops can wait for
+    /// handback without polling (ADRs 0040 and 0122).
+    person_hold_changes: Arc<watch::Sender<u64>>,
+}
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Self {
+            table: Arc::new(Mutex::new(Table::default())),
+            person_hold_changes: Arc::new(watch::Sender::new(0)),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Table {
@@ -87,11 +102,20 @@ pub struct GovernedBrowser {
 
 impl Browsers {
     pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
-        Self(Arc::new(Mutex::owned(Table::default(), owner)))
+        Self {
+            table: Arc::new(Mutex::owned(Table::default(), owner)),
+            person_hold_changes: Arc::new(watch::Sender::new(0)),
+        }
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.lock()
+        self.table.lock()
+    }
+
+    /// Subscribes to changes in whether any browser holds a `PageHold::Person`
+    /// page (ADRs 0040 and 0122).
+    pub(crate) fn subscribe_person_holds(&self) -> watch::Receiver<u64> {
+        self.person_hold_changes.subscribe()
     }
 
     /// The browser running as `process` joins for the Run `run`.
@@ -196,8 +220,21 @@ impl Browsers {
 impl GovernedBrowser {
     /// Reports how many pages it holds open and whether one is held.
     pub fn report(&self, usage: BrowserUse) {
-        if let Some(entry) = self.browsers.table().list.get_mut(&self.id) {
-            entry.usage = usage;
+        let person_changed = {
+            let mut table = self.browsers.table();
+            if let Some(entry) = table.list.get_mut(&self.id) {
+                let was = entry.usage.held == PageHold::Person;
+                let now = usage.held == PageHold::Person;
+                entry.usage = usage;
+                was != now
+            } else {
+                false
+            }
+        };
+        if person_changed {
+            self.browsers
+                .person_hold_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 
@@ -234,8 +271,16 @@ impl GovernedBrowser {
 
 impl Drop for GovernedBrowser {
     fn drop(&mut self) {
-        if let Some(mut table) = self.browsers.0.lock_on_drop() {
-            table.list.remove(&self.id);
+        let was_person = self
+            .browsers
+            .table
+            .lock_on_drop()
+            .and_then(|mut table| table.list.remove(&self.id))
+            .is_some_and(|entry| entry.usage.held == PageHold::Person);
+        if was_person {
+            self.browsers
+                .person_hold_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 }

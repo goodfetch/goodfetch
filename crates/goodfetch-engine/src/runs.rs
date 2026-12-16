@@ -959,6 +959,8 @@ async fn warn_over_charged(run: &LiveRun) {
         message,
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.shared.warnings.warn_once(warning).await {
         tracing::warn!(%error, run_id = %run.identity.id(), "the Run's possible over-charge could not be handed over");
@@ -974,6 +976,8 @@ fn storage_low(storage: &RunStorage) -> RunWarning {
         ),
         sessions: Vec::new(),
         folder: Some(storage.folder.clone()),
+        path: None,
+        details: None,
     }
 }
 
@@ -986,6 +990,8 @@ fn no_trace_warning(folder: &Path) -> RunWarning {
         ),
         sessions: Vec::new(),
         folder: Some(folder),
+        path: None,
+        details: None,
     }
 }
 
@@ -4134,6 +4140,36 @@ impl Runs {
         result
     }
 
+    /// Appends `warning` to an ended Run's persisted `warnings` table and
+    /// stored `report` JSON idempotently (ADRs 0105, 0116, and 0148).
+    ///
+    /// Masks `warning`'s `message`, `path`, and `details` against `masks` at
+    /// `Scope::Kept` before persisting. Returns `Ok(false)` without writing
+    /// when `masks` were interrupted by an earlier panic (ADR 0148).
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::update_ended`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the warning committed.
+    pub async fn append_ended_warning(
+        &self,
+        run_id: RunId,
+        warning: RunWarning,
+        masks: &Masks,
+    ) -> Result<bool, RunError> {
+        if masks.is_interrupted() {
+            return Ok(false);
+        }
+        let masks = masks.clone();
+        self.update_ended(run_id, move |connection| {
+            report::append_ended_warning(connection, &warning, &masks)
+        })
+        .await
+    }
+
     /// Like [`Runs::update_ended`], but first checks `current` on a fresh
     /// read-only connection under the writer lock. A false answer skips
     /// both the new epoch and `work`, returning `None`.
@@ -5823,6 +5859,8 @@ impl Registry {
             message: "The engine stopped the Run as it stopped on a bug in a part every Run shares; a start with its Run ID resumes it.".to_owned(),
             sessions: Vec::new(),
             folder: None,
+            path: None,
+            details: None,
         };
         if let Err(error) = run.shared.warnings.warn_once_if_masks_live(warning).await {
             tracing::warn!(%error, %run_id, "the Run's `engine_panicked` warning was not kept");
@@ -6545,7 +6583,7 @@ impl Registry {
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
             identity.clone(),
-            self.setup.governor.storage(),
+            self.setup.governor.clone(),
             args.state.clone(),
             self.setup.masks.clone(),
         );
@@ -8422,6 +8460,8 @@ async fn periodic_checkpoints(
                     message: format!("A periodic Checkpoint could not be written ({message})."),
                     sessions: Vec::new(),
                     folder: Some(folder.display().to_string()),
+                    path: None,
+                    details: None,
                 };
                 if let Err(error) = run.shared.warnings.warn(warning).await {
                     tracing::warn!(%error, run_id = %run.identity.id(), "the warning of a failed periodic Checkpoint was not kept");
@@ -8608,7 +8648,7 @@ impl Taking {
                     "the filesystem of `{}` is at the critical storage level",
                     path.display()
                 ),
-                folder: self.folder.clone(),
+                folder: crate::durable::parent_folder(path).to_path_buf(),
                 reason: "storage_full",
                 os_code: None,
             });
@@ -9591,6 +9631,8 @@ fn watch_politeness_store_degraded(
                                 message: "The Politeness store was unreachable, and the Run took a degraded share.".to_owned(),
                                 sessions: Vec::new(),
                                 folder: None,
+                                path: None,
+                                details: None,
                             })
                             .await;
                     }
@@ -9602,6 +9644,8 @@ fn watch_politeness_store_degraded(
                                 message: "The Politeness store outage exceeded politeness.degraded_max; admission to shared keys stopped until reconnection.".to_owned(),
                                 sessions: Vec::new(),
                                 folder: None,
+                                path: None,
+                                details: None,
                             })
                             .await;
                     }

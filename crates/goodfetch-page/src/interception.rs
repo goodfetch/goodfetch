@@ -2252,6 +2252,8 @@ impl Interception {
             ),
             sessions: vec![session.0.clone()],
             folder: None,
+            path: None,
+            details: None,
         };
         if let Err(error) = run.lists.warnings.warn(warning).await {
             tracing::warn!(%error, "the warning of `browser.block_resources` was not kept");
@@ -2274,6 +2276,8 @@ impl Interception {
             ),
             sessions: vec![session.id.0.clone()],
             folder: None,
+            path: None,
+            details: None,
         };
         if let Err(error) = run.lists.warnings.warn(warning).await {
             tracing::warn!(%error, "the warning of `filter_lists.page_scriptlets` was not kept");

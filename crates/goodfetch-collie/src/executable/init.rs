@@ -468,12 +468,12 @@ fn report_refused(refused: Refused, json: bool, human: &Human) -> ExitCode {
                     "`{}` could not be written: {error}. The files written before it stay.",
                     path.display()
                 ),
-                &FileWriteFailedDetails {
-                    reason: "other".to_owned(),
-                    os_code: error.raw_os_error().map(|code| code.to_string()),
-                    path: Some(path.display().to_string()),
-                    side: WriteSide::Engine,
-                },
+                &FileWriteFailedDetails::before_replacement(
+                    "other",
+                    error.raw_os_error().map(|code| code.to_string()),
+                    Some(path.display().to_string()),
+                    WriteSide::Engine,
+                ),
             );
             output::fail(failure.to_error_object(), None, json, human)
         }

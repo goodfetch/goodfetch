@@ -287,12 +287,12 @@ fn assert_errors_kept(played: &Played) {
     );
     assert_eq!(
         write_failed.details::<FileWriteFailedDetails>(),
-        Some(FileWriteFailedDetails {
-            reason: "crosses_devices".to_owned(),
-            os_code: Some("EXDEV".to_owned()),
-            path: Some("/srv/goodfetch/runs/the-run".to_owned()),
-            side: WriteSide::Engine,
-        }),
+        Some(FileWriteFailedDetails::before_replacement(
+            "crosses_devices",
+            Some("EXDEV".to_owned()),
+            Some("/srv/goodfetch/runs/the-run".to_owned()),
+            WriteSide::Engine,
+        )),
         "a reason no list has is kept"
     );
 }

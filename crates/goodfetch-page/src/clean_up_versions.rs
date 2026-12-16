@@ -894,6 +894,8 @@ impl Versions {
                 ),
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             };
             if let Err(error) = run.warnings.warn_once(warning).await {
                 tracing::warn!(%error, "the warning of the Run's Clean-up rules was not kept");
@@ -1329,6 +1331,8 @@ async fn warn_of(run: &ListsRun, fallback: &Fallback) {
         ),
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.warnings.warn_once(warning).await {
         tracing::warn!(%error, "the warning of the Run's Clean-up rules was not kept");

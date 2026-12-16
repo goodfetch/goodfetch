@@ -553,7 +553,9 @@ CREATE TABLE warnings (
         code TEXT NOT NULL,
         message TEXT NOT NULL,
         sessions TEXT NOT NULL,
-        folder TEXT
+        folder TEXT,
+        path TEXT,
+        details TEXT
     ) STRICT;
 CREATE TABLE work_item_positions (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),

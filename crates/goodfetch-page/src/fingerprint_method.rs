@@ -279,6 +279,8 @@ impl FingerprintPlan {
             message: "A `stealth` Session ran with `stealth.allow_runtime`: its pages could turn on the browser's `Runtime` domain, which a detector sees.".to_owned(),
             sessions: vec![session.0.clone()],
             folder: None,
+            path: None,
+            details: None,
         })
     }
 
@@ -405,6 +407,8 @@ impl FingerprintPlan {
                 vec![session.0.clone()]
             },
             folder: None,
+            path: None,
+            details: None,
         };
         (warning, once)
     }

@@ -7436,6 +7436,17 @@
       ]
     },
     {
+      "id": "operation:recording.report_write_failure",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:recording.save_as",
       "kind": "operation",
       "area": 6,

@@ -64,6 +64,8 @@ async fn reflect(params: Value, context: CallContext) -> Result<Value, CallError
             message: text.clone(),
             sessions: Vec::new(),
             folder: None,
+            path: None,
+            details: None,
         })
         .await
         .unwrap();

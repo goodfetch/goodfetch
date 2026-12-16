@@ -463,11 +463,11 @@ fn write_error(path: &Path, error: &io::Error, context: &str) -> CallError {
             "{context} at `{}` failed ({error}): run `plugin setup` with elevated privileges (such as `sudo`).",
             path.display()
         ),
-        &FileWriteFailedDetails {
-            side: WriteSide::Program,
-            path: Some(path.display().to_string()),
-            reason: reason_of(error.kind()).to_owned(),
-            os_code: error.raw_os_error().and_then(os_code).map(str::to_owned),
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason_of(error.kind()),
+            error.raw_os_error().and_then(os_code).map(str::to_owned),
+            Some(path.display().to_string()),
+            WriteSide::Program,
+        ),
     )
 }

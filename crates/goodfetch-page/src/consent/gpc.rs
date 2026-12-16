@@ -168,6 +168,8 @@ impl GpcWarning {
             message,
             sessions: vec![session.0.clone()],
             folder: None,
+            path: None,
+            details: None,
         }
     }
 }

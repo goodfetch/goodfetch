@@ -6,9 +6,12 @@
 // the whole file or what it held before. A failure the path causes is told
 // from one of the storage by the OS's error, raised as `path_not_writable`
 // or `file_write_failed` with side `program`, the Node system error chained
-// as the cause. Where the engine runs on the program's machine, the engine
-// writes the path itself under the same rule; otherwise it streams the
-// bytes, under credits, and this writes them.
+// as the cause. Once the rename replaces the path, a folder-sync failure
+// raises nonretryable `file_write_failed` with `side: "program"`,
+// `replaced: true`, and `durability: "uncertain"` without rolling back the
+// installed file. An Attached engine writes the path itself under the same
+// rule; a Daemon (local or remote) streams the bytes, under credits, and
+// this writes them.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
@@ -115,6 +118,43 @@ function errorOf(failure: Failure, path: string, call: string): Error {
       cause: failure.cause,
     },
   );
+}
+
+/**
+ * The error for a folder-sync failure after the rename already replaced `path`
+ * (ADR 0116): always nonretryable `file_write_failed` with `side: "program"`,
+ * `replaced: true`, and `durability: "uncertain"`, bypassing `PATH_REASONS`
+ * even on `EACCES`.
+ */
+function replacedErrorOf(failure: Failure, path: string, call: string): FileWriteFailedError {
+  return new FileWriteFailedError(
+    `The file replaced \`${path}\`, but synchronizing its folder failed (${failure.message}); survival of a power cut is not confirmed, and a later writer may have changed that path since.`,
+    {
+      fix: `Inspect \`${path}\` or issue an explicit new \`${call}\` call.`,
+      details: {
+        reason: failure.reason,
+        os_code: failure.osCode,
+        path,
+        side: "program",
+        replaced: true,
+        durability: "uncertain",
+      },
+      cause: failure.cause,
+    },
+  );
+}
+
+/** POSIX error codes that mean `fsync(2)` on a directory is unsupported on this filesystem. */
+const UNSUPPORTED_DIR_SYNC_CODES: ReadonlySet<string> = new Set([
+  "EINVAL",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "ENOSYS",
+]);
+
+/** Whether `code` reports that directory `fsync(2)` is unsupported on the filesystem. */
+export function isUnsupportedDirSyncCode(code: string | undefined): boolean {
+  return code !== undefined && UNSUPPORTED_DIR_SYNC_CODES.has(code);
 }
 
 /** The most bytes one path segment may hold: a file system's name limit. */
@@ -309,20 +349,26 @@ async function setHidden(path: string, hidden: boolean): Promise<void> {
   });
 }
 
-/** Syncs the folder at `folder`, so the rename survives a crash, where the OS lets a folder be synced. */
-async function syncFolder(folder: string): Promise<void> {
+/**
+ * Syncs the folder at `folder`, so the rename survives a crash, where the OS
+ * lets a folder be synced (ADR 0116). Propagates directory-open failures and
+ * real `fsync` errors; ignores only documented unsupported-`fsync` codes
+ * (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`) on POSIX and is a documented
+ * no-op on Windows.
+ */
+export async function syncFolder(folder: string): Promise<void> {
   if (process.platform === "win32") {
     return;
   }
+  const handle = await open(folder, "r");
   try {
-    const handle = await open(folder, "r");
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
+    await handle.sync();
+  } catch (error) {
+    if (!isUnsupportedDirSyncCode(codeOf(error))) {
+      throw error;
     }
-  } catch {
-    // The file is in place; a folder that cannot be synced only weakens its durability after a crash.
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -338,6 +384,7 @@ export class FileSaving {
   readonly #handle: FileHandle;
   readonly #call: string;
   #ended = false;
+  #installed = false;
 
   private constructor(
     given: string,
@@ -428,9 +475,9 @@ export class FileSaving {
   /**
    * Syncs the file, then renames it over the path, and syncs its folder.
    *
-   * @throws {FileWriteFailedError} or {PathNotWritableError} as `write` does; the path then holds what it held before.
+   * @throws {FileWriteFailedError} or {PathNotWritableError} before replacement, leaving the path as it was; or nonretryable {FileWriteFailedError} with `replaced: true` and `durability: "uncertain"` if folder synchronization fails after replacement.
    */
-  async finish(): Promise<void> {
+  async finish(signal?: AbortSignal): Promise<void> {
     let doing = "sync the file";
     try {
       await this.#handle.sync();
@@ -439,17 +486,33 @@ export class FileSaving {
       await this.#handle.close();
       doing = "show the file";
       await setHidden(this.#partial, false);
-      doing = "rename it over the path";
-      await rename(this.#partial, this.#path);
     } catch (error) {
       await this.abort();
       throw errorOf(failureOf(error, doing), this.#given, this.#call);
     }
-    await syncFolder(dirname(this.#path));
+    if (signal?.aborted === true) {
+      await this.abort();
+      signal.throwIfAborted();
+    }
+    try {
+      await rename(this.#partial, this.#path);
+    } catch (error) {
+      await this.abort();
+      throw errorOf(failureOf(error, "rename it over the path"), this.#given, this.#call);
+    }
+    this.#installed = true;
+    try {
+      await syncFolder(dirname(this.#path));
+    } catch (error) {
+      throw replacedErrorOf(failureOf(error, "sync the folder"), this.#given, this.#call);
+    }
   }
 
-  /** Removes the temporary file, leaving the path as it was; idempotent. */
+  /** Removes the temporary file before replacement, leaving the path as it was; idempotent and a no-op once installed. */
   async abort(): Promise<void> {
+    if (this.#installed) {
+      return;
+    }
     if (!this.#ended) {
       this.#ended = true;
       await this.#handle.close().catch(() => undefined);
@@ -498,7 +561,7 @@ export async function writeFileWhole(
     await saving.abort();
     throw error;
   }
-  await saving.finish();
+  await saving.finish(options.signal);
 }
 
 /** How many `$/chunk` notifications the saver lets the engine send ahead of the ones it has written. */
@@ -528,13 +591,15 @@ function chunkOf(params: unknown): Uint8Array | undefined {
 
 /**
  * Makes `method`, a save call such as `download.save_as`, and leaves its
- * file at `path` whole or not at all (ADR 0116), whoever writes it. Where
- * the engine runs on the program's machine, the call carries the path,
- * made absolute against the working directory, and the engine may write
- * it; otherwise, or when the engine answers it did not, the engine streams
- * the bytes in `$/chunk` notifications, `CHUNKS_AHEAD` credits ahead, and
- * this writes them. A failure or an aborted `signal` leaves the path as it
- * was; a chunk this cannot write cancels the call.
+ * file at `path` whole or not at all (ADR 0116), whoever writes it. For an
+ * Attached engine, the call carries the path, made absolute against the
+ * working directory, and the engine may write it; a Daemon (local or remote),
+ * or an engine that answers `written: false`, streams the bytes in `$/chunk`
+ * notifications, `CHUNKS_AHEAD` credits ahead, and this writes them. A failure
+ * or an aborted `signal` before replacement leaves the path as it was; a chunk
+ * this cannot write cancels the call. If folder synchronization fails after
+ * replacement, raises nonretryable `file_write_failed` with `replaced: true`
+ * and `durability: "uncertain"`.
  *
  * @throws {PathNotWritableError} or {FileWriteFailedError} from the engine's write or this one's.
  */
@@ -606,7 +671,7 @@ export async function saveFileOver<Result extends Saved>(
 ): Promise<Result> {
   throwIfAborted(options.signal);
   assertSavePath(path, options.call);
-  const local = connection.engine().kind !== "remote";
+  const local = connection.engine().kind === "attached";
   const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;
   let saving: FileSaving | undefined;
@@ -662,6 +727,6 @@ export async function saveFileOver<Result extends Saved>(
     await saving?.abort();
     throw error;
   }
-  await saving.finish();
+  await saving.finish(options.signal);
   return result;
 }

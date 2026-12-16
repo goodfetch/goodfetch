@@ -905,10 +905,11 @@ impl Recordings {
     }
 
     /// Finishes `report.run_id`'s recording and applies its summary or write
-    /// failure to `report` (ADRs 0105 and 0116): a write failure on an
-    /// otherwise clean Run becomes `report.error`; on a Run that already failed
-    /// with its own error it is appended to `report.warnings` so the Run's own
-    /// error stays intact.
+    /// failure to `report` (ADRs 0105 and 0116): a write failure always
+    /// appends a `RunWarning` carrying the path and structured details, and on
+    /// an otherwise clean Run (`report.error.is_none()`) also becomes
+    /// `report.error`; on a Run that already failed with its own error
+    /// `report.error` stays intact.
     ///
     /// # Errors
     ///
@@ -920,14 +921,24 @@ impl Recordings {
     ) -> rusqlite::Result<()> {
         match self.finish_run(&report.run_id, connection)? {
             Some(Ok(recording)) => report.recording = Some(recording),
-            Some(Err(error)) if report.error.is_none() => report.error = Some(error),
             Some(Err(error)) => {
+                let path = error
+                    .details
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let details = (!error.details.is_empty()).then(|| error.details.clone());
                 report.warnings.push(goodfetch_protocol::run::RunWarning {
-                    code: error.code,
-                    message: error.message,
+                    code: error.code.clone(),
+                    message: error.message.clone(),
                     sessions: Vec::new(),
                     folder: None,
+                    path,
+                    details,
                 });
+                if report.error.is_none() {
+                    report.error = Some(error);
+                }
             }
             None => {}
         }

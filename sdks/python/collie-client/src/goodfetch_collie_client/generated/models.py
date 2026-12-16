@@ -7543,10 +7543,17 @@ class RunWarning(BaseModel):
     )
     code: str
     """Its code."""
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the warning, such as a file write failure's `reason`,
+    `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+    """
     folder: str | None = None
     """The folder it concerns."""
     message: str
     """What it says, for people."""
+    path: str | None = None
+    """The file path it concerns, such as a Saved file whose publication failed (ADR 0116)."""
     sessions: list[str] | None = None
     """The Sessions it concerns."""
 
@@ -10571,6 +10578,19 @@ class World(StrEnum):
     """
 
 
+class WriteDurability(StrEnum):
+    """
+    Whether an installed replacement's power-cut survival was confirmed
+    (ADR 0116).
+    """
+
+    uncertain = "uncertain"
+    """
+    The file replaced the destination, but synchronizing its parent folder
+    failed, so survival of a power cut is not confirmed.
+    """
+
+
 class WriteSide(StrEnum):
     """Whose storage a write failed on (ADR 0116)."""
 
@@ -11914,6 +11934,11 @@ class FileWriteFailedDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    durability: WriteDurability | None = None
+    """
+    Whether the installed replacement's survival of a power cut is
+    uncertain (ADR 0116).
+    """
     os_code: str | None = None
     """The OS's own name for the error, such as `ENOSPC`, or none."""
     path: str | None = None
@@ -11925,6 +11950,11 @@ class FileWriteFailedDetails(BaseModel):
     """
     Why, as Rust's `io::ErrorKind` name in `snake_case`, such as
     `storage_full` or `read_only_filesystem`, or `other`.
+    """
+    replaced: bool | None = None
+    """
+    Whether the new file had already replaced the destination path before
+    synchronization failed (ADR 0116).
     """
     side: WriteSide
     """Whose storage failed."""
@@ -14374,6 +14404,40 @@ class Recording(BaseModel):
     """
 
 
+class RecordingReportWriteFailureParams(BaseModel):
+    """
+    What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+    records a program-side Response recording write failure as a
+    [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+    the file in Daemon mode.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    The Error code raised by the program-side write (`file_write_failed`
+    or `path_not_writable`).
+    """
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the file write failure (`reason`, `os_code`,
+    `path`, `side`, `replaced`, `durability`, or `fix`).
+    """
+    message: str
+    """
+    What failed, for people, naming the path and whether the destination
+    was left unchanged or replaced with uncertain durability.
+    """
+    path: str | None = None
+    """The destination path the program tried to write."""
+    run_id: RunId
+    """The Run whose Response recording write failed."""
+
+
 class RecordingSaveAsParams(BaseModel):
     """
     What `recording.save_as` takes (ADRs 0105 and 0116).
@@ -14397,6 +14461,20 @@ class RecordingSaveAsParams(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+
+
+class RecordingWriteFailureReported(BaseModel):
+    """
+    What `recording.report_write_failure` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    run_id: RunId
+    """The Run whose report now carries the warning."""
 
 
 class RefetchDomainRemoved(BaseModel):

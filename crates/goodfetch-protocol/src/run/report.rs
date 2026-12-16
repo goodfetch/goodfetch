@@ -827,6 +827,15 @@ pub struct RunWarning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub folder: Option<String>,
+    /// The file path it concerns, such as a Saved file whose publication failed (ADR 0116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub path: Option<String>,
+    /// Structured details of the warning, such as a file write failure's `reason`,
+    /// `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub details: Option<Map<String, Value>>,
 }
 
 /// What a Run did with the Response recording its start named (ADR 0105).

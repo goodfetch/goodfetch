@@ -267,10 +267,11 @@ pub const RUN_STOPPING: Event = Event {
     arrived_in: ARRIVED_IN,
 };
 
-/// A file the engine could not write where it keeps it (ADR 0116).
+/// A file the engine could not write where it keeps it, or whose folder
+/// could not be synced after installation (ADR 0116).
 pub const FILE_WRITE_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "file_write_failed",
-    description: "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
+    description: "The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: \"uncertain\"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.",
     group: ErrorGroup::Unavailable,
     retryable: false,
     exit_code: Some(14),
@@ -299,6 +300,16 @@ pub enum WriteSide {
     Program,
 }
 
+/// Whether an installed replacement's power-cut survival was confirmed
+/// (ADR 0116).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteDurability {
+    /// The file replaced the destination, but synchronizing its parent folder
+    /// failed, so survival of a power cut is not confirmed.
+    Uncertain,
+}
+
 /// What `file_write_failed` details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileWriteFailedDetails {
@@ -316,6 +327,55 @@ pub struct FileWriteFailedDetails {
     /// Whose storage failed.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub side: WriteSide,
+    /// Whether the new file had already replaced the destination path before
+    /// synchronization failed (ADR 0116).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub replaced: bool,
+    /// Whether the installed replacement's survival of a power cut is
+    /// uncertain (ADR 0116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub durability: Option<WriteDurability>,
+}
+
+impl FileWriteFailedDetails {
+    /// Details for a write that failed before replacing the destination.
+    #[must_use]
+    pub fn before_replacement(
+        reason: impl Into<String>,
+        os_code: Option<String>,
+        path: Option<String>,
+        side: WriteSide,
+    ) -> Self {
+        Self {
+            reason: reason.into(),
+            os_code,
+            path,
+            side,
+            replaced: false,
+            durability: None,
+        }
+    }
+
+    /// Details for a folder-synchronization failure after the new file
+    /// already replaced the destination (ADR 0116).
+    #[must_use]
+    pub fn after_replacement(
+        reason: impl Into<String>,
+        os_code: Option<String>,
+        path: Option<String>,
+        side: WriteSide,
+    ) -> Self {
+        Self {
+            reason: reason.into(),
+            os_code,
+            path,
+            side,
+            replaced: true,
+            durability: Some(WriteDurability::Uncertain),
+        }
+    }
 }
 
 /// What `path_not_writable` details (ADR 0116).
@@ -647,7 +707,7 @@ pub struct CheckpointSaved {
 /// `checkpoint.save_as`.
 pub const CHECKPOINT_SAVE_AS: Operation = Operation {
     name: "checkpoint.save_as",
-    description: "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+    description: "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,

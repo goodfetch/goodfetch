@@ -214,12 +214,12 @@ fn install(
                     "`{}` could not be read or written: {error}. The skills written before it stay.",
                     path.display()
                 ),
-                &FileWriteFailedDetails {
-                    reason: "other".to_owned(),
-                    os_code: None,
-                    path: Some(path.display().to_string()),
-                    side: WriteSide::Engine,
-                },
+                &FileWriteFailedDetails::before_replacement(
+                    "other",
+                    None,
+                    Some(path.display().to_string()),
+                    WriteSide::Engine,
+                ),
             );
             return output::fail(failure.to_error_object(), None, json, human);
         }

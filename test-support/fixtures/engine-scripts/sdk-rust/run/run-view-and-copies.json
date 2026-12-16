@@ -101,8 +101,7 @@
         "method": "checkpoint.save_as",
         "params": {
           "run_id": "run-live",
-          "location": "/engine/cp.sqlite",
-          "path": "/work/out/cp.sqlite"
+          "location": "/engine/cp.sqlite"
         }
       }
     },
@@ -168,8 +167,7 @@
         "method": "trace.save_as",
         "params": {
           "run_id": "run-live",
-          "location": "/engine/trace.zip",
-          "path": "/work/out/trace.zip"
+          "location": "/engine/trace.zip"
         }
       }
     },

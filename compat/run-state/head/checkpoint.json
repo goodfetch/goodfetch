@@ -1,6 +1,6 @@
 {
-  "digest": "e1a133ceadf1adfd0a9fabe577342aa4fe9bce936431dfd3653e6a8b39efc697",
-  "journal_position": 16,
+  "digest": "12d53cf356696065c25ca8e67469ee1c074a325c2fcf3d62998a043834641c63",
+  "journal_position": 17,
   "location": "checkpoint.sqlite",
   "run_epoch": 1,
   "run_id": "paused",

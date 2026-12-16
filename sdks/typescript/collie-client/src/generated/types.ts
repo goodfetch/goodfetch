@@ -1466,6 +1466,14 @@ export type FieldTransform =
       timeZone?: string | null;
     };
 /**
+ * Whether an installed replacement's power-cut survival was confirmed
+ * (ADR 0116).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WriteDurability".
+ */
+export type WriteDurability = "uncertain";
+/**
  * Whose storage a write failed on (ADR 0116).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -7299,6 +7307,11 @@ export interface FieldMatch {
  */
 export interface FileWriteFailedDetails {
   /**
+   * Whether the installed replacement's survival of a power cut is
+   * uncertain (ADR 0116).
+   */
+  durability?: WriteDurability | null;
+  /**
    * The OS's own name for the error, such as `ENOSPC`, or none.
    */
   osCode?: string | null;
@@ -7312,6 +7325,11 @@ export interface FileWriteFailedDetails {
    * `storage_full` or `read_only_filesystem`, or `other`.
    */
   reason: string;
+  /**
+   * Whether the new file had already replaced the destination path before
+   * synchronization failed (ADR 0116).
+   */
+  replaced?: boolean;
   /**
    * Whose storage failed.
    */
@@ -13782,6 +13800,44 @@ export interface RecordingReport {
   writtenBy?: string | null;
 }
 /**
+ * What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+ * records a program-side Response recording write failure as a
+ * [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+ * the file in Daemon mode.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecordingReportWriteFailureParams".
+ */
+export interface RecordingReportWriteFailureParams {
+  /**
+   * The Error code raised by the program-side write (`file_write_failed`
+   * or `path_not_writable`).
+   */
+  code: string;
+  /**
+   * Structured details of the file write failure (`reason`, `os_code`,
+   * `path`, `side`, `replaced`, `durability`, or `fix`).
+   */
+  details?: {
+    [k: string]: unknown;
+  } | null;
+  /**
+   * What failed, for people, naming the path and whether the destination
+   * was left unchanged or replaced with uncertain durability.
+   */
+  message: string;
+  /**
+   * The destination path the program tried to write.
+   */
+  path?: string | null;
+  /**
+   * The Run whose Response recording write failed.
+   */
+  runId: RunId;
+}
+/**
  * What `recording.save_as` takes (ADRs 0105 and 0116).
  *
  * @experimental
@@ -13829,6 +13885,20 @@ export interface RecordingSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * What `recording.report_write_failure` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecordingWriteFailureReported".
+ */
+export interface RecordingWriteFailureReported {
+  /**
+   * The Run whose report now carries the warning.
+   */
+  runId: RunId;
 }
 /**
  * How much work a resumed Run redid after its prior run epoch stopped on a
@@ -14888,6 +14958,13 @@ export interface RunWarning {
    */
   code: string;
   /**
+   * Structured details of the warning, such as a file write failure's `reason`,
+   * `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+   */
+  details?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * The folder it concerns.
    */
   folder?: string | null;
@@ -14895,6 +14972,10 @@ export interface RunWarning {
    * What it says, for people.
    */
   message: string;
+  /**
+   * The file path it concerns, such as a Saved file whose publication failed (ADR 0116).
+   */
+  path?: string | null;
   /**
    * The Sessions it concerns.
    */

@@ -1297,7 +1297,9 @@ impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
                     "a save's params are an object",
                 )));
             };
-            fields.insert("path".to_owned(), to_value(&path)?);
+            if !core.is_daemon() {
+                fields.insert("path".to_owned(), to_value(&path)?);
+            }
             trace_context::carry(&mut params, trace_context);
             let saving = Saving {
                 given,

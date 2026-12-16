@@ -70,9 +70,10 @@ pub use self::report::{
 };
 pub use self::starts::{
     CATALOG_RUN_START, CatalogRunStartParams, CatalogTarget, DETACH_UNSUPPORTED,
-    DetachUnsupportedDetails, RECIPE_START, RECORDING_INVALID, RECORDING_SAVE_AS,
-    RESPONSE_NOT_RECORDED, RUN_TARGET_UNBUILT, RecipeStartParams, Recording,
-    RecordingInvalidDetails, RecordingMode, RecordingSaveAsParams, RecordingSaved,
+    DetachUnsupportedDetails, RECIPE_START, RECORDING_INVALID, RECORDING_REPORT_WRITE_FAILURE,
+    RECORDING_SAVE_AS, RESPONSE_NOT_RECORDED, RUN_TARGET_UNBUILT, RecipeStartParams, Recording,
+    RecordingInvalidDetails, RecordingMode, RecordingReportWriteFailureParams,
+    RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported,
     ResponseNotRecordedDetails, RunTargetUnbuiltDetails,
 };
 
@@ -1525,6 +1526,7 @@ pub const ENTRIES: Entries = Entries {
         RECIPE_START,
         CATALOG_RUN_START,
         RECORDING_SAVE_AS,
+        RECORDING_REPORT_WRITE_FAILURE,
     ],
     events: &[RUN_AXES_CHANGED, RUN_PROGRESS],
     handler_requests: &[],

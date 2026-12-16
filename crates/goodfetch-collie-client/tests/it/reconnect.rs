@@ -113,37 +113,84 @@ fn playing<T>(
             assert!(status.success(), "the Scripted Daemon ended with {status}");
             read
         }
-        Reached::InMemory => {
-            let script: Script = serde_json::from_value(played).unwrap();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test harness channel collecting finite observations"
-            )]
-            let (links, dialed) = mpsc::unbounded_channel();
-            let handle = runtime.handle().clone();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the player blocks on its links, outside the runtime the Client runs on"
-            )]
-            let engine_thread = std::thread::spawn(move || {
-                let engine = EngineEnd::new(handle, dialed);
-                play_relinking(
-                    &script,
-                    BufReader::new(&engine),
-                    &engine,
-                    io::sink(),
-                    || engine.relink(),
-                )
-            });
-            let read = runtime.block_on(program(
-                Network::in_memory(Relinked(links)),
-                exposed(),
-                hello,
-            ));
-            assert_eq!(engine_thread.join().unwrap().unwrap(), Ending::Finished);
-            read
-        }
+        Reached::InMemory => play_value_in_memory(&played, hello, program),
     }
+}
+
+/// Plays an already-adjusted corpus `script` over the relinking in-memory
+/// network (`Endpoint::Exposed`), invoking `on_entry` for every wire line
+/// recorded by the scripted engine and asserting the script finishes cleanly.
+pub(crate) fn play_corpus_in_memory<T>(
+    script: &str,
+    hello: HelloParams,
+    on_entry: impl FnMut(&Value) + Send + 'static,
+    program: impl AsyncFnOnce(Network, Endpoint, HelloParams) -> T,
+) -> T {
+    let adjusted = played(script, &hello);
+    play_value_in_memory_observing(&adjusted, hello, on_entry, program)
+}
+
+fn play_value_in_memory<T>(
+    played: &Value,
+    hello: HelloParams,
+    program: impl AsyncFnOnce(Network, Endpoint, HelloParams) -> T,
+) -> T {
+    play_value_in_memory_observing(played, hello, |_| {}, program)
+}
+
+struct RecordObserver<F> {
+    buf: Vec<u8>,
+    on_entry: F,
+}
+
+impl<F: FnMut(&Value)> io::Write for RecordObserver<F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            if let Ok(entry) = serde_json::from_slice::<Value>(&line) {
+                (self.on_entry)(&entry);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn play_value_in_memory_observing<T>(
+    played: &Value,
+    hello: HelloParams,
+    on_entry: impl FnMut(&Value) + Send + 'static,
+    program: impl AsyncFnOnce(Network, Endpoint, HelloParams) -> T,
+) -> T {
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let script: Script = serde_json::from_value(played.clone()).unwrap();
+    let (links, dialed) = mpsc::channel(16);
+    let handle = runtime.handle().clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the player blocks on its links, outside the runtime the Client runs on"
+    )]
+    let engine_thread = std::thread::spawn(move || {
+        let engine = EngineEnd::new(handle, dialed);
+        let observer = RecordObserver {
+            buf: Vec::new(),
+            on_entry,
+        };
+        play_relinking(&script, BufReader::new(&engine), &engine, observer, || {
+            engine.relink()
+        })
+    });
+    let read = runtime.block_on(program(
+        Network::in_memory(Relinked(links)),
+        exposed(),
+        hello,
+    ));
+    assert_eq!(engine_thread.join().unwrap().unwrap(), Ending::Finished);
+    read
 }
 
 /// Starts the Scripted engine playing `script` as an Exposed Daemon, which
@@ -169,14 +216,14 @@ fn exposed() -> Endpoint {
 
 /// An in-memory network whose every dial hands the engine's end of a new
 /// link to the player.
-struct Relinked(mpsc::UnboundedSender<DuplexStream>);
+struct Relinked(mpsc::Sender<DuplexStream>);
 
 impl Dial for Relinked {
     fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
         let (client, engine) = tokio::io::duplex(64 * 1024);
-        let dialed = self.0.send(engine).map_err(io::Error::other);
+        let links = self.0.clone();
         Box::pin(async move {
-            dialed?;
+            links.send(engine).await.map_err(io::Error::other)?;
             let (reader, writer) = tokio::io::split(client);
             Ok(Link::new(reader, writer))
         })
@@ -187,13 +234,13 @@ impl Dial for Relinked {
 /// from the player's thread through the Client's runtime.
 struct EngineEnd {
     runtime: Handle,
-    dialed: RefCell<mpsc::UnboundedReceiver<DuplexStream>>,
+    dialed: RefCell<mpsc::Receiver<DuplexStream>>,
     current: RefCell<Option<DuplexStream>>,
 }
 
 impl EngineEnd {
     /// The end of the first link the Client dials.
-    fn new(runtime: Handle, dialed: mpsc::UnboundedReceiver<DuplexStream>) -> Self {
+    fn new(runtime: Handle, dialed: mpsc::Receiver<DuplexStream>) -> Self {
         let engine = Self {
             runtime,
             dialed: RefCell::new(dialed),
@@ -412,16 +459,12 @@ fn a_dropped_link_resumes_a_stream_of_records_after_the_last_read(
 
 /// The engine's ends of the links a Connection dials over the in-memory
 /// network, which the test reads and writes on the Client's runtime.
-struct Peer(mpsc::UnboundedReceiver<DuplexStream>);
+struct Peer(mpsc::Receiver<DuplexStream>);
 
 impl Peer {
     /// The network whose dials reach the peer.
     fn network() -> (Network, Self) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test harness channel collecting finite observations"
-        )]
-        let (links, dialed) = mpsc::unbounded_channel();
+        let (links, dialed) = mpsc::channel(16);
         (Network::in_memory(Relinked(links)), Self(dialed))
     }
 

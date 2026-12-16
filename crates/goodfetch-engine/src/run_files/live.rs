@@ -11,17 +11,18 @@ use tokio::sync::watch;
 
 use super::{FileKind, KeepError, Kept};
 use crate::body;
-use crate::governor::StorageSample;
+use crate::governor::{Governor, StorageSample};
 use crate::mask::{Masks, Scope};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 
 /// A live Run's files: its folder and its blocking work, from its
-/// identity, the governor's last storage sample, and its run file's
-/// writer, which records what it keeps.
+/// identity, the governor (for fresh critical-storage checks and its last
+/// storage sample), and its run file's writer, which records what it keeps.
 #[derive(Clone)]
 pub struct RunFiles {
     identity: RunIdentity,
+    governor: Governor,
     storage: watch::Receiver<Arc<StorageSample>>,
     state: RunState,
     masks: Masks,
@@ -29,16 +30,18 @@ pub struct RunFiles {
 
 impl RunFiles {
     /// The files of the Run `identity` names, whose run file `state`
-    /// writes, under the governor's storage samples `storage`, masking
-    /// stored response bodies through `masks`.
+    /// writes, under `governor`'s storage checks, masking stored response
+    /// bodies through `masks`.
     pub(crate) fn new(
         identity: RunIdentity,
-        storage: watch::Receiver<Arc<StorageSample>>,
+        governor: Governor,
         state: RunState,
         masks: Masks,
     ) -> Self {
+        let storage = governor.storage();
         Self {
             identity,
+            governor,
             storage,
             state,
             masks,
@@ -119,7 +122,15 @@ impl RunFiles {
     where
         R: std::io::Read + Send + 'static,
     {
-        if self.storage_level() == Some(StorageLevel::Critical) {
+        let folder = self.identity.folder().to_owned();
+        let (governor, sampled) = (self.governor.clone(), folder.clone());
+        let critical = self
+            .identity
+            .owner()
+            .blocking(move || governor.storage_at(&sampled))
+            .await
+            .is_some_and(|filesystem| filesystem.is_critical());
+        if critical {
             return Err(KeepError::Storage {
                 reason: "storage_full",
                 os_code: None,
@@ -129,7 +140,6 @@ impl RunFiles {
                 ),
             });
         }
-        let folder = self.identity.folder().to_owned();
         let mut source = source;
         let staged = self
             .identity

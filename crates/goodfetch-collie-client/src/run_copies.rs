@@ -10,16 +10,23 @@ use std::time::SystemTime;
 
 use goodfetch_protocol::checkpoint::{
     CHECKPOINT_SAVE_AS, CHECKPOINT_STREAM, CheckpointSaveAsParams, CheckpointSaved,
-    CheckpointStreamParams,
+    CheckpointStreamParams, FILE_WRITE_FAILED, PATH_NOT_WRITABLE,
 };
-use goodfetch_protocol::run::{Checkpoint as WireCheckpoint, RunId};
+use goodfetch_protocol::run::{
+    Checkpoint as WireCheckpoint, RECORDING_REPORT_WRITE_FAILURE, RECORDING_SAVE_AS,
+    RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved,
+    RecordingWriteFailureReported, RunId,
+};
 use goodfetch_protocol::run_trace::{
     RunTrace as WireRunTrace, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
     TraceStreamParams,
 };
+use serde_json::Value;
 
 use crate::connection::{BlockingRuntime, Core, SaveFile};
+use crate::error::Error;
 use crate::event_stream::EventStream;
+use crate::logging;
 use crate::markers::warn_operation;
 
 /// A completed Checkpoint of a Run (ADRs 0002, 0102 and 0116): its descriptor
@@ -99,9 +106,11 @@ impl Checkpoint {
     /// file there; any other engine writes nothing on its own machine and
     /// sends the file in `$/chunk` notifications of at most 64 KiB, one per
     /// credit granted with `$/credit`, for the SDK to write. Answers the
-    /// file's size, its SHA-256 digest and its run epoch. A path that cannot
-    /// be written raises `path_not_writable`, and full or failing storage
-    /// `file_write_failed`, leaving the path as it was.
+    /// file's size, its SHA-256 digest and its run epoch. Before replacement,
+    /// a path that cannot be written raises `path_not_writable` and full or
+    /// failing storage `file_write_failed`, leaving the path as it was; if
+    /// folder synchronization fails after replacement, raises
+    /// `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn save_as(&self, path: impl AsRef<Path>) -> SaveFile<CheckpointSaved> {
@@ -196,9 +205,11 @@ impl RunTrace {
     /// file there; any other engine writes nothing on its own machine and
     /// sends the file in `$/chunk` notifications of at most 64 KiB, one per
     /// credit granted with `$/credit`, for the SDK to write. Answers the
-    /// file's size and its SHA-256 digest. A path that cannot be written
-    /// raises `path_not_writable`, and full or failing storage
-    /// `file_write_failed`, leaving the path as it was.
+    /// file's size and its SHA-256 digest. Before replacement, a path that
+    /// cannot be written raises `path_not_writable` and full or failing
+    /// storage `file_write_failed`, leaving the path as it was; if folder
+    /// synchronization fails after replacement, raises `file_write_failed`
+    /// with `replaced: true` and `durability: "uncertain"`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn save_as(&self, path: impl AsRef<Path>) -> SaveFile<TraceSaved> {
@@ -240,3 +251,72 @@ const _: () = {
     send_sync_static::<Checkpoint>();
     send_sync_static::<RunTrace>();
 };
+
+/// Streams and atomically writes the Daemon Run's recorded WARC, reporting any
+/// file publication failure as a `RunWarning` on the ended Run best-effort
+/// (ADRs 0105 and 0116).
+pub(crate) async fn save_recording_and_report(
+    connection: &Core,
+    run_id: &RunId,
+    path: &Path,
+) -> Result<RecordingSaved, Error> {
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let saved = connection
+        .save_file::<RecordingSaved>(
+            RECORDING_SAVE_AS.name,
+            &RecordingSaveAsParams {
+                run_id: run_id.clone(),
+                path: None,
+                filename,
+            },
+            path,
+            "save_recording",
+        )
+        .await;
+    if let Err(ref write_error) = saved {
+        report_recording_write_failure(connection, run_id, path, write_error).await;
+    }
+    saved
+}
+
+/// Reports a program-side Response recording publication failure to the Daemon
+/// so the ended Run's report retains a `RunWarning` with the path and details
+/// (ADR 0116). Called only on the failure path; never masks the write error or
+/// the Run's own error.
+async fn report_recording_write_failure(
+    connection: &Core,
+    run_id: &RunId,
+    path: &Path,
+    write_error: &Error,
+) {
+    let code = write_error.code();
+    let code = code.as_str();
+    if code != FILE_WRITE_FAILED.name && code != PATH_NOT_WRITABLE.name {
+        return;
+    }
+    let details = write_error.raw_details();
+    let reported_path = details
+        .get("path")
+        .and_then(Value::as_str)
+        .map_or_else(|| path.display().to_string(), str::to_owned);
+    let params = RecordingReportWriteFailureParams {
+        run_id: run_id.clone(),
+        code: code.to_owned(),
+        message: write_error.message().to_owned(),
+        path: Some(reported_path),
+        details: (!details.is_empty()).then(|| details.clone()),
+    };
+    if let Err(report_error) = connection
+        .call::<RecordingWriteFailureReported>(RECORDING_REPORT_WRITE_FAILURE.name, &params)
+        .await
+    {
+        tracing::debug!(
+            target: logging::CLIENT,
+            %run_id,
+            %report_error,
+            "could not record Response recording write failure as RunWarning"
+        );
+    }
+}

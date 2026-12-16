@@ -122,6 +122,8 @@ impl WebSubManager {
                 message: "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`; syndication sources will poll until a public HTTP listener address is configured.".to_owned(),
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             })
             .await;
     }
@@ -179,6 +181,8 @@ impl WebSubManager {
                     ),
                     sessions: Vec::new(),
                     folder: None,
+                    path: None,
+                    details: None,
                 })
                 .await;
             return;
@@ -291,6 +295,8 @@ impl WebSubManager {
                         ),
                         sessions: Vec::new(),
                         folder: None,
+                        path: None,
+                        details: None,
                     })
                     .await;
                 None
@@ -370,6 +376,8 @@ impl WebSubManager {
                     ),
                     sessions: Vec::new(),
                     folder: None,
+                    path: None,
+                    details: None,
                 })
                 .await;
         }

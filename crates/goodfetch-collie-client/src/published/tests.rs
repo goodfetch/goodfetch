@@ -159,7 +159,7 @@ fn subscription_end_during_drain_delivers_held_events_then_lost_once() {
         let b_end = poll_fn(|cx| fast_b.poll_recv(cx)).await;
         assert!(matches!(b_end, Some(Taken::Ended(None))), "{b_end:?}");
 
-        // Now unstall A: it must drain BOTH held events first, then yield Taken::Lost(2) once,
+        // Now unblock A: it must drain BOTH held events first, then yield Taken::Lost(2) once,
         // then end (None).
         let a1 = poll_fn(|cx| stalled_a.poll_recv(cx)).await;
         let a2 = poll_fn(|cx| stalled_a.poll_recv(cx)).await;

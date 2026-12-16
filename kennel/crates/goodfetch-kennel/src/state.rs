@@ -461,27 +461,7 @@ impl State {
                     self.event(event);
                 }
             }
-            Input::LiveRuns(rows) => {
-                let mut facts: BTreeMap<RunId, Facts> = rows
-                    .into_iter()
-                    .map(|row| {
-                        let facts = Facts {
-                            kind: row.kind,
-                            recipe: row.tags.reserved(RECIPE_TAG).map(str::to_owned),
-                            message: row.progress_message,
-                        };
-                        (row.run_id, facts)
-                    })
-                    .collect();
-                // A Run still listed that no longer runs keeps what its
-                // last row said: its name and whether it can resume.
-                for (id, kept) in std::mem::take(&mut self.facts) {
-                    if self.runs.contains_key(&id) {
-                        facts.entry(id).or_insert(kept);
-                    }
-                }
-                self.facts = facts;
-            }
+            Input::LiveRuns(rows) => self.apply_live_runs(rows),
             Input::ReconciledRuns(rows) => self.reconciled(rows),
             Input::Progress(progress) => self.progress(&progress),
             Input::Menu(change @ (MenuChange::Opened(at) | MenuChange::Unreported(at))) => {
@@ -558,6 +538,28 @@ impl State {
             }
         }
         effects
+    }
+
+    fn apply_live_runs(&mut self, rows: Vec<RunIndexRow>) {
+        let mut facts: BTreeMap<RunId, Facts> = rows
+            .into_iter()
+            .map(|row| {
+                let facts = Facts {
+                    kind: row.kind,
+                    recipe: row.tags.reserved(RECIPE_TAG).map(str::to_owned),
+                    message: row.progress_message,
+                };
+                (row.run_id, facts)
+            })
+            .collect();
+        // A Run still listed that no longer runs keeps what its
+        // last row said: its name and whether it can resume.
+        for (id, kept) in std::mem::take(&mut self.facts) {
+            if self.runs.contains_key(&id) {
+                facts.entry(id).or_insert(kept);
+            }
+        }
+        self.facts = facts;
     }
 
     /// Tells the person their icon is hidden: the details window with its

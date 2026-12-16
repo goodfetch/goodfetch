@@ -1,11 +1,9 @@
 //! Blocking twins of [`crate::RunSelection::start`], [`crate::inspect_runs`],
 //! and [`crate::stop_runs`] (ADR 0081, #4832, #4833).
 
-use std::collections::HashMap;
 use std::future::IntoFuture as _;
 
-use goodfetch_protocol::error_code::ErrorCode;
-use goodfetch_protocol::run::{Lifecycle, RUN_LIST, RunId, RunIndexRow, RunList, RunListParams};
+use goodfetch_protocol::run::{RUN_LIST, RunId, RunList, RunListParams};
 use serde_json::Value;
 
 use super::{ClientConnection, Connection, Run, RunView};
@@ -14,8 +12,9 @@ use crate::run::DispatchFlag;
 use crate::selection::{
     DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
     SelectedRunKind, SelectionCancel, SelectionReview, StartOutcome, StartSelectionOptions,
-    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, configure_handlerless,
-    configure_start,
+    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, classify_inspect_report,
+    classify_stop_outcome, configure_handlerless, configure_start, index_rows_by_id,
+    inspect_list_failure, inspect_step_before_report, is_cancelled,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
@@ -129,62 +128,6 @@ pub fn start_selection(
     Ok(outcomes)
 }
 
-fn is_cancelled(cancel: Option<&SelectionCancel>) -> bool {
-    cancel.is_some_and(SelectionCancel::is_cancelled)
-}
-
-fn is_authorization_refusal(error: &Error) -> bool {
-    let code = error.code();
-    code == ErrorCode::TOKEN_NOT_AUTHORIZED
-        || code.as_str() == "unauthorized"
-        || code.as_str() == "permission_denied"
-}
-
-fn is_stop_uncertain(error: &Error) -> bool {
-    matches!(
-        error.code(),
-        ErrorCode::CONNECTION_LOST | ErrorCode::DEADLINE_EXCEEDED | ErrorCode::CALL_CANCELLED
-    )
-}
-
-fn is_stop_refusal(error: &Error) -> bool {
-    error.code() == ErrorCode::RUN_CONFLICT
-        || error.code() == ErrorCode::RUN_NOT_FOUND
-        || is_authorization_refusal(error)
-}
-
-fn blocking_inspect_list_failure(
-    run_ids: &[RunId],
-    cancel: Option<&SelectionCancel>,
-    error: &Error,
-) -> Vec<InspectRunOutcome> {
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
-    }
-    if is_authorization_refusal(error) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Denied {
-                run_id,
-                error: error.clone_without_source(),
-            })
-            .collect();
-    }
-    run_ids
-        .iter()
-        .cloned()
-        .map(|run_id| InspectRunOutcome::Failed {
-            run_id,
-            error: error.clone_without_source(),
-        })
-        .collect()
-}
-
 /// Inspects each Run ID in `run_ids`, blocking the calling thread (blocking
 /// twin of [`crate::inspect_runs`]).
 #[expect(
@@ -219,38 +162,21 @@ pub fn inspect_runs(
     })();
     let listed = match listed {
         Ok(listed) => listed,
-        Err(error) => return blocking_inspect_list_failure(run_ids, cancel, &error),
+        Err(error) => return inspect_list_failure(run_ids, cancel, &error),
     };
 
-    let mut rows_by_id: HashMap<RunId, RunIndexRow> = listed
-        .runs
-        .into_iter()
-        .map(|row| (row.run_id.clone(), row))
-        .collect();
-
+    let mut rows_by_id = index_rows_by_id(listed);
     let mut outcomes = Vec::with_capacity(run_ids.len());
     for run_id in run_ids {
-        if is_cancelled(cancel) {
-            outcomes.push(InspectRunOutcome::Cancelled {
-                run_id: run_id.clone(),
-            });
-            continue;
-        }
-        let Some(row) = rows_by_id.remove(run_id) else {
-            outcomes.push(InspectRunOutcome::NotFound {
-                run_id: run_id.clone(),
-            });
+        let Some(row) = inspect_step_before_report(
+            run_id,
+            cancel,
+            &mut rows_by_id,
+            options.include_report,
+            &mut outcomes,
+        ) else {
             continue;
         };
-        if !options.include_report || row.lifecycle == Lifecycle::Running {
-            outcomes.push(InspectRunOutcome::Inspected {
-                run_id: run_id.clone(),
-                row,
-                report: None,
-                report_error: None,
-            });
-            continue;
-        }
         let view = match connection.open_run(run_id) {
             Ok(view) => view,
             Err(error) => {
@@ -261,33 +187,13 @@ pub fn inspect_runs(
                 continue;
             }
         };
-        match view.report().send() {
-            Ok(report) => outcomes.push(InspectRunOutcome::Inspected {
-                run_id: run_id.clone(),
-                row,
-                report: Some(report),
-                report_error: None,
-            }),
-            Err(report_error) => {
-                if is_cancelled(cancel) {
-                    outcomes.push(InspectRunOutcome::Cancelled {
-                        run_id: run_id.clone(),
-                    });
-                } else if is_authorization_refusal(&report_error) {
-                    outcomes.push(InspectRunOutcome::Denied {
-                        run_id: run_id.clone(),
-                        error: report_error,
-                    });
-                } else {
-                    outcomes.push(InspectRunOutcome::Inspected {
-                        run_id: run_id.clone(),
-                        row,
-                        report: None,
-                        report_error: Some(report_error),
-                    });
-                }
-            }
-        }
+        let report_result = view.report().send();
+        outcomes.push(classify_inspect_report(
+            run_id.clone(),
+            row,
+            cancel,
+            report_result,
+        ));
         view.close();
     }
     outcomes
@@ -351,32 +257,7 @@ pub fn stop_runs<T: Into<StopRunTarget>>(
             async_view.close();
             result
         });
-        match outcome {
-            Ok(report) => outcomes.push(StopRunOutcome::Stopped {
-                run_id: target.run_id,
-                report,
-            }),
-            Err(error) => {
-                if is_stop_uncertain(&error) {
-                    outcomes.push(StopRunOutcome::Uncertain {
-                        run_id: target.run_id,
-                        error,
-                    });
-                } else if is_stop_refusal(&error) {
-                    let continuity_failed = error.code() == ErrorCode::RUN_CONFLICT;
-                    outcomes.push(StopRunOutcome::Refused {
-                        run_id: target.run_id,
-                        error,
-                        continuity_failed,
-                    });
-                } else {
-                    outcomes.push(StopRunOutcome::Failed {
-                        run_id: target.run_id,
-                        error,
-                    });
-                }
-            }
-        }
+        outcomes.push(classify_stop_outcome(target.run_id, outcome));
     }
     outcomes
 }

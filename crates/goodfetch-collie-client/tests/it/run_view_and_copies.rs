@@ -387,10 +387,10 @@ fn run_view_and_copies_on_a_daemon() {
     );
 }
 
+/// Covers: `error:token_not_authorized`
 #[test]
 fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() {
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use goodfetch_collie_client::transport::{Dial, ExposedDaemon, Link};
@@ -399,36 +399,29 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
         StopRunsOptions,
     };
     use goodfetch_protocol::run::{Completeness, Presence, RunInstance, RunUsage, Verdict};
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
     use tokio::sync::mpsc;
+    use tokio_util::task::TaskTracker;
 
     use crate::connection::{hello, reply, said};
 
-    #[derive(Clone)]
-    struct TestDialer {
-        links: Arc<Mutex<Vec<Link>>>,
-    }
+    struct TestDialer(mpsc::UnboundedSender<DuplexStream>);
 
     impl Dial for TestDialer {
         fn dial(
             &self,
         ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Link>> + Send + '_>> {
-            let links = Arc::clone(&self.links);
+            let (client, peer) = tokio::io::duplex(32_768);
+            let sent = self.0.send(peer).map_err(std::io::Error::other);
             Box::pin(async move {
-                let mut guard = links.lock().unwrap();
-                if guard.is_empty() {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        "no more test links",
-                    ))
-                } else {
-                    Ok(guard.remove(0))
-                }
+                sent?;
+                let (reader, writer) = tokio::io::split(client);
+                Ok(Link::new(reader, writer))
             })
         }
     }
 
-    fn json_reply(id: i64, result: Value) -> Vec<u8> {
+    fn json_reply(id: i64, result: &Value) -> Vec<u8> {
         let mut bytes =
             serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
         bytes.push(b'\n');
@@ -455,23 +448,15 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
     }
 
     goodfetch_test_support::runtime().block_on(async {
-        let (c1, p1) = tokio::io::duplex(32_768);
-        let (c2, p2) = tokio::io::duplex(32_768);
-        let (c1_r, c1_w) = tokio::io::split(c1);
-        let (c2_r, c2_w) = tokio::io::split(c2);
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<DuplexStream>();
+        let dialer = TestDialer(dial_tx);
 
-        let dialer = TestDialer {
-            links: Arc::new(Mutex::new(vec![
-                Link::new(c1_r, c1_w),
-                Link::new(c2_r, c2_w),
-            ])),
-        };
-
-        let seen_methods: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_for_peer = Arc::clone(&seen_methods);
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(String, Value)>();
         let (stop_in_flight_tx, mut stop_in_flight_rx) = mpsc::channel::<()>(4);
+        let tasks = TaskTracker::new();
 
-        let peer = tokio::spawn(async move {
+        let peer = tasks.spawn(async move {
+            let p1 = dial_rx.recv().await.expect("first link dialed");
             let (p1_r, mut p1_w) = tokio::io::split(p1);
             let mut lines1 = BufReader::new(p1_r).lines();
 
@@ -488,15 +473,12 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 };
                 let method = req["method"].as_str().unwrap().to_owned();
                 let params = req["params"].clone();
-                seen_for_peer
-                    .lock()
-                    .unwrap()
-                    .push((method.clone(), params.clone()));
+                let _ = seen_tx.send((method.clone(), params.clone()));
 
                 let response: Vec<u8> = match method.as_str() {
                     "run.list" => json_reply(
                         id,
-                        json!({
+                        &json!({
                             "runs": [
                                 {
                                     "run_id": "run-active",
@@ -566,7 +548,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                         } else {
                             json_reply(
                                 id,
-                                json!({
+                                &json!({
                                     "run_id": run_id,
                                     "lifecycle": "finished",
                                     "verdict": "verified",
@@ -603,7 +585,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                         } else {
                             json_reply(
                                 id,
-                                json!({
+                                &json!({
                                     "run_id": run_id,
                                     "lifecycle": "stopped",
                                     "verdict": "needs_review",
@@ -615,12 +597,15 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                             )
                         }
                     }
-                    _ => json_reply(id, json!({})),
+                    _ => json_reply(id, &json!({})),
                 };
                 p1_w.write_all(&response).await.unwrap();
             }
 
             // Link 2: greet after reconnect and record anything sent.
+            let Some(p2) = dial_rx.recv().await else {
+                return;
+            };
             let (p2_r, mut p2_w) = tokio::io::split(p2);
             let mut lines2 = BufReader::new(p2_r).lines();
             if let Ok(Some(hello2)) = lines2.next_line().await {
@@ -632,8 +617,8 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 if let Some(id) = req.get("id").and_then(Value::as_i64) {
                     let method = req["method"].as_str().unwrap().to_owned();
                     let params = req["params"].clone();
-                    seen_for_peer.lock().unwrap().push((method.clone(), params));
-                    let resp = json_reply(id, json!({}));
+                    let _ = seen_tx.send((method, params));
+                    let resp = json_reply(id, &json!({}));
                     let _ = p2_w.write_all(&resp).await;
                 }
             }
@@ -669,7 +654,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 .await
                 .is_empty()
         );
-        assert!(seen_methods.lock().unwrap().is_empty());
+        assert!(seen_rx.try_recv().is_err());
 
         // 2. Mixed inspect_runs with include_report=true.
         let r_active = RunId::parse("run-active").unwrap();
@@ -742,7 +727,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
         // 4. Midway cancellation distinguishes Stopped vs Uncertain (in-flight) vs Unsent.
         let cancel = SelectionCancel::new();
         let cancel_trigger = cancel.clone();
-        let canceller = tokio::spawn(async move {
+        let canceller = tasks.spawn(async move {
             let _ = stop_in_flight_rx.recv().await;
             cancel_trigger.cancel();
         });
@@ -787,7 +772,10 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
         tokio::time::advance(Duration::from_millis(500)).await;
         tokio::task::yield_now().await;
         {
-            let methods = seen_methods.lock().unwrap();
+            let mut methods = Vec::new();
+            while let Ok(entry) = seen_rx.try_recv() {
+                methods.push(entry);
+            }
             let drop_sends = methods
                 .iter()
                 .filter(|(m, p)| m == "run.stop" && p["run_id"] == "run-drop-reply")
@@ -800,12 +788,14 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
             assert_eq!(unsent_sends, 0, "unsent target must not be sent");
             let start_sends = methods
                 .iter()
-                .filter(|(m, _)| m.ends_with(".start"))
+                .filter(|(m, _)| m.rsplit('.').next() == Some("start"))
                 .count();
             assert_eq!(start_sends, 0, "inspect/stop must issue zero starts");
         }
 
         connection.close().await.unwrap();
         peer.abort();
+        tasks.close();
+        tasks.wait().await;
     });
 }

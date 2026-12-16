@@ -201,6 +201,7 @@ fn no_recovery_code_or_token_value_reaches_the_disk(#[case] closed: bool) {
 
 /// Scoped Named tokens enforce read-only vs full scope and immediate in-memory
 /// revocation (`E1.store_reads = 0`, #4833 AC1).
+/// Covers: `error:token_not_authorized`
 #[test]
 fn scoped_named_tokens_enforce_read_only_and_immediate_in_memory_revocation() {
     use goodfetch_protocol::accounts::TokenRefusalReason;

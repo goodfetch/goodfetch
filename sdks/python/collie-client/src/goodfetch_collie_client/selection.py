@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypeVar
 
 import anyio
 
@@ -597,7 +597,15 @@ def classify_start_error(
     return ("uncertain", None)
 
 
-_TSpec = TypeVar("_TSpec")
+class _SelectionSpec(Protocol):
+    def with_effect_approvals(self, approvals: frozenset[str]) -> Self: ...
+
+    def with_credentials(self, credentials: dict[str, str]) -> Self: ...
+
+    def with_session_name(self, session_name: str | None) -> Self: ...
+
+
+_TSpec = TypeVar("_TSpec", bound=_SelectionSpec)
 _TRun = TypeVar("_TRun")
 
 
@@ -741,6 +749,18 @@ class SelectedRunSpec:
             if effect_approvals is None
             else frozenset(effect_approvals),
         )
+
+    def with_effect_approvals(self, approvals: frozenset[str]) -> SelectedRunSpec:
+        """Returns a copy with replaced Effect approvals."""
+        return replace(self, effect_approvals=approvals)
+
+    def with_credentials(self, credentials: dict[str, str]) -> SelectedRunSpec:
+        """Returns a copy with replaced isolated credentials."""
+        return replace(self, credentials=credentials)
+
+    def with_session_name(self, session_name: str | None) -> SelectedRunSpec:
+        """Returns a copy with replaced isolated Session name."""
+        return replace(self, session_name=session_name)
 
 
 def _isolate_run_spec(spec: SelectedRunSpec) -> SelectedRunSpec:
@@ -907,19 +927,19 @@ class BaseSelection(Generic[_TSpec]):
     def set_effect_approvals(self, position: int, approvals: Iterable[str]) -> None:
         """Replaces isolated Effect approvals for `position` and bumps revision."""
         entry = self._require_entry("selection.set_effect_approvals", position)
-        entry.spec = replace(entry.spec, effect_approvals=frozenset(approvals))  # type: ignore[type-var]
+        entry.spec = entry.spec.with_effect_approvals(frozenset(approvals))
         self._revision += 1
 
     def set_credentials(self, position: int, credentials: Mapping[str, str]) -> None:
         """Replaces the isolated credentials map for `position` and bumps `revision`."""
         entry = self._require_entry("selection.set_credentials", position)
-        entry.spec = replace(entry.spec, credentials=dict(credentials))  # type: ignore[type-var]
+        entry.spec = entry.spec.with_credentials(dict(credentials))
         self._revision += 1
 
     def set_session_name(self, position: int, session_name: str | None) -> None:
         """Replaces the isolated Session name for `position` and bumps `revision`."""
         entry = self._require_entry("selection.set_session_name", position)
-        entry.spec = replace(entry.spec, session_name=session_name)  # type: ignore[type-var]
+        entry.spec = entry.spec.with_session_name(session_name)
         self._revision += 1
 
     def review(self) -> SelectionReviewSnapshot[_TSpec]:

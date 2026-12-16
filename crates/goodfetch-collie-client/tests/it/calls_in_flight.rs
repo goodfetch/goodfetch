@@ -2052,8 +2052,6 @@ fn listener_queue_default_and_overflow_under_capped_connection() {
 /// `detached` eligibility on `recipe.start` (#4832 AC1, AC3, AC4).
 #[test]
 fn selected_runs_review_isolation_revocation_and_detached() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use goodfetch_collie_client::{
         DispatchDecision, RunSelection, SelectedRunSpec, StartRunOutcome, StartSelectionOptions,
         UnsentReason,
@@ -2126,8 +2124,7 @@ fn selected_runs_review_isolation_revocation_and_detached() {
 
             // Re-review; revoke p1's Effect approval right when p1 becomes eligible.
             let review = selection.review();
-            let checks = Arc::new(AtomicUsize::new(0));
-            let checks_cb = Arc::clone(&checks);
+            let (checks_tx, mut checks_rx) = mpsc::unbounded_channel::<usize>();
             let outcomes = connection
                 .start_selection(
                     &selection,
@@ -2135,9 +2132,8 @@ fn selected_runs_review_isolation_revocation_and_detached() {
                     StartSelectionOptions::new()
                         .max_concurrency(1)
                         .authorize(move |planned| {
-                            let n = checks_cb.fetch_add(1, Ordering::AcqRel);
-                            if n == 0 {
-                                assert_eq!(planned.position, p0);
+                            let _ = checks_tx.send(planned.position);
+                            if planned.position == p0 {
                                 assert_eq!(planned.spec.session_name.as_deref(), Some("session-a"));
                                 assert_eq!(
                                     planned
@@ -2165,6 +2161,9 @@ fn selected_runs_review_isolation_revocation_and_detached() {
                 )
                 .await
                 .unwrap();
+            assert_eq!(checks_rx.try_recv().ok(), Some(p0));
+            assert_eq!(checks_rx.try_recv().ok(), Some(p1));
+            assert!(checks_rx.try_recv().is_err());
             assert_eq!(outcomes.len(), 2);
             match &outcomes[0] {
                 StartRunOutcome::Started {
@@ -2342,7 +2341,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
             let overload_review = overload_sel.review();
             let overload_cancel = SelectionCancel::new();
 
-            let (_, (expired, cancelled, overloaded)) = tokio::join!(
+            let ((), (expired, cancelled, overloaded)) = tokio::join!(
                 async {
                     let _ = hold_fut.await;
                 },

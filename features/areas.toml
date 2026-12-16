@@ -371,3 +371,8 @@ prefix = "connection_lost"
 number = 12
 kind = "error"
 prefix = "policy_conflict"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "token_not_authorized"

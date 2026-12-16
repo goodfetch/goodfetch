@@ -1460,6 +1460,52 @@ mod kennel_settings {
     }
 }
 
+fn axes_row(
+    lifecycle: &str,
+    verdict: &str,
+    completeness: &str,
+    presence: &str,
+    tags: &[&str],
+) -> RunIndexRow {
+    serde_json::from_value(json!({
+        "run_id": "crawl-a",
+        "location": "runs/crawl-a",
+        "kind": "crawl",
+        "needs": "foxhound",
+        "tags": tags,
+        "lifecycle": lifecycle,
+        "verdict": verdict,
+        "completeness": completeness,
+        "started_at": "2026-11-03T09:00:00Z",
+        "ended_at": "2026-11-03T09:30:00Z",
+        "presence": presence,
+        "progress_message": null,
+        "replayed": false,
+    }))
+    .unwrap()
+}
+
+fn axes_fields(lifecycle: &str, verdict: &str, completeness: &str, presence: &str) -> Vec<Field> {
+    vec![
+        Field {
+            label: "Lifecycle".to_owned(),
+            value: lifecycle.to_owned(),
+        },
+        Field {
+            label: "Verdict".to_owned(),
+            value: verdict.to_owned(),
+        },
+        Field {
+            label: "Completeness".to_owned(),
+            value: completeness.to_owned(),
+        },
+        Field {
+            label: "Presence".to_owned(),
+            value: presence.to_owned(),
+        },
+    ]
+}
+
 #[test]
 fn resync_under_active_filter_consults_unfiltered_run_index_and_preserves_missing_erased_and_axes()
 {
@@ -1498,22 +1544,13 @@ fn resync_under_active_filter_consults_unfiltered_run_index_and_preserves_missin
     assert_eq!(pending.progress, Some(Vec::new()));
 
     // Unfiltered lookup returns a `missing` row with separate Lifecycle, Verdict, Completeness.
-    let missing_row: RunIndexRow = serde_json::from_value(json!({
-        "run_id": "crawl-a",
-        "location": "runs/crawl-a",
-        "kind": "crawl",
-        "needs": "foxhound",
-        "tags": ["goodfetch.recipe:shop"],
-        "lifecycle": "stopped",
-        "verdict": "rejected",
-        "completeness": "incomplete",
-        "started_at": "2026-11-03T09:00:00Z",
-        "ended_at": "2026-11-03T09:30:00Z",
-        "presence": "missing",
-        "progress_message": null,
-        "replayed": false,
-    }))
-    .unwrap();
+    let missing_row = axes_row(
+        "stopped",
+        "rejected",
+        "incomplete",
+        "missing",
+        &["goodfetch.recipe:shop"],
+    );
     details.apply(Input::ChosenRow {
         generation: after_resync_lookup.generation,
         run_id: run_id("crawl-a"),
@@ -1522,45 +1559,13 @@ fn resync_under_active_filter_consults_unfiltered_run_index_and_preserves_missin
     let missing_panel = details.view().chosen.expect("chosen panel for missing row");
     assert_eq!(
         missing_panel.progress,
-        Some(vec![
-            Field {
-                label: "Lifecycle".to_owned(),
-                value: "Stopped".to_owned(),
-            },
-            Field {
-                label: "Verdict".to_owned(),
-                value: "rejected".to_owned(),
-            },
-            Field {
-                label: "Completeness".to_owned(),
-                value: "incomplete".to_owned(),
-            },
-            Field {
-                label: "Presence".to_owned(),
-                value: "missing".to_owned(),
-            },
-        ])
+        Some(axes_fields("Stopped", "rejected", "incomplete", "missing"))
     );
 
     // Another resync returns an `erased` row; preserve it with separate axes too.
     details.apply(resync(&["crawl-b"]));
     let erased_lookup = details.wanted().chosen_lookup.expect("erased lookup");
-    let erased_row: RunIndexRow = serde_json::from_value(json!({
-        "run_id": "crawl-a",
-        "location": "runs/crawl-a",
-        "kind": "crawl",
-        "needs": "foxhound",
-        "tags": [],
-        "lifecycle": "finished",
-        "verdict": "verified",
-        "completeness": "unverified",
-        "started_at": "2026-11-03T09:00:00Z",
-        "ended_at": "2026-11-03T09:35:00Z",
-        "presence": "erased",
-        "progress_message": null,
-        "replayed": false,
-    }))
-    .unwrap();
+    let erased_row = axes_row("finished", "verified", "unverified", "erased", &[]);
     details.apply(Input::ChosenRow {
         generation: erased_lookup.generation,
         run_id: run_id("crawl-a"),
@@ -1569,23 +1574,6 @@ fn resync_under_active_filter_consults_unfiltered_run_index_and_preserves_missin
     let erased_panel = details.view().chosen.expect("chosen panel for erased row");
     assert_eq!(
         erased_panel.progress,
-        Some(vec![
-            Field {
-                label: "Lifecycle".to_owned(),
-                value: "Finished".to_owned(),
-            },
-            Field {
-                label: "Verdict".to_owned(),
-                value: "verified".to_owned(),
-            },
-            Field {
-                label: "Completeness".to_owned(),
-                value: "unverified".to_owned(),
-            },
-            Field {
-                label: "Presence".to_owned(),
-                value: "erased".to_owned(),
-            },
-        ])
+        Some(axes_fields("Finished", "verified", "unverified", "erased"))
     );
 }

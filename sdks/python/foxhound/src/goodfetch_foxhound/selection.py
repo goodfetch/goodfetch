@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from goodfetch_collie_client.handle import NotGiven, not_given
@@ -21,6 +21,7 @@ from goodfetch_collie_client.selection import (
     invalid_selection_params,
 )
 
+from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
 from goodfetch_foxhound.generated.models import CrawlDeclaration, CrawlExtraction
 
 if TYPE_CHECKING:
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import Recording
     from goodfetch_collie_client.limits import Limits
 
-    from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
     from goodfetch_foxhound.foxhound import AsyncFoxhound, Foxhound
     from goodfetch_foxhound.generated.models import (
@@ -109,6 +109,18 @@ class SelectedCrawlSpec:
             if effect_approvals is None
             else frozenset(effect_approvals),
         )
+
+    def with_effect_approvals(self, approvals: frozenset[str]) -> SelectedCrawlSpec:
+        """Returns a copy with replaced Effect approvals."""
+        return replace(self, effect_approvals=approvals)
+
+    def with_credentials(self, credentials: dict[str, str]) -> SelectedCrawlSpec:
+        """Returns a copy with replaced isolated credentials."""
+        return replace(self, credentials=credentials)
+
+    def with_session_name(self, session_name: str | None) -> SelectedCrawlSpec:
+        """Returns a copy with replaced isolated Session name."""
+        return replace(self, session_name=session_name)
 
 
 def _isolate_crawl_spec(spec: SelectedCrawlSpec) -> SelectedCrawlSpec:
@@ -189,8 +201,15 @@ class AsyncCrawlSelection(BaseSelection[SelectedCrawlSpec]):
                     dispatch_timeout=opts.dispatch_timeout,
                     on_dispatch=on_dispatch,
                 )
+            if not isinstance(spec.crawl, AsyncCrawl):
+                raise invalid_selection_params(
+                    "selection.start",
+                    "`AsyncCrawlSelection.start` requires an `AsyncCrawl`"
+                    " or code-free crawl",
+                    "Pass an `AsyncCrawl` or use `CrawlSelection` for a sync `Crawl`.",
+                )
             return await foxhound.start_crawl(
-                spec.crawl,  # type: ignore[arg-type]
+                spec.crawl,
                 seeds=spec.seeds,
                 run_id=entry.run_id,
                 checkpoint=spec.checkpoint,
@@ -261,8 +280,15 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
                     dispatch_timeout=opts.dispatch_timeout,
                     on_dispatch=on_dispatch,
                 )
+            if not isinstance(spec.crawl, Crawl):
+                raise invalid_selection_params(
+                    "selection.start",
+                    "`CrawlSelection.start` requires a sync `Crawl` or code-free crawl",
+                    "Pass a sync `Crawl` or use `AsyncCrawlSelection`"
+                    " for an `AsyncCrawl`.",
+                )
             return foxhound.start_crawl(
-                spec.crawl,  # type: ignore[arg-type]
+                spec.crawl,
                 seeds=spec.seeds,
                 run_id=entry.run_id,
                 checkpoint=spec.checkpoint,

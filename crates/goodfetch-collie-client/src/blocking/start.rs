@@ -12,6 +12,44 @@ use crate::connection::Core;
 use crate::error::Error;
 use crate::run::DispatchFlag;
 
+macro_rules! impl_blocking_start_tail {
+    ($group_doc:literal, $send_err_doc:literal) => {
+        #[doc = $group_doc]
+        pub fn group_member(self, member: impl Into<String>) -> Self {
+            Self(self.0.group_member(member), self.1)
+        }
+
+        /// Suppresses automatic transport replay on reconnect (ADR 0081).
+        #[doc(hidden)]
+        pub fn no_resend(self) -> Self {
+            Self(self.0.no_resend(), self.1)
+        }
+
+        /// Bounds the client wait for this start RPC call (#4870).
+        #[doc(hidden)]
+        pub fn dispatch_timeout(self, timeout: Duration) -> Self {
+            Self(self.0.dispatch_timeout(timeout), self.1)
+        }
+
+        /// Sets `flag` once the start request has been written to the connection.
+        #[doc(hidden)]
+        pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
+            Self(self.0.on_dispatch(flag), self.1)
+        }
+
+        /// Starts the Run and blocks the calling thread until it is started.
+        ///
+        /// # Errors
+        ///
+        #[doc = $send_err_doc]
+        pub fn send(self) -> Result<Run, Error> {
+            let Self(start, connection) = self;
+            let inner = connection.wait(start.into_future())?;
+            Ok(Run { inner })
+        }
+    };
+}
+
 /// The start of a Run (`run.start`). Nothing is sent until
 /// [`Start::send`].
 #[must_use = "a start is sent only by send()"]
@@ -109,41 +147,10 @@ impl Start {
         Self(self.0.accept_plugin_change(name), self.1)
     }
 
-    /// Pins the Run to the named Group member in a Daemon group, as
-    /// [`crate::Start::group_member`] does.
-    pub fn group_member(self, member: impl Into<String>) -> Self {
-        Self(self.0.group_member(member), self.1)
-    }
-
-    /// Suppresses automatic transport replay on reconnect (ADR 0081).
-    #[doc(hidden)]
-    pub fn no_resend(self) -> Self {
-        Self(self.0.no_resend(), self.1)
-    }
-
-    /// Bounds the client wait for this start RPC call (#4870).
-    #[doc(hidden)]
-    pub fn dispatch_timeout(self, timeout: Duration) -> Self {
-        Self(self.0.dispatch_timeout(timeout), self.1)
-    }
-
-    /// Sets `flag` once the start request has been written to the connection.
-    #[doc(hidden)]
-    pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
-        Self(self.0.on_dispatch(flag), self.1)
-    }
-
-    /// Starts the Run and blocks the calling thread until it is started.
-    ///
-    /// # Errors
-    ///
-    /// What `run.start` fails with, and `setting_invalid` for a zero
-    /// `timeout`, before anything is sent.
-    pub fn send(self) -> Result<Run, Error> {
-        let Self(start, connection) = self;
-        let inner = connection.wait(start.into_future())?;
-        Ok(Run { inner })
-    }
+    impl_blocking_start_tail!(
+        "Pins the Run to the named Group member in a Daemon group, as [`crate::Start::group_member`] does.",
+        "What `run.start` fails with, and `setting_invalid` for a zero `timeout`, before anything is sent."
+    );
 }
 
 /// The start of a Run with no handler in the program, a Recipe's run or a
@@ -200,39 +207,8 @@ impl HandlerlessStart {
         Self(self.0.detached(), self.1)
     }
 
-    /// Pins the Run to the named Group member in a Daemon group, as
-    /// [`crate::HandlerlessStart::group_member`] does.
-    pub fn group_member(self, member: impl Into<String>) -> Self {
-        Self(self.0.group_member(member), self.1)
-    }
-
-    /// Suppresses automatic transport replay on reconnect (ADR 0081).
-    #[doc(hidden)]
-    pub fn no_resend(self) -> Self {
-        Self(self.0.no_resend(), self.1)
-    }
-
-    /// Bounds the client wait for this start RPC call (#4870).
-    #[doc(hidden)]
-    pub fn dispatch_timeout(self, timeout: Duration) -> Self {
-        Self(self.0.dispatch_timeout(timeout), self.1)
-    }
-
-    /// Sets `flag` once the start request has been written to the connection.
-    #[doc(hidden)]
-    pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
-        Self(self.0.on_dispatch(flag), self.1)
-    }
-
-    /// Starts the Run and blocks the calling thread until it is started.
-    ///
-    /// # Errors
-    ///
-    /// What its opener fails with, and `setting_invalid` for a zero
-    /// `timeout`, before anything is sent.
-    pub fn send(self) -> Result<Run, Error> {
-        let Self(start, connection) = self;
-        let inner = connection.wait(start.into_future())?;
-        Ok(Run { inner })
-    }
+    impl_blocking_start_tail!(
+        "Pins the Run to the named Group member in a Daemon group, as [`crate::HandlerlessStart::group_member`] does.",
+        "What its opener fails with, and `setting_invalid` for a zero `timeout`, before anything is sent."
+    );
 }

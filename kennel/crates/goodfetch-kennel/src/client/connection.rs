@@ -439,48 +439,7 @@ impl Connection {
         reads: &mut Reads,
         wanted: &Wanted,
     ) -> io::Result<()> {
-        if wanted.live_runs != reads.live_runs {
-            reads.live_runs = wanted.live_runs;
-            let params = RunListParams {
-                lifecycle: Some(Lifecycle::Running),
-                ..RunListParams::default()
-            };
-            self.ask(reads, RUN_LIST.name, &params, Pending::LiveRuns)
-                .await?;
-        }
-        if wanted.reconcile_runs != reads.reconcile_runs {
-            reads.reconcile_runs.clone_from(&wanted.reconcile_runs);
-            if !wanted.reconcile_runs.is_empty() {
-                let params = RunListParams {
-                    run_ids: wanted.reconcile_runs.iter().cloned().collect(),
-                    ..RunListParams::default()
-                };
-                self.ask(reads, RUN_LIST.name, &params, Pending::ReconcileRuns)
-                    .await?;
-            }
-        }
-        if wanted.listing != reads.listing {
-            reads.listing.clone_from(&wanted.listing);
-            if let Some(listing) = &wanted.listing {
-                let pending = Pending::Listed(listing.generation);
-                self.ask(reads, RUN_LIST.name, &listing.params, pending)
-                    .await?;
-            }
-        }
-        if wanted.chosen_lookup != reads.chosen_lookup {
-            reads.chosen_lookup.clone_from(&wanted.chosen_lookup);
-            if let Some(lookup) = &wanted.chosen_lookup {
-                let params = RunListParams {
-                    run_ids: vec![lookup.run_id.clone()],
-                    ..RunListParams::default()
-                };
-                let pending = Pending::ChosenRow {
-                    generation: lookup.generation,
-                    run_id: lookup.run_id.clone(),
-                };
-                self.ask(reads, RUN_LIST.name, &params, pending).await?;
-            }
-        }
+        self.sync_run_lists(reads, wanted).await?;
         if wanted.usage != reads.usage {
             reads.usage.clone_from(&wanted.usage);
             if let Some(usage) = &wanted.usage {
@@ -542,6 +501,54 @@ impl Connection {
         for run in &wanted.progress {
             if !reads.followed.contains_key(run) {
                 self.read_progress(reads, run.clone(), None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the `run.list` reads (`live_runs`, `reconcile_runs`, `listing`,
+    /// `chosen_lookup`) in step with `wanted`.
+    async fn sync_run_lists(&mut self, reads: &mut Reads, wanted: &Wanted) -> io::Result<()> {
+        if wanted.live_runs != reads.live_runs {
+            reads.live_runs = wanted.live_runs;
+            let params = RunListParams {
+                lifecycle: Some(Lifecycle::Running),
+                ..RunListParams::default()
+            };
+            self.ask(reads, RUN_LIST.name, &params, Pending::LiveRuns)
+                .await?;
+        }
+        if wanted.reconcile_runs != reads.reconcile_runs {
+            reads.reconcile_runs.clone_from(&wanted.reconcile_runs);
+            if !wanted.reconcile_runs.is_empty() {
+                let params = RunListParams {
+                    run_ids: wanted.reconcile_runs.iter().cloned().collect(),
+                    ..RunListParams::default()
+                };
+                self.ask(reads, RUN_LIST.name, &params, Pending::ReconcileRuns)
+                    .await?;
+            }
+        }
+        if wanted.listing != reads.listing {
+            reads.listing.clone_from(&wanted.listing);
+            if let Some(listing) = &wanted.listing {
+                let pending = Pending::Listed(listing.generation);
+                self.ask(reads, RUN_LIST.name, &listing.params, pending)
+                    .await?;
+            }
+        }
+        if wanted.chosen_lookup != reads.chosen_lookup {
+            reads.chosen_lookup.clone_from(&wanted.chosen_lookup);
+            if let Some(lookup) = &wanted.chosen_lookup {
+                let params = RunListParams {
+                    run_ids: vec![lookup.run_id.clone()],
+                    ..RunListParams::default()
+                };
+                let pending = Pending::ChosenRow {
+                    generation: lookup.generation,
+                    run_id: lookup.run_id.clone(),
+                };
+                self.ask(reads, RUN_LIST.name, &params, pending).await?;
             }
         }
         Ok(())

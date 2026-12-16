@@ -95,6 +95,34 @@ impl Default for StartDispatch {
     }
 }
 
+macro_rules! impl_start_dispatch_methods {
+    () => {
+        /// Suppresses automatic transport replay on reconnect (ADR 0081).
+        #[doc(hidden)]
+        pub fn no_resend(mut self) -> Self {
+            self.dispatch.resend = false;
+            self
+        }
+
+        /// Bounds the client wait for this start RPC call (including queued wait
+        /// behind `max_calls_in_flight` or `hello`, #4870).
+        #[doc(hidden)]
+        pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
+            self.dispatch.timeout = Some(timeout);
+            self
+        }
+
+        /// Sets `flag` once the start request has been written to the connection.
+        #[doc(hidden)]
+        pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
+            self.dispatch.on_dispatch = Some(flag);
+            self
+        }
+    };
+}
+
+pub(crate) use impl_start_dispatch_methods;
+
 /// The start of a Run (`run.start`), which awaiting sends. Nothing is sent
 /// until it is awaited.
 #[must_use = "a start is sent only when it is awaited"]
@@ -249,27 +277,7 @@ impl Start {
         self
     }
 
-    /// Suppresses automatic transport replay on reconnect (ADR 0081).
-    #[doc(hidden)]
-    pub fn no_resend(mut self) -> Self {
-        self.dispatch.resend = false;
-        self
-    }
-
-    /// Bounds the client wait for this start RPC call (including queued wait
-    /// behind `max_calls_in_flight` or `hello`, #4870).
-    #[doc(hidden)]
-    pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.dispatch.timeout = Some(timeout);
-        self
-    }
-
-    /// Sets `flag` once the start request has been written to the connection.
-    #[doc(hidden)]
-    pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
-        self.dispatch.on_dispatch = Some(flag);
-        self
-    }
+    impl_start_dispatch_methods!();
 }
 
 impl IntoFuture for Start {

@@ -22,7 +22,7 @@ use crate::connection::{ClientConnection, Core};
 use crate::error::Error;
 use crate::generated::handles::Run;
 use crate::limits::Limits;
-use crate::run::{DispatchFlag, StartDispatch};
+use crate::run::{DispatchFlag, StartDispatch, impl_start_dispatch_methods};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
 
 /// What a handler-less start runs.
@@ -144,27 +144,7 @@ impl HandlerlessStart {
         self
     }
 
-    /// Suppresses automatic transport replay on reconnect (ADR 0081).
-    #[doc(hidden)]
-    pub fn no_resend(mut self) -> Self {
-        self.dispatch.resend = false;
-        self
-    }
-
-    /// Bounds the client wait for this start RPC call (including queued wait
-    /// behind `max_calls_in_flight` or `hello`, #4870).
-    #[doc(hidden)]
-    pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.dispatch.timeout = Some(timeout);
-        self
-    }
-
-    /// Sets `flag` once the start request has been written to the connection.
-    #[doc(hidden)]
-    pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
-        self.dispatch.on_dispatch = Some(flag);
-        self
-    }
+    impl_start_dispatch_methods!();
 }
 
 impl IntoFuture for HandlerlessStart {

@@ -488,28 +488,7 @@ impl Details {
     pub fn apply(&mut self, input: Input) {
         match input {
             Input::Connection(change) => self.connection(change),
-            Input::Events(events) => {
-                // A resync, and a Run that starts or ends, change the rows.
-                if events
-                    .iter()
-                    .any(|event| matches!(event, DaemonEvent::Resync(_) | DaemonEvent::RunAxes(_)))
-                {
-                    self.generation.bump();
-                }
-                let resynced = events
-                    .iter()
-                    .any(|event| matches!(event, DaemonEvent::Resync(_)));
-                if resynced {
-                    self.resynced = true;
-                    self.chosen_generation.bump();
-                } else if let Some(chosen) = &self.chosen
-                    && events
-                        .iter()
-                        .any(|event| matches!(event, DaemonEvent::RunAxes(axes) if &axes.run_id == chosen))
-                {
-                    self.chosen_generation.bump();
-                }
-            }
+            Input::Events(events) => self.apply_events(&events),
             Input::Listed { generation, rows } => {
                 if generation == self.generation {
                     let listed: BTreeSet<&RunId> = rows.iter().map(|row| &row.run_id).collect();
@@ -597,6 +576,29 @@ impl Details {
                 }
             }
             Input::Closed => self.open = false,
+        }
+    }
+
+    fn apply_events(&mut self, events: &[DaemonEvent]) {
+        // A resync, and a Run that starts or ends, change the rows.
+        if events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::Resync(_) | DaemonEvent::RunAxes(_)))
+        {
+            self.generation.bump();
+        }
+        let resynced = events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::Resync(_)));
+        if resynced {
+            self.resynced = true;
+            self.chosen_generation.bump();
+        } else if let Some(chosen) = &self.chosen
+            && events
+                .iter()
+                .any(|event| matches!(event, DaemonEvent::RunAxes(axes) if &axes.run_id == chosen))
+        {
+            self.chosen_generation.bump();
         }
     }
 

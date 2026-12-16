@@ -104,6 +104,22 @@ fn frame_replace_line_keeps_unwritten_byte_count_exact() {
     assert_eq!((queued.bytes(), writer.bytes()), (0, 0));
 }
 
+fn engine_info_outgoing(
+    index: u64,
+    reply: oneshot::Sender<Result<Value, crate::Error>>,
+) -> Outgoing {
+    Outgoing {
+        method: ENGINE_INFO.name.into(),
+        params: OutgoingParams::Owned(json!({"index": index})),
+        timeout: None,
+        reply,
+        notified: None,
+        on_sent: None,
+        streams_itself: false,
+        resend: true,
+    }
+}
+
 #[test]
 fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap() {
     goodfetch_test_support::runtime().block_on(async {
@@ -120,24 +136,10 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
 
         let (reply1, _replied1) = oneshot::channel();
         let id1 = commands
-            .submit(
-                Outgoing {
-                    method: ENGINE_INFO.name.into(),
-                    params: OutgoingParams::Owned(json!({"index": 1})),
-                    timeout: None,
-                    reply: reply1,
-                    notified: None,
-                    on_sent: None,
-                    streams_itself: false,
-                    resend: true,
-                },
-                None,
-                false,
-            )
+            .submit(engine_info_outgoing(1, reply1), None, false)
             .get()
             .unwrap();
-        let cmd1 = inbox.recv().await;
-        assert!(calls.command(cmd1));
+        assert!(calls.command(inbox.recv().await));
         let sent1 = lines.next().await.expect("first call written");
         let parsed1: Value = serde_json::from_slice(sent1.line()).unwrap();
         assert_eq!(parsed1["id"], id1);
@@ -160,29 +162,14 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
             None,
             true,
         );
-        let cmd2 = inbox.recv().await;
-        assert!(calls.command(cmd2));
+        assert!(calls.command(inbox.recv().await));
 
         let (reply3, _replied3) = oneshot::channel();
         let id3 = commands
-            .submit(
-                Outgoing {
-                    method: ENGINE_INFO.name.into(),
-                    params: OutgoingParams::Owned(json!({"index": 3})),
-                    timeout: None,
-                    reply: reply3,
-                    notified: None,
-                    on_sent: None,
-                    streams_itself: false,
-                    resend: true,
-                },
-                None,
-                false,
-            )
+            .submit(engine_info_outgoing(3, reply3), None, false)
             .get()
             .unwrap();
-        let cmd3 = inbox.recv().await;
-        assert!(calls.command(cmd3));
+        assert!(calls.command(inbox.recv().await));
 
         // Advance past call 2's 500 ms deadline WITHOUT polling `calls.next_expired()`.
         tokio::time::advance(Duration::from_millis(550)).await;

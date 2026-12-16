@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
@@ -26,9 +27,9 @@ use goodfetch_cdp::generated::{
 };
 use goodfetch_cdp::{Connection, Failure, SessionId as TargetSession, Subscription};
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::secrets;
 use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{BrowserRoots, CallError, EngineContext};
 use goodfetch_protocol::browser_cache::{
     BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
 };
@@ -101,18 +102,6 @@ pub(crate) struct ChromiumImportOutcome {
     pub(crate) warnings: Vec<ImportWarning>,
 }
 
-/// Returns the canonical browser family label for `browser`.
-pub(crate) const fn browser_family_label(browser: BrowserName) -> &'static str {
-    match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    }
-}
-
 /// Returns the running browser family label for the engine's default launched
 /// Chromium build based on `pins` and the current platform (`"chrome"` when
 /// launching pinned Chrome for Testing; `"chromium"` when launching
@@ -148,6 +137,7 @@ pub(crate) fn profile_browser_major(
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     _launcher: &Launcher,
     browser: BrowserName,
+    roots: &BrowserRoots,
 ) -> Option<u32> {
     use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
     use goodfetch_protocol::browser_cache::ArtifactKind;
@@ -155,7 +145,7 @@ pub(crate) fn profile_browser_major(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
     ) {
-        let exe = launch::resolve_installed_executable(browser).ok()?;
+        let exe = launch::resolve_installed_executable(browser, roots).ok()?;
         return read_executable_major_version(&exe);
     }
     match browser_source(
@@ -236,13 +226,13 @@ pub(crate) async fn read_chromium_browser(
     _launcher: &Launcher,
     owner: &TaskStarter,
     work: CountedWork,
-    host_zone: &str,
+    engine: &EngineContext,
 ) -> Result<ChromiumImportOutcome, CallError> {
     if !matches!(
         request.browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave | BrowserName::Chromium
     ) {
-        let name = browser_family_label(request.browser);
+        let name = request.browser.as_str();
         return Err(CallError::new(
             &CAPABILITY_UNAVAILABLE,
             format!(
@@ -257,7 +247,7 @@ pub(crate) async fn read_chromium_browser(
         ));
     }
 
-    let prepared = prepare_source(&request, owner).await?;
+    let prepared = prepare_source(&request, owner, engine.browser_roots()).await?;
     let reader_owner = owner.child();
 
     let command = build_reader_command(
@@ -291,13 +281,13 @@ pub(crate) async fn read_chromium_browser(
     reader_owner.stop().await;
 
     let (state, warnings) = read_result?;
-    let source_family = browser_family_label(request.browser);
+    let source_family = request.browser.as_str();
 
     Ok(ChromiumImportOutcome {
         state,
         source_family,
         locale: prepared.locale,
-        timezone_id: Some(host_zone.to_owned()),
+        timezone_id: Some(engine.host_zone().to_owned()),
         warnings,
     })
 }
@@ -311,6 +301,7 @@ struct PreparedSource {
 async fn prepare_source(
     request: &ChromiumImportRequest,
     owner: &TaskStarter,
+    roots: Arc<BrowserRoots>,
 ) -> Result<PreparedSource, CallError> {
     let browser = request.browser;
     let explicit_dir = request.path.clone();
@@ -322,12 +313,12 @@ async fn prepare_source(
         .blocking(move || {
             let data_dir = match explicit_dir {
                 Some(path) => path,
-                None => profile_directory::default_user_data_dir(browser).ok_or_else(|| {
+                None => profile_directory::default_user_data_dir(&roots, browser).ok_or_else(|| {
                     CallError::new(
                         &BROWSER_NOT_INSTALLED,
                         format!(
                             "Could not determine a default user data directory for `{}`.",
-                            browser_family_label(browser)
+                            browser.as_str()
                         ),
                         &BrowserNotInstalledDetails {
                             missing: MissingBrowser::Path {
@@ -339,15 +330,14 @@ async fn prepare_source(
                     )
                 })?,
             };
-            let _validated = profile_directory::inspect(
+            let validated = profile_directory::inspect(
+                &roots,
                 &data_dir,
                 browser,
                 chromium_profile.as_deref(),
                 None,
                 layer,
             )?;
-            let locale =
-                profile_directory::read_profile_locale(&data_dir, chromium_profile.as_deref());
 
             let executable = if let Some(path) = explicit_exe {
                 if !path.is_file() {
@@ -355,18 +345,13 @@ async fn prepare_source(
                 }
                 path
             } else {
-                let candidates = launch::candidate_executables(browser);
-                candidates
-                    .iter()
-                    .find(|path| path.is_file())
-                    .cloned()
-                    .ok_or_else(|| launch::missing_browser_error(browser, &candidates))?
+                launch::resolve_installed_executable(browser, &roots)?
             };
 
             Ok(PreparedSource {
                 data_dir,
                 executable,
-                locale,
+                locale: validated.locale,
             })
         })
         .await

@@ -949,7 +949,7 @@ async fn read_chromium_import_source(
         launcher,
         context.engine().tasks(),
         goodfetch_counted_work::CountedWork::default(),
-        context.engine().host_zone(),
+        context.engine(),
     )
     .await?;
     let mut warnings: Vec<String> = outcome.warnings.into_iter().map(|w| w.message).collect();

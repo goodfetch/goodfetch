@@ -28,7 +28,6 @@ use goodfetch_protocol::governor::PAGE_MEMORY_EXCEEDED;
 use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
 use goodfetch_protocol::page::{BrowserExit, PAGE_CRASHED, PageId, SessionId};
 use goodfetch_protocol::settings::SettingLimit;
-use serde_json::json;
 use tokio::sync::watch;
 
 use super::lifecycle::{
@@ -36,6 +35,7 @@ use super::lifecycle::{
     SessionState,
 };
 use crate::cdp::driver::ENDING_KNOWN_WITHIN;
+pub(super) use crate::errors::session_closed;
 use crate::errors::{
     browser_crashed, cancelled, events_lost, invalid_transition, page_closed, page_memory_exceeded,
     renderer_crashed,
@@ -724,15 +724,6 @@ fn kept_end(ended: &CallError) -> bool {
         PAGE_EVENTS_LOST.name,
     ]
     .contains(&ended.code())
-}
-
-/// `closed` for the Session `session`.
-pub(crate) fn session_closed(session: &SessionId) -> CallError {
-    CallError::new(
-        &CLOSED,
-        format!("the Session `{}` is closed, or its Run ended", session.0),
-        &json!({ "session_id": session }),
-    )
 }
 
 /// One Session's state. Clones share it.

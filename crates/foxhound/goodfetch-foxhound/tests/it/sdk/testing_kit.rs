@@ -67,6 +67,42 @@ fn test_options(env: &TestEnv) -> TestEngineOptions {
     TestEngineOptions::new().env(opts_env)
 }
 
+/// Covers: `operation:crawl.run_handler`, `operation:page.lend`
+#[test]
+fn run_handler_lends_its_saved_browser_page_for_the_attempt() {
+    let env = TestEnv::new();
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        crawl
+            .handle(&page, |ctx: CrawlContext<()>| async move {
+                let _loan = ctx.page()?.lend().await?;
+                Ok(())
+            })
+            .unwrap();
+        let result = engine
+            .run_handler(
+                &crawl,
+                &page,
+                HandlerInput::new("https://shop.test/catalog")
+                    .tier(FetchTier::Browser)
+                    .response(SavedResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        content_type: Some("text/html".to_owned()),
+                        body: Some(CATALOG_HTML.to_owned()),
+                        body_base64: None,
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.ended(), &AttemptEnd::Returned);
+        assert_eq!(result.usage().requests, 0);
+        engine.close().await.unwrap();
+    });
+}
+
 /// Covers: `story:11-1111`, `operation:crawl.run_handler`
 #[test]
 fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_staged_outputs() {
@@ -2217,6 +2253,7 @@ fn run_hook_before_navigation_browser_runs_before_page_goto() {
                         Some(Value::String("about:blank".to_owned())),
                         "before_navigation on browser tier must run before page.goto"
                     );
+                    let _loan = ctx.page().lend().await?;
                     Ok(())
                 },
             )

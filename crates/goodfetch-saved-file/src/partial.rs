@@ -1,23 +1,85 @@
-//! The hidden temporary file a save writes beside its path,
-//! `.<name>.<random>.partial`: created hidden, and shown again before it is
-//! renamed over the path. Its calls block: their callers run them under
-//! their owner's blocking policy.
+//! A file put at its path whole or not at all (ADRs 0002 and 0116): the
+//! hidden temporary file a save writes beside its path,
+//! `.<name>.<random>.partial`, the rename that puts a synced file in the
+//! place of another, and the folder sync that keeps its name through a
+//! power cut. Its calls block: their callers run them under their owner's
+//! blocking policy.
 #![expect(
     clippy::disallowed_methods,
     reason = "ADR 0140: a file opened on no counted row yet, under its caller's blocking policy; the Shared paths audit moves it onto its counted function"
 )]
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use tempfile::NamedTempFile;
+
+/// A file on its way to a path, in a hidden temporary file of its own beside
+/// it, so two saves of one path never write into each other's. Dropped
+/// before [`PartialSave::install`], it removes the temporary file, and the
+/// path holds what it held before.
+#[derive(Debug)]
+pub struct PartialSave {
+    file: NamedTempFile,
+    path: PathBuf,
+}
+
+impl PartialSave {
+    /// Starts the file `name` of `folder`, which must exist. On Unix it has
+    /// the mode the umask gives any new file.
+    ///
+    /// # Errors
+    ///
+    /// The OS's own, when the temporary file cannot be created.
+    pub fn create(folder: &Path, name: &OsStr) -> io::Result<Self> {
+        let mut prefix = OsString::from(".");
+        prefix.push(name);
+        prefix.push(".");
+        let file = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(".partial")
+            .make_in(folder, create_hidden)?;
+        Ok(Self {
+            file,
+            path: folder.join(name),
+        })
+    }
+
+    /// Writes `bytes` after those written before.
+    ///
+    /// # Errors
+    ///
+    /// The OS's own, such as when the storage is full.
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.as_file_mut().write_all(bytes)
+    }
+
+    /// Syncs the file, then renames it over the path. The rename survives a
+    /// power cut only once the folder is synced too ([`sync_folder`]). That
+    /// stays with the caller, since callers differ on whether a folder that
+    /// cannot be synced fails the save.
+    ///
+    /// # Errors
+    ///
+    /// What `failure` makes of the OS's error and of what the save was
+    /// doing, such as `sync the file`. The temporary file is removed and the
+    /// path holds what it held before.
+    pub fn install<E>(self, failure: impl Fn(io::Error, &'static str) -> E) -> Result<(), E> {
+        self.file
+            .as_file()
+            .sync_all()
+            .map_err(|error| failure(error, "sync the file"))?;
+        #[cfg(windows)]
+        unhide(self.file.path()).map_err(|error| failure(error, "show the file"))?;
+        persist(self.file, &self.path).map_err(|error| failure(error, "rename it over the path"))
+    }
+}
 
 /// Creates the temporary file at `path`, hidden on Windows, where a leading
-/// dot hides nothing.
-///
-/// # Errors
-///
-/// The OS's own, such as when a file is already at `path`.
-pub fn create_hidden(path: &Path) -> io::Result<File> {
+/// dot hides nothing. A file already at `path` is an error, not reused.
+fn create_hidden(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
     #[cfg(windows)]
@@ -29,37 +91,146 @@ pub fn create_hidden(path: &Path) -> io::Result<File> {
 }
 
 /// Clears the hidden attribute of the temporary file at `path` before it
-/// becomes the program's file, on Windows; elsewhere its name hides it.
+/// becomes the program's file. Elsewhere its name alone hides it.
+#[cfg(windows)]
+fn unhide(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    #[expect(
+        unsafe_code,
+        reason = "Windows offers the file attribute only through this call, and the standard library doesn't wrap it"
+    )]
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that lives across
+    // the call.
+    let set = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+            wide.as_ptr(),
+            windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Replaces `target` with `file` by keeping the temporary path and renaming it
+/// with [`std::fs::rename`], removing the temporary file if the rename fails.
+///
+/// Keeping the temporary path clears its Windows temporary attribute at its
+/// own path, and [`std::fs::rename`] replaces with POSIX semantics on Windows
+/// (`FILE_RENAME_FLAG_POSIX_SEMANTICS`), so another process holding `target`
+/// open does not block the rename where `NamedTempFile::persist`'s plain
+/// `MoveFileExW` is refused with `Access is denied` (#3515).
+///
+/// Callers sync `file` before calling this and sync `target`'s parent folder
+/// afterwards where durability requires it.
 ///
 /// # Errors
 ///
-/// The OS's own, on Windows only.
-pub fn unhide(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        #[expect(
-            unsafe_code,
-            reason = "Windows offers the file attribute only through this call, and the standard library doesn't wrap it"
-        )]
-        // SAFETY: `wide` is a NUL-terminated UTF-16 path that lives across
-        // the call.
-        let set = unsafe {
-            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
-                wide.as_ptr(),
-                windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-            )
-        };
-        if set == 0 {
-            return Err(io::Error::last_os_error());
-        }
+/// When the temporary path cannot be kept or renamed over `target`.
+pub fn persist(file: NamedTempFile, target: &Path) -> io::Result<()> {
+    let kept = file.into_temp_path().keep().map_err(|error| error.error)?;
+    if let Err(error) = std::fs::rename(&kept, target) {
+        // The rename's error is the one to report; remove the kept temporary
+        // file so a failed replace never leaves an orphan beside `target`.
+        let _ = std::fs::remove_file(&kept);
+        return Err(error);
     }
-    #[cfg(not(windows))]
-    let _ = path;
     Ok(())
+}
+
+/// Syncs the folder `folder`, where the OS allows it, so a file created or
+/// renamed into it survives a power cut.
+///
+/// # Errors
+///
+/// When `folder` cannot be opened or its synchronization fails with a real I/O
+/// or durability error. On Unix, filesystems or special files that report
+/// `EINVAL` (`ErrorKind::InvalidInput`) or `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`
+/// (`ErrorKind::Unsupported`) on directory `fsync(2)` are treated as
+/// unsupported no-ops; `File::open` failures and real durability failures
+/// (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `EACCES`, `EBADF`, …) always
+/// propagate.
+pub fn sync_folder(folder: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        ignore_unsupported_dir_sync(File::open(folder)?.sync_all())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        Ok(())
+    }
+}
+
+/// Filters `fsync(2)` results on a directory descriptor, accepting only the
+/// documented unsupported-filesystem error kinds (`EINVAL` and
+/// `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`) and propagating every real durability
+/// error.
+#[cfg(any(unix, test))]
+fn ignore_unsupported_dir_sync(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[test]
+    fn a_save_never_writes_into_another_unfinished_save_of_its_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let name = OsStr::new("report.csv");
+        let mut unfinished = PartialSave::create(folder.path(), name).unwrap();
+        unfinished.write(b"half").unwrap();
+
+        let mut finishing = PartialSave::create(folder.path(), name).unwrap();
+        finishing.write(b"whole").unwrap();
+        finishing.install(|error, _| error).unwrap();
+        unfinished.write(b" of it").unwrap();
+        drop(unfinished);
+
+        let left: Vec<OsString> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["report.csv"]);
+        assert_eq!(std::fs::read(folder.path().join(name)).unwrap(), b"whole");
+    }
+
+    #[rstest]
+    #[case::ok(Ok(()))]
+    #[case::einval(Err(io::Error::new(io::ErrorKind::InvalidInput, "EINVAL")))]
+    #[case::enotsup(Err(io::Error::new(io::ErrorKind::Unsupported, "ENOTSUP")))]
+    fn dir_sync_filter_accepts_ok_and_unsupported_kinds(#[case] input: io::Result<()>) {
+        ignore_unsupported_dir_sync(input).unwrap();
+    }
+
+    #[rstest]
+    #[case::permission_denied(io::ErrorKind::PermissionDenied)]
+    #[case::storage_full(io::ErrorKind::StorageFull)]
+    #[case::read_only_filesystem(io::ErrorKind::ReadOnlyFilesystem)]
+    #[case::other(io::ErrorKind::Other)]
+    fn dir_sync_filter_propagates_real_io_errors(#[case] kind: io::ErrorKind) {
+        let error = ignore_unsupported_dir_sync(Err(io::Error::new(kind, "real durability error")))
+            .expect_err("real durability error must propagate");
+        assert_eq!(error.kind(), kind);
+    }
 }

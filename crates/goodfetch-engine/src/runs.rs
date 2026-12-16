@@ -1497,7 +1497,7 @@ struct CommandEndSender(mpsc::Sender<Command>);
 impl end::EndSender for CommandEndSender {
     fn send_end<'a>(
         &'a self,
-        run_id: RunId,
+        origin: Arc<end::Origin>,
         ending: Ending,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         let end = match ending {
@@ -1506,7 +1506,7 @@ impl end::EndSender for CommandEndSender {
             Ending::Stopped(reason) => End::Stopped(reason),
         };
         Box::pin(async move {
-            let _ = self.0.send(Command::End(run_id, end)).await;
+            let _ = self.0.send(Command::End(origin, end)).await;
         })
     }
 }
@@ -1630,9 +1630,9 @@ enum Command {
         Option<RawMark>,
         oneshot::Sender<Result<Waiting, RunError>>,
     ),
-    End(RunId, End),
+    End(Arc<end::Origin>, End),
     /// One of the Run's own tasks or its run file's writer panicked (ADR 0148).
-    Panicked(RunId),
+    Panicked(Arc<end::Origin>),
     Uses(RunId, Product),
     Ended(RunId, Box<Ended>),
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
@@ -1849,11 +1849,10 @@ impl Command {
                 None => Reach::InOrder,
             },
             Self::Resume(request, ..) => Reach::Run(request.resume.run_id.clone()),
+            Self::End(origin, _) | Self::Panicked(origin) => Reach::Run(origin.run_id.clone()),
             Self::Finish(run_id, ..)
             | Self::ProgressMessage(run_id, ..)
             | Self::Abort(run_id, ..)
-            | Self::End(run_id, _)
-            | Self::Panicked(run_id)
             | Self::Uses(run_id, _)
             | Self::Live(run_id, _)
             | Self::Checkpoint(run_id, ..)
@@ -4135,6 +4134,34 @@ impl Runs {
         result
     }
 
+    /// Like [`Runs::update_ended`], but first checks `current` on a fresh
+    /// read-only connection under the writer lock. A false answer skips
+    /// both the new epoch and `work`, returning `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::update_ended`], including `Unavailable` if the check fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Runs::update_ended`].
+    pub async fn update_ended_if<T, F, P>(
+        &self,
+        run_id: RunId,
+        current: P,
+        work: F,
+    ) -> Result<Option<T>, RunError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&rusqlite::Connection) -> rusqlite::Result<bool> + Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.update_if(current, work).await;
+        self.invalidate_if_unavailable(&result);
+        result
+    }
+
     /// The same Runs, each Run started through them belonging to the
     /// Daemon's Connection `connection`.
     pub(crate) fn on_connection(&self, connection: ConnectionId) -> Self {
@@ -5243,9 +5270,12 @@ impl Registry {
                 let aborted = self.abort(&run_id, by, forwarded, raw).await;
                 self.reply(&run_id, aborted, answer);
             }
-            // An ended Run's report is read for no one.
-            Command::End(run_id, end) => _ = self.end_or_report(&run_id, end).await,
-            Command::Panicked(run_id) => self.panicked(&run_id).await,
+            Command::End(origin, end) => {
+                if self.live_origin(&origin).is_some() {
+                    let _ = self.end_or_report(&origin.run_id, end).await;
+                }
+            }
+            Command::Panicked(origin) => self.panicked(&origin).await,
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
             Command::StopAll(cause, answer) => {
@@ -5736,7 +5766,8 @@ impl Registry {
                     run.shared.send_window.settle(Some(by)).await;
                     if let Some(registry) = registry.upgrade() {
                         let end = End::Stopped(StopReason::Drain);
-                        let _ = registry.send(Command::End(run_id, end)).await;
+                        let origin = Arc::clone(&run.shared.end.origin);
+                        let _ = registry.send(Command::End(origin, end)).await;
                     }
                 });
                 reports.push(report);
@@ -5894,11 +5925,21 @@ impl Registry {
         }
     }
 
+    /// A driver or watcher can wake after discard and reuse. Check its
+    /// decision marker in the same registry step that acts on the Run.
+    fn live_origin(&self, origin: &Arc<end::Origin>) -> Option<&Live> {
+        self.live.get(&origin.run_id).filter(|live| {
+            live.run
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&run.shared.end.origin, origin))
+        })
+    }
+
     /// Watches `run`'s task owner and `live`'s run-file writer owner, telling
     /// the registry once either panics so the registry ends the Run from
     /// outside (ADR 0148). Exits once the Run ends or the registry stops.
     fn watch_panics(&self, live: &Live, run: &LiveRun) {
-        let run_id = live.id.clone();
+        let origin = Arc::clone(&run.shared.end.origin);
         let registry = self.runs.clone();
         let run_panicked = run.owner.panicked();
         let writer_panicked = live.writer.panicked();
@@ -5913,19 +5954,20 @@ impl Registry {
                 () = stopping.cancelled() => false,
             };
             if panicked && let Some(registry) = registry.upgrade() {
-                let _ = registry.send(Command::Panicked(run_id)).await;
+                let _ = registry.send(Command::Panicked(origin)).await;
             }
         });
     }
 
-    /// Ends the live Run `run_id` when one of its own tasks or its run file's
+    /// Ends the live Run when one of its own tasks or its run file's
     /// writer panicked (ADR 0148): `failed` with `engine_panicked` (`ended:
     /// run`) for a task of the Run, or left interrupted when its writer
     /// panicked. A Run whose end was already decided is left to that end.
-    async fn panicked(&mut self, run_id: &RunId) {
-        let Some(live) = self.live.get(run_id) else {
+    async fn panicked(&mut self, origin: &Arc<end::Origin>) {
+        let Some(live) = self.live_origin(origin) else {
             return;
         };
+        let run_id = &origin.run_id;
         if live.lifecycle != Lifecycle::Running {
             return;
         }
@@ -6273,6 +6315,7 @@ impl Registry {
             clean_up_published_at,
             fixed_settings: FixedSettings::of(start.settings.as_ref(), &self.setup.masks).kept(),
             setting_digests: ChangeableSettings::of(start.settings.as_ref()).kept(),
+            instance_id: [0; 16],
         }
     }
 
@@ -8465,103 +8508,90 @@ struct Taking {
     object_storage: Option<(Arc<Resolved>, RunSecrets)>,
 }
 
+/// An object upload keeps its staging guard through the last read. The
+/// governor, writer and driver all use the path owned by that guard.
+enum CheckpointDestination {
+    Local(PathBuf),
+    ObjectStore {
+        target: crate::checkpoint_storage::ObjectLocation,
+        driver: Box<crate::checkpoint_storage::Driver>,
+        staged: StagedCheckpointFile,
+    },
+}
+
+impl CheckpointDestination {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) => path,
+            Self::ObjectStore { staged, .. } => staged.path(),
+        }
+    }
+
+    async fn remove_staging(self, blocking: &crate::tasks::BlockingThreads) {
+        match self {
+            Self::Local(_) => {}
+            Self::ObjectStore { staged, .. } => staged.remove(blocking).await,
+        }
+    }
+}
+
 impl Taking {
-    /// Resolves whether the Checkpoint destination is local or object storage,
-    /// initializing the object-storage driver (and resolving Secret references)
-    /// before any bytes are written or sent.
-    async fn prepare_destination(
-        &self,
-    ) -> Result<
-        (
-            Option<(
-                crate::checkpoint_storage::ObjectLocation,
-                crate::checkpoint_storage::Driver,
-            )>,
-            PathBuf,
-            Option<StagedCheckpointFile>,
-        ),
-        RunError,
-    > {
-        let parsed = match self.destination.to_str() {
-            Some(raw) => crate::checkpoint_storage::Location::parse(raw).map_err(|error| {
-                RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: "invalid_input",
-                    os_code: None,
-                }
-            })?,
-            None => crate::checkpoint_storage::Location::Local(self.destination.clone()),
+    fn store_error(&self, error: &crate::checkpoint_storage::StoreError) -> RunError {
+        RunError::WriteFailed {
+            run_id: self.run_id.clone(),
+            message: error.to_string(),
+            folder: self.folder.clone(),
+            reason: error.write_reason(),
+            os_code: None,
+        }
+    }
+
+    /// Resolve credentials before announcing a Checkpoint or writing any bytes.
+    async fn prepare_destination(&self) -> Result<CheckpointDestination, RunError> {
+        use crate::checkpoint_storage::{Driver, Location};
+
+        let location = match self.destination.to_str() {
+            Some(raw) => Location::parse(raw).map_err(|error| self.store_error(&error.into()))?,
+            None => Location::Local(self.destination.clone()),
         };
-        match parsed {
-            crate::checkpoint_storage::Location::Local(path) => Ok((None, path, None)),
-            crate::checkpoint_storage::Location::Object(object) => {
-                let (settings, secrets) =
-                    self.object_storage
-                        .as_ref()
-                        .ok_or_else(|| {
-                            RunError::WriteFailed {
-                        run_id: self.run_id.clone(),
-                        message:
-                            "object-storage Checkpoints require a live Run's settings and Secrets"
-                                .to_owned(),
-                        folder: self.folder.clone(),
-                        reason: "invalid_input",
-                        os_code: None,
-                    }
-                        })?;
-                let driver = crate::checkpoint_storage::Driver::from_settings(
-                    object.scheme,
-                    settings,
-                    secrets,
-                    Some(&self.run_id),
-                    self.clock,
-                    self.tasks.blocking_threads(),
-                )
-                .await
-                .map_err(|error| RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: error.write_reason(),
-                    os_code: None,
-                })?;
-                let staged = self
-                    .folder
-                    .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
-                let guard = StagedCheckpointFile::new(staged.clone());
-                Ok((Some((object, driver)), staged, Some(guard)))
-            }
-        }
+        let target = match location {
+            Location::Local(path) => return Ok(CheckpointDestination::Local(path)),
+            Location::Object(target) => target,
+        };
+        let Some((settings, secrets)) = &self.object_storage else {
+            return Err(RunError::WriteFailed {
+                run_id: self.run_id.clone(),
+                message: "object-storage Checkpoints require a live Run's settings and Secrets"
+                    .to_owned(),
+                folder: self.folder.clone(),
+                reason: "invalid_input",
+                os_code: None,
+            });
+        };
+        let driver = Driver::from_settings(
+            target.scheme,
+            settings,
+            secrets,
+            Some(&self.run_id),
+            self.clock,
+            self.tasks.blocking_threads(),
+        )
+        .await
+        .map_err(|error| self.store_error(&error))?;
+        let path = self
+            .folder
+            .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
+        Ok(CheckpointDestination::ObjectStore {
+            target,
+            driver: Box::new(driver),
+            staged: StagedCheckpointFile::new(path),
+        })
     }
 
-    /// Writes it: a live Run's, of `live_epoch`, announced first; an
-    /// interrupted Run's under its writer lock. A destination on a
-    /// filesystem at the `critical` storage level fails at once with a
-    /// full disk, before a byte is written (ADR 0122).
-    async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
-        let (object_target, local_destination, staged_guard) = self.prepare_destination().await?;
-        let blocking = self.tasks.blocking_threads();
-        let result = self
-            .take_prepared(live_epoch, object_target, local_destination)
-            .await;
-        if let Some(guard) = staged_guard {
-            guard.remove(&blocking).await;
-        }
-        result
-    }
-
-    async fn take_prepared(
-        self,
-        live_epoch: Option<u64>,
-        object_target: Option<(
-            crate::checkpoint_storage::ObjectLocation,
-            crate::checkpoint_storage::Driver,
-        )>,
-        local_destination: PathBuf,
-    ) -> Result<Checkpoint, RunError> {
-        let (governor, check_path) = (self.governor.clone(), local_destination.clone());
+    /// Refuse a critical filesystem first (ADR 0122), then announce a live
+    /// Checkpoint and seal any open Run-state batch before copying it (ADR 0142).
+    async fn begin_copy(&self, live_epoch: Option<u64>, path: &Path) -> Result<(), RunError> {
+        let (governor, check_path) = (self.governor.clone(), path.to_owned());
         let critical = self
             .tasks
             .blocking(move || governor.storage_at(&check_path))
@@ -8569,12 +8599,12 @@ impl Taking {
             .is_some_and(|filesystem| filesystem.is_critical());
         if critical {
             return Err(RunError::WriteFailed {
-                run_id: self.run_id,
+                run_id: self.run_id.clone(),
                 message: format!(
                     "the filesystem of `{}` is at the critical storage level",
-                    local_destination.display()
+                    path.display()
                 ),
-                folder: self.folder,
+                folder: self.folder.clone(),
                 reason: "storage_full",
                 os_code: None,
             });
@@ -8597,12 +8627,20 @@ impl Taking {
                 RunError::of_write(&self.run_id, &self.folder, WriteError::Source(error))
             })?;
         }
-        let (folder, destination, vfs, nonce) = (
-            self.folder.clone(),
-            local_destination.clone(),
-            self.vfs.clone(),
-            self.nonce,
-        );
+        Ok(())
+    }
+
+    async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
+        let destination = self.prepare_destination().await?;
+        let blocking = self.tasks.blocking_threads();
+        if let Err(error) = self.begin_copy(live_epoch, destination.path()).await {
+            destination.remove_staging(&blocking).await;
+            return Err(error);
+        }
+
+        // A blocking copy can outlive its waiter. Its guard travels with the
+        // write and comes back only with a complete file.
+        let (folder, vfs, nonce) = (self.folder.clone(), self.vfs.clone(), self.nonce);
         let written = self
             .tasks
             .blocking(move || {
@@ -8621,34 +8659,43 @@ impl Taking {
                 };
                 let run_file = folder.join(RUN_FILE);
                 let written = if live_epoch.is_some() {
-                    checkpoint::write_live(&run_file, vfs.as_deref(), &destination, nonce)
+                    checkpoint::write_live(&run_file, vfs.as_deref(), destination.path(), nonce)
                 } else {
-                    checkpoint::write(&run_file, vfs.as_deref(), &destination, nonce)
+                    checkpoint::write(&run_file, vfs.as_deref(), destination.path(), nonce)
                 };
-                written.map(Some)
+                written.map(|written| Some((written, destination)))
             })
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;
-        let Some(written) = written else {
+        let Some((written, destination)) = written else {
             return Err(RunError::Busy {
                 run_id: self.run_id,
                 folder: self.folder,
             });
         };
-        let reported_location = if let Some((object, driver)) = object_target {
-            driver
-                .upload(&local_destination, &object)
-                .await
-                .map_err(|error| RunError::WriteFailed {
-                    run_id: self.run_id.clone(),
-                    message: error.to_string(),
-                    folder: self.folder.clone(),
-                    reason: error.write_reason(),
-                    os_code: None,
-                })?;
-            object.raw
-        } else {
-            self.destination.display().to_string()
+        let result = self.finish(written, &destination).await;
+        destination.remove_staging(&blocking).await;
+        result
+    }
+
+    async fn finish(
+        self,
+        written: checkpoint::Written,
+        destination: &CheckpointDestination,
+    ) -> Result<Checkpoint, RunError> {
+        let reported_location = match destination {
+            CheckpointDestination::Local(path) => path.display().to_string(),
+            CheckpointDestination::ObjectStore {
+                target,
+                driver,
+                staged,
+            } => {
+                driver
+                    .upload(staged.path(), target)
+                    .await
+                    .map_err(|error| self.store_error(&error))?;
+                target.raw.clone()
+            }
         };
         Ok(Checkpoint {
             run_id: self.run_id,

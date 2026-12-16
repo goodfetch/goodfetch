@@ -7,7 +7,7 @@
 //! itself (ADR 0145's note of 2026-11-10).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::politeness::store::{POLITENESS_STORE, PolitenessStoreConfiguration};
@@ -18,7 +18,7 @@ use tokio::sync::{OnceCell, watch};
 
 use super::store::PolitenessStore;
 use super::{
-    Holder, HolderGone, OwnPoliteness, Politeness, PolitenessError, PolitenessOptions,
+    Holder, HolderGone, Inner, OwnPoliteness, Politeness, PolitenessError, PolitenessOptions,
     PolitenessTables, StoreDegradedStatus,
 };
 use crate::clock::Clock;
@@ -45,7 +45,7 @@ pub type OnStoreDegraded = Box<dyn Fn(watch::Receiver<StoreDegradedStatus>) + Se
 /// engine of the user.
 pub struct SharedPoliteness {
     file: OnceCell<Politeness>,
-    store: crate::sync::AsyncMutex<Option<(PolitenessStoreConfiguration, Politeness)>>,
+    stores: crate::sync::Mutex<Stores>,
     path: PathBuf,
     options: PolitenessOptions,
     tables: Vec<PolitenessTables>,
@@ -57,6 +57,68 @@ pub struct SharedPoliteness {
     /// memory: not a Run's, since a Run keeps its Politeness while it ends,
     /// and its owner waits for its tasks, a file's actor among them.
     owner: TaskOwner,
+}
+
+/// One Politeness store, opened by the first of the Runs that ask for it
+/// while the others wait for that one open.
+struct StoreCell {
+    configuration: PolitenessStoreConfiguration,
+    politeness: OnceCell<Politeness>,
+}
+
+enum Store {
+    Opening(Arc<StoreCell>),
+    Live(Politeness),
+}
+
+/// The engine holds the lock only to look up or publish a store. Runs
+/// waiting for the same open share its cell, then keep only the Politeness.
+#[derive(Default)]
+struct Stores {
+    /// The store opened last, kept for the Runs to come.
+    latest: Option<Politeness>,
+    opening: Vec<Weak<StoreCell>>,
+    /// A Run's handle can outlive both its opening cell and its turn as latest.
+    live: Vec<(PolitenessStoreConfiguration, Weak<Inner>)>,
+}
+
+impl Stores {
+    fn lookup(&mut self, configuration: &PolitenessStoreConfiguration) -> Store {
+        self.opening.retain(|cell| cell.strong_count() > 0);
+        self.live.retain(|(_, store)| store.strong_count() > 0);
+        if let Some(inner) = self
+            .live
+            .iter()
+            .find(|(config, _)| config == configuration)
+            .and_then(|(_, store)| store.upgrade())
+        {
+            return Store::Live(Politeness(inner));
+        }
+        if let Some(cell) = self
+            .opening
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|cell| cell.configuration == *configuration)
+        {
+            return Store::Opening(cell);
+        }
+        let cell = Arc::new(StoreCell {
+            configuration: configuration.clone(),
+            politeness: OnceCell::new(),
+        });
+        self.opening.push(Arc::downgrade(&cell));
+        Store::Opening(cell)
+    }
+
+    fn keep(
+        &mut self,
+        configuration: &PolitenessStoreConfiguration,
+        store: &Politeness,
+    ) -> Option<Politeness> {
+        self.live
+            .push((configuration.clone(), Arc::downgrade(&store.0)));
+        self.latest.replace(store.clone())
+    }
 }
 
 /// What the file and optional store the engine's Runs share open from.
@@ -84,7 +146,7 @@ impl SharedPoliteness {
     pub fn new(parts: SharedPolitenessParts) -> Self {
         Self {
             file: OnceCell::new(),
-            store: crate::sync::AsyncMutex::new(None),
+            stores: crate::sync::Mutex::owned(Stores::default(), parts.owner.state_owner()),
             path: parts.path,
             options: parts.options,
             tables: parts.tables,
@@ -124,15 +186,38 @@ impl SharedPoliteness {
             .get::<Duration>(&TIMEOUT_NAVIGATION)
             .max(settings.get::<Duration>(&TIMEOUT_FIRST_BYTE))
             .max(settings.get::<Duration>(&TIMEOUT_ACTION));
-        let mut cached = self.store.lock().await;
-        if let Some((existing, politeness)) = cached.as_ref()
-            && existing == configuration
-        {
-            if longest_timeout > Duration::ZERO {
-                politeness.report_store_timeout(longest_timeout).await;
+        let store = self.stores.lock().lookup(configuration);
+        let mut opened = false;
+        let politeness = match &store {
+            Store::Live(politeness) => politeness,
+            Store::Opening(cell) => {
+                cell.politeness
+                    .get_or_try_init(|| {
+                        opened = true;
+                        // Keep Secret resolution and connection out of the nested
+                        // fetch future. Only the Run opening the store allocates.
+                        Box::pin(self.open_store(configuration, settings, longest_timeout))
+                    })
+                    .await?
             }
-            return Ok(politeness.clone());
+        };
+        if opened {
+            let replaced = self.stores.lock().keep(configuration, politeness);
+            drop(replaced);
+        } else if longest_timeout > Duration::ZERO {
+            politeness.report_store_timeout(longest_timeout).await;
         }
+        Ok(politeness.clone())
+    }
+
+    /// Opens the Politeness store `configuration` names: its password, its
+    /// connections, then the Politeness served from it.
+    async fn open_store(
+        &self,
+        configuration: &PolitenessStoreConfiguration,
+        settings: &Resolved,
+        longest_timeout: Duration,
+    ) -> Result<Politeness, PolitenessError> {
         let password = match &configuration.password {
             Some(reference) => {
                 let timeout = settings.get::<Duration>(&TIMEOUT_SECRET);
@@ -189,16 +274,14 @@ impl SharedPoliteness {
                 .await
                 .map_err(|error| PolitenessError::Store(error.to_string()))?
                 .with_command_timeout(command_timeout);
-        let politeness = Politeness::open_store(
+        Politeness::open_store(
             connected,
             &options,
             self.engine.clone(),
             self.clock,
             &self.owner,
         )
-        .await?;
-        *cached = Some((configuration.clone(), politeness.clone()));
-        Ok(politeness)
+        .await
     }
 
     /// Opens an in-memory Politeness owned directly by a Run's admission.
@@ -445,20 +528,25 @@ mod tests {
 
     use goodfetch_counted_work::{CountedWork, Row};
     use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::secret_reference::{Provider, SecretReference};
     use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_test_support::TestEnv;
     use serde_json::json;
 
     use super::{
-        PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        PolitenessError, PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
         SharedPolitenessParts,
     };
     use crate::audit::AuditLog;
     use crate::clock::Clock;
     use crate::entropy::Entropy;
     use crate::home::Home;
-    use crate::secrets::{Carried, Keychain, Secrets};
+    use crate::secrets::{
+        Carried, ConfigProblem, Keychain, ProviderFailure, ProviderInputs, Resolving,
+        SecretProvider, Secrets,
+    };
     use crate::settings::{Layers, Values, resolve};
+    use crate::sync::{AtomicBool, AtomicU64, Ordering};
     use crate::tasks::{BlockingPolicy, TaskOwner};
 
     fn run_sharing_settings() -> crate::settings::Resolved {
@@ -475,6 +563,183 @@ mod tests {
             ..Layers::default()
         };
         resolve(&layers, Product::Collie, Product::Collie).unwrap()
+    }
+
+    /// A Secret provider that reports a missing password once released.
+    struct PasswordGate {
+        attempts: AtomicU64,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl PasswordGate {
+        fn attempts(&self) -> u64 {
+            self.attempts.load(Ordering::Relaxed)
+        }
+    }
+
+    impl SecretProvider for PasswordGate {
+        fn resolve<'a>(&'a self, _: &'a SecretReference) -> Resolving<'a> {
+            Box::pin(async move {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                let _permit = self.release.acquire().await.unwrap();
+                Err(ProviderFailure::Missing)
+            })
+        }
+
+        fn check_config(&self) -> Result<(), ConfigProblem> {
+            Ok(())
+        }
+    }
+
+    fn store_settings(namespace: &str) -> crate::settings::Resolved {
+        let config = json!({
+            "politeness": {
+                "sharing": "shared",
+                "store": {
+                    "namespace": namespace,
+                    "addressing": { "kind": "server", "url": "redis://127.0.0.1:6379" },
+                    "password": "env:STORE_PASSWORD"
+                }
+            }
+        });
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                config.as_object().unwrap(),
+                Product::Collie,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        resolve(&layers, Product::Collie, Product::Collie).unwrap()
+    }
+
+    /// Two Runs of one engine sharing the same Secret provider.
+    fn store_runs(
+        env: &TestEnv,
+        owner: &Arc<TaskOwner>,
+    ) -> ([RunPoliteness; 2], Arc<PasswordGate>) {
+        let gate = Arc::new(PasswordGate {
+            attempts: AtomicU64::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let provider = Arc::clone(&gate) as Arc<dyn SecretProvider>;
+        let clock = Clock::paused(env.start_time());
+        let home = Home::new(env.home().to_path_buf());
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::new(AuditLog::of(&home, None, Arc::clone(owner))),
+            Arc::clone(owner),
+            clock,
+        )
+        .with_configured(
+            Provider::Environment,
+            Arc::new(move |_: &ProviderInputs<'_>| Arc::clone(&provider)),
+        );
+        let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+            path: home.politeness_file(),
+            options: PolitenessOptions::default(),
+            tables: Vec::new(),
+            holder_gone: |_, _| false,
+            engine: "store-test".to_owned(),
+            clock,
+            secrets,
+            owner: owner.part("Politeness store"),
+        }));
+        let runs = ["run-1", "run-2"].map(|id| {
+            RunPoliteness::new(RunPolitenessParts {
+                shared: Arc::clone(&shared),
+                run_id: id.to_owned(),
+                epoch: 1,
+                folder: env.home().join(id),
+                admits: false,
+                on_storage_failures: Box::new(|_, _| {}),
+                on_store_degraded: None,
+                owner: owner.state_owner(),
+            })
+        });
+        (runs, gate)
+    }
+
+    struct Woken(AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Polls `opening` once, which must wait, and answers whether it is
+    /// woken from then on.
+    fn assert_pending<F: Future>(opening: std::pin::Pin<&mut F>) -> Arc<Woken> {
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(opening.poll(&mut cx).is_pending());
+        woken
+    }
+
+    /// A Run whose Secret provider is slow to answer its store's password
+    /// holds up no Run that names another store.
+    ///
+    /// Covers: `story:3-83`
+    #[test]
+    fn a_slow_store_password_does_not_hold_up_a_run_of_another_store() {
+        let env = TestEnv::new();
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let ([first, second], gate) = store_runs(&env, &owner);
+            let (one, two) = (store_settings("one"), store_settings("two"));
+            let mut slow = Box::pin(first.open(&one));
+            let mut other = Box::pin(second.open(&two));
+
+            assert_pending(slow.as_mut());
+            assert_pending(other.as_mut());
+            assert_eq!(
+                gate.attempts(),
+                2,
+                "the second Run asks for its own store's password while the first waits"
+            );
+
+            gate.release.add_permits(1);
+            let (slow, other) = tokio::join!(slow, other);
+            assert!(matches!(slow, Err(PolitenessError::Store(_))));
+            assert!(matches!(other, Err(PolitenessError::Store(_))));
+            owner.stop().await;
+        });
+    }
+
+    /// A Run that leaves while it opens a store hands the open over to the
+    /// Run waiting for the same one.
+    ///
+    /// Covers: `story:3-83`
+    #[test]
+    fn a_run_waiting_for_a_store_opens_it_when_the_run_opening_it_leaves() {
+        let env = TestEnv::new();
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let ([first, second], gate) = store_runs(&env, &owner);
+            let settings = store_settings("left");
+            let mut opening = Box::pin(first.open(&settings));
+            let mut waiting = Box::pin(second.open(&settings));
+
+            assert_pending(opening.as_mut());
+            let woken = assert_pending(waiting.as_mut());
+            assert_eq!(gate.attempts(), 1);
+            assert!(!woken.0.load(Ordering::Relaxed));
+
+            drop(opening);
+            assert!(woken.0.load(Ordering::Relaxed));
+            gate.release.add_permits(1);
+            assert!(matches!(waiting.await, Err(PolitenessError::Store(_))));
+            assert_eq!(gate.attempts(), 2);
+            owner.stop().await;
+        });
     }
 
     /// A Run with `admits: true` and `politeness.sharing = "run"` that opens

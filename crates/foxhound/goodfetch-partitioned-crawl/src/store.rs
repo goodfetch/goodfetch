@@ -7,6 +7,11 @@
 //!   resumed Partition recovers its `LimitScope { kind: "partitioned_crawl", id }`
 //!   automatically through `Contribution::with_limit_scope_reader` (ADR 0041,
 //!   0054 and 0087).
+//!
+//! Size: one persistence boundary — the Lead Daemon user store schema,
+//! persisted crawl/attempt/forwarding record types, transactional store
+//! mutations/removals, and per-Partition membership run-state table share one
+//! SQLite layout and serialization format.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,26 +69,16 @@ pub static STORE: UserStoreKind = UserStoreKind::new(
     "partitioned crawl store",
 );
 
-/// The run-state tables added to every Foxhound run file to remember which
-/// Partitioned crawl a Partition Run belongs to (so resume re-attaches the
-/// `partitioned_crawl` Limit scope and partition map) and any per-domain state
-/// other areas attach to a domain key (ADR 0054).
+/// Membership re-attaches the `partitioned_crawl` Limit scope and Partition
+/// map on resume. The crawl owns the domain state alongside its work items (ADR 0054).
 pub const RUN_STATE_TABLES: RunStateTables = RunStateTables {
     name: "goodfetch-partitioned-crawl",
-    statements: &[
-        "CREATE TABLE IF NOT EXISTS partitioned_crawl_membership (
+    statements: &["CREATE TABLE IF NOT EXISTS partitioned_crawl_membership (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             crawl_id TEXT NOT NULL,
             partition_index INTEGER NOT NULL,
             map_json TEXT NOT NULL
-        ) STRICT",
-        "CREATE TABLE IF NOT EXISTS partition_domain_state (
-            domain_key TEXT NOT NULL,
-            area TEXT NOT NULL,
-            state_json TEXT NOT NULL,
-            PRIMARY KEY (domain_key, area)
-        ) STRICT",
-    ],
+        ) STRICT"],
 };
 
 /// Final committed state archived from a Partition before its Group member
@@ -368,6 +363,75 @@ pub struct PartitionedCrawlRecord {
     pub report_budget_revision: u64,
 }
 
+/// Sentinel `start_token` recorded when two distinct `map_epoch == 1` start
+/// attempts register on the same crawl ID so a direct `matches_failed_start`
+/// check refuses failed-start deletion while `StoredRecord.attempts` retains
+/// individual attempt identities.
+pub(crate) const SUPERSEDED_START_TOKEN: &str = "superseded";
+
+/// Hard bound on distinct `map_epoch == 1` attempts tracked in
+/// [`RegistrationAttempts::Multiple`] before promoting to
+/// [`RegistrationAttempts::Committed`].
+pub(crate) const MAX_START_ATTEMPTS: usize = 16;
+
+/// Identity of one `map_epoch == 1` registration attempt tracked locally in
+/// `StoredRecord` so individual failed starts can retire cleanly without
+/// leaking a ghost record when multiple failed starts overlap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StartAttempt {
+    pub(crate) created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_token: Option<String>,
+}
+
+impl StartAttempt {
+    pub(crate) fn of(record: &PartitionedCrawlRecord) -> Self {
+        Self {
+            created_at: record.created_at,
+            start_token: record.start_token.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, guard: &FailedStartGuard) -> bool {
+        if self.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN)
+            || guard.expected_start_token() == Some(SUPERSEDED_START_TOKEN)
+        {
+            return false;
+        }
+        if let Some(expected_ts) = guard.expected_created_at()
+            && self.created_at != expected_ts
+        {
+            return false;
+        }
+        self.start_token.as_deref() == guard.expected_start_token()
+    }
+}
+
+/// Local-only durable lifecycle of `map_epoch == 1` registration attempts.
+/// Kept on `StoredRecord` (not on wire `PartitionedCrawlRecord`) so wire
+/// compatibility (ADR 0055) is unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RegistrationAttempts {
+    /// Sole un-unregistered attempt is `(record.created_at, record.start_token)`.
+    /// Default for all existing SQLite rows that omit this field.
+    #[default]
+    Single,
+    /// Distinct `map_epoch == 1` attempts registered on this `crawl_id` before
+    /// all prior attempts unregistered (bounded by [`MAX_START_ATTEMPTS`]).
+    Multiple(Vec<StartAttempt>),
+    /// Permanently protected from failed-start removal (`map_epoch > 1`,
+    /// `prepare_resume` / forwarding commit, explicit superseded wire record,
+    /// or [`MAX_START_ATTEMPTS`] cap exceeded).
+    Committed,
+}
+
+impl RegistrationAttempts {
+    pub(crate) fn is_single(&self) -> bool {
+        matches!(self, Self::Single)
+    }
+}
+
 /// Guard criteria scoping failed-start cleanup (`partition.unregister` and
 /// local rollback) to the exact unmodified `map_epoch == 1` start attempt that
 /// failed, preventing rollback from deleting a pre-existing, same-millisecond
@@ -379,6 +443,13 @@ pub struct FailedStartGuard {
 }
 
 impl FailedStartGuard {
+    pub(crate) fn expected_created_at(&self) -> Option<i64> {
+        self.expected_created_at
+    }
+
+    pub(crate) fn expected_start_token(&self) -> Option<&str> {
+        self.expected_start_token.as_deref()
+    }
     /// Builds a guard matching `record`'s `created_at` and `start_token` at
     /// `map_epoch == 1`.
     #[must_use]
@@ -453,6 +524,11 @@ impl PartitionedCrawlRecord {
     #[must_use]
     pub fn matches_failed_start(&self, guard: &FailedStartGuard) -> bool {
         if self.map.map_epoch != 1 {
+            return false;
+        }
+        if self.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN)
+            || guard.expected_start_token() == Some(SUPERSEDED_START_TOKEN)
+        {
             return false;
         }
         if let Some(expected_ts) = guard.expected_created_at
@@ -690,6 +766,8 @@ pub(crate) struct StoredRecord {
     pub(crate) record: PartitionedCrawlRecord,
     #[serde(default, skip_serializing_if = "PendingRebalance::is_empty")]
     pub(crate) pending: PendingRebalance,
+    #[serde(default, skip_serializing_if = "RegistrationAttempts::is_single")]
+    pub(crate) attempts: RegistrationAttempts,
 }
 
 fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
@@ -771,7 +849,16 @@ pub(crate) async fn save_current(
                 .as_ref()
                 .map(|row| row.pending.clone())
                 .unwrap_or_default();
-            write_record(connection, existing.as_ref(), record, pending).map(drop)
+            let attempts = if record.map.map_epoch > 1 {
+                RegistrationAttempts::Committed
+            } else if let Some(row) = existing.as_ref() {
+                row.attempts.clone()
+            } else if record.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN) {
+                RegistrationAttempts::Committed
+            } else {
+                RegistrationAttempts::Single
+            };
+            write_record(connection, existing.as_ref(), record, pending, attempts).map(drop)
         })
         .await
 }
@@ -781,11 +868,21 @@ fn write_record(
     existing: Option<&StoredRecord>,
     record: PartitionedCrawlRecord,
     mut pending: PendingRebalance,
+    attempts: RegistrationAttempts,
 ) -> rusqlite::Result<StoredRecord> {
     if let Some(item) = &mut pending.publication {
         item.epoch = record.map.map_epoch;
     }
-    let stored = StoredRecord { record, pending };
+    let attempts = if record.map.map_epoch > 1 {
+        RegistrationAttempts::Committed
+    } else {
+        attempts
+    };
+    let stored = StoredRecord {
+        record,
+        pending,
+        attempts,
+    };
     if existing == Some(&stored) {
         return Ok(stored);
     }
@@ -845,6 +942,7 @@ pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send 
     change: impl FnOnce(
         Option<&PartitionedCrawlRecord>,
         &mut PendingRebalance,
+        &mut RegistrationAttempts,
         ActivationReceipts<'_>,
     ) -> Result<(R, PartitionedCrawlRecord), E>
     + Send
@@ -859,10 +957,20 @@ pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send 
                     .as_ref()
                     .map(|row| row.pending.clone())
                     .unwrap_or_default();
+                let mut attempts = previous
+                    .as_ref()
+                    .map(|row| row.attempts.clone())
+                    .unwrap_or_default();
                 let current = previous.as_ref().map(|row| &row.record);
-                match change(current, &mut pending, ActivationReceipts(connection)) {
+                match change(
+                    current,
+                    &mut pending,
+                    &mut attempts,
+                    ActivationReceipts(connection),
+                ) {
                     Ok((outcome, record)) => {
-                        let stored = write_record(connection, previous.as_ref(), record, pending)?;
+                        let stored =
+                            write_record(connection, previous.as_ref(), record, pending, attempts)?;
                         Ok(Ok((outcome, stored.record, stored.pending)))
                     }
                     Err(error) => Ok(Err(error)),
@@ -909,7 +1017,7 @@ pub async fn load_record(
 /// Dropping the future stops waiting for confirmation; a delete already queued
 /// on the store actor may still commit.
 pub async fn delete_record(store: &UserStore, crawl_id: &RunId) -> Result<(), UserStoreError> {
-    remove_record(store, crawl_id, None, |_| ()).await
+    remove_record(store, crawl_id, None, |_| Some(()), |_, _| ()).await
 }
 
 /// Deletes a Partitioned crawl record by `crawl_id` from the Lead Daemon's
@@ -933,52 +1041,98 @@ pub async fn delete_record_if_unmodified(
     crawl_id: &RunId,
     guard: &FailedStartGuard,
 ) -> Result<bool, UserStoreError> {
-    remove_record(store, crawl_id, Some(guard), |result| {
-        matches!(result, Removal::Deleted)
-    })
+    remove_record(
+        store,
+        crawl_id,
+        Some(guard),
+        |_| Some(()),
+        |result, _| matches!(result, Removal::Deleted),
+    )
     .await
 }
 
 pub(crate) enum Removal {
     Missing,
     Changed,
+    RetiredAttempt,
     Deleted,
 }
 
-/// After the transaction, reconcile the in-memory registration on this
-/// writer before another job can save it again.
-pub(crate) async fn remove_record<T: Send + 'static>(
+/// Evaluates failed-start attempt eligibility and live-state authorization
+/// (`acquire_delete`) atomically inside the `IMMEDIATE` transaction before
+/// executing SQLite `DELETE`, keeping any returned lease alive across `COMMIT`
+/// until `committed` reconciles in-memory state on the writer.
+pub(crate) async fn remove_record<L: Send + 'static, T: Send + 'static>(
     store: &UserStore,
     crawl_id: &RunId,
     guard: Option<&FailedStartGuard>,
-    committed: impl FnOnce(Removal) -> T + Send + 'static,
+    acquire_delete: impl FnOnce(Option<&PartitionedCrawlRecord>) -> Option<L> + Send + 'static,
+    committed: impl FnOnce(Removal, Option<L>) -> T + Send + 'static,
 ) -> Result<T, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
     let guard = guard.cloned();
     store
         .write_then(
             move |connection| {
-                if let Some(guard) = guard {
-                    let Some(existing) = read_record(connection, &key)? else {
-                        return Ok(Removal::Missing);
+                let lease = if let Some(guard) = guard {
+                    let Some(mut existing) = read_record(connection, &key)? else {
+                        return Ok((Removal::Missing, None));
                     };
-                    if !existing.record.matches_failed_start(&guard) {
-                        return Ok(Removal::Changed);
+                    if existing.record.map.map_epoch != 1 {
+                        return Ok((Removal::Changed, None));
                     }
-                }
+                    match &mut existing.attempts {
+                        RegistrationAttempts::Committed => {
+                            return Ok((Removal::Changed, None));
+                        }
+                        RegistrationAttempts::Single => {
+                            if !existing.record.matches_failed_start(&guard) {
+                                return Ok((Removal::Changed, None));
+                            }
+                        }
+                        RegistrationAttempts::Multiple(list) => {
+                            let Some(pos) = list.iter().position(|attempt| attempt.matches(&guard))
+                            else {
+                                return Ok((Removal::Changed, None));
+                            };
+                            if list.len() > 1 {
+                                list.remove(pos);
+                                let StoredRecord {
+                                    record,
+                                    pending,
+                                    attempts,
+                                } = existing;
+                                write_record(connection, None, record, pending, attempts)?;
+                                return Ok((Removal::RetiredAttempt, None));
+                            }
+                        }
+                    }
+                    let Some(lease) = acquire_delete(Some(&existing.record)) else {
+                        return Ok((Removal::Changed, None));
+                    };
+                    lease
+                } else {
+                    let Some(lease) = acquire_delete(None) else {
+                        return Ok((Removal::Changed, None));
+                    };
+                    lease
+                };
                 connection
                     .prepare_cached("DELETE FROM partition_activations WHERE crawl_id = ?1")?
                     .execute([&key])?;
                 let deleted = connection
                     .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
                     .execute([key])?;
-                Ok(if deleted > 0 {
-                    Removal::Deleted
-                } else {
-                    Removal::Missing
-                })
+                Ok((
+                    if deleted > 0 {
+                        Removal::Deleted
+                    } else {
+                        Removal::Missing
+                    },
+                    Some(lease),
+                ))
             },
-            committed,
+            move |(removal, lease)| committed(removal, lease),
         )
         .await
 }
@@ -1156,6 +1310,135 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(load_record(&store, &crawl_id).await.unwrap(), None);
+
+        owner.stop().await;
+    }
+
+    #[test]
+    fn matches_failed_start_rejects_superseded_sentinel() {
+        let crawl_id = RunId::parse("superseded-guard-crawl").unwrap();
+        let slot = PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: RunId::parse("superseded-guard-crawl-p0").unwrap(),
+            peer_address: "lead:9671".to_owned(),
+        };
+        let mut record =
+            PartitionedCrawlRecord::from_map(crawl_id, PartitionMap::new(1, vec![slot]), 1000);
+        record.start_token = Some("superseded".to_owned());
+        let forged_guard = FailedStartGuard::new(1000, Some("superseded".to_owned()));
+        assert!(
+            !record.matches_failed_start(&forged_guard),
+            "matches_failed_start must unconditionally reject the superseded sentinel token"
+        );
+        assert!(
+            !record.matches_failed_start(&FailedStartGuard::for_record(&record)),
+            "for_record on a superseded record must never match failed-start removal"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_record_retires_individual_attempts_before_deleting_last() {
+        use super::{
+            RegistrationAttempts, Removal, SUPERSEDED_START_TOKEN, StartAttempt, change_record,
+            remove_record,
+        };
+
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let path = env.home().join("0.1").join(STORE.file());
+        let store = UserStore::open(path, &STORE, None, Arc::clone(&owner));
+
+        let crawl_id = RunId::parse("multi-attempt-crawl").unwrap();
+        let slot = PartitionSlot {
+            partition: 0,
+            member: "worker-b".to_owned(),
+            run_id: RunId::parse("multi-attempt-crawl-p0").unwrap(),
+            peer_address: "worker-b:9671".to_owned(),
+        };
+        let mut record = PartitionedCrawlRecord::from_map(
+            crawl_id.clone(),
+            PartitionMap::new(1, vec![slot]),
+            100,
+        );
+        record.start_token = Some(SUPERSEDED_START_TOKEN.to_owned());
+
+        let record_for_write = record.clone();
+        change_record(
+            &store,
+            crawl_id.clone(),
+            move |_, _, attempts, _| {
+                *attempts = RegistrationAttempts::Multiple(vec![
+                    StartAttempt {
+                        created_at: 100,
+                        start_token: Some("t1".to_owned()),
+                    },
+                    StartAttempt {
+                        created_at: 101,
+                        start_token: Some("t2".to_owned()),
+                    },
+                ]);
+                Ok::<_, ()>(((), record_for_write))
+            },
+            |(), _, _| (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Forged superseded guard is rejected.
+        let forged = FailedStartGuard::new(100, Some(SUPERSEDED_START_TOKEN.to_owned()));
+        let forged_res = remove_record(
+            &store,
+            &crawl_id,
+            Some(&forged),
+            |_| Some(()),
+            |r, _| matches!(r, Removal::Changed),
+        )
+        .await
+        .unwrap();
+        assert!(forged_res);
+
+        // Retiring t2 from Multiple([t1, t2]) shrinks to Multiple([t1]) without deleting.
+        let g2 = FailedStartGuard::new(101, Some("t2".to_owned()));
+        let retired = remove_record(
+            &store,
+            &crawl_id,
+            Some(&g2),
+            |_| Some(()),
+            |r, _| matches!(r, Removal::RetiredAttempt),
+        )
+        .await
+        .unwrap();
+        assert!(retired);
+        assert!(load_record(&store, &crawl_id).await.unwrap().is_some());
+
+        // Refusing acquire_delete aborts deletion before SQLite DELETE runs.
+        let g1 = FailedStartGuard::new(100, Some("t1".to_owned()));
+        let blocked = remove_record(
+            &store,
+            &crawl_id,
+            Some(&g1),
+            |_| None::<()>,
+            |r, _| matches!(r, Removal::Changed),
+        )
+        .await
+        .unwrap();
+        assert!(blocked);
+        assert!(load_record(&store, &crawl_id).await.unwrap().is_some());
+
+        // Retiring the last remaining attempt (t1) with authorized lease deletes SQLite row.
+        let deleted = remove_record(
+            &store,
+            &crawl_id,
+            Some(&g1),
+            |_| Some(()),
+            |r, _| matches!(r, Removal::Deleted),
+        )
+        .await
+        .unwrap();
+        assert!(deleted);
+        assert!(load_record(&store, &crawl_id).await.unwrap().is_none());
 
         owner.stop().await;
     }

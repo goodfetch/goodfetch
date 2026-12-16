@@ -3408,6 +3408,104 @@ fn http_oauth_fetcher_reads_large_chunked_jwks_without_deadlock() {
     });
 }
 
+/// The public verifier should make one issuer request when overlapping
+/// verifications hit either refresh boundary.
+#[test]
+fn oauth_shares_refreshes_at_the_unknown_key_cooldown_and_cache_expiry() {
+    use crate::oauth::{
+        EpochSecondsClock, OAuthConfig, OAuthMetadataFetcher, OAuthResourceServer,
+        SharedOAuthMetadataFetcher, TokenRejection,
+    };
+    use data_encoding::BASE64URL_NOPAD;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct Counted {
+        docs: StaticJwksFetcher,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl OAuthMetadataFetcher for Counted {
+        fn fetch_json(
+            &self,
+            url: String,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+            Box::pin(async move {
+                if url.ends_with("/jwks.json") {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+                self.docs.fetch_json(url).await
+            })
+        }
+    }
+
+    let issuer = "https://keys.issuer.test";
+    let audience = "https://mcp.remote.test/mcp";
+    let key = SigningKey::from_bytes(&[0x42; 32]);
+    let sign = |kid: &str| {
+        let header = json!({ "alg": "EdDSA", "kid": kid });
+        let claims = json!({ "iss": issuer, "aud": audience, "exp": 2000 });
+        let encode = |value: &Value| BASE64URL_NOPAD.encode(value.to_string().as_bytes());
+        let signed = format!("{}.{}", encode(&header), encode(&claims));
+        let signature = key.sign(signed.as_bytes());
+        format!("{signed}.{}", BASE64URL_NOPAD.encode(&signature.to_bytes()))
+    };
+    let known = sign("current");
+    let unknown = sign("rotated");
+    let time = Arc::new(AtomicU64::new(1000));
+    let clock = Arc::clone(&time);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fetcher = Counted {
+        docs: StaticJwksFetcher {
+            issuer: issuer.to_owned(),
+            jwks: json!({"keys": [{
+                "kty": "OKP", "crv": "Ed25519", "kid": "current",
+                "x": BASE64URL_NOPAD.encode(key.verifying_key().as_bytes()),
+            }]}),
+        },
+        reads: Arc::clone(&reads),
+    };
+    let server = OAuthResourceServer::new(
+        OAuthConfig::new(issuer, audience).unwrap(),
+        SharedOAuthMetadataFetcher::new(fetcher),
+        EpochSecondsClock::new(move || clock.load(Ordering::Relaxed)),
+    );
+    test_runtime().block_on(async {
+        server.verify_bearer(&known).await.unwrap();
+        time.store(999, Ordering::Relaxed);
+        assert_eq!(
+            server.verify_bearer(&unknown).await,
+            Err(TokenRejection::InvalidSignature)
+        );
+        time.store(1009, Ordering::Relaxed);
+        assert_eq!(
+            server.verify_bearer(&unknown).await,
+            Err(TokenRejection::InvalidSignature)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        time.store(1010, Ordering::Relaxed);
+        let (first, second) = tokio::join!(
+            server.verify_bearer(&unknown),
+            server.verify_bearer(&unknown)
+        );
+        assert_eq!(first, Err(TokenRejection::InvalidSignature));
+        assert_eq!(second, Err(TokenRejection::InvalidSignature));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        time.store(1309, Ordering::Relaxed);
+        server.verify_bearer(&known).await.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        time.store(1310, Ordering::Relaxed);
+        let (first, second) =
+            tokio::join!(server.verify_bearer(&known), server.verify_bearer(&known));
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+    });
+}
+
 struct StaticJwksFetcher {
     issuer: String,
     jwks: Value,

@@ -227,7 +227,7 @@ async fn lease_to_servers(
                         in_browser,
                         local,
                         sends_from,
-                        exempt,
+                        status,
                         holds_login,
                     },
                 chosen,
@@ -257,7 +257,7 @@ async fn lease_to_servers(
                 settings: pooled.settings,
                 permits_after_hooks: admission.permits_after_hooks(),
             });
-            let tiering = tiering.session_flags(exempt, holds_login);
+            let tiering = tiering.session_flags(status, holds_login);
             let (tiering, reader) = attach_warc(run, tiering, reader);
             let (tiering, conditional_revisit) =
                 plan_revisit_for_lease(run, fetching, pooled.state, &leased, tiering).await;

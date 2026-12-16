@@ -245,8 +245,8 @@ fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
     );
 }
 
-/// `Runs::run_storage_failed`, `Runs::edit_with_checkpoint`, and
-/// `Runs::update_ended` must all invalidate the cached writability probe so
+/// A storage failure, including one while checking a conditional update
+/// or writing an ended Run, must invalidate the cached writability probe so
 /// `/readyz` / `daemon.health` re-probes immediately instead of returning a
 /// stale `ready: true` for up to `WRITABILITY_CACHE_TTL` (spec #4662, #4700).
 ///
@@ -255,6 +255,7 @@ fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
 #[case::run_storage_failed("run_storage_failed")]
 #[case::edit_with_checkpoint("edit_with_checkpoint")]
 #[case::update_ended("update_ended")]
+#[case::update_ended_if("update_ended_if")]
 fn readiness_reprobes_immediately_after_storage_failed_or_edit_unavailable(
     #[case] kind: &'static str,
 ) {
@@ -330,6 +331,31 @@ fn readiness_reprobes_immediately_after_storage_failed_or_edit_unavailable(
                             matches!(res, Err(crate::runs::RunError::Unavailable { .. })),
                             "expected RunError::Unavailable from update_ended, got {res:?}"
                         );
+                    }
+                    "update_ended_if" => {
+                        // SQLite must refuse a write through the check's
+                        // read-only connection before a new epoch is taken.
+                        let runs = context.runs();
+                        let epoch = runs.progress(run_id.clone(), None).await.unwrap().epoch;
+                        let folder = runs_dir.join(run_id.as_str());
+                        let result = runs
+                            .update_ended_if(
+                                run_id.clone(),
+                                move |db| {
+                                    assert_eq!(
+                                        crate::runs::test_writer(&folder).unwrap(),
+                                        crate::runs::Writer::Live
+                                    );
+                                    db.execute("UPDATE run SET epoch = epoch", []).map(|_| true)
+                                },
+                                |_| -> rusqlite::Result<()> { unreachable!("the check must fail") },
+                            )
+                            .await;
+                        assert!(matches!(
+                            result,
+                            Err(crate::runs::RunError::Unavailable { .. })
+                        ));
+                        assert_eq!(runs.progress(run_id, None).await.unwrap().epoch, epoch);
                     }
                     other => panic!("unexpected kind {other}"),
                 }

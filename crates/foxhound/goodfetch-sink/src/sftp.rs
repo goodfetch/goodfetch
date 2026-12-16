@@ -341,8 +341,7 @@ impl FileDestination for SftpDestination {
     type Error = SftpError;
 
     fn probe(&mut self, run: &RunCopy) -> Result<FileProbe, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| SftpError::NoRuntime)?;
-        handle.block_on(self.probe_async(run))
+        crate::contract::block_on_current(SftpError::NoRuntime, self.probe_async(run))
     }
 
     fn put_part_chunks(
@@ -351,8 +350,10 @@ impl FileDestination for SftpDestination {
         chunks: Vec<bytes::Bytes>,
         _run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| SftpError::NoRuntime)?;
-        handle.block_on(self.put_part_chunks_async(key, &chunks))
+        crate::contract::block_on_current(
+            SftpError::NoRuntime,
+            self.put_part_chunks_async(key, &chunks),
+        )
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {

@@ -21,23 +21,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use goodfetch_protocol::catalog::{ProtocolVersion, schema_of};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::{Compatibility, Format, Rule, Storage};
 use goodfetch_protocol::page::identity::{DomainCookieExpiry, SavedIdentityInfo};
 use goodfetch_protocol::session_export::SavedProxyBinding;
-use hkdf::Hkdf;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret as _, SecretString};
-use sha2::Sha256;
 use tokio::sync::watch;
 
+use crate::hostile_input::read_file_capped_blocking;
 use crate::lowest_minor::{self, Opener};
 use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
+use crate::run_key::sealing::{
+    KEY_LENGTH, SAVED_IDENTITY, open_identity_payload, seal_identity_payload,
+};
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, KeptStore, Opening, StoreFile, Wait,
@@ -55,14 +55,6 @@ pub const SAVED_IDENTITY_STORE: Format = Format {
     hello_from: &[],
     schema: schema_of::<SavedIdentityInfo>,
 };
-
-/// Sealing format layout byte.
-const LAYOUT: u8 = 1;
-const KEY_LENGTH: usize = 32;
-const NONCE_LENGTH: usize = 24;
-const FIELD_DOMAIN: &[u8] = b"goodfetch saved_identity field";
-const WRAP_DOMAIN: &[u8] = b"goodfetch saved_identity wrap";
-const WRAPPING_KEY_INFO: &[u8] = b"goodfetch saved_identity key-encryption key";
 
 const SCHEMA: &[&str] = &[
     lowest_minor::FORMAT_TABLE,
@@ -226,8 +218,8 @@ impl SealedSavedIdentity {
     /// [`KeyError::DoesNotOpen`] when `kek` does not match or the ciphertext
     /// was moved or tampered with.
     pub fn open(self, kek: &SecretString) -> Result<LoadedSavedIdentity, KeyError> {
-        let data_key = unwrap_key(&self.info.name, &self.wrapped_key, kek)?;
-        let plaintext = open_payload(&data_key, &self.info.name, &self.sealed_payload)?;
+        let data_key = SAVED_IDENTITY.unwrap(&self.info.name, &self.wrapped_key, kek)?;
+        let plaintext = open_identity_payload(&data_key, &self.info.name, &self.sealed_payload)?;
         Ok(LoadedSavedIdentity {
             info: self.info,
             identity_seed: self.identity_seed,
@@ -396,8 +388,8 @@ impl SavedIdentityStore {
     ) -> Result<SavedIdentityInfo, StoreError> {
         let mut data_key = Zeroizing::new([0_u8; KEY_LENGTH]);
         getrandom::fill(data_key.as_mut_slice()).map_err(KeyError::NoRandomness)?;
-        let wrapped_key = wrap_key(&data_key, &new_identity.name, &kek)?;
-        let sealed_payload = seal_payload(
+        let wrapped_key = SAVED_IDENTITY.wrap(&data_key, &new_identity.name, &kek)?;
+        let sealed_payload = seal_identity_payload(
             &data_key,
             &new_identity.name,
             &new_identity.payload_plaintext,
@@ -1231,107 +1223,6 @@ impl StoreFile for IdentityStoreFile {
     }
 }
 
-fn associated(domain: &[u8], fields: &[&str]) -> Vec<u8> {
-    let mut data =
-        Vec::with_capacity(1 + domain.len() + fields.iter().map(|f| 4 + f.len()).sum::<usize>());
-    data.push(LAYOUT);
-    data.extend_from_slice(domain);
-    for field in fields {
-        let len = u32::try_from(field.len()).expect("invariant: a name is under 4 GiB");
-        data.extend_from_slice(&len.to_be_bytes());
-        data.extend_from_slice(field.as_bytes());
-    }
-    data
-}
-
-fn wrapping_key(kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
-    let mut key = Zeroizing::new([0_u8; KEY_LENGTH]);
-    Hkdf::<Sha256>::new(None, kek.expose_secret().as_bytes())
-        .expand(WRAPPING_KEY_INFO, key.as_mut_slice())
-        .expect("invariant: 32 bytes is a valid HKDF-SHA256 output length");
-    key
-}
-
-fn aead_seal(key: &[u8; KEY_LENGTH], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
-    let mut nonce = [0_u8; NONCE_LENGTH];
-    getrandom::fill(&mut nonce).map_err(KeyError::NoRandomness)?;
-    let ciphertext = XChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .expect("invariant: XChaCha20-Poly1305 seals any value under 256 GiB");
-    let mut sealed = Vec::with_capacity(1 + NONCE_LENGTH + ciphertext.len());
-    sealed.push(LAYOUT);
-    sealed.extend_from_slice(&nonce);
-    sealed.extend_from_slice(&ciphertext);
-    Ok(sealed)
-}
-
-fn aead_open(
-    key: &[u8; KEY_LENGTH],
-    aad: &[u8],
-    sealed: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-    let Some((&LAYOUT, rest)) = sealed.split_first() else {
-        return Err(KeyError::DoesNotOpen);
-    };
-    let Some((nonce, ciphertext)) = rest.split_at_checked(NONCE_LENGTH) else {
-        return Err(KeyError::DoesNotOpen);
-    };
-    XChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| KeyError::DoesNotOpen)
-}
-
-fn wrap_key(key: &[u8; KEY_LENGTH], name: &str, kek: &SecretString) -> Result<Vec<u8>, KeyError> {
-    aead_seal(&wrapping_key(kek), &associated(WRAP_DOMAIN, &[name]), key)
-}
-
-fn unwrap_key(
-    name: &str,
-    wrapped: &[u8],
-    kek: &SecretString,
-) -> Result<Zeroizing<[u8; KEY_LENGTH]>, KeyError> {
-    let opened = aead_open(
-        &wrapping_key(kek),
-        &associated(WRAP_DOMAIN, &[name]),
-        wrapped,
-    )?;
-    if opened.len() != KEY_LENGTH {
-        return Err(KeyError::DoesNotOpen);
-    }
-    let mut key = Zeroizing::new([0_u8; KEY_LENGTH]);
-    key.copy_from_slice(&opened);
-    Ok(key)
-}
-
-fn seal_payload(key: &[u8; KEY_LENGTH], name: &str, plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
-    aead_seal(
-        key,
-        &associated(FIELD_DOMAIN, &[name, "payload"]),
-        plaintext,
-    )
-}
-
-fn open_payload(
-    key: &[u8; KEY_LENGTH],
-    name: &str,
-    sealed: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-    aead_open(key, &associated(FIELD_DOMAIN, &[name, "payload"]), sealed)
-}
-
 struct PreparedSave {
     new_identity: NewSavedIdentity,
     key_reference: String,
@@ -1440,46 +1331,6 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         expires_at: p.max_unused_age.and_then(|age| p.now.checked_add(age)),
         warnings: Vec::new(),
     })
-}
-
-/// Reads at most `max_bytes` from `path` without a TOCTOU `metadata().len()`
-/// race (safe on FIFOs, `/dev/zero`, and growing files). Callers must run this
-/// on a blocking thread pool.
-///
-/// # Errors
-///
-/// Returns an error string if the file cannot be opened/read or exceeds
-/// `max_bytes`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "bounded blocking file reader intended exclusively for `TaskOwner::blocking` / `TaskStarter::blocking`"
-)]
-pub fn read_file_capped_blocking(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let display = path.display();
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("could not read `{display}`: {error}"))?;
-    let mut bytes = Vec::new();
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read `{display}`: {error}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "`{display}` exceeds the {} limit",
-            format_byte_limit(max_bytes)
-        ));
-    }
-    Ok(bytes)
-}
-
-fn format_byte_limit(max_bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
-    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
-        format!("{} MiB", max_bytes / MIB)
-    } else {
-        format!("{max_bytes} bytes")
-    }
 }
 
 #[cfg(test)]

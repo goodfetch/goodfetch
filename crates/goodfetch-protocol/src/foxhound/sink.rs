@@ -25,6 +25,13 @@ use crate::settings::ProjectSettings;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
+/// Environment variable supplying the destination connection string / URI.
+pub const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";
+/// Environment variable supplying the target collection / table / index name.
+pub const ENV_TARGET: &str = "GOODFETCH_SINK_TARGET";
+/// Environment variable supplying an optional explicit database / namespace name.
+pub const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
+
 /// The catalog destination a Sink delivers to (ADR 0026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -580,6 +587,62 @@ pub enum GuaranteeClass {
     /// A Record may arrive more than once; the receiver deduplicates on its
     /// delivery ID.
     AtLeastOnce,
+}
+
+impl GuaranteeClass {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fenced => "fenced",
+            Self::RecordFenced => "record_fenced",
+            Self::Keyed => "keyed",
+            Self::AtLeastOnce => "at_least_once",
+        }
+    }
+}
+
+/// Whether the query parameter `name` of a Sink's destination URL holds a
+/// credential, compared without regard to case: the engine and a first-party
+/// Sink process (ADR 0026) mask the same parameters' values (ADR 0015).
+#[must_use]
+pub fn is_credential_query_key(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "token"
+            | "secret"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "access_token"
+            | "auth"
+            | "sig"
+            | "signature"
+            | "sas"
+            | "secret_access_key"
+            | "aws_secret_access_key"
+            | "aws_session_token"
+            | "client_secret"
+            | "credentials"
+            | "service_account_key"
+            | "tlscertificatekeyfilepassword"
+            | "proxypassword"
+    )
+}
+
+/// Whether the property `name` of a MongoDB URL's `authMechanismProperties`
+/// holds a credential, compared without regard to case or the blanks around
+/// it.
+#[must_use]
+pub fn is_credential_property(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    ["token", "secret", "password", "credential", "key"]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 /// `crawl.min_sink_guarantee` (ADR 0026).

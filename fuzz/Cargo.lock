@@ -2569,6 +2569,8 @@ dependencies = [
  "psl",
  "rcgen",
  "redis",
+ "regex",
+ "regex-syntax 0.8.11",
  "rusqlite",
  "rustls",
  "secrecy",
@@ -2718,7 +2720,6 @@ dependencies = [
  "encoding_rs",
  "goodfetch-counted-work",
  "goodfetch-engine",
- "goodfetch-page",
  "goodfetch-protocol",
  "goodfetch-sync",
  "goodfetch-workspace-hack",
@@ -2884,6 +2885,7 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-workspace-hack",
  "icu_normalizer",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

@@ -13,6 +13,16 @@ use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::foxhound::sink::WriteMode;
 use serde_json::Value;
 
+/// Runs an asynchronous Sink operation on the current runtime from the
+/// driver's blocking thread. Each Sink keeps its own missing-runtime error.
+pub(crate) fn block_on_current<T, E>(
+    no_runtime: E,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| no_runtime)?;
+    handle.block_on(operation)
+}
+
 /// One copy of a Run: the Run, and the run epoch its lease gave this copy
 /// (ADR 0003). A copy with a lower epoch than another is a zombie.
 #[derive(Clone, Debug, PartialEq, Eq)]

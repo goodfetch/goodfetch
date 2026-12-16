@@ -464,7 +464,7 @@ fn scored(
                 site_files: attempt.site_files.as_ref(),
                 transport_answered: attempt.transport_answered,
             },
-            &waiting,
+            &attempt.leased,
             effect,
             &read.pool,
             now,

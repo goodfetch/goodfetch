@@ -22,9 +22,7 @@ use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::transport::Connection;
 use goodfetch_engine::{CallContext, CallError, wire};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{
-    CLOSED, HELLO, HelloParams, HelloResult, ProductVersion, Surface,
-};
+use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult, ProductVersion, Surface};
 use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE, EventsSubscribeParams};
 use goodfetch_protocol::governor::{RUN_SHARE, SystemInfo, WorkKind};
 use goodfetch_protocol::jsonrpc::RequestId;
@@ -41,7 +39,9 @@ use crate::sync::{AtomicU64, Mutex as StdMutex, Ordering};
 
 use super::calls::{CallsMap, LinkCalls, Outbound, ReverseCancelMap, TransportGeneration};
 use super::negotiation;
-use super::offline::{HostBackOutcome, HostKind, OFFLINE_PAUSE_REASON, OfflineSessionTracker};
+use super::offline::{
+    HostBackOutcome, HostKind, OFFLINE_PAUSE_REASON, OfflineSessionTracker, browser_quit,
+};
 use super::personal::{AcceptedPersonalHost, PersonalWaiterGuard};
 use super::reader::{LinkReader, spawn_writer};
 use super::{
@@ -557,11 +557,7 @@ impl BrowserHostLink {
         };
         match outcome {
             HostBackOutcome::Resumed | HostBackOutcome::Reopen => Ok(()),
-            HostBackOutcome::BrowserQuit => Err(CallError::new(
-                &CLOSED,
-                "the browser on the person's Browser host quit while it was offline",
-                &json!({ "by": "browser", "closed": "browser" }),
-            )),
+            HostBackOutcome::BrowserQuit => Err(browser_quit()),
         }
     }
 

@@ -159,7 +159,7 @@ impl From<PullFailure> for InstallError {
 }
 
 /// A pulled and unpacked Plugin bundle held in a staging folder beside the
-/// store until [`Self::commit`] moves it into place. Dropping it removes
+/// store until the checked installer moves it into place. Dropping it removes
 /// the staging folder and leaves the store untouched.
 pub struct StagedPlugin {
     name: String,
@@ -181,7 +181,7 @@ impl StagedPlugin {
     /// # Errors
     ///
     /// [`InstallError::Store`] if the store refuses the bundle.
-    pub async fn commit(
+    pub(crate) async fn commit(
         self,
         blocking: &BlockingThreads,
         store: &PluginStore,
@@ -204,7 +204,7 @@ impl StagedPlugin {
     /// # Errors
     ///
     /// [`InstallError::Store`] if the store refuses the bundle.
-    pub async fn commit_replace(
+    pub(crate) async fn commit_replace(
         self,
         blocking: &BlockingThreads,
         store: &PluginStore,
@@ -227,7 +227,13 @@ impl StagedPlugin {
 ///
 /// # Errors
 ///
-/// [`InstallError`] as [`install`] says; the store is untouched.
+/// [`InstallError`] if offline, the pull fails, the document or bundle
+/// is refused or staging fails. The store is untouched.
+///
+/// # Cancel safety
+///
+/// An unpack already on the blocking pool finishes after cancellation.
+/// Dropping the staged bundle removes its folder without installing it.
 pub async fn stage(
     reference: &Reference,
     fetching: &Fetching,
@@ -313,34 +319,6 @@ pub async fn stage(
             })
         })
         .await
-}
-
-/// Installs the Plugin `reference` pins into `store`, for the host's
-/// platform: pulls its index, its manifest and its bundle, each checked
-/// against its digest, unpacks the bundle into a staging folder beside the
-/// store and adds it, its files and links made inert on `blocking`.
-///
-/// # Errors
-///
-/// [`InstallError`] when `egress.offline` is set, the registry does not
-/// serve the artifact, a document is refused, the bundle is refused, the
-/// store refuses it, or the staging folder cannot be written; the store is
-/// then left as it was and the staging folder removed.
-///
-/// # Cancel safety
-///
-/// Dropping the future before the bundle's unpack leaves the store as it
-/// was; an unpack already on `blocking` finishes, and adds the Plugin or
-/// not as if the future were kept. The staging folder is removed either
-/// way.
-pub async fn install(
-    reference: &Reference,
-    fetching: &Fetching,
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-) -> Result<Installed, InstallError> {
-    let staged = stage(reference, fetching, blocking, store).await?;
-    staged.commit(blocking, store).await
 }
 
 /// The index or manifest of digest `digest`, asked for as `media_type`,

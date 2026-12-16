@@ -266,8 +266,7 @@ impl Primitives for SmtpSink {
     type Error = SmtpError;
 
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| SmtpError::NoRuntime)?;
-        handle.block_on(async {
+        crate::contract::block_on_current(SmtpError::NoRuntime, async {
             let client = self.open_session().await?;
             let _ = client.quit().await;
             Ok::<_, SmtpError>(())
@@ -279,8 +278,7 @@ impl Primitives for SmtpSink {
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| SmtpError::NoRuntime)?;
-        handle.block_on(self.send_batch(batch))?;
+        crate::contract::block_on_current(SmtpError::NoRuntime, self.send_batch(batch))?;
         Ok(Written::Delivered)
     }
 

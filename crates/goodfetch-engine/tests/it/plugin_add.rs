@@ -11,11 +11,8 @@ use std::path::{Path, PathBuf};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::pinned_download::Digest;
-use goodfetch_engine::plugin_add;
 use goodfetch_engine::plugin_lockfile;
 use goodfetch_engine::plugin_oci::TAR_GZIP_MEDIA_TYPE;
-use goodfetch_engine::plugin_store::PluginStore;
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::plugin::add::PluginAdded;
 use goodfetch_protocol::plugin::lockfile::{LOCKFILE_NAME, LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::{NetworkLevel, PluginKindName};
@@ -23,6 +20,7 @@ use goodfetch_test_support::TestEnv;
 
 use crate::downloads::{Received, StandIn};
 use crate::plugin_install::{Artifact, bundle, gzip, store};
+use crate::plugin_provenance::add_allowed_fixture;
 
 /// The Plugin `kettle`'s artifact, its bundle unpacked into the home of
 /// `env`.
@@ -43,15 +41,12 @@ fn add(
     artifact: &Artifact,
     lockfiles: &[&Path],
 ) -> Vec<(Result<PluginAdded, CallError>, Vec<Received>)> {
-    let store = PluginStore::new(store(env));
-    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
     goodfetch_test_support::runtime().block_on(async {
         let mut stand_in = StandIn::serve_with(artifact.answer(artifact.clone())).await;
         let reference = artifact.reference(&stand_in);
-        let fetching = stand_in.fetching();
         let mut outcomes = Vec::new();
         for lockfile in lockfiles {
-            let added = plugin_add::add(&reference, &fetching, &blocking, &store, lockfile).await;
+            let added = add_allowed_fixture(env, &stand_in, &reference, lockfile, None).await;
             outcomes.push((added, stand_in.requests()));
         }
         outcomes

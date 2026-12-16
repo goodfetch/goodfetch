@@ -135,6 +135,9 @@ fn discover_future_is_send() {
             Duration::from_secs(1),
             CancellationToken::new(),
             &owner,
+            std::sync::Arc::new(goodfetch_engine::BrowserRoots::from_environment(
+                &std::collections::BTreeMap::new(),
+            )),
         )
         .await;
     });

@@ -156,6 +156,29 @@ pub(crate) struct Within {
 }
 
 impl Stored {
+    /// Commit the pool row under the Run's configured sync policy before
+    /// publication. A caller lost before the job starts changes nothing.
+    pub(super) async fn commit_lend(
+        &self,
+        changes: goodfetch_session_pool::Changes,
+        request: std::sync::Weak<asks::LendRequest>,
+    ) -> Result<(), RunStateError> {
+        self.writer
+            .write_one_off(move |file| {
+                let Some(caller) = request.upgrade() else {
+                    return Ok(false);
+                };
+                if caller.lease.check().is_err() {
+                    return Ok(false);
+                }
+                changes.write(file)?;
+                Ok(true)
+            })
+            .await?
+            .then_some(())
+            .ok_or(RunStateError::Closed)
+    }
+
     /// The run file `writer` writes, admitting `within`, each work item it
     /// adds with no attempt keyed as `keys` key it, measured on `metrics`,
     /// whose counted work it counts on, a request a learned rule merges

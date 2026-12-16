@@ -14,6 +14,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::page::proxy::ProxyKind;
 use goodfetch_protocol::session_export::SavedProxyBinding;
+use rstest::rstest;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
@@ -54,6 +55,76 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
             format!(r#"{{"cookies":[{{"name":"sid","value":"{cookie}"}}]}}"#).into_bytes(),
         ),
     }
+}
+
+/// Same fixture key and owner name as the Run fixture, under the Saved
+/// identity domains. The layout-1 nonces are bytes 80..104 and 104..128.
+#[tokio::test]
+async fn stored_identity_key_and_payload_open_only_as_a_saved_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let path = home.saved_identities(&version);
+    let store = SavedIdentityStore::of(
+        path.clone(),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .save(
+            sample_identity("portal", "initial"),
+            "env:KEK".to_owned(),
+            kek("vector-kek"),
+            now,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let wrapped = vec![
+        0x01, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
+        0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x94, 0xa8, 0x38, 0x14, 0xa5,
+        0xe9, 0x6e, 0x56, 0xb1, 0x11, 0xd3, 0x2a, 0xc6, 0xbf, 0xc1, 0xb2, 0xff, 0xff, 0x86, 0xec,
+        0x10, 0x87, 0xfc, 0xfa, 0xac, 0xa3, 0x57, 0x28, 0x85, 0x9e, 0x3f, 0x3f, 0x00, 0xdf, 0x9d,
+        0x33, 0x91, 0xe0, 0x35, 0x8b, 0xbb, 0x84, 0xf7, 0x4c, 0x22, 0xc9, 0x19, 0x15,
+    ];
+    let payload = [
+        0x01, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0xb8, 0x11, 0xf9, 0xbc, 0xd2,
+        0x61, 0x92, 0x92, 0x23, 0xdc, 0x1d, 0x97, 0x1a, 0x6c, 0x43, 0xc0, 0x26, 0x19, 0x73, 0x9f,
+        0xc4, 0x8f, 0x0c, 0x8a, 0x3f, 0xd4, 0xfc, 0xe2, 0xf9, 0xfa, 0xca, 0x3b, 0xc9, 0x9f, 0xb7,
+        0x72, 0x02, 0x19, 0xf9, 0x82, 0xd3, 0x1a, 0xe5, 0xe6, 0xcc, 0x2f, 0x58, 0xcc, 0x0a, 0xb0,
+        0x65, 0x88, 0x31, 0x5c, 0x35, 0xa7, 0x5c, 0xf8, 0xa2, 0xf9, 0xfb, 0x94,
+    ];
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let updated = conn
+        .prepare_cached(
+            "UPDATE saved_identities SET wrapped_key = ?1, sealed_payload = ?2 WHERE name = 'portal'",
+        )
+        .unwrap()
+        .execute((&wrapped, &payload))
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let (sealed, _) = store
+        .load_sealed("portal".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    let loaded = sealed.unwrap().open(&kek("vector-kek")).unwrap();
+    assert_eq!(
+        loaded.payload_plaintext.as_slice(),
+        br#"{"cookies":[{"name":"sid","value":"fixture"}]}"#
+    );
+    let run_id = goodfetch_protocol::run::RunId::parse("portal").unwrap();
+    let wrapped = crate::run_key::Wrapped::from_bytes(wrapped);
+    assert!(matches!(
+        crate::run_key::RunKey::unwrap(run_id, &wrapped, &kek("vector-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
 }
 
 #[tokio::test]
@@ -769,6 +840,40 @@ async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails
         cache.lookup(&part, &request, now).await,
         Lookup::Miss
     ));
+}
+
+#[rstest]
+#[case::empty(b"", 0, true)]
+#[case::zero_limit(b"x", 0, false)]
+#[case::exact_limit(b"abc", 3, true)]
+#[case::one_byte_over(b"abcd", 3, false)]
+#[case::largest_limit(b"abc", u64::MAX, true)]
+#[tokio::test]
+async fn import_reads_the_whole_file_or_refuses_it_at_the_byte_limit(
+    #[case] bytes: &[u8],
+    #[case] limit: u64,
+    #[case] fits: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("import");
+    std::fs::write(&path, bytes).unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let read = store
+        .read_file_capped(path.display().to_string(), limit)
+        .await;
+    if fits {
+        assert_eq!(read.unwrap(), bytes);
+    } else {
+        assert!(read.is_err());
+    }
 }
 
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -112,6 +112,13 @@ pub(crate) struct DriveArgs {
 /// Run it as one of the Run's tasks to its end: dropped, it leaves its
 /// leases to the next writer, which counts them as lost.
 pub(crate) async fn drive(mut args: DriveArgs) {
+    if let Some(router) = args.arrivals.invariants.partition_router()
+        && let Some(stop) = router.wait_for_start(args.run.identity()).await
+    {
+        args.run.end(Ending::Stopped(stop)).await;
+        args.crawls.close(args.run.identity().id()).await;
+        return;
+    }
     let resolved = args.settings.resolved();
     // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
     let hooks = std::sync::Arc::new(Hooks::of(

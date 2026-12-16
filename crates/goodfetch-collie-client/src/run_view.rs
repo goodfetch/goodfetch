@@ -80,6 +80,21 @@ impl StoredBytes {
     }
 }
 
+impl Core {
+    fn view_call<T, P>(&self, method: &'static str, params: P) -> Call<T, P>
+    where
+        T: DeserializeOwned + Send + 'static,
+        P: Serialize + Send + 'static,
+    {
+        let params = if self.is_closed() {
+            Err(Error::closed())
+        } else {
+            Ok(params)
+        };
+        Call::new(self.sender(), self.redirect_slot(), method, params)
+    }
+}
+
 /// A Run named by its Run ID, opened as a view: one another program
 /// started, such as a detached Run. It takes no writer role.
 #[derive(Debug, Clone)]
@@ -98,24 +113,6 @@ impl RunView {
     /// The Run's ID, which names it for good. Read without a round trip.
     pub fn id(&self) -> &RunId {
         &self.run_id
-    }
-
-    fn call<T, P>(&self, method: &'static str, params: P) -> Call<T, P>
-    where
-        T: DeserializeOwned + Send + 'static,
-        P: Serialize + Send + 'static,
-    {
-        let params = if self.core.is_closed() {
-            Err(Error::closed())
-        } else {
-            Ok(params)
-        };
-        Call::new(
-            self.core.sender(),
-            self.core.redirect_slot(),
-            method,
-            params,
-        )
     }
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
@@ -152,7 +149,7 @@ impl RunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn report(&self) -> Call<Answer<RunReport>, RunParams> {
         warn_operation(RUN_REPORT.name);
-        self.call(
+        self.core.view_call(
             RUN_REPORT.name,
             RunParams {
                 run_id: self.run_id.clone(),
@@ -172,17 +169,18 @@ impl RunView {
     pub fn trace(&self) -> Call<Option<RunTrace>, RunParams> {
         warn_operation(RUN_TRACE.name);
         let core = self.core.clone();
-        self.call(
-            RUN_TRACE.name,
-            RunParams {
-                run_id: self.run_id.clone(),
-            },
-        )
-        .map(move |result: RunTraceResult| {
-            result
-                .trace
-                .map(|descriptor| RunTrace::new(core, descriptor))
-        })
+        self.core
+            .view_call(
+                RUN_TRACE.name,
+                RunParams {
+                    run_id: self.run_id.clone(),
+                },
+            )
+            .map(move |result: RunTraceResult| {
+                result
+                    .trace
+                    .map(|descriptor| RunTrace::new(core, descriptor))
+            })
     }
 
     /// Read-only view of the Run's Key-value store (ADRs 0102 and 0103):
@@ -246,22 +244,17 @@ impl futures_core::Stream for ViewProgress {
             return Poll::Ready(None);
         }
         let read = following.read.get_or_insert_with(|| {
-            let params = if following.core.is_closed() {
-                Err(Error::closed())
-            } else {
-                Ok(RunProgressParams {
-                    run_id: following.run_id.clone(),
-                    after: following.after,
-                })
-            };
             Mutex::new(
-                Call::new(
-                    following.core.sender(),
-                    following.core.redirect_slot(),
-                    RUN_PROGRESS_READ.name,
-                    params,
-                )
-                .into_future(),
+                following
+                    .core
+                    .view_call(
+                        RUN_PROGRESS_READ.name,
+                        RunProgressParams {
+                            run_id: following.run_id.clone(),
+                            after: following.after,
+                        },
+                    )
+                    .into_future(),
             )
         });
         let answer = ready!(read.get_mut().as_mut().poll(context));
@@ -289,24 +282,6 @@ impl KeyValueStoreView {
         self.core.runtime()
     }
 
-    fn call<T, P>(&self, method: &'static str, params: P) -> Call<T, P>
-    where
-        T: DeserializeOwned + Send + 'static,
-        P: Serialize + Send + 'static,
-    {
-        let params = if self.core.is_closed() {
-            Err(Error::closed())
-        } else {
-            Ok(params)
-        };
-        Call::new(
-            self.core.sender(),
-            self.core.redirect_slot(),
-            method,
-            params,
-        )
-    }
-
     fn key_params(&self, key: String) -> KeyValueStoreKeyParams {
         KeyValueStoreKeyParams {
             run_id: self.run_id.clone(),
@@ -328,7 +303,8 @@ impl KeyValueStoreView {
     ) -> Call<Option<T>, KeyValueStoreKeyParams> {
         warn_operation(KEY_VALUE_STORE_GET.name);
         let key = key.into();
-        self.call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
+        self.core
+            .view_call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
             .try_map(move |held: KeyValueStoreValue| read_back(&key, held.value))
     }
 
@@ -344,7 +320,8 @@ impl KeyValueStoreView {
         warn_operation(KEY_VALUE_STORE_GET.name);
         let key = key.into();
         let schema = schema.clone();
-        self.call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
+        self.core
+            .view_call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
             .try_map(move |held: KeyValueStoreValue| {
                 if held.value.is_null() {
                     return Ok(None);
@@ -365,7 +342,8 @@ impl KeyValueStoreView {
         key: impl Into<String>,
     ) -> Call<Option<StoredBytes>, KeyValueStoreKeyParams> {
         warn_operation(KEY_VALUE_STORE_GET_BYTES.name);
-        self.call(KEY_VALUE_STORE_GET_BYTES.name, self.key_params(key.into()))
+        self.core
+            .view_call(KEY_VALUE_STORE_GET_BYTES.name, self.key_params(key.into()))
             .map(|held: KeyValueStoreBytesValue| {
                 held.bytes.map(|bytes| StoredBytes {
                     content: bytes.content.into_bytes(),

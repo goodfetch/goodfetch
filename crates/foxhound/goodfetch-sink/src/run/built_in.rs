@@ -20,7 +20,10 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
 use goodfetch_protocol::egress::EGRESS_NO_PRIVATE_ENDPOINTS;
-use goodfetch_protocol::foxhound::sink::{SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode};
+use goodfetch_protocol::foxhound::sink::{
+    SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode, is_credential_property,
+    is_credential_query_key,
+};
 use goodfetch_protocol::plugin::approvals::{
     NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails, fix as plugin_fix,
 };
@@ -373,9 +376,40 @@ impl Destination<'_> {
         secrets: &RunSecrets,
         owner: &TaskStarter,
         clock: Clock,
-        mut run: RunCopy,
+        run: RunCopy,
         keep_destination_epoch: bool,
     ) -> Result<Driver<BuiltInSink>, OpenError> {
+        self.open_inner(secrets, owner, clock, run, keep_destination_epoch, None)
+            .await
+    }
+
+    /// Opens the destination for a live Run, checking `activation.ensure_live`
+    /// after secret resolution and on the blocking thread before creating local
+    /// SQLite/DuckDB destination files.
+    pub(super) async fn open_live(
+        &self,
+        secrets: &RunSecrets,
+        owner: &TaskStarter,
+        clock: Clock,
+        run: RunCopy,
+        activation: Arc<super::notify::Activation>,
+    ) -> Result<Driver<BuiltInSink>, OpenError> {
+        self.open_inner(secrets, owner, clock, run, false, Some(activation))
+            .await
+    }
+
+    async fn open_inner(
+        &self,
+        secrets: &RunSecrets,
+        owner: &TaskStarter,
+        clock: Clock,
+        mut run: RunCopy,
+        keep_destination_epoch: bool,
+        activation: Option<Arc<super::notify::Activation>>,
+    ) -> Result<Driver<BuiltInSink>, OpenError> {
+        if let Some(activation) = &activation {
+            activation.ensure_live().map_err(OpenError::Refused)?;
+        }
         let mode = self.settings.mode.unwrap_or_default();
         let mut throughput = Throughput::from_settings(
             self.settings.sink_type,
@@ -401,6 +435,9 @@ impl Destination<'_> {
                         secrets,
                     )
                     .await?;
+                if let Some(activation) = &activation {
+                    activation.ensure_live().map_err(OpenError::Refused)?;
+                }
                 self.open_sink_process(spec, resolved_dest, mode, secrets, owner, clock)
                     .await?
             }
@@ -414,6 +451,9 @@ impl Destination<'_> {
                         secrets,
                     )
                     .await?;
+                if let Some(activation) = &activation {
+                    activation.ensure_live().map_err(OpenError::Refused)?;
+                }
                 self.open_built_in(
                     resolved_dest,
                     mode,
@@ -423,6 +463,7 @@ impl Destination<'_> {
                     &mut run,
                     &mut throughput,
                     keep_destination_epoch,
+                    activation,
                 )
                 .await?
             }
@@ -616,7 +657,8 @@ impl Destination<'_> {
         run: &mut RunCopy,
         throughput: &mut Throughput,
         keep_destination_epoch: bool,
-    ) -> Result<BuiltInSink, String> {
+        activation: Option<Arc<super::notify::Activation>>,
+    ) -> Result<BuiltInSink, OpenError> {
         let schema_cfg = self.settings.schema.as_ref();
         let contract = schema_cfg.and_then(|s| s.contract).unwrap_or_default();
         let flatten = schema_cfg.and_then(|s| s.flatten).unwrap_or(false);
@@ -629,6 +671,7 @@ impl Destination<'_> {
                         &run.run_id,
                         keep_destination_epoch,
                         owner,
+                        activation,
                     )
                     .await?;
                 if let Some(existing) = existing_epoch {
@@ -649,7 +692,9 @@ impl Destination<'_> {
                 | SinkType::AzureBlob
                 | SinkType::Sftp
                 | SinkType::Ftp),
-            ) => self.open_files_sink(sink_type, &resolved_dest, clock).await,
+            ) => Ok(self
+                .open_files_sink(sink_type, &resolved_dest, clock)
+                .await?),
             Some(
                 sink_type @ (SinkType::Postgres
                 | SinkType::Supabase
@@ -665,6 +710,7 @@ impl Destination<'_> {
                     owner,
                     run,
                     keep_destination_epoch,
+                    activation,
                 )
                 .await
             }
@@ -675,12 +721,12 @@ impl Destination<'_> {
                     self.settings.target.as_deref(),
                     self.endpoint.clone(),
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| OpenError::Failed(err.to_string()))?;
                 Ok(BuiltInSink::Smtp(smtp))
             }
-            other => Err(format!(
+            other => Err(OpenError::Failed(format!(
                 "Sink type `{other:?}` is not deliverable by this engine"
-            )),
+            ))),
         }
     }
 
@@ -698,7 +744,8 @@ impl Destination<'_> {
         owner: &TaskStarter,
         run: &mut RunCopy,
         keep_destination_epoch: bool,
-    ) -> Result<BuiltInSink, String> {
+        activation: Option<Arc<super::notify::Activation>>,
+    ) -> Result<BuiltInSink, OpenError> {
         match sink_type {
             SinkType::Postgres | SinkType::Supabase => {
                 self.judge_destination_endpoint(resolved_dest.expose_secret())
@@ -716,7 +763,9 @@ impl Destination<'_> {
                     flatten,
                     owner.clone(),
                 )
-                .map_err(|_| "could not configure PostgreSQL Sink destination".to_owned())?;
+                .map_err(|_| {
+                    OpenError::Failed("could not configure PostgreSQL Sink destination".to_owned())
+                })?;
                 if keep_destination_epoch
                     && let Ok(Some(existing)) = pg.current_epoch(&run.run_id).await
                 {
@@ -733,8 +782,13 @@ impl Destination<'_> {
                     .as_deref()
                     .unwrap_or(DEFAULT_MYSQL_TARGET);
                 let mut mysql =
-                    MySqlSink::from_secret(resolved_dest, table, mode, contract, flatten)
-                        .map_err(|_| "could not configure MySQL Sink destination".to_owned())?;
+                    MySqlSink::from_secret(resolved_dest, table, mode, contract, flatten).map_err(
+                        |_| {
+                            OpenError::Failed(
+                                "could not configure MySQL Sink destination".to_owned(),
+                            )
+                        },
+                    )?;
                 if keep_destination_epoch
                     && let Ok(Some(existing)) = mysql.current_epoch(&run.run_id).await
                 {
@@ -753,14 +807,21 @@ impl Destination<'_> {
                 let run_id = run.run_id.clone();
                 let (duck, existing_epoch) = owner
                     .blocking(move || {
+                        if let Some(activation) = activation {
+                            activation.ensure_live().map_err(OpenError::Refused)?;
+                        }
                         let duck = DuckDbSink::open(&path, table, mode, contract, flatten)
-                            .map_err(|_| "could not open DuckDB Sink destination".to_owned())?;
+                            .map_err(|_| {
+                                OpenError::Failed(
+                                    "could not open DuckDB Sink destination".to_owned(),
+                                )
+                            })?;
                         let existing = if keep_destination_epoch {
                             duck.current_epoch(&run_id).ok().flatten()
                         } else {
                             None
                         };
-                        Ok::<_, String>((duck, existing))
+                        Ok::<_, OpenError>((duck, existing))
                     })
                     .await?;
                 if let Some(existing) = existing_epoch {
@@ -768,7 +829,9 @@ impl Destination<'_> {
                 }
                 Ok(BuiltInSink::DuckDb(duck))
             }
-            other => Err(format!("Sink type `{other:?}` is not a SQL Sink")),
+            other => Err(OpenError::Failed(format!(
+                "Sink type `{other:?}` is not a SQL Sink"
+            ))),
         }
     }
 
@@ -878,7 +941,8 @@ impl Destination<'_> {
         run_id: &str,
         keep_destination_epoch: bool,
         owner: &TaskStarter,
-    ) -> Result<(SqliteSink, Option<u64>), String> {
+        activation: Option<Arc<super::notify::Activation>>,
+    ) -> Result<(SqliteSink, Option<u64>), OpenError> {
         let target = self
             .settings
             .target
@@ -889,22 +953,24 @@ impl Destination<'_> {
         let run_id_owned = run_id.to_owned();
         owner
             .blocking(move || {
-                let connection = Connection::open(path)?;
+                if let Some(activation) = activation {
+                    activation.ensure_live().map_err(OpenError::Refused)?;
+                }
+                let connection = Connection::open(path).map_err(|error| {
+                    OpenError::Failed(format!(
+                        "its SQLite database did not open ({:?})",
+                        error.sqlite_error_code()
+                    ))
+                })?;
                 let sqlite = SqliteSink::new(connection, &target)
                     .with_mode(mode)
                     .with_schema(schema);
                 let existing = keep_destination_epoch
                     .then(|| sqlite.current_epoch(&run_id_owned))
                     .flatten();
-                Ok::<_, rusqlite::Error>((sqlite, existing))
+                Ok((sqlite, existing))
             })
             .await
-            .map_err(|error| {
-                format!(
-                    "its SQLite database did not open ({:?})",
-                    error.sqlite_error_code()
-                )
-            })
     }
 
     async fn open_webhook(
@@ -1309,62 +1375,27 @@ fn join_secret_variants(mask: &Mask, placeholder: &str, raw: &str) {
     }
 }
 
-fn is_credential_query_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "token"
-            | "secret"
-            | "key"
-            | "api_key"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "pass"
-            | "pwd"
-            | "access_token"
-            | "auth"
-            | "sig"
-            | "signature"
-            | "sas"
-            | "secret_access_key"
-            | "aws_secret_access_key"
-            | "aws_session_token"
-            | "client_secret"
-            | "credentials"
-            | "service_account_key"
-            | "tlscertificatekeyfilepassword"
-            | "proxypassword"
-    )
-}
-
 fn mask_query_secret(mask: &Mask, placeholder: &str, raw_key: &str, raw_value: &str) {
     if raw_value.is_empty() {
         return;
     }
-    let lower = crate::contract::percent_decode(raw_key).to_ascii_lowercase();
-    if lower == "authmechanismproperties" {
+    let key = crate::contract::percent_decode(raw_key);
+    if key.eq_ignore_ascii_case("authMechanismProperties") {
         for candidate in [
             raw_value.to_owned(),
             crate::contract::percent_decode(raw_value),
         ] {
             for prop in candidate.split(',') {
-                if let Some((prop_key, prop_val)) = prop.split_once(':') {
-                    let prop_lower = prop_key.trim().to_ascii_lowercase();
-                    if prop_lower == "aws_session_token"
-                        || prop_lower.contains("token")
-                        || prop_lower.contains("secret")
-                        || prop_lower.contains("password")
-                        || prop_lower.contains("credential")
-                        || prop_lower.contains("key")
-                    {
-                        join_secret_variants(mask, placeholder, prop_val.trim());
-                    }
+                if let Some((prop_key, prop_val)) = prop.split_once(':')
+                    && is_credential_property(prop_key)
+                {
+                    join_secret_variants(mask, placeholder, prop_val.trim());
                 }
             }
         }
         return;
     }
-    if is_credential_query_key(&lower) {
+    if is_credential_query_key(&key) {
         join_secret_variants(mask, placeholder, raw_value);
     }
 }

@@ -74,16 +74,16 @@ mod state_import;
 mod sync;
 mod trace;
 pub mod turns;
-pub mod url_pattern;
 mod version_check;
 mod wall_state;
 mod walls;
 
-pub use access_mode::{SigningPlan, run_signing_plan, run_signing_plan_for_sources};
+pub use access_mode::{SigningPlan, run_signing_plan_for_sources};
 pub use browser_run::BrowserRun;
 pub use cdp::launch::{CdpEndpoint, Launcher};
 pub use clean_up_versions::manifest_file;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
+pub use goodfetch_engine::url_pattern;
 pub use human_input::{CURSORY_NAME, cursory_pin};
 pub use pages::{browser_host_contribution, contribution, contribution_with};
 pub use placeholders::HeaderPlaceholders;

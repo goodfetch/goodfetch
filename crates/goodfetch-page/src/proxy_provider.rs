@@ -43,7 +43,7 @@ use goodfetch_protocol::run::warning::PROXY_EXIT_MAY_CHANGE;
 use goodfetch_protocol::usage::PROXY_BYTES;
 use tokio::sync::oneshot;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::Mutex;
 
 /// A GB, the unit a metered proxy is priced in.
 const GB: u128 = 1_000_000_000;
@@ -662,7 +662,7 @@ impl ProxyUsage {
     /// Session's price.
     async fn settled(&self, allowance: Allowance, used: u64) {
         let cost = match &self.price {
-            Some(price) => self.tally.lock().await.add(used, price.millionths),
+            Some(price) => self.tally.lock().add(used, price.millionths),
             None => 0,
         };
         if let Err(error) = self.charging.settle_part(allowance, used, cost).await {

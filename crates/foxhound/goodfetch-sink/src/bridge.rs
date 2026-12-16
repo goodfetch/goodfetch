@@ -88,9 +88,9 @@ static FOLDER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 const MAX_BRIDGE_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Container path where the read-only Bridge Sink configuration file is mounted.
-pub const CONTAINER_CONFIG_PATH: &str = "/goodfetch/config.json";
+const CONTAINER_CONFIG_PATH: &str = "/goodfetch/config.json";
 /// Container path where the read-only Airbyte catalog file is mounted.
-pub const CONTAINER_CATALOG_PATH: &str = "/goodfetch/catalog.json";
+const CONTAINER_CATALOG_PATH: &str = "/goodfetch/catalog.json";
 
 /// A validated digest-pinned container image reference (`<name>@sha256:<64 hex>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -930,9 +930,7 @@ impl Primitives for BridgeSink {
     type Error = BridgeSinkError;
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| BridgeSinkError::NoRuntime)?;
-        handle.block_on(self.probe_async(run))
+        crate::contract::block_on_current(BridgeSinkError::NoRuntime, self.probe_async(run))
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
@@ -944,9 +942,10 @@ impl Primitives for BridgeSink {
         batch: &Batch,
         timeout: Duration,
     ) -> Result<Written, Self::Error> {
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| BridgeSinkError::NoRuntime)?;
-        handle.block_on(self.write_async(batch, timeout))
+        crate::contract::block_on_current(
+            BridgeSinkError::NoRuntime,
+            self.write_async(batch, timeout),
+        )
     }
 
     fn finish(&mut self, _run: &RunCopy) -> Result<Written, Self::Error> {
@@ -979,7 +978,7 @@ impl Primitives for BridgeSink {
 
 /// Helper to read `egress.offline` from resolved settings.
 #[must_use]
-pub fn is_offline(resolved: &Resolved) -> bool {
+pub(crate) fn is_offline(resolved: &Resolved) -> bool {
     resolved.value(&EGRESS_OFFLINE).as_bool().unwrap_or(false)
 }
 

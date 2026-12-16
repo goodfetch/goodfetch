@@ -19,7 +19,6 @@ use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::rpc::send_events;
 use goodfetch_engine::runs::ExternalDriverGuard;
 use goodfetch_engine::{CallContext, CallError, CallStream, Contribution, Handler};
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::events::Position;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::cdp_session::{
@@ -35,7 +34,7 @@ use tokio::sync::watch;
 use super::{Pages, check_chromium_family, check_lease, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
-use crate::errors::Call;
+use crate::errors::{Call, Closed, closed};
 use crate::lending::{self, CommandDecision};
 use crate::pool::Hold;
 use crate::sessions::OpenPage;
@@ -485,10 +484,9 @@ fn cdp_command_refused(method: String, reason: &'static str) -> CallError {
 }
 
 fn cdp_session_closed(id: &CdpSessionId) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::CdpSession(id),
         format!("CDP session `{}` is closed", id.0),
-        &json!({ "cdp_session_id": id.0 }),
     )
 }
 

@@ -14,7 +14,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use goodfetch_engine::CallError;
+use goodfetch_engine::{BrowserRoots, CallError};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::session::{
     PROFILE_DIRECTORY_BROWSER_MISMATCH, PROFILE_DIRECTORY_IN_USE,
@@ -39,6 +39,7 @@ pub(crate) struct ProfileDirectory {
 /// Validates `path` for launching `browser` in place (runs inside
 /// `owner.blocking(...)`).
 pub(crate) fn inspect(
+    roots: &BrowserRoots,
     path: &Path,
     browser: BrowserName,
     chromium_profile: Option<&str>,
@@ -51,7 +52,7 @@ pub(crate) fn inspect(
         validate_chromium_profile_name(profile_name)?;
     }
 
-    if is_default_browser_data_dir(path) {
+    if is_default_browser_data_dir(roots, path) {
         return Err(CallError::new(
             &PROFILE_DIRECTORY_IN_USE,
             format!(
@@ -126,11 +127,11 @@ fn check_browser_family(
             &PROFILE_DIRECTORY_BROWSER_MISMATCH,
             format!(
                 "Profile directory `{display}` is a Firefox profile, not `{}`.",
-                browser_name(browser)
+                browser.as_str()
             ),
             &ProfileDirectoryBrowserMismatchDetails {
                 path: display.to_owned(),
-                expected: browser_name(browser).to_owned(),
+                expected: browser.as_str().to_owned(),
                 found: "firefox".to_owned(),
             },
         ));
@@ -140,11 +141,11 @@ fn check_browser_family(
             &PROFILE_DIRECTORY_BROWSER_MISMATCH,
             format!(
                 "Profile directory `{display}` is a Chromium-family profile, not `{}`.",
-                browser_name(browser)
+                browser.as_str()
             ),
             &ProfileDirectoryBrowserMismatchDetails {
                 path: display.to_owned(),
-                expected: browser_name(browser).to_owned(),
+                expected: browser.as_str().to_owned(),
                 found: "chromium".to_owned(),
             },
         ));
@@ -154,7 +155,7 @@ fn check_browser_family(
             &CAPABILITY_UNAVAILABLE,
             format!(
                 "This engine launches `profile_directory` in place only for Chromium-family browsers so far, not `{}`.",
-                browser_name(browser)
+                browser.as_str()
             ),
             &CapabilityUnavailableDetails {
                 key: SESSION_SOURCE.name.to_owned(),
@@ -172,13 +173,13 @@ fn check_browser_family(
             &PROFILE_DIRECTORY_BROWSER_MISMATCH,
             format!(
                 "Profile directory `{display}` is a `{}` profile, not `{}`.",
-                browser_name(detected_brand),
-                browser_name(browser)
+                detected_brand.as_str(),
+                browser.as_str()
             ),
             &ProfileDirectoryBrowserMismatchDetails {
                 path: display.to_owned(),
-                expected: browser_name(browser).to_owned(),
-                found: browser_name(detected_brand).to_owned(),
+                expected: browser.as_str().to_owned(),
+                found: detected_brand.as_str().to_owned(),
             },
         ));
     }
@@ -267,17 +268,6 @@ fn check_version(path: &Path, display: &str, browser_major: Option<u32>) -> Resu
     Ok(())
 }
 
-fn browser_name(browser: BrowserName) -> &'static str {
-    match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    }
-}
-
 /// Per-OS default user data directory subpaths for a Chromium-family browser.
 #[derive(Clone, Copy)]
 struct DefaultDataSubpaths {
@@ -328,40 +318,23 @@ const fn default_data_subpaths(browser: BrowserName) -> Option<DefaultDataSubpat
     }
 }
 
-/// Returns the OS default user data directory for `browser`, when known.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads HOME/XDG_CONFIG_HOME/LOCALAPPDATA purely for path lookup inside blocking inspection"
-)]
-pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
+/// The OS default user data directory for `browser`, when known.
+pub(crate) fn default_user_data_dir(roots: &BrowserRoots, browser: BrowserName) -> Option<PathBuf> {
     let subpaths = default_data_subpaths(browser)?;
     if cfg!(target_os = "macos") {
-        let home = PathBuf::from(std::env::var("HOME").ok()?);
-        Some(home.join(subpaths.macos))
+        Some(roots.home()?.join(subpaths.macos))
     } else if cfg!(windows) {
-        let local = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?);
-        Some(local.join(subpaths.windows))
+        Some(roots.local_app_data()?.join(subpaths.windows))
+    } else if let Some(config) = roots.config_home() {
+        Some(config.join(subpaths.linux))
     } else {
-        let config_root = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })?;
-        Some(config_root.join(subpaths.linux))
+        Some(roots.home()?.join(".config").join(subpaths.linux))
     }
 }
 
-/// Whether `path` matches or sits inside a browser's OS default user data
-/// directory.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads HOME/XDG_CONFIG_HOME/LOCALAPPDATA purely for path comparison inside blocking inspection"
-)]
-fn is_default_browser_data_dir(path: &Path) -> bool {
+/// Protect every known default directory, even when it belongs to a
+/// different OS or the active Linux config root overrides `~/.config`.
+fn is_default_browser_data_dir(roots: &BrowserRoots, path: &Path) -> bool {
     let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut defaults: Vec<PathBuf> = Vec::new();
     let linux_subpaths = || {
@@ -371,14 +344,10 @@ fn is_default_browser_data_dir(path: &Path) -> bool {
             .map(|subpaths| subpaths.linux)
             .chain(LINUX_EXTRA_CHROME_DIRS.iter().copied())
     };
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        let xdg = PathBuf::from(xdg);
+    if let Some(xdg) = roots.config_home() {
         defaults.extend(linux_subpaths().map(|sub| xdg.join(sub)));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let home = PathBuf::from(home);
+    if let Some(home) = roots.home() {
         // Linux defaults
         let config = home.join(".config");
         defaults.extend(linux_subpaths().map(|sub| config.join(sub)));
@@ -390,8 +359,7 @@ fn is_default_browser_data_dir(path: &Path) -> bool {
                 .map(|subpaths| home.join(subpaths.macos)),
         );
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
+    if let Some(local) = roots.local_app_data() {
         defaults.extend(
             KNOWN_BROWSERS
                 .into_iter()
@@ -446,7 +414,7 @@ fn parse_major(version: &str) -> Option<u32> {
     clippy::disallowed_methods,
     reason = "called inside blocking inspect()"
 )]
-pub(crate) fn read_profile_locale(path: &Path, chromium_profile: Option<&str>) -> Option<String> {
+fn read_profile_locale(path: &Path, chromium_profile: Option<&str>) -> Option<String> {
     let subdir = validated_subdir(chromium_profile)?;
     if let Ok(text) = std::fs::read_to_string(path.join(subdir).join("Preferences"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)

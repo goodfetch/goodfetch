@@ -85,6 +85,18 @@ pub fn registrable(key: &str) -> Option<&str> {
     psl::domain_str(key)
 }
 
+/// The domain key of a domain name under the full Public Suffix List
+/// (ADR 0004), keeping the name itself when it has no registrable domain.
+/// The caller handles addresses and supplies a name without trailing dots.
+/// Keep its spelling. Browser URLs use IDNA, while Frontier queues persist
+/// the spelling in the request, which a resume must be able to find.
+pub fn domain_key(name: String) -> String {
+    match psl::domain_str(&name) {
+        Some(domain) => domain.to_owned(),
+        None => name,
+    }
+}
+
 /// A value for each listed host or domain, as `tls.trusted_cas`,
 /// `tls.accept_invalid_certs` and `tls.client_certificates` list them:
 /// each entry covers its host and that host's subdomains, keyed as [`key`]

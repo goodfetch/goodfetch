@@ -459,6 +459,96 @@ fn last_cookie_deletion_without_page_persists_across_engine_restart() {
     );
 }
 
+/// A changed project default applies to new Sessions only. A lost login on
+/// the resumed Session must never bring in the new account (ADR 0092).
+/// Covers: `setting:session.source`, `error:logged_out`
+#[test]
+fn a_resumed_session_without_a_source_skips_reimport_from_a_new_project_default() {
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{
+        RealRpcClient, dependencies as browser_dependencies, proving_ground_settings,
+        real_collie_engine,
+    };
+
+    async fn phase<T>(deps: Dependencies, work: impl AsyncFnOnce(&mut RealRpcClient) -> T) -> T {
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            let result = work(&mut client).await;
+            client.close().await;
+            result
+        };
+        let (ended, result) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.expect("attached engine stopped");
+        result
+    }
+
+    let env = TestEnv::new();
+    let ground = ProvingGround::start(&env, 4784).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let deps = || browser_dependencies(env.home(), &cache, Clock::system());
+    let run = json!({ "run_id": "no-import" });
+    let settings = proving_ground_settings(
+        &ground,
+        serde_json::Map::from_iter([(
+            "session".to_owned(),
+            json!({
+                "page_check": { "login_page": { "kind": "glob", "pattern": "**/" } },
+                "recovery": { "agent": false, "human_pause": false }
+            }),
+        )]),
+    );
+    let mut resume = run.clone();
+    resume["settings"] = Value::Object(settings);
+    resume["project"] = json!({
+        "path": "goodfetch.toml",
+        "settings": { "session": { "source": {
+            "kind": "cookie_header", "header": "account=new", "domain": "1.navigation.test"
+        } } }
+    });
+
+    live_runtime().block_on(async {
+        let original = phase(deps(), async |client| {
+            client.call("run.start", &run).await;
+            let session = client.call("run.new_session", &run).await;
+            client.call("run.pause", &run).await;
+            session
+        })
+        .await;
+
+        phase(deps(), async |client| {
+            client.call("run.resume", &resume).await;
+            let new_session = client.call("run.new_session", &run).await;
+            let seeded = client.call("session.cookies", &new_session).await;
+            assert_eq!(seeded["cookies"][0]["value"], "new");
+
+            let page = client.call("session.new_page", &original).await;
+            let reply = client
+                .ask(
+                    "page.goto",
+                    &json!({
+                        "page_id": page["page_id"], "url": ground.url("1.navigation.test", "/")
+                    }),
+                )
+                .await;
+            let error = &reply["error"]["data"];
+            assert_eq!(error["code"], "logged_out", "{reply}");
+            assert_eq!(error["steps"][1]["step"], "reimport");
+            assert_eq!(error["steps"][1]["outcome"], "skipped", "{error}");
+            let cookies = client.call("session.cookies", &original).await;
+            assert_eq!(cookies["cookies"], json!([]));
+            client.call("run.finish", &run).await;
+        })
+        .await;
+    });
+}
+
 /// Compares omitted `source`, explicit `null`, and explicit `source`, verifies
 /// `session.source` in Session `settings` is refused with
 /// `setting_not_applicable`, verifies closed Sessions stay closed across

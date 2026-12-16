@@ -35,7 +35,7 @@ use goodfetch_protocol::foxhound::hook::{
 use goodfetch_protocol::foxhound::outcomes::{AttemptError, SkipReason};
 use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HOOK_FAILED, HeaderForbiddenDetails, HookFailedDetails,
-    is_forbidden_request_header,
+    is_forbidden_request_header, is_http_token,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
@@ -55,7 +55,7 @@ use crate::delivery::failure::AttemptFailure;
 use crate::hooks::Hooks;
 use crate::lease::WorkItemLease;
 use crate::policy::lease_for;
-use crate::work_items::{Leased, is_http_token_byte};
+use crate::work_items::Leased;
 
 /// What one Hook call needs from its attempt, borrowed without pulling the
 /// rest of the attempt into this module.
@@ -469,7 +469,7 @@ fn apply_before_request_headers(
 
 fn check_hook_header_name(name: &str) -> Result<(), Answer> {
     hostile_input::check_header_value(name, name).map_err(|invalid| failed(&invalid.error()))?;
-    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+    if !is_http_token(name) {
         return Err(failed(&CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!("The header name `{name}` is not a valid HTTP header token."),

@@ -18,7 +18,9 @@ use goodfetch_protocol::connection::{
 };
 use goodfetch_protocol::governor::{PAGE_MEMORY_EXCEEDED, PageMemoryExceededDetails};
 use goodfetch_protocol::jsonrpc::ErrorData;
+use goodfetch_protocol::page::cdp_session::CdpSessionId;
 use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
+use goodfetch_protocol::page::route::RouteId;
 use goodfetch_protocol::page::{
     BrowserExit, NAVIGATION_FAILED, NAVIGATION_INTERRUPTED, NavigationFailedDetails,
     NavigationInterruptedDetails, PAGE_CRASHED, PageCrashedDetails, PageId, RESPONSE_TRUNCATED,
@@ -29,6 +31,7 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::StopReason;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
+use serde_json::json;
 
 use crate::page_value::Refusal as GateRefusal;
 
@@ -143,12 +146,45 @@ pub(crate) fn page_memory_exceeded(
     )
 }
 
+/// The subject named by a `closed` error, when the caller can identify it.
+#[derive(Clone, Copy)]
+pub(crate) enum Closed<'a> {
+    Page(&'a PageId),
+    Session(&'a SessionId),
+    CdpSession(&'a CdpSessionId),
+    Route(&'a RouteId),
+    Response(&'a str),
+    Browser,
+    Unspecified,
+}
+
+/// Keep each caller's explanation and the wire shape for its subject.
+pub(crate) fn closed(subject: Closed<'_>, message: impl Into<String>) -> CallError {
+    let details = match subject {
+        Closed::Page(page) => json!({ "page_id": page }),
+        Closed::Session(session) => json!({ "session_id": session }),
+        Closed::CdpSession(session) => json!({ "cdp_session_id": session }),
+        Closed::Route(route) => json!({ "route_id": route }),
+        Closed::Response(url) => json!({ "url": url }),
+        Closed::Browser => json!({ "by": CancelledBy::Browser, "closed": ClosedValue::Browser }),
+        Closed::Unspecified => json!({}),
+    };
+    CallError::new(&CLOSED, message, &details)
+}
+
 /// `closed` for the page `page_id`.
 pub(crate) fn page_closed(page_id: &PageId) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::Page(page_id),
         format!("the page `{}` is closed, or its Run ended", page_id.0),
-        &serde_json::json!({ "page_id": page_id }),
+    )
+}
+
+/// `closed` for the Session `session`.
+pub(crate) fn session_closed(session: &SessionId) -> CallError {
+    closed(
+        Closed::Session(session),
+        format!("the Session `{}` is closed, or its Run ended", session.0),
     )
 }
 

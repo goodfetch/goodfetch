@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::runs::PauseHeld;
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::page::BROWSER_HOST_UNREACHABLE;
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::errors::{Closed, closed};
 use crate::sync::AsyncMutex as Mutex;
 
 use crate::sessions::lifecycle::{
@@ -203,13 +203,7 @@ impl OfflineSessionTracker {
                         (SessionState::Opening, Some(SessionEffect::Reopen)) => {
                             return Ok(HostBackOutcome::Reopen);
                         }
-                        (SessionState::Closed, _) => {
-                            return Err(CallError::new(
-                                &CLOSED,
-                                "the browser on the person's Browser host quit while it was offline",
-                                &json!({ "by": "browser", "closed": "browser" }),
-                            ));
-                        }
+                        (SessionState::Closed, _) => return Err(browser_quit()),
                         _ => {}
                     }
                 }
@@ -222,6 +216,13 @@ impl OfflineSessionTracker {
             )
         })?
     }
+}
+
+pub(super) fn browser_quit() -> CallError {
+    closed(
+        Closed::Browser,
+        "the browser on the person's Browser host quit while it was offline",
+    )
 }
 
 /// Builds a retryable `browser_host_unreachable` error (`UnavailableError`).
@@ -321,6 +322,18 @@ mod tests {
             let quit = lent.on_host_back(false).await.expect("host back quit");
             assert_eq!(quit, HostBackOutcome::BrowserQuit);
             assert_eq!(lent.state().await, SessionState::Closed);
+            let error = lent
+                .wait_for_return(Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "closed");
+            assert!(!error.retryable());
+            assert_eq!(
+                error.details().unwrap(),
+                json!({"by": "browser", "closed": "browser"})
+                    .as_object()
+                    .unwrap(),
+            );
 
             // S26 (personal, Opening): link loss goes Offline(Opening), HostBack re-runs open (Reopen).
             let opening = OfflineSessionTracker::new(HostKind::Personal, SessionState::Opening);

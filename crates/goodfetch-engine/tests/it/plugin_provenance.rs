@@ -15,7 +15,7 @@ use goodfetch_engine::pinned_download::Digest;
 use goodfetch_engine::plugin_add::{self, ProvenancePolicy};
 use goodfetch_engine::plugin_lockfile;
 use goodfetch_engine::plugin_oci::{
-    INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform, SIGSTORE_BUNDLE_MEDIA_TYPE,
+    INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform, Reference, SIGSTORE_BUNDLE_MEDIA_TYPE,
     TAR_GZIP_MEDIA_TYPE,
 };
 use goodfetch_engine::plugin_provenance::{AttestationSigner, AttestationTrustRoot};
@@ -239,7 +239,7 @@ fn index_listing(authority: &str, name: &str, digest: &str, signer: SignerIdenti
     }
 }
 
-fn policy_allowing(name: &str, digest: &str) -> Resolved {
+pub(crate) fn policy_allowing(name: &str, digest: &str) -> Resolved {
     let mut map = Map::new();
     map.insert(
         PLUGINS.name.to_owned(),
@@ -294,6 +294,27 @@ async fn run_add_checked(
         &cache,
         &catalog,
         now,
+    )
+    .await
+}
+
+/// Add a fixture whose exact digest the test Operator policy allows.
+pub(crate) async fn add_allowed_fixture(
+    env: &TestEnv,
+    stand_in: &StandIn,
+    reference: &Reference,
+    lockfile: &Path,
+    index: Option<&PluginIndex>,
+) -> Result<goodfetch_protocol::plugin::add::PluginAdded, goodfetch_engine::CallError> {
+    let policy = policy_allowing(reference.plugin(), &reference.index().to_string());
+    run_add_checked(
+        env,
+        stand_in,
+        &reference.to_string(),
+        index,
+        Some(&policy),
+        &AttestationTrustRoot::bundled(),
+        lockfile,
     )
     .await
 }
@@ -419,6 +440,10 @@ fn wrong_signer_and_digest_mismatch_refused_unless_operator_policy_allows_exact_
             assert_eq!(added.digest, digest);
             assert_eq!(added.signer, None);
         });
+        let pins = plugin_lockfile::read(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+        assert_eq!(pins.locked("kettle").unwrap().signer, None);
+        let installed = PluginStore::new(store(&env)).installed("kettle").unwrap();
+        assert_eq!(installed.signer, None);
     }
 
     // 2. Attestation covering a different digest -> refused (digest_mismatch).

@@ -32,7 +32,7 @@ use goodfetch_engine::{
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
 };
 use goodfetch_frontier::{DomainKeys, host_of};
-use goodfetch_protocol::catalog::{Operation, Product};
+use goodfetch_protocol::catalog::{ErrorGroup, Operation, Product};
 use goodfetch_protocol::checkpoint::{
     RUN_CHECKPOINT, RUN_PAUSE, RunCheckpointParams, RunResumeParams,
 };
@@ -53,9 +53,9 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::run::{
     AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope, RUN_ABORT, RUN_BUSY,
-    RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams, RunDetails,
-    RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted, RunStopParams,
-    RunUsage, StartedAs,
+    RUN_IN_USE, RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams,
+    RunDetails, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted,
+    RunStopParams, RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
@@ -87,7 +87,8 @@ use crate::handoff::{
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
     self, ActivatedHandoffKey, FailedStartGuard, ForwardingIncompleteRecord, ForwardingSettlement,
-    PartitionedCrawlRecord, PendingRebalance, RUN_STATE_TABLES, STORE, read_partition_limit_scopes,
+    MAX_START_ATTEMPTS, PartitionedCrawlRecord, PendingRebalance, RUN_STATE_TABLES,
+    RegistrationAttempts, STORE, SUPERSEDED_START_TOKEN, StartAttempt, read_partition_limit_scopes,
     write_partition_membership,
 };
 use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
@@ -98,6 +99,8 @@ use crate::validation::{
 
 /// Peer extension method that persists & caches a [`PartitionedCrawlRecord`].
 const PEER_REGISTER: &str = "partition.register";
+/// Sent only to peers which acknowledged a startup barrier on preparation.
+const PEER_RELEASE_MEMBER: &str = "partition.release_member";
 /// Peer extension method that reclaims a failed-start [`PartitionedCrawlRecord`]
 /// from memory and `partitioned-crawls.sqlite` (ADR 0055, #4426). Older minor
 /// peers that do not register this handler return `MethodNotFound`, which
@@ -213,13 +216,258 @@ struct PreparedPartition {
     initial_held_domains: Vec<String>,
 }
 
-/// Time-bounded [`PreparedPartition`] entry stored in `CrawlRegistry::prepared`
-/// until consumed by Phase 2 `crawl.start`, removed by
-/// `partition.unprepare_member`, or swept past `expires_at` (#4426).
-#[derive(Clone, Debug)]
-struct PreparedEntry {
+/// One slot owns the Run from preparation through the Engine's open. A
+/// confirmed release keeps only a short-lived receipt for a lost reply.
+struct MemberStart {
+    crawl_id: RunId,
+    admission: Option<StartTicket>,
+    phase: StartPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningState {
+    /// Pre-launch (before `attach_forwarder`) for all starts, and post-attach
+    /// for ticketed starts (where `StartAdmission` holds the driver until
+    /// `release_start`). `unprepare_member` cancels with 0 requests spent.
+    Cancellable { cancelled: bool },
+    /// Post-attach for unticketed (`admission: None`) starts: no
+    /// `StartAdmission` barrier exists, so `start_partition` launches unheld.
+    /// `unprepare_member(None)` returns `removed: false` and `admitted()`
+    /// returns `true`.
+    UnheldLaunched,
+}
+
+enum StartPhase {
+    Prepared(PreparedPartition, tokio::time::Instant),
+    Opening(OpeningState),
+    Waiting(tokio::time::Instant),
+    Released(tokio::time::Instant),
+}
+
+struct OpeningPartition {
+    registry: Arc<RwLock<CrawlRegistry>>,
+    active_forwarders: Arc<Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>>,
+    run_id: RunId,
+    ticket: Option<StartTicket>,
+    attached: Option<Arc<ForwarderHandle>>,
+    inserted_held_domains: Vec<(String, u64)>,
+    settled: bool,
+}
+
+impl OpeningPartition {
+    fn record_attached(&mut self, handle: &Arc<ForwarderHandle>) {
+        self.attached = Some(Arc::clone(handle));
+    }
+
+    fn record_inserted_held_domains(&mut self, inserted: Vec<(String, u64)>) {
+        self.inserted_held_domains = inserted;
+    }
+
+    fn inserted_held_domains(&self) -> &[(String, u64)] {
+        &self.inserted_held_domains
+    }
+
+    fn finish_ended(mut self) {
+        self.settled = true;
+        let mut registry = self.registry.write();
+        if registry.prepared.get(&self.run_id).is_some_and(|entry| {
+            entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
+        }) {
+            registry.prepared.remove(&self.run_id);
+        }
+    }
+
+    fn admitted(mut self, now: tokio::time::Instant) -> bool {
+        self.settled = true;
+        let forwarders = self.active_forwarders.lock();
+        let mut registry = self.registry.write();
+        let matches_open = registry
+            .prepared
+            .get(&self.run_id)
+            .is_some_and(|entry| entry.admission == self.ticket);
+        let admitted = if matches_open {
+            match registry.prepared.get_mut(&self.run_id) {
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
+                    ) =>
+                {
+                    if entry.admission.is_some() {
+                        entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
+                    } else {
+                        registry.prepared.remove(&self.run_id);
+                    }
+                    true
+                }
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::UnheldLaunched)
+                    ) =>
+                {
+                    registry.prepared.remove(&self.run_id);
+                    true
+                }
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
+                    ) =>
+                {
+                    if let Some(ticket) = self.ticket.as_ref()
+                        && let Some(handle) = forwarders.get(&self.run_id)
+                    {
+                        let _ = handle.cancel_start(ticket);
+                    }
+                    registry.prepared.remove(&self.run_id);
+                    false
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !admitted && !self.inserted_held_domains.is_empty() {
+            registry
+                .remove_unmodified_held_incoming_fences(&self.run_id, &self.inserted_held_domains);
+        }
+        admitted
+    }
+}
+
+impl Drop for OpeningPartition {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(mut forwarders) = self.active_forwarders.lock_on_drop() else {
+            return;
+        };
+        let Some(mut registry) = self.registry.write_if_live() else {
+            return;
+        };
+        let is_unheld_launched = registry
+            .prepared
+            .get(&self.run_id)
+            .filter(|entry| {
+                entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
+            })
+            .map(|entry| {
+                matches!(
+                    entry.phase,
+                    StartPhase::Opening(OpeningState::UnheldLaunched)
+                )
+            });
+        if is_unheld_launched.is_some() {
+            registry.prepared.remove(&self.run_id);
+        }
+        if is_unheld_launched != Some(true) {
+            let owns_current = forwarders.get(&self.run_id).is_some_and(|current| {
+                self.attached
+                    .as_ref()
+                    .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                    || self
+                        .ticket
+                        .as_ref()
+                        .is_some_and(|ticket| current.has_start_ticket_on_drop(ticket))
+            });
+            if owns_current {
+                if let Some(current) = forwarders.remove(&self.run_id) {
+                    current.cancel_on_drop();
+                }
+            } else if let Some(attached) = &self.attached {
+                attached.cancel_on_drop();
+            }
+            if !self.inserted_held_domains.is_empty() {
+                registry.remove_unmodified_held_incoming_fences(
+                    &self.run_id,
+                    &self.inserted_held_domains,
+                );
+            }
+        }
+    }
+}
+
+/// RAII fence held on the `UserStore` writer across SQLite `DELETE` + `COMMIT`
+/// until the post-commit callback clears in-memory state, blocking concurrent
+/// `insert_prepared`, `take_prepared`, and `run.resume` for `crawl_id`.
+struct UnregisterLease {
+    registry: Arc<RwLock<CrawlRegistry>>,
+    crawl_id: RunId,
+    armed: bool,
+}
+
+impl UnregisterLease {
+    fn clear_locked(&mut self, registry: &mut CrawlRegistry) {
+        if self.armed && registry.unregistering.as_ref() == Some(&self.crawl_id) {
+            registry.unregistering = None;
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for UnregisterLease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(mut registry) = self.registry.write_if_live()
+            && registry.unregistering.as_ref() == Some(&self.crawl_id)
+        {
+            registry.unregistering = None;
+        }
+        self.armed = false;
+    }
+}
+
+struct OpeningStartScope {
+    run_id: RunId,
+    ticket: Option<StartTicket>,
+    domain_keys: Arc<DomainKeys>,
+    durability: ForwardDurabilityPolicy,
+    run_folder: Option<PathBuf>,
+}
+
+tokio::task_local! {
+    static OPENING_START_SCOPE: OpeningStartScope;
+}
+
+/// A delayed start or release must never consume a later preparation of the
+/// same Run. The sending coordinator and Lead epoch must also match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartTicket {
+    sender: String,
+    epoch: LeadEpoch,
+    token: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PrepareMemberRequest {
+    #[serde(flatten)]
     prepared: PreparedPartition,
-    expires_at: tokio::time::Instant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReleaseMemberRequest {
+    run_id: RunId,
+    admission: String,
+}
+
+enum ForwarderFor {
+    /// Initial attachment from `start_prepared_partition` before `start_partition`.
+    Start {
+        ticket: Option<StartTicket>,
+        max_replaceable_seq: u64,
+    },
+    /// Driver resume invoked synchronously inside `start_prepared_partition`'s
+    /// own `resume_from_start`, proven by `OPENING_START_SCOPE` + `CRAWL_START`.
+    StartResume(Option<StartTicket>),
+    /// Standalone `run.resume`, `run.retry_failed`, auto-resume, or raw
+    /// `crawl.start`: never inherits `StartPhase::Opening`'s `StartTicket`.
+    StandaloneResume,
 }
 
 /// Short-lived fail-closed marker for a freshly registered Partition Run ID
@@ -235,6 +483,8 @@ struct PendingPartitionStart {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnprepareMemberRequest {
     run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<String>,
 }
 
 /// Request payload for `partition.unregister` (#4426).
@@ -412,6 +662,7 @@ struct HeldIncomingFence {
     earliest_epoch: u64,
     sources: FenceSourceProvenance,
     snapshot_installed_epoch: Option<u64>,
+    revision: u64,
 }
 
 /// While a Lead fans out a resume it may also resume its own Partition.
@@ -438,7 +689,7 @@ struct CrawlRegistry {
     forwarding_sources: forwarder::ForwardingSources,
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
-    prepared: BTreeMap<RunId, PreparedEntry>,
+    prepared: BTreeMap<RunId, MemberStart>,
     /// Short-lived fail-closed markers for freshly registered Partition Run
     /// IDs awaiting Phase 2 `crawl.start`, bounded by
     /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
@@ -502,9 +753,38 @@ struct CrawlRegistry {
     /// newer epoch's outbound drain and newer activations safely clear stale
     /// older-epoch `draining_out` fences (#4512).
     draining_out_epochs: BTreeMap<(RunId, String), u64>,
+    /// Crawl currently executing SQLite `DELETE` + `COMMIT` on the single
+    /// `UserStore` writer (`UnregisterLease`), blocking concurrent prepares and
+    /// resumes until memory is reconciled.
+    unregistering: Option<RunId>,
+    /// Strictly increasing sequence stamped on every attached `ForwarderHandle`
+    /// so `ForwarderFor::Start` never displaces a concurrent `StandaloneResume`
+    /// that attached after `start_prepared_partition`'s liveness check.
+    forwarder_seq: u64,
+    /// Strictly increasing sequence stamped on every `HeldIncomingFence`
+    /// insert or update so `cleanup_failed_partition_start` removes an initial
+    /// hold only if no concurrent `PublishMap` or handoff touched it.
+    fence_seq: u64,
 }
 
 impl CrawlRegistry {
+    fn remove_unmodified_held_incoming_fences(
+        &mut self,
+        part_run_id: &RunId,
+        inserted_held_domains: &[(String, u64)],
+    ) {
+        for (domain, inserted_revision) in inserted_held_domains {
+            let key = (part_run_id.clone(), domain.clone());
+            let removable = self
+                .held_incoming_fences
+                .get(&key)
+                .is_some_and(|fence| fence.revision == *inserted_revision);
+            if removable {
+                self.held_incoming_fences.remove(&key);
+            }
+        }
+    }
+
     fn report_limit(&self, id: &RunId) -> Option<u64> {
         let stored = self
             .known
@@ -514,6 +794,42 @@ impl CrawlRegistry {
             .into_iter()
             .chain(self.report_limits.get(id).map(|limit| limit.bytes))
             .min()
+    }
+
+    fn allows_live_failed_start_removal(
+        &self,
+        crawl_id: &RunId,
+        failed_token: Option<&str>,
+        now: tokio::time::Instant,
+        forwarders: &BTreeMap<RunId, Arc<ForwarderHandle>>,
+    ) -> bool {
+        if self
+            .known
+            .get(crawl_id)
+            .is_some_and(|record| record.map.map_epoch != 1)
+        {
+            return false;
+        }
+        for entry in self.prepared.values() {
+            if entry.crawl_id != *crawl_id {
+                continue;
+            }
+            let blocks = match entry.phase {
+                StartPhase::Opening(_) => true,
+                StartPhase::Released(deadline) => deadline > now,
+                StartPhase::Prepared(_, deadline) | StartPhase::Waiting(deadline) => {
+                    deadline > now
+                        && entry.admission.as_ref().map(|ticket| ticket.token.as_str())
+                            != failed_token
+                }
+            };
+            if blocks {
+                return false;
+            }
+        }
+        !forwarders.values().any(|handle| {
+            handle.crawl_id() == crawl_id && handle.blocks_failed_start_removal(failed_token, now)
+        })
     }
 
     /// Removes all in-memory state associated with `crawl_id`. When `guard` is
@@ -551,8 +867,9 @@ impl CrawlRegistry {
                 true
             }
         });
-        self.prepared
-            .retain(|_, entry| entry.prepared.crawl_id != *crawl_id);
+        self.prepared.retain(|_, entry| {
+            entry.crawl_id != *crawl_id || matches!(entry.phase, StartPhase::Opening(_))
+        });
         self.pending_partition_starts
             .retain(|_, entry| entry.crawl_id != *crawl_id);
         for part_id in &part_ids {
@@ -602,7 +919,7 @@ impl CrawlRegistry {
 
         let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
         for entry in self.prepared.values() {
-            registry_protected.insert(entry.prepared.crawl_id.clone());
+            registry_protected.insert(entry.crawl_id.clone());
         }
         for entry in self.pending_partition_starts.values() {
             registry_protected.insert(entry.crawl_id.clone());
@@ -785,6 +1102,33 @@ enum RecordChange {
     Assignment,
 }
 
+/// Outcome of a local failed-start unregister check against SQLite and the
+/// in-memory registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnregisterOutcome {
+    /// The crawl was deleted locally (SQLite row and/or in-memory metadata).
+    Deleted,
+    /// Only this attempt was retired from `RegistrationAttempts::Multiple`
+    /// while other attempts remain; remote peers may still hold this attempt
+    /// and must be notified.
+    RetiredAttempt,
+    /// Neither SQLite nor the in-memory registry held this crawl locally (for
+    /// example, a non-Lead local commit failure after Lead accepted); remote
+    /// peers may still hold this attempt and must be notified.
+    Missing,
+    /// The crawl exists locally and is protected from failed-start removal
+    /// (`map_epoch > 1`, `Committed`, active/prepared Partition, or attempt
+    /// mismatch); skip redundant self-Lead unregister when this member is Lead,
+    /// while still fanning out guarded `partition.unregister` to remote peers.
+    Protected,
+}
+
+impl UnregisterOutcome {
+    fn deleted(self) -> bool {
+        matches!(self, Self::Deleted)
+    }
+}
+
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
 /// Holds NO strong `EngineContext` or `Runs` handles so shutdown never forms an
@@ -816,7 +1160,7 @@ struct State {
     addition_locks: RunLocks,
     /// Active per-Partition link forwarder handles keyed by Partition Run ID
     /// (#4478).
-    active_forwarders: Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>,
+    active_forwarders: Arc<Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>>,
     /// Active member-addition reconciliation task channels keyed by crawl ID
     /// (#4512).
     reconcilers: Mutex<ReconcilerTable>,
@@ -837,7 +1181,7 @@ impl State {
             resolve_owner_locks: DomainHandoffLocks::default(),
             outbound_handoff_locks: RunLocks::default(),
             addition_locks: RunLocks::default(),
-            active_forwarders: Mutex::new(BTreeMap::new()),
+            active_forwarders: Arc::new(Mutex::new(BTreeMap::new())),
             reconcilers: Mutex::new(ReconcilerTable::default()),
             start_token_nonce: AtomicU64::new(0),
         }
@@ -850,6 +1194,20 @@ impl State {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
         format!("{random_bits:016x}-{nonce:016x}")
+    }
+
+    fn next_crawl_id(&self, context: &CallContext) -> RunId {
+        let random_bits = context.engine().draw_u64();
+        let nonce = self
+            .start_token_nonce
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        RunId::parse(&format!("pc-{random_bits:016x}-{nonce:016x}"))
+            .expect("invariant: valid generated Partitioned crawl ID")
+    }
+
+    fn forwarder_seq(&self) -> u64 {
+        self.registry.read().forwarder_seq
     }
 
     fn pending_ended_owner_handoff(
@@ -1033,7 +1391,9 @@ impl State {
         let guard = self.active_forwarders.lock();
         for slot in &record.map.slots {
             if let Some(handle) = guard.get(&slot.run_id) {
-                handle.cancel();
+                // The following stop or abort supplies the actual stop reason
+                // to any driver still waiting for its coordinator.
+                handle.stop_forwarding();
             }
         }
     }
@@ -1632,18 +1992,21 @@ impl State {
         map_epoch: u64,
         domains: impl IntoIterator<Item = (String, Option<String>)>,
         snapshot_installed: bool,
-    ) {
+    ) -> Vec<(String, u64)> {
+        let mut inserted = Vec::new();
         let mut registry = self.registry.write();
         let CrawlRegistry {
             held_incoming_fences,
             by_partition_run,
+            fence_seq,
             ..
         } = &mut *registry;
+        *fence_seq = fence_seq.wrapping_add(1);
+        let revision = *fence_seq;
         for (domain_key, from_member) in domains {
-            let key = (run_id.clone(), domain_key);
-            if !held_incoming_fences.contains_key(&key)
-                && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES
-            {
+            let key = (run_id.clone(), domain_key.clone());
+            let is_new = !held_incoming_fences.contains_key(&key);
+            if is_new && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
                 held_incoming_fences.retain(|(rid, _), _| by_partition_run.contains_key(rid));
                 while held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
                     let Some(victim) = held_incoming_fences
@@ -1671,14 +2034,20 @@ impl State {
                         );
                     }
                     existing.sources.merge(incoming_from.clone());
+                    existing.revision = revision;
                 })
                 .or_insert_with(|| HeldIncomingFence {
                     map_epoch,
                     earliest_epoch: map_epoch,
                     sources: FenceSourceProvenance::from_option(incoming_from),
                     snapshot_installed_epoch,
+                    revision,
                 });
+            if is_new {
+                inserted.push((domain_key, revision));
+            }
         }
+        inserted
     }
 
     fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
@@ -2073,18 +2442,6 @@ impl State {
         protected
     }
 
-    fn prune_removed_forwarders(&self, part_ids: &[RunId]) {
-        if part_ids.is_empty() {
-            return;
-        }
-        let mut guard = self.active_forwarders.lock();
-        for part_id in part_ids {
-            if let Some(handle) = guard.remove(part_id) {
-                handle.cancel();
-            }
-        }
-    }
-
     fn prune_finished_forwarders(&self, part_ids: &[RunId]) {
         if part_ids.is_empty() {
             return;
@@ -2100,30 +2457,91 @@ impl State {
         }
     }
 
-    fn remove_crawl_metadata(&self, crawl_id: &RunId, guard: Option<&FailedStartGuard>) -> bool {
-        let removed_parts = self.registry.write().remove_crawl(crawl_id, guard);
-        let Some(part_ids) = removed_parts else {
-            return false;
-        };
+    fn remove_crawl_metadata(
+        &self,
+        crawl_id: &RunId,
+        guard: Option<&FailedStartGuard>,
+    ) -> UnregisterOutcome {
+        let now = self.monotonic_now();
+        {
+            let mut forwarders = self.active_forwarders.lock();
+            let mut registry = self.registry.write();
+            if let Some(failed_guard) = guard {
+                let Some(record) = registry.known.get(crawl_id) else {
+                    return UnregisterOutcome::Missing;
+                };
+                if !record.matches_failed_start(failed_guard)
+                    || !registry.allows_live_failed_start_removal(
+                        crawl_id,
+                        failed_guard.expected_start_token(),
+                        now,
+                        &forwarders,
+                    )
+                {
+                    return UnregisterOutcome::Protected;
+                }
+            }
+            let Some(part_ids) = registry.remove_crawl(crawl_id, guard) else {
+                return UnregisterOutcome::Missing;
+            };
+            for part_id in &part_ids {
+                if let Some(handle) = forwarders.remove(part_id) {
+                    handle.cancel();
+                }
+            }
+        }
         self.cancel_reconciler(crawl_id);
-        self.prune_removed_forwarders(&part_ids);
-        true
+        UnregisterOutcome::Deleted
     }
 
-    fn cleanup_failed_partition_start(&self, part_run_id: &RunId) {
-        if let Some(handle) = self.active_forwarders.lock().remove(part_run_id) {
-            handle.cancel();
+    fn cleanup_failed_partition_start(
+        &self,
+        part_run_id: &RunId,
+        failed_handle: &Arc<ForwarderHandle>,
+        failed_ticket: Option<&StartTicket>,
+        inserted_held_domains: &[(String, u64)],
+    ) {
+        let owns_active = {
+            let mut forwarders = self.active_forwarders.lock();
+            let matches = forwarders.get(part_run_id).is_some_and(|current| {
+                Arc::ptr_eq(current, failed_handle)
+                    || failed_ticket.is_some_and(|ticket| current.has_start_ticket(ticket))
+            });
+            if matches {
+                if let Some(current) = forwarders.remove(part_run_id) {
+                    current.cancel();
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !inserted_held_domains.is_empty() {
+            self.registry
+                .write()
+                .remove_unmodified_held_incoming_fences(part_run_id, inserted_held_domains);
         }
-        let mut registry = self.registry.write();
-        registry.domain_keys.remove(part_run_id);
-        registry.durability_policies.remove(part_run_id);
-        registry.run_folders.remove(part_run_id);
-        registry
-            .held_incoming_fences
-            .retain(|(run_id, _), _| run_id != part_run_id);
-        registry
-            .draining_out_epochs
-            .retain(|(run_id, _), _| run_id != part_run_id);
+        if !owns_active {
+            failed_handle.cancel();
+        }
+    }
+
+    fn prune_ended_start_forwarder(
+        &self,
+        part_run_id: &RunId,
+        attached_handle: &Arc<ForwarderHandle>,
+        ticket: Option<&StartTicket>,
+    ) {
+        let mut forwarders = self.active_forwarders.lock();
+        if forwarders.get(part_run_id).is_some_and(|current| {
+            Arc::ptr_eq(current, attached_handle)
+                || ticket.is_some_and(|t| current.has_start_ticket(t))
+        }) && let Some(current) = forwarders.remove(part_run_id)
+        {
+            current.cancel();
+        } else {
+            attached_handle.cancel();
+        }
     }
 
     fn sync_registry_indexes(registry: &mut CrawlRegistry, record: &PartitionedCrawlRecord) {
@@ -2182,6 +2600,42 @@ impl State {
         }
     }
 
+    fn merge_crawl_record(existing: &mut PartitionedCrawlRecord, record: PartitionedCrawlRecord) {
+        if record.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN)
+            && existing.map.map_epoch == 1
+        {
+            existing.start_token = Some(SUPERSEDED_START_TOKEN.to_owned());
+        }
+        if record.map.map_epoch > existing.map.map_epoch {
+            existing.map = record.map;
+        }
+        if existing.start_params.is_none() {
+            existing.start_params = record.start_params;
+        }
+        if existing.report_domain_bytes.is_none()
+            || record.report_budget_revision > existing.report_budget_revision
+        {
+            existing.report_domain_bytes = record.report_domain_bytes;
+            existing.report_budget_revision = record.report_budget_revision;
+        }
+        if existing.domain_keys.is_empty() && !record.domain_keys.is_empty() {
+            existing.domain_keys = record.domain_keys;
+        }
+        for domain in record.known_domains {
+            if existing.known_domains.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                break;
+            }
+            existing.known_domains.insert(domain);
+        }
+        Self::merge_departed(&mut existing.departed, record.departed);
+        Self::merge_forwarding(
+            existing,
+            record.incomplete_forwards,
+            record.forwarding_settlements,
+            ForwardingUpdate::Confirmed,
+        );
+    }
+
     fn cache_record(&self, record: PartitionedCrawlRecord) -> PartitionedCrawlRecord {
         let mut now = self.monotonic_now();
         let mut protected: Option<BTreeSet<RunId>> = None;
@@ -2203,34 +2657,7 @@ impl State {
             };
             let live_map = registry.live_maps.get(&record.crawl_id).cloned();
             let updated = if let Some(existing) = registry.known.get_mut(&record.crawl_id) {
-                if record.map.map_epoch > existing.map.map_epoch {
-                    existing.map = record.map;
-                }
-                if existing.start_params.is_none() {
-                    existing.start_params = record.start_params;
-                }
-                if existing.report_domain_bytes.is_none()
-                    || record.report_budget_revision > existing.report_budget_revision
-                {
-                    existing.report_domain_bytes = record.report_domain_bytes;
-                    existing.report_budget_revision = record.report_budget_revision;
-                }
-                if existing.domain_keys.is_empty() && !record.domain_keys.is_empty() {
-                    existing.domain_keys = record.domain_keys;
-                }
-                for domain in record.known_domains {
-                    if existing.known_domains.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
-                        break;
-                    }
-                    existing.known_domains.insert(domain);
-                }
-                Self::merge_departed(&mut existing.departed, record.departed);
-                Self::merge_forwarding(
-                    existing,
-                    record.incomplete_forwards,
-                    record.forwarding_settlements,
-                    ForwardingUpdate::Confirmed,
-                );
+                Self::merge_crawl_record(existing, record);
                 existing.clone()
             } else {
                 let mut record = record;
@@ -2249,6 +2676,96 @@ impl State {
         self.prune_finished_forwarders(&evicted_parts);
         Self::advance_live_map(live_map, merged.map.clone());
         merged
+    }
+
+    async fn commit_registration(
+        self: &Arc<Self>,
+        record: PartitionedCrawlRecord,
+        local_member: Option<String>,
+        force_committed: bool,
+    ) -> Result<(bool, PartitionedCrawlRecord), CallError> {
+        let store = self.bound_store()?;
+        let crawl_id = record.crawl_id.clone();
+        let publisher = Arc::clone(self);
+        store::change_record(
+            &store,
+            crawl_id,
+            move |current, _pending, attempts, _receipts| {
+                let Some(existing) = current else {
+                    let mut record = record;
+                    if !record.incomplete_forwards.is_empty() {
+                        let budget =
+                            ForwardDurabilityPolicy::for_record(&record).report_domain_bytes;
+                        Self::trim_forwarding(&mut record, budget);
+                    }
+                    *attempts = if force_committed
+                        || record.map.map_epoch != 1
+                        || record.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN)
+                    {
+                        RegistrationAttempts::Committed
+                    } else {
+                        RegistrationAttempts::Single
+                    };
+                    return Ok::<_, CallError>((false, record));
+                };
+                let same_single = !force_committed
+                    && *attempts == RegistrationAttempts::Single
+                    && existing.map.map_epoch == 1
+                    && record.map.map_epoch == 1
+                    && existing.created_at == record.created_at
+                    && existing.start_token == record.start_token
+                    && existing.start_token.as_deref() != Some(SUPERSEDED_START_TOKEN);
+                let existed = !same_single;
+                let incoming_attempt = StartAttempt::of(&record);
+                let incoming_is_superseded =
+                    record.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN);
+                let existing_is_superseded =
+                    existing.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN);
+                let mut merged = existing.clone();
+                Self::merge_crawl_record(&mut merged, record);
+                if same_single {
+                    // Idempotent self-retry of sole active attempt keeps Single.
+                } else if force_committed || merged.map.map_epoch > 1 || incoming_is_superseded {
+                    *attempts = RegistrationAttempts::Committed;
+                    if merged.map.map_epoch == 1 {
+                        merged.start_token = Some(SUPERSEDED_START_TOKEN.to_owned());
+                    }
+                } else {
+                    match attempts {
+                        RegistrationAttempts::Single => {
+                            if existing_is_superseded {
+                                *attempts = RegistrationAttempts::Committed;
+                            } else {
+                                *attempts = RegistrationAttempts::Multiple(vec![
+                                    StartAttempt::of(existing),
+                                    incoming_attempt,
+                                ]);
+                            }
+                        }
+                        RegistrationAttempts::Multiple(list) => {
+                            if !list.contains(&incoming_attempt) {
+                                list.push(incoming_attempt);
+                                if list.len() > MAX_START_ATTEMPTS {
+                                    *attempts = RegistrationAttempts::Committed;
+                                }
+                            }
+                        }
+                        RegistrationAttempts::Committed => {}
+                    }
+                    merged.start_token = Some(SUPERSEDED_START_TOKEN.to_owned());
+                }
+                Ok((existed, merged))
+            },
+            move |existed, merged, _pending| {
+                let cached = publisher.cache_record(merged);
+                if !existed && cached.map.map_epoch == 1 && cached.departed.is_empty() {
+                    publisher.record_pending_partition_starts(&cached, local_member.as_deref());
+                }
+                (existed, cached)
+            },
+        )
+        .await
+        .map_err(|error| store_error(&error))?
     }
 
     /// Evaluate changes against the latest committed epoch. Install all
@@ -2285,7 +2802,7 @@ impl State {
         let (result, record, ack) = store::change_record(
             &store,
             id.clone(),
-            move |stored, pending, receipts| {
+            move |stored, pending, attempts, receipts| {
                 let latest = match kind {
                     RecordChange::Metadata => stored.cloned(),
                     RecordChange::Assignment => state
@@ -2296,6 +2813,9 @@ impl State {
                         .or_else(|| stored.cloned()),
                 };
                 let (result, record) = change(latest, pending)?;
+                if matches!(kind, RecordChange::Metadata) {
+                    *attempts = RegistrationAttempts::Committed;
+                }
                 let mut incoming = fence(&record, pending.publication.as_ref());
                 if let Some(hold) = &mut incoming {
                     receipts
@@ -2597,39 +3117,99 @@ impl State {
             .map(|record| (record, *idx))
     }
 
-    async fn persist_record(&self, crawl_id: &RunId) -> Result<(), CallError> {
-        let store = self.bound_store()?;
-        let registry = Arc::clone(&self.registry);
-        let id = crawl_id.clone();
-        store::save_current(&store, move || registry.read().known.get(&id).cloned())
-            .await
-            .map_err(|error| store_error(&error))
-    }
-
     async fn unregister(
         self: &Arc<Self>,
         crawl_id: &RunId,
         guard: Option<&FailedStartGuard>,
-    ) -> Result<bool, CallError> {
+    ) -> Result<UnregisterOutcome, CallError> {
         let store = self.bound_store()?;
-        if let Some(guard) = guard
-            && !self
-                .get_known(crawl_id)
-                .is_some_and(|known| known.matches_failed_start(guard))
-        {
-            return Ok(false);
-        }
-        let state = Arc::clone(self);
-        let id = crawl_id.clone();
-        let expected = guard.cloned();
-        store::remove_record(&store, crawl_id, guard, move |result| match result {
-            store::Removal::Changed => false,
-            store::Removal::Deleted | store::Removal::Missing => {
-                state.remove_crawl_metadata(&id, expected.as_ref())
-            }
-        })
+        let state_for_acquire = Arc::clone(self);
+        let id_for_acquire = crawl_id.clone();
+        let expected_for_acquire = guard.cloned();
+        let state_for_commit = Arc::clone(self);
+        let id_for_commit = crawl_id.clone();
+        let expected_for_commit = guard.cloned();
+        store::remove_record(
+            &store,
+            crawl_id,
+            guard,
+            move |_stored| {
+                let now = state_for_acquire.monotonic_now();
+                let forwarders = state_for_acquire.active_forwarders.lock();
+                let mut registry = state_for_acquire.registry.write();
+                if let Some(expected) = expected_for_acquire.as_ref()
+                    && !registry.allows_live_failed_start_removal(
+                        &id_for_acquire,
+                        expected.expected_start_token(),
+                        now,
+                        &forwarders,
+                    )
+                {
+                    return None;
+                }
+                registry.unregistering = Some(id_for_acquire.clone());
+                Some(UnregisterLease {
+                    registry: Arc::clone(&state_for_acquire.registry),
+                    crawl_id: id_for_acquire,
+                    armed: true,
+                })
+            },
+            move |result, lease| match result {
+                store::Removal::Changed => UnregisterOutcome::Protected,
+                store::Removal::RetiredAttempt => UnregisterOutcome::RetiredAttempt,
+                store::Removal::Deleted => {
+                    {
+                        let mut forwarders = state_for_commit.active_forwarders.lock();
+                        let mut registry = state_for_commit.registry.write();
+                        if let Some(mut lease) = lease {
+                            lease.clear_locked(&mut registry);
+                        }
+                        if let Some(part_ids) = registry.remove_crawl(&id_for_commit, None) {
+                            for part_id in &part_ids {
+                                if let Some(handle) = forwarders.remove(part_id) {
+                                    handle.cancel();
+                                }
+                            }
+                        }
+                    }
+                    state_for_commit.cancel_reconciler(&id_for_commit);
+                    UnregisterOutcome::Deleted
+                }
+                store::Removal::Missing => {
+                    if let Some(mut lease) = lease {
+                        let mut registry = state_for_commit.registry.write();
+                        lease.clear_locked(&mut registry);
+                    }
+                    state_for_commit
+                        .remove_crawl_metadata(&id_for_commit, expected_for_commit.as_ref())
+                }
+            },
+        )
         .await
         .map_err(|error| store_error(&error))
+    }
+
+    fn evict_forwarders_if_full(
+        forwarders: &mut BTreeMap<RunId, Arc<ForwarderHandle>>,
+        run_id: &RunId,
+    ) {
+        if forwarders.contains_key(run_id) || forwarders.len() < MAX_PARTITION_RUN_ENTRIES {
+            return;
+        }
+        forwarders.retain(|_, existing| {
+            !existing.is_finished() || existing.status().incomplete.is_some()
+        });
+        while forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
+            let victim = forwarders
+                .iter()
+                .find(|(_, existing)| existing.is_finished())
+                .map(|(k, _)| k.clone())
+                .or_else(|| forwarders.keys().next().cloned());
+            let Some(victim) = victim else {
+                break;
+            };
+            forwarders.remove(&victim);
+        }
     }
 
     fn attach_forwarder(
@@ -2637,8 +3217,8 @@ impl State {
         target: ForwarderTarget,
         peer: Arc<dyn GroupPeer>,
         context: &CallContext,
-        register: bool,
-    ) -> Arc<dyn PartitionRouter> {
+        purpose: &ForwarderFor,
+    ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
         let run_id = target.local_run_id.clone();
         let prepared = prepare_forwarder(
             target,
@@ -2648,32 +3228,78 @@ impl State {
             context.engine().clock(),
         );
         let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
+        let handle = Arc::clone(prepared.handle());
+        let register = matches!(
+            purpose,
+            ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume
+        );
         let previous = {
             let mut forwarders = self.active_forwarders.lock();
-            if !forwarders.contains_key(&run_id) && forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
-                forwarders.retain(|_, existing| {
-                    !existing.is_finished() || existing.status().incomplete.is_some()
-                });
-                while forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
-                    let victim = forwarders
-                        .iter()
-                        .find(|(_, existing)| existing.is_finished())
-                        .map(|(k, _)| k.clone())
-                        .or_else(|| forwarders.keys().next().cloned());
-                    let Some(victim) = victim else {
-                        break;
-                    };
-                    forwarders.remove(&victim);
+            Self::evict_forwarders_if_full(&mut forwarders, &run_id);
+            let clock = context.engine().clock();
+            let now = clock.now();
+            let mut registry = self.registry.write();
+            match purpose {
+                ForwarderFor::Start {
+                    ticket,
+                    max_replaceable_seq,
+                } => {
+                    let entry = registry.prepared.get_mut(&run_id)?;
+                    if entry.admission != *ticket
+                        || !matches!(
+                            entry.phase,
+                            StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
+                        )
+                    {
+                        return None;
+                    }
+                    if forwarders.get(&run_id).is_some_and(|previous| {
+                        previous.blocks_start(ticket.as_ref(), now)
+                            || previous.attached_seq() > *max_replaceable_seq
+                    }) {
+                        return None;
+                    }
+                    if let Some(ticket) = ticket.clone() {
+                        prepared.handle().hold_start(ticket, clock);
+                    } else {
+                        entry.phase = StartPhase::Opening(OpeningState::UnheldLaunched);
+                    }
+                }
+                ForwarderFor::StartResume(ticket) => {
+                    if let Some(previous) = forwarders.get(&run_id) {
+                        if let Some(ticket) = ticket
+                            && let Some(MemberStart {
+                                admission: Some(opening_ticket),
+                                phase: StartPhase::Opening(OpeningState::Cancellable { cancelled }),
+                                ..
+                            }) = registry.prepared.get(&run_id)
+                            && opening_ticket == ticket
+                        {
+                            prepared
+                                .handle()
+                                .inherit_opening_start(previous, ticket, *cancelled, now);
+                        } else {
+                            previous.clear_start_admission();
+                        }
+                    }
+                }
+                ForwarderFor::StandaloneResume => {
+                    if let Some(previous) = forwarders.get(&run_id) {
+                        previous.clear_start_admission();
+                    }
                 }
             }
-            forwarders.insert(run_id.clone(), Arc::clone(prepared.handle()))
+            registry.forwarder_seq = registry.forwarder_seq.wrapping_add(1);
+            handle.set_attached_seq(registry.forwarder_seq);
+            drop(registry);
+            forwarders.insert(run_id.clone(), Arc::clone(&handle))
         };
         let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
         prepared.spawn(previous_exit);
         if register {
             self.runtime.register_router(run_id, Arc::clone(&router));
         }
-        router
+        Some((router, handle))
     }
 
     async fn admit_forwarded(&self, run_id: &RunId, seeds: Vec<Seed>) -> Result<usize, CallError> {
@@ -2965,10 +3591,15 @@ impl State {
     }
 
     fn sweep_expired_prepared(
-        prepared: &mut BTreeMap<RunId, PreparedEntry>,
+        prepared: &mut BTreeMap<RunId, MemberStart>,
         now: tokio::time::Instant,
     ) {
-        prepared.retain(|_, entry| entry.expires_at > now);
+        prepared.retain(|_, entry| match entry.phase {
+            StartPhase::Prepared(_, deadline)
+            | StartPhase::Waiting(deadline)
+            | StartPhase::Released(deadline) => deadline > now,
+            StartPhase::Opening(_) => true,
+        });
     }
 
     fn sweep_expired_pending_partition_starts(
@@ -2976,26 +3607,6 @@ impl State {
         now: tokio::time::Instant,
     ) {
         pending.retain(|_, entry| entry.expires_at > now);
-    }
-
-    fn cache_fresh_registration(
-        &self,
-        record: PartitionedCrawlRecord,
-        local_member: Option<&str>,
-    ) -> PartitionedCrawlRecord {
-        let is_fresh_input = record.map.map_epoch == 1 && record.departed.is_empty();
-        let incoming_created_at = record.created_at;
-        let incoming_start_token = record.start_token.clone();
-        let merged = self.cache_record(record);
-        if is_fresh_input
-            && merged.map.map_epoch == 1
-            && merged.departed.is_empty()
-            && merged.created_at == incoming_created_at
-            && merged.start_token == incoming_start_token
-        {
-            self.record_pending_partition_starts(&merged, local_member);
-        }
-        merged
     }
 
     fn record_pending_partition_starts(
@@ -3059,11 +3670,78 @@ impl State {
             .is_some_and(|entry| entry.member == local_member)
     }
 
-    fn insert_prepared(&self, prepared: PreparedPartition) -> Result<(), CallError> {
+    fn is_partition_opening_or_unregistering(&self, run_id: &RunId) -> bool {
+        let registry = self.registry.read();
+        if registry
+            .prepared
+            .get(run_id)
+            .is_some_and(|entry| matches!(entry.phase, StartPhase::Opening(_)))
+        {
+            return true;
+        }
+        let Some(unregistering) = registry.unregistering.as_ref() else {
+            return false;
+        };
+        if unregistering == run_id {
+            return true;
+        }
+        registry
+            .by_partition_run
+            .get(run_id)
+            .is_some_and(|(crawl_id, _)| crawl_id == unregistering)
+    }
+
+    // A folder read can race a complete open. Only replace the admitted
+    // ticket observed before that read, never one published in the meantime.
+    fn admitted_ticket(&self, id: &RunId) -> Option<StartTicket> {
+        let registry = self.registry.read();
+        let entry = registry.prepared.get(id)?;
+        match entry.phase {
+            StartPhase::Waiting(_) | StartPhase::Released(_) => entry.admission.clone(),
+            StartPhase::Prepared(..) | StartPhase::Opening(_) => None,
+        }
+    }
+
+    fn insert_prepared(
+        &self,
+        prepared: PreparedPartition,
+        admission: Option<StartTicket>,
+        previous: Option<&StartTicket>,
+    ) -> Result<(), CallError> {
         let now = self.monotonic_now();
         let expires_at = now + PREPARED_TTL;
         let mut registry = self.registry.write();
+        if registry.unregistering.as_ref() == Some(&prepared.crawl_id) {
+            return Err(start_conflict(
+                prepared.run_id,
+                "Partitioned crawl is unregistering",
+            ));
+        }
         Self::sweep_expired_prepared(&mut registry.prepared, now);
+        if let Some(existing) = registry.prepared.get(&prepared.run_id) {
+            // Retransmission never changes the seeds or extends the first deadline.
+            if admission.is_some() && existing.admission == admission {
+                return Ok(());
+            }
+            let replaceable = match existing.phase {
+                StartPhase::Opening(_) => false,
+                StartPhase::Prepared(..) => admission.is_none() && existing.admission.is_none(),
+                StartPhase::Waiting(_) | StartPhase::Released(_) => {
+                    previous.is_some() && existing.admission.as_ref() == previous
+                }
+            };
+            if !replaceable {
+                return Err(start_conflict(
+                    prepared.run_id,
+                    "Partition is already prepared",
+                ));
+            }
+        } else if registry.prepared.len() >= MAX_PREPARED_ENTRIES {
+            // Completed decisions must never occupy an active preparation's place.
+            registry
+                .prepared
+                .retain(|_, entry| !matches!(entry.phase, StartPhase::Released(_)));
+        }
         if !registry.prepared.contains_key(&prepared.run_id)
             && registry.prepared.len() >= MAX_PREPARED_ENTRIES
         {
@@ -3080,15 +3758,44 @@ impl State {
         }
         registry.prepared.insert(
             prepared.run_id.clone(),
-            PreparedEntry {
-                prepared,
-                expires_at,
+            MemberStart {
+                crawl_id: prepared.crawl_id.clone(),
+                admission,
+                phase: StartPhase::Prepared(prepared, expires_at),
             },
         );
         Ok(())
     }
 
-    fn take_prepared(&self, run_id: &RunId) -> Option<PreparedPartition> {
+    fn release_start(&self, run_id: &RunId, ticket: &StartTicket) -> bool {
+        let now = self.monotonic_now();
+        let forwarders = self.active_forwarders.lock();
+        let mut registry = self.registry.write();
+        let Some(entry) = registry.prepared.get_mut(run_id) else {
+            return false;
+        };
+        if entry.admission.as_ref() != Some(ticket) {
+            return false;
+        }
+        match entry.phase {
+            StartPhase::Released(deadline) => now < deadline,
+            StartPhase::Waiting(_)
+                if forwarders
+                    .get(run_id)
+                    .is_some_and(|handle| handle.release_start(ticket, now)) =>
+            {
+                entry.phase = StartPhase::Released(now + PREPARED_TTL);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take_prepared(
+        &self,
+        run_id: &RunId,
+        token: Option<&str>,
+    ) -> Option<(PreparedPartition, Option<StartTicket>, OpeningPartition)> {
         if self.registry.read().prepared.is_empty() {
             return None;
         }
@@ -3096,14 +3803,43 @@ impl State {
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
-        let taken = registry.prepared.remove(run_id).map(|entry| entry.prepared);
-        if taken.is_some() {
-            registry.pending_partition_starts.remove(run_id);
+        let CrawlRegistry {
+            prepared,
+            pending_partition_starts,
+            unregistering,
+            ..
+        } = &mut *registry;
+        let entry = prepared.get_mut(run_id)?;
+        if unregistering.as_ref() == Some(&entry.crawl_id)
+            || entry.admission.as_ref().map(|ticket| ticket.token.as_str()) != token
+            || !matches!(entry.phase, StartPhase::Prepared(..))
+        {
+            return None;
         }
-        taken
+        let StartPhase::Prepared(prepared_part, _) = std::mem::replace(
+            &mut entry.phase,
+            StartPhase::Opening(OpeningState::Cancellable { cancelled: false }),
+        ) else {
+            unreachable!("invariant: the preparation is held under the registry write lock")
+        };
+        let admission = entry.admission.clone();
+        pending_partition_starts.remove(run_id);
+        Some((
+            prepared_part,
+            admission.clone(),
+            OpeningPartition {
+                registry: Arc::clone(&self.registry),
+                active_forwarders: Arc::clone(&self.active_forwarders),
+                run_id: run_id.clone(),
+                ticket: admission,
+                attached: None,
+                inserted_held_domains: Vec::new(),
+                settled: false,
+            },
+        ))
     }
 
-    fn remove_prepared(&self, run_id: &RunId) -> bool {
+    fn remove_prepared(&self, run_id: &RunId, ticket: Option<&StartTicket>) -> bool {
         {
             let registry = self.registry.read();
             if registry.prepared.is_empty() && registry.pending_partition_starts.is_empty() {
@@ -3111,12 +3847,50 @@ impl State {
             }
         }
         let now = self.monotonic_now();
+        let forwarders = self.active_forwarders.lock();
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
-        let removed_prepared = registry.prepared.remove(run_id).is_some();
-        let removed_pending = registry.pending_partition_starts.remove(run_id).is_some();
-        removed_prepared || removed_pending
+        match registry.prepared.get_mut(run_id) {
+            Some(entry) if entry.admission.as_ref() != ticket => false,
+            Some(entry) => match &mut entry.phase {
+                StartPhase::Prepared(..) => {
+                    registry.prepared.remove(run_id);
+                    registry.pending_partition_starts.remove(run_id);
+                    true
+                }
+                StartPhase::Opening(OpeningState::Cancellable { cancelled }) => {
+                    if *cancelled {
+                        return false;
+                    }
+                    *cancelled = true;
+                    if let Some(ticket) = ticket
+                        && let Some(handle) = forwarders.get(run_id)
+                    {
+                        let _ = handle.cancel_start(ticket);
+                    }
+                    registry.pending_partition_starts.remove(run_id);
+                    true
+                }
+                StartPhase::Opening(OpeningState::UnheldLaunched) | StartPhase::Released(_) => {
+                    false
+                }
+                StartPhase::Waiting(_) => {
+                    if !ticket.is_some_and(|ticket| {
+                        forwarders
+                            .get(run_id)
+                            .is_some_and(|handle| handle.cancel_start(ticket))
+                    }) {
+                        return false;
+                    }
+                    registry.prepared.remove(run_id);
+                    registry.pending_partition_starts.remove(run_id);
+                    true
+                }
+            },
+            None if ticket.is_some() => false,
+            None => registry.pending_partition_starts.remove(run_id).is_some(),
+        }
     }
 
     fn domain_keys_for(
@@ -3264,19 +4038,44 @@ fn register_resume_context_observer(state: &Arc<State>) {
             if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
                 && let Some(peer) = context.engine().group_peer()
             {
-                let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
-                // A concurrent refused request can update the guard's cache.
-                // Only the accepted resume can change the stored budget.
-                let durability = ForwardDurabilityPolicy {
-                    report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
-                        .report_domain_bytes,
-                    ..resume_state.durability_policy_for(&record, run_id, &Map::new())
+                let scoped = (context.operation().name == CRAWL_START.name)
+                    .then(|| {
+                        OPENING_START_SCOPE
+                            .try_with(|scope| {
+                                (scope.run_id == *run_id).then(|| {
+                                    (
+                                        scope.ticket.clone(),
+                                        Arc::clone(&scope.domain_keys),
+                                        scope.durability,
+                                        scope.run_folder.clone(),
+                                    )
+                                })
+                            })
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
+                let (purpose, domain_keys, durability, run_folder) = match scoped {
+                    Some((ticket, dk, dur, folder)) => {
+                        (ForwarderFor::StartResume(ticket), dk, dur, folder)
+                    }
+                    None => (
+                        ForwarderFor::StandaloneResume,
+                        resume_state.domain_keys_for(&record, run_id, &Map::new()),
+                        // A concurrent refused request can update the guard's cache.
+                        // Only the accepted resume can change the stored budget.
+                        ForwardDurabilityPolicy {
+                            report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
+                                .report_domain_bytes,
+                            ..resume_state.durability_policy_for(&record, run_id, &Map::new())
+                        },
+                        resume_state.run_folder(run_id).or_else(|| {
+                            resume_state
+                                .per_major()
+                                .map(|pm| pm.join(RUNS).join(run_id.as_str()))
+                        }),
+                    ),
                 };
-                let run_folder = resume_state.run_folder(run_id).or_else(|| {
-                    resume_state
-                        .per_major()
-                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
-                });
                 let map_handle = resume_state.live_map_handle(&record.crawl_id, record.map);
                 let _router = resume_state.attach_forwarder(
                     ForwarderTarget {
@@ -3291,7 +4090,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
                     },
                     peer,
                     context,
-                    true,
+                    &purpose,
                 );
             }
         }));
@@ -3300,84 +4099,91 @@ fn register_resume_context_observer(state: &Arc<State>) {
 /// What Foxhound's Partitioned crawl crate adds to the engine (ADRs 0054,
 /// 0087 and 0088).
 pub fn contribution(runtime: CrawlRuntime) -> Contribution {
-    let state = Arc::new(State::new(runtime));
-    register_resume_context_observer(&state);
+    contribution_for_state(&Arc::new(State::new(runtime)))
+}
+
+fn contribution_for_state(state: &Arc<State>) -> Contribution {
+    register_resume_context_observer(state);
     let contribution = Contribution::new("goodfetch-partitioned-crawl")
         .with_user_store(&STORE)
         .with_run_state_tables(RUN_STATE_TABLES)
         .with_limit_scope_reader(Arc::new(read_partition_limit_scopes))
-        .with_peer_extension(PEER_REGISTER, Arc::new(RegisterHandler(Arc::clone(&state))))
+        .with_peer_extension(PEER_REGISTER, Arc::new(RegisterHandler(Arc::clone(state))))
         .with_peer_extension(
             PEER_UNREGISTER,
-            Arc::new(UnregisterHandler(Arc::clone(&state))),
+            Arc::new(UnregisterHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_PREPARE_MEMBER,
-            Arc::new(PrepareMemberHandler(Arc::clone(&state))),
+            Arc::new(PrepareMemberHandler(Arc::clone(state))),
+        )
+        .with_peer_extension(
+            PEER_RELEASE_MEMBER,
+            Arc::new(ReleaseMemberHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_UNPREPARE_MEMBER,
-            Arc::new(UnprepareMemberHandler(Arc::clone(&state))),
+            Arc::new(UnprepareMemberHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_FORWARD_LINKS,
-            Arc::new(ForwardLinksHandler(Arc::clone(&state))),
+            Arc::new(ForwardLinksHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_READ_RECORDS,
-            Arc::new(ReadRecordsHandler(Arc::clone(&state))),
+            Arc::new(ReadRecordsHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_PUBLISH_MAP,
-            Arc::new(PublishMapHandler(Arc::clone(&state))),
+            Arc::new(PublishMapHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_DRAIN_DOMAINS,
-            Arc::new(DrainDomainsHandler(Arc::clone(&state))),
+            Arc::new(DrainDomainsHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_HANDOFF_DOMAIN,
-            Arc::new(HandoffDomainHandler(Arc::clone(&state))),
+            Arc::new(HandoffDomainHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_ACTIVATE_DOMAIN,
-            Arc::new(ActivateDomainHandler(Arc::clone(&state))),
+            Arc::new(ActivateDomainHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_REMOVE_MEMBER_MAP,
-            Arc::new(RemoveMemberMapHandler(Arc::clone(&state))),
+            Arc::new(RemoveMemberMapHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_LIST_DOMAINS,
-            Arc::new(ListDomainsHandler(Arc::clone(&state))),
+            Arc::new(ListDomainsHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_ARCHIVE_PARTITION,
-            Arc::new(ArchivePartitionHandler(Arc::clone(&state))),
+            Arc::new(ArchivePartitionHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_REROUTE_ADOPTED_DOMAIN,
-            Arc::new(RerouteAdoptedDomainHandler(Arc::clone(&state))),
+            Arc::new(RerouteAdoptedDomainHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_RESOLVE_FORWARD_OWNER,
-            Arc::new(ResolveForwardOwnerHandler(Arc::clone(&state))),
+            Arc::new(ResolveForwardOwnerHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_REPORT_INCOMPLETE_FORWARD,
-            Arc::new(ReportIncompleteForwardHandler(Arc::clone(&state))),
+            Arc::new(ReportIncompleteForwardHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             crate::handoff::PEER_FORWARD_RECOVERED,
-            Arc::new(handoff::ForwardRecoveredHandler(Arc::clone(&state))),
+            Arc::new(handoff::ForwardRecoveredHandler(Arc::clone(state))),
         )
         .with_peer_extension(
             PEER_FORWARD_STATUS,
-            Arc::new(ForwardStatusHandler(Arc::clone(&state))),
+            Arc::new(ForwardStatusHandler(Arc::clone(state))),
         )
-        .with_group_membership_hook(Arc::new(PartitionMembershipHook(Arc::clone(&state))))
+        .with_group_membership_hook(Arc::new(PartitionMembershipHook(Arc::clone(state))))
         .with_run_adopt_hook(Arc::new(PartitionAdoptHook));
-    with_partition_guards(contribution, &state)
+    with_partition_guards(contribution, state)
 }
 
 fn with_partition_guards(contribution: Contribution, state: &Arc<State>) -> Contribution {
@@ -3407,28 +4213,36 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
             return Some(answer);
         }
         let mut params = typed.get::<CrawlStartParams>()?.clone();
-        let expect_prepared_marker = params
-            .settings
-            .remove(PARTITION_MEMBER_START_MARKER)
-            .is_some();
+        let marker = params.settings.remove(PARTITION_MEMBER_START_MARKER);
+        let expect_prepared_marker = marker.is_some();
 
         // Case A: Prepared Partition member start triggered by coordinator.
         if let Some(id_str) = params.run_id.as_deref()
             && let Ok(parsed_id) = RunId::parse(id_str)
         {
-            if let Some(prepared) = crawl_start_state.take_prepared(&parsed_id) {
+            if let Some((prepared, ticket, opening)) =
+                crawl_start_state.take_prepared(&parsed_id, marker.as_ref().and_then(Value::as_str))
+            {
                 let state = Arc::clone(&crawl_start_state);
                 let context = context.clone();
                 return Some(Box::pin(async move {
                     let started = Box::pin(start_prepared_partition(
                         state,
                         prepared,
+                        ticket,
+                        opening,
                         params,
                         context.clone(),
                     ))
                     .await?;
                     Answered::encode(&context, &started)
                 }));
+            }
+            if crawl_start_state.is_partition_opening_or_unregistering(&parsed_id) {
+                return Some(Box::pin(std::future::ready(Err(start_conflict(
+                    parsed_id,
+                    "Partition start is in progress",
+                )))));
             }
             if expect_prepared_marker
                 || context.engine().group_peer().is_some_and(|peer| {
@@ -3477,17 +4291,27 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
             return Some(answer);
         }
 
-        // On `run.resume` for an individual Partition Run, cache any explicit
-        // `domain_keys` / `durability` overrides from `RunResumeParams` and let
-        // `register_resume_context_observer` spawn the Partition's forwarder
-        // once when the resume driver runs (#4478).
+        // On `run.resume` for an individual Partition Run, reject while a
+        // prepared `crawl.start` is opening the same Run ID; otherwise cache
+        // any explicit `domain_keys` / `durability` overrides from
+        // `RunResumeParams` and let `register_resume_context_observer` spawn
+        // the Partition's forwarder once when the resume driver runs (#4478).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
-            && let Some((record, _partition_idx)) = run_ops_state.partition_of(&params.run_id)
         {
-            let _ = run_ops_state.domain_keys_for(&record, &params.run_id, &params.settings);
-            let _ = run_ops_state.durability_policy_for(&record, &params.run_id, &params.settings);
-            return None;
+            if run_ops_state.is_partition_opening_or_unregistering(&params.run_id) {
+                let run_id = params.run_id.clone();
+                return Some(Box::pin(std::future::ready(Err(start_conflict(
+                    run_id,
+                    "Partition start is in progress",
+                )))));
+            }
+            if let Some((record, _partition_idx)) = run_ops_state.partition_of(&params.run_id) {
+                let _ = run_ops_state.domain_keys_for(&record, &params.run_id, &params.settings);
+                let _ =
+                    run_ops_state.durability_policy_for(&record, &params.run_id, &params.settings);
+                return None;
+            }
         }
 
         // Check if this call targets a Partitioned crawl ID.
@@ -3642,9 +4466,10 @@ impl PeerExtensionHandler for RegisterHandler {
             }
             state.hydrate().await?;
             let local_member = state.peer().map(|peer| peer.member_name().to_owned());
-            let merged = state.cache_fresh_registration(record, local_member.as_deref());
-            state.persist_record(&merged.crawl_id).await?;
-            Ok(json!({ "ok": true }))
+            let (existed, _merged) = state
+                .commit_registration(record, local_member, false)
+                .await?;
+            Ok(json!({ "ok": true, "existed": existed }))
         })
     }
 }
@@ -3669,7 +4494,10 @@ impl PeerExtensionHandler for UnregisterHandler {
             let guard =
                 FailedStartGuard::from_wire(req.expected_created_at, req.expected_start_token);
             state.hydrate().await?;
-            let removed = state.unregister(&req.crawl_id, guard.as_ref()).await?;
+            let removed = state
+                .unregister(&req.crawl_id, guard.as_ref())
+                .await?
+                .deleted();
             Ok(json!({ "ok": true, "removed": removed }))
         })
     }
@@ -3678,22 +4506,86 @@ impl PeerExtensionHandler for UnregisterHandler {
 struct PrepareMemberHandler(Arc<State>);
 
 impl PeerExtensionHandler for PrepareMemberHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            let prepared: PreparedPartition = serde_json::from_value(payload).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("invalid `partition.prepare_member` payload: {error}"),
-                )
-            })?;
-            state.insert_prepared(prepared)?;
-            Ok(json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true }))
+            let request: PrepareMemberRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.prepare_member` payload: {error}"),
+                    )
+                })?;
+            let mut answer = json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true });
+            let ticket = request.admission.map(|token| {
+                answer["admission"] = json!(true);
+                StartTicket {
+                    sender,
+                    epoch,
+                    token,
+                }
+            });
+            let id = &request.prepared.run_id;
+            let previous = state.admitted_ticket(id);
+            if let Some(path) = state.live_folder(id).await {
+                if ticket.is_some()
+                    && state
+                        .registry
+                        .read()
+                        .prepared
+                        .get(id)
+                        .is_some_and(|entry| entry.admission == ticket)
+                {
+                    return Ok(answer);
+                }
+                return Err(partition_in_use(id, &path));
+            }
+            state.insert_prepared(request.prepared, ticket, previous.as_ref())?;
+            Ok(answer)
+        })
+    }
+}
+
+fn start_conflict(run_id: RunId, reason: &'static str) -> CallError {
+    CallError::new(&RUN_BUSY, reason, &RunDetails { run_id, path: None })
+}
+
+fn partition_in_use(run_id: &RunId, path: &Path) -> CallError {
+    CallError::new(
+        &RUN_IN_USE,
+        format!("Partition `{run_id}` is already running"),
+        &RunDetails {
+            run_id: run_id.clone(),
+            path: Some(path.display().to_string()),
+        },
+    )
+}
+
+struct ReleaseMemberHandler(Arc<State>);
+
+impl PeerExtensionHandler for ReleaseMemberHandler {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let request: ReleaseMemberRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid partition release: {error}"),
+                    )
+                })?;
+            let ticket = StartTicket {
+                sender,
+                epoch,
+                token: request.admission,
+            };
+            if state.release_start(&request.run_id, &ticket) {
+                return Ok(json!({"ok": true}));
+            }
+            Err(start_conflict(
+                request.run_id,
+                "Partition start is no longer waiting for this coordinator",
+            ))
         })
     }
 }
@@ -3701,12 +4593,7 @@ impl PeerExtensionHandler for PrepareMemberHandler {
 struct UnprepareMemberHandler(Arc<State>);
 
 impl PeerExtensionHandler for UnprepareMemberHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: UnprepareMemberRequest = serde_json::from_value(payload).map_err(|error| {
@@ -3715,7 +4602,12 @@ impl PeerExtensionHandler for UnprepareMemberHandler {
                     format!("invalid `partition.unprepare_member` payload: {error}"),
                 )
             })?;
-            let removed = state.remove_prepared(&req.run_id);
+            let ticket = req.admission.map(|token| StartTicket {
+                sender,
+                epoch,
+                token,
+            });
+            let removed = state.remove_prepared(&req.run_id, ticket.as_ref());
             Ok(json!({ "ok": true, "removed": removed }))
         })
     }
@@ -3906,13 +4798,90 @@ impl PeerExtensionHandler for ReadRecordsHandler {
     }
 }
 
+fn build_partition_start_options(
+    prepared: &PreparedPartition,
+    router: Arc<dyn PartitionRouter>,
+) -> PartitionStartOptions {
+    let crawl_id = prepared.crawl_id.clone();
+    let partition = prepared.partition;
+    let map = prepared.map.clone();
+    PartitionStartOptions {
+        extra_limit_scopes: vec![LimitScope {
+            kind: PARTITIONED_CRAWL.to_owned(),
+            id: prepared.crawl_id.as_str().to_owned(),
+        }],
+        router,
+        membership_writer: Some(Box::new(move |connection| {
+            write_partition_membership(connection, &crawl_id, partition, &map)
+        })),
+        allow_empty_seeds: true,
+        initial_held_domains: prepared.initial_held_domains.clone(),
+    }
+}
+
+async fn attach_opening_forwarder(
+    state: &Arc<State>,
+    prepared: &PreparedPartition,
+    admission: Option<StartTicket>,
+    domain_keys: &Arc<DomainKeys>,
+    durability: ForwardDurabilityPolicy,
+    run_folder: Option<PathBuf>,
+    context: &CallContext,
+) -> Result<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>), CallError> {
+    let peer = context.engine().group_peer().ok_or_else(|| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition member start invoked on an engine outside a Daemon group",
+        )
+    })?;
+    // Snapshot `forwarder_seq` BEFORE checking both `live_folder` and
+    // `context.runs().live` so any concurrent standalone `run.resume` that
+    // attaches between this check and `attach_forwarder` refuses displacement.
+    let seq_before_live = state.forwarder_seq();
+    if let Some(path) = state.live_folder(&prepared.run_id).await {
+        return Err(partition_in_use(&prepared.run_id, &path));
+    }
+    if let Ok(live) = context.runs().live(prepared.run_id.clone()).await {
+        return Err(partition_in_use(&prepared.run_id, live.identity.folder()));
+    }
+    let map_handle = state.live_map_handle(&prepared.crawl_id, prepared.map.clone());
+    let purpose = ForwarderFor::Start {
+        ticket: admission,
+        max_replaceable_seq: seq_before_live,
+    };
+    state
+        .attach_forwarder(
+            ForwarderTarget {
+                crawl_id: prepared.crawl_id.clone(),
+                local_partition: prepared.partition,
+                local_run_id: prepared.run_id.clone(),
+                map: map_handle,
+                domain_keys: Arc::clone(domain_keys),
+                run_folder,
+                durability,
+                delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+            },
+            peer,
+            context,
+            &purpose,
+        )
+        .ok_or_else(|| start_conflict(prepared.run_id.clone(), "Partition start already admitted"))
+}
+
 /// Starts one prepared Partition Run on the local Group member.
 async fn start_prepared_partition(
     state: Arc<State>,
     prepared: PreparedPartition,
+    admission: Option<StartTicket>,
+    mut opening: OpeningPartition,
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
+    // The reservation excludes a second opener until the Engine owns this
+    // Run. Check again in case a writer appeared after preparation.
+    if let Some(path) = state.live_folder(&prepared.run_id).await {
+        return Err(partition_in_use(&prepared.run_id, &path));
+    }
     state.remember_engine(context.engine());
     let resolved_settings = open_run_settings(
         Product::Foxhound,
@@ -3923,46 +4892,22 @@ async fn start_prepared_partition(
     .await?;
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
     let durability = ForwardDurabilityPolicy::from_resolved(resolved_settings.resolved());
-    state.set_domain_keys(prepared.run_id.clone(), Arc::clone(&domain_keys));
-    state.set_durability_policy(prepared.run_id.clone(), durability);
-
-    // Record the authoritative run folder from the Runs registry (`RunStateLocation`)
-    // immediately, then refresh from `RunIdentity::folder()` once started (#4504).
     let run_folder = context.runs().folder(prepared.run_id.clone()).await.ok();
-    if let Some(ref folder) = run_folder {
-        state.set_run_folder(prepared.run_id.clone(), folder.clone());
-    }
-
-    let peer = context.engine().group_peer().ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            "Partition member start invoked on an engine outside a Daemon group",
-        )
-    })?;
-
-    let map_handle = state.live_map_handle(&prepared.crawl_id, prepared.map.clone());
-    let router = state.attach_forwarder(
-        ForwarderTarget {
-            crawl_id: prepared.crawl_id.clone(),
-            local_partition: prepared.partition,
-            local_run_id: prepared.run_id.clone(),
-            map: map_handle,
-            domain_keys,
-            run_folder,
-            durability,
-            delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
-        },
-        peer,
+    let (router, attached_handle) = attach_opening_forwarder(
+        &state,
+        &prepared,
+        admission.clone(),
+        &domain_keys,
+        durability,
+        run_folder.clone(),
         &context,
-        false,
-    );
-
-    let crawl_id_for_row = prepared.crawl_id.clone();
-    let partition_for_row = prepared.partition;
-    let map_for_row = prepared.map.clone();
+    )
+    .await?;
+    opening.record_attached(&attached_handle);
     let part_run_id = prepared.run_id.clone();
-
-    if !prepared.initial_held_domains.is_empty() {
+    let inserted_held_domains = if prepared.initial_held_domains.is_empty() {
+        Vec::new()
+    } else {
         state.record_held_incoming_fences(
             &part_run_id,
             prepared.map.map_epoch,
@@ -3972,39 +4917,53 @@ async fn start_prepared_partition(
                 .cloned()
                 .map(|domain| (domain, None)),
             false,
-        );
-    }
-
-    let options = PartitionStartOptions {
-        extra_limit_scopes: vec![LimitScope {
-            kind: PARTITIONED_CRAWL.to_owned(),
-            id: prepared.crawl_id.as_str().to_owned(),
-        }],
-        router,
-        membership_writer: Some(Box::new(move |connection| {
-            write_partition_membership(
-                connection,
-                &crawl_id_for_row,
-                partition_for_row,
-                &map_for_row,
-            )
-        })),
-        allow_empty_seeds: true,
-        initial_held_domains: prepared.initial_held_domains,
+        )
     };
-
-    let started = match state
-        .start_partition(params, prepared.initial_seeds, options, context)
+    opening.record_inserted_held_domains(inserted_held_domains);
+    let options = build_partition_start_options(&prepared, router);
+    let scope = OpeningStartScope {
+        run_id: part_run_id.clone(),
+        ticket: admission.clone(),
+        domain_keys: Arc::clone(&domain_keys),
+        durability,
+        run_folder: run_folder.clone(),
+    };
+    let started = match OPENING_START_SCOPE
+        .scope(
+            scope,
+            state.start_partition(params, prepared.initial_seeds, options, context.clone()),
+        )
         .await
     {
         Ok(started) => started,
         Err(error) => {
-            state.cleanup_failed_partition_start(&part_run_id);
+            state.cleanup_failed_partition_start(
+                &part_run_id,
+                &attached_handle,
+                admission.as_ref(),
+                opening.inserted_held_domains(),
+            );
             return Err(error);
         }
     };
-    if let Some(actual_folder) = state.live_folder(&part_run_id).await {
-        state.set_run_folder(part_run_id, actual_folder);
+    if started.started_as == StartedAs::Ended {
+        state.prune_ended_start_forwarder(&part_run_id, &attached_handle, admission.as_ref());
+        opening.finish_ended();
+    } else if !opening.admitted(context.engine().clock().now()) {
+        return Err(start_conflict(
+            part_run_id,
+            "Partition preparation was cancelled while opening",
+        ));
+    }
+    state.set_domain_keys(part_run_id.clone(), domain_keys);
+    state.set_durability_policy(part_run_id.clone(), durability);
+    let actual_folder = if started.started_as == StartedAs::Ended {
+        run_folder
+    } else {
+        state.live_folder(&part_run_id).await.or(run_folder)
+    };
+    if let Some(folder) = actual_folder {
+        state.set_run_folder(part_run_id, folder);
     }
     Ok(started)
 }
@@ -4074,7 +5033,8 @@ async fn start_partitioned_crawl(
     };
 
     let now = context.engine().clock().wall();
-    let crawl_id = requested_run_id.unwrap_or_else(|| generate_crawl_id(now));
+    let auto_generated_id = requested_run_id.is_none();
+    let crawl_id = requested_run_id.unwrap_or_else(|| state.next_crawl_id(&context));
 
     // Register crawl-level Limits in the Usage ledger under the
     // `partitioned_crawl` Limit scope (ADR 0041, 0054, 0095).
@@ -4094,7 +5054,7 @@ async fn start_partitioned_crawl(
     for (idx, member) in chosen_members.into_iter().enumerate() {
         let part_idx = u32::try_from(idx).expect("invariant: partition index fits u32");
         let part_run_id = RunId::parse(&format!("{}-p{part_idx}", crawl_id.as_str()))
-            .unwrap_or_else(|_| generate_crawl_id(now));
+            .unwrap_or_else(|_| state.next_crawl_id(&context));
         slots.push(PartitionSlot {
             partition: part_idx,
             member: member.member,
@@ -4112,6 +5072,7 @@ async fn start_partitioned_crawl(
         &params,
         resolved.resolved(),
         epoch_millis(now),
+        auto_generated_id,
         &context,
     )
     .await?;
@@ -4140,16 +5101,22 @@ async fn register_and_launch_partitioned_crawl(
     params: &CrawlStartParams,
     resolved: &goodfetch_engine::settings::Resolved,
     created_at: i64,
+    auto_generated_id: bool,
     context: &CallContext,
 ) -> Result<Vec<StartedPartition>, CallError> {
     let domain_keys = DomainKeys::of(resolved);
     let initial_domains = collect_initial_seed_domains(params, map, &domain_keys);
-    let existed_before = state.get_known(crawl_id).is_some();
+    let mut registration = RegistrationStatus {
+        existed_before: state.get_known(crawl_id).is_some(),
+        older_lead_uncertain: false,
+        needs_rollback: false,
+    };
+    let token = state.next_start_token(context);
     let record = PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map.clone(),
         created_at,
-        start_token: Some(state.next_start_token(context)),
+        start_token: Some(token.clone()),
         domain_keys: domain_keys.overrides().clone(),
         report_domain_bytes: Some(
             ForwardDurabilityPolicy::from_resolved(resolved).report_domain_bytes,
@@ -4161,21 +5128,57 @@ async fn register_and_launch_partitioned_crawl(
         forwarding_settlements: Vec::new(),
         report_budget_revision: 0,
     };
-    if let Err(error) = register_partitioned_record(state, peer, &record).await {
-        if !existed_before {
+    if let Err(error) =
+        register_partitioned_record(state, peer, &record, !auto_generated_id, &mut registration)
+            .await
+    {
+        if registration.needs_rollback && !registration.older_lead_uncertain {
             unregister_failed_start(state, peer, &record).await;
         }
         return Err(error);
     }
     state.record_domains(crawl_id, initial_domains);
     let seeds_by_partition = distribute_initial_seeds(params, map, &domain_keys);
-    match launch_partitions(peer, crawl_id, map, params, seeds_by_partition).await {
+    match launch_partitions(
+        peer,
+        crawl_id,
+        map,
+        params,
+        seeds_by_partition,
+        &token,
+        auto_generated_id && !registration.existed_before,
+    )
+    .await
+    {
         Ok(started) => Ok(started),
-        Err(error) => {
-            if !existed_before {
+        Err(LaunchFailure::Rejected(error)) => {
+            if !registration.older_lead_uncertain {
                 unregister_failed_start(state, peer, &record).await;
             }
             Err(error)
+        }
+        Err(LaunchFailure::Unconfirmed(error)) => {
+            // Stopping the writers cannot undo a request. Keep the route to
+            // their reports, including when the caller supplied no Run ID.
+            // Catalog errors carry structured `run_id = crawl_id` (preserving
+            // any differing member slot ID under `partition_run_id`); internal
+            // `ProtocolFailure` errors carry `crawl_id` in `message` because
+            // `CallError::from_wire` drops `details` on JSON-RPC protocol errors.
+            let mut answer = error.to_error_object();
+            if let Some(member_run_id) = answer
+                .data
+                .details
+                .insert("run_id".to_owned(), json!(crawl_id))
+                && member_run_id.as_str() != Some(crawl_id.as_str())
+            {
+                answer
+                    .data
+                    .details
+                    .entry("partition_run_id")
+                    .or_insert(member_run_id);
+            }
+            answer.message = format!("Partitioned crawl `{crawl_id}`: {}", answer.message);
+            Err(CallError::from_wire(answer).non_retryable())
         }
     }
 }
@@ -4307,18 +5310,112 @@ fn registration_payload(mut record: PartitionedCrawlRecord) -> (PartitionMap, Va
     (record.map, payload)
 }
 
+struct RegistrationStatus {
+    /// Whether `crawl_id` already existed locally or on the Lead before this
+    /// attempt registered (strictly kept for `allow_uncertain_older_abort`).
+    existed_before: bool,
+    /// Whether an older Lead omitted `"existed"` on a caller-supplied `run_id`
+    /// (ADR 0055 fail-closed: skip `PEER_UNREGISTER`).
+    older_lead_uncertain: bool,
+    /// Whether a partial registration may remain on local/Lead/remote peers
+    /// and still needs `unregister_failed_start` if registration fails.
+    needs_rollback: bool,
+}
+
+fn apply_lead_register_reply(
+    lead_reply: &Value,
+    requested_run_id_present: bool,
+    status: &mut RegistrationStatus,
+) -> bool {
+    let lead_existed = lead_reply.get("existed").and_then(Value::as_bool);
+    let older_lead_uncertain = lead_existed.is_none() && requested_run_id_present;
+    if lead_existed.unwrap_or(requested_run_id_present) {
+        status.existed_before = true;
+    }
+    if older_lead_uncertain {
+        status.older_lead_uncertain = true;
+    }
+    older_lead_uncertain
+}
+
 async fn register_partitioned_record(
-    state: &State,
+    state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     record: &PartitionedCrawlRecord,
+    requested_run_id_present: bool,
+    status: &mut RegistrationStatus,
 ) -> Result<(), CallError> {
-    let merged = state.cache_fresh_registration(record.clone(), Some(peer.member_name()));
-    state.persist_record(&merged.crawl_id).await?;
-    let (map, record_json) = registration_payload(merged);
-    let _ = peer
-        .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
-        .await?;
-    let local_member = peer.member_name();
+    let is_lead = peer.is_lead().await?;
+    let local_member = peer.member_name().to_owned();
+    // Always broadcast this attempt's own `record` (`created_at` and
+    // `start_token`), never the locally merged record whose `start_token` may
+    // have been rewritten to `SUPERSEDED_START_TOKEN`: sending `"superseded"`
+    // over `PEER_REGISTER` would irreversibly promote Lead and remote slots to
+    // `RegistrationAttempts::Committed`.
+    let (map, record_json) = registration_payload(record.clone());
+    if is_lead {
+        let (existed_local, _merged) = state
+            .commit_registration(record.clone(), Some(local_member.clone()), false)
+            .await?;
+        status.needs_rollback = true;
+        if existed_local {
+            status.existed_before = true;
+        }
+        let lead_reply = match peer
+            .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                // `call_lead_extension` may have routed to a new Lead after
+                // leadership transferred and lost the reply, so always send a
+                // guarded Lead unregister after rolling back locally even when
+                // local unregister returns `Protected` or `is_lead()` is stale.
+                let _ = unregister_local_failed_start(state, record).await;
+                unregister_lead_failed_start(peer, record, unregister_crawl_payload(record)).await;
+                status.needs_rollback = false;
+                return Err(error);
+            }
+        };
+        apply_lead_register_reply(&lead_reply, requested_run_id_present, status);
+    } else {
+        // Non-Lead (including non-slot Group members): call Lead FIRST so its
+        // writer authoritatively reports whether `crawl_id` already existed,
+        // failing closed to `requested_run_id_present` on older Leads (ADR 0055).
+        let lead_reply = match peer
+            .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                unregister_lead_failed_start(peer, record, unregister_crawl_payload(record)).await;
+                return Err(error);
+            }
+        };
+        let older_lead_uncertain =
+            apply_lead_register_reply(&lead_reply, requested_run_id_present, status);
+        let (existed_local, _merged) = match state
+            .commit_registration(
+                record.clone(),
+                Some(local_member.clone()),
+                older_lead_uncertain,
+            )
+            .await
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                if !older_lead_uncertain {
+                    unregister_lead_failed_start(peer, record, unregister_crawl_payload(record))
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        status.needs_rollback = true;
+        if existed_local {
+            status.existed_before = true;
+        }
+    }
     let pending: Vec<_> = map
         .slots
         .iter()
@@ -4339,27 +5436,22 @@ async fn register_partitioned_record(
     Ok(())
 }
 
-async fn unregister_failed_start(
-    state: &Arc<State>,
-    peer: &Arc<dyn GroupPeer>,
-    record: &PartitionedCrawlRecord,
-) {
-    let guard = FailedStartGuard::for_record(record);
-    match state.unregister(&record.crawl_id, Some(&guard)).await {
-        Ok(false) => return,
-        Ok(true) => {}
-        Err(error) => {
-            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
-        }
-    }
-    let payload = serde_json::to_value(UnregisterCrawlRequest {
+fn unregister_crawl_payload(record: &PartitionedCrawlRecord) -> Value {
+    serde_json::to_value(UnregisterCrawlRequest {
         crawl_id: record.crawl_id.clone(),
         expected_created_at: Some(record.created_at),
         expected_start_token: record.start_token.clone(),
     })
-    .expect("invariant: UnregisterCrawlRequest encodes");
+    .expect("invariant: UnregisterCrawlRequest encodes")
+}
+
+async fn unregister_lead_failed_start(
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+    payload: Value,
+) {
     if let Err(error) = peer
-        .call_lead_extension(PEER_UNREGISTER.to_owned(), payload.clone())
+        .call_lead_extension(PEER_UNREGISTER.to_owned(), payload)
         .await
     {
         if error.code() == ProtocolFailure::MethodNotFound.name() {
@@ -4375,6 +5467,53 @@ async fn unregister_failed_start(
             );
         }
     }
+}
+
+async fn unregister_local_failed_start(
+    state: &Arc<State>,
+    record: &PartitionedCrawlRecord,
+) -> Option<UnregisterOutcome> {
+    let guard = FailedStartGuard::for_record(record);
+    match state.unregister(&record.crawl_id, Some(&guard)).await {
+        Ok(outcome) => Some(outcome),
+        Err(error) => {
+            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
+            None
+        }
+    }
+}
+
+async fn unregister_local_and_lead(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+    payload: &Value,
+) {
+    let local_outcome = unregister_local_failed_start(state, record).await;
+    let is_lead = match peer.is_lead().await {
+        Ok(is_lead) => is_lead,
+        Err(error) => {
+            tracing::debug!(
+                crawl_id = %record.crawl_id,
+                %error,
+                "could not confirm local Lead status during failed-start rollback; attempting guarded Lead unregister"
+            );
+            false
+        }
+    };
+    let skip_lead = local_outcome == Some(UnregisterOutcome::Protected) && is_lead;
+    if !skip_lead {
+        unregister_lead_failed_start(peer, record, payload.clone()).await;
+    }
+}
+
+async fn unregister_failed_start(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+) {
+    let payload = unregister_crawl_payload(record);
+    unregister_local_and_lead(state, peer, record, &payload).await;
     let local_member = peer.member_name();
     let pending: Vec<_> = record
         .map
@@ -4451,8 +5590,13 @@ pub(super) fn build_member_start_params(
 }
 
 pub(super) async fn best_effort_unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot) {
+    unprepare_slot(peer, slot, None).await;
+}
+
+async fn unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot, admission: Option<&str>) {
     let payload = serde_json::to_value(UnprepareMemberRequest {
         run_id: slot.run_id.clone(),
+        admission: admission.map(str::to_owned),
     })
     .expect("invariant: UnprepareMemberRequest encodes");
     if let Err(error) = peer
@@ -4481,27 +5625,28 @@ pub(super) async fn best_effort_unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: 
     }
 }
 
-async fn best_effort_unprepare_slots(peer: &Arc<dyn GroupPeer>, slots: &[&PartitionSlot]) {
+async fn best_effort_unprepare_slots(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[&PartitionSlot],
+    admission: Option<&str>,
+) {
     if slots.is_empty() {
         return;
     }
     let pending: Vec<_> = slots
         .iter()
-        .map(|slot| Box::pin(best_effort_unprepare_slot(peer, slot)))
+        .map(|slot| Box::pin(unprepare_slot(peer, slot, admission)))
         .collect();
     let _ = join_all_slots(pending).await;
 }
 
-async fn launch_partitions(
+async fn prepare_partitions(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     map: &PartitionMap,
-    params: &CrawlStartParams,
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
-) -> Result<Vec<StartedPartition>, CallError> {
-    // Phase 1: prepare every Partition member concurrently before starting any
-    // Partition so an early-starting Partition cannot exhaust a tight
-    // `partitioned_crawl` Limit while another member is still being prepared.
+    admission: Option<&str>,
+) -> Result<Vec<Value>, CallError> {
     let prepare_pending: Vec<_> = map
         .slots
         .iter()
@@ -4517,8 +5662,11 @@ async fn launch_partitions(
                 initial_seeds,
                 initial_held_domains: Vec::new(),
             };
-            let payload =
-                serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
+            let payload = serde_json::to_value(PrepareMemberRequest {
+                prepared,
+                admission: admission.map(str::to_owned),
+            })
+            .expect("invariant: PrepareMemberRequest encodes");
             peer.call_member_extension(
                 slot.member.clone(),
                 slot.peer_address.clone(),
@@ -4527,85 +5675,239 @@ async fn launch_partitions(
             )
         })
         .collect();
-    let prepare_results = match try_join_all_slots(prepare_pending).await {
-        Ok(results) => results,
+    match try_join_all_slots(prepare_pending).await {
+        Ok(results) => Ok(results),
         Err(error) => {
             let all_slots: Vec<&PartitionSlot> = map.slots.iter().collect();
-            best_effort_unprepare_slots(peer, &all_slots).await;
-            return Err(error);
+            best_effort_unprepare_slots(peer, &all_slots, admission).await;
+            Err(error)
         }
-    };
-
-    // Phase 2: start all prepared Partitions concurrently without bare
-    // `tokio::spawn` so every Partition enters `open_crawl_run` together.
-    let pending: Vec<_> = map
-        .slots
-        .iter()
-        .zip(&prepare_results)
-        .map(|(slot, prep_resp)| {
-            let include_marker = prepare_response_supports_marker(prep_resp);
-            let member_params = build_member_start_params(params, &slot.run_id, include_marker);
-            let rpc_params =
-                serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
-            peer.call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                CRAWL_START.name.to_owned(),
-                rpc_params,
-            )
-        })
-        .collect();
-    let results = join_all_slots(pending).await;
-
-    collect_launched_partitions(peer, &map.slots, results).await
+    }
 }
 
-async fn collect_launched_partitions(
+#[derive(Debug)]
+enum LaunchFailure {
+    Rejected(CallError),
+    Unconfirmed(CallError),
+}
+
+fn classify_older_member_start_error(
+    error: &CallError,
+    allow_uncertain_older_abort: bool,
+) -> (bool, bool) {
+    let code = goodfetch_protocol::entries::error_code(error.code());
+    let may_have_worked =
+        code.is_none_or(|c| !matches!(c.group, ErrorGroup::Refused | ErrorGroup::Program));
+    let abort_uncertain =
+        allow_uncertain_older_abort && code.is_some_and(|c| c.group == ErrorGroup::Unavailable);
+    (may_have_worked, abort_uncertain)
+}
+
+fn start_member_rpc(
     peer: &Arc<dyn GroupPeer>,
-    slots: &[PartitionSlot],
-    results: Vec<Result<Value, CallError>>,
-) -> Result<Vec<StartedPartition>, CallError> {
-    let mut started_partitions = Vec::with_capacity(slots.len());
-    let mut succeeded_slots = Vec::with_capacity(slots.len());
-    let mut failed_slots = Vec::with_capacity(slots.len());
+    slot: &PartitionSlot,
+    params: &CrawlStartParams,
+    prepare_reply: &Value,
+    held_token: Option<&str>,
+) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+    let mut start = build_member_start_params(
+        params,
+        &slot.run_id,
+        prepare_response_supports_marker(prepare_reply),
+    );
+    if let Some(token) = held_token {
+        start
+            .settings
+            .insert(PARTITION_MEMBER_START_MARKER.to_owned(), json!(token));
+    }
+    peer.call_member_rpc(
+        slot.member.clone(),
+        slot.peer_address.clone(),
+        CRAWL_START.name.to_owned(),
+        serde_json::to_value(start).expect("invariant: CrawlStartParams encodes"),
+    )
+}
+
+async fn launch_partitions(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    map: &PartitionMap,
+    params: &CrawlStartParams,
+    seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
+    token: &str,
+    allow_uncertain_older_abort: bool,
+) -> Result<Vec<StartedPartition>, LaunchFailure> {
+    // Older coordinators omit the offer. Older members ignore it and return
+    // their existing marker capability (ADR 0055). No wait for a single slot.
+    let admission = (map.slots.len() > 1).then_some(token);
+    let prepare_results = prepare_partitions(peer, crawl_id, map, seeds_by_partition, admission)
+        .await
+        .map_err(LaunchFailure::Rejected)?;
+    let mut unticketed = BTreeSet::new();
+    let mut uncertain_unticketed = BTreeSet::new();
+    let mut waiting = Vec::with_capacity(map.slots.len());
     let mut first_error = None;
-    for (res, slot) in results.into_iter().zip(slots) {
-        match res {
-            Ok(_) => {
-                succeeded_slots.push(slot);
-                started_partitions.push(StartedPartition {
-                    partition: slot.partition,
-                    run_id: slot.run_id.clone(),
-                    member: slot.member.clone(),
-                });
-            }
-            Err(error) => {
-                failed_slots.push(slot);
-                if first_error.is_none() {
-                    first_error = Some(error);
+    let mut may_have_worked = false;
+    // Admit the members which can wait first. Older peers can still race
+    // each other, but cannot spend a Limit before a current peer opens.
+    for held in [true, false] {
+        let members = map
+            .slots
+            .iter()
+            .zip(&prepare_results)
+            .filter(|(_, reply)| (admission.is_some() && reply["admission"] == true) == held);
+        let held_token = held.then_some(token);
+        let pending = members
+            .clone()
+            .map(|(slot, reply)| start_member_rpc(peer, slot, params, reply, held_token))
+            .collect();
+        for ((slot, _), result) in members.zip(join_all_slots(pending).await) {
+            match result.and_then(|reply| member_started(slot, reply, held)) {
+                Ok(started_as) => {
+                    // An interrupted or finished Partition can already have
+                    // Usage. An older member can work as soon as it starts.
+                    may_have_worked |= !held || started_as != StartedAs::New;
+                    if started_as != StartedAs::Ended {
+                        if held {
+                            waiting.push(slot);
+                        } else {
+                            unticketed.insert(slot.partition);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !held {
+                        let (uncertain_work, abort_uncertain) =
+                            classify_older_member_start_error(&error, allow_uncertain_older_abort);
+                        may_have_worked |= uncertain_work;
+                        if abort_uncertain {
+                            uncertain_unticketed.insert(slot.partition);
+                        }
+                    }
+                    first_error.get_or_insert(error);
                 }
             }
         }
+        if first_error.is_some() {
+            break;
+        }
+    }
+    if first_error.is_none() && !waiting.is_empty() {
+        may_have_worked = true;
+        let releases = waiting
+            .into_iter()
+            .map(|slot| Box::pin(release_partition(peer, slot, token)))
+            .collect();
+        first_error = join_all_slots(releases)
+            .await
+            .into_iter()
+            .find_map(Result::err);
     }
     if let Some(error) = first_error {
-        for slot in succeeded_slots {
-            let _ = peer
-                .call_member_rpc(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    RUN_ABORT.name.to_owned(),
-                    serde_json::to_value(&RunAbortParams {
-                        run_id: slot.run_id.clone(),
-                        forwarded: false,
-                    })
-                    .expect("invariant: RunAbortParams encodes"),
-                )
-                .await;
-        }
-        best_effort_unprepare_slots(peer, &failed_slots).await;
-        return Err(error);
+        rollback_partition_starts(
+            peer,
+            &map.slots,
+            &unticketed,
+            &uncertain_unticketed,
+            admission,
+        )
+        .await;
+        return Err(if may_have_worked {
+            LaunchFailure::Unconfirmed(error)
+        } else {
+            LaunchFailure::Rejected(error)
+        });
     }
-    Ok(started_partitions)
+    Ok(map
+        .slots
+        .iter()
+        .map(|slot| StartedPartition {
+            partition: slot.partition,
+            run_id: slot.run_id.clone(),
+            member: slot.member.clone(),
+        })
+        .collect())
+}
+
+fn member_started(slot: &PartitionSlot, reply: Value, held: bool) -> Result<StartedAs, CallError> {
+    if !held {
+        return Ok(serde_json::from_value(reply["started_as"].clone()).unwrap_or(StartedAs::New));
+    }
+    let started: RunStarted = serde_json::from_value(reply).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("invalid Partition start reply: {error}"),
+        )
+    })?;
+    if started.run_id != slot.run_id {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition start returned a different Run ID",
+        ));
+    }
+    Ok(started.started_as)
+}
+
+async fn release_partition(
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+    token: &str,
+) -> Result<(), CallError> {
+    let request = ReleaseMemberRequest {
+        run_id: slot.run_id.clone(),
+        admission: token.to_owned(),
+    };
+    let reply = peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_RELEASE_MEMBER.to_owned(),
+            serde_json::to_value(request).expect("invariant: ReleaseMemberRequest encodes"),
+        )
+        .await?;
+    if reply["ok"] != true {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition start release was not confirmed",
+        ));
+    }
+    Ok(())
+}
+
+async fn rollback_partition_starts(
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[PartitionSlot],
+    unticketed: &BTreeSet<u32>,
+    uncertain_unticketed: &BTreeSet<u32>,
+    admission: Option<&str>,
+) {
+    // Only earlier peers need an abort by Run ID. A ticketed member can
+    // discard its preparation or stop its waiting driver without touching a
+    // released Run or a later start that already owns the same ID.
+    let aborts: Vec<_> = slots
+        .iter()
+        .filter(|slot| {
+            unticketed.contains(&slot.partition) || uncertain_unticketed.contains(&slot.partition)
+        })
+        .map(|slot| {
+            peer.call_member_rpc(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                RUN_ABORT.name.to_owned(),
+                serde_json::to_value(&RunAbortParams {
+                    run_id: slot.run_id.clone(),
+                    forwarded: false,
+                })
+                .expect("invariant: RunAbortParams encodes"),
+            )
+        })
+        .collect();
+    let remaining: Vec<_> = slots
+        .iter()
+        .filter(|slot| !unticketed.contains(&slot.partition))
+        .collect();
+    let _ = join_all_slots(aborts).await;
+    best_effort_unprepare_slots(peer, &remaining, admission).await;
 }
 
 async fn query_slot_forward_status(
@@ -5687,18 +6989,6 @@ fn epoch_millis(now: SystemTime) -> i64 {
     .unwrap_or(0)
 }
 
-fn generate_crawl_id(now: SystemTime) -> RunId {
-    let mut bytes = [0_u8; 8];
-    let nanos = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    bytes.copy_from_slice(&nanos.to_le_bytes()[..8]);
-    let value = u64::from_le_bytes(bytes);
-    RunId::parse(&format!("pc-{value:016x}"))
-        .expect("invariant: valid generated Partitioned crawl ID")
-}
-
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -6194,7 +7484,7 @@ mod tests {
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
 
         assert!(
-            state.take_prepared(&first_id).is_none(),
+            state.take_prepared(&first_id, None).is_none(),
             "expired prepared entry must be swept and never returned by take_prepared"
         );
 
@@ -6209,7 +7499,7 @@ mod tests {
             .expect("after TTL sweep, new prepared entry must succeed");
         let fresh_id = RunId::parse(&format!("cap-crawl-{MAX_PREPARED_ENTRIES}-p0")).unwrap();
         assert!(
-            state.take_prepared(&fresh_id).is_some(),
+            state.take_prepared(&fresh_id, None).is_some(),
             "fresh prepared entry must be retrievable before TTL expires"
         );
     }
@@ -6255,19 +7545,24 @@ mod tests {
                 LeadEpoch::new(1),
                 serde_json::to_value(UnprepareMemberRequest {
                     run_id: run_id.clone(),
+                    admission: None,
                 })
                 .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(first.get("removed"), Some(&json!(true)));
-        assert!(state.take_prepared(&run_id).is_none());
+        assert!(state.take_prepared(&run_id, None).is_none());
 
         let second = unprepare
             .handle(
                 "lead".to_owned(),
                 LeadEpoch::new(1),
-                serde_json::to_value(UnprepareMemberRequest { run_id }).unwrap(),
+                serde_json::to_value(UnprepareMemberRequest {
+                    run_id,
+                    admission: None,
+                })
+                .unwrap(),
             )
             .await
             .unwrap();
@@ -6338,9 +7633,19 @@ mod tests {
             },
             |_, _| Ok(json!({ "ok": true })),
         ));
-        let err_p1 = launch_partitions(&peer_p1, &crawl_id, &map, &params, BTreeMap::new())
-            .await
-            .expect_err("phase 1 failure must fail launch_partitions");
+        let LaunchFailure::Rejected(err_p1) = launch_partitions(
+            &peer_p1,
+            &crawl_id,
+            &map,
+            &params,
+            BTreeMap::new(),
+            "phase-one",
+            true,
+        )
+        .await
+        .expect_err("phase 1 failure must fail launch_partitions") else {
+            panic!("a failed preparation cannot have started work");
+        };
         assert_eq!(err_p1.code(), RUN_BUSY.name);
         assert!(err_p1.retryable());
         let p1_unpreps = unprepared_p1.lock().clone();
@@ -6394,9 +7699,17 @@ mod tests {
                 Ok(json!({ "ok": true }))
             },
         ));
-        let _err_p2 = launch_partitions(&peer_p2, &crawl_id, &map, &params, BTreeMap::new())
-            .await
-            .expect_err("phase 2 failure must fail launch_partitions");
+        let _err_p2 = launch_partitions(
+            &peer_p2,
+            &crawl_id,
+            &map,
+            &params,
+            BTreeMap::new(),
+            "phase-two",
+            true,
+        )
+        .await
+        .expect_err("phase 2 failure must fail launch_partitions");
         assert!(
             *saw_marker.lock(),
             "Phase 2 crawl.start must include PARTITION_MEMBER_START_MARKER when worker advertises capability"
@@ -6956,21 +8269,27 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(live_record.clone());
-            state_driver.persist_record(&live_crawl).await.unwrap();
+            super::handoff_tests::persist_record(&state_driver, &live_crawl)
+                .await
+                .unwrap();
             state_driver
-                .insert_prepared(PreparedPartition {
-                    crawl_id: live_crawl,
-                    partition: 0,
-                    run_id: live_part.clone(),
-                    map: live_map,
-                    initial_seeds: vec![
-                        serde_json::from_value(
-                            json!({ "url": "https://stay.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                    ],
-                    initial_held_domains: vec!["stay.test".to_owned()],
-                })
+                .insert_prepared(
+                    PreparedPartition {
+                        crawl_id: live_crawl,
+                        partition: 0,
+                        run_id: live_part.clone(),
+                        map: live_map,
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://stay.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: vec!["stay.test".to_owned()],
+                    },
+                    None,
+                    None,
+                )
                 .unwrap();
 
             let start = send_rpc(
@@ -7183,6 +8502,9 @@ mod tests {
                 move |method, payload| {
                     if method == PEER_UNREGISTER {
                         unregister_for_lead.lock().push(payload.clone());
+                    }
+                    if method == PEER_REGISTER {
+                        return Ok(json!({ "ok": true, "existed": false }));
                     }
                     Ok(json!({ "ok": true }))
                 },
@@ -7402,14 +8724,18 @@ mod tests {
         let expired_prep_rec = make_record("evict-expired-prep", 10);
         state.cache_record(expired_prep_rec.clone());
         state
-            .insert_prepared(PreparedPartition {
-                crawl_id: expired_prep_rec.crawl_id.clone(),
-                partition: 0,
-                run_id: expired_prep_rec.map.slots[0].run_id.clone(),
-                map: expired_prep_rec.map.clone(),
-                initial_seeds: Vec::new(),
-                initial_held_domains: Vec::new(),
-            })
+            .insert_prepared(
+                PreparedPartition {
+                    crawl_id: expired_prep_rec.crawl_id.clone(),
+                    partition: 0,
+                    run_id: expired_prep_rec.map.slots[0].run_id.clone(),
+                    map: expired_prep_rec.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                None,
+                None,
+            )
             .unwrap();
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
 
@@ -7418,14 +8744,18 @@ mod tests {
         let prep_rec = make_record("prot-prepared", 1);
         state.cache_record(prep_rec.clone());
         state
-            .insert_prepared(PreparedPartition {
-                crawl_id: prep_rec.crawl_id.clone(),
-                partition: 0,
-                run_id: prep_rec.map.slots[0].run_id.clone(),
-                map: prep_rec.map.clone(),
-                initial_seeds: Vec::new(),
-                initial_held_domains: Vec::new(),
-            })
+            .insert_prepared(
+                PreparedPartition {
+                    crawl_id: prep_rec.crawl_id.clone(),
+                    partition: 0,
+                    run_id: prep_rec.map.slots[0].run_id.clone(),
+                    map: prep_rec.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                None,
+                None,
+            )
             .unwrap();
 
         // 2b: active live forwarder (keep cancel_rx alive!)
@@ -7990,8 +9320,7 @@ mod tests {
                 Vec::new(),
             );
             let archived = state_driver.cache_record(arch_base);
-            state_driver
-                .persist_record(&archived.crawl_id)
+            super::handoff_tests::persist_record(&state_driver, &archived.crawl_id)
                 .await
                 .unwrap();
             let archived_part = ArchivedPartition {
@@ -8162,6 +9491,7 @@ mod tests {
                     LeadEpoch::new(1),
                     serde_json::to_value(UnprepareMemberRequest {
                         run_id: unprep_local.run_id.clone(),
+                        admission: None,
                     })
                     .unwrap(),
                 )
@@ -8292,7 +9622,8 @@ mod tests {
                 forwarding_settlements: Vec::new(),
                 report_budget_revision: 0,
             };
-            let _ = state.cache_fresh_registration(rec, Some("worker-a"));
+            let merged = state.cache_record(rec);
+            state.record_pending_partition_starts(&merged, Some("worker-a"));
             inserted += batch;
             crawl_idx += 1;
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -8347,7 +9678,8 @@ mod tests {
             forwarding_settlements: Vec::new(),
             report_budget_revision: 0,
         };
-        let _ = state.cache_fresh_registration(fresh_rec, Some("worker-a"));
+        let merged = state.cache_record(fresh_rec);
+        state.record_pending_partition_starts(&merged, Some("worker-a"));
         {
             let reg = state.registry.read();
             assert_eq!(
@@ -8491,33 +9823,39 @@ mod tests {
                 report_budget_revision: 0,
             };
             state_driver.cache_record(record);
-            state_driver.persist_record(&crawl_id).await.unwrap();
+            super::handoff_tests::persist_record(&state_driver, &crawl_id)
+                .await
+                .unwrap();
             state_driver
-                .insert_prepared(PreparedPartition {
-                    crawl_id: crawl_id.clone(),
-                    partition: 0,
-                    run_id: p0.clone(),
-                    map,
-                    initial_seeds: vec![
-                        serde_json::from_value(
-                            json!({ "url": "https://hold.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/1", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/2", "label": "page" }),
-                        )
-                        .unwrap(),
-                        serde_json::from_value(
-                            json!({ "url": "https://beta.test/3", "label": "page" }),
-                        )
-                        .unwrap(),
-                    ],
-                    initial_held_domains: vec!["hold.test".to_owned()],
-                })
+                .insert_prepared(
+                    PreparedPartition {
+                        crawl_id: crawl_id.clone(),
+                        partition: 0,
+                        run_id: p0.clone(),
+                        map,
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://hold.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/2", "label": "page" }),
+                            )
+                            .unwrap(),
+                            serde_json::from_value(
+                                json!({ "url": "https://beta.test/3", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: vec!["hold.test".to_owned()],
+                    },
+                    None,
+                    None,
+                )
                 .unwrap();
 
             let start = send_rpc(

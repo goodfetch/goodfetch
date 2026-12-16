@@ -104,8 +104,8 @@ fn children_close_with_their_parent_and_refuse_every_later_call_with_closed() {
 
 /// The `closed-after-close` client conformance case, played by the
 /// Scripted engine's Daemon: closing a running Run aborts it once, and
-/// closing it or the Connection again does nothing; the Run's finish and
-/// a start then fail with `closed`.
+/// closing it or the Connection again does nothing. The Run's finish,
+/// a start and reads from both views then fail with `closed`.
 /// Covers: story:11-17
 #[test]
 fn a_closed_run_and_connection_refuse_every_later_call_with_closed() {
@@ -122,10 +122,17 @@ fn a_closed_run_and_connection_refuse_every_later_call_with_closed() {
             .await
             .unwrap();
 
+        let view = connection.open_run(&nightly).unwrap();
+        let store = view.key_value_store();
         run.close().await.unwrap();
         run.close().await.unwrap();
         connection.close().await.unwrap();
         connection.close().await.unwrap();
+        assert_eq!(view.report().await.unwrap_err().code(), ErrorCode::CLOSED);
+        assert_eq!(
+            store.get::<Value>("item-json").await.unwrap_err().code(),
+            ErrorCode::CLOSED
+        );
         (run.finish().await, connection.start().await)
     });
 

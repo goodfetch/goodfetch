@@ -27,6 +27,7 @@ mod crawl_run;
 mod dataset_list;
 mod delivery;
 mod enqueue;
+mod ephemeral;
 mod hooks;
 mod intake;
 mod invariants;

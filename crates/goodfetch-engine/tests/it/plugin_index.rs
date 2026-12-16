@@ -18,7 +18,6 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::mask::Redaction;
 use goodfetch_engine::pinned_download::Digest;
-use goodfetch_engine::plugin_add;
 use goodfetch_engine::plugin_gate::PluginFetch;
 use goodfetch_engine::plugin_host::instance::{
     InMemoryPeer, InMemoryPlugin, PluginInstance, Scope,
@@ -53,7 +52,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::downloads::StandIn;
-use crate::plugin_install::{Artifact, bundle, gzip, store};
+use crate::plugin_install::{Artifact, bundle, gzip};
+use crate::plugin_provenance::add_allowed_fixture;
 
 const TEST_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const TEST_WORKFLOW: &str = "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main";
@@ -639,19 +639,17 @@ fn delisted_plugin_stays_installable_by_exact_digest_and_joins_no_revocation() {
     );
 
     // Installing by exact digest still succeeds.
-    let plugin_store = PluginStore::new(store(&env));
     let lockfile = env.home().join("project").join(LOCKFILE_NAME);
-    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
     let added = goodfetch_test_support::runtime().block_on(async {
         let stand_in = StandIn::serve_with(artifact.answer(artifact.clone())).await;
         let reference = artifact.reference(&stand_in);
-        let fetching = stand_in.fetching();
-        plugin_add::add(&reference, &fetching, &blocking, &plugin_store, &lockfile)
+        add_allowed_fixture(&env, &stand_in, &reference, &lockfile, Some(&applied_v2))
             .await
             .unwrap()
     });
     assert_eq!(added.name, "kettle");
     assert_eq!(added.digest, exact_digest);
+    assert_eq!(added.signer, None);
 
     // Where Operator policy allows it at that exact digest, index + policy admit it.
     let status = index_store.status(now).unwrap();

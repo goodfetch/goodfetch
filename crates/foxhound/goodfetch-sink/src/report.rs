@@ -2,6 +2,7 @@
 //! Notifications, plus the [`SinkReportPart`] that populates
 //! `CrawlRunReport.sinks` (ADRs 0026 and 0102).
 
+use goodfetch_engine::StoredTime;
 use goodfetch_engine::clock;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunStateTables, run_row};
@@ -12,7 +13,7 @@ use goodfetch_protocol::settings::SettingsExplanation;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::contract::GuaranteeClass;
-use crate::dead_letters;
+use crate::dead_letters::{self, has_table};
 use crate::schedule::PauseReason;
 pub use crate::schedule::{SinkNotification, SinkNotificationEvent};
 
@@ -77,7 +78,7 @@ pub fn ensure_tables(connection: &Connection) -> rusqlite::Result<()> {
 ///
 /// SQLite's, when the write fails.
 pub fn record_state(connection: &Connection, row: &SinkStateRow) -> rusqlite::Result<()> {
-    let class = guarantee_str(row.guarantee_class);
+    let class = row.guarantee_class.as_str();
     let status = status_str(row.status);
     let paused = row.paused_reason.map(PauseReason::as_str);
     let outside = i64::try_from(row.outside_dedup_window).unwrap_or(i64::MAX);
@@ -126,6 +127,50 @@ pub fn record_notification(
             &occurred_at,
         ))?;
     Ok(connection.last_insert_rowid())
+}
+
+/// One persisted alert at a time, including the masked reason and the
+/// original timestamp so a resumed delivery signs the same content.
+pub(crate) fn next_notification(
+    connection: &Connection,
+    sink: &str,
+    run_id: &str,
+    owner: goodfetch_notification::ledger::SinkOwner,
+    mut after: i64,
+) -> rusqlite::Result<Option<(i64, SinkNotification)>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT id, event, reason, occurred_at FROM sink_notifications
+         WHERE sink = ?1 AND id = ?2",
+    )?;
+    while let Some(id) = owner.next_waiting(connection, after)? {
+        let found = statement
+            .query_row((sink, id), |row| {
+                let event = SinkNotificationEvent::from_str_name(&row.get::<_, String>(1)?)
+                    .ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            "unknown Sink Notification event".into(),
+                        )
+                    })?;
+                Ok((
+                    row.get(0)?,
+                    SinkNotification {
+                        run_id: run_id.to_owned(),
+                        sink: sink.to_owned(),
+                        event,
+                        reason: row.get(2)?,
+                        occurred_at: row.get::<_, StoredTime>(3)?.0,
+                    },
+                ))
+            })
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        after = id;
+    }
+    Ok(None)
 }
 
 /// Reads all queued Sink Notifications from `connection`, ordered by ID.
@@ -286,23 +331,6 @@ pub(crate) fn refresh_stored_report(connection: &Connection) -> rusqlite::Result
         .prepare_cached("UPDATE run SET report = ?1 WHERE ended_at IS NOT NULL")?
         .execute([updated])?;
     Ok(())
-}
-
-fn has_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        )?
-        .query_row([table], |row| row.get(0))
-}
-
-const fn guarantee_str(class: GuaranteeClass) -> &'static str {
-    match class {
-        GuaranteeClass::Fenced => "fenced",
-        GuaranteeClass::RecordFenced => "record_fenced",
-        GuaranteeClass::Keyed => "keyed",
-        GuaranteeClass::AtLeastOnce => "at_least_once",
-    }
 }
 
 fn parse_guarantee(text: &str) -> GuaranteeClass {

@@ -145,10 +145,6 @@ path = "crates/goodfetch-build-info/src/emit.rs"
 how = "holds no value: build-time helper writing `OUT_DIR/build_info.json` and `OUT_DIR/docs_samples.rs` during Cargo compilation, never a Run's value"
 
 [[writer]]
-path = "crates/goodfetch-collie-client/src/file_saving.rs"
-how = "masked: saves bytes streamed from the Daemon over RPC (already masked at `Scope::Returned` by the engine's RPC layer) into a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
-
-[[writer]]
 path = "crates/goodfetch-collie-client/src/transport.rs"
 how = "holds no value: `attached_pipe` opens the child ends of the Attached engine's Windows named pipes via `OpenOptions` only to hand them to the child's `Stdio` and never writes through them"
 
@@ -313,16 +309,12 @@ path = "crates/goodfetch-engine/src/pinned_download.rs"
 how = "holds no value: a pinned download's bytes"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/plugin_add.rs"
-how = "holds no value: `write_lockfile` writes the Plugin lockfile pins (names, origins, digests) via `durable::replace`, never a Run's value"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/plugin_index.rs"
 how = "holds no value: `persist` writes the signed Plugin index bundle and last-seen version marker via `durable::replace`, never a Run's value"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/plugin_manage.rs"
-how = "holds no value: updates the Plugin lockfile via `durable::replace` after removing a Plugin pin, never a Run's value"
+path = "crates/goodfetch-engine/src/plugin_lockfile.rs"
+how = "holds no value: `save` and `replace` write the Plugin lockfile pins (names, origins, digests) via `durable::replace`, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_setup.rs"
@@ -353,10 +345,6 @@ path = "crates/goodfetch-engine/src/run_files/carry.rs"
 how = "holds no value: unpacks content-addressed kept files from Checkpoint `run_file_chunks` via `tempfile::Builder::tempfile_in` (the program's own kept files, verified by SHA-256)"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/run_files/save.rs"
-how = "holds no value: saves a Run's own kept file or already-masked trace/export bytes to a hidden `.partial` file via `tempfile::Builder::make_in(..., create_hidden)` before atomic rename (ADR 0116)"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/run_files/store.rs"
 how = "holds no value: `stage_in` stages a Run's own kept files, exports, and already-masked trace ZIP snapshots via `tempfile::Builder::tempfile_in` before content-addressed rename"
 
@@ -370,7 +358,7 @@ how = "holds no value: the Run's data key, wrapped"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state.rs"
-how = "masked: warnings, the progress message and the Run report, its error included, are masked as `Scope::Kept` in `runs` before they are written; settings are kept by reference; `clean_up_switches` holds only SHA-256 digests and RFC 3339 timestamps; `run_plugins` holds Plugin names, forms, kinds, origins, digests, network levels, confinement states and missing confinement part names; `plugin_change_acceptances` holds Plugin names, epochs, digests and timestamps; the \"unclean\" mark at `off` is a constant row with no value of the Run's"
+how = "masked: warnings, the progress message and the Run report, its error included, are masked as `Scope::Kept` in `runs` before they are written; settings are kept by reference; `instance_id` and `live_epoch` hold only a PRNG nonce and live epoch integer; `clean_up_switches` holds only SHA-256 digests and RFC 3339 timestamps; `run_plugins` holds Plugin names, forms, kinds, origins, digests, network levels, confinement states and missing confinement part names; `plugin_change_acceptances` holds Plugin names, epochs, digests and timestamps; the \"unclean\" mark at `off` is a constant row with no value of the Run's"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state/install.rs"
@@ -466,7 +454,7 @@ how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` me
 
 [[writer]]
 path = "crates/goodfetch-saved-file/src/partial.rs"
-how = "holds no value: creates the empty hidden `.partial` temporary file for ADR 0116 Saved files (`goodfetch-engine::run_files::save` writes the program's own content-addressed files; `goodfetch-collie-client::file_saving` writes bytes streamed from a Daemon)"
+how = "masked: `PartialSave` creates, writes, and atomically replaces the hidden `.partial` temporary file for ADR 0116 Saved files (`goodfetch-engine::run_files::save` writes the program's own content-addressed files or already-masked trace/export bytes; `goodfetch-collie-client::file_saving` writes bytes streamed from a Daemon, already masked at `Scope::Returned`)"
 
 [[writer]]
 path = "crates/goodfetch-schedule/src/store.rs"

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use goodfetch_engine::{Answered, CallContext, CallError};
 use goodfetch_protocol::catalog::Operation;
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::page::dialog::DIALOG_ALREADY_HANDLED;
+use goodfetch_protocol::page::lend::CdpEndpointId;
 use goodfetch_protocol::page::route::ROUTE_ALREADY_HANDLED;
 use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionClosed};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageClosed};
@@ -15,16 +15,19 @@ use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
 use serde_json::{Map, Value, json};
 
-use super::remote_sessions::RemoteState;
+use crate::errors::{Closed, closed};
+
+use super::remote_sessions::{LocalHandles, RemoteHandles, RemoteState};
 use super::{BrowserHostLink, MAX_HANDLED_EPHEMERAL_IDS, MAX_REMOTE_EPHEMERAL_IDS};
 
+pub(super) const CDP_ENDPOINT_FIELD: &str = "cdp_endpoint_id";
+
 pub(super) fn default_session_closed_error(run_id: &RunId, sid: &SessionId) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::Session(sid),
         format!(
             "the default Session of the Run `{run_id}` is closed: open a Session of its own with `run.new_session`"
         ),
-        &json!({ "session_id": sid.0 }),
     )
 }
 
@@ -43,7 +46,7 @@ pub(super) enum RouteKey {
     Route(String),
     Dialog(String),
     CdpSession(String),
-    Lend(String),
+    Lend(CdpEndpointId),
 }
 
 impl RouteKey {
@@ -68,14 +71,10 @@ impl RouteKey {
         if let Some(cid) = params.get("cdp_session_id").and_then(Value::as_str) {
             return Some(Self::CdpSession(cid.to_owned()));
         }
-        if let Some(eid) = params
-            .get("cdp_endpoint_id")
-            .or_else(|| params.get("endpoint_id"))
+        params
+            .get(CDP_ENDPOINT_FIELD)
             .and_then(Value::as_str)
-        {
-            return Some(Self::Lend(eid.to_owned()));
-        }
-        None
+            .map(|id| Self::Lend(CdpEndpointId(id.to_owned())))
     }
 }
 
@@ -111,7 +110,7 @@ impl RemoteState {
                 self.dialogs.contains_key(did) || self.handled_dialogs.contains(did)
             }
             RouteKey::CdpSession(cid) => self.cdp_sessions.contains_key(cid),
-            RouteKey::Lend(eid) => self.lends.contains_key(eid),
+            RouteKey::Lend(eid) => self.lends.contains_key(&eid.0),
         }
     }
 
@@ -182,10 +181,9 @@ impl RemoteState {
                     if operation.name == SESSION_CLOSE.name {
                         return Answered::encode(&context, &SessionClosed {});
                     }
-                    Err(CallError::new(
-                        &CLOSED,
+                    Err(closed(
+                        Closed::Session(&sid),
                         format!("Session `{}` is closed.", sid.0),
-                        &json!({ "session_id": sid.0 }),
                     ))
                 }))
             }
@@ -196,10 +194,9 @@ impl RemoteState {
                     if operation.name == PAGE_CLOSE.name {
                         return Answered::encode(&context, &PageClosed {});
                     }
-                    Err(CallError::new(
-                        &CLOSED,
+                    Err(closed(
+                        Closed::Page(&pid),
                         format!("Page `{}` is closed.", pid.0),
-                        &json!({ "page_id": pid.0 }),
                     ))
                 }))
             }
@@ -234,7 +231,7 @@ impl RemoteState {
             RouteKey::Route(rid) => self.routes.get(rid).map(|(l, _)| Arc::clone(l)),
             RouteKey::Dialog(did) => self.dialogs.get(did).map(|(l, _)| Arc::clone(l)),
             RouteKey::CdpSession(cid) => self.cdp_sessions.get(cid).map(|(l, _)| Arc::clone(l)),
-            RouteKey::Lend(eid) => self.lends.get(eid).map(|(l, _)| Arc::clone(l)),
+            RouteKey::Lend(eid) => self.lends.get(&eid.0).map(|(l, _)| Arc::clone(l)),
         }
     }
 
@@ -360,7 +357,22 @@ impl RemoteState {
         local
     }
 
-    pub(super) fn translate_outbound_field(
+    /// Each string handle's wire field, active calls and retained reverse
+    /// translations for late events, traces and failures.
+    fn handle_maps(&self) -> [(&'static str, &LocalHandles, &RemoteHandles); 4] {
+        [
+            ("route_id", &self.routes, &self.remote_routes),
+            ("dialog_id", &self.dialogs, &self.remote_dialogs),
+            (
+                "cdp_session_id",
+                &self.cdp_sessions,
+                &self.remote_cdp_sessions,
+            ),
+            (CDP_ENDPOINT_FIELD, &self.lends, &self.remote_lends),
+        ]
+    }
+
+    fn translate_outbound_field(
         obj: &mut Map<String, Value>,
         key: &str,
         link_id: u64,
@@ -397,23 +409,13 @@ impl RemoteState {
                     .map(|(l, r)| (l.link_id, r.0.clone()))
             });
         }
-        Self::translate_outbound_field(obj, "route_id", link_id, |rid| {
-            self.routes.get(rid).map(|(l, r)| (l.link_id, r.clone()))
-        });
-        Self::translate_outbound_field(obj, "dialog_id", link_id, |did| {
-            self.dialogs.get(did).map(|(l, r)| (l.link_id, r.clone()))
-        });
-        Self::translate_outbound_field(obj, "cdp_session_id", link_id, |cid| {
-            self.cdp_sessions
-                .get(cid)
-                .map(|(l, r)| (l.link_id, r.clone()))
-        });
-        Self::translate_outbound_field(obj, "cdp_endpoint_id", link_id, |eid| {
-            self.lends.get(eid).map(|(l, r)| (l.link_id, r.clone()))
-        });
-        Self::translate_outbound_field(obj, "endpoint_id", link_id, |eid| {
-            self.lends.get(eid).map(|(l, r)| (l.link_id, r.clone()))
-        });
+        for (field, active, _) in self.handle_maps() {
+            Self::translate_outbound_field(obj, field, link_id, |id| {
+                active
+                    .get(id)
+                    .map(|(link, remote)| (link.link_id, remote.clone()))
+            });
+        }
     }
 
     /// Translates and interns page/session IDs inside an event payload.
@@ -481,33 +483,12 @@ impl RemoteState {
                 changed = true;
             }
         }
-        if let Some(remote) = obj.get("route_id").and_then(Value::as_str)
-            && let Some(local) = self.remote_routes.get(&(link_id, remote.to_owned()))
-            && local != remote
-        {
-            obj.insert("route_id".to_owned(), Value::String(local.clone()));
-            changed = true;
-        }
-        if let Some(remote) = obj.get("dialog_id").and_then(Value::as_str)
-            && let Some(local) = self.remote_dialogs.get(&(link_id, remote.to_owned()))
-            && local != remote
-        {
-            obj.insert("dialog_id".to_owned(), Value::String(local.clone()));
-            changed = true;
-        }
-        if let Some(remote) = obj.get("cdp_session_id").and_then(Value::as_str)
-            && let Some(local) = self.remote_cdp_sessions.get(&(link_id, remote.to_owned()))
-            && local != remote
-        {
-            obj.insert("cdp_session_id".to_owned(), Value::String(local.clone()));
-            changed = true;
-        }
-        for key in ["cdp_endpoint_id", "endpoint_id"] {
-            if let Some(remote) = obj.get(key).and_then(Value::as_str)
-                && let Some(local) = self.remote_lends.get(&(link_id, remote.to_owned()))
+        for (field, _, known) in self.handle_maps() {
+            if let Some(remote) = obj.get(field).and_then(Value::as_str)
+                && let Some(local) = known.get(&(link_id, remote.to_owned()))
                 && local != remote
             {
-                obj.insert(key.to_owned(), Value::String(local.clone()));
+                obj.insert(field.to_owned(), Value::String(local.clone()));
                 changed = true;
             }
         }
@@ -535,12 +516,7 @@ impl RemoteState {
                 replacements.insert(remote.as_str(), local.0.as_str());
             }
         }
-        for map in [
-            &self.remote_routes,
-            &self.remote_dialogs,
-            &self.remote_cdp_sessions,
-            &self.remote_lends,
-        ] {
+        for (_, _, map) in self.handle_maps() {
             for ((_, remote), local) in map
                 .range(start.clone()..)
                 .take_while(|((lid, _), _)| *lid == link_id)

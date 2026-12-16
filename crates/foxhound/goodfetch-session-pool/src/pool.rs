@@ -108,6 +108,8 @@ const RUN_MARK: &str = "session-";
 /// Why a Session was retired, as run state keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Retirement {
+    /// An attach withdrew this Session from automatic assignment (ADR 0017).
+    Lent,
     /// Its error score reached `max_error_score`.
     ErrorScore,
     /// It served `max_uses` requests.
@@ -130,6 +132,7 @@ enum Retirement {
 impl Retirement {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Lent => "lent",
             Self::ErrorScore => "error_score",
             Self::MaxUses => "max_uses",
             Self::MaxAge => "max_age",
@@ -279,11 +282,11 @@ pub struct SessionPool {
     tiers: BTreeMap<String, StoredTier>,
     /// How many attempts each Session drawn serves now.
     serving: BTreeMap<SessionId, u64>,
-    /// The retired Sessions an attempt still holds, each with its rotation
-    /// position (which a block one of those attempts meets still blocks)
-    /// and whether it was retired by a block (so a second in-flight block
-    /// on it is a late row and does not double-escalate).
-    retiring: BTreeMap<SessionId, (Option<u64>, bool)>,
+    /// Attach requests waiting for the other work items on their Session.
+    reservations: BTreeSet<SessionId>,
+    /// Keep a retired row while a holder can still lend its Page. A peer's
+    /// settlement may have taken its score for a write that is still queued.
+    retiring: BTreeMap<SessionId, StoredSession>,
     /// The retired Sessions no attempt holds, not yet taken.
     closable: Vec<SessionId>,
     /// Sessions opened, served, scored, or retired since the last write.
@@ -355,6 +358,7 @@ impl SessionPool {
             pools,
             tiers: stored.tiers,
             serving: BTreeMap::new(),
+            reservations: BTreeSet::new(),
             retiring: BTreeMap::new(),
             closable: Vec::new(),
             changed_sessions: BTreeMap::new(),
@@ -394,6 +398,106 @@ impl SessionPool {
     /// Session.
     fn is_exempt_session(&self, pool: &PoolKey, sends_from: SendsFrom) -> bool {
         sends_from == SendsFrom::Browser && self.exempt.contains(pool)
+    }
+
+    /// Reserves a serving Session immediately, including one already
+    /// retiring while its attempts finish. A second request never waits.
+    pub fn reserve_for_lend(&mut self, session: &SessionId) -> bool {
+        let (pool, position) = key(session);
+        self.serving.contains_key(session)
+            && self
+                .lend_row(session, &pool, position)
+                .is_some_and(|row| row.sends_from == SendsFrom::Browser && !row.was_lent)
+            && self.reservations.insert(session.clone())
+    }
+
+    fn lend_row(
+        &self,
+        session: &SessionId,
+        pool: &PoolKey,
+        position: u64,
+    ) -> Option<&StoredSession> {
+        self.retiring.get(session).or_else(|| {
+            self.pools
+                .get(pool)?
+                .open
+                .get(&position)
+                .map(|open| &open.stored)
+        })
+    }
+
+    /// A single hold is exclusive only after the caller has checked its owner.
+    pub fn ready_to_lend(&self, session: &SessionId) -> bool {
+        self.reservations.contains(session) && self.serving.get(session) == Some(&1)
+    }
+
+    /// The one row the writer must commit before the loan is granted. Leave
+    /// both the reservation and unrelated staged pool changes intact.
+    pub fn lend_changes(&self, session: &SessionId) -> Option<Changes> {
+        let (pool, position) = key(session);
+        let mut row = self.lend_row(session, &pool, position)?.clone();
+        if !self.reservations.contains(session) {
+            return None;
+        }
+        row.was_lent = true;
+        if !self.is_exempt(&pool) {
+            row.retired_because.get_or_insert(Retirement::Lent.as_str());
+        }
+        Some(Changes::from_parts(
+            BTreeMap::from([((pool, position), row)]),
+            BTreeMap::new(),
+            BTreeSet::new(),
+        ))
+    }
+
+    /// Releases an abandoned request, or withdraws a granted attach from
+    /// future draws. A pinned browser must stay open in place (ADR 0056).
+    pub fn finish_reservation(&mut self, session: &SessionId, granted: bool) {
+        if !self.reservations.remove(session) || !granted {
+            return;
+        }
+        let (pool, position) = key(session);
+        if let Some(retired) = self.retiring.get_mut(session) {
+            retired.was_lent = true;
+        } else if let Some(open) = self.open_mut(&pool, position) {
+            open.stored.was_lent = true;
+            self.retire(&pool, position, Retirement::Lent);
+        }
+        // The writer already committed the row, including its latest draw.
+        self.changed_sessions.remove(&(pool, position));
+    }
+
+    /// A pinned browser that cannot serve a new request. The crawl reports
+    /// `session_reserved` for it instead of waiting for a browser-page place.
+    pub fn reserved_session(&self, pool: &PoolKey) -> Option<ServingSession> {
+        if !self.is_exempt(pool) {
+            return None;
+        }
+        self.pools
+            .get(pool)?
+            .open
+            .iter()
+            .find_map(|(&position, open)| {
+                if open.stored.sends_from != SendsFrom::Browser {
+                    return None;
+                }
+                let id = id(pool, position);
+                (open.stored.was_lent || self.reservations.contains(&id)).then_some(
+                    ServingSession {
+                        id,
+                        proxy_tier: open.stored.proxy_tier,
+                        revalidate: false,
+                    },
+                )
+            })
+    }
+
+    /// A refusal still goes through attempt settlement. Balance its release
+    /// without counting a use or letting it release a peer's hold instead.
+    pub fn hold_refusal(&mut self, pool: &PoolKey) -> Option<ServingSession> {
+        let session = self.reserved_session(pool)?;
+        *self.serving.entry(session.id.clone()).or_default() += 1;
+        Some(session)
     }
 
     /// The pools, climbing `ladder` on a 401, 403 or 429 without a
@@ -481,6 +585,9 @@ impl SessionPool {
         place: impl FnOnce() -> bool,
     ) -> Option<ServingSession> {
         if self.is_exempt_session(pool, wanted.sends_from) {
+            if self.reserved_session(pool).is_some() {
+                return None;
+            }
             let position = self.draw_exempt(pool, wanted, settings, now, place)?;
             return Some(self.serving(pool, position, Some(wanted.host)));
         }
@@ -693,6 +800,9 @@ impl SessionPool {
         settings: &PoolSettings,
         now: SystemTime,
     ) -> Option<ServingSession> {
+        if sends_from == SendsFrom::Browser && self.reserved_session(pool).is_some() {
+            return None;
+        }
         let Drawable {
             tier,
             room,
@@ -737,8 +847,11 @@ impl SessionPool {
         let at_tier = sessions
             .open
             .iter()
-            .filter(|(_, open)| {
-                open.stored.proxy_tier == tier && open.stored.sends_from == sends_from
+            .filter(|(position, open)| {
+                open.stored.proxy_tier == tier
+                    && open.stored.sends_from == sends_from
+                    && (self.reservations.is_empty()
+                        || !self.reservations.contains(&id(pool, **position)))
             })
             .map(|(position, _)| *position)
             .collect();
@@ -876,7 +989,7 @@ impl SessionPool {
         let already_retired_by_block = self
             .retiring
             .get(&session.id)
-            .is_some_and(|(_, by_block)| *by_block);
+            .is_some_and(|row| row.retired_because == Some(Retirement::Escalated.as_str()));
         let settle_cause = settle_cause_of(&effect, session.proxy_tier, already_retired_by_block);
         let decision = decide_settle(
             self.domain_escalation(domain_key),
@@ -1112,6 +1225,7 @@ impl SessionPool {
             uses: 0,
             error_score: 0.0,
             retired_because: None,
+            was_lent: false,
             address_ordinal,
         };
         sessions
@@ -1172,7 +1286,11 @@ impl SessionPool {
             .and_then(|sessions| sessions.open.get(&position))
             .map(|open| open.stored.address_ordinal);
         let Some(ordinal) = open
-            .or_else(|| self.retiring.get(&id(pool, position)).map(|(ord, _)| *ord))
+            .or_else(|| {
+                self.retiring
+                    .get(&id(pool, position))
+                    .map(|row| row.address_ordinal)
+            })
             .flatten()
         else {
             return;
@@ -1223,18 +1341,14 @@ impl SessionPool {
             return;
         };
         open.stored.retired_because = Some(retirement.as_str());
-        let address_ordinal = open.stored.address_ordinal;
-        self.changed_sessions
-            .insert((pool.clone(), position), open.stored);
         let session = id(pool, position);
         if self.serving.contains_key(&session) {
-            self.retiring.insert(
-                session,
-                (address_ordinal, retirement == Retirement::Escalated),
-            );
+            self.retiring.insert(session, open.stored.clone());
         } else {
             self.closable.push(session);
         }
+        self.changed_sessions
+            .insert((pool.clone(), position), open.stored);
     }
 }
 

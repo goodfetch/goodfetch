@@ -15,7 +15,9 @@ use crate::contract::{
     Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     SwappedRecords, Written,
 };
-use crate::schema::{ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
+use crate::schema::{
+    self, ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema, quote_ident,
+};
 
 /// Default DuckDB target table when `target` is omitted.
 pub const DEFAULT_DUCKDB_TARGET: &str = "records";
@@ -33,10 +35,6 @@ pub enum DuckDbError {
     /// Record missing required key or refused by `freeze` contract.
     #[error("rejected record: {0}")]
     RejectedRecord(String),
-}
-
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn duckdb_type(ty: ColumnType) -> &'static str {
@@ -127,18 +125,6 @@ impl DuckDbSink {
         Ok(sink)
     }
 
-    fn staging_table(&self) -> String {
-        format!("{}__goodfetch_staging", self.target)
-    }
-
-    fn write_table(&self) -> String {
-        if self.mode == WriteMode::Replace {
-            self.staging_table()
-        } else {
-            self.target.clone()
-        }
-    }
-
     /// Returns the highest recorded `run_epoch` for `(self.target, run_id)` if
     /// present.
     ///
@@ -182,7 +168,7 @@ impl DuckDbSink {
         )?;
         create_duckdb_table(&self.conn, &self.target)?;
         if self.mode == WriteMode::Replace {
-            create_duckdb_table(&self.conn, &self.staging_table())?;
+            create_duckdb_table(&self.conn, &schema::staging_table(&self.target))?;
         }
         Ok(())
     }
@@ -191,7 +177,7 @@ impl DuckDbSink {
         if self.schema.is_some() {
             return Ok(());
         }
-        let table = self.write_table();
+        let table = schema::write_table(&self.target, self.mode);
         let mut stmt = self.conn.prepare(
             "SELECT column_name, data_type
              FROM information_schema.columns
@@ -238,7 +224,7 @@ impl DuckDbSink {
                         "UPDATE _goodfetch_deliveries SET run_epoch = ? WHERE target = ? AND run_id = ?",
                         duckdb::params![epoch_i64, &self.target, &run.run_id],
                     )?;
-                    let write_q = quote_ident(&self.write_table());
+                    let write_q = quote_ident(&schema::write_table(&self.target, self.mode));
                     self.conn.execute(
                         &format!(
                             "DELETE FROM {write_q} WHERE _goodfetch_run_id = ? AND _goodfetch_run_epoch < ?"
@@ -378,7 +364,7 @@ impl Primitives for DuckDbSink {
             )
             .map_err(DuckDbError::RejectedRecord)?;
 
-        let write_table = self.write_table();
+        let write_table = schema::write_table(&self.target, self.mode);
         let target_table = self.target.clone();
         let mode = self.mode;
 
@@ -446,7 +432,7 @@ impl Primitives for DuckDbSink {
             return Ok(Written::Delivered);
         }
         let target_q = quote_ident(&self.target);
-        let staging = self.staging_table();
+        let staging = schema::staging_table(&self.target);
         let staging_q = quote_ident(&staging);
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
         self.conn.execute_batch("BEGIN TRANSACTION")?;

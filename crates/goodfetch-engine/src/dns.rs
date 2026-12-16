@@ -35,7 +35,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::Mutex;
 pub use goodfetch_protocol::dns::IpFamily;
 use goodfetch_protocol::dns::{
     NAME_LOOKUP_FAILED, NAME_NOT_RESOLVED, NameLookupFailedDetails, NameNotResolvedDetails,
@@ -530,8 +530,12 @@ impl Dns {
     /// Forgets what the engine's own resolver keeps for `name`, so the next
     /// lookup asks its name servers again: every address it gave failed to
     /// connect (RFC 8305 section 9).
-    pub async fn forget(&self, name: &str) {
-        self.cache.lock().await.forget(name);
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before its first poll leaves the cache unchanged.
+    pub fn forget(&self, name: &str) -> impl Future<Output = ()> + Send {
+        futures_util::future::lazy(move |_| self.cache.lock().forget(name))
     }
 
     async fn engine_addresses(
@@ -539,7 +543,7 @@ impl Dns {
         name: &str,
         family: IpFamily,
     ) -> Result<Vec<IpAddr>, LookupError> {
-        let kept = self.cache.lock().await.kept(name, family, self.clock.now());
+        let kept = self.cache.lock().kept(name, family, self.clock.now());
         match kept {
             Some(Kept::Addresses(addresses)) => return Ok(addresses),
             Some(Kept::Absent) => return Err(not_resolved(name, NameResolver::Engine)),
@@ -584,7 +588,6 @@ impl Dns {
         };
         self.cache
             .lock()
-            .await
             .keep(name, family, outcome.clone(), self.clock.now());
         match outcome {
             Outcome::Addresses { addresses, .. } => Ok(addresses),

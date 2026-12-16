@@ -798,7 +798,7 @@ pub fn parse_part_key(
 /// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the listed relative
 /// part keys under `{prefix}/{run_id}/{sink_name}/`.
 #[must_use]
-pub fn probe_from_keys(
+pub(crate) fn probe_from_keys(
     prefix: &str,
     run: &RunCopy,
     sink_name: &str,

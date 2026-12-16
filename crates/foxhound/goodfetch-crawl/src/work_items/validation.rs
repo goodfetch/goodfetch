@@ -13,35 +13,11 @@ use goodfetch_frontier::payload::Payload;
 use goodfetch_protocol::foxhound::crawl::{Seed, SitemapRule, SitemapSeed};
 use goodfetch_protocol::foxhound::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::hook::{
-    HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
+    HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header, is_http_token,
 };
 use goodfetch_protocol::page::request::SecretHeader;
 
 use crate::invariants::Invariants;
-
-/// Whether `byte` is an RFC 9110 / RFC 7230 HTTP header name token byte (`tchar`).
-pub(crate) fn is_http_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
 
 /// Checks `headers` and `secret_headers` on a seed or enqueue (ADRs 0033,
 /// 0092 and 0104): refuses invalid HTTP header names, forbidden headers,
@@ -62,7 +38,7 @@ pub(crate) fn check_headers(
 /// Checks that `name` is a safe, syntactically valid RFC 9110 HTTP header token.
 fn check_header_name(name: &str) -> Result<(), CallError> {
     hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+    if !is_http_token(name) {
         return Err(CallError::protocol(
             goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
             format!("The header name `{name}` is not a valid HTTP header token."),

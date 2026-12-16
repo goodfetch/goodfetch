@@ -388,6 +388,155 @@ fn lone_surrogate_inside_raw_params_keeps_raw_value_parity() {
     assert_eq!(call.method(), "test");
 }
 
+#[test]
+fn string_scan_rejects_every_control_byte_at_every_eight_byte_lane_offset() {
+    let utf8_prefix = "éééé"; // 8 bytes of multi-byte UTF-8 (high bit set)
+    for offset in 0..8_usize {
+        let pad = "a".repeat(offset);
+        for byte in 0_u8..0x20 {
+            let mut short_line = Vec::new();
+            short_line.extend_from_slice(br#"{"jsonrpc":"2.0","method":"m","params":{"s":""#);
+            short_line.extend_from_slice(pad.as_bytes());
+            short_line.push(byte);
+            short_line.extend_from_slice(br#"tail"}}"#);
+            assert_eq!(
+                decode(&short_line).unwrap_err().failure,
+                ProtocolFailure::ParseError,
+                "short control byte 0x{byte:02x} at offset {offset}"
+            );
+
+            let mut utf8_line = Vec::new();
+            utf8_line.extend_from_slice(br#"{"jsonrpc":"2.0","method":"m","params":{"s":""#);
+            utf8_line.extend_from_slice(utf8_prefix.as_bytes());
+            utf8_line.extend_from_slice(pad.as_bytes());
+            utf8_line.push(byte);
+            utf8_line.extend_from_slice(br#""}}"#);
+            assert_eq!(
+                decode(&utf8_line).unwrap_err().failure,
+                ProtocolFailure::ParseError,
+                "utf8-prefixed control byte 0x{byte:02x} at offset {offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn string_scan_accepts_long_utf8_and_escaped_strings_across_lane_offsets_and_chunks() {
+    let escaped_body = "é—🚀\x7f\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\uD83D\\uDE00end";
+    for offset in 0..16_usize {
+        let pad = "x".repeat(offset);
+        let params = format!(r#"{{"s":"{pad}{escaped_body}{pad}"}}"#);
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"engine.info","params":{params}}}"#,
+            offset + 1
+        );
+        let raw = format!("{line}\n");
+        let split = (offset + 5).min(raw.len());
+        let cut = frames(&[&raw.as_bytes()[..split], &raw.as_bytes()[split..]], 4096);
+        assert_eq!(cut.len(), 1);
+        let Frame::Line(framed) = &cut[0] else {
+            panic!("expected Frame::Line");
+        };
+        let Ok(Incoming::Request { id, call }) = super::decode(framed.clone()) else {
+            panic!("expected decoded request at offset {offset}");
+        };
+        assert_eq!(id, RequestId::Number(i64::try_from(offset + 1).unwrap()));
+        assert_eq!(call.method(), "engine.info");
+        assert_eq!(call.params(), Some(params.as_str()));
+    }
+}
+
+#[rstest]
+#[case::zero("0", Some(RequestId::Number(0)))]
+#[case::negative_zero("-0", None)]
+#[case::one("1", Some(RequestId::Number(1)))]
+#[case::max_eighteen_digits("999999999999999999", Some(RequestId::Number(999_999_999_999_999_999)))]
+#[case::i64_max("9223372036854775807", Some(RequestId::Number(i64::MAX)))]
+#[case::i64_min("-9223372036854775808", Some(RequestId::Number(i64::MIN)))]
+#[case::below_i64_min("-9223372036854775809", None)]
+#[case::zero_float("0.0", None)]
+#[case::one_float("1.0", None)]
+#[case::scientific_integer("1e2", None)]
+#[case::empty_string(r#""""#, Some(RequestId::Text(String::new())))]
+#[case::object("{}", None)]
+#[case::array("[]", None)]
+#[case::null("null", None)]
+#[case::false_bool("false", None)]
+fn request_id_handles_integer_boundaries_and_non_integer_values(
+    #[case] id: &str,
+    #[case] expected: Option<RequestId>,
+) {
+    let line = format!(r#"{{"jsonrpc":"1.0","id":{id},"method":"hello"}}"#);
+
+    assert_eq!(decode(line.as_bytes()).unwrap_err().id, expected);
+}
+
+#[test]
+fn empty_and_nested_containers_enforce_exact_max_depth() {
+    let exact_empty_object = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":{}{{}}{}}}"#,
+        "[".repeat(MAX_DEPTH - 2),
+        "]".repeat(MAX_DEPTH - 2),
+    );
+    assert!(decode(exact_empty_object.as_bytes()).is_ok());
+
+    let too_deep_empty_object = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":{}{{}}{}}}"#,
+        "[".repeat(MAX_DEPTH - 1),
+        "]".repeat(MAX_DEPTH - 1),
+    );
+    assert_eq!(
+        decode(too_deep_empty_object.as_bytes())
+            .unwrap_err()
+            .failure,
+        ProtocolFailure::MessageTooDeep
+    );
+
+    let exact_empty_array = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":{}[]{} }}"#,
+        r#"{"a":"#.repeat(MAX_DEPTH - 2),
+        "}".repeat(MAX_DEPTH - 2),
+    );
+    assert!(decode(exact_empty_array.as_bytes()).is_ok());
+
+    let too_deep_empty_array = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":{}[]{} }}"#,
+        r#"{"a":"#.repeat(MAX_DEPTH - 1),
+        "}".repeat(MAX_DEPTH - 1),
+    );
+    assert_eq!(
+        decode(too_deep_empty_array.as_bytes()).unwrap_err().failure,
+        ProtocolFailure::MessageTooDeep
+    );
+}
+
+#[test]
+fn escaped_jsonrpc_version_and_whitespace_scalars_decode() {
+    let line = b" \t\r{\"jsonrpc\" : \"2\\u002e0\" , \"id\" : 42 , \"method\" : \"m\" , \"params\" : { \"a\" : true , \"b\" : false , \"c\" : null , \"d\" : -0.5e+2 , \"e\" : {} , \"f\" : [] } }\t ";
+    let Ok(Incoming::Request { id, call }) = decode(line) else {
+        panic!("expected decoded request");
+    };
+    assert_eq!(id, RequestId::Number(42));
+    assert_eq!(call.method(), "m");
+    assert!(call.params().is_some());
+}
+
+#[rstest]
+#[case::unterminated_string(br#"{"jsonrpc":"2.0","method":"unterminated"#)]
+#[case::trailing_backslash_eof(br#"{"jsonrpc":"2.0","method":"abc\"#)]
+#[case::invalid_unicode_hex(br#"{"jsonrpc":"2.0","method":"\u123g"}"#)]
+#[case::tail_control_char(b"{\"a\":\"\x00\"}")]
+#[case::leading_plus(br#"{"jsonrpc":"2.0","id":1,"method":"m","params":+1}"#)]
+#[case::bare_minus(br#"{"jsonrpc":"2.0","id":-,"method":"m"}"#)]
+#[case::trailing_dot(br#"{"jsonrpc":"2.0","id":1.,"method":"m"}"#)]
+#[case::empty_exponent(br#"{"jsonrpc":"2.0","id":1e+,"method":"m"}"#)]
+fn malformed_strings_and_numbers_are_parse_error(#[case] line: &[u8]) {
+    assert_eq!(
+        decode(line).unwrap_err().failure,
+        ProtocolFailure::ParseError
+    );
+}
+
 mod json_rpc_framing {
     goodfetch_test_support::fuzz_replay!(super::super::fuzz_framing, "fuzz/json_rpc_framing");
 }

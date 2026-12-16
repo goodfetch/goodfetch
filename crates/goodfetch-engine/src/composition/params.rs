@@ -30,7 +30,7 @@ use crate::wire::{Key, KeySeed, text};
 
 mod preamble;
 
-use preamble::{Found, Noted};
+use preamble::{Found, MetaSeed, Noted};
 pub(crate) use preamble::{Preamble, without_position};
 
 /// A request's params as they arrived, held by dispatch while the call
@@ -479,7 +479,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
                 return Ok(None);
             };
             if params && key == META {
-                noted.found.meta = Some(self.inner.next_value()?);
+                noted.found.meta = Some(self.inner.next_value_seed(MetaSeed)?);
                 continue;
             }
             *note = match (params, key.as_ref()) {

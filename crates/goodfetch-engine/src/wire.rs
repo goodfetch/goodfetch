@@ -86,13 +86,35 @@ struct Outgoing<'a, P> {
     params: &'a P,
 }
 
-/// A handler request the engine sends, its params encoded where they are.
-#[derive(Serialize)]
-struct Request<'a, P> {
-    jsonrpc: Version,
-    id: &'a RequestId,
-    method: &'a str,
-    params: &'a P,
+/// Writes `value` in base 10 directly into `out` without `fmt::Display`
+/// overhead.
+fn write_i64(out: &mut Vec<u8>, value: i64) {
+    let mut digits = [0_u8; 20];
+    let mut cursor = digits.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (magnitude % 10).to_le_bytes()[0];
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[cursor..]);
+}
+
+/// Writes a JSON-RPC [`RequestId`] directly into `out`, matching `serde_json`.
+fn write_request_id(out: &mut Vec<u8>, id: &RequestId) -> Result<(), serde_json::Error> {
+    match id {
+        RequestId::Number(number) => {
+            write_i64(out, *number);
+            Ok(())
+        }
+        RequestId::Text(text) => serde_json::to_writer(out, text),
+    }
 }
 
 /// The line of the handler request `method` with `params`, sent under `id`: a
@@ -105,22 +127,15 @@ pub fn request_line(
     method: &str,
     params: &impl Serialize,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let mut line = serde_json::to_vec(&Request {
-        jsonrpc: Version,
-        id,
-        method,
-        params,
-    })?;
-    line.push(b'\n');
+    let mut line = Vec::with_capacity(128);
+    line.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    write_request_id(&mut line, id)?;
+    line.extend_from_slice(br#","method":"#);
+    serde_json::to_writer(&mut line, method)?;
+    line.extend_from_slice(br#","params":"#);
+    serde_json::to_writer(&mut line, params)?;
+    line.extend_from_slice(b"}\n");
     Ok(line)
-}
-
-/// A success the engine sends, its result encoded where it is.
-#[derive(Serialize)]
-struct Success<'a, R> {
-    jsonrpc: Version,
-    id: &'a RequestId,
-    result: &'a R,
 }
 
 /// The line of the success of the request `id`, its `result` encoded straight
@@ -129,12 +144,12 @@ struct Success<'a, R> {
 /// can name it in `E1.handled_page_wire_share` (ADR 0140).
 #[cfg_attr(goodfetch_callgrind_names, inline(never))]
 pub fn success_line(id: &RequestId, result: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
-    let mut line = serde_json::to_vec(&Success {
-        jsonrpc: Version,
-        id,
-        result,
-    })?;
-    line.push(b'\n');
+    let mut line = Vec::with_capacity(128);
+    line.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    write_request_id(&mut line, id)?;
+    line.extend_from_slice(br#","result":"#);
+    serde_json::to_writer(&mut line, result)?;
+    line.extend_from_slice(b"}\n");
     Ok(line)
 }
 
@@ -249,3 +264,6 @@ impl<'de> Visitor<'de> for KeySeed {
         Ok(Key(Cow::Owned(key)))
     }
 }
+
+#[cfg(test)]
+mod tests;

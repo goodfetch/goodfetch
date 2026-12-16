@@ -500,3 +500,200 @@ fn meta_decode_counts_one_decode_and_zero_deep_copies_on_e1() {
     assert_eq!(work.read(Row::MessageDecodes), 1);
     assert_eq!(work.read(Row::MessageDeepCopies), 0);
 }
+
+#[rstest]
+#[case::typescript("typescript", goodfetch_protocol::connection::Form::Typescript)]
+#[case::python("python", goodfetch_protocol::connection::Form::Python)]
+#[case::rust("rust", goodfetch_protocol::connection::Form::Rust)]
+#[case::cli("cli", goodfetch_protocol::connection::Form::Cli)]
+#[case::tool("tool", goodfetch_protocol::connection::Form::Tool)]
+#[case::catalog("catalog", goodfetch_protocol::connection::Form::Catalog)]
+fn meta_reads_all_four_fields_and_every_form_variant_in_one_pass(
+    #[case] form_wire: &str,
+    #[case] expected_form: goodfetch_protocol::connection::Form,
+) {
+    let work = CountedWork::default();
+    let json = format!(
+        r#"{{"_meta":{{"traceparent":"00-abc","tracestate":"k=v","raw":true,"form":"{form_wire}"}},"run_id":"run-a"}}"#
+    );
+    let arrived = Arrived::new(Some(&json), &work);
+    let params = arrived.params();
+
+    let named = params.read::<Named>().unwrap();
+    let preamble = arrived.preamble().unwrap();
+
+    assert_eq!(named.run_id, "run-a");
+    let meta = preamble.meta.as_ref().expect("_meta present");
+    assert_eq!(meta.traceparent.as_deref(), Some("00-abc"));
+    assert_eq!(meta.tracestate.as_deref(), Some("k=v"));
+    assert!(preamble.raw);
+    assert_eq!(preamble.form, Some(expected_form));
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+}
+
+#[test]
+fn meta_accepts_null_optionals_empty_object_and_escaped_keys() {
+    let work = CountedWork::default();
+    let null_opts = Arrived::new(
+        Some(r#"{"_meta":{"traceparent":null,"tracestate":null,"form":null},"run_id":"run-a"}"#),
+        &work,
+    );
+    null_opts.params().read::<Named>().unwrap();
+    let preamble = null_opts.preamble().unwrap();
+    let meta = preamble.meta.expect("_meta present");
+    assert_eq!(
+        (
+            meta.traceparent,
+            meta.tracestate,
+            preamble.raw,
+            preamble.form
+        ),
+        (None, None, false, None)
+    );
+
+    let escaped = Arrived::new(
+        Some(
+            r#"{"_meta":{"\u0074raceparent":"00-\u0031","r\u0061w":true,"form":"\u0074ool"},"run_id":"run-a"}"#,
+        ),
+        &work,
+    );
+    escaped.params().read::<Named>().unwrap();
+    let preamble = escaped.preamble().unwrap();
+    let meta = preamble.meta.expect("_meta present");
+    assert_eq!(meta.traceparent.as_deref(), Some("00-1"));
+    assert!(preamble.raw);
+    assert_eq!(
+        preamble.form,
+        Some(goodfetch_protocol::connection::Form::Tool)
+    );
+}
+
+#[rstest]
+#[case::nested_object_for_traceparent(
+    r#"{"_meta":{"traceparent":{"nested":[1,2]},"raw":true},"run_id":"run-a"}"#
+)]
+#[case::nested_array_for_tracestate(r#"{"_meta":{"tracestate":[1,{"k":"v"}]},"run_id":"run-a"}"#)]
+#[case::nested_array_for_raw(r#"{"_meta":{"raw":[true]},"run_id":"run-a"}"#)]
+#[case::null_for_raw(r#"{"_meta":{"raw":null},"run_id":"run-a"}"#)]
+#[case::unknown_form_variant(r#"{"_meta":{"form":"bogus"},"run_id":"run-a"}"#)]
+#[case::number_for_form(r#"{"_meta":{"form":123},"run_id":"run-a"}"#)]
+#[case::array_for_form(r#"{"_meta":{"form":["tool"]},"run_id":"run-a"}"#)]
+#[case::unknown_field_with_nested_value(
+    r#"{"_meta":{"baggage":{"nested":[1,2]},"traceparent":"00-1"},"run_id":"run-a"}"#
+)]
+#[case::non_object_array(r#"{"_meta":[1,{"nested":2}],"run_id":"run-a"}"#)]
+#[case::non_object_null(r#"{"_meta":null,"run_id":"run-a"}"#)]
+#[case::non_object_number(r#"{"_meta":42,"run_id":"run-a"}"#)]
+#[case::non_object_string(r#"{"_meta":"nope","run_id":"run-a"}"#)]
+#[case::non_object_bool(r#"{"_meta":true,"run_id":"run-a"}"#)]
+#[case::duplicate_traceparent(
+    r#"{"_meta":{"traceparent":"a","traceparent":"b"},"run_id":"run-a"}"#
+)]
+#[case::duplicate_null_then_string(
+    r#"{"_meta":{"traceparent":null,"traceparent":"a"},"run_id":"run-a"}"#
+)]
+#[case::duplicate_raw(r#"{"_meta":{"raw":false,"raw":true},"run_id":"run-a"}"#)]
+#[case::duplicate_form(r#"{"_meta":{"form":null,"form":"tool"},"run_id":"run-a"}"#)]
+fn malformed_meta_before_required_fields_keeps_deserializer_synchronized(#[case] json: &str) {
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let params = arrived.params();
+
+    let named = params.read::<Named>().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+
+    let refusal = params.taken().unwrap_err();
+    assert_eq!(refusal.code(), "invalid_params");
+    assert!(refusal.to_string().contains("`_meta`"), "{refusal}");
+
+    // Second check goes through `scan_noted` and must still refuse `_meta`.
+    let second = arrived.preamble().unwrap_err();
+    assert_eq!(second.code(), "invalid_params");
+    assert!(second.to_string().contains("`_meta`"), "{second}");
+}
+
+#[test]
+fn duplicate_top_level_meta_uses_last_member_wins() {
+    let work = CountedWork::default();
+    let bad_then_good = Arrived::new(
+        Some(
+            r#"{"_meta":{"baggage":{"deep":[1,2]}},"_meta":{"traceparent":"00-ok","raw":true},"run_id":"run-a"}"#,
+        ),
+        &work,
+    );
+    let named = bad_then_good.params().read::<Named>().unwrap();
+    let preamble = bad_then_good.preamble().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    assert_eq!(
+        preamble.meta.and_then(|meta| meta.traceparent).as_deref(),
+        Some("00-ok")
+    );
+    assert!(preamble.raw);
+
+    let good_then_bad = Arrived::new(
+        Some(r#"{"_meta":{"traceparent":"00-ok"},"_meta":{"baggage":"bad"},"run_id":"run-a"}"#),
+        &work,
+    );
+    good_then_bad.params().read::<Named>().unwrap();
+    let err = good_then_bad.preamble().unwrap_err();
+    assert_eq!(err.code(), "invalid_params");
+    assert!(err.to_string().contains("`_meta`"), "{err}");
+}
+
+#[test]
+fn scan_noted_reads_all_meta_fields_when_handler_ignores_params() {
+    let work = CountedWork::default();
+    let arrived = Arrived::new(
+        Some(
+            r#"{"_meta":{"traceparent":"00-scan","tracestate":"v=1","raw":true,"form":"cli"},"run_id":"run-a"}"#,
+        ),
+        &work,
+    );
+    arrived.params().read::<serde::de::IgnoredAny>().unwrap();
+    let preamble = arrived.preamble().unwrap();
+    assert_eq!(
+        preamble
+            .meta
+            .as_ref()
+            .and_then(|m| m.traceparent.as_deref()),
+        Some("00-scan")
+    );
+    assert_eq!(
+        preamble.meta.as_ref().and_then(|m| m.tracestate.as_deref()),
+        Some("v=1")
+    );
+    assert!(preamble.raw);
+    assert_eq!(
+        preamble.form,
+        Some(goodfetch_protocol::connection::Form::Cli)
+    );
+    assert_eq!(preamble.ids[0].as_deref(), Some("run-a"));
+    assert_eq!(work.read(Row::MessageDecodes), 2);
+}
+
+#[rstest]
+#[case::unknown_field(r#"{"baggage":"user=a"}"#)]
+#[case::duplicate_field(r#"{"traceparent":"a","traceparent":"b"}"#)]
+#[case::raw_string(r#"{"raw":"yes"}"#)]
+#[case::raw_null(r#"{"raw":null}"#)]
+#[case::traceparent_integer(r#"{"traceparent":123}"#)]
+#[case::traceparent_sequence(r#"{"traceparent":[1]}"#)]
+#[case::traceparent_map(r#"{"traceparent":{}}"#)]
+#[case::unknown_form(r#"{"form":"bogus"}"#)]
+fn meta_refusal_message_matches_serde_json_request_meta(#[case] meta_json: &str) {
+    let reference =
+        serde_json::from_str::<goodfetch_protocol::jsonrpc::RequestMeta>(meta_json).unwrap_err();
+    let expected_suffix = super::without_position(&reference);
+
+    let work = CountedWork::default();
+    let json = format!(r#"{{"_meta":{meta_json},"run_id":"run-a"}}"#);
+    let arrived = Arrived::new(Some(&json), &work);
+    arrived.params().read::<Named>().unwrap();
+    let actual = arrived.preamble().unwrap_err().to_string();
+
+    assert!(
+        actual.ends_with(&expected_suffix),
+        "expected error ending with {expected_suffix:?}, got {actual:?}"
+    );
+}

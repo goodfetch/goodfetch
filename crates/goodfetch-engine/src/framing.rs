@@ -18,6 +18,10 @@ use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure, Reque
 use serde::de;
 use serde_json::Map;
 
+mod scan;
+
+use scan::{ScanError, TopLevel, nesting_exceeds, parse_object_fields, parse_top_level};
+
 pub use crate::wire::Received;
 
 /// The longest message the engine reads, in bytes, its newline excluded.
@@ -260,16 +264,17 @@ pub fn decode(line: Vec<u8>) -> Result<Incoming, DecodeError> {
             return Err(parse_error(error.to_string()));
         }
     };
-    let envelope = match parse_shape(&line, MAX_DEPTH) {
-        Ok(Shape::Object(envelope)) => envelope,
-        Ok(Shape::Batch) => {
+    let mut envelope = Envelope::default();
+    match parse_top_level(&line, MAX_DEPTH, |key, value| envelope.record(key, value)) {
+        Ok(TopLevel::Object) => {}
+        Ok(TopLevel::Batch) => {
             return Err(DecodeError::new(
                 ProtocolFailure::InvalidRequest,
                 None,
                 "a batch, which the protocol does not take",
             ));
         }
-        Ok(Shape::Scalar) => {
+        Ok(TopLevel::Scalar) => {
             return Err(DecodeError::new(
                 ProtocolFailure::InvalidRequest,
                 None,
@@ -283,7 +288,7 @@ pub fn decode(line: Vec<u8>) -> Result<Incoming, DecodeError> {
             }
             return Err(parse_error(detail.to_owned()));
         }
-    };
+    }
     let parsed = envelope.parse(&line)?;
     drop(envelope);
     match parsed {
@@ -388,7 +393,7 @@ impl<'a> Envelope<'a> {
             let error: serde_json::Error = de::Error::missing_field("jsonrpc");
             return Err(invalid(error.to_string()));
         };
-        if json_string(jsonrpc).as_deref() != Some("2.0") {
+        if jsonrpc != "\"2.0\"" && json_string(jsonrpc).as_deref() != Some("2.0") {
             return Err(invalid("`jsonrpc` is not \"2.0\"".to_owned()));
         }
         let method = match json_string(method) {
@@ -467,407 +472,35 @@ fn json_string(json: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-/// A request's id, when it reads as one: a whole number or a string. A
-/// string is read first, as reading one as a number fails only once serde
-/// has worded why (issue 3324).
+/// A request's id, when it reads as one: a whole number or a string. Positive
+/// ASCII integers of up to 18 digits (always within `i64::MAX`) take a direct
+/// byte loop; strings, negative numbers, 19-digit values, and non-integers
+/// preserve `serde_json` semantics without error-formatting overhead on
+/// non-numeric scalars (issue 3324).
 fn request_id(id: &str) -> Option<RequestId> {
-    if let Some(text) = json_string(id) {
-        return Some(RequestId::Text(text.into_owned()));
+    let bytes = id.as_bytes();
+    match *bytes.first()? {
+        b'0' if bytes.len() == 1 => Some(RequestId::Number(0)),
+        b'1'..=b'9' if bytes.len() <= 18 => {
+            let mut value = 0_i64;
+            for &byte in bytes {
+                if !byte.is_ascii_digit() {
+                    return serde_json::from_str::<i64>(id).ok().map(RequestId::Number);
+                }
+                value = value * 10 + i64::from(byte - b'0');
+            }
+            Some(RequestId::Number(value))
+        }
+        b'"' => json_string(id).map(|text| RequestId::Text(text.into_owned())),
+        b'-' | b'0'..=b'9' => serde_json::from_str::<i64>(id).ok().map(RequestId::Number),
+        _ => None,
     }
-    serde_json::from_str::<i64>(id).ok().map(RequestId::Number)
 }
 
 /// Where `part`, a slice of `line`, is in it.
 fn range_in(line: &str, part: &str) -> Range<usize> {
     let start = (part.as_ptr() as usize) - (line.as_ptr() as usize);
     start..start + part.len()
-}
-
-/// What a line's JSON is, its envelope found when it is an object.
-enum Shape<'a> {
-    /// An object's envelope.
-    Object(Envelope<'a>),
-    /// An array, which the protocol does not take.
-    Batch,
-    /// Any other value.
-    Scalar,
-}
-
-/// Why single-pass envelope scanning rejected a line.
-enum ScanError {
-    TooDeep,
-    Syntax(&'static str),
-}
-
-#[derive(Clone, Copy)]
-enum Container {
-    Array,
-    Object,
-}
-
-fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while let Some(&b) = bytes.get(*pos) {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            *pos += 1;
-        } else {
-            break;
-        }
-    }
-}
-
-/// Scans a JSON string starting at `bytes[*pos] == b'"'`, rejecting unescaped
-/// control characters and malformed escapes. Returns whether any backslash
-/// escape appeared inside the string.
-fn scan_string(bytes: &[u8], pos: &mut usize) -> Result<bool, ScanError> {
-    if bytes.get(*pos) != Some(&b'"') {
-        return Err(ScanError::Syntax("expected a JSON string"));
-    }
-    *pos += 1;
-    let mut escaped = false;
-    loop {
-        while *pos + 16 <= bytes.len() {
-            let chunk = &bytes[*pos..*pos + 16];
-            if !chunk.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
-                break;
-            }
-            *pos += 16;
-        }
-        let &b = bytes
-            .get(*pos)
-            .ok_or(ScanError::Syntax("EOF while parsing a string"))?;
-        if b == b'"' {
-            *pos += 1;
-            return Ok(escaped);
-        }
-        if b == b'\\' {
-            escaped = true;
-            *pos += 1;
-            let &esc = bytes
-                .get(*pos)
-                .ok_or(ScanError::Syntax("EOF while parsing a string escape"))?;
-            match esc {
-                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *pos += 1,
-                b'u' => {
-                    *pos += 1;
-                    let hex = bytes
-                        .get(*pos..*pos + 4)
-                        .ok_or(ScanError::Syntax("EOF while parsing unicode escape"))?;
-                    if !hex.iter().all(u8::is_ascii_hexdigit) {
-                        return Err(ScanError::Syntax("invalid unicode escape"));
-                    }
-                    *pos += 4;
-                }
-                _ => return Err(ScanError::Syntax("invalid escape character")),
-            }
-        } else if b < 0x20 {
-            return Err(ScanError::Syntax("control character found in string"));
-        } else {
-            *pos += 1;
-        }
-    }
-}
-
-/// Scans an RFC 8259 JSON number starting at `*pos`, verifying overflow on
-/// long or exponentiated numbers against `serde_json`.
-fn scan_number(bytes: &[u8], pos: &mut usize) -> Result<(), ScanError> {
-    let start = *pos;
-    if bytes.get(*pos) == Some(&b'-') {
-        *pos += 1;
-    }
-    match bytes.get(*pos) {
-        Some(b'0') => *pos += 1,
-        Some(b'1'..=b'9') => {
-            *pos += 1;
-            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-                *pos += 1;
-            }
-        }
-        _ => return Err(ScanError::Syntax("invalid JSON number")),
-    }
-    if bytes.get(*pos) == Some(&b'.') {
-        *pos += 1;
-        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            return Err(ScanError::Syntax("invalid JSON number fraction"));
-        }
-        while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            *pos += 1;
-        }
-    }
-    let mut has_exp = false;
-    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
-        has_exp = true;
-        *pos += 1;
-        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
-            *pos += 1;
-        }
-        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            return Err(ScanError::Syntax("invalid JSON number exponent"));
-        }
-        while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            *pos += 1;
-        }
-    }
-    if has_exp || (*pos - start) > 20 {
-        serde_json::from_slice::<serde::de::IgnoredAny>(&bytes[start..*pos])
-            .map_err(|_| ScanError::Syntax("number out of range"))?;
-    }
-    Ok(())
-}
-
-/// Iteratively validates one JSON value starting at `*pos` and nesting depth
-/// `start_depth`, rejecting any container nested deeper than `max_depth`.
-fn scan_value(
-    bytes: &[u8],
-    pos: &mut usize,
-    start_depth: usize,
-    max_depth: usize,
-) -> Result<(), ScanError> {
-    let mut containers = [Container::Array; MAX_DEPTH];
-    let mut depth = start_depth;
-    'value: loop {
-        skip_ws(bytes, pos);
-        match bytes.get(*pos) {
-            Some(b'{') => {
-                if depth >= max_depth {
-                    return Err(ScanError::TooDeep);
-                }
-                containers[depth] = Container::Object;
-                depth += 1;
-                *pos += 1;
-                skip_ws(bytes, pos);
-                if bytes.get(*pos) == Some(&b'}') {
-                    *pos += 1;
-                    depth -= 1;
-                } else {
-                    scan_string(bytes, pos)?;
-                    skip_ws(bytes, pos);
-                    if bytes.get(*pos) != Some(&b':') {
-                        return Err(ScanError::Syntax("expected `:` after object key"));
-                    }
-                    *pos += 1;
-                    continue 'value;
-                }
-            }
-            Some(b'[') => {
-                if depth >= max_depth {
-                    return Err(ScanError::TooDeep);
-                }
-                containers[depth] = Container::Array;
-                depth += 1;
-                *pos += 1;
-                skip_ws(bytes, pos);
-                if bytes.get(*pos) == Some(&b']') {
-                    *pos += 1;
-                    depth -= 1;
-                } else {
-                    continue 'value;
-                }
-            }
-            Some(b'"') => {
-                scan_string(bytes, pos)?;
-            }
-            Some(b't') if bytes.get(*pos..*pos + 4) == Some(b"true") => {
-                *pos += 4;
-            }
-            Some(b'f') if bytes.get(*pos..*pos + 5) == Some(b"false") => {
-                *pos += 5;
-            }
-            Some(b'n') if bytes.get(*pos..*pos + 4) == Some(b"null") => {
-                *pos += 4;
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                scan_number(bytes, pos)?;
-            }
-            _ => return Err(ScanError::Syntax("expected a JSON value")),
-        }
-
-        while depth > start_depth {
-            skip_ws(bytes, pos);
-            match containers[depth - 1] {
-                Container::Array => match bytes.get(*pos) {
-                    Some(b',') => {
-                        *pos += 1;
-                        continue 'value;
-                    }
-                    Some(b']') => {
-                        *pos += 1;
-                        depth -= 1;
-                    }
-                    _ => return Err(ScanError::Syntax("expected `,` or `]`")),
-                },
-                Container::Object => match bytes.get(*pos) {
-                    Some(b',') => {
-                        *pos += 1;
-                        skip_ws(bytes, pos);
-                        scan_string(bytes, pos)?;
-                        skip_ws(bytes, pos);
-                        if bytes.get(*pos) != Some(&b':') {
-                            return Err(ScanError::Syntax("expected `:` after object key"));
-                        }
-                        *pos += 1;
-                        continue 'value;
-                    }
-                    Some(b'}') => {
-                        *pos += 1;
-                        depth -= 1;
-                    }
-                    _ => return Err(ScanError::Syntax("expected `,` or `}`")),
-                },
-            }
-        }
-        return Ok(());
-    }
-}
-
-/// Scans a top-level JSON object and invokes `on_field` with each decoded key
-/// and raw value slice in one pass.
-fn parse_object_fields<'a>(
-    line: &'a str,
-    max_depth: usize,
-    mut on_field: impl FnMut(Cow<'a, str>, &'a str),
-) -> Result<(), ScanError> {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    skip_ws(bytes, &mut pos);
-    if bytes.get(pos) != Some(&b'{') {
-        return Err(ScanError::Syntax("expected a JSON object"));
-    }
-    if max_depth == 0 {
-        return Err(ScanError::TooDeep);
-    }
-    pos += 1;
-    skip_ws(bytes, &mut pos);
-    if bytes.get(pos) == Some(&b'}') {
-        pos += 1;
-    } else {
-        loop {
-            let key_start = pos;
-            let escaped = scan_string(bytes, &mut pos)?;
-            let key_end = pos;
-            let key = if escaped {
-                let unescaped = serde_json::from_str::<String>(&line[key_start..key_end])
-                    .map_err(|_| ScanError::Syntax("invalid escaped object key"))?;
-                Cow::Owned(unescaped)
-            } else {
-                Cow::Borrowed(&line[key_start + 1..key_end - 1])
-            };
-            skip_ws(bytes, &mut pos);
-            if bytes.get(pos) != Some(&b':') {
-                return Err(ScanError::Syntax("expected `:` after object key"));
-            }
-            pos += 1;
-            skip_ws(bytes, &mut pos);
-            let value_start = pos;
-            scan_value(bytes, &mut pos, 1, max_depth)?;
-            let value_end = pos;
-            on_field(key, &line[value_start..value_end]);
-            skip_ws(bytes, &mut pos);
-            match bytes.get(pos) {
-                Some(b',') => {
-                    pos += 1;
-                    skip_ws(bytes, &mut pos);
-                }
-                Some(b'}') => {
-                    pos += 1;
-                    break;
-                }
-                _ => return Err(ScanError::Syntax("expected `,` or `}`")),
-            }
-        }
-    }
-    skip_ws(bytes, &mut pos);
-    if pos != bytes.len() {
-        return Err(ScanError::Syntax("trailing characters"));
-    }
-    Ok(())
-}
-
-/// Validates a JSON line in a single pass while enforcing `max_depth` and
-/// extracting the top-level JSON-RPC envelope when the value is an object.
-fn parse_shape(line: &str, max_depth: usize) -> Result<Shape<'_>, ScanError> {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    skip_ws(bytes, &mut pos);
-    match bytes.get(pos) {
-        Some(b'{') => {
-            let mut envelope = Envelope::default();
-            parse_object_fields(line, max_depth, |key, value| {
-                envelope.record(key, value);
-            })?;
-            Ok(Shape::Object(envelope))
-        }
-        Some(b'[') => {
-            scan_value(bytes, &mut pos, 0, max_depth)?;
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
-                return Err(ScanError::Syntax("trailing characters"));
-            }
-            Ok(Shape::Batch)
-        }
-        Some(b'"') => {
-            let start = pos;
-            let escaped = scan_string(bytes, &mut pos)?;
-            if escaped {
-                serde_json::from_str::<String>(&line[start..pos])
-                    .map_err(|_| ScanError::Syntax("invalid escaped scalar string"))?;
-            }
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
-                return Err(ScanError::Syntax("trailing characters"));
-            }
-            Ok(Shape::Scalar)
-        }
-        Some(_) => {
-            scan_value(bytes, &mut pos, 0, max_depth)?;
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
-                return Err(ScanError::Syntax("trailing characters"));
-            }
-            Ok(Shape::Scalar)
-        }
-        None => Err(ScanError::Syntax("EOF while parsing a value")),
-    }
-}
-
-/// Whether `line` nests arrays and objects deeper than `limit`, outside its
-/// strings. Used only on cold parse/UTF-8 error paths to preserve
-/// `MessageTooDeep` error precedence on malformed input.
-fn nesting_exceeds(line: &[u8], limit: usize) -> bool {
-    let mut depth = 0_usize;
-    let mut at = 0;
-    while let Some(&byte) = line.get(at) {
-        at += 1;
-        match byte {
-            b'"' => match string_end(line, at) {
-                Some(end) => at = end,
-                None => return false,
-            },
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Where the string whose text starts at `at` of `line` ends, just past
-/// its closing quote, found a word at a time; none when it never ends.
-fn string_end(line: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        let found = memchr::memchr2(b'"', b'\\', line.get(at..)?)?;
-        let byte = line.get(at + found).copied();
-        at += found + 1;
-        if byte == Some(b'"') {
-            return Some(at);
-        }
-        // An escape: the byte after it is the string's own.
-        at += 1;
-    }
 }
 
 /// What a decoded message says, as the fuzz target compares it: its id,

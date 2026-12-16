@@ -6,12 +6,23 @@
 //! whose params no read went through whole, as one its handler refuses,
 //! has them read here, where they are.
 
+use std::fmt;
+
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::{META, ProtocolFailure, RequestMeta, TraceContext};
+use serde::Deserialize as _;
+use serde::de::value::BorrowedStrDeserializer;
+use serde::de::{
+    self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor,
+};
 use serde_json::value::RawValue;
 
 use crate::call_error::CallError;
 use crate::trace;
+use crate::wire::{Key, KeySeed};
+
+/// The members a request's `_meta` may carry, matching [`RequestMeta`].
+const META_FIELDS: &[&str] = &["traceparent", "tracestate", "raw", "form"];
 
 /// What dispatch takes of a request's params.
 #[derive(Debug, Default)]
@@ -52,8 +63,8 @@ impl<'a> Noted<'a> {
 /// The members of a request's params dispatch takes, where they are.
 #[derive(Default)]
 pub(super) struct Found<'a> {
-    /// Their `_meta`, not read yet.
-    pub(super) meta: Option<&'a RawValue>,
+    /// Their `_meta`, parsed once in the params pass.
+    pub(super) meta: Option<Result<RequestMeta, CallError>>,
     /// Their Run ID and Session ID.
     pub(super) ids: trace::Ids<'a>,
     /// Whether the pass that found them went through every member of the
@@ -68,9 +79,10 @@ impl<'a> Found<'a> {
     /// # Errors
     ///
     /// `invalid_params` when their `_meta` holds a key other than
-    /// `traceparent`, `tracestate` and `raw`, or a value of another type.
+    /// `traceparent`, `tracestate`, `raw` and `form`, or a value of another
+    /// type.
     pub(super) fn checked(self) -> Result<Preamble<'a>, CallError> {
-        let (meta, raw, form) = match self.meta.map(request_meta).transpose()? {
+        let (meta, raw, form) = match self.meta.transpose()? {
             Some(meta) => {
                 let raw = meta.raw;
                 let form = meta.form;
@@ -87,22 +99,344 @@ impl<'a> Found<'a> {
     }
 }
 
-/// What a request's `_meta` holds, once the whole `_meta` is checked: its
-/// Trace context and its raw mark (ADR 0099).
-fn request_meta(meta: &RawValue) -> Result<RequestMeta, CallError> {
-    let refused = |error: String| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "`{META}` is an object of `traceparent` and `tracestate`, each a string, and `raw`, a boolean: {error}"
-            ),
-        )
-    };
-    // serde would read a struct from an array too, which the schema refuses.
-    if !meta.get().starts_with('{') {
-        return Err(refused("it is no object".to_owned()));
+/// Parses a request's `_meta` directly in one pass without buffering through
+/// `&RawValue`, returning `Ok(Err(CallError))` for semantic `_meta` refusals
+/// while draining any malformed nested containers so the outer params
+/// deserializer stays synchronized and refusal order stays unchanged.
+pub(super) struct MetaSeed;
+
+impl<'de> DeserializeSeed<'de> for MetaSeed {
+    type Value = Result<RequestMeta, CallError>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(MetaVisitor)
     }
-    serde_json::from_str(meta.get()).map_err(|error| refused(without_position(&error)))
+}
+
+struct MetaVisitor;
+
+impl<'de> Visitor<'de> for MetaVisitor {
+    type Value = Result<RequestMeta, CallError>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a `_meta` object")
+    }
+
+    fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_i64<E: de::Error>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_u64<E: de::Error>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_i128<E: de::Error>(self, _value: i128) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_u128<E: de::Error>(self, _value: u128) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_f64<E: de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_str<E: de::Error>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        drain_seq(seq)?;
+        Ok(Err(refused("it is no object")))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut traceparent: Option<Option<String>> = None;
+        let mut tracestate: Option<Option<String>> = None;
+        let mut raw: Option<bool> = None;
+        let mut form: Option<Option<Form>> = None;
+        let mut first_error: Option<CallError> = None;
+
+        while let Some(Key(key)) = map.next_key_seed(KeySeed)? {
+            if first_error.is_some() {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            match key.as_ref() {
+                "traceparent" => {
+                    read_meta_field(
+                        &mut map,
+                        &mut traceparent,
+                        "traceparent",
+                        OptStringSeed,
+                        &mut first_error,
+                    )?;
+                }
+                "tracestate" => {
+                    read_meta_field(
+                        &mut map,
+                        &mut tracestate,
+                        "tracestate",
+                        OptStringSeed,
+                        &mut first_error,
+                    )?;
+                }
+                "raw" => {
+                    read_meta_field(&mut map, &mut raw, "raw", BoolSeed, &mut first_error)?;
+                }
+                "form" => {
+                    read_meta_field(&mut map, &mut form, "form", OptFormSeed, &mut first_error)?;
+                }
+                unknown => {
+                    map.next_value::<IgnoredAny>()?;
+                    first_error = Some(refused_unknown(unknown));
+                }
+            }
+        }
+
+        if let Some(error) = first_error {
+            return Ok(Err(error));
+        }
+
+        Ok(Ok(RequestMeta {
+            traceparent: traceparent.flatten(),
+            tracestate: tracestate.flatten(),
+            raw: raw.unwrap_or(false),
+            form: form.flatten(),
+        }))
+    }
+}
+
+fn read_meta_field<'de, A, S, T>(
+    map: &mut A,
+    slot: &mut Option<T>,
+    field: &'static str,
+    seed: S,
+    first_error: &mut Option<CallError>,
+) -> Result<(), A::Error>
+where
+    A: MapAccess<'de>,
+    S: DeserializeSeed<'de, Value = Result<T, String>>,
+{
+    if slot.is_some() {
+        map.next_value::<IgnoredAny>()?;
+        *first_error = Some(refused_duplicate(field));
+        return Ok(());
+    }
+    match map.next_value_seed(seed)? {
+        Ok(value) => *slot = Some(value),
+        Err(error) => *first_error = Some(refused(&error)),
+    }
+    Ok(())
+}
+
+macro_rules! reject_non_matching_json {
+    ($expected:expr) => {
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Err(invalid_type(Unexpected::Signed(value), $expected)))
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Err(invalid_type(Unexpected::Unsigned(value), $expected)))
+        }
+
+        fn visit_i128<E: de::Error>(self, _value: i128) -> Result<Self::Value, E> {
+            Ok(Err(invalid_type(Unexpected::Other("integer"), $expected)))
+        }
+
+        fn visit_u128<E: de::Error>(self, _value: u128) -> Result<Self::Value, E> {
+            Ok(Err(invalid_type(Unexpected::Other("integer"), $expected)))
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(Err(invalid_type(Unexpected::Float(value), $expected)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(Err(invalid_type(Unexpected::Seq, $expected)))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Err(invalid_type(Unexpected::Map, $expected)))
+        }
+    };
+}
+
+struct OptStringSeed;
+
+impl<'de> DeserializeSeed<'de> for OptStringSeed {
+    type Value = Result<Option<String>, String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(OptStringVisitor)
+    }
+}
+
+struct OptStringVisitor;
+
+impl<'de> Visitor<'de> for OptStringVisitor {
+    type Value = Result<Option<String>, String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string or null")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(Ok(Some(value.to_owned())))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Ok(Some(value.to_owned())))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Ok(Some(value)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Ok(None))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Ok(None))
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Err(invalid_type(Unexpected::Bool(value), "a string")))
+    }
+
+    reject_non_matching_json!("a string");
+}
+
+struct BoolSeed;
+
+impl<'de> DeserializeSeed<'de> for BoolSeed {
+    type Value = Result<bool, String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(BoolVisitor)
+    }
+}
+
+struct BoolVisitor;
+
+impl<'de> Visitor<'de> for BoolVisitor {
+    type Value = Result<bool, String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a boolean")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Ok(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Err(invalid_type(Unexpected::Str(value), "a boolean")))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Err(invalid_type(Unexpected::Other("null"), "a boolean")))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Err(invalid_type(Unexpected::Other("null"), "a boolean")))
+    }
+
+    reject_non_matching_json!("a boolean");
+}
+
+struct OptFormSeed;
+
+impl<'de> DeserializeSeed<'de> for OptFormSeed {
+    type Value = Result<Option<Form>, String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(OptFormVisitor)
+    }
+}
+
+struct OptFormVisitor;
+
+impl<'de> Visitor<'de> for OptFormVisitor {
+    type Value = Result<Option<Form>, String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a naming form string or null")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        match Form::deserialize(BorrowedStrDeserializer::<serde_json::Error>::new(value)) {
+            Ok(form) => Ok(Ok(Some(form))),
+            Err(error) => Ok(Err(without_position(&error))),
+        }
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Ok(None))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Ok(None))
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Err(invalid_type(
+            Unexpected::Bool(value),
+            "variant identifier",
+        )))
+    }
+
+    reject_non_matching_json!("variant identifier");
+}
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn refused(error: &str) -> CallError {
+    CallError::protocol(
+        ProtocolFailure::InvalidParams,
+        format!(
+            "`{META}` is an object of `traceparent` and `tracestate`, each a string, and `raw`, a boolean: {error}"
+        ),
+    )
+}
+
+fn invalid_type(unexpected: Unexpected<'_>, expected: &str) -> String {
+    let error: serde_json::Error = de::Error::invalid_type(unexpected, &expected);
+    error.to_string()
+}
+
+fn refused_unknown(field: &str) -> CallError {
+    let error: serde_json::Error = de::Error::unknown_field(field, META_FIELDS);
+    refused(&error.to_string())
+}
+
+fn refused_duplicate(field: &'static str) -> CallError {
+    let error: serde_json::Error = de::Error::duplicate_field(field);
+    refused(&error.to_string())
 }
 
 /// What `error` says, without where in the params it is: the params are

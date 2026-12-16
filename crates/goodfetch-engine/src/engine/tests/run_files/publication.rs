@@ -606,3 +606,104 @@ fn attached_saves_preserve_e1_counted_work_limits() {
         );
     }
 }
+
+/// Real engine test (#4921 AC 3): an explicit credited `checkpoint.save_as`
+/// preserves SHA-256 digest verification (#4798), and once the retained source
+/// file is removed, an explicit re-request is refused without touching the
+/// destination or leaving partials.
+#[test]
+fn real_daemon_explicit_rerequest_verifies_digest_and_refuses_removed_source() {
+    let env = TestEnv::new();
+    let engine = collie_engine();
+    let dest = env.folder().join("saved-cp.sqlite");
+    let (first_bytes, first_digest, second_err) =
+        super::super::layout::per_install_on(&engine, &env, |mut talk| {
+            let dest = dest.clone();
+            async move {
+                talk.ok(1, "run.start", json!({ "run_id": "daemon-rerequest-4921" }))
+                    .await;
+                let cp = talk
+                    .ok(
+                        2,
+                        "run.checkpoint",
+                        json!({ "run_id": "daemon-rerequest-4921" }),
+                    )
+                    .await;
+                let cp_loc = cp["location"].as_str().unwrap().to_owned();
+                let cp_digest = cp["digest"].as_str().unwrap().to_owned();
+
+                // 1. Explicit credited save collects chunks and matches reported SHA-256.
+                let client = talk.client();
+                client
+                    .send(&[
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "checkpoint.save_as",
+                            "params": { "run_id": "daemon-rerequest-4921", "location": cp_loc },
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/credit",
+                            "params": { "id": 10, "credits": 16 },
+                        }),
+                    ])
+                    .await;
+                let mut collected = Vec::new();
+                let reply = loop {
+                    let msg = client.next().await.unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("$/chunk") {
+                        let b64 = msg["params"]["data"].as_str().unwrap();
+                        collected.extend(data_encoding::BASE64.decode(b64.as_bytes()).unwrap());
+                        client
+                            .send(&[json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/credit",
+                                "params": { "id": 10, "credits": 1 },
+                            })])
+                            .await;
+                        continue;
+                    }
+                    if msg.get("id").and_then(Value::as_i64) == Some(10) {
+                        break msg;
+                    }
+                };
+                assert_eq!(reply["result"]["written"], json!(false), "{reply}");
+                assert_eq!(reply["result"]["digest"], json!(cp_digest));
+                std::fs::write(&dest, &collected).unwrap();
+
+                // 2. Remove the retained source file, then issue an explicit second request.
+                std::fs::remove_file(&cp_loc).unwrap();
+                client
+                    .send(&[
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "checkpoint.save_as",
+                            "params": { "run_id": "daemon-rerequest-4921", "location": cp_loc },
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/credit",
+                            "params": { "id": 11, "credits": 16 },
+                        }),
+                    ])
+                    .await;
+                let second_reply = loop {
+                    let msg = client.next().await.unwrap();
+                    if msg.get("id").and_then(Value::as_i64) == Some(11) {
+                        break msg;
+                    }
+                };
+                (collected, cp_digest, second_reply)
+            }
+        });
+
+    assert_eq!(sha256_hex(&first_bytes), first_digest);
+    assert!(
+        second_err.get("error").is_some(),
+        "expected refusal after source removal, got {second_err}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), first_bytes);
+    assert_eq!(hidden_in(env.folder()), Vec::<String>::new());
+}

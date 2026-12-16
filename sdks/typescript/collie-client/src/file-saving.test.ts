@@ -5,6 +5,7 @@
 // engine the test plays: the engine writes the path, or streams the bytes
 // for the SDK to write.
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,10 +24,13 @@ import {
 import { Checkpoint, RunTrace } from "./run-copies.ts";
 import {
   collieErrorClasses,
+  ConnectionLostError,
   FileWriteFailedError,
+  GoodfetchError,
   PathNotWritableError,
+  RunNotFoundError,
 } from "./generated/errors.ts";
-import { collieOperationNames } from "./generated/operations.ts";
+import { collieOperationClasses, collieOperationNames } from "./generated/operations.ts";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 
 let folder: string;
@@ -866,4 +870,266 @@ describe("saveFile", () => {
     expect(engine.written.length - beforeControl).toBe(3);
     await connection.close();
   });
+
+  test("interrupting a remote Daemon credited transfer raises connection_lost without auto-resend and requires explicit re-request", async () => {
+    const first = playedEngine();
+    const second = playedEngine();
+    const reopening = ClientConnection.open({
+      transport: first.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      reached: REMOTE_DAEMON,
+      reconnect: {
+        operationClasses: collieOperationClasses,
+        reopen: async () => second.transport,
+      },
+    });
+    const hello1 = await first.next();
+    first.send({
+      jsonrpc: "2.0",
+      id: hello1.id,
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.1.0",
+        engine_instance: "0123456789abcdef",
+      },
+    });
+    const connection = await reopening;
+
+    const cpBytes = Buffer.from("cp-bytes!!");
+    const cpDigest = createHash("sha256").update(cpBytes).digest("hex");
+    const checkpoint = new Checkpoint(connection, {
+      runId: "run-4921",
+      location: "/engine/cp.sqlite",
+      size: cpBytes.length,
+      digest: cpDigest,
+      runEpoch: 1,
+      journalPosition: 2,
+      time: new Date("2026-12-16T00:00:00Z"),
+    });
+
+    const target = join(folder, "cp.sqlite");
+    await writeFile(target, "prior-bytes");
+
+    // 1. Mid-transfer link drop fails with connection_lost, leaves prior bytes & zero .partial.
+    const interrupted = checkpoint.saveAs(target);
+    const call1 = await first.next();
+    await first.next(); // initial credits
+    first.send({
+      jsonrpc: "2.0",
+      method: "$/chunk",
+      params: { id: call1.id, offset: 0, data: Buffer.from("partial-").toString("base64") },
+    });
+    await first.next(); // re-granted credit
+    first.end();
+
+    const dropErr = await failure(interrupted);
+    expect(dropErr).toBeInstanceOf(ConnectionLostError);
+    expect(dropErr).toMatchObject({ code: "connection_lost" });
+    expect(dropErr).not.toBeInstanceOf(FileWriteFailedError);
+    expect(await readFile(target, "utf8")).toBe("prior-bytes");
+    expect(await namesIn(folder)).toEqual(["cp.sqlite"]);
+
+    // 2. Client reconnects on `second`, greeting with hello and NEVER auto-resending checkpoint.save_as.
+    const hello2 = await second.next();
+    expect(hello2.method).toBe("hello");
+    second.send({
+      jsonrpc: "2.0",
+      id: hello2.id,
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.1.0",
+        engine_instance: "0123456789abcdef",
+      },
+    });
+
+    // 3. Explicit authorized re-request succeeds with matching bytes & SHA-256 digest.
+    const explicitSave = checkpoint.saveAs(target);
+    const call2 = await second.next();
+    expect(call2.method).toBe("checkpoint.save_as");
+    expect(call2.params).not.toHaveProperty("path");
+    await second.next(); // initial credits
+    second.send({
+      jsonrpc: "2.0",
+      method: "$/chunk",
+      params: { id: call2.id, offset: 0, data: cpBytes.toString("base64") },
+    });
+    await second.next(); // re-granted credit
+    second.send({
+      jsonrpc: "2.0",
+      id: call2.id,
+      result: { size: cpBytes.length, digest: cpDigest, run_epoch: 1, written: false },
+    });
+    const saved = await explicitSave;
+    expect(saved.written).toBe(false);
+    expect(saved.digest).toBe(cpDigest);
+    expect(
+      createHash("sha256")
+        .update(await readFile(target))
+        .digest("hex"),
+    ).toBe(cpDigest);
+
+    // 4. Explicit request after source removal/revocation is refused without touching target.
+    const revokedSave = checkpoint.saveAs(target);
+    const call3 = await second.next();
+    await second.next(); // initial credits
+    second.send({
+      jsonrpc: "2.0",
+      id: call3.id,
+      error: {
+        code: -32001,
+        message: "No Run has ID `run-4921`.",
+        data: { code: "run_not_found", retryable: false, run_id: "run-4921" },
+      },
+    });
+    const revokedErr = await failure(revokedSave);
+    expect(revokedErr).toBeInstanceOf(RunNotFoundError);
+    expect(await readFile(target, "utf8")).toBe("cp-bytes!!");
+    expect(await namesIn(folder)).toEqual(["cp.sqlite"]);
+    // Exactly hello + 2 explicit checkpoint.save_as calls on second link (zero auto-resend).
+    expect(second.written.filter((m) => m.method === "checkpoint.save_as")).toHaveLength(2);
+    await connection.close();
+  });
+
+  test("preserves simulated browser download_failed verbatim separately from connection_lost and file_write_failed", async () => {
+    const engine = playedEngine();
+    const connection = await connected(engine, LOCAL_DAEMON);
+    const target = join(folder, "report.pdf");
+    await writeFile(target, "prior-pdf");
+
+    const saving = saveFile(
+      connection,
+      "download.save_as",
+      { download_id: "run-1.download-1" },
+      target,
+      saveAs,
+    );
+    const call = await engine.next();
+    await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      method: "$/chunk",
+      params: { id: call.id, offset: 0, data: Buffer.from("partial").toString("base64") },
+    });
+    await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      id: call.id,
+      error: {
+        code: -32000,
+        message: "The browser download failed before completion.",
+        data: {
+          code: "download_failed",
+          group: "unavailable",
+          retryable: false,
+          reason: "browser_aborted",
+        },
+      },
+    });
+
+    const err = await failure(saving);
+    expect(err).toBeInstanceOf(GoodfetchError);
+    expect(err).not.toBeInstanceOf(ConnectionLostError);
+    expect(err).not.toBeInstanceOf(FileWriteFailedError);
+    expect(err).toMatchObject({ code: "download_failed", retryable: false });
+    expect(await readFile(target, "utf8")).toBe("prior-pdf");
+    expect(await namesIn(folder)).toEqual(["report.pdf"]);
+    await connection.close();
+  });
+
+  test("keeps lost acknowledgement after possible Attached replacement unknown, distinct from post-install dir-sync failure", async () => {
+    const engine = playedEngine();
+    const connection = await connected(engine, { kind: "attached", home: null, target: null });
+    const target = join(folder, "attached-cp.sqlite");
+    await writeFile(target, "before-attached");
+
+    const saving = saveFile(
+      connection,
+      "checkpoint.save_as",
+      { run_id: "run-1", location: "/engine/cp.sqlite" },
+      target,
+      saveAs,
+    );
+    const call = await engine.next();
+    await engine.next();
+    expect(call.params).toMatchObject({ path: target });
+    // Attached engine replaces destination, then drops link before acknowledging.
+    await writeFile(target, "installed-before-ack-lost");
+    engine.end();
+
+    const err = await failure(saving);
+    expect(err).not.toBeInstanceOf(FileWriteFailedError);
+    expect(err).not.toBeInstanceOf(PathNotWritableError);
+    if (!(err instanceof GoodfetchError)) {
+      throw new Error("expected GoodfetchError");
+    }
+    expect(err.message).not.toContain("holds what it held before");
+    expect(err.message).not.toContain("nothing was written there");
+    // Independent inspection observes the installed bytes.
+    expect(await readFile(target, "utf8")).toBe("installed-before-ack-lost");
+  });
+
+  test("capture bytes with path writer returns no bytes on pre-replacement failure", async () => {
+    const png = bytes("\x89PNG\r\n\x1a\ncapture-payload");
+    const captureToPath = async (targetPath: string): Promise<void> => {
+      await writeFileWhole(targetPath, png, { call: "page.screenshot" });
+    };
+
+    // 1. Success writes whole bytes.
+    const okPath = join(folder, "shot.png");
+    await captureToPath(okPath);
+    expect(new Uint8Array(await readFile(okPath))).toEqual(png);
+
+    // 2. Pre-replacement failure returns no bytes and keeps recovery advice.
+    const dirTarget = join(folder, "shot-dir");
+    await mkdir(dirTarget);
+    const preErr = await failure(captureToPath(dirTarget));
+    if (!(preErr instanceof PathNotWritableError)) {
+      throw new Error("expected PathNotWritableError");
+    }
+    expect(preErr).toMatchObject({
+      code: "path_not_writable",
+      details: { reason: "is_a_directory", path: dirTarget },
+    });
+    expect(preErr.fix).toContain("page.screenshot");
+  });
+
+  test.skipIf(runsAsRoot || process.platform === "win32")(
+    "capture bytes with path writer returns no bytes on post-install dir-open EACCES",
+    async () => {
+      const png = bytes("\x89PNG\r\n\x1a\ncapture-payload");
+      const writeOnly = join(folder, "capture-write-only");
+      await mkdir(writeOnly);
+      const postPath = join(writeOnly, "shot.png");
+      await writeFile(postPath, "prior-shot");
+      await chmod(writeOnly, 0o300);
+      try {
+        const postErr = await failure(writeFileWhole(postPath, png, { call: "page.screenshot" }));
+        if (!(postErr instanceof FileWriteFailedError)) {
+          throw new Error("expected FileWriteFailedError");
+        }
+        expect(postErr).toMatchObject({
+          code: "file_write_failed",
+          retryable: false,
+          details: {
+            reason: "permission_denied",
+            os_code: "EACCES",
+            path: postPath,
+            side: "program",
+            replaced: true,
+            durability: "uncertain",
+          },
+        });
+        expect(postErr.fix).toContain("page.screenshot");
+        expect(new Uint8Array(await readFile(postPath))).toEqual(png);
+        await chmod(writeOnly, 0o700);
+        expect(await namesIn(writeOnly)).toEqual(["shot.png"]);
+      } finally {
+        await chmod(writeOnly, 0o700).catch(() => undefined);
+      }
+    },
+  );
 });

@@ -1311,6 +1311,281 @@ mod saver {
             json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": call_id}})
         );
     }
+
+    #[test]
+    fn remote_drop_interrupts_credited_save_without_auto_resend_and_requires_explicit_rerequest() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("cp.sqlite");
+        std::fs::write(&target, b"prior-cp-bytes").unwrap();
+        let hello = HelloParams {
+            needs: Some(Product::Collie),
+            token: Some("remote-daemon-token".to_owned()),
+            ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
+        };
+
+        let (dropped_err, saved, revoked_err) = crate::reconnect::play_corpus_in_memory(
+            "connect/remote-drop-interrupts-credited-save.json",
+            hello,
+            |network, endpoint, hello| {
+                let target = target.clone();
+                let dir = folder.path().to_owned();
+                async move {
+                    let (connection, _) = ClientConnection::open(
+                        ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                        &network,
+                        &endpoint,
+                        hello,
+                    )
+                    .await
+                    .unwrap();
+                    let run = connection.start().await.unwrap();
+                    let cp = run.checkpoint().await.unwrap();
+
+                    // 1. Mid-transfer link drop alongside a read (`run.list`):
+                    //    the read resends after reconnect while the credited save fails with
+                    //    connection_lost, is never auto-resent, keeps prior bytes and zero .partial.
+                    let (dropped, listed) = tokio::join!(cp.save_as(&target), async {
+                        // Yield so `checkpoint.save_as` and its first chunk arrive before `run.list`.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        connection.raw_call("run.list").await
+                    });
+                    let dropped_err = dropped.unwrap_err();
+                    assert_eq!(listed.unwrap(), json!({"runs": []}));
+                    assert_eq!(std::fs::read(&target).unwrap(), b"prior-cp-bytes");
+                    assert_eq!(names(&dir), ["cp.sqlite"]);
+
+                    // 2. Explicit authorized re-request on reconnected link succeeds with digest.
+                    let saved = cp.save_as(&target).await.unwrap();
+
+                    // 3. Explicit request after source removal/revocation is refused.
+                    let revoked_err = cp.save_as(&target).await.unwrap_err();
+
+                    run.finish().await.unwrap();
+                    connection.close().await.unwrap();
+                    (dropped_err, saved, revoked_err)
+                }
+            },
+        );
+
+        assert_eq!(dropped_err.code(), ErrorCode::CONNECTION_LOST);
+        assert!(
+            dropped_err
+                .details::<goodfetch_protocol::checkpoint::FileWriteFailedDetails>()
+                .is_none()
+        );
+        assert!(!saved.written);
+        assert_eq!(saved.size, 10);
+        assert_eq!(
+            saved.digest,
+            "7e9d53e5d32d3a547bb3e00e69ace25e695c7b1bafcd43ce2a96a26509145fde"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"cp-bytes!!");
+        assert_eq!(revoked_err.code(), ErrorCode::RUN_NOT_FOUND);
+        assert_eq!(std::fs::read(&target).unwrap(), b"cp-bytes!!");
+        assert_eq!(names(folder.path()), ["cp.sqlite"]);
+    }
+
+    #[test]
+    fn local_daemon_drop_mid_transfer_on_absent_file_leaves_absent_and_no_partial() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("absent.sqlite");
+        let ((), saved): ((), Result<Value, Error>) = with_daemon(
+            |mut daemon| async move {
+                let call = daemon.read().await;
+                let _ = daemon.read().await;
+                daemon.chunk(&call, 0, "cGFydGlhbA==").await;
+                let _ = daemon.read().await;
+                // Drop the local Daemon socket before answering.
+                drop(daemon);
+            },
+            |connection| {
+                let path = path.clone();
+                async move {
+                    connection
+                        .save_file("checkpoint.save_as", &json!({"run_id": "r1"}), &path, CALL)
+                        .await
+                }
+            },
+        );
+
+        let err = saved.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::CLOSED);
+        assert!(!path.exists());
+        assert_eq!(names(folder.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn simulated_browser_download_failed_is_preserved_verbatim_without_touching_destination() {
+        let folder = tempfile::tempdir().unwrap();
+        let existing = folder.path().join("report.pdf");
+        std::fs::write(&existing, b"prior-pdf").unwrap();
+        let ((), saved): ((), Result<Value, Error>) = with_daemon(
+            |mut daemon| async move {
+                let call = daemon.read().await;
+                let _ = daemon.read().await;
+                daemon.chunk(&call, 0, "cGFydGlhbA==").await;
+                let _ = daemon.read().await;
+                daemon
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": call["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "The browser download failed before completion.",
+                            "data": {
+                                "code": "download_failed",
+                                "group": "unavailable",
+                                "retryable": false,
+                                "reason": "browser_aborted",
+                                "fix": "Start a new Download after checking the source.",
+                            },
+                        },
+                    }))
+                    .await;
+                daemon.closed().await;
+            },
+            |connection| {
+                let existing = existing.clone();
+                async move {
+                    connection
+                        .save_file(
+                            "download.save_as",
+                            &json!({"download_id": "r1.download-1"}),
+                            &existing,
+                            CALL,
+                        )
+                        .await
+                }
+            },
+        );
+
+        let error = saved.unwrap_err();
+        assert_eq!(error.code().as_str(), "download_failed");
+        assert_ne!(error.code(), ErrorCode::CONNECTION_LOST);
+        assert_ne!(error.code(), ErrorCode::FILE_WRITE_FAILED);
+        assert!(!error.retryable());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"prior-pdf");
+        assert_eq!(names(folder.path()), ["report.pdf"]);
+    }
+
+    #[test]
+    fn lost_ack_after_attached_replacement_keeps_outcome_unknown_distinct_from_dir_sync_failure() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("attached-cp.sqlite");
+        std::fs::write(&path, b"before-attached").unwrap();
+
+        let ((), lost_ack): ((), Result<Value, Error>) = with_attached(
+            |mut engine| {
+                let path = path.clone();
+                async move {
+                    let call = engine.read().await;
+                    let _ = engine.read().await;
+                    assert_eq!(call["params"]["path"], json!(path.to_str().unwrap()));
+                    // Engine installs new bytes, then drops the link before sending the reply.
+                    std::fs::write(&path, b"installed-before-ack-lost").unwrap();
+                    drop(engine);
+                }
+            },
+            |connection| {
+                let path = path.clone();
+                async move {
+                    connection
+                        .save_file(
+                            "checkpoint.save_as",
+                            &json!({"run_id": "r1", "location": "/engine/cp.sqlite"}),
+                            &path,
+                            "checkpoint.save_as",
+                        )
+                        .await
+                }
+            },
+        );
+
+        let err = lost_ack.unwrap_err();
+        // Outcome is unknown (connection ended without reply), NOT confirmed replaced: true
+        // and NOT claiming prior bytes survived.
+        assert_ne!(err.code(), ErrorCode::FILE_WRITE_FAILED);
+        assert_ne!(err.code(), ErrorCode::PATH_NOT_WRITABLE);
+        assert!(
+            err.details::<goodfetch_protocol::checkpoint::FileWriteFailedDetails>()
+                .is_none()
+        );
+        assert!(!err.message().contains("holds what it held before"));
+        assert!(!err.message().contains("nothing was written there"));
+        // Independent reader inspects destination separately and observes the installed bytes.
+        assert_eq!(std::fs::read(&path).unwrap(), b"installed-before-ack-lost");
+    }
+
+    #[test]
+    fn capture_bytes_with_path_writer_returns_no_bytes_on_pre_and_post_install_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Public writer contract for capture bytes + path (#4921 AC 4):
+        // returns Ok(()) on success, or Err(Error) without leaking capture bytes on failure.
+        fn write_capture(bytes: &[u8], path: &Path) -> Result<(), Error> {
+            let mut saving = super::FileSaving::create(path, "page.screenshot")?;
+            saving.write(bytes)?;
+            saving.finish()
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\ncapture-payload";
+
+        // 1. Success writes capture bytes whole.
+        let ok_path = folder.path().join("ok.png");
+        write_capture(png, &ok_path).unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), png);
+
+        // 2. Pre-replacement failure (directory at target) returns Err (no bytes), preserves dir.
+        let dir_target = folder.path().join("is-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let pre_err = write_capture(png, &dir_target).unwrap_err();
+        let (pre_details, is_path) = super::failure(&pre_err);
+        assert!(is_path);
+        assert_eq!(pre_err.code(), ErrorCode::PATH_NOT_WRITABLE);
+        assert_eq!(pre_details.reason(), "is_a_directory");
+        assert!(pre_details.fix().contains("page.screenshot"));
+        assert!(dir_target.is_dir());
+
+        // 3. Post-install dir-open EACCES returns Err (no bytes) with replaced=true & uncertain.
+        if !super::rustix_is_root() {
+            let write_only = folder.path().join("write-only");
+            std::fs::create_dir(&write_only).unwrap();
+            let post_path = write_only.join("shot.png");
+            std::fs::write(&post_path, b"old-shot").unwrap();
+            std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+            let guard = super::RestoreMode {
+                dir: write_only.clone(),
+            };
+
+            let post_err = write_capture(png, &post_path).unwrap_err();
+            drop(guard);
+
+            let (post_details, is_path) = super::failure(&post_err);
+            assert!(!is_path);
+            assert_eq!(post_err.code(), ErrorCode::FILE_WRITE_FAILED);
+            assert!(!post_err.retryable());
+            assert_eq!(
+                (
+                    post_details.reason(),
+                    post_details.os_code(),
+                    post_details.side(),
+                    post_details.replaced(),
+                    post_details.durability(),
+                ),
+                (
+                    "permission_denied",
+                    Some("EACCES"),
+                    Some("program"),
+                    true,
+                    Some(goodfetch_protocol::checkpoint::WriteDurability::Uncertain),
+                )
+            );
+            assert!(post_details.fix().contains("page.screenshot"));
+            assert_eq!(std::fs::read(&post_path).unwrap(), png);
+            assert_eq!(names(&write_only), ["shot.png"]);
+        }
+    }
 }
 
 #[test]

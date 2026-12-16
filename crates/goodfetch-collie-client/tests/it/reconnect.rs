@@ -113,33 +113,51 @@ fn playing<T>(
             assert!(status.success(), "the Scripted Daemon ended with {status}");
             read
         }
-        Reached::InMemory => {
-            let script: Script = serde_json::from_value(played).unwrap();
-            let (links, dialed) = mpsc::unbounded_channel();
-            let handle = runtime.handle().clone();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the player blocks on its links, outside the runtime the Client runs on"
-            )]
-            let engine_thread = std::thread::spawn(move || {
-                let engine = EngineEnd::new(handle, dialed);
-                play_relinking(
-                    &script,
-                    BufReader::new(&engine),
-                    &engine,
-                    io::sink(),
-                    || engine.relink(),
-                )
-            });
-            let read = runtime.block_on(program(
-                Network::in_memory(Relinked(links)),
-                exposed(),
-                hello,
-            ));
-            assert_eq!(engine_thread.join().unwrap().unwrap(), Ending::Finished);
-            read
-        }
+        Reached::InMemory => play_value_in_memory(&played, hello, program),
     }
+}
+
+/// Plays an already-adjusted corpus `script` over the relinking in-memory
+/// network (`Endpoint::Exposed`), asserting the script finishes cleanly.
+pub(crate) fn play_corpus_in_memory<T>(
+    script: &str,
+    hello: HelloParams,
+    program: impl AsyncFnOnce(Network, Endpoint, HelloParams) -> T,
+) -> T {
+    let adjusted = played(script, &hello);
+    play_value_in_memory(&adjusted, hello, program)
+}
+
+fn play_value_in_memory<T>(
+    played: &Value,
+    hello: HelloParams,
+    program: impl AsyncFnOnce(Network, Endpoint, HelloParams) -> T,
+) -> T {
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let script: Script = serde_json::from_value(played.clone()).unwrap();
+    let (links, dialed) = mpsc::unbounded_channel();
+    let handle = runtime.handle().clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the player blocks on its links, outside the runtime the Client runs on"
+    )]
+    let engine_thread = std::thread::spawn(move || {
+        let engine = EngineEnd::new(handle, dialed);
+        play_relinking(
+            &script,
+            BufReader::new(&engine),
+            &engine,
+            io::sink(),
+            || engine.relink(),
+        )
+    });
+    let read = runtime.block_on(program(
+        Network::in_memory(Relinked(links)),
+        exposed(),
+        hello,
+    ));
+    assert_eq!(engine_thread.join().unwrap().unwrap(), Ending::Finished);
+    read
 }
 
 /// Starts the Scripted engine playing `script` as an Exposed Daemon, which

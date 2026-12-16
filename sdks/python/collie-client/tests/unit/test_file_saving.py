@@ -36,6 +36,7 @@ from goodfetch_collie_client._file_saving import (
     sync_folder,
     write_file_whole,
 )
+from goodfetch_collie_client._relink import Reconnect
 from goodfetch_collie_client.connection import (
     ATTACHED_ELSEWHERE,
     ClientConnection,
@@ -43,9 +44,11 @@ from goodfetch_collie_client.connection import (
 )
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
+    ConnectionLostError,
     EngineOutputInvalidError,
     FileWriteFailedError,
     PathNotWritableError,
+    RunNotFoundError,
 )
 from goodfetch_collie_client.generated.models import (
     Checkpoint as WireCheckpoint,
@@ -59,6 +62,8 @@ from goodfetch_collie_client.generated.models import (
 from goodfetch_collie_client.generated.models import (
     RunTrace as WireRunTrace,
 )
+from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
+from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.portal import PrivateLoop
 from goodfetch_collie_client.run_copies import (
     AsyncCheckpoint,
@@ -1159,3 +1164,302 @@ async def test_bounded_wire_messages_across_three_credited_daemon_saves_and_cont
             await engine.play({"id": call["id"], "result": {"product": "collie"}})
 
     await connection.close()
+
+
+async def test_remote_drop_interrupts_credited_save_without_auto_resend(
+    tmp_path: Path,
+) -> None:
+    """Mid-transfer remote drop raises connection_lost, never auto-resends."""
+    first = PlayedEngine()
+    second = PlayedEngine()
+    connection: ClientConnection | None = None
+
+    async def reopen() -> ByteStream:
+        return second
+
+    async def open_it() -> None:
+        nonlocal connection
+        connection = await ClientConnection.open(
+            first,
+            needs=Product.collie,
+            error_classes=ERROR_CLASSES,
+            reached=REMOTE_DAEMON,
+            reconnect=Reconnect(
+                operation_classes=OPERATION_CLASSES,
+                reopen=reopen,
+            ),
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(open_it)
+        hello1 = await first.next()
+        await first.play(
+            {
+                "id": hello1["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.1.0",
+                    "engine_instance": "0123456789abcdef",
+                },
+            }
+        )
+    assert connection is not None
+
+    cp_bytes = b"cp-bytes!!"
+    cp_digest = hashlib.sha256(cp_bytes).hexdigest()
+    checkpoint = AsyncCheckpoint(
+        connection,
+        WireCheckpoint(
+            run_id=RunId("run-4921"),
+            location="/engine/cp.sqlite",
+            size=len(cp_bytes),
+            digest=cp_digest,
+            run_epoch=1,
+            journal_position=2,
+            time=datetime(2026, 12, 16, tzinfo=UTC),
+        ),
+    )
+
+    target = tmp_path / "cp.sqlite"
+    target.write_bytes(b"prior-bytes")
+
+    # 1. Mid-transfer link drop: connection_lost, prior bytes intact, zero .partial.
+    drop_error: BaseException | None = None
+
+    async def first_save() -> None:
+        nonlocal drop_error
+        drop_error = await failure(checkpoint.save_as(target))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(first_save)
+        call1 = await first.next()
+        await first.next()
+        await first.play(chunk(call1["id"], 0, b"partial-"))
+        await first.next()
+        await first.aclose()
+
+    assert isinstance(drop_error, ConnectionLostError)
+    assert not isinstance(drop_error, FileWriteFailedError)
+    assert drop_error.code == "connection_lost"
+    assert target.read_bytes() == b"prior-bytes"
+    assert names_in(tmp_path) == ["cp.sqlite"]
+
+    # 2. Explicit re-request drives reconnect on `second` with zero auto-resend.
+    second_calls: list[dict[str, object]] = []
+    saved_digest: str | None = None
+
+    async def explicit_rerequest() -> None:
+        nonlocal saved_digest
+        saved = await checkpoint.save_as(target)
+        assert saved.written is False
+        saved_digest = saved.digest
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(explicit_rerequest)
+        hello2 = await second.next()
+        assert hello2["method"] == "hello"
+        await second.play(
+            {
+                "id": hello2["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.1.0",
+                    "engine_instance": "0123456789abcdef",
+                },
+            }
+        )
+        call2 = await second.next()
+        second_calls.append(call2)
+        assert call2["method"] == "checkpoint.save_as"
+        assert "path" not in cast("dict[str, object]", call2["params"])
+        await second.next()
+        await second.play(chunk(call2["id"], 0, cp_bytes))
+        await second.next()
+        await second.play(
+            {
+                "id": call2["id"],
+                "result": {
+                    "size": len(cp_bytes),
+                    "digest": cp_digest,
+                    "run_epoch": 1,
+                    "written": False,
+                },
+            }
+        )
+
+    assert saved_digest == cp_digest
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == cp_digest
+
+    # 3. Explicit request after source removal/revocation is refused.
+    revoked_error: BaseException | None = None
+
+    async def revoked_save() -> None:
+        nonlocal revoked_error
+        revoked_error = await failure(checkpoint.save_as(target))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(revoked_save)
+        call3 = await second.next()
+        second_calls.append(call3)
+        await second.next()
+        await second.play(
+            {
+                "id": call3["id"],
+                "error": {
+                    "code": -32001,
+                    "message": "No Run has ID `run-4921`.",
+                    "data": {
+                        "code": "run_not_found",
+                        "retryable": False,
+                        "run_id": "run-4921",
+                    },
+                },
+            }
+        )
+
+    assert isinstance(revoked_error, RunNotFoundError)
+    assert target.read_bytes() == cp_bytes
+    assert names_in(tmp_path) == ["cp.sqlite"]
+    assert len(second_calls) == 2
+    await connection.close()
+
+
+async def test_preserves_simulated_browser_download_failed_verbatim(
+    tmp_path: Path,
+) -> None:
+    """Simulated browser `download_failed` stays distinct from link/file failures."""
+    engine = PlayedEngine()
+    connection = await connected(engine, reached=LOCAL_DAEMON)
+    target = tmp_path / "report.pdf"
+    target.write_bytes(b"prior-pdf")
+    error: BaseException | None = None
+
+    async def save() -> None:
+        nonlocal error
+        error = await failure(
+            save_file(
+                connection,
+                "download.save_as",
+                {"download_id": "run-1.download-1"},
+                target,
+                call="save_as",
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(save)
+        call = await engine.next()
+        await engine.next()
+        await engine.play(chunk(call["id"], 0, b"partial"))
+        await engine.next()
+        await engine.play(
+            {
+                "id": call["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "The browser download failed before completion.",
+                    "data": {
+                        "code": "download_failed",
+                        "group": "unavailable",
+                        "retryable": False,
+                        "reason": "browser_aborted",
+                    },
+                },
+            }
+        )
+
+    assert isinstance(error, GoodfetchError)
+    assert not isinstance(error, ConnectionLostError)
+    assert not isinstance(error, FileWriteFailedError)
+    assert (error.code, error.retryable) == ("download_failed", False)
+    assert target.read_bytes() == b"prior-pdf"
+    assert names_in(tmp_path) == ["report.pdf"]
+    await connection.close()
+
+
+async def test_lost_ack_after_attached_replacement_keeps_outcome_unknown(
+    tmp_path: Path,
+) -> None:
+    """Lost ack after Attached write keeps outcome unknown, not replaced=True."""
+    engine = PlayedEngine()
+    connection = await connected(engine, reached=ATTACHED_ELSEWHERE)
+    target = tmp_path / "attached-cp.sqlite"
+    target.write_bytes(b"before-attached")
+    error: BaseException | None = None
+
+    async def save() -> None:
+        nonlocal error
+        error = await failure(
+            save_file(
+                connection,
+                "checkpoint.save_as",
+                {"run_id": "run-1", "location": "/engine/cp.sqlite"},
+                target,
+                call="save_as",
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(save)
+        call = await engine.next()
+        await engine.next()
+        assert cast("dict[str, object]", call["params"])["path"] == str(target)
+        target.write_bytes(b"installed-before-ack-lost")
+        await engine.aclose()
+
+    assert isinstance(error, GoodfetchError)
+    assert not isinstance(error, FileWriteFailedError)
+    assert not isinstance(error, PathNotWritableError)
+    assert "holds what it held before" not in str(error)
+    assert "nothing was written there" not in str(error)
+    assert target.read_bytes() == b"installed-before-ack-lost"
+
+
+async def test_capture_bytes_with_path_writer_returns_no_bytes_on_failure(
+    tmp_path: Path,
+) -> None:
+    """Capture-bytes+path writer raises typed error without returning bytes."""
+    png = b"\x89PNG\r\n\x1a\ncapture-payload"
+
+    async def capture_to_path(target_path: Path) -> None:
+        await write_file_whole(target_path, png, call="page.screenshot")
+
+    ok_path = tmp_path / "shot.png"
+    await capture_to_path(ok_path)
+    assert ok_path.read_bytes() == png
+
+    dir_target = tmp_path / "shot-dir"
+    dir_target.mkdir()
+    pre_err = await failure(capture_to_path(dir_target))
+    assert isinstance(pre_err, PathNotWritableError)
+    assert pre_err.details["reason"] == "is_a_directory"
+    assert pre_err.fix is not None
+    assert "page.screenshot" in pre_err.fix
+
+    if not RUNS_AS_ROOT and sys.platform != "win32":
+        write_only = tmp_path / "capture-write-only"
+        write_only.mkdir()
+        post_path = write_only / "shot.png"
+        post_path.write_bytes(b"prior-shot")
+        write_only.chmod(0o300)
+        try:
+            post_err = await failure(capture_to_path(post_path))
+            assert isinstance(post_err, FileWriteFailedError)
+            assert (post_err.code, post_err.retryable) == ("file_write_failed", False)
+            assert post_err.details == {
+                "reason": "permission_denied",
+                "os_code": "EACCES",
+                "path": str(post_path),
+                "side": "program",
+                "replaced": True,
+                "durability": "uncertain",
+            }
+            assert post_err.fix is not None
+            assert "page.screenshot" in post_err.fix
+            assert post_path.read_bytes() == png
+            write_only.chmod(0o700)
+            assert names_in(write_only) == ["shot.png"]
+        finally:
+            write_only.chmod(0o700)

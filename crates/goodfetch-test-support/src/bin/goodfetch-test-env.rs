@@ -391,6 +391,9 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
         None => None,
     };
     if arguments.browser {
+        // Lays out Chrome for Testing where available, or creates an empty
+        // Browser cache dir on Linux arm64/musl when distribution Chromium is
+        // installed (matching `goodfetch-engine/src/browser_cache/platform.rs`).
         browser_cache_in_home(&env)?;
         if let Some(started) = &proving_ground {
             env.user_configuration(&started.reaching_configuration());

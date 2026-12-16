@@ -6541,7 +6541,7 @@ impl Registry {
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
             identity.clone(),
-            self.setup.governor.storage(),
+            self.setup.governor.clone(),
             args.state.clone(),
             self.setup.masks.clone(),
         );
@@ -8604,7 +8604,7 @@ impl Taking {
                     "the filesystem of `{}` is at the critical storage level",
                     path.display()
                 ),
-                folder: self.folder.clone(),
+                folder: crate::durable::parent_folder(path).to_path_buf(),
                 reason: "storage_full",
                 os_code: None,
             });

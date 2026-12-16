@@ -76,7 +76,24 @@ mv "$partial" "$archive"
 unpacked=$(mktemp -d "$folder/unpack.XXXXXX")
 trap 'rm -rf "$unpacked"' EXIT
 case "$asset" in
-  *.zip) unzip -q "$archive" -d "$unpacked" ;;
+  *.zip)
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$archive" -d "$unpacked"
+    elif command -v 7z >/dev/null 2>&1; then
+      # The Windows runner image's 7-Zip, where Git Bash has no unzip (matches ci/host/gitleaks.sh).
+      7z x -y -o"$unpacked" "$archive" >/dev/null
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      # Local Windows Git Bash fallback when neither unzip nor 7z is on PATH.
+      archive_win=$(cygpath -w "$archive" 2>/dev/null || printf '%s' "$archive")
+      unpacked_win=$(cygpath -w "$unpacked" 2>/dev/null || printf '%s' "$unpacked")
+      GF_ARCHIVE="$archive_win" GF_UNPACKED="$unpacked_win" \
+        powershell.exe -NoProfile -NonInteractive -Command \
+        'Expand-Archive -LiteralPath ([Environment]::GetEnvironmentVariable("GF_ARCHIVE")) -DestinationPath ([Environment]::GetEnvironmentVariable("GF_UNPACKED")) -Force'
+    else
+      echo "error: no unzip, 7z, or powershell.exe found to unpack $archive" >&2
+      exit 1
+    fi
+    ;;
   *) tar -xzf "$archive" -C "$unpacked" ;;
 esac
 found=$(find "$unpacked" -type f -name "$executable" | head -1)

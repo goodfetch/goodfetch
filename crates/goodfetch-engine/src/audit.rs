@@ -615,15 +615,19 @@ impl AuditLog {
             crate::settings_editor::recover_pending(settings, self, &recovery_owner).await;
         }
         loop {
-            if let Some((retention, layer)) = self.store.retention().await
-                && let Err(error) = self.prune(retention, Some(layer), clock.timestamp()).await
-            {
-                tracing::warn!(%error, "the Audit log could not be pruned; it tries again in a day");
-            }
             let every = match &self.store.retained_under {
                 Some(settings) => settings.waits().await.audit_prune_every,
                 None => crate::waits::Waits::catalog_defaults().audit_prune_every,
             };
+            if let Some((retention, layer)) = self.store.retention().await
+                && let Err(error) = self.prune(retention, Some(layer), clock.timestamp()).await
+            {
+                tracing::warn!(
+                    %error,
+                    next_pass_ms = every.as_millis(),
+                    "the Audit log could not be pruned; it will retry at the next eligible pass"
+                );
+            }
             clock.sleep(every).await;
         }
     }

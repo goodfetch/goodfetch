@@ -551,6 +551,331 @@ fn short_audit_retention_scales_pruning_cadence_down() {
     );
 }
 
+/// Seven-day `audit.retention` prunes at startup and at least daily under both
+/// 30-day and 60-day `browser_cache.max_unused_age` values: cache age never
+/// stretches the Audit retention schedule beyond 24 h (#4945).
+/// Covers: `story:4-72`, `setting:audit.retention`, `setting:browser_cache.max_unused_age`
+#[rstest::rstest]
+#[case::thirty_day_cache(Duration::from_hours(30 * 24))]
+#[case::sixty_day_cache(Duration::from_hours(60 * 24))]
+fn seven_day_retention_prunes_daily_independently_of_browser_cache_age(
+    #[case] cache_max_unused_age: Duration,
+) {
+    let env = TestEnv::in_memory();
+    let seven_days = Duration::from_hours(7 * 24);
+    let files = retaining(&env, None);
+    configure(
+        &files,
+        &format!(
+            "version = \"0.1\"\n\n[settings.audit]\nretention = {}\n\n[settings.browser_cache]\nmax_unused_age = {}\n",
+            seven_days.as_millis(),
+            cache_max_unused_age.as_millis()
+        ),
+    );
+
+    let (at_start, after_one_day) = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(now().into());
+        let log = log(&env);
+        // Entry 1: already 8 days old -> pruned at startup.
+        log.record(
+            &origin(),
+            &SECRET_REFERENCE_USED,
+            json!({ "reference": "env:EIGHT_DAYS_OLD" }),
+            now() - SignedDuration::from_hours(8 * 24),
+        )
+        .await
+        .unwrap();
+        // Entry 2: 6.5 days old at startup -> expires 12 hours later, so a
+        // daily (24 h) pass prunes it within 25 h; a 48 h pass would miss it.
+        log.record(
+            &origin(),
+            &SECRET_REFERENCE_USED,
+            json!({ "reference": "env:SIX_AND_HALF_DAYS_OLD" }),
+            now() - SignedDuration::from_hours(6 * 24 + 12),
+        )
+        .await
+        .unwrap();
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let log = log.retained_under(settings);
+
+        log.start_pruning(clock, &owner);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let at_start = entries(&log);
+
+        // Advance 25 hours: a daily pass must have fired and pruned entry 2.
+        tokio::time::sleep(Duration::from_hours(25)).await;
+        let after_one_day = entries(&log);
+        owner.stop().await;
+        (at_start, after_one_day)
+    });
+
+    assert_eq!(
+        at_start,
+        listed(&[
+            (1, "audit_log_anchor"),
+            (2, "secret_reference_used"),
+            (3, "audit_log_pruned"),
+        ])
+    );
+    assert_eq!(
+        after_one_day,
+        listed(&[
+            (2, "audit_log_anchor"),
+            (3, "audit_log_pruned"),
+            (4, "audit_log_pruned"),
+        ]),
+        "expected 7-day retention to prune within 25 h even with cache age {cache_max_unused_age:?}"
+    );
+}
+
+/// When a prune pass fails (for example, read-only Audit storage), the
+/// scheduler warns without crashing and retries at the next eligible pass,
+/// pruning cleanly once storage becomes writable again (#4945).
+/// Covers: `story:4-72`, `setting:audit.retention`
+#[test]
+fn prune_failure_warns_and_retries_at_the_next_eligible_pass() {
+    let env = TestEnv::new();
+    let files = retaining(&env, Some(DAY));
+
+    let (after_failed_startup, after_retry, verified) =
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let clock = Clock::paused(now().into());
+            let log = aged(&env, 2, 1).await.retained_under(Settings::new(
+                files,
+                Product::Collie,
+                owner.child(),
+            ));
+            let db_path = log.path().to_path_buf();
+
+            // Make the Audit SQLite store read-only so the startup prune fails
+            // before committing, logs a warning, and schedules the next pass.
+            let mut ro = std::fs::metadata(&db_path).unwrap().permissions();
+            ro.set_readonly(true);
+            std::fs::set_permissions(&db_path, ro).unwrap();
+
+            log.start_pruning(clock, &owner);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Read directly while the store is still read-only: startup prune
+            // must have failed and left all original entries unpruned.
+            let ro_conn = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let after_failed_startup: Vec<String> = ro_conn
+                .prepare("SELECT json_extract(entry, '$.kind') FROM entries ORDER BY sequence")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            drop(ro_conn);
+
+            // Restore write permissions and advance to the next daily eligible pass.
+            let mut rw = std::fs::metadata(&db_path).unwrap().permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "test restores owner write permission on its isolated temp Audit SQLite file"
+            )]
+            rw.set_readonly(false);
+            std::fs::set_permissions(&db_path, rw).unwrap();
+
+            tokio::time::sleep(DAY + Duration::from_secs(1)).await;
+            let after_retry = kinds(&log);
+            let verified = log.verify().unwrap();
+            owner.stop().await;
+            (after_failed_startup, after_retry, verified)
+        });
+
+    assert!(
+        !after_failed_startup.iter().any(|k| k == "audit_log_pruned"),
+        "expected startup prune under read-only storage to fail without pruning: {after_failed_startup:?}"
+    );
+    assert!(
+        after_retry.iter().any(|kind| kind == "audit_log_pruned"),
+        "expected next eligible pass to prune after recovery: {after_retry:?}"
+    );
+    assert!(
+        verified.intact,
+        "expected intact chain after retry: {verified:?}"
+    );
+}
+
+/// Pruning a mixed chained and unchained history (as after a failed resume of
+/// an unchained Run) preserves the prior chained hash in the anchor, exports
+/// per-entry hashes that verify through the final exported line, and shows why
+/// export verification without the head file cannot detect a missing suffix
+/// (#4945).
+/// Covers: `story:4-72`, `story:4-74`, `setting:audit.retention`
+#[tokio::test]
+async fn mixed_chained_and_unchained_history_after_failed_resume_prunes_and_verifies_through_final_line()
+ {
+    use goodfetch_protocol::run::RunId;
+
+    let env = TestEnv::in_memory();
+    let log = log(&env);
+    let failed_run = RunId::parse("failed-resume").unwrap();
+    let unchained_origin = crate::audit::Origin {
+        run_id: Some(failed_run.clone()),
+        ..origin()
+    };
+
+    // Sequence 1: old chained entry before the unchained run.
+    log.record(
+        &origin(),
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:CHAINED_BEFORE" }),
+        long_ago(),
+    )
+    .await
+    .unwrap();
+    // Sequences 2..=3: old unchained entries from a run that failed resume.
+    log.unchain(failed_run.clone());
+    log.record(
+        &unchained_origin,
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:UNCHAINED_1" }),
+        long_ago(),
+    )
+    .await
+    .unwrap();
+    log.record(
+        &unchained_origin,
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:UNCHAINED_2" }),
+        long_ago(),
+    )
+    .await
+    .unwrap();
+    // Resume fails -> rechain and record newer chained entries 4..=5.
+    log.rechain(&failed_run);
+    log.record(
+        &origin(),
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:CHAINED_AFTER_1" }),
+        now(),
+    )
+    .await
+    .unwrap();
+    log.record(
+        &origin(),
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:CHAINED_AFTER_2" }),
+        now(),
+    )
+    .await
+    .unwrap();
+
+    let before = log.export().unwrap();
+    let chained_before_hash = hash_of(&before, 1);
+
+    let pruned = log
+        .prune(DAY, Some(SettingsLayer::UserConfiguration), now())
+        .await
+        .unwrap()
+        .expect("old mixed prefix pruned");
+    assert_eq!(pruned.details["through_sequence"], json!(3));
+    assert_eq!(
+        pruned.details["last_pruned_hash"],
+        json!(chained_before_hash)
+    );
+
+    let after = log.export().unwrap();
+    assert_eq!(after[0].entry.kind, "audit_log_anchor");
+    assert_eq!(after[0].entry.sequence, 3);
+    assert_eq!(after[0].hash, chained_before_hash);
+
+    let lines = jsonl(&after);
+    assert_eq!(log.verify().unwrap(), intact(4));
+    assert_eq!(verify_exported(&joined(&lines)), intact(4));
+
+    // Drop the trailing entry from the JSONL export (a missing suffix after an
+    // intact prefix): append one more entry after prune so the anchor/pruned
+    // pair stays inside the prefix, then drop the final trailing line.
+    log.record(
+        &origin(),
+        &SECRET_REFERENCE_USED,
+        json!({ "reference": "env:TRAILING_SUFFIX" }),
+        now(),
+    )
+    .await
+    .unwrap();
+    let with_suffix = jsonl(&log.export().unwrap());
+    assert_eq!(verify_exported(&joined(&with_suffix)), intact(5));
+    let missing_suffix = &with_suffix[..with_suffix.len() - 1];
+    // Without the head file, verifying the exported prefix alone still reports
+    // intact through its final exported line (4 entries) — it cannot detect
+    // that entry 5 was truncated from the tail.
+    assert_eq!(verify_exported(&joined(missing_suffix)), intact(4));
+
+    // In contrast, live verification against the head file catches the missing tail.
+    tamper(&log)
+        .execute("DELETE FROM entries WHERE sequence = 7", [])
+        .unwrap();
+    assert_eq!(log.verify().unwrap(), broken(4, 7));
+}
+
+/// A weakened-control batch commits atomically in a single SQLite transaction,
+/// records newly weakened controls once without leaking secrets, and an OTLP
+/// sink outage does not invalidate confirmed local Audit evidence (#4945).
+/// Covers: `story:4-74`, `setting:audit.otlp`
+#[tokio::test]
+async fn weakened_control_batch_is_atomic_single_transaction_and_survives_otlp_outage() {
+    use std::sync::Arc;
+
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_protocol::audit::{FEATURE_SWITCHED_OFF, SECURITY_SWITCH_TURNED_OFF};
+
+    use crate::audit::{AuditEvents, NewEntry};
+    use crate::sync::{AtomicUsize, Ordering};
+
+    let env = TestEnv::in_memory();
+    let work = CountedWork::default();
+    let dropped_otlp = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&dropped_otlp);
+    let log = log(&env)
+        .counting_on(work.clone())
+        .sending_to(Some(AuditEvents::new(move |_entry, _line| {
+            // Simulate an OTLP collector outage that drops every forwarded event.
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+
+    let recorded = log
+        .record_together(
+            vec![
+                NewEntry {
+                    origin: origin(),
+                    kind: &SECURITY_SWITCH_TURNED_OFF,
+                    details: json!({ "setting": "security.audit_chain", "value": false }),
+                    always_chained: true,
+                },
+                NewEntry {
+                    origin: origin(),
+                    kind: &FEATURE_SWITCHED_OFF,
+                    details: json!({ "setting": "storage.low_free", "value": 0, "default": 5_368_709_120_u64 }),
+                    always_chained: false,
+                },
+            ],
+            now(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(work.read(Row::AuditTransactions), 1);
+    assert_eq!(dropped_otlp.load(Ordering::Relaxed), 2);
+    assert_eq!(log.verify().unwrap(), intact(2));
+    assert_eq!(
+        kinds(&log),
+        vec![
+            "security_switch_turned_off".to_owned(),
+            "feature_switched_off".to_owned(),
+        ]
+    );
+}
+
 /// The kinds of `log`'s entries, in order.
 fn kinds(log: &AuditLog) -> Vec<String> {
     log.export()

@@ -137,13 +137,45 @@ fn shortened_settings_scale_derived_waits() {
         Duration::from_secs(1)
     );
     assert_eq!(
-        audit_prune_every(Some(Duration::from_hours(48)), None),
+        audit_prune_every(Some(Duration::from_hours(48))),
         Duration::from_hours(24)
     );
+    assert_eq!(
+        audit_prune_every(Some(Duration::from_hours(6))),
+        Duration::from_hours(6)
+    );
+    assert_eq!(audit_prune_every(None), Duration::from_hours(24));
     assert_eq!(waits.politeness_recovery, Duration::from_millis(100));
     assert_eq!(waits.politeness_reclaim_check, Duration::from_millis(300));
     assert_eq!(waits.peer_feed_retry, Duration::from_millis(25));
     assert_eq!(waits.plugin_ping_interval, Duration::from_millis(150));
+}
+
+#[test]
+fn audit_prune_every_is_independent_of_browser_cache_max_unused_age() {
+    let base = WaitInputs::catalog_defaults();
+    let seven_days = Some(Duration::from_hours(7 * 24));
+    let with_30d_cache = Waits::from_inputs(WaitInputs {
+        audit_retention: seven_days,
+        max_unused_age: Some(Duration::from_hours(30 * 24)),
+        ..base
+    });
+    let with_60d_cache = Waits::from_inputs(WaitInputs {
+        audit_retention: seven_days,
+        max_unused_age: Some(Duration::from_hours(60 * 24)),
+        ..base
+    });
+    let with_short_retention = Waits::from_inputs(WaitInputs {
+        audit_retention: Some(Duration::from_hours(6)),
+        max_unused_age: Some(Duration::from_hours(60 * 24)),
+        ..base
+    });
+    assert_eq!(with_30d_cache.audit_prune_every, Duration::from_hours(24));
+    assert_eq!(with_60d_cache.audit_prune_every, Duration::from_hours(24));
+    assert_eq!(
+        with_short_retention.audit_prune_every,
+        Duration::from_hours(6)
+    );
 }
 
 #[test]

@@ -148,8 +148,8 @@ pub struct Waits {
     /// Live-view capture start/stop timeout: `timeout.launch / 3`
     /// (default 10 s).
     pub live_view_start_within: Duration,
-    /// Audit log periodic pruning cadence: `min(audit.retention, daily)` where
-    /// `daily = browser_cache.max_unused_age / 30` (default 24 h).
+    /// Audit log periodic pruning cadence: `min(audit.retention, 24 h)`,
+    /// independent of `browser_cache.max_unused_age` (default 24 h).
     pub audit_prune_every: Duration,
     /// Task owner warning delay while draining on stop: `timeout.close / 3`
     /// (default 10 s).
@@ -280,7 +280,7 @@ impl Waits {
             http_shutdown_grace: http_shutdown_grace(inputs.timeout_close),
             connection_linger: connection_linger(inputs.timeout_close),
             live_view_start_within: live_view_start_within(inputs.timeout_launch),
-            audit_prune_every: audit_prune_every(inputs.audit_retention, inputs.max_unused_age),
+            audit_prune_every: audit_prune_every(inputs.audit_retention),
             task_stop_told_after: task_stop_told_after(inputs.timeout_close),
             cpu_pool_keep_alive: cpu_pool_keep_alive(inputs.timeout_close),
             run_poll: run_poll(inputs.governor_sample_interval),
@@ -445,20 +445,14 @@ pub fn browser_cache_clean_up_cadence(max_unused_age: Duration) -> Duration {
     divide(max_unused_age, 30)
 }
 
-/// Audit log periodic pruning cadence derived from `audit.retention` and
-/// `browser_cache.max_unused_age` (default 24 h; scales down when
-/// `audit.retention` is shorter than one day).
+/// Audit log periodic pruning cadence derived from `audit.retention`
+/// independently of `browser_cache.max_unused_age` (default 24 h; caps at
+/// 24 h regardless of browser cache age and scales down when
+/// `audit.retention` is shorter than one day) (#4945).
 #[must_use]
-pub fn audit_prune_every(
-    audit_retention: Option<Duration>,
-    max_unused_age: Option<Duration>,
-) -> Duration {
-    let daily = browser_cache_clean_up_cadence(
-        max_unused_age.unwrap_or_else(browser_cache_default_max_unused_age),
-    );
-    audit_retention.map_or(daily, |retention| {
-        retention.min(daily).max(Duration::from_millis(1))
-    })
+pub fn audit_prune_every(audit_retention: Option<Duration>) -> Duration {
+    let daily = Duration::from_hours(24);
+    audit_retention.map_or(daily, |retention| at_least_one_ms(retention.min(daily)))
 }
 
 /// Task owner drain warning delay derived from `timeout.close` (default 10 s).

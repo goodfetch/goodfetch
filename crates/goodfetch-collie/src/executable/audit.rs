@@ -111,7 +111,7 @@ pub(super) fn run(
                 json,
                 human,
             ) {
-                Ok(verified) => print(&verified, json, human),
+                Ok(verified) => print(&verified, json, human, false),
                 Err(exit) => exit,
             }
         }
@@ -158,7 +158,7 @@ fn verify_file(file: &Path, json: bool, human: &Human) -> ExitCode {
     )]
     let read = std::fs::read(file);
     match read {
-        Ok(jsonl) => print(&json!(verify_exported(&jsonl)), json, human),
+        Ok(jsonl) => print(&json!(verify_exported(&jsonl)), json, human, true),
         Err(error) => {
             let unread = CallError::protocol(
                 ProtocolFailure::InvalidParams,
@@ -175,7 +175,7 @@ fn verify_file(file: &Path, json: bool, human: &Human) -> ExitCode {
 /// log or export that does not verify, as `sha256sum -c` exits non-zero on
 /// a mismatch, so a gate that reads only the exit code catches it (ADR
 /// 0069).
-fn print(verified: &Value, json: bool, human: &Human) -> ExitCode {
+fn print(verified: &Value, json: bool, human: &Human, export_file: bool) -> ExitCode {
     let read = serde_json::from_value::<AuditVerified>(verified.clone());
     if json {
         output::json(verified);
@@ -184,6 +184,12 @@ fn print(verified: &Value, json: bool, human: &Human) -> ExitCode {
         human.field("entries", &verified.entries.to_string());
         if let Some(sequence) = verified.first_broken {
             human.field("first_broken", &sequence.to_string());
+        }
+        if export_file {
+            human.field(
+                "boundary",
+                "verified through final exported line only; without the log's head file, a missing suffix cannot be detected",
+            );
         }
     }
     match read {

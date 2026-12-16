@@ -10,6 +10,7 @@ import type { Dataset, DatasetRecord } from "./crawl.ts";
 import {
   crawlRunHost,
   exportCrawlDataset,
+  exportCrawlStatic,
   readCrawlFailedRequests,
   readCrawlOutcomes,
   readCrawlRecords,
@@ -20,7 +21,7 @@ import {
   type RecordsOptions,
   type RejectedRecordsOptions,
 } from "./crawl-run.ts";
-import type { Export, ExportOptions } from "./export.ts";
+import type { Export, ExportOptions, StaticExport, StaticExportOptions } from "./export.ts";
 import type {
   CrawlRequestOutcome,
   CrawlRunProgress,
@@ -151,6 +152,23 @@ export class CrawlRunView extends RunView {
         ensureRunViewOpen(this, operation);
       },
       dataset,
+      options,
+    );
+  }
+
+  /**
+   * Export a crawl Run's captures to a sanitized offline static HTML folder
+   * with hashes and missing report (`run.export_static`).
+   *
+   * @experimental
+   */
+  exportStatic(options: StaticExportOptions = {}): Promise<StaticExport> {
+    return exportCrawlStatic(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunViewOpen(this, operation);
+      },
       options,
     );
   }

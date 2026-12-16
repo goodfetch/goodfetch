@@ -9,6 +9,7 @@ TypeScript's `crawl-run-view.ts` and Rust's `crawl/view.rs` are its twins.
 from __future__ import annotations
 
 import functools
+import os
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from goodfetch_collie_client._followed import PagedReading
@@ -28,7 +29,12 @@ from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label, read_record
 from goodfetch_foxhound.crawl_run import RECORD
-from goodfetch_foxhound.export import AsyncExport, Export
+from goodfetch_foxhound.export import (
+    AsyncExport,
+    AsyncStaticExport,
+    Export,
+    StaticExport,
+)
 from goodfetch_foxhound.generated.models import (
     CrawlRequestOutcome,
     CrawlRequestOutcomes,
@@ -43,12 +49,16 @@ from goodfetch_foxhound.generated.models import (
     RejectedRecord,
     RejectedRecords,
     RunExportParams,
+    RunExportStaticParams,
     RunFailedRequestsParams,
     RunOutcomesParams,
     RunRejectedRecordsParams,
 )
 from goodfetch_foxhound.generated.models import (
     Export as WireExport,
+)
+from goodfetch_foxhound.generated.models import (
+    StaticExport as WireStaticExport,
 )
 from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -266,6 +276,34 @@ class AsyncCrawlRunView(AsyncRunView):
         answer = await self._connection.call("run.export", params)
         descriptor = result_of(WireExport, answer)
         return AsyncExport(self._connection, descriptor, self._read)
+
+    async def export_static(
+        self,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        include_assets: bool | None = None,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> AsyncStaticExport:
+        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.export_static", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._ensure_open("run.export_static")
+        fields: dict[str, object] = {"run_id": RunId(self._id)}
+        if path is not None:
+            fields["path"] = os.fspath(path)
+        if include_assets is not None:
+            fields["include_assets"] = include_assets
+        if max_pages is not None:
+            fields["max_pages"] = max_pages
+        if max_bytes is not None:
+            fields["max_bytes"] = max_bytes
+        params = RunExportStaticParams.model_validate(fields)
+        answer = await self._connection.call("run.export_static", params)
+        descriptor = result_of(WireStaticExport, answer)
+        return AsyncStaticExport(self._connection, descriptor)
 
     def outcomes(
         self,
@@ -496,6 +534,31 @@ class CrawlRunView(RunView):
         except LoopStopped:
             raise closed_error("run.export") from None
         return Export(self._loop, exported)
+
+    def export_static(
+        self,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        include_assets: bool | None = None,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> StaticExport:
+        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        exporting = functools.partial(
+            self._crawl_view.export_static,
+            path=path,
+            include_assets=include_assets,
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+        )
+        try:
+            exported = self._loop.call(exporting)
+        except LoopStopped:
+            raise closed_error("run.export_static") from None
+        return StaticExport(self._loop, exported)
 
     def outcomes(
         self,

@@ -117,7 +117,12 @@ from goodfetch_foxhound.crawl import (
     retry_requested_error,
     snapshot_hook_record,
 )
-from goodfetch_foxhound.export import AsyncExport, Export
+from goodfetch_foxhound.export import (
+    AsyncExport,
+    AsyncStaticExport,
+    Export,
+    StaticExport,
+)
 from goodfetch_foxhound.generated.errors import (
     AttemptEndedError,
     CrawlNotImportableError,
@@ -155,6 +160,7 @@ from goodfetch_foxhound.generated.models import (
     RunAddSeedParams,
     RunAddSeedsParams,
     RunExportParams,
+    RunExportStaticParams,
     RunFailedRequestsParams,
     RunOutcomesParams,
     RunRejectedRecordsParams,
@@ -164,6 +170,9 @@ from goodfetch_foxhound.generated.models import (
 )
 from goodfetch_foxhound.generated.models import (
     Export as WireExport,
+)
+from goodfetch_foxhound.generated.models import (
+    StaticExport as WireStaticExport,
 )
 from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -599,6 +608,33 @@ class AsyncCrawlRun(AsyncRun):
         answer = await self._host.call("run.export", params)
         descriptor = result_of(WireExport, answer)
         return AsyncExport(self._client, descriptor, self._read)
+
+    async def export_static(
+        self,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        include_assets: bool | None = None,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> AsyncStaticExport:
+        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.export_static", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        fields: dict[str, object] = {"run_id": self._host.id}
+        if path is not None:
+            fields["path"] = os.fspath(path)
+        if include_assets is not None:
+            fields["include_assets"] = include_assets
+        if max_pages is not None:
+            fields["max_pages"] = max_pages
+        if max_bytes is not None:
+            fields["max_bytes"] = max_bytes
+        params = RunExportStaticParams.model_validate(fields)
+        answer = await self._host.call("run.export_static", params)
+        descriptor = result_of(WireStaticExport, answer)
+        return AsyncStaticExport(self._client, descriptor)
 
     def outcomes(
         self,
@@ -1672,6 +1708,32 @@ class CrawlRun(Run):
         except LoopStopped:
             raise closed_error("run.export") from None
         return Export(self._loop, async_export)
+
+    def export_static(
+        self,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        include_assets: bool | None = None,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> StaticExport:
+        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        run = self._crawl_run
+        try:
+            async_export = self._loop.call(
+                lambda: run.export_static(
+                    path=path,
+                    include_assets=include_assets,
+                    max_pages=max_pages,
+                    max_bytes=max_bytes,
+                )
+            )
+        except LoopStopped:
+            raise closed_error("run.export_static") from None
+        return StaticExport(self._loop, async_export)
 
     def outcomes(
         self,

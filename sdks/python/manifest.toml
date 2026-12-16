@@ -907,6 +907,14 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "AsyncCrawlRun"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRun"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -943,6 +951,14 @@ member = "stream"
 entry = "export.stream"
 words = ["stream"]
 form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncStaticExport"
+member = "save_as"
+entry = "static_export.save_as"
+words = ["save", "as"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_foxhound"
@@ -1011,6 +1027,14 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "CrawlRun"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRun"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -1047,6 +1071,14 @@ member = "stream"
 entry = "export.stream"
 words = ["stream"]
 form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "StaticExport"
+member = "save_as"
+entry = "static_export.save_as"
+words = ["save", "as"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_foxhound"
@@ -1594,6 +1626,14 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "AsyncCrawlRunView"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -1645,6 +1685,14 @@ receiver = "CrawlRunView"
 member = "export"
 entry = "run.export"
 words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
 form = "round_trip"
 
 [[member]]

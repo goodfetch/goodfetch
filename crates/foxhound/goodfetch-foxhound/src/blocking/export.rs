@@ -11,6 +11,10 @@ use goodfetch_collie_client::blocking::{self, EventIter, SaveFile};
 use goodfetch_protocol::foxhound::export::{
     EXPORT_SAVE_AS, ExportCompression, ExportFormat, ExportId, ExportSaveAsParams, ExportSaved,
 };
+use goodfetch_protocol::foxhound::static_export::{
+    STATIC_EXPORT_SAVE_AS, StaticExportSaveAsParams, StaticExportSaved, StaticExportedFile,
+    StaticMissingResource,
+};
 
 use crate::settings::Settings;
 
@@ -179,5 +183,149 @@ impl ExportDataset {
         let connection = self.connection;
         let inner = connection.wait(self.export.into_future())?;
         Ok(Export::new(inner, connection))
+    }
+}
+
+/// A completed browsable static HTML folder Export of a crawl Run's retained
+/// captures, as [`crate::StaticExport`], whose calls block the calling thread.
+#[derive(Clone, Debug)]
+pub struct StaticExport {
+    inner: crate::StaticExport,
+    connection: blocking::ClientConnection,
+}
+
+impl StaticExport {
+    /// Wraps an async [`crate::StaticExport`] with its blocking connection.
+    pub(super) fn new(inner: crate::StaticExport, connection: blocking::ClientConnection) -> Self {
+        Self { inner, connection }
+    }
+
+    /// Its Export ID.
+    pub fn id(&self) -> &ExportId {
+        self.inner.id()
+    }
+
+    /// The run epoch of the Run's state it was written from (ADR 0003).
+    pub fn run_epoch(&self) -> u64 {
+        self.inner.run_epoch()
+    }
+
+    /// Highest committed WARC sequence included in the bounded snapshot.
+    pub fn snapshot_sequence(&self) -> u64 {
+        self.inner.snapshot_sequence()
+    }
+
+    /// Number of committed capture files read for the snapshot.
+    pub fn captured_files(&self) -> u64 {
+        self.inner.captured_files()
+    }
+
+    /// Relative path to the entry HTML document inside the folder.
+    pub fn entry_point(&self) -> &str {
+        self.inner.entry_point()
+    }
+
+    /// Lowercase hex SHA-256 of `manifest.json`.
+    pub fn manifest_sha256(&self) -> &str {
+        self.inner.manifest_sha256()
+    }
+
+    /// Total bytes across all files in the static folder.
+    pub fn total_bytes(&self) -> u64 {
+        self.inner.total_bytes()
+    }
+
+    /// Exported pages and assets with distinct source and rewritten hashes.
+    pub fn files(&self) -> &[StaticExportedFile] {
+        self.inner.files()
+    }
+
+    /// Missing or stripped dependencies reported without fetching.
+    pub fn missing(&self) -> &[StaticMissingResource] {
+        self.inner.missing()
+    }
+
+    /// Whether an Attached engine switched `path` directly during
+    /// `run.export_static`.
+    pub fn written(&self) -> bool {
+        self.inner.written()
+    }
+
+    /// Publishes a staged static HTML Export folder whole or not at all, as
+    /// [`crate::StaticExport::save_as`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, as [`crate::StaticExport::save_as`].
+    pub fn save_as(&self, path: impl AsRef<Path>) -> SaveFile<StaticExportSaved> {
+        self.connection.save_folder(
+            STATIC_EXPORT_SAVE_AS.name,
+            &StaticExportSaveAsParams {
+                export_id: self.inner.id().clone(),
+                path: None,
+            },
+            path.as_ref(),
+            "save_as",
+        )
+    }
+}
+
+/// The call that builds a browsable static HTML folder Export of a crawl
+/// Run's retained captures, as [`crate::ExportStatic`], which
+/// [`ExportStatic::send`] sends.
+#[derive(Debug)]
+#[must_use = "a static export sends nothing until `send()` is called"]
+pub struct ExportStatic {
+    export: crate::ExportStatic,
+    connection: blocking::ClientConnection,
+}
+
+impl ExportStatic {
+    /// Wraps an async [`crate::ExportStatic`] with its blocking connection.
+    pub(super) fn new(export: crate::ExportStatic, connection: blocking::ClientConnection) -> Self {
+        Self { export, connection }
+    }
+
+    /// Sets a direct destination folder path for an Attached engine.
+    pub fn path(mut self, path: impl AsRef<Path>) -> Self {
+        self.export = self.export.path(path);
+        self
+    }
+
+    /// Controls whether captured non-HTML assets are included (default `true`).
+    pub fn include_assets(mut self, include_assets: bool) -> Self {
+        self.export = self.export.include_assets(include_assets);
+        self
+    }
+
+    /// Caps the number of HTML pages included in the static folder.
+    pub fn max_pages(mut self, max_pages: u64) -> Self {
+        self.export = self.export.max_pages(max_pages);
+        self
+    }
+
+    /// Caps the total captured bytes included in the static folder.
+    pub fn max_bytes(mut self, max_bytes: u64) -> Self {
+        self.export = self.export.max_bytes(max_bytes);
+        self
+    }
+
+    /// Bounds the wait for `run.export_static` to answer.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.export = self.export.timeout(timeout);
+        self
+    }
+
+    /// Sends `run.export_static` and blocks until the static Export is whole.
+    ///
+    /// # Errors
+    ///
+    /// As awaiting [`crate::ExportStatic`].
+    pub fn send(self) -> Result<StaticExport, Error> {
+        let connection = self.connection;
+        let inner = connection.wait(self.export.into_future())?;
+        Ok(StaticExport::new(inner, connection))
     }
 }

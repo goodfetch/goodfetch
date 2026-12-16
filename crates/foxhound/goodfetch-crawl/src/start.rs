@@ -1496,33 +1496,13 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         let run_id = prep
             .run_id
             .expect("invariant: checkpoint requires run_id, checked above");
-        if let Some(stored_recording) = args
-            .context
-            .runs()
-            .recorded_recording(&run_id, Some(&checkpoint))
-            .await
-            && stored_recording
-                .get("mode")
-                .and_then(serde_json::Value::as_str)
-                == Some("strict_replay")
-        {
-            let expected = setup.recording.strict_input.as_ref().map(|strict| {
-                serde_json::to_value(strict).expect("invariant: strict recording input encodes")
-            });
-            if expected.as_ref() != Some(&stored_recording) {
-                return Err(CallError::new(
-                    &goodfetch_protocol::run::RUN_CONFLICT,
-                    format!(
-                        "The Run ID `{run_id}` names a `strict_replay` Run whose recording archive or effective restrictions changed."
-                    ),
-                    &goodfetch_protocol::run::RunConflictDetails {
-                        run_id,
-                        differences: vec![StartInput::Recording],
-                        reason: None,
-                    },
-                ));
-            }
-        }
+        verify_strict_replay_checkpoint(
+            &args.context,
+            &run_id,
+            &checkpoint,
+            setup.recording.strict_input.as_ref(),
+        )
+        .await?;
         let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), setup.detached);
         return resume_from_checkpoint(
             target,
@@ -1569,6 +1549,45 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         batch_start: args.batch_start,
     })
     .await
+}
+
+async fn verify_strict_replay_checkpoint(
+    context: &CallContext,
+    run_id: &RunId,
+    checkpoint: &Path,
+    strict_input: Option<&goodfetch_engine::response_recording::StrictRecordingInput>,
+) -> Result<(), CallError> {
+    let Some(stored_recording) = context
+        .runs()
+        .recorded_recording(run_id, Some(checkpoint))
+        .await
+    else {
+        return Ok(());
+    };
+    if stored_recording
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        != Some("strict_replay")
+    {
+        return Ok(());
+    }
+    let expected = strict_input.map(|strict| {
+        serde_json::to_value(strict).expect("invariant: strict recording input encodes")
+    });
+    if expected.as_ref() != Some(&stored_recording) {
+        return Err(CallError::new(
+            &goodfetch_protocol::run::RUN_CONFLICT,
+            format!(
+                "The Run ID `{run_id}` names a `strict_replay` Run whose recording archive or effective restrictions changed."
+            ),
+            &goodfetch_protocol::run::RunConflictDetails {
+                run_id: run_id.clone(),
+                differences: vec![StartInput::Recording],
+                reason: None,
+            },
+        ));
+    }
+    Ok(())
 }
 
 struct PreparedStartBudget {

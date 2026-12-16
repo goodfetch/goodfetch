@@ -27,7 +27,9 @@ export { timeoutOf } from "./handle.ts";
 export { limitList } from "./limits.ts";
 export {
   FileSaving,
+  FolderSaving,
   saveFile,
+  saveFolder,
   writeFileWhole,
   type FileWriteOptions,
   type Saved,

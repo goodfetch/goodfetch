@@ -24,7 +24,7 @@ pub use crawl::{
     AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, KeptResponse, ReadRecords,
     ReadRejectedRecords, StartCrawl,
 };
-pub use export::{Export, ExportDataset};
+pub use export::{Export, ExportDataset, ExportStatic, StaticExport};
 pub use goodfetch_collie_client::blocking::{
     BlockingStartRunOutcome, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
     EventIter, Exchange, HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator,

@@ -97,7 +97,12 @@ from goodfetch_foxhound.crawl import (
 )
 from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
-from goodfetch_foxhound.export import AsyncExport, Export
+from goodfetch_foxhound.export import (
+    AsyncExport,
+    AsyncStaticExport,
+    Export,
+    StaticExport,
+)
 from goodfetch_foxhound.foxhound import AsyncFoxhound, Connecting, Foxhound
 from goodfetch_foxhound.generated.open_values import (
     CrawlHookStage,
@@ -179,6 +184,11 @@ if TYPE_CHECKING:
         NothingCommitted,
         OutcomeRequest,
         PositionCorrelation,
+        StaticExportedFile,
+        StaticExportSaved,
+        StaticMissingReason,
+        StaticMissingResource,
+        StaticResourceKind,
     )
 
 _LAZY_COLLIE_MODELS = frozenset({"AriaRole"})
@@ -234,6 +244,11 @@ _LAZY_FOXHOUND_MODELS = frozenset(
         "NothingCommitted",
         "OutcomeRequest",
         "PositionCorrelation",
+        "StaticExportSaved",
+        "StaticExportedFile",
+        "StaticMissingReason",
+        "StaticMissingResource",
+        "StaticResourceKind",
     }
 )
 
@@ -283,6 +298,7 @@ __all__ = [
     "AsyncPageHookContext",
     "AsyncRunSelection",
     "AsyncSinkHandler",
+    "AsyncStaticExport",
     "AttemptError",
     "AttemptRun",
     "BackendRequest",
@@ -382,6 +398,12 @@ __all__ = [
     "StartCrawlSelectionOptions",
     "StartRunOutcome",
     "StartSelectionOptions",
+    "StaticExport",
+    "StaticExportSaved",
+    "StaticExportedFile",
+    "StaticMissingReason",
+    "StaticMissingResource",
+    "StaticResourceKind",
     "StopRunOutcome",
     "StopRunTarget",
     "TextMatch",

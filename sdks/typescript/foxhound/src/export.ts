@@ -7,6 +7,7 @@ import {
   Sequence,
   fromWire,
   saveFile,
+  saveFolder,
   warnEntry,
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
@@ -18,6 +19,10 @@ import {
   type ExportFormat,
   type ExportId,
   type ExportSaved,
+  type StaticExport as WireStaticExport,
+  type StaticExportSaved,
+  type StaticExportedFile,
+  type StaticMissingResource,
 } from "./generated/index.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 
@@ -168,4 +173,113 @@ export class Export {
 /** Package-internal factory for `CrawlRun.export`. */
 export function makeExport(connection: ClientConnection, descriptor: WireExport): Export {
   return createExport(connection, descriptor);
+}
+
+/** What `CrawlRun.exportStatic()` takes. */
+export interface StaticExportOptions {
+  /** Direct destination folder path (Attached engine); omit to stage for `saveAs()`. */
+  readonly path?: string | undefined;
+  /** Whether to include captured non-HTML assets (default `true`). */
+  readonly includeAssets?: boolean | undefined;
+  /** Maximum HTML pages to include in the static folder. */
+  readonly maxPages?: number | undefined;
+  /** Maximum total captured bytes to include in the static folder. */
+  readonly maxBytes?: number | undefined;
+  /** Cancels `run.export_static` before the static folder is whole. */
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** What `StaticExport.saveAs()` takes. */
+export interface StaticExportSaveOptions {
+  /** Cancels `static_export.save_as`, leaving the path as it was. */
+  readonly signal?: AbortSignal | undefined;
+}
+
+let createStaticExport: (
+  connection: ClientConnection,
+  descriptor: WireStaticExport,
+) => StaticExport;
+
+/**
+ * A completed browsable static HTML folder Export of a crawl Run's retained
+ * captures (ADRs 0003, 0095, 0103 and 0116; spec #4758): carries its bounded
+ * snapshot summary, distinct `sourceSha256` and `rewrittenSha256` file entries,
+ * missing-resource report, and `saveAs(path)`.
+ */
+export class StaticExport {
+  static {
+    createStaticExport = (connection, descriptor) => new StaticExport(connection, descriptor);
+  }
+
+  readonly #connection: ClientConnection;
+
+  /** The Export's ID passed to `static_export.save_as`. */
+  readonly id: ExportId;
+  /** Run epoch of the state read for this Export (ADR 0003). */
+  readonly runEpoch: number;
+  /** Highest committed WARC sequence included in the bounded snapshot. */
+  readonly snapshotSequence: number;
+  /** Number of committed capture files read for the snapshot. */
+  readonly capturedFiles: number;
+  /** Relative path to the entry HTML document inside the folder. */
+  readonly entryPoint: string;
+  /** Lowercase hex SHA-256 of `manifest.json`. */
+  readonly manifestSha256: string;
+  /** Total bytes across all files in the static folder. */
+  readonly totalBytes: number;
+  /** Exported pages and assets with distinct source and rewritten hashes. */
+  readonly files: readonly StaticExportedFile[];
+  /** Missing or stripped dependencies reported without fetching. */
+  readonly missing: readonly StaticMissingResource[];
+  /** Whether an Attached engine switched `path` directly. */
+  readonly written: boolean;
+
+  private constructor(connection: ClientConnection, descriptor: WireStaticExport) {
+    this.#connection = connection;
+    this.id = descriptor.exportId;
+    this.runEpoch = descriptor.runEpoch;
+    this.snapshotSequence = descriptor.snapshotSequence;
+    this.capturedFiles = descriptor.capturedFiles;
+    this.entryPoint = descriptor.entryPoint;
+    this.manifestSha256 = descriptor.manifestSha256;
+    this.totalBytes = descriptor.totalBytes;
+    this.files = descriptor.files ?? [];
+    this.missing = descriptor.missing ?? [];
+    this.written = descriptor.written;
+  }
+
+  /**
+   * Publishes a staged static HTML Export folder whole or not at all
+   * (ADR 0116). An Attached engine stages a complete sibling folder and
+   * switches `path` directly; any other engine streams a framed bundle in
+   * `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to
+   * stage and switch.
+   *
+   * @experimental
+   */
+  async saveAs(path: string, options: StaticExportSaveOptions = {}): Promise<StaticExportSaved> {
+    warnEntry(foxhoundOperations, "static_export.save_as");
+    const raw = await saveFolder<{ readonly written: boolean }>(
+      this.#connection,
+      "static_export.save_as",
+      { export_id: this.id },
+      path,
+      { call: "saveAs", signal: options.signal },
+    );
+    // Engine answers are not validated beyond `hello`'s protocol version (STYLE.md).
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `static_export.save_as` answers `StaticExportSaved` on the wire.
+    return fromWire(
+      raw,
+      { type: "StaticExportSaved" satisfies FoxhoundWireType },
+      foxhoundWire.types,
+    ) as StaticExportSaved;
+  }
+}
+
+/** Package-internal factory for `CrawlRun.exportStatic`. */
+export function makeStaticExport(
+  connection: ClientConnection,
+  descriptor: WireStaticExport,
+): StaticExport {
+  return createStaticExport(connection, descriptor);
 }

@@ -76,7 +76,14 @@ import {
   type PayloadThen,
   type RequestOptions,
 } from "./crawl.ts";
-import { makeExport, type Export, type ExportOptions } from "./export.ts";
+import {
+  makeExport,
+  makeStaticExport,
+  type Export,
+  type ExportOptions,
+  type StaticExport,
+  type StaticExportOptions,
+} from "./export.ts";
 import { openSeedStream } from "./seed-stream.ts";
 import {
   AttemptEndedError,
@@ -110,6 +117,7 @@ import {
   type RejectedRecord,
   type RejectedRecords,
   type RunExportParams,
+  type RunExportStaticParams,
   type RunOutcomesParams,
   type RunReportSoFar,
   type RunRetryFailedParams,
@@ -479,6 +487,23 @@ export class CrawlRun extends Run {
         ensureRunOpen(this, operation);
       },
       dataset,
+      options,
+    );
+  }
+
+  /**
+   * Export a crawl Run's captures to a sanitized offline static HTML folder
+   * with hashes and missing report (`run.export_static`).
+   *
+   * @experimental
+   */
+  async exportStatic(options: StaticExportOptions = {}): Promise<StaticExport> {
+    return exportCrawlStatic(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
+      },
       options,
     );
   }
@@ -1720,6 +1745,28 @@ export async function exportCrawlDataset<I extends object, O>(
     signal: options.signal,
   });
   return makeExport(crawlHost.connection, descriptor);
+}
+
+/** @internal Shared `run.export_static` helper for `CrawlRun` and `CrawlRunView`. */
+export async function exportCrawlStatic(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  options: StaticExportOptions,
+): Promise<StaticExport> {
+  warnEntry(foxhoundOperations, "run.export_static");
+  ensureOpen("run.export_static");
+  const params: RunExportStaticParams = {
+    runId,
+    ...(options.path === undefined ? {} : { path: options.path }),
+    ...(options.includeAssets === undefined ? {} : { includeAssets: options.includeAssets }),
+    ...(options.maxPages === undefined ? {} : { maxPages: options.maxPages }),
+    ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+  };
+  const descriptor = await crawlHost.calls.call("run.export_static", params, {
+    signal: options.signal,
+  });
+  return makeStaticExport(crawlHost.connection, descriptor);
 }
 
 /** @internal Shared `run.outcomes` reader for `CrawlRun` and `CrawlRunView`. */

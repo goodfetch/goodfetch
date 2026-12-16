@@ -70,7 +70,7 @@ mod view;
 use context::Delivered;
 pub use context::{AttemptRun, CrawlContext, Enqueue, EnqueueLinks, KeptResponse, LinkPayload};
 pub use declaration::{DatasetDeclaration, LabelDeclaration};
-pub use export::{Export, ExportDataset};
+pub use export::{Export, ExportDataset, ExportStatic, StaticExport};
 use handles::Seeded;
 pub use handles::{Dataset, Label, Seed};
 pub use hooks::{

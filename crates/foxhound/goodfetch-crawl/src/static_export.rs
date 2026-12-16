@@ -805,16 +805,7 @@ fn build_export(
         .values()
         .map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         .fold(0_u64, u64::saturating_add);
-
-    let mut bundle_bytes = Vec::new();
-    write_bundle_header(&mut bundle_bytes)
-        .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
-    for (rel_path, bytes) in &disk_files {
-        write_bundle_entry(&mut bundle_bytes, rel_path, bytes)
-            .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
-    }
-    write_bundle_trailer(&mut bundle_bytes)
-        .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
+    let bundle_bytes = encode_static_bundle(&disk_files)?;
 
     Ok(BuiltExport {
         run_epoch: snapshot.run_epoch,
@@ -827,6 +818,19 @@ fn build_export(
         missing,
         bundle_bytes,
     })
+}
+
+fn encode_static_bundle(disk_files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, BuildFailure> {
+    let mut bundle_bytes = Vec::new();
+    write_bundle_header(&mut bundle_bytes)
+        .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
+    for (rel_path, bytes) in disk_files {
+        write_bundle_entry(&mut bundle_bytes, rel_path, bytes)
+            .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
+    }
+    write_bundle_trailer(&mut bundle_bytes)
+        .map_err(|error| BuildFailure::Unreadable(error.to_string()))?;
+    Ok(bundle_bytes)
 }
 
 fn no_static_export(export_id: &ExportId) -> CallError {

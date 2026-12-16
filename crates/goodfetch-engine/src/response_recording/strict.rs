@@ -262,11 +262,18 @@ fn check_confinement_and_mapping(resolved: &Resolved) -> Result<(), CallError> {
     Ok(())
 }
 
-/// Checks all outbound ConfiguredKind settings (proxies, remote browsers,
+/// Checks all outbound `ConfiguredKind` settings (proxies, remote browsers,
 /// OTLP, Clean-up updates, browser mirrors, Plugin index, object-storage
 /// Checkpoints, external Secret providers, Notification channels, Model/Search/
 /// Challenge/Code-source/Paid-fetch endpoints).
 fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
+    check_proxy_and_browser_endpoints(resolved)?;
+    check_telemetry_and_rule_endpoints(resolved)?;
+    check_storage_and_secret_endpoints(resolved)?;
+    check_external_service_endpoints(resolved)
+}
+
+fn check_proxy_and_browser_endpoints(resolved: &Resolved) -> Result<(), CallError> {
     // 1. Proxies (ConfiguredKind::Proxy)
     reject_non_empty_text(
         resolved,
@@ -325,7 +332,10 @@ fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
         "browser_backend",
         "Clear `browser.backend` before starting or resuming a `strict_replay` Run.",
     )?;
+    Ok(())
+}
 
+fn check_telemetry_and_rule_endpoints(resolved: &Resolved) -> Result<(), CallError> {
     // 3. Notification channels / webhooks (ConfiguredKind::NotificationChannel)
     reject_non_empty_map(
         resolved,
@@ -415,7 +425,10 @@ fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
         "Unset `plugin.index.url` before starting or resuming a `strict_replay` Run.",
         "Strict replay refuses configured `plugin.index.url` endpoints.",
     )?;
+    Ok(())
+}
 
+fn check_storage_and_secret_endpoints(resolved: &Resolved) -> Result<(), CallError> {
     // 8. Object-storage Checkpoints (ConfiguredKind::CheckpointStorage)
     for setting in [
         &CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
@@ -472,14 +485,16 @@ fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
                 "Unset `{}` before starting or resuming a `strict_replay` Run.",
                 setting.name
             ),
-            &format!(
+            format!(
                 "Strict replay refuses configured external Secret provider setting `{}`.",
                 setting.name
             ),
         )?;
     }
-    check_external_secret_references(resolved)?;
+    check_external_secret_references(resolved)
+}
 
+fn check_external_service_endpoints(resolved: &Resolved) -> Result<(), CallError> {
     // 10. External Model / Search / Challenge / Code-source / Paid-fetch / WebSub services
     reject_non_empty_text(
         resolved,
@@ -613,6 +628,36 @@ async fn check_plugins(
     sandbox_probe: &SandboxProbe,
     owner: &TaskOwner,
 ) -> Result<(), CallError> {
+    let names = referenced_plugin_names(resolved);
+    if names.is_empty() {
+        return Ok(());
+    }
+
+    let store = plugin_store.clone();
+    let probe = sandbox_probe.clone();
+    let layer = layer_name(resolved, &PLUGINS);
+    let check_names: Vec<String> = names.into_iter().collect();
+    let check_result = owner
+        .blocking(move || verify_plugin_manifests(&store, &probe, &check_names))
+        .await;
+
+    if let Err((name, message)) = check_result {
+        return Err(refuse(
+            "unconfined_or_network_plugin",
+            Some(&format!("plugins.{name}")),
+            Some("plugin"),
+            layer.as_deref(),
+            &format!(
+                "Disable or remove Plugin `{name}` before starting or resuming a `strict_replay` Run."
+            ),
+            message,
+        ));
+    }
+
+    Ok(())
+}
+
+fn referenced_plugin_names(resolved: &Resolved) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if let Some(map) = resolved.value(&PLUGINS).as_object() {
         for (name, entry) in map {
@@ -650,99 +695,76 @@ async fn check_plugins(
     {
         names.insert(backend.to_owned());
     }
+    names
+}
 
-    if names.is_empty() {
-        return Ok(());
+fn verify_plugin_manifests(
+    store: &PluginStore,
+    probe: &SandboxProbe,
+    check_names: &[String],
+) -> Result<(), (String, String)> {
+    let confinement_unavailable = probe.plugin_confinement(NetworkLevel::None).is_err();
+    for name in check_names {
+        let Ok(installed) = store.installed(name) else {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses Plugin `{name}` whose manifest cannot be verified as confined and network-free."
+                ),
+            ));
+        };
+        let manifest = &installed.manifest;
+        if manifest.network_level != NetworkLevel::None {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses Plugin `{name}` with network level `{}` (only `none` is allowed).",
+                    manifest.network_level.as_str()
+                ),
+            ));
+        }
+        if !manifest.permissions.domains.is_empty() {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses Plugin `{name}` because it declares outbound `permissions.domains`."
+                ),
+            ));
+        }
+        if manifest
+            .permissions
+            .grants
+            .contains(&Grant::TargetConnections)
+        {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses Plugin `{name}` because it requests `target_connections`."
+                ),
+            ));
+        }
+        if let Some(kind) = manifest
+            .kinds
+            .iter()
+            .find(|kind| is_outbound_plugin_kind(kind))
+        {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses outbound Plugin `{name}` of kind `{}`.",
+                    kind.as_str()
+                ),
+            ));
+        }
+        if confinement_unavailable {
+            return Err((
+                name.clone(),
+                format!(
+                    "Strict replay refuses process Plugin `{name}` on this host because full process confinement is unavailable."
+                ),
+            ));
+        }
     }
-
-    let store = plugin_store.clone();
-    let probe = sandbox_probe.clone();
-    let layer = layer_name(resolved, &PLUGINS);
-    let check_names: Vec<String> = names.into_iter().collect();
-    let check_result: Result<(), (String, String)> = owner
-        .blocking(move || {
-            let confinement_unavailable = probe.plugin_confinement(NetworkLevel::None).is_err();
-            for name in check_names {
-                let installed = match store.installed(&name) {
-                    Ok(installed) => installed,
-                    Err(_) => {
-                        return Err((
-                            name.clone(),
-                            format!(
-                                "Strict replay refuses Plugin `{name}` whose manifest cannot be verified as confined and network-free."
-                            ),
-                        ));
-                    }
-                };
-                let manifest = &installed.manifest;
-                if manifest.network_level != NetworkLevel::None {
-                    return Err((
-                        name.clone(),
-                        format!(
-                            "Strict replay refuses Plugin `{name}` with network level `{}` (only `none` is allowed).",
-                            manifest.network_level.as_str()
-                        ),
-                    ));
-                }
-                if !manifest.permissions.domains.is_empty() {
-                    return Err((
-                        name.clone(),
-                        format!(
-                            "Strict replay refuses Plugin `{name}` because it declares outbound `permissions.domains`."
-                        ),
-                    ));
-                }
-                if manifest
-                    .permissions
-                    .grants
-                    .contains(&Grant::TargetConnections)
-                {
-                    return Err((
-                        name.clone(),
-                        format!(
-                            "Strict replay refuses Plugin `{name}` because it requests `target_connections`."
-                        ),
-                    ));
-                }
-                if let Some(kind) = manifest
-                    .kinds
-                    .iter()
-                    .find(|kind| is_outbound_plugin_kind(kind))
-                {
-                    return Err((
-                        name.clone(),
-                        format!(
-                            "Strict replay refuses outbound Plugin `{name}` of kind `{}`.",
-                            kind.as_str()
-                        ),
-                    ));
-                }
-                if confinement_unavailable {
-                    return Err((
-                        name.clone(),
-                        format!(
-                            "Strict replay refuses process Plugin `{name}` on this host because full process confinement is unavailable."
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        })
-        .await;
-
-    if let Err((name, message)) = check_result {
-        return Err(refuse(
-            "unconfined_or_network_plugin",
-            Some(&format!("plugins.{name}")),
-            Some("plugin"),
-            layer.as_deref(),
-            &format!(
-                "Disable or remove Plugin `{name}` before starting or resuming a `strict_replay` Run."
-            ),
-            message,
-        ));
-    }
-
     Ok(())
 }
 

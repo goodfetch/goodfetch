@@ -19,7 +19,7 @@ use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, Ru
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, StartedAs};
 use serde_json::Value;
 
-use super::export::ExportDataset;
+use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 use super::seeds::{AddSeed, AddSeeds};
@@ -474,6 +474,25 @@ impl CrawlRun {
             &dataset.name,
             format,
         )
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report (`run.export_static`, ADRs 0003, 0095,
+    /// 0103 and 0116; spec #4758).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Returns an [`ExportStatic`] builder that resolves to a
+    /// [`StaticExport`](crate::StaticExport) once the staged folder bundle is
+    /// whole.
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `recording_invalid` when the Run has no retained
+    /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
+    /// engine's error.
+    pub fn export_static(&self) -> ExportStatic {
+        ExportStatic::new(self.connection.clone(), self.id().clone())
     }
 
     /// A log of endings, not current state: a re-admitted request's new

@@ -2,10 +2,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { describe, expect, onTestFinished, test } from "vitest";
-import { ClientConnection } from "./client-connection.js";
-import { collieErrorClasses, ReplayNotAllowedError } from "./generated/errors.js";
-import { collieOperationNames } from "./generated/operations.js";
-import type { Transport } from "./transport.js";
+import { ClientConnection } from "./client-connection.ts";
+import { collieErrorClasses, ReplayNotAllowedError } from "./generated/errors.ts";
+import { collieOperationNames } from "./generated/operations.ts";
+import type { Transport } from "./rpc.ts";
 
 interface Played {
   transport: Transport;
@@ -77,7 +77,7 @@ describe("strict_replay recording preparation (#4868)", () => {
       needs: "collie",
       errorClasses: collieErrorClasses,
       operationNames: collieOperationNames,
-      reached: { kind: "attached", home: dir },
+      reached: { kind: "attached", home: dir, url: null },
     });
     onTestFinished(async () => {
       engine.end();

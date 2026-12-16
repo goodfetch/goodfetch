@@ -17,7 +17,7 @@ use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams};
 
 use super::Dataset;
-use super::export::ExportDataset;
+use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 
@@ -181,6 +181,14 @@ impl CrawlRunView {
             &dataset.name,
             format,
         )
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report (`run.export_static`).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn export_static(&self) -> ExportStatic {
+        ExportStatic::new(self.connection.clone(), self.id().clone())
     }
     // jscpd:ignore-end
 

@@ -1383,6 +1383,19 @@ impl CrawlRun {
     pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> super::ExportDataset {
         super::ExportDataset::new(self.inner.export(dataset, format), self.connection.clone())
     }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report, as [`crate::CrawlRun::export_static`],
+    /// which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, as [`crate::CrawlRun::export_static`].
+    pub fn export_static(&self) -> super::ExportStatic {
+        super::ExportStatic::new(self.inner.export_static(), self.connection.clone())
+    }
 }
 
 /// The read of one Dataset's Records, as [`crate::ReadRecords`], as an

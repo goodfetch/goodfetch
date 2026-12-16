@@ -14,7 +14,7 @@
 // this writes them.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ClientConnection } from "./client-connection.ts";
 import type { RunCopyConnection } from "./handle.ts";
@@ -140,6 +140,72 @@ function replacedErrorOf(failure: Failure, path: string, call: string): FileWrit
         durability: "uncertain",
       },
       cause: failure.cause,
+    },
+  );
+}
+
+/** What to change in a folder path argument of `call`, for `reason`. */
+function folderPathFix(call: string, reason: string): string {
+  switch (reason) {
+    case "not_a_directory":
+      return `Give \`${call}\` a folder path whose target and parent folders are folders, not files or links.`;
+    case "invalid_filename":
+      return `Give \`${call}\` a folder name this filesystem accepts.`;
+    case "file_too_large":
+      return `Give \`${call}\` a path on a filesystem that holds a folder this size.`;
+    default:
+      return `Give \`${call}\` a folder path in a parent folder this user can write.`;
+  }
+}
+
+/** The error the program sees for a folder write `failure` at `path`, as given. */
+function folderErrorOf(failure: Failure, path: string, call: string): Error {
+  if (PATH_REASONS.has(failure.reason)) {
+    return new PathNotWritableError(
+      `The path \`${path}\` cannot be written (${failure.message}); nothing was written there.`,
+      {
+        fix: folderPathFix(call, failure.reason),
+        details: { reason: failure.reason, os_code: failure.osCode, path },
+        cause: failure.cause,
+      },
+    );
+  }
+  return new FileWriteFailedError(
+    `The folder could not be written at \`${path}\` (${failure.message}); the path holds what it held before.`,
+    {
+      fix: `Free space where \`${path}\` is, then call \`${call}\` again.`,
+      details: { reason: failure.reason, os_code: failure.osCode, path, side: "program" },
+      cause: failure.cause,
+    },
+  );
+}
+
+/** Post-switch parent-folder sync failure for a folder save (ADR 0116). */
+function folderReplacedErrorOf(failure: Failure, path: string, call: string): FileWriteFailedError {
+  return new FileWriteFailedError(
+    `The folder replaced \`${path}\`, but synchronizing its parent folder failed (${failure.message}); survival of a power cut is not confirmed, and a later writer may have changed that path since.`,
+    {
+      fix: `Inspect \`${path}\` or issue an explicit new \`${call}\` call.`,
+      details: {
+        reason: failure.reason,
+        os_code: failure.osCode,
+        path,
+        side: "program",
+        replaced: true,
+        durability: "uncertain",
+      },
+      cause: failure.cause,
+    },
+  );
+}
+
+/** Error raised when a streamed `GFSE` folder bundle has invalid framing. */
+function invalidBundleError(message: string, path: string, call: string): FileWriteFailedError {
+  return new FileWriteFailedError(
+    `The static folder bundle could not be read (${message}); \`${path}\` holds what it held before.`,
+    {
+      fix: `Check the engine's storage, then call \`${call}\` again.`,
+      details: { reason: "other", os_code: null, path: null, side: "engine" },
     },
   );
 }
@@ -324,6 +390,497 @@ function assertSavePath(path: string, call: string): void {
   const issue = checkSavePath(path);
   if (issue !== undefined) {
     throw errorOf(found("invalid_filename", null, issue), path, call);
+  }
+}
+
+/** Checks a relative path entry inside a `GFSE` bundle (`PathShape::RelativePath`). */
+function checkRelativePath(relPath: string): string | undefined {
+  if (relPath.length === 0) {
+    return "it names no file";
+  }
+  if (hasControlCharacter(relPath)) {
+    return "it contains a control character";
+  }
+  const [first, second] = relPath;
+  if (isSeparator(first)) {
+    return "it is an absolute path outside its folder";
+  }
+  if (first !== undefined && /^[A-Za-z]$/u.test(first) && second === ":") {
+    return "it names a Windows drive path";
+  }
+  if (relPath.normalize("NFC") !== relPath) {
+    return "it is not in Unicode composed form (NFC)";
+  }
+  const parts = relPath.split(/[\\/]/u);
+  for (const part of parts) {
+    const issue = segmentIssue(part);
+    if (issue !== undefined) {
+      return issue;
+    }
+  }
+  return undefined;
+}
+
+/** Magic header bytes of a `GFSE` framed folder bundle (`"GFSE\x00\x01"`). */
+const FOLDER_BUNDLE_MAGIC = new Uint8Array([0x47, 0x46, 0x53, 0x45, 0x00, 0x01]);
+/** Maximum byte length of one entry path in a `GFSE` bundle. */
+const MAX_ENTRY_PATH_BYTES = 4096;
+/** Strict UTF-8 decoder for `GFSE` entry paths. */
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+type FolderDecodeState =
+  | { readonly kind: "magic"; readonly buf: Uint8Array; filled: number }
+  | { readonly kind: "path_len"; readonly buf: Uint8Array; filled: number }
+  | { readonly kind: "path"; readonly buf: Uint8Array; filled: number }
+  | {
+      readonly kind: "body_len";
+      readonly relPath: string;
+      readonly buf: Uint8Array;
+      filled: number;
+    }
+  | { readonly kind: "body"; readonly handle: FileHandle; remaining: bigint }
+  | { readonly kind: "finished" };
+
+/** Fills `target` starting at `filled` from `source`, returning `[newFilled, rest]`. */
+function fillFixed(
+  target: Uint8Array,
+  filled: number,
+  source: Uint8Array,
+): readonly [number, Uint8Array] {
+  const take = Math.min(target.byteLength - filled, source.byteLength);
+  target.set(source.subarray(0, take), filled);
+  return [filled + take, source.subarray(take)];
+}
+
+/** Inspects `target` without following symlinks; returns true if an existing directory, false if absent. */
+async function rejectNonDirectoryTarget(
+  target: string,
+  given: string,
+  call: string,
+): Promise<boolean> {
+  try {
+    const info = await lstat(target);
+    if (info.isSymbolicLink()) {
+      throw folderErrorOf(
+        found(
+          "not_a_directory",
+          unixCode("ENOTDIR"),
+          `\`${given}\` is a symbolic link, not a folder`,
+        ),
+        given,
+        call,
+      );
+    }
+    if (!info.isDirectory()) {
+      throw folderErrorOf(
+        found("not_a_directory", unixCode("ENOTDIR"), `\`${given}\` is a file, not a folder`),
+        given,
+        call,
+      );
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof PathNotWritableError || error instanceof FileWriteFailedError) {
+      throw error;
+    }
+    if (codeOf(error) === "ENOENT") {
+      return false;
+    }
+    throw folderErrorOf(failureOf(error, "inspect the target folder"), given, call);
+  }
+}
+
+/**
+ * A folder being staged from a streamed `GFSE` framed bundle under ADR 0116's
+ * whole-folder switch rule: files are written and synced into a hidden sibling
+ * `.<name>.<random>.partial/` folder, then switched into place as a unit.
+ */
+export class FolderSaving {
+  readonly #given: string;
+  readonly #path: string;
+  readonly #partial: string;
+  readonly #call: string;
+  readonly #stagedDirs = new Set<string>();
+  #state: FolderDecodeState = { kind: "magic", buf: new Uint8Array(6), filled: 0 };
+  #installed = false;
+
+  private constructor(given: string, path: string, partial: string, call: string) {
+    this.#given = given;
+    this.#path = path;
+    this.#partial = partial;
+    this.#call = call;
+  }
+
+  /**
+   * Validates `path` and creates a hidden sibling staging folder beside it.
+   * Refuses bad paths, files, and symbolic links at `path` before creating
+   * or modifying anything there.
+   */
+  static async create(path: string, options: FileWriteOptions): Promise<FolderSaving> {
+    const issue = checkSavePath(path);
+    if (issue !== undefined) {
+      throw folderErrorOf(found("invalid_filename", null, issue), path, options.call);
+    }
+    const target = resolve(path);
+    const name = basename(target);
+    const folder = dirname(target);
+    if (name === "" || /[\\/]$/u.test(path)) {
+      throw folderErrorOf(
+        found("invalid_filename", null, `\`${path}\` names no folder`),
+        path,
+        options.call,
+      );
+    }
+    await rejectNonDirectoryTarget(target, path, options.call);
+    try {
+      await mkdir(folder, { recursive: true });
+    } catch (error) {
+      if (codeOf(error) === "EEXIST") {
+        throw folderErrorOf(
+          {
+            ...found(
+              "not_a_directory",
+              unixCode("ENOTDIR"),
+              `a file is where the parent folder \`${folder}\` should be`,
+            ),
+            cause: error,
+          },
+          path,
+          options.call,
+        );
+      }
+      throw folderErrorOf(failureOf(error, "make the parent folder"), path, options.call);
+    }
+    const partial = join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`);
+    try {
+      await mkdir(partial);
+    } catch (error) {
+      throw folderErrorOf(failureOf(error, "create the staging folder"), path, options.call);
+    }
+    const saving = new FolderSaving(path, target, partial, options.call);
+    try {
+      await setHidden(partial, true);
+    } catch (error) {
+      await saving.abort();
+      throw folderErrorOf(failureOf(error, "hide the staging folder"), path, options.call);
+    }
+    return saving;
+  }
+
+  /** Consumes the next chunk of `GFSE` framed folder bundle bytes. */
+  async write(bytes: Uint8Array): Promise<void> {
+    let chunk = bytes;
+    try {
+      while (chunk.byteLength > 0) {
+        chunk = await this.#step(chunk);
+      }
+    } catch (error) {
+      await this.abort();
+      throw error;
+    }
+  }
+
+  async #step(chunk: Uint8Array): Promise<Uint8Array> {
+    const state = this.#state;
+    switch (state.kind) {
+      case "magic":
+        return this.#stepMagic(state, chunk);
+      case "path_len":
+        return this.#stepPathLen(state, chunk);
+      case "path":
+        return this.#stepPath(state, chunk);
+      case "body_len":
+        return this.#stepBodyLen(state, chunk);
+      case "body":
+        return this.#stepBody(state, chunk);
+      case "finished":
+        throw invalidBundleError(
+          "static export bundle has unexpected trailing bytes",
+          this.#given,
+          this.#call,
+        );
+      default: {
+        const exhaustive: never = state;
+        return exhaustive;
+      }
+    }
+  }
+
+  #stepMagic(
+    state: Extract<FolderDecodeState, { readonly kind: "magic" }>,
+    chunk: Uint8Array,
+  ): Uint8Array {
+    const [filled, rest] = fillFixed(state.buf, state.filled, chunk);
+    state.filled = filled;
+    if (filled === FOLDER_BUNDLE_MAGIC.byteLength) {
+      for (let i = 0; i < FOLDER_BUNDLE_MAGIC.byteLength; i += 1) {
+        if (state.buf[i] !== FOLDER_BUNDLE_MAGIC[i]) {
+          throw invalidBundleError(
+            "static export bundle has invalid magic header",
+            this.#given,
+            this.#call,
+          );
+        }
+      }
+      this.#state = { kind: "path_len", buf: new Uint8Array(4), filled: 0 };
+    }
+    return rest;
+  }
+
+  #stepPathLen(
+    state: Extract<FolderDecodeState, { readonly kind: "path_len" }>,
+    chunk: Uint8Array,
+  ): Uint8Array {
+    const [filled, rest] = fillFixed(state.buf, state.filled, chunk);
+    state.filled = filled;
+    if (filled === 4) {
+      const view = new DataView(state.buf.buffer, state.buf.byteOffset, 4);
+      const pathLen = view.getUint32(0, false);
+      if (pathLen === 0) {
+        this.#state = { kind: "finished" };
+      } else if (pathLen > MAX_ENTRY_PATH_BYTES) {
+        throw invalidBundleError(
+          `static export bundle entry path length ${pathLen} exceeds limit`,
+          this.#given,
+          this.#call,
+        );
+      } else {
+        this.#state = { kind: "path", buf: new Uint8Array(pathLen), filled: 0 };
+      }
+    }
+    return rest;
+  }
+
+  #stepPath(
+    state: Extract<FolderDecodeState, { readonly kind: "path" }>,
+    chunk: Uint8Array,
+  ): Uint8Array {
+    const [filled, rest] = fillFixed(state.buf, state.filled, chunk);
+    state.filled = filled;
+    if (filled === state.buf.byteLength) {
+      let relPath: string;
+      try {
+        relPath = UTF8_DECODER.decode(state.buf);
+      } catch {
+        throw invalidBundleError(
+          "static export bundle entry path is not valid UTF-8",
+          this.#given,
+          this.#call,
+        );
+      }
+      const issue = checkRelativePath(relPath);
+      if (issue !== undefined) {
+        throw folderErrorOf(
+          found("invalid_filename", null, `\`${relPath}\` is not a safe relative path: ${issue}`),
+          this.#given,
+          this.#call,
+        );
+      }
+      this.#state = { kind: "body_len", relPath, buf: new Uint8Array(8), filled: 0 };
+    }
+    return rest;
+  }
+
+  async #stepBodyLen(
+    state: Extract<FolderDecodeState, { readonly kind: "body_len" }>,
+    chunk: Uint8Array,
+  ): Promise<Uint8Array> {
+    const [filled, rest] = fillFixed(state.buf, state.filled, chunk);
+    state.filled = filled;
+    if (filled === 8) {
+      const view = new DataView(state.buf.buffer, state.buf.byteOffset, 8);
+      const bodyLen = view.getBigUint64(0, false);
+      const handle = await this.#openStagedFile(state.relPath);
+      if (bodyLen === 0n) {
+        await this.#closeStagedFile(handle);
+        this.#state = { kind: "path_len", buf: new Uint8Array(4), filled: 0 };
+      } else {
+        this.#state = { kind: "body", handle, remaining: bodyLen };
+      }
+    }
+    return rest;
+  }
+
+  async #stepBody(
+    state: Extract<FolderDecodeState, { readonly kind: "body" }>,
+    chunk: Uint8Array,
+  ): Promise<Uint8Array> {
+    const maxTake =
+      state.remaining > BigInt(chunk.byteLength) ? chunk.byteLength : Number(state.remaining);
+    let written = 0;
+    try {
+      while (written < maxTake) {
+        const { bytesWritten } = await state.handle.write(chunk, written, maxTake - written);
+        written += bytesWritten;
+      }
+    } catch (error) {
+      throw folderErrorOf(failureOf(error, "write a staged file"), this.#given, this.#call);
+    }
+    state.remaining -= BigInt(maxTake);
+    if (state.remaining === 0n) {
+      await this.#closeStagedFile(state.handle);
+      this.#state = { kind: "path_len", buf: new Uint8Array(4), filled: 0 };
+    }
+    return chunk.subarray(maxTake);
+  }
+
+  async #openStagedFile(relPath: string): Promise<FileHandle> {
+    const parts = relPath.split("/");
+    if (parts.length > 1) {
+      let prefix = "";
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const seg = parts[i];
+        if (seg === undefined) {
+          continue;
+        }
+        prefix = prefix === "" ? seg : join(prefix, seg);
+        this.#stagedDirs.add(prefix);
+      }
+      try {
+        await mkdir(join(this.#partial, prefix), { recursive: true });
+      } catch (error) {
+        throw folderErrorOf(failureOf(error, "create a staged subfolder"), this.#given, this.#call);
+      }
+    }
+    try {
+      return await open(join(this.#partial, relPath), "wx");
+    } catch (error) {
+      throw folderErrorOf(failureOf(error, "create a staged file"), this.#given, this.#call);
+    }
+  }
+
+  async #closeStagedFile(handle: FileHandle): Promise<void> {
+    try {
+      await handle.sync();
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw folderErrorOf(failureOf(error, "sync a staged file"), this.#given, this.#call);
+    }
+    try {
+      await handle.close();
+    } catch (error) {
+      throw folderErrorOf(failureOf(error, "close a staged file"), this.#given, this.#call);
+    }
+  }
+
+  /**
+   * Verifies the bundle ended cleanly, syncs all staged folders, switches the
+   * folder into place at `target`, and syncs its parent folder.
+   */
+  async finish(signal?: AbortSignal): Promise<void> {
+    if (this.#state.kind !== "finished") {
+      await this.abort();
+      throw invalidBundleError(
+        "static export bundle ended before its terminator",
+        this.#given,
+        this.#call,
+      );
+    }
+    try {
+      const dirs = [...this.#stagedDirs].toSorted(
+        (a, b) => b.split(/[\\/]/u).length - a.split(/[\\/]/u).length,
+      );
+      for (const relDir of dirs) {
+        await syncFolder(join(this.#partial, relDir));
+      }
+      await syncFolder(this.#partial);
+      await setHidden(this.#partial, false);
+    } catch (error) {
+      await this.abort();
+      throw folderErrorOf(failureOf(error, "sync the staging folder"), this.#given, this.#call);
+    }
+    if (signal?.aborted === true) {
+      await this.abort();
+      signal.throwIfAborted();
+    }
+    const targetExists = await rejectNonDirectoryTarget(this.#path, this.#given, this.#call).catch(
+      async (error: unknown) => {
+        await this.abort();
+        throw error;
+      },
+    );
+    await this.#switchIntoPlace(targetExists);
+    try {
+      await syncFolder(dirname(this.#path));
+    } catch (error) {
+      throw folderReplacedErrorOf(
+        failureOf(error, "sync the parent folder"),
+        this.#given,
+        this.#call,
+      );
+    }
+  }
+
+  async #switchIntoPlace(targetExists: boolean): Promise<void> {
+    if (!targetExists) {
+      try {
+        await rename(this.#partial, this.#path);
+        this.#installed = true;
+        return;
+      } catch (error) {
+        const code = codeOf(error);
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") {
+          await this.abort();
+          throw folderErrorOf(
+            failureOf(error, "switch the staged folder into place"),
+            this.#given,
+            this.#call,
+          );
+        }
+        await rejectNonDirectoryTarget(this.#path, this.#given, this.#call).catch(
+          async (checkError: unknown) => {
+            await this.abort();
+            throw checkError;
+          },
+        );
+      }
+    }
+    const oldPath = `${this.#partial}.old`;
+    let movedOld = false;
+    try {
+      await rename(this.#path, oldPath);
+      movedOld = true;
+    } catch (error) {
+      if (codeOf(error) !== "ENOENT") {
+        await this.abort();
+        throw folderErrorOf(
+          failureOf(error, "move the previous folder aside"),
+          this.#given,
+          this.#call,
+        );
+      }
+    }
+    try {
+      await rename(this.#partial, this.#path);
+    } catch (error) {
+      if (movedOld) {
+        await rename(oldPath, this.#path).catch(() => undefined);
+      }
+      await this.abort();
+      throw folderErrorOf(
+        failureOf(error, "switch the staged folder into place"),
+        this.#given,
+        this.#call,
+      );
+    }
+    // Publication succeeded: disarm cleanup immediately before removing old copy.
+    this.#installed = true;
+    if (movedOld) {
+      await rm(oldPath, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /** Removes the staging folder before switch; idempotent and a no-op once installed. */
+  async abort(): Promise<void> {
+    if (this.#installed) {
+      return;
+    }
+    if (this.#state.kind === "body") {
+      const { handle } = this.#state;
+      this.#state = { kind: "magic", buf: new Uint8Array(6), filled: 0 };
+      await handle.close().catch(() => undefined);
+    }
+    await rm(this.#partial, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -614,6 +1171,25 @@ export async function saveFile<Result extends Saved>(
 }
 
 /**
+ * Makes `method`, a static-folder save call such as `static_export.save_as`,
+ * and places the complete folder at `path` whole or not at all (ADR 0116).
+ * Attached engines switch `path` directly; Daemons stream a `GFSE` bundle in
+ * `$/chunk` notifications under `$/credit` for `FolderSaving` to unpack and
+ * switch atomically.
+ */
+export async function saveFolder<Result extends Saved>(
+  connection: ClientConnection,
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  path: string,
+  options: FileWriteOptions,
+): Promise<Result> {
+  return saveStreamOver(connection, method, params, path, options, (target, opts) =>
+    FolderSaving.create(target, opts),
+  );
+}
+
+/**
  * Bounded-overhead FIFO ring buffer for incoming `$/chunk` payloads.
  * Under credit-paced streaming (up to `CHUNKS_AHEAD` chunks in flight),
  * its backing array stays fixed at `CHUNKS_AHEAD` slots with O(1) push/shift;
@@ -661,6 +1237,12 @@ export class ChunkQueue {
   }
 }
 
+interface StreamingSaveSink {
+  write(bytes: Uint8Array): Promise<void>;
+  finish(signal?: AbortSignal): Promise<void>;
+  abort(): Promise<void>;
+}
+
 /** Internal file-saving helper accepting the narrow `RunCopyConnection` interface. */
 export async function saveFileOver<Result extends Saved>(
   connection: RunCopyConnection,
@@ -669,12 +1251,26 @@ export async function saveFileOver<Result extends Saved>(
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
+  return saveStreamOver(connection, method, params, path, options, (target, opts) =>
+    FileSaving.create(target, opts),
+  );
+}
+
+/** Shared `$/chunk` + `$/credit` save driver for both file and folder saves. */
+async function saveStreamOver<Result extends Saved>(
+  connection: RunCopyConnection,
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  path: string,
+  options: FileWriteOptions,
+  createSink: (path: string, options: FileWriteOptions) => Promise<StreamingSaveSink>,
+): Promise<Result> {
   throwIfAborted(options.signal);
   assertSavePath(path, options.call);
   const local = connection.engine().kind === "attached";
   const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;
-  let saving: FileSaving | undefined;
+  let saving: StreamingSaveSink | undefined;
   let draining: Promise<void> | undefined;
   // A failed write stops the call, which the engine would otherwise wait on for credits.
   const stop = new AbortController();
@@ -685,7 +1281,7 @@ export async function saveFileOver<Result extends Saved>(
         continue;
       }
       try {
-        saving ??= await FileSaving.create(path, options);
+        saving ??= await createSink(path, options);
         await saving.write(next);
         stream.grant(1);
       } catch (error) {
@@ -721,7 +1317,7 @@ export async function saveFileOver<Result extends Saved>(
       return result;
     }
     throwIfAborted(options.signal);
-    saving ??= await FileSaving.create(path, options);
+    saving ??= await createSink(path, options);
   } catch (error) {
     await draining;
     await saving?.abort();

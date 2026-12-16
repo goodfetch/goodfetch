@@ -205,6 +205,18 @@ impl ClientConnection {
         SaveFile::new(self.0.save_file(method, params, path, call))
     }
 
+    /// The save of a folder to the program's `path`, as
+    /// [`crate::ClientConnection::save_folder`]'s, which `send()` sends.
+    pub fn save_folder<T>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        path: &Path,
+        call: &str,
+    ) -> SaveFile<T> {
+        SaveFile::new(self.0.save_folder(method, params, path, call))
+    }
+
     /// Closes the Connection as [`crate::ClientConnection::close`] does, and
     /// returns once it is closed.
     ///

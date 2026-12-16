@@ -72,13 +72,15 @@ pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, Re
 pub use goodfetch_collie_client::{
     AiWorkResult, Answer, AriaRole, BoxError, Call, Checkpoint, CheckpointSaved, Connection,
     CreatedSchedule, DeclareEffect, Effect, EffectResult, Ended, Error, ErrorCode, ErrorDetails,
-    EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities, KeyValueStore,
-    KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
-    MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, RoleOptions, Run,
-    RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder,
-    SecretRequest, Session, Start, StoredBytes, TextInput, TextMatch, TextOptions, TraceSaved,
-    UsageKind, VerifyWebhookOptions, events, logging, plugins, schemars, secret, settings,
-    verify_webhook, verify_webhook_with,
+    EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities,
+    InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, Limits, Locator,
+    LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page, PartialOutput,
+    Query, RawCall, RecordingSaved, Response, RoleOptions, Run, RunTrace, RunView, SaveFile,
+    Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest, SelectionCancel,
+    Session, Start, StopRunOutcome, StopRunTarget, StopRunsOptions, StoredBytes, TextInput,
+    TextMatch, TextOptions, TraceSaved, UsageKind, VerifyWebhookOptions, events, inspect_runs,
+    logging, plugins, schemars, secret, settings, sort_needs_you_items, stop_runs, verify_webhook,
+    verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,
@@ -91,8 +93,8 @@ pub use goodfetch_protocol::page::read::{
     UnreadField, UnreadReason, ValueField,
 };
 pub use goodfetch_protocol::run::{
-    AxisReason, CatalogTarget, Recording, RecordingMode, RunId, RunReport, StartedAs, StopReason,
-    Tags, UncertainEffect, Verdict,
+    AxisReason, CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs,
+    StopReason, Tags, UncertainEffect, Verdict,
 };
 pub use goodfetch_protocol::schedule::{
     CronTrigger, EveryTrigger, PreviewOccurrence, RecipeTarget, RunTarget,

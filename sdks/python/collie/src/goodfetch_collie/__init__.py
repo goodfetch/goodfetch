@@ -328,6 +328,16 @@ from goodfetch_collie_client.secrets import (
     SecretResolver,
     secret,
 )
+from goodfetch_collie_client.selection import (
+    InspectRunOutcome,
+    StopRunOutcome,
+    StopRunTarget,
+    async_inspect_runs,
+    async_stop_runs,
+    inspect_runs,
+    sort_needs_you_items,
+    stop_runs,
+)
 from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.webhook import verify_webhook
 
@@ -663,6 +673,7 @@ __all__ = [
     "IdentityExportParams",
     "IdentityExported",
     "IdentityImportParams",
+    "InspectRunOutcome",
     "InternalError",
     "JSONObject",
     "JSONSchema",
@@ -855,6 +866,8 @@ __all__ = [
     "SitePreferencesRefusedError",
     "SkillInstallRefusedError",
     "StartedAs",
+    "StopRunOutcome",
+    "StopRunTarget",
     "Stopped",
     "StoredBytes",
     "Subscription",
@@ -868,6 +881,11 @@ __all__ = [
     "UpgradeSourceUnsupportedError",
     "ValueInvalidError",
     "WebhookInvalidError",
+    "async_inspect_runs",
+    "async_stop_runs",
+    "inspect_runs",
     "secret",
+    "sort_needs_you_items",
+    "stop_runs",
     "verify_webhook",
 ]

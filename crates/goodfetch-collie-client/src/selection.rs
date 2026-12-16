@@ -1,0 +1,675 @@
+//! Multi-Run inspection, stopping, and Needs you ordering (ADR 0081, #4833).
+//!
+//! Composes existing catalog operations (`run.list`, `run.report`, `run.stop`)
+//! without hidden transport retries on selected stops or leaking inaccessible
+//! Run data.
+
+use std::collections::HashMap;
+use std::future::IntoFuture;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::needs_you::NeedsYouItem;
+use goodfetch_protocol::run::{
+    Lifecycle, RUN_LIST, RunId, RunIndexRow, RunInstance, RunList, RunListParams, RunReport,
+};
+use serde_json::Value;
+use tokio::sync::Notify;
+
+use crate::answer::Answer;
+use crate::connection::ClientConnection;
+use crate::connection_type::Connection;
+use crate::error::Error;
+use crate::run_view::RunView;
+
+/// Cooperative cancellation handle for multi-Run operations ([`inspect_runs`],
+/// [`stop_runs`]).
+///
+/// Calling [`Self::cancel`] stops remaining unsent items without wire sends and
+/// aborts any in-flight call so callers can distinguish unsent targets from
+/// acknowledged or uncertain outcomes.
+#[derive(Clone, Debug, Default)]
+pub struct SelectionCancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl SelectionCancel {
+    /// Creates a new uncancelled handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation to every operation sharing this handle.
+    pub fn cancel(&self) {
+        if !self.0.cancelled.swap(true, Ordering::AcqRel) {
+            self.0.notify.notify_waiters();
+        }
+    }
+
+    /// Returns whether cancellation has been signalled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Waits until [`Self::cancel`] is called.
+    pub(crate) async fn wait(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Options for inspecting a list of Run IDs ([`inspect_runs`]).
+#[derive(Clone, Debug, Default)]
+pub struct InspectRunsOptions {
+    /// Also read each ended Run's [`RunReport`] through [`RunView::report`].
+    pub include_report: bool,
+    /// Cooperative cancellation handle; remaining IDs are classified as
+    /// [`InspectRunOutcome::Cancelled`] without sending more calls.
+    pub cancel: Option<SelectionCancel>,
+}
+
+impl InspectRunsOptions {
+    /// Creates default inspection options (Run index rows only, uncancelled).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether to also read each ended Run's [`RunReport`].
+    #[must_use]
+    pub fn include_report(mut self, include_report: bool) -> Self {
+        self.include_report = include_report;
+        self
+    }
+
+    /// Attaches a cooperative cancellation handle.
+    #[must_use]
+    pub fn cancel(mut self, cancel: SelectionCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+/// Per-Run outcome reported by [`inspect_runs`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum InspectRunOutcome {
+    /// The authorized Run index returned a row (including `missing` or `erased`
+    /// rows, keeping `lifecycle`, `verdict`, and `completeness` separate).
+    Inspected {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The authorized Run index row.
+        row: RunIndexRow,
+        /// The Run's report when `include_report` was requested for an ended Run.
+        report: Option<Answer<RunReport>>,
+        /// Non-authorization error from reading the report, when requested.
+        report_error: Option<Error>,
+    },
+    /// The Run ID was absent from the authorized Run index.
+    NotFound {
+        /// The Run's ID.
+        run_id: RunId,
+    },
+    /// The caller lacked permission to inspect this Run (without leaking data).
+    Denied {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The authorization refusal from the engine.
+        error: Error,
+    },
+    /// Inspection was cancelled before this Run ID finished.
+    Cancelled {
+        /// The Run's ID.
+        run_id: RunId,
+    },
+    /// Another error prevented inspecting this Run ID.
+    Failed {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The error returned.
+        error: Error,
+    },
+}
+
+impl InspectRunOutcome {
+    /// The Run ID this outcome describes.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        match self {
+            Self::Inspected { run_id, .. }
+            | Self::NotFound { run_id }
+            | Self::Denied { run_id, .. }
+            | Self::Cancelled { run_id }
+            | Self::Failed { run_id, .. } => run_id,
+        }
+    }
+}
+
+/// One selected Run target for [`stop_runs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRunTarget {
+    /// The Run ID to stop.
+    pub run_id: RunId,
+    /// Optional continuity token (`run_instance`) checked atomically at the
+    /// applying owner so discard-and-reuse leaves any replacement Run untouched.
+    pub expected_instance: Option<RunInstance>,
+    /// Optional safe-point stop timeout: `None` uses the Run's `timeout.close`,
+    /// `Some(None)` disables the timeout, and `Some(Some(d))` bounds the wait.
+    pub timeout: Option<Option<Duration>>,
+}
+
+impl StopRunTarget {
+    /// Targets `run_id` with default timeout and no continuity guard.
+    #[must_use]
+    pub fn new(run_id: RunId) -> Self {
+        Self {
+            run_id,
+            expected_instance: None,
+            timeout: None,
+        }
+    }
+
+    /// Requires the applying owner to verify `expected_instance` atomically
+    /// with the stop.
+    #[must_use]
+    pub fn expected_instance(mut self, expected_instance: RunInstance) -> Self {
+        self.expected_instance = Some(expected_instance);
+        self
+    }
+
+    /// Bounds the stop wait to `timeout`.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(Some(timeout));
+        self
+    }
+
+    /// Waits for the stop as long as the Connection lasts (`timeout: null`).
+    #[must_use]
+    pub fn no_timeout(mut self) -> Self {
+        self.timeout = Some(None);
+        self
+    }
+}
+
+impl From<RunId> for StopRunTarget {
+    fn from(run_id: RunId) -> Self {
+        Self::new(run_id)
+    }
+}
+
+/// Options for stopping selected Runs ([`stop_runs`]).
+#[derive(Clone, Debug, Default)]
+pub struct StopRunsOptions {
+    /// Cancels remaining unsent stops and any stop currently in flight.
+    pub cancel: Option<SelectionCancel>,
+}
+
+impl StopRunsOptions {
+    /// Creates default stop options (uncancelled).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches a cooperative cancellation handle.
+    #[must_use]
+    pub fn cancel(mut self, cancel: SelectionCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+/// Per-Run outcome reported by [`stop_runs`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StopRunOutcome {
+    /// The applying owner acknowledged the stop (or returned the finished report).
+    Stopped {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The stopped or finished Run report.
+        report: Answer<RunReport>,
+    },
+    /// Cancelled before any `run.stop` request was sent for this Run ID.
+    Unsent {
+        /// The Run's ID.
+        run_id: RunId,
+    },
+    /// Sent with automatic replay suppressed, and the reply was lost, timed
+    /// out, or cancelled in flight; reconcile through authorized reads.
+    Uncertain {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The error that left the outcome uncertain.
+        error: Error,
+    },
+    /// The engine refused the stop (authorization, missing Run, or continuity).
+    Refused {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The refusal from the engine.
+        error: Error,
+        /// True when `run_conflict` rejected stale or unproved Run continuity.
+        continuity_failed: bool,
+    },
+    /// Another error prevented stopping this Run.
+    Failed {
+        /// The Run's ID.
+        run_id: RunId,
+        /// The error returned.
+        error: Error,
+    },
+}
+
+impl StopRunOutcome {
+    /// The Run ID this outcome describes.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        match self {
+            Self::Stopped { run_id, .. }
+            | Self::Unsent { run_id }
+            | Self::Uncertain { run_id, .. }
+            | Self::Refused { run_id, .. }
+            | Self::Failed { run_id, .. } => run_id,
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<&SelectionCancel>) -> bool {
+    cancel.is_some_and(SelectionCancel::is_cancelled)
+}
+
+fn is_authorization_refusal(error: &Error) -> bool {
+    let code = error.code();
+    code == ErrorCode::TOKEN_NOT_AUTHORIZED
+        || code.as_str() == "unauthorized"
+        || code.as_str() == "permission_denied"
+}
+
+fn is_stop_uncertain(error: &Error) -> bool {
+    matches!(
+        error.code(),
+        ErrorCode::CONNECTION_LOST | ErrorCode::DEADLINE_EXCEEDED | ErrorCode::CALL_CANCELLED
+    )
+}
+
+fn is_stop_refusal(error: &Error) -> bool {
+    error.code() == ErrorCode::RUN_CONFLICT
+        || error.code() == ErrorCode::RUN_NOT_FOUND
+        || is_authorization_refusal(error)
+}
+
+async fn race_cancel<T>(
+    cancel: Option<&SelectionCancel>,
+    future: impl IntoFuture<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let future = future.into_future();
+    let Some(cancel) = cancel else {
+        return future.await;
+    };
+    tokio::select! {
+        biased;
+        () = cancel.wait() => Err(Error::cancelled_by_program()),
+        outcome = future => outcome,
+    }
+}
+
+async fn inspect_runs_with<F, Fut, O>(
+    run_ids: &[RunId],
+    options: InspectRunsOptions,
+    list_runs: F,
+    open_run: O,
+) -> Vec<InspectRunOutcome>
+where
+    F: FnOnce(RunListParams) -> Fut,
+    Fut: IntoFuture<Output = Result<RunList, Error>>,
+    O: Fn(&RunId) -> Result<RunView, Error>,
+{
+    if run_ids.is_empty() {
+        return Vec::new();
+    }
+    let cancel = options.cancel.as_ref();
+    if is_cancelled(cancel) {
+        return run_ids
+            .iter()
+            .cloned()
+            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
+            .collect();
+    }
+
+    let params = RunListParams {
+        run_ids: run_ids.to_vec(),
+        ..RunListParams::default()
+    };
+    let listed = match race_cancel(cancel, list_runs(params)).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            if is_cancelled(cancel) {
+                return run_ids
+                    .iter()
+                    .cloned()
+                    .map(|run_id| InspectRunOutcome::Cancelled { run_id })
+                    .collect();
+            }
+            if is_authorization_refusal(&error) {
+                return run_ids
+                    .iter()
+                    .cloned()
+                    .map(|run_id| InspectRunOutcome::Denied {
+                        run_id,
+                        error: error.clone_without_source(),
+                    })
+                    .collect();
+            }
+            return run_ids
+                .iter()
+                .cloned()
+                .map(|run_id| InspectRunOutcome::Failed {
+                    run_id,
+                    error: error.clone_without_source(),
+                })
+                .collect();
+        }
+    };
+
+    let mut rows_by_id: HashMap<RunId, RunIndexRow> = listed
+        .runs
+        .into_iter()
+        .map(|row| (row.run_id.clone(), row))
+        .collect();
+
+    let mut outcomes = Vec::with_capacity(run_ids.len());
+    for run_id in run_ids {
+        if is_cancelled(cancel) {
+            outcomes.push(InspectRunOutcome::Cancelled {
+                run_id: run_id.clone(),
+            });
+            continue;
+        }
+        let Some(row) = rows_by_id.remove(run_id) else {
+            outcomes.push(InspectRunOutcome::NotFound {
+                run_id: run_id.clone(),
+            });
+            continue;
+        };
+        if !options.include_report || row.lifecycle == Lifecycle::Running {
+            outcomes.push(InspectRunOutcome::Inspected {
+                run_id: run_id.clone(),
+                row,
+                report: None,
+                report_error: None,
+            });
+            continue;
+        }
+        let view = match open_run(run_id) {
+            Ok(view) => view,
+            Err(error) => {
+                outcomes.push(InspectRunOutcome::Failed {
+                    run_id: run_id.clone(),
+                    error,
+                });
+                continue;
+            }
+        };
+        match race_cancel(cancel, view.report()).await {
+            Ok(report) => outcomes.push(InspectRunOutcome::Inspected {
+                run_id: run_id.clone(),
+                row,
+                report: Some(report),
+                report_error: None,
+            }),
+            Err(report_error) => {
+                if is_cancelled(cancel) {
+                    outcomes.push(InspectRunOutcome::Cancelled {
+                        run_id: run_id.clone(),
+                    });
+                } else if is_authorization_refusal(&report_error) {
+                    outcomes.push(InspectRunOutcome::Denied {
+                        run_id: run_id.clone(),
+                        error: report_error,
+                    });
+                } else {
+                    outcomes.push(InspectRunOutcome::Inspected {
+                        run_id: run_id.clone(),
+                        row,
+                        report: None,
+                        report_error: Some(report_error),
+                    });
+                }
+            }
+        }
+        view.close();
+    }
+    outcomes
+}
+
+async fn stop_runs_with<O>(
+    targets: Vec<StopRunTarget>,
+    options: StopRunsOptions,
+    open_run: O,
+) -> Vec<StopRunOutcome>
+where
+    O: Fn(&RunId) -> Result<RunView, Error>,
+{
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let cancel = options.cancel.as_ref();
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for target in targets {
+        if is_cancelled(cancel) {
+            outcomes.push(StopRunOutcome::Unsent {
+                run_id: target.run_id,
+            });
+            continue;
+        }
+        let view = match open_run(&target.run_id) {
+            Ok(view) => view,
+            Err(error) => {
+                outcomes.push(StopRunOutcome::Failed {
+                    run_id: target.run_id,
+                    error,
+                });
+                continue;
+            }
+        };
+        let mut call = view.stop().no_resend();
+        if let Some(expected_instance) = target.expected_instance {
+            call = call.expected_instance(expected_instance);
+        }
+        match target.timeout {
+            Some(Some(timeout)) => call = call.timeout(timeout),
+            Some(None) => call = call.no_timeout(),
+            None => {}
+        }
+        match race_cancel(cancel, call).await {
+            Ok(report) => outcomes.push(StopRunOutcome::Stopped {
+                run_id: target.run_id,
+                report,
+            }),
+            Err(error) => {
+                if is_stop_uncertain(&error) {
+                    outcomes.push(StopRunOutcome::Uncertain {
+                        run_id: target.run_id,
+                        error,
+                    });
+                } else if is_stop_refusal(&error) {
+                    let continuity_failed = error.code() == ErrorCode::RUN_CONFLICT;
+                    outcomes.push(StopRunOutcome::Refused {
+                        run_id: target.run_id,
+                        error,
+                        continuity_failed,
+                    });
+                } else {
+                    outcomes.push(StopRunOutcome::Failed {
+                        run_id: target.run_id,
+                        error,
+                    });
+                }
+            }
+        }
+        view.close();
+    }
+    outcomes
+}
+
+/// Inspects each Run ID in `run_ids` using an authorized, filter-independent
+/// `run.list` lookup (`run_ids`) — preserving `missing` and `erased` rows and
+/// reporting `lifecycle`, `verdict`, and `completeness` separately with zero
+/// Run starts. Empty input sends zero wire calls.
+pub async fn inspect_runs(
+    connection: &impl Connection,
+    run_ids: &[RunId],
+    options: InspectRunsOptions,
+) -> Vec<InspectRunOutcome> {
+    inspect_runs_with(
+        run_ids,
+        options,
+        |params| async move {
+            let value = serde_json::to_value(params).map_err(Error::shape)?;
+            let raw: Value = connection.call(RUN_LIST.name).params(value).await?;
+            serde_json::from_value(raw).map_err(Error::shape)
+        },
+        |run_id| connection.open_run(run_id),
+    )
+    .await
+}
+
+/// Stops each selected Run in `targets` without automatic transport resend
+/// (`no_resend`), verifying `expected_instance` atomically at the applying
+/// owner when provided.
+///
+/// Cancelling `options.cancel` midway distinguishes [`StopRunOutcome::Unsent`]
+/// targets from acknowledged [`StopRunOutcome::Stopped`] or in-flight
+/// [`StopRunOutcome::Uncertain`] stops, with zero starts and zero retries.
+pub async fn stop_runs<T: Into<StopRunTarget>>(
+    connection: &impl Connection,
+    targets: impl IntoIterator<Item = T>,
+    options: StopRunsOptions,
+) -> Vec<StopRunOutcome> {
+    let targets: Vec<StopRunTarget> = targets.into_iter().map(Into::into).collect();
+    stop_runs_with(targets, options, |run_id| connection.open_run(run_id)).await
+}
+
+/// Orders Needs you items by parsed instant (`since`) ascending, then `id`
+/// ascending (ADR 0031 / #4833 AC4).
+#[must_use]
+pub fn sort_needs_you_items(items: &[NeedsYouItem]) -> Vec<NeedsYouItem> {
+    let mut ordered = items.to_vec();
+    ordered.sort_by(|left, right| {
+        left.since
+            .cmp(&right.since)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    ordered
+}
+
+impl ClientConnection {
+    /// Inspects each Run ID in `run_ids` over this [`ClientConnection`], as
+    /// [`inspect_runs`] does.
+    pub async fn inspect_runs(
+        &self,
+        run_ids: &[RunId],
+        options: InspectRunsOptions,
+    ) -> Vec<InspectRunOutcome> {
+        inspect_runs_with(
+            run_ids,
+            options,
+            |params| self.call::<RunList>(RUN_LIST.name, &params),
+            |run_id| self.open_run(run_id),
+        )
+        .await
+    }
+
+    /// Stops each selected Run in `targets` over this [`ClientConnection`], as
+    /// [`stop_runs`] does.
+    pub async fn stop_runs<T: Into<StopRunTarget>>(
+        &self,
+        targets: impl IntoIterator<Item = T>,
+        options: StopRunsOptions,
+    ) -> Vec<StopRunOutcome> {
+        let targets: Vec<StopRunTarget> = targets.into_iter().map(Into::into).collect();
+        stop_runs_with(targets, options, |run_id| self.open_run(run_id)).await
+    }
+}
+
+/// C-SEND-SYNC: selection options, cancel handles, targets, and outcomes move
+/// across threads freely (ADR 0081).
+const _: () = {
+    const fn send_sync_static<T: Send + Sync + 'static>() {}
+    send_sync_static::<SelectionCancel>();
+    send_sync_static::<InspectRunsOptions>();
+    send_sync_static::<InspectRunOutcome>();
+    send_sync_static::<StopRunTarget>();
+    send_sync_static::<StopRunsOptions>();
+    send_sync_static::<StopRunOutcome>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use goodfetch_protocol::needs_you::NeedsYouItem;
+    use serde_json::Map;
+
+    use super::{SelectionCancel, sort_needs_you_items};
+
+    fn item(id: &str, secs: u64, nanos: u32) -> NeedsYouItem {
+        NeedsYouItem {
+            id: id.to_owned(),
+            kind: "run_stopped_by_limit".to_owned(),
+            since: UNIX_EPOCH + Duration::new(secs, nanos),
+            run: None,
+            schedule: None,
+            summary: format!("item {id}"),
+            actions: Vec::new(),
+            details: Map::new(),
+        }
+    }
+
+    #[test]
+    fn sort_needs_you_items_orders_by_parsed_time_then_id() {
+        let items = vec![
+            item("b", 1_700_000_010, 0),
+            item("a", 1_700_000_010, 0),
+            item("late-subsec", 1_700_000_005, 500_000_000),
+            item("early-subsec", 1_700_000_005, 50_000_000),
+        ];
+        let ordered = sort_needs_you_items(&items);
+        let ids: Vec<&str> = ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["early-subsec", "late-subsec", "a", "b"]);
+    }
+
+    #[test]
+    fn selection_cancel_signals_and_wakes() {
+        goodfetch_test_support::runtime().block_on(async {
+            let cancel = SelectionCancel::new();
+            assert!(!cancel.is_cancelled());
+            let cloned = cancel.clone();
+            let waiter = tokio::spawn(async move {
+                cloned.wait().await;
+            });
+            cancel.cancel();
+            assert!(cancel.is_cancelled());
+            waiter.await.unwrap();
+        });
+    }
+}

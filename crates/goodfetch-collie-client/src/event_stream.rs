@@ -370,6 +370,7 @@ impl Flow {
                     // A published stream's events come on the Connection's
                     // event stream, its call only arming them.
                     streams_itself,
+                    resend: true,
                 });
                 (call, None)
             }

@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams, RunProgress, RunReport};
+use goodfetch_protocol::run::{
+    RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
+};
 
 use super::{Call, EventIter, KeyValueStoreView, RunTrace, SaveFile};
 use crate::answer::Answer;
@@ -19,6 +21,11 @@ impl RunView {
     /// The blocking face of `inner`.
     pub(crate) fn new(inner: crate::RunView) -> Self {
         Self { inner }
+    }
+
+    /// Unwraps the underlying async [`crate::RunView`].
+    pub(crate) fn into_inner(self) -> crate::RunView {
+        self.inner
     }
 
     /// The Run's ID, which names it for good. Read without a round trip.
@@ -53,6 +60,16 @@ impl RunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn report(&self) -> Call<Answer<RunReport>, RunParams> {
         Call::new(self.inner.report(), self.inner.runtime())
+    }
+
+    /// Stops the Run at its next safe point with a Checkpoint and answers its
+    /// Run report (ADR 0081), blocking the calling thread. Call
+    /// `.expected_instance(...)` to verify Run instance continuity atomically
+    /// at the applying owner.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn stop(&self) -> Call<Answer<RunReport>, RunStopParams> {
+        Call::new(self.inner.stop(), self.inner.runtime())
     }
 
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps

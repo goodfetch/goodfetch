@@ -66,12 +66,13 @@ pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind,
 pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
     Effect, EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
-    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator,
-    LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page, Query, RawCall,
-    Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
-    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
-    TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
-    verify_webhook, verify_webhook_with,
+    HandlerlessStart, Identities, InspectRunOutcome, InspectRunsOptions, KeyValueStore,
+    KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
+    MoneyError, Page, Query, RawCall, Response, RoleOptions, Run, RunTrace, RunView, SaveFile,
+    Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest, SelectionCancel,
+    Session, Start, StopRunOutcome, StopRunTarget, StopRunsOptions, StoredBytes, TextInput,
+    TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, inspect_runs, logging,
+    schemars, secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;
@@ -117,7 +118,7 @@ pub use goodfetch_protocol::page::read::{
     UnreadField, UnreadReason, ValueField,
 };
 pub use goodfetch_protocol::run::{
-    CatalogTarget, Recording, RecordingMode, RunId, RunReport, StartedAs, Tags,
+    CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs, Tags,
 };
 pub use goodfetch_protocol::schedule::{
     CronTrigger, EveryTrigger, PreviewOccurrence, RecipeTarget, RunTarget,

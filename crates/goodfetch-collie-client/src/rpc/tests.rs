@@ -49,6 +49,7 @@ fn abandoning_an_uncapped_call_releases_its_waiter_without_a_reply() {
                 notified: None,
                 on_sent: None,
                 streams_itself: false,
+                resend: true,
             };
             let id = sender.call_noted(call, false);
             let admitted = id.get().expect("the preceding call released its place");
@@ -128,6 +129,7 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
                     notified: None,
                     on_sent: None,
                     streams_itself: false,
+                    resend: true,
                 },
                 None,
                 false,
@@ -153,6 +155,7 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
                 notified: None,
                 on_sent: None,
                 streams_itself: false,
+                resend: true,
             },
             None,
             true,
@@ -171,6 +174,7 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
                     notified: None,
                     on_sent: None,
                     streams_itself: false,
+                    resend: true,
                 },
                 None,
                 false,
@@ -241,6 +245,7 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
                 notified: None,
                 on_sent: None,
                 streams_itself: false,
+                resend: true,
             },
             None,
             true,
@@ -259,6 +264,7 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
                     notified: None,
                     on_sent: None,
                     streams_itself: false,
+                    resend: true,
                 },
                 None,
                 false,
@@ -312,4 +318,26 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
         let parsed: Value = serde_json::from_slice(sent.line()).unwrap();
         assert_eq!(parsed["id"], id_fresh);
     });
+}
+
+#[test]
+fn resend_false_suppresses_again_replay_for_idempotent_calls() {
+    let stop_line = br#"{"jsonrpc":"2.0","id":1,"method":"run.stop","params":{"run_id":"r1"}}"#;
+    assert!(
+        super::again::Again::of("run.stop", stop_line, false, true).is_some(),
+        "ordinary run.stop remains eligible for reconnect resend"
+    );
+    assert!(
+        super::again::Again::of("run.stop", stop_line, false, false).is_none(),
+        "resend=false must suppress reconnect resend on run.stop"
+    );
+    let start_line = br#"{"jsonrpc":"2.0","id":2,"method":"run.start","params":{"run_id":"r2"}}"#;
+    assert!(
+        super::again::Again::of("run.start", start_line, false, true).is_some(),
+        "ordinary run.start remains eligible for reconnect resend"
+    );
+    assert!(
+        super::again::Again::of("run.start", start_line, false, false).is_none(),
+        "resend=false must suppress reconnect resend on run.start"
+    );
 }

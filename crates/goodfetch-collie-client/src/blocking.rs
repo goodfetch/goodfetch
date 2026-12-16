@@ -29,6 +29,7 @@ pub use key_value_store::{KeyValueStore, KeyValueStoreView};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
+pub use selection::{inspect_runs, stop_runs};
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 
@@ -39,6 +40,7 @@ mod locator;
 mod run_copies;
 mod run_view;
 mod schedules;
+mod selection;
 mod start;
 /// The blocking twins of the handles, which `xtask codegen` writes.
 #[path = "generated/blocking.rs"]
@@ -407,6 +409,15 @@ impl<T, P> Call<T, P> {
     pub fn no_timeout(self) -> Self {
         Self {
             call: self.call.no_timeout(),
+            ..self
+        }
+    }
+
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(self) -> Self {
+        Self {
+            call: self.call.no_resend(),
             ..self
         }
     }

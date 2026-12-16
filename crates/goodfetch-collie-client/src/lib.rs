@@ -65,6 +65,7 @@ mod run_view;
 mod schedules;
 mod schema;
 mod secrets;
+mod selection;
 pub mod settings;
 mod sync;
 #[cfg(feature = "test-util")]
@@ -111,5 +112,9 @@ pub use schema::{Schema, SchemaError, to_json};
 /// so that a program's derive is the SDK's version (ADR 0082).
 pub use schemars;
 pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
+pub use selection::{
+    InspectRunOutcome, InspectRunsOptions, SelectionCancel, StopRunOutcome, StopRunTarget,
+    StopRunsOptions, inspect_runs, sort_needs_you_items, stop_runs,
+};
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

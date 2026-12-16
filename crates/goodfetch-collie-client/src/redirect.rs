@@ -66,6 +66,7 @@ impl RedirectSlot {
         params: OutgoingParams,
         timeout: Option<Deadline>,
         engine_cancels: bool,
+        resend: bool,
         original: Error,
     ) -> Result<Value, Error> {
         let Some(redirector) = self.0.get() else {
@@ -78,6 +79,7 @@ impl RedirectSlot {
                 params,
                 timeout,
                 engine_cancels,
+                resend,
                 original,
             )
             .await
@@ -311,6 +313,7 @@ impl Redirector {
             notified: None,
             on_sent: None,
             streams_itself: false,
+            resend: false,
         });
         let greeted = match expiry {
             Some(expiry) => {
@@ -338,6 +341,7 @@ impl Redirector {
         params: OutgoingParams,
         timeout: Option<Deadline>,
         engine_cancels: bool,
+        resend: bool,
         original: Error,
     ) -> Result<Value, Error> {
         let guard = self.open_channel(advertise_url, timeout, original).await?;
@@ -355,6 +359,7 @@ impl Redirector {
                     notified: None,
                     on_sent: None,
                     streams_itself: false,
+                    resend,
                 },
                 engine_cancels,
             ),
@@ -387,6 +392,7 @@ impl Redirector {
             notified: Some(notified),
             on_sent: None,
             streams_itself: true,
+            resend: true,
         });
         Ok(RedirectedStream {
             sender: guard.into_inner(),

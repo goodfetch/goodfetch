@@ -278,6 +278,7 @@ impl Published {
                 notified: Some(notified),
                 on_sent: None,
                 streams_itself: true,
+                resend: true,
             },
             CREDITS,
         );

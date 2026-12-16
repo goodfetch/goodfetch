@@ -16,8 +16,8 @@ use goodfetch_protocol::key_value_store::{
     ValueInvalidDetails, ValueInvalidReason,
 };
 use goodfetch_protocol::run::{
-    RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RecordingSaveAsParams, RecordingSaved, RunId,
-    RunParams, RunProgress, RunProgressParams, RunReport,
+    RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RecordingSaveAsParams,
+    RecordingSaved, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStopParams,
 };
 use goodfetch_protocol::run_trace::{RUN_TRACE, RunTraceResult};
 use goodfetch_protocol::schema_validator::{SCHEMA_VALIDATOR_FAILED, SchemaValidatorFailedDetails};
@@ -155,6 +155,26 @@ impl RunView {
                 run_id: self.run_id.clone(),
             },
         )
+    }
+
+    /// Stops the Run at its next safe point with a Checkpoint and answers its
+    /// Run report (ADR 0081). Takes no writer role on the view; call
+    /// `.expected_instance(...)` to verify Run instance continuity atomically
+    /// at the applying owner.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn stop(&self) -> Call<Answer<RunReport>, RunStopParams> {
+        warn_operation(RUN_STOP.name);
+        self.core
+            .view_call(
+                RUN_STOP.name,
+                RunStopParams {
+                    run_id: self.run_id.clone(),
+                    timeout: None,
+                    expected_instance: None,
+                },
+            )
+            .wire_timeout("timeout.close")
     }
 
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps

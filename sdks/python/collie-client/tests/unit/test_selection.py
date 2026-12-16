@@ -52,6 +52,12 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
+    from goodfetch_collie_client.run import AsyncRun
+    from goodfetch_collie_client.selection import (
+        InspectRunOutcome,
+        StartRunOutcome,
+        StopRunOutcome,
+    )
 
 
 class _ScriptedPeer(ByteStream):
@@ -307,6 +313,7 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
             "r-erased",
             "r-none",
         ]
+        empty_tags: list[str] = []
         peer.reply(
             {
                 "jsonrpc": "2.0",
@@ -318,7 +325,7 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
                             "location": "runs/r-missing",
                             "kind": "collie",
                             "needs": "collie",
-                            "tags": [],
+                            "tags": empty_tags,
                             "lifecycle": "stopped",
                             "verdict": "rejected",
                             "completeness": "incomplete",
@@ -332,7 +339,7 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
                             "location": "runs/r-erased",
                             "kind": "collie",
                             "needs": "collie",
-                            "tags": [],
+                            "tags": empty_tags,
                             "lifecycle": "finished",
                             "verdict": "verified",
                             "completeness": "unverified",
@@ -346,7 +353,7 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
             }
         )
 
-    inspect_result = []
+    inspect_result: list[InspectRunOutcome] = []
 
     async def run_inspect() -> None:
         inspect_result.extend(
@@ -404,7 +411,7 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
             }
         )
 
-    stop_result = []
+    stop_result: list[StopRunOutcome] = []
 
     async def run_stop() -> None:
         stop_result.extend(
@@ -515,6 +522,7 @@ def test_sync_inspect_and_stop_runs_parity() -> None:
             del timeout
             assert operation == "run.list"
             assert params == {"run_ids": ["r-1"]}
+            empty_tags: list[str] = []
             return {
                 "runs": [
                     {
@@ -522,7 +530,7 @@ def test_sync_inspect_and_stop_runs_parity() -> None:
                         "location": "runs/r-1",
                         "kind": "collie",
                         "needs": "collie",
-                        "tags": [],
+                        "tags": empty_tags,
                         "lifecycle": "running",
                         "started_at": "2026-12-01T09:00:00Z",
                         "presence": "present",
@@ -673,7 +681,7 @@ async def test_async_run_selection_review_isolation_detached_and_auth() -> None:
             }
         )
 
-    outcomes = []
+    outcomes: list[StartRunOutcome[AsyncRun]] = []
 
     async def run_start() -> None:
         outcomes.extend(
@@ -737,8 +745,8 @@ async def test_async_run_selection_no_resend_on_reconnect() -> None:
     planned_id = review.planned[0].run_id
     direct_id = "01j00000000000000000000001"
 
-    selection_outcomes = []
-    direct_runs = []
+    selection_outcomes: list[StartRunOutcome[AsyncRun]] = []
+    direct_runs: list[AsyncRun] = []
 
     async def run_selection() -> None:
         selection_outcomes.extend(
@@ -825,7 +833,7 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
     sel.add(SelectedRunSpec.run())
     review = sel.review()
 
-    outcomes = []
+    outcomes: list[StartRunOutcome[AsyncRun]] = []
 
     async def run_expiry() -> None:
         outcomes.extend(
@@ -867,7 +875,7 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
     sel2.add(SelectedRunSpec.run())
     sel2.add(SelectedRunSpec.run())
     review2 = sel2.review()
-    outcomes2 = []
+    outcomes2: list[StartRunOutcome[AsyncRun]] = []
 
     async def run_overload() -> None:
         outcomes2.extend(
@@ -964,7 +972,7 @@ async def test_async_run_selection_4870_queued_cancel_preserves_started() -> Non
     sel.add(SelectedRunSpec.run(label="queued-behind-cap"))
     review = sel.review()
     cancel = SelectionCancel()
-    outcomes = []
+    outcomes: list[StartRunOutcome[AsyncRun]] = []
 
     async def run_start() -> None:
         outcomes.extend(
@@ -1023,7 +1031,7 @@ async def test_async_stop_runs_mid_flight_cancel_aborts_and_leaves_rest_unsent()
     conn = await _open_client(peer)
     adapter = _FakeAsyncConnection(conn)
     cancel = SelectionCancel()
-    outcomes = []
+    outcomes: list[StopRunOutcome] = []
 
     async def run_stop() -> None:
         outcomes.extend(

@@ -14,8 +14,11 @@ from goodfetch_collie_client.generated.errors import (
     SettingNotApplicableError,
 )
 from goodfetch_collie_client.generated.models import (
+    Asked,
     FieldLocator,
+    FieldLocator2,
     FormatsRequest,
+    MarkdownFormat,
     PageField,
     ValueField,
 )
@@ -131,12 +134,18 @@ async def test_async_read_frames_params_and_decodes_result() -> None:
     async with async_connect_over(fake) as foxhound:
         result = await foxhound.read(
             "https://news.test/start",
-            formats=FormatsRequest(markdown=True, links=True),
+            formats=FormatsRequest(
+                markdown=MarkdownFormat(Asked(True)),
+                links=Asked(True),
+            ),
             fields={
                 "author": PageField(
                     ValueField(
                         locator=FieldLocator(
-                            kind="xpath", selector="//meta[@name='author']/@content"
+                            FieldLocator2(
+                                kind="xpath",
+                                selector="//meta[@name='author']/@content",
+                            )
                         )
                     )
                 )

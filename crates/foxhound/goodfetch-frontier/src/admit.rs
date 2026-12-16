@@ -404,10 +404,13 @@ pub fn admit_keyed(
     admit_keyed_inner(
         connection,
         invariants,
-        (given, keyed),
-        entering,
+        KeyedCandidate {
+            given,
+            keyed,
+            entering,
+            capture_proof: false,
+        },
         admitting,
-        false,
         add,
     )
     .map(|outcome| outcome.enqueued)
@@ -431,23 +434,38 @@ pub fn admit_keyed_with_proof(
     admit_keyed_inner(
         connection,
         invariants,
-        (given, keyed),
-        entering,
+        KeyedCandidate {
+            given,
+            keyed,
+            entering,
+            capture_proof: true,
+        },
         admitting,
-        true,
         add,
     )
+}
+
+#[derive(Clone, Copy)]
+struct KeyedCandidate<'a> {
+    given: &'a str,
+    keyed: &'a Keyed,
+    entering: Entering<'a>,
+    capture_proof: bool,
 }
 
 fn admit_keyed_inner(
     connection: &Connection,
     invariants: &Invariants,
-    (given, keyed): (&str, &Keyed),
-    entering: Entering<'_>,
+    candidate: KeyedCandidate<'_>,
     admitting: &mut Admitting,
-    capture_proof: bool,
     add: impl FnOnce(&Url) -> rusqlite::Result<String>,
 ) -> rusqlite::Result<AdmittedWithProof> {
+    let KeyedCandidate {
+        given,
+        keyed,
+        entering,
+        capture_proof,
+    } = candidate;
     match &keyed.0 {
         Ok(measured) => admit_measured(
             connection,

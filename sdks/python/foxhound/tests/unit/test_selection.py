@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import anyio
-import anyio.lowlevel
 import pytest
 from goodfetch_collie_client.generated.errors import CallCancelledError, ProgramError
+from goodfetch_collie_client.generated.models import (
+    Asked,
+    FormatsRequest,
+    MarkdownFormat,
+)
 from goodfetch_collie_client.selection import SelectionCancel, UnsentReason
 from goodfetch_foxhound.generated.models import (
     CrawlExtraction,
-    FormatsRequest,
     RequestSeed,
 )
 from goodfetch_foxhound.selection import (
@@ -18,6 +23,10 @@ from goodfetch_foxhound.selection import (
     SelectedCrawlSpec,
     StartCrawlSelectionOptions,
 )
+
+if TYPE_CHECKING:
+    from goodfetch_collie_client.selection import StartRunOutcome
+    from goodfetch_foxhound.crawl_run import AsyncCrawlRun
 
 
 @pytest.mark.anyio
@@ -39,7 +48,9 @@ async def test_async_crawl_selection_review_stale_and_detached_resend_false() ->
     selection = AsyncCrawlSelection()
     p0 = selection.add(
         SelectedCrawlSpec.create(
-            CrawlExtraction(formats=FormatsRequest(markdown=True)),
+            CrawlExtraction(
+                formats=FormatsRequest(markdown=MarkdownFormat(Asked(True)))
+            ),
             seeds=[RequestSeed(url="https://example.test/a", label="page")],
             detached=True,
             tags=["nightly"],
@@ -82,7 +93,9 @@ def test_sync_crawl_selection_parity() -> None:
     selection = CrawlSelection()
     selection.add(
         SelectedCrawlSpec.create(
-            CrawlExtraction(formats=FormatsRequest(markdown=True)),
+            CrawlExtraction(
+                formats=FormatsRequest(markdown=MarkdownFormat(Asked(True)))
+            ),
             seeds=[RequestSeed(url="https://example.test/b", label="page")],
             detached=True,
         )
@@ -116,7 +129,7 @@ async def test_async_crawl_selection_cancel_aborts_in_flight_and_waiting() -> No
 
     selection = AsyncCrawlSelection()
     spec = SelectedCrawlSpec.create(
-        CrawlExtraction(formats=FormatsRequest(markdown=True)),
+        CrawlExtraction(formats=FormatsRequest(markdown=MarkdownFormat(Asked(True)))),
         seeds=[RequestSeed(url="https://example.test/c", label="page")],
         detached=True,
     )
@@ -124,7 +137,7 @@ async def test_async_crawl_selection_cancel_aborts_in_flight_and_waiting() -> No
     selection.add(spec)
     review = selection.review()
     cancel = SelectionCancel()
-    outcomes = []
+    outcomes: list[StartRunOutcome[AsyncCrawlRun]] = []
 
     async def run_start() -> None:
         outcomes.extend(

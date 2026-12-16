@@ -22,6 +22,7 @@ from goodfetch_collie_client.generated.models import (
     RecordingMode,
     RunFinishParams,
     RunId,
+    RunInstance,
     RunParams,
     RunProgressParams,
     RunStarted,
@@ -220,10 +221,19 @@ def _finish_params(
     return params
 
 
-def _stop_params(run_id: RunId, timeout: timedelta | NotGiven | None) -> RunStopParams:
+def _stop_params(
+    run_id: RunId,
+    timeout: timedelta | NotGiven | None,
+    *,
+    expected_instance: str | NotGiven | None = not_given,
+) -> RunStopParams:
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
         params.timeout = timeout_of(timeout, "timeout.close")
+    if not isinstance(expected_instance, NotGiven):
+        params.expected_instance = (
+            None if expected_instance is None else RunInstance(expected_instance)
+        )
     return params
 
 
@@ -469,7 +479,10 @@ class AsyncBatchRun(AsyncRun):
         return result_of(CrawlRunReport, answer)
 
     async def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        expected_instance: str | NotGiven | None = not_given,
+        timeout: timedelta | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the batch Run with a Checkpoint and answers its report (`run.stop`).
 
@@ -486,7 +499,9 @@ class AsyncBatchRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(self._host.id, timeout)
+        params = _stop_params(
+            self._host.id, timeout, expected_instance=expected_instance
+        )
         answer = await self._host.call(
             "run.stop", params, timeout_setting="timeout.close"
         )
@@ -686,7 +701,10 @@ class BatchRun(Run):
             raise closed_error("run.finish") from None
 
     def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        expected_instance: str | NotGiven | None = not_given,
+        timeout: timedelta | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the batch Run with a Checkpoint and answers its report (`run.stop`).
 
@@ -704,7 +722,11 @@ class BatchRun(Run):
         """
         try:
             return self._loop.call(
-                functools.partial(self._batch_run.stop, timeout=timeout)
+                functools.partial(
+                    self._batch_run.stop,
+                    expected_instance=expected_instance,
+                    timeout=timeout,
+                )
             )
         except LoopStopped:
             raise closed_error("run.stop") from None

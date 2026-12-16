@@ -39,8 +39,8 @@ if TYPE_CHECKING:
     from collections.abc import (
         Awaitable,
         Callable,
+        Generator,
         Iterable,
-        Iterator,
         Mapping,
         Sequence,
     )
@@ -145,7 +145,7 @@ class SelectionCancel:
         return self.is_cancelled
 
     @contextlib.contextmanager
-    def scope(self) -> Iterator[anyio.CancelScope]:
+    def scope(self) -> Generator[anyio.CancelScope, None, None]:
         """Opens a per-operation `anyio.CancelScope` bound to this handle."""
         token = anyio.lowlevel.current_token()
         scope = anyio.CancelScope()
@@ -185,7 +185,7 @@ def _is_cancelled(
 @contextlib.contextmanager
 def _bind_cancel_scope(
     cancel: SelectionCancel | None,
-) -> Iterator[anyio.CancelScope]:
+) -> Generator[anyio.CancelScope, None, None]:
     if cancel is None:
         with anyio.CancelScope() as scope:
             yield scope
@@ -320,32 +320,37 @@ async def async_inspect_runs(
             continue
         view = await connection.open_run(run_id)
         try:
-            outcome: InspectRunOutcome | None = None
             with _bind_cancel_scope(handle) as report_scope:
                 try:
                     report = await view.report()
-                    outcome = InspectRunOutcome(
-                        kind="inspected", run_id=run_id, row=row, report=report
+                    outcomes.append(
+                        InspectRunOutcome(
+                            kind="inspected", run_id=run_id, row=row, report=report
+                        )
                     )
                 except Exception as report_error:
                     if _is_cancelled(handle, cancelled):
-                        outcome = InspectRunOutcome(
-                            kind="cancelled", run_id=run_id, error=report_error
+                        outcomes.append(
+                            InspectRunOutcome(
+                                kind="cancelled", run_id=run_id, error=report_error
+                            )
                         )
                     elif _is_authorization_refusal(report_error):
-                        outcome = InspectRunOutcome(
-                            kind="denied", run_id=run_id, error=report_error
+                        outcomes.append(
+                            InspectRunOutcome(
+                                kind="denied", run_id=run_id, error=report_error
+                            )
                         )
                     else:
-                        outcome = InspectRunOutcome(
-                            kind="inspected",
-                            run_id=run_id,
-                            row=row,
-                            error=report_error,
+                        outcomes.append(
+                            InspectRunOutcome(
+                                kind="inspected",
+                                run_id=run_id,
+                                row=row,
+                                error=report_error,
+                            )
                         )
-            if outcome is not None:
-                outcomes.append(outcome)
-            elif report_scope.cancelled_caught:
+            if report_scope.cancelled_caught:
                 outcomes.append(
                     InspectRunOutcome(
                         kind="cancelled",
@@ -468,7 +473,6 @@ async def async_stop_runs(
             continue
         view = await connection.open_run(target.run_id)
         try:
-            outcome: StopRunOutcome | None = None
             with _bind_cancel_scope(handle) as stop_scope:
                 try:
                     report = await view.stop(
@@ -476,31 +480,37 @@ async def async_stop_runs(
                         expected_instance=target.expected_instance,
                         resend=False,
                     )
-                    outcome = StopRunOutcome(
-                        kind="stopped", run_id=target.run_id, report=report
+                    outcomes.append(
+                        StopRunOutcome(
+                            kind="stopped", run_id=target.run_id, report=report
+                        )
                     )
                 except Exception as error:
                     if _is_stop_uncertain(error):
-                        outcome = StopRunOutcome(
-                            kind="uncertain", run_id=target.run_id, error=error
+                        outcomes.append(
+                            StopRunOutcome(
+                                kind="uncertain", run_id=target.run_id, error=error
+                            )
                         )
                     elif _is_stop_refusal(error):
-                        outcome = StopRunOutcome(
-                            kind="refused",
-                            run_id=target.run_id,
-                            error=error,
-                            continuity_failed=(
-                                isinstance(error, GoodfetchError)
-                                and error.code == "run_conflict"
-                            ),
+                        outcomes.append(
+                            StopRunOutcome(
+                                kind="refused",
+                                run_id=target.run_id,
+                                error=error,
+                                continuity_failed=(
+                                    isinstance(error, GoodfetchError)
+                                    and error.code == "run_conflict"
+                                ),
+                            )
                         )
                     else:
-                        outcome = StopRunOutcome(
-                            kind="failed", run_id=target.run_id, error=error
+                        outcomes.append(
+                            StopRunOutcome(
+                                kind="failed", run_id=target.run_id, error=error
+                            )
                         )
-            if outcome is not None:
-                outcomes.append(outcome)
-            elif stop_scope.cancelled_caught:
+            if stop_scope.cancelled_caught:
                 outcomes.append(
                     StopRunOutcome(
                         kind="uncertain",
@@ -1200,17 +1210,10 @@ async def dispatch_async_selection(
         if authorize is not None:
             raw_decision = authorize(entry)
             if inspect.isawaitable(raw_decision):
-                decision: DispatchDecision | None = None
+                decision = DispatchDecision.allow()
                 with _bind_cancel_scope(handle) as auth_scope:
                     decision = await raw_decision
-                if decision is None:
-                    if auth_scope.cancelled_caught:
-                        return StartRunOutcome(
-                            kind="unsent",
-                            position=entry.position,
-                            run_id=entry.run_id,
-                            reason=UnsentReason.cancelled(),
-                        )
+                if auth_scope.cancelled_caught:
                     return StartRunOutcome(
                         kind="unsent",
                         position=entry.position,
@@ -1233,15 +1236,17 @@ async def dispatch_async_selection(
             nonlocal dispatched
             dispatched = True
 
-        outcome: StartRunOutcome[_TRun] | None = None
+        recorded: list[StartRunOutcome[_TRun]] = []
         with _bind_cancel_scope(handle) as call_scope:
             try:
                 run = await send(entry, mark_dispatched)
-                outcome = StartRunOutcome(
-                    kind="started",
-                    position=entry.position,
-                    run_id=entry.run_id,
-                    run=run,
+                recorded.append(
+                    StartRunOutcome(
+                        kind="started",
+                        position=entry.position,
+                        run_id=entry.run_id,
+                        run=run,
+                    )
                 )
             except Exception as error:
                 kind, reason = classify_start_error(
@@ -1249,15 +1254,17 @@ async def dispatch_async_selection(
                     dispatched=dispatched,
                     cancelled=_is_cancelled(handle, cancelled),
                 )
-                outcome = StartRunOutcome(
-                    kind=kind,
-                    position=entry.position,
-                    run_id=entry.run_id,
-                    reason=reason,
-                    error=error,
+                recorded.append(
+                    StartRunOutcome(
+                        kind=kind,
+                        position=entry.position,
+                        run_id=entry.run_id,
+                        reason=reason,
+                        error=error,
+                    )
                 )
-        if outcome is not None:
-            return outcome
+        if recorded:
+            return recorded[0]
         cancel_error = _client_cancelled_error(
             "the start call was cancelled before completion"
         )

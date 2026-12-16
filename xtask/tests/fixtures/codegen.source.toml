@@ -13,7 +13,7 @@
 # generators. The final checksum comparison transfers only changed files.
 generator = "xtask codegen"
 generators = ["json-schema-to-typescript 16.0.0", "datamodel-code-generator 0.86.0", "ruff 0.17.1"]
-date = "2026-12-15"
+date = "2026-12-16"
 command = '''
 set -eu
 cargo build --locked -p xtask

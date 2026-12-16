@@ -41,6 +41,7 @@ import {
   type CrawlExtraction,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
+  type CrawlReadResult,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
   type CrawlRunHandlerParams,
@@ -60,6 +61,7 @@ import {
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
+import { readUrl, type ReadOptions } from "./read.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
 /**
@@ -268,6 +270,19 @@ export class Foxhound extends BaseConnection<
    */
   static async connect(options: FoxhoundConnectOptions = {}): Promise<Foxhound> {
     return open(await openEngine(foxhound, options, foxhoundExtraHandlers(options)));
+  }
+
+  /**
+   * Reads one URL directly as a single-seed code-free crawl without following
+   * links, committing its Record to the Run's `pages` Dataset and answering
+   * its metadata, requested formats, extracted fields and outcome in one round
+   * trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level
+   * fields and invalid XPath locators before visiting the URL.
+   *
+   * @experimental
+   */
+  read(url: string, options: ReadOptions = {}): Promise<CrawlReadResult> {
+    return readUrl(this.#connection, this.#crawlHost.calls, url, options);
   }
 
   /**

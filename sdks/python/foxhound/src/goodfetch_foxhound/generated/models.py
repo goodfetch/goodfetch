@@ -15,13 +15,19 @@ from goodfetch_collie_client.generated.models import (
     Checkpoint,
     CleanUpRulesReport,
     Completeness,
+    Contacts,
     EndingError,
     ExplainedSetting,
     FormatsRequest,
     GovernorLevel,
     HumanPause,
+    Image,
     Lifecycle,
+    Link,
     Locator,
+    MainContent,
+    Media,
+    Metadata,
     NothingDone,
     PageField,
     PageId,
@@ -49,6 +55,7 @@ from goodfetch_collie_client.generated.models import (
     SettingsLayer,
     StartedAs,
     StopReason,
+    Table,
     Tags,
     UncertainEffect,
     UnreadField,
@@ -557,6 +564,68 @@ class CrawlNotImportableDetails(BaseModel):
     The module named for workers to import, or the module where the crawl
     was created when none was named.
     """
+
+
+class CrawlReadParams(BaseModel):
+    """
+    What `crawl.read` takes: one URL, optional formats and named fields, and
+    Run-level settings and Limits.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    fields: dict[str, PageField] | None = None
+    """
+    Named fields read from the page beside its formats, each a CSS selector
+    or XPath expression with its Value transform. Top-level names starting
+    with `#` are reserved for the engine and refused before any visit.
+    """
+    formats: FormatsRequest | None = None
+    """
+    The formats to read from the page, as `page.formats` takes them. When
+    omitted and `fields` is empty, defaults to Markdown (`markdown: true`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    limits: list[RunLimit] | None = None
+    """The Run's own Limits, as `run.start` takes them (ADRs 0041 and 0080)."""
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    recording: Recording | None = None
+    """
+    The Response recording the read replays or records (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    recording_bytes: str | None = None
+    """
+    The Response recording's bytes in Base64, when the SDK read the file on
+    the program's machine for `mode: "replay"` (ADR 0105).
+    """
+    run_id: Annotated[
+        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
+    ] = None
+    """The Run's ID, as `run.start` takes it."""
+    settings: dict[str, Any] | None = None
+    """The Run's settings, nested by key: the run layer (ADR 0083)."""
+    tags: Tags | None = None
+    """The Run's opaque tags."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the Run may last, in milliseconds, at least 1, as
+    `timeout.run` for this Run (ADR 0080): absent for the setting's value,
+    `null` for none.
+    """
+    url: str
+    """The URL to read."""
 
 
 class CrawlRequestKeptResponseParams(BaseModel):
@@ -5815,6 +5884,84 @@ class CrawlHookHandleParams(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class CrawlReadResult(BaseModel):
+    """
+    What `crawl.read` answers: the Run's ID, the source and final URLs, the
+    response status and read time, the document title kept separate from raw
+    Markdown bytes, each requested format once, any extracted fields, the
+    seed's admission answer and the crawl request's outcome.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    base_url: str | None = None
+    """
+    The document's base URL, as `page.formats` reports it; absent when no
+    document was committed.
+    """
+    contacts: Contacts | None = None
+    """The page's contacts, when requested."""
+    fetched_at: PointInTime | None = None
+    """
+    When the engine read the page, in UTC (RFC 3339); absent when no
+    document was committed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    fields: dict[str, Any] | None = None
+    """The named fields evaluated on the page, null where absent."""
+    final_url: str | None = None
+    """
+    The document's URL after policy-permitted redirects; absent when no
+    document was committed.
+    """
+    html: str | None = None
+    """The page's HTML, when requested."""
+    images: list[Image] | None = None
+    """The page's images, when requested."""
+    links: list[Link] | None = None
+    """The page's links, when requested; none are visited by `crawl.read`."""
+    main_content: MainContent | None = None
+    """
+    Whether the document has main content, when a main-content format was
+    requested.
+    """
+    markdown: str | None = None
+    """The page's Markdown, unmodified, when requested."""
+    media: list[Media] | None = None
+    """The page's media sources, when requested."""
+    metadata: Metadata | None = None
+    """The page's metadata, when requested."""
+    outcome: CrawlRequestOutcome | None = None
+    """
+    How the single crawl request ended; absent when the seed was not
+    admitted.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    run_id: RunId
+    """
+    The Run's ID, whose `pages` Dataset holds the committed Record when one
+    was kept.
+    """
+    seed: Enqueued
+    """The Frontier's answer to the seed URL."""
+    source_url: str
+    """The URL submitted to `crawl.read`."""
+    status: Annotated[int | None, Field(ge=0, le=65535)] = None
+    """The HTTP status of the document's response; `null` when unavailable."""
+    tables: list[Table] | None = None
+    """The page's tables, when requested."""
+    text: str | None = None
+    """The page's main-content text, when requested."""
+    title: str | None = None
+    """The document's title, kept separate from raw `markdown` bytes."""
 
 
 class CrawlRunHookResult(BaseModel):

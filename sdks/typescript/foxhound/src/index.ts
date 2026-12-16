@@ -86,6 +86,7 @@ export {
   type RetryFailedOptions,
 } from "./crawl-run.ts";
 export { CrawlRunView } from "./crawl-run-view.ts";
+export type { ReadOptions } from "./read.ts";
 export {
   Export,
   type ExportOptions,
@@ -104,6 +105,8 @@ export type {
   CrawlDeclaration,
   CrawlExtraction,
   CrawlHookStage,
+  CrawlReadParams,
+  CrawlReadResult,
   CrawlRequestOutcome,
   CrawlRunProgress,
   CrawlRunReport,

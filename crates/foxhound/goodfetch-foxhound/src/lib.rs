@@ -46,6 +46,7 @@ mod crawl_requests;
 #[cfg(feature = "executable")]
 pub mod executable;
 mod foxhound;
+mod read;
 mod sample;
 pub mod settings;
 mod sync;
@@ -98,6 +99,7 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 };
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+pub use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
     CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar, SinkReport,
@@ -129,6 +131,7 @@ pub use goodfetch_protocol::schedule::{
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
 };
+pub use read::ReadUrl;
 
 #[cfg(doctest)]
 mod docs_samples {

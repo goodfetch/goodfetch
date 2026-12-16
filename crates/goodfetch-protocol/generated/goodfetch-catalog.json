@@ -5117,6 +5117,269 @@
       },
       "type": "object"
     },
+    "CrawlReadParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.read` takes: one URL, optional formats and named fields, and\nRun-level settings and Limits.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PageField"
+          },
+          "arrived_in": "0.1",
+          "description": "Named fields read from the page beside its formats, each a CSS selector\nor XPath expression with its Value transform. Top-level names starting\nwith `#` are reserved for the engine and refused before any visit.",
+          "type": "object"
+        },
+        "formats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FormatsRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The formats to read from the page, as `page.formats` takes them. When\nomitted and `fields` is empty, defaults to Markdown (`markdown: true`)."
+        },
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "The Run's own Limits, as `run.start` takes them (ADRs 0041 and 0080).",
+          "items": {
+            "$ref": "#/$defs/RunLimit"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Response recording the read replays or records (ADR 0105)."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID, as `run.start` takes it.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+          "type": "object"
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "The Run's opaque tags."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's value,\n`null` for none.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlReadResult": {
+      "description": "What `crawl.read` answers: the Run's ID, the source and final URLs, the\nresponse status and read time, the document title kept separate from raw\nMarkdown bytes, each requested format once, any extracted fields, the\nseed's admission answer and the crawl request's outcome.",
+      "properties": {
+        "base_url": {
+          "arrived_in": "0.1",
+          "description": "The document's base URL, as `page.formats` reports it; absent when no\ndocument was committed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contacts": {
+          "$ref": "#/$defs/Contacts",
+          "arrived_in": "0.1",
+          "description": "The page's contacts, when requested."
+        },
+        "fetched_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "When the engine read the page, in UTC (RFC 3339); absent when no\ndocument was committed."
+        },
+        "fields": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The named fields evaluated on the page, null where absent.",
+          "type": "object"
+        },
+        "final_url": {
+          "arrived_in": "0.1",
+          "description": "The document's URL after policy-permitted redirects; absent when no\ndocument was committed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "html": {
+          "arrived_in": "0.1",
+          "description": "The page's HTML, when requested.",
+          "type": "string"
+        },
+        "images": {
+          "arrived_in": "0.1",
+          "description": "The page's images, when requested.",
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": "array"
+        },
+        "links": {
+          "arrived_in": "0.1",
+          "description": "The page's links, when requested; none are visited by `crawl.read`.",
+          "items": {
+            "$ref": "#/$defs/Link"
+          },
+          "type": "array"
+        },
+        "main_content": {
+          "$ref": "#/$defs/MainContent",
+          "arrived_in": "0.1",
+          "description": "Whether the document has main content, when a main-content format was\nrequested."
+        },
+        "markdown": {
+          "arrived_in": "0.1",
+          "description": "The page's Markdown, unmodified, when requested.",
+          "type": "string"
+        },
+        "media": {
+          "arrived_in": "0.1",
+          "description": "The page's media sources, when requested.",
+          "items": {
+            "$ref": "#/$defs/Media"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata",
+          "arrived_in": "0.1",
+          "description": "The page's metadata, when requested."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "How the single crawl request ended; absent when the seed was not\nadmitted."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID, whose `pages` Dataset holds the committed Record when one\nwas kept."
+        },
+        "seed": {
+          "$ref": "#/$defs/Enqueued",
+          "arrived_in": "0.1",
+          "description": "The Frontier's answer to the seed URL."
+        },
+        "source_url": {
+          "arrived_in": "0.1",
+          "description": "The URL submitted to `crawl.read`.",
+          "type": "string"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The HTTP status of the document's response; `null` when unavailable.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tables": {
+          "arrived_in": "0.1",
+          "description": "The page's tables, when requested.",
+          "items": {
+            "$ref": "#/$defs/Table"
+          },
+          "type": "array"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The page's main-content text, when requested.",
+          "type": "string"
+        },
+        "title": {
+          "arrived_in": "0.1",
+          "description": "The document's title, kept separate from raw `markdown` bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "source_url",
+        "seed"
+      ],
+      "type": "object"
+    },
     "CrawlRequest": {
       "description": "One work item of a crawl as its handler receives it (ADR 0093).",
       "properties": {
@@ -40996,6 +41259,25 @@
       {
         "arrived_in": "0.1",
         "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "crawl.read",
+        "params": {
+          "$ref": "#/$defs/CrawlReadParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/CrawlReadResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
         "description": "Runs one Label's handler as the crawl wired it on one saved document or Response recording, in a Run of its own with one attempt, no Frontier, no Hooks, no commit and no fetch (ADR 0105). Applies ADR 0093's status rules and Label tier rules, serves `crawl_request.handle` to the calling Connection, and returns how the attempt ended together with every Record, enqueue, seed, Key-value store write, Effect and Usage the attempt staged, kept even when it ended early.",
@@ -59822,7 +60104,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+        "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
         "name": "crawl",
         "product": "foxhound",
         "type": "mcp_profile"

@@ -221,6 +221,17 @@ fn extracted(
                 label.name, extract.dataset
             )));
         }
+        if let Some(name) = extract
+            .fields
+            .by_name()
+            .keys()
+            .find(|name| name.starts_with('#'))
+        {
+            return Err(invalid(format!(
+                "The Label `{}` extracts the field `{name}`, which starts with `#` and is reserved for the engine: rename it.",
+                label.name
+            )));
+        }
         goodfetch_fetch_tier::check_fields(extract.fields.by_name(), work).map_err(invalid)?;
         for (name, field) in extract.fields.by_name() {
             if read

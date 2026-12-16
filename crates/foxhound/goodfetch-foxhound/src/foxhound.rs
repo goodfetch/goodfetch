@@ -22,6 +22,7 @@ use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 use crate::crawl_requests::CrawlRequests;
+use crate::read::ReadUrl;
 
 /// Foxhound's linked engine: Foxhound, of [`crate::composition`].
 pub(crate) const ENGINE: Composed = Composed {
@@ -482,6 +483,18 @@ impl Foxhound {
     /// (`catalog_run.start`), which awaiting sends.
     pub fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
         self.linked.connection().start_catalog_run(target)
+    }
+
+    /// Reads one URL directly as a single-seed code-free crawl without
+    /// following links, committing its Record to the Run's `pages` Dataset
+    /// and answering its metadata, requested formats, extracted fields and
+    /// outcome in one round trip. Refuses `dataset.records: false`, reserved
+    /// `#`-prefixed top-level fields and invalid XPath locators before
+    /// visiting the URL.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn read(&self, url: impl Into<String>) -> ReadUrl {
+        ReadUrl::new(self.linked.connection(), url.into())
     }
 
     /// Opens a view of the Run `run_id` names, one another program started

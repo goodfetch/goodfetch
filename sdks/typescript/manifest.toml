@@ -91,6 +91,14 @@ form = "opener"
 
 [[member]]
 package = "@goodfetch/foxhound"
+receiver = "Foxhound"
+member = "read"
+entry = "crawl.read"
+words = ["read"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
 receiver = "CrawlContext"
 member = "page"
 entry = "none"

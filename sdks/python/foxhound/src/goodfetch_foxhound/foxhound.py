@@ -92,6 +92,7 @@ from goodfetch_foxhound.generated.operations import (
 from goodfetch_foxhound.generated.settings import (
     DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
 )
+from goodfetch_foxhound.read import async_read as _async_read
 
 if TYPE_CHECKING:
     import os
@@ -103,6 +104,8 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
         Form,
+        FormatsRequest,
+        PageField,
         Recording,
         SettingsExplanation,
     )
@@ -120,6 +123,7 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
     from goodfetch_foxhound.generated.models import (
+        CrawlReadResult,
         RequestSeed,
         SitemapSeed,
         SyndicationSeed,
@@ -530,6 +534,43 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             detached=detached,
             workers=workers,
+        )
+
+    async def read(
+        self,
+        url: str,
+        *,
+        formats: FormatsRequest | None = None,
+        fields: Mapping[str, PageField] | None = None,
+        run_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+    ) -> CrawlReadResult:
+        """Reads one URL directly (`crawl.read`, spec #4753, #4816).
+
+        Reads one URL directly as a single-seed code-free crawl without
+        following links, committing its Record to the Run's `pages` Dataset
+        and answering its metadata, requested formats, extracted fields and
+        outcome in one round trip. Refuses `dataset.records: false`, reserved
+        `#`-prefixed top-level fields and invalid XPath locators before
+        visiting the URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_read(
+            self._connection,
+            url,
+            formats=formats,
+            fields=fields,
+            run_id=run_id,
+            tags=tags,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -1000,6 +1041,48 @@ class Foxhound(Connection):
             return self._loop.call(starting)
         except LoopStopped:
             raise closed_error("crawl.start") from None
+
+    def read(
+        self,
+        url: str,
+        *,
+        formats: FormatsRequest | None = None,
+        fields: Mapping[str, PageField] | None = None,
+        run_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+    ) -> CrawlReadResult:
+        """Reads one URL directly (`crawl.read`, spec #4753, #4816).
+
+        Reads one URL directly as a single-seed code-free crawl without
+        following links, committing its Record to the Run's `pages` Dataset
+        and answering its metadata, requested formats, extracted fields and
+        outcome in one round trip. Refuses `dataset.records: false`, reserved
+        `#`-prefixed top-level fields and invalid XPath locators before
+        visiting the URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        reading = functools.partial(
+            _async_read,
+            self._connection,
+            url,
+            formats=formats,
+            fields=None if fields is None else dict(fields),
+            run_id=run_id,
+            tags=None if tags is None else list(tags),
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+        )
+        try:
+            return self._loop.call(reading)
+        except LoopStopped:
+            raise closed_error("crawl.read") from None
 
     def open_run(self, run_id: str) -> RunView:
         """Opens a view of a Run by its ID, as `Collie.open_run`."""

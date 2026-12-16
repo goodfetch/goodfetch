@@ -110,6 +110,11 @@ kind = "operation"
 prefix = "run.retry_failed"
 
 [[area]]
+number = 6
+kind = "command"
+prefix = "read"
+
+[[area]]
 number = 9
 kind = "operation"
 prefix = "page.aria_snapshot"

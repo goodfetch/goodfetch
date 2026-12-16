@@ -47,6 +47,14 @@ form = "opener"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "read"
+entry = "crawl.read"
+words = ["read"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
 member = "workers"
 entry = "crawl.serve"
@@ -294,6 +302,14 @@ member = "start_crawl"
 entry = "crawl.start"
 words = ["start", "crawl"]
 form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "read"
+entry = "crawl.read"
+words = ["read"]
+form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"

@@ -71,6 +71,7 @@ use goodfetch_protocol::foxhound::frontier::{
     CRAWL_TRAP_LINKS_AVOID, Enqueued, PAYLOAD_SCHEMA_CHANGED,
 };
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
+use goodfetch_protocol::foxhound::read::{CRAWL_READ, CrawlReadParams, CrawlReadResult};
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
@@ -91,6 +92,7 @@ use tokio::sync::mpsc::OwnedPermit;
 use crate::code_free::{self, CodeFree, CodeFreeCrawl};
 use crate::crawl_run::CrawlRun;
 use crate::delivery;
+use crate::direct_read;
 use crate::enqueue;
 use crate::hooks;
 use crate::invariants::Invariants;
@@ -221,6 +223,7 @@ impl CrawlRuntime {
             sinks: self.sinks,
             redeclared: self.redeclared.clone(),
             pages: self.pages.clone(),
+            require_records: false,
         }));
         future.await.map(|started| started.started)
     }
@@ -931,20 +934,14 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         },
     );
     contribution
-        .with_handler(Handler::new(&CRAWL_START, {
-            let crawls = crawls.clone();
-            move |params, context| {
-                start(
-                    params,
-                    context,
-                    crawls.clone(),
-                    starting.clone(),
-                    sinks,
-                    redeclared.clone(),
-                    pages.clone(),
-                )
-            }
-        }))
+        .with_handler(start_handler(
+            &crawls,
+            &starting,
+            sinks,
+            &redeclared,
+            &pages,
+        ))
+        .with_handler(read_handler(&crawls, &starting, sinks, &redeclared, &pages))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
@@ -1008,6 +1005,58 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             }),
             DRIVING,
         )
+}
+
+fn start_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&CRAWL_START, move |params, context| {
+        start(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
+}
+
+fn read_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&CRAWL_READ, move |params, context| {
+        read_direct(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
 }
 
 /// How a crawl goes, which the engine learns with its driver (ADR 0099):
@@ -1106,8 +1155,35 @@ async fn start(
         sinks,
         redeclared,
         pages,
+        require_records: false,
     }))
     .await
+}
+
+async fn read_direct(
+    params: CrawlReadParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+) -> Result<CrawlReadResult, CallError> {
+    let (start_params, prepared) = direct_read::prepare(params);
+    let started = Box::pin(start_with_options(StartArgs {
+        params: start_params,
+        override_seeds: None,
+        partition_options: None,
+        context: context.clone(),
+        crawls,
+        tiers,
+        sinks,
+        redeclared,
+        pages,
+        require_records: true,
+    }))
+    .await?;
+    direct_read::finish(prepared, started, &context).await
 }
 
 struct UnpackedPartitionOptions {
@@ -1212,35 +1288,32 @@ struct StartArgs {
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    require_records: bool,
 }
 
 async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
     let mut params = args.params;
-    let (run_id, checkpoint) = parse_start_identity(&mut params)?;
-    client_start_preflight(&params.tags, params.detached, in_program(&params))?;
-    let given_timeout = parse_given_timeout(&params)?;
-    let limits = StartLimits::checked(
-        std::mem::take(&mut params.limits),
-        run_id.as_ref(),
+    let work = args.context.runs().counted_work();
+    let prep = prepare_start_budget(
+        &mut params,
+        &args.pages,
+        &work,
+        args.require_records,
         &args.context,
     )
     .await?;
-    let work = args.context.runs().counted_work();
-    let pages = code_free::declare(&mut params, &args.pages, &work, &args.context).await?;
-    let own_sinks = run_own_sinks(&params.settings);
-    let budget = open_start_budget(&mut params, given_timeout, limits, &args.context).await?;
     let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
         &params,
-        &budget.settings,
-        pages,
+        &prep.budget.settings,
+        prep.pages,
         args.sinks,
-        &own_sinks,
+        &prep.own_sinks,
         &args.context,
     )
     .await?;
     let unpacked = UnpackedPartitionOptions::from_option(args.partition_options);
     let invariants = Invariants::of_settings(
-        budget.settings.resolved(),
+        prep.budget.settings.resolved(),
         &params.labels,
         fragments,
         avoid_trap_links.clone(),
@@ -1248,8 +1321,8 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
     .with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
         &args.context,
-        run_id.as_ref(),
-        checkpoint.as_deref(),
+        prep.run_id.as_ref(),
+        prep.checkpoint.as_deref(),
         &invariants,
         &datasets,
     )
@@ -1259,7 +1332,8 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         .unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let (recording, egress) =
-        prepare_recording_and_egress(&params, budget.settings.resolved(), &args.context).await?;
+        prepare_recording_and_egress(&params, prep.budget.settings.resolved(), &args.context)
+            .await?;
     let declarations = StartDeclarations {
         opening: datasets.clone(),
         declared: params.labels,
@@ -1268,13 +1342,15 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         labels,
         hooks: params.hooks,
     };
-    if let Some(checkpoint) = checkpoint {
-        let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
+    if let Some(checkpoint) = prep.checkpoint {
+        let run_id = prep
+            .run_id
+            .expect("invariant: checkpoint requires run_id, checked above");
         let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), params.detached);
         return resume_from_checkpoint(
             target,
             recording,
-            budget,
+            prep.budget,
             args.redeclared,
             &args.crawls,
             declarations,
@@ -1290,7 +1366,7 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         &work,
     )?;
     open_and_finish_start(OpenAndFinishStartArgs {
-        run_id,
+        run_id: prep.run_id,
         tags: params.tags,
         inputs,
         detached: params.detached,
@@ -1304,14 +1380,49 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         crawls: args.crawls,
         tiers: args.tiers,
         sinks: args.sinks,
-        own_sinks,
+        own_sinks: prep.own_sinks,
         redeclared: args.redeclared,
-        budget,
+        budget: prep.budget,
         egress,
         declarations,
         existing_seeds,
     })
     .await
+}
+
+struct PreparedStartBudget {
+    run_id: Option<RunId>,
+    checkpoint: Option<PathBuf>,
+    pages: Option<Datasets>,
+    own_sinks: BTreeSet<String>,
+    budget: StartBudget,
+}
+
+async fn prepare_start_budget(
+    params: &mut CrawlStartParams,
+    pages_pool: &code_free::Pages,
+    work: &goodfetch_counted_work::CountedWork,
+    require_records: bool,
+    context: &CallContext,
+) -> Result<PreparedStartBudget, CallError> {
+    let (run_id, checkpoint) = parse_start_identity(params)?;
+    client_start_preflight(&params.tags, params.detached, in_program(params))?;
+    let given_timeout = parse_given_timeout(params)?;
+    let limits =
+        StartLimits::checked(std::mem::take(&mut params.limits), run_id.as_ref(), context).await?;
+    let pages = code_free::declare(params, pages_pool, work, context).await?;
+    let own_sinks = run_own_sinks(&params.settings);
+    let budget = open_start_budget(params, given_timeout, limits, context).await?;
+    if require_records {
+        direct_read::require_records_enabled(budget.settings.resolved())?;
+    }
+    Ok(PreparedStartBudget {
+        run_id,
+        checkpoint,
+        pages,
+        own_sinks,
+        budget,
+    })
 }
 
 async fn resume_from_checkpoint(

@@ -199,7 +199,7 @@ fn args(command: Command, operation: &Operation) -> Command {
 }
 
 /// The formats `page.formats` takes, by name: the fields of its request.
-fn format_names() -> Vec<String> {
+pub(super) fn format_names() -> Vec<String> {
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     let schema = Value::from(generator.subschema_for::<FormatsRequest>());
     let definitions = Value::Object(generator.take_definitions(true));
@@ -247,7 +247,7 @@ fn choices(schema: &Value, definitions: &Value) -> Vec<String> {
 /// Reads `--field`'s `name=locator`: a CSS selector, or one after `css:`,
 /// or an `XPath` expression after `xpath:`, as one named field of the
 /// catalog's JSON form, given by the `text` Value transform.
-fn field(text: &str) -> Result<(String, Value), String> {
+pub(super) fn field(text: &str) -> Result<(String, Value), String> {
     let (name, locator) = text
         .split_once('=')
         .ok_or_else(|| "expected `name=locator`, such as `title=h1`".to_owned())?;
@@ -270,7 +270,7 @@ fn field(text: &str) -> Result<(String, Value), String> {
 
 /// Reads one JSON object from the file `source` names, or from standard
 /// input for `-`.
-fn json_object(source: &str, expected: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn json_object(source: &str, expected: &str) -> Result<Map<String, Value>, String> {
     match serde_json::from_str(&read(source)?) {
         Ok(Value::Object(object)) => Ok(object),
         _ => Err(expected.to_owned()),
@@ -285,7 +285,7 @@ fn declaration(source: &str) -> Result<Map<String, Value>, String> {
 
 /// Reads `--fields`' JSON object of named fields from the file `source`
 /// names, or from standard input for `-`.
-fn fields(source: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn fields(source: &str) -> Result<Map<String, Value>, String> {
     json_object(
         source,
         "expected a JSON object of named fields, each with its `locator`",
@@ -330,7 +330,7 @@ fn read(source: &str) -> Result<String, String> {
 /// Reads `--recording`: a JSON object as the catalog's `Recording` value, or
 /// any other non-empty text as the path of a Response recording WARC file to
 /// replay (ADR 0105).
-fn recording(source: &str) -> Result<Value, String> {
+pub(super) fn recording(source: &str) -> Result<Value, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err("`--recording` needs a WARC path or a Recording JSON object".to_owned());

@@ -497,6 +497,14 @@ form = "opener"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "Foxhound"
+member = "read"
+entry = "crawl.read"
+words = ["read"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Foxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
@@ -533,6 +541,14 @@ member = "start_crawl"
 entry = "crawl.start"
 words = ["start", "crawl"]
 form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "read"
+entry = "crawl.read"
+words = ["read"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_foxhound"

@@ -17,7 +17,7 @@ pub const PROFILE_VALUES: &[SharedTypeValue] = &[
     SharedTypeValue {
         shared_type: SharedType::McpProfile,
         name: "crawl",
-        description: "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+        description: "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
         arrived_in: ARRIVED_IN,
     },
     SharedTypeValue {

@@ -107,8 +107,9 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 62,
+                "count": 63,
                 "tools": [
+                    "crawl_read",
                     "crawl_start",
                     "identity_list",
                     "locator_aria_snapshot",
@@ -172,7 +173,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 163841,
+                "wire_bytes": 169682,
             },
             "data": {
                 "count": 10,
@@ -340,7 +341,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 127,
+                "count": 128,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -350,6 +351,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "catalog_run_start",
                     "certs_list",
                     "config_explain",
+                    "crawl_read",
                     "crawl_request_kept_responses",
                     "crawl_start",
                     "daemon_health",
@@ -470,7 +472,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 242391,
+                "wire_bytes": 248232,
             },
         }
     )

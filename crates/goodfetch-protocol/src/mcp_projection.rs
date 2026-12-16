@@ -501,6 +501,7 @@ fn in_crawl_profile(operation: &Operation) -> bool {
         || matches!(
             operation.name,
             "crawl.start"
+                | "crawl.read"
                 | "run.outcomes"
                 | "run.failed_requests"
                 | "run.retry_failed"

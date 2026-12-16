@@ -980,6 +980,10 @@
         "name": "auth"
       },
       {
+        "commands": [],
+        "name": "read"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -1479,6 +1483,10 @@
           {
             "commands": [],
             "name": "start"
+          },
+          {
+            "commands": [],
+            "name": "read"
           }
         ],
         "name": "crawl"

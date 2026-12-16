@@ -15,6 +15,8 @@ export type FoxhoundWireType =
   | "CrawlExtraction"
   | "CrawlHookHandleParams"
   | "CrawlHookHandled"
+  | "CrawlReadParams"
+  | "CrawlReadResult"
   | "CrawlRequestEnqueueLinksByClickingElementsParams"
   | "CrawlRequestEnqueueLinksParams"
   | "CrawlRequestEnqueueParams"
@@ -127,6 +129,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlExtraction": { fields: { "fields": ["fields", { values: { type: "PageField" } }] } },
     "CrawlHookHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page": ["page", { type: "HookPageRef" }], "previous_error": "previousError", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "secret_headers": "secretHeaders" } },
     "CrawlHookHandled": { fields: { "secret_headers": "secretHeaders" } },
+    "CrawlReadParams": { fields: { "fields": ["fields", { values: { type: "PageField" } }], "limits": ["limits", { items: { type: "RunLimit" } }], "recording_bytes": "recordingBytes", "run_id": "runId" } },
+    "CrawlReadResult": { fields: { "base_url": "baseURL", "fetched_at": ["fetchedAt", "time"], "final_url": "finalURL", "main_content": "mainContent", "metadata": ["metadata", { type: "Metadata" }], "outcome": ["outcome", { type: "CrawlRequestOutcome" }], "run_id": "runId", "source_url": "sourceURL", "tables": ["tables", { items: { type: "Table" } }] } },
     "CrawlRequestEnqueueLinksByClickingElementsParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueLinksParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "page_id": "pageId", "run_id": "runId", "secret_headers": "secretHeaders" } },
@@ -228,6 +232,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "WaitGroup": { fields: { "domains": ["domains", { items: { type: "HeldDomain" } }], "more_domains": "moreDomains" } },
   },
   params: {
+    "crawl.read": { type: "CrawlReadParams" },
     "crawl.run_handler": { type: "CrawlRunHandlerParams" },
     "crawl.run_hook": { type: "CrawlRunHookParams" },
     "crawl.serve": { type: "RunParams" },
@@ -258,6 +263,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "sink.list": { type: "SinkListParams" },
   },
   results: {
+    "crawl.read": { type: "CrawlReadResult" },
     "crawl.run_handler": { type: "CrawlRunHandlerResult" },
     "crawl.run_hook": { type: "CrawlRunHookResult" },
     "crawl.serve": { type: "CrawlRunReport" },

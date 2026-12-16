@@ -26,6 +26,7 @@ mod completeness;
 mod crawl_run;
 mod dataset_list;
 mod delivery;
+mod direct_read;
 mod enqueue;
 mod ephemeral;
 mod hooks;

@@ -29,6 +29,7 @@ pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
+pub use read::ReadUrl;
 pub use seeds::{AddSeed, AddSeeds};
 pub use view::CrawlRunView;
 
@@ -39,6 +40,7 @@ mod crawl;
 mod export;
 mod hooks;
 mod outcomes;
+mod read;
 mod seeds;
 mod view;
 
@@ -156,6 +158,23 @@ impl Foxhound {
     /// [`crate::Foxhound::start_catalog_run`]'s, which `send()` sends.
     pub fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
         self.connection.start_catalog_run(target)
+    }
+
+    /// Reads one URL directly as a single-seed code-free crawl without
+    /// following links, committing its Record to the Run's `pages` Dataset
+    /// and answering its metadata, requested formats, extracted fields and
+    /// outcome in one round trip. Refuses `dataset.records: false`, reserved
+    /// `#`-prefixed top-level fields and invalid XPath locators before
+    /// visiting the URL.
+    ///
+    /// As [`crate::Foxhound::read`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn read(&self, url: impl Into<String>) -> ReadUrl {
+        ReadUrl::new(
+            crate::ReadUrl::new(self.linked.connection(), url.into()),
+            self.connection.clone(),
+        )
     }
 
     /// Opens a view of the Run `run_id` names, as

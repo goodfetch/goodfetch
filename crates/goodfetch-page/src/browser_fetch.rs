@@ -3066,6 +3066,70 @@ mod tests {
         )
     }
 
+    async fn play_redirect_to_withheld_hop(
+        mut played: Played,
+        net_id: &str,
+        loader_id: &str,
+        hop1: &ScriptedHop,
+        hop2_url: &str,
+        before_hop2: impl FnOnce(),
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut before_hop2 = Some(before_hop2);
+        loop {
+            let cmd = played.command().await;
+            match cmd["method"].as_str().unwrap_or_default() {
+                "Page.navigate" => {
+                    played
+                        .send(&[
+                            replay::answer(
+                                &cmd,
+                                json!({ "frameId": replay::FRAME, "loaderId": loader_id }),
+                            ),
+                            request_paused_event("pause-req-0", net_id, &hop1.url),
+                        ])
+                        .await;
+                }
+                "Fetch.continueRequest" => {
+                    let id = cmd["params"]["requestId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    ids.push(id.clone());
+                    if id == "pause-req-0" {
+                        played
+                            .send(&[
+                                replay::answer(&cmd, json!({})),
+                                response_paused_event("pause-resp-0", net_id, hop1),
+                            ])
+                            .await;
+                    } else {
+                        if let Some(hook) = before_hop2.take() {
+                            hook();
+                        }
+                        played
+                            .send(&[
+                                replay::answer(&cmd, json!({})),
+                                request_paused_event("pause-req-1", net_id, hop2_url),
+                            ])
+                            .await;
+                    }
+                }
+                "Fetch.failRequest" => {
+                    assert_eq!(cmd["params"]["requestId"], "pause-req-1", "{cmd}");
+                    assert_eq!(cmd["params"]["errorReason"], "Failed", "{cmd}");
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    break;
+                }
+                _ => {
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+            }
+        }
+        played.hold().await;
+        ids
+    }
+
     /// `browser_fetch::send` withholds proxied hops unsent on Politeness
     /// store-open failure — both on an initial proxied hop and on a redirect
     /// from a `proxy.bypass` direct hop — while continuing the bypassed direct
@@ -3173,7 +3237,7 @@ mod tests {
 
                 // 2. Bypassed direct hop -> continued, redirects 302 to proxied host ->
                 //    redirect hop is withheld unsent with Fetch.failRequest(Failed).
-                let ((connection, conn_driver), mut played) = replay::connected();
+                let ((connection, conn_driver), played) = replay::connected();
                 let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
                 let reading = driver.reading(None);
                 let session = session_side();
@@ -3206,64 +3270,15 @@ mod tests {
                         res
                     },
                     async {
-                        let mut ids = Vec::new();
-                        loop {
-                            let cmd = played.command().await;
-                            match cmd["method"].as_str().unwrap_or_default() {
-                                "Page.navigate" => {
-                                    played
-                                        .send(&[
-                                            replay::answer(
-                                                &cmd,
-                                                json!({ "frameId": replay::FRAME, "loaderId": "l2" }),
-                                            ),
-                                            request_paused_event(
-                                                "pause-req-0",
-                                                "net-redir",
-                                                "http://direct.test/start",
-                                            ),
-                                        ])
-                                        .await;
-                                }
-                                "Fetch.continueRequest" => {
-                                    let id = cmd["params"]["requestId"]
-                                        .as_str()
-                                        .unwrap_or_default()
-                                        .to_owned();
-                                    ids.push(id.clone());
-                                    if id == "pause-req-0" {
-                                        played
-                                            .send(&[
-                                                replay::answer(&cmd, json!({})),
-                                                response_paused_event("pause-resp-0", "net-redir", &hop1),
-                                            ])
-                                            .await;
-                                    } else {
-                                        played
-                                            .send(&[
-                                                replay::answer(&cmd, json!({})),
-                                                request_paused_event(
-                                                    "pause-req-1",
-                                                    "net-redir",
-                                                    "http://proxied.test/after",
-                                                ),
-                                            ])
-                                            .await;
-                                    }
-                                }
-                                "Fetch.failRequest" => {
-                                    assert_eq!(cmd["params"]["requestId"], "pause-req-1", "{cmd}");
-                                    assert_eq!(cmd["params"]["errorReason"], "Failed", "{cmd}");
-                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                    break;
-                                }
-                                _ => {
-                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                }
-                            }
-                        }
-                        played.hold().await;
-                        ids
+                        play_redirect_to_withheld_hop(
+                            played,
+                            "net-redir",
+                            "l2",
+                            &hop1,
+                            "http://proxied.test/after",
+                            || {},
+                        )
+                        .await
                     },
                     async {
                         let _ = tokio::join!(conn_driver.run(), reading);
@@ -3417,7 +3432,7 @@ mod tests {
 
                 // 2. Ordinary grant on hop 1 -> 302 redirect -> inject IoFault::Full before
                 //    hop 2 -> hop 2 withheld unsent with `run_state_unavailable`.
-                let ((connection, conn_driver), mut played) = replay::connected();
+                let ((connection, conn_driver), played) = replay::connected();
                 let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
                 let reading = driver.reading(None);
                 let session = session_side();
@@ -3450,59 +3465,15 @@ mod tests {
                         res
                     },
                     async {
-                        loop {
-                            let cmd = played.command().await;
-                            match cmd["method"].as_str().unwrap_or_default() {
-                                "Page.navigate" => {
-                                    played
-                                        .send(&[
-                                            replay::answer(
-                                                &cmd,
-                                                json!({ "frameId": replay::FRAME, "loaderId": "l4" }),
-                                            ),
-                                            request_paused_event(
-                                                "pause-req-0",
-                                                "net-take",
-                                                "http://proxied.test/hop1",
-                                            ),
-                                        ])
-                                        .await;
-                                }
-                                "Fetch.continueRequest" => {
-                                    let id = cmd["params"]["requestId"].as_str().unwrap_or_default();
-                                    if id == "pause-req-0" {
-                                        played
-                                            .send(&[
-                                                replay::answer(&cmd, json!({})),
-                                                response_paused_event("pause-resp-0", "net-take", &hop1),
-                                            ])
-                                            .await;
-                                    } else {
-                                        vfs.fail_at(vfs.operations(), IoFault::Full);
-                                        played
-                                            .send(&[
-                                                replay::answer(&cmd, json!({})),
-                                                request_paused_event(
-                                                    "pause-req-1",
-                                                    "net-take",
-                                                    "http://proxied.test/hop2",
-                                                ),
-                                            ])
-                                            .await;
-                                    }
-                                }
-                                "Fetch.failRequest" => {
-                                    assert_eq!(cmd["params"]["requestId"], "pause-req-1", "{cmd}");
-                                    assert_eq!(cmd["params"]["errorReason"], "Failed", "{cmd}");
-                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                    break;
-                                }
-                                _ => {
-                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                }
-                            }
-                        }
-                        played.hold().await;
+                        let _ = play_redirect_to_withheld_hop(
+                            played,
+                            "net-take",
+                            "l4",
+                            &hop1,
+                            "http://proxied.test/hop2",
+                            || vfs.fail_at(vfs.operations(), IoFault::Full),
+                        )
+                        .await;
                     },
                     async {
                         let _ = tokio::join!(conn_driver.run(), reading);

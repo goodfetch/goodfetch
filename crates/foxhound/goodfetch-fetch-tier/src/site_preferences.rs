@@ -726,21 +726,18 @@ impl SitePreferences {
         url: &Url,
         applying: &Applying,
     ) -> Result<Allowed, NotAllowed> {
-        if let Some(Disallowed::Withheld(error)) = &applying.disallowed {
-            return Err(NotAllowed::Withheld(error.clone()));
-        }
-        if !self.respect_robots_txt {
-            let ignored = request == Request::CrawlRequest
-                && self.mark_robots_txt_ignored
-                && matches!(applying.disallowed, Some(Disallowed::Rule(_)));
-            return Ok(Allowed {
-                crawl_delay: None,
-                ignored,
-            });
-        }
         match &applying.disallowed {
             Some(Disallowed::Withheld(error)) => {
                 return Err(NotAllowed::Withheld(error.clone()));
+            }
+            _ if !self.respect_robots_txt => {
+                let ignored = request == Request::CrawlRequest
+                    && self.mark_robots_txt_ignored
+                    && matches!(applying.disallowed, Some(Disallowed::Rule(_)));
+                return Ok(Allowed {
+                    crawl_delay: None,
+                    ignored,
+                });
             }
             Some(Disallowed::Unreachable(reason)) => {
                 return Err(Refusal {
@@ -926,13 +923,11 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
         Fetched::NotFound(_) | Fetched::Unavailable(_) => Applying::nothing(),
         Fetched::Unreachable(reason) => Applying {
             disallowed: Some(Disallowed::Unreachable(reason.clone())),
-            crawl_delay: None,
-            content_signals: Vec::new(),
+            ..Applying::nothing()
         },
         Fetched::Withheld(error) => Applying {
             disallowed: Some(Disallowed::Withheld(error.clone())),
-            crawl_delay: None,
-            content_signals: Vec::new(),
+            ..Applying::nothing()
         },
         Fetched::File(file) => {
             let applying = applying_groups(file, operator);

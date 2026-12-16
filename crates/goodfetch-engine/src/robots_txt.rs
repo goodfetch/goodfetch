@@ -422,6 +422,19 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// Classifies a fetch `error` for `robots.txt`: local withholding,
+    /// cancellation, or Limit exhaustion stays [`Answer::Withheld`]; every
+    /// other failure is [`Answer::Unreachable`].
+    pub fn from_fetch_error(error: CallError) -> Self {
+        if error.code() == goodfetch_protocol::run::RUN_STATE_UNAVAILABLE.name
+            || error.code() == goodfetch_protocol::connection::CALL_CANCELLED.name
+            || error.code() == goodfetch_protocol::usage::LIMIT_REACHED.name
+        {
+            return Self::Withheld(Withheld(error));
+        }
+        Self::Unreachable(error.message().to_owned())
+    }
+
     /// What it gives (RFC 9309 §2.3.1).
     pub fn fetched(&self) -> Fetched {
         match self {

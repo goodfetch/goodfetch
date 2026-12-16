@@ -1540,22 +1540,63 @@ mod tests {
         server: tokio::task::JoinHandle<()>,
     }
 
+    async fn spawn_in_memory_engine(
+        env: &goodfetch_test_support::TestEnv,
+        clock: Clock,
+        contribution: goodfetch_engine::Contribution,
+    ) -> (
+        goodfetch_engine::transport::ConnectionWriter,
+        tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let engine = Engine::new(
+            Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            },
+            &Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(contribution),
+        )
+        .unwrap();
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+        let (reader, writer) = dialer.connect().await.unwrap().split();
+        (writer, tokio::io::BufReader::new(reader).lines(), server)
+    }
+
     impl SdkTestPeer {
         async fn start(clock: Clock) -> Self {
-            use goodfetch_engine::entropy::Entropy;
-            use goodfetch_engine::home::{Home, RunStateLocation};
-            use goodfetch_engine::politeness::PolitenessOptions;
-            use goodfetch_engine::run_state::RunStateOptions;
-            use goodfetch_engine::secrets::Keychain;
-            use goodfetch_engine::tasks::BlockingPolicy;
-            use goodfetch_engine::transport::{self, Network};
-            use goodfetch_engine::{
-                CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
-                Identity,
-            };
-            use goodfetch_protocol::catalog::Product;
-            use goodfetch_protocol::connection::ProductVersion;
-            use tokio::io::AsyncBufReadExt as _;
+            use goodfetch_engine::{CallContext, Contribution, Handler};
 
             let env = goodfetch_test_support::TestEnv::new();
             let (client_tx, client_rx) = tokio::sync::oneshot::channel();
@@ -1572,36 +1613,8 @@ mod tests {
                     }
                 },
             ));
-            let identity = Identity {
-                product: Product::Foxhound,
-                product_version: ProductVersion::parse("1.4.0").unwrap(),
-                channel: Channel::CratesIo,
-            };
-            let composition = Composition::default()
-                .with(goodfetch_engine::contribution())
-                .with(capture);
-            let engine = Engine::new(identity, &composition).unwrap();
-            let dependencies = Dependencies {
-                environment: std::collections::BTreeMap::new(),
-                keychain: Keychain::absent(),
-                home: Home::new(env.home().to_path_buf()),
-                clock,
-                entropy: Entropy::seeded(1),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: PolitenessOptions::default(),
-            };
-            let (network, dialer) = transport::in_memory();
-            let server = tokio::spawn(async move {
-                engine
-                    .run_attached(Network::InMemory(network), dependencies)
-                    .await
-                    .unwrap();
-            });
-
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = tokio::io::BufReader::new(reader).lines();
+            let (mut writer, mut lines, server) =
+                spawn_in_memory_engine(&env, clock, capture).await;
 
             write_sdk_line(
                 &mut writer,
@@ -2045,31 +2058,24 @@ mod tests {
         use goodfetch_engine::egress::Policy;
         use goodfetch_engine::entropy::Entropy;
         use goodfetch_engine::happy_eyeballs::Delays;
-        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::home::Home;
         use goodfetch_engine::politeness::{
             PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts,
             SharedPoliteness, SharedPolitenessParts,
         };
-        use goodfetch_engine::run_state::RunStateOptions;
         use goodfetch_engine::secrets::Keychain;
         use goodfetch_engine::settings::{Layers, Values, resolve};
         use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
         use goodfetch_engine::tls::{CertificateExceptions, Trust};
-        use goodfetch_engine::transport::{self, Network};
-        use goodfetch_engine::{
-            CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
-            Identity,
-        };
+        use goodfetch_engine::{CallContext, Contribution, Handler};
         use goodfetch_page::BrowserRun;
         use goodfetch_protocol::catalog::{
             Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
             schema_of,
         };
-        use goodfetch_protocol::connection::ProductVersion;
         use goodfetch_protocol::page::SessionId;
         use goodfetch_protocol::run::{RUN_STATE_UNAVAILABLE, RunId};
         use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
-        use tokio::io::AsyncBufReadExt as _;
         use url::Url;
 
         use crate::driver::{Hop, Reuse, Sending, Sent, Transport, TransportFailure};
@@ -2128,37 +2134,8 @@ mod tests {
                 }
             },
         ));
-        let engine = Engine::new(
-            Identity {
-                product: Product::Foxhound,
-                product_version: ProductVersion::parse("1.4.0").unwrap(),
-                channel: Channel::CratesIo,
-            },
-            &Composition::default()
-                .with(goodfetch_engine::contribution())
-                .with(capture),
-        )
-        .unwrap();
-        let dependencies = Dependencies {
-            environment: std::collections::BTreeMap::new(),
-            keychain: Keychain::absent(),
-            home: Home::new(env.home().to_path_buf()),
-            clock: Clock::system(),
-            entropy: Entropy::seeded(1),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions::default(),
-            politeness: PolitenessOptions::default(),
-        };
-        let (network, dialer) = transport::in_memory();
-        let server = tokio::spawn(async move {
-            engine
-                .run_attached(Network::InMemory(network), dependencies)
-                .await
-                .unwrap();
-        });
-        let (reader, mut writer) = dialer.connect().await.unwrap().split();
-        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let (mut writer, mut lines, server) =
+            spawn_in_memory_engine(&env, Clock::system(), capture).await;
         for msg in [
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "hello",

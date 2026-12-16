@@ -17,7 +17,7 @@ use goodfetch_engine::dns::{HostMapping, ResolverSource};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::robots_txt::{Answer, MAX_SIZE, Withheld};
+use goodfetch_engine::robots_txt::{Answer, MAX_SIZE};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::{ReportWarnings, RunKeys};
 use goodfetch_engine::settings::{Effective, Resolved};
@@ -1250,14 +1250,7 @@ impl HttpTier {
                             body: Vec::new(),
                         };
                     }
-                    if failure.error().code() == goodfetch_protocol::run::RUN_STATE_UNAVAILABLE.name
-                        || failure.error().code()
-                            == goodfetch_protocol::connection::CALL_CANCELLED.name
-                        || failure.error().code() == goodfetch_protocol::usage::LIMIT_REACHED.name
-                    {
-                        return Answer::Withheld(Withheld(failure.into_error()));
-                    }
-                    return Answer::Unreachable(failure.error().message().to_owned());
+                    return Answer::from_fetch_error(failure.into_error());
                 }
             };
             let next = (300..400)

@@ -10,7 +10,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::{Judgment, Policy, Request as EgressRequest, RequestKind, judge};
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
 use goodfetch_engine::robots_txt::{
-    self, Answer, Copies, Fetched as RobotsFetched, MAX_REDIRECTS, MAX_SIZE, Withheld,
+    self, Answer, Copies, Fetched as RobotsFetched, MAX_REDIRECTS, MAX_SIZE,
 };
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_extractor::{Context as ExtractorContext, Document, Serialization, formats};
@@ -235,15 +235,7 @@ async fn fetch_robots_answer(
         }
         let fetched = match fetch(transport.as_ref(), &Hop::get(url.clone()), bounds, clock).await {
             Ok(fetched) => fetched,
-            Err(failure) => {
-                if failure.error().code() == goodfetch_protocol::run::RUN_STATE_UNAVAILABLE.name
-                    || failure.error().code() == goodfetch_protocol::connection::CALL_CANCELLED.name
-                    || failure.error().code() == goodfetch_protocol::usage::LIMIT_REACHED.name
-                {
-                    return Answer::Withheld(Withheld(failure.into_error()));
-                }
-                return Answer::Unreachable(failure.error().message().to_owned());
-            }
+            Err(failure) => return Answer::from_fetch_error(failure.into_error()),
         };
         let next = (300..400)
             .contains(&fetched.status)

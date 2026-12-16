@@ -42,7 +42,7 @@ pub(crate) struct BrowserFetch {
     pub(crate) value: PageValue,
     /// The call whose Connection's Client its pages are reached from.
     pub(crate) context: CallContext,
-    pub(crate) egress: Policy,
+    pub(crate) egress: Arc<Policy>,
     /// `crawl.browser.page_reuse`, `spare_page`, and `spare_page_idle` for the
     /// Session's kept hop page (ADR 0143; #3266).
     pub(crate) reuse: ReleaseOptions,

@@ -30,7 +30,11 @@ fn proxy(server: &str, bypass: Option<&str>) -> SessionProxy {
         password: None,
         relay: None,
         provided: None,
-        limits: None,
+        limits: super::ProxyLimitState::OpenFailed(goodfetch_engine::run::state_unavailable(
+            goodfetch_protocol::run::RunId::parse("proxy-unit-test").unwrap(),
+            std::path::Path::new("."),
+            "test fixture",
+        )),
         through_relay: crate::egress_relay::Outcomes::default(),
         judged: goodfetch_engine::egress::EndpointPolicy::default(),
     }

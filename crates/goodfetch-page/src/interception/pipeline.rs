@@ -1687,16 +1687,37 @@ impl PageContext {
         command: &mut ContinueRequest,
     ) -> Result<GateAdmitted, CallError> {
         let admitted = if held.navigation {
-            self.admit(held)
-                .await
-                .map(|own_document| {
-                    if own_document {
+            match self.admit_by_gate(held).await {
+                Ok(own_document) => match self.admit_through_proxy(held).await {
+                    Ok(()) => Ok(if own_document {
                         GateAdmitted::OwnDocument
                     } else {
                         GateAdmitted::None
+                    }),
+                    Err(error) => {
+                        // Release any site gate Permit just acquired: this hop is withheld unsent.
+                        drop(lock(&self.permit).take());
+                        let waiting = self.driver.navigation_waits();
+                        self.leave_refusal(
+                            held,
+                            ErrorData {
+                                code: error.code().to_owned(),
+                                retryable: error.retryable(),
+                                details: error.details().cloned().unwrap_or_default(),
+                            },
+                        );
+                        if waiting {
+                            self.state.leave(error.clone());
+                        } else {
+                            self.refusals.refuse_navigation(held.url(), error.clone());
+                            record_outcome(self.run.identity(), error.code());
+                        }
+                        self.fail(held.paused.id(), AbortReason::Failed).await;
+                        return Err(error);
                     }
-                })
-                .map_err(|refusal| (refusal, None))
+                },
+                Err(refusal) => Err((refusal, None)),
+            }
         } else {
             self.admit_for_worker(held)
                 .await
@@ -1973,29 +1994,23 @@ impl PageContext {
         }
     }
 
-    /// Admits `held`, a hop of the main frame's navigation: by the page's
-    /// navigation gate, then by its Session's proxy's limits.
-    async fn admit(&self, held: &Held) -> Result<bool, Refusal> {
-        let own_document = self.admit_by_gate(held).await?;
-        self.admit_through_proxy(held).await;
-        Ok(own_document)
-    }
-
-    /// Takes a Permit of the Session's proxy's limits for `held`, a hop of
-    /// the main frame's navigation, a program's own included, keeping it
+    /// Takes a mandatory Permit of the Session's proxy's limits for `held`, a
+    /// hop of the main frame's navigation, a program's own included, keeping it
     /// until the hop ends, once the limits admit it (ADRs 0053 and 0088):
     /// the hop before gives its Permit back first. The wait counts against
     /// no deadline of the page. A page without a proxy, and a hop
-    /// `proxy.bypass` sends around it, go at once.
-    async fn admit_through_proxy(&self, held: &Held) {
+    /// `proxy.bypass` sends around it, go at once; a proxied hop whose Permit
+    /// cannot be obtained fails closed unsent instead of going unlimited.
+    async fn admit_through_proxy(&self, held: &Held) -> Result<(), CallError> {
         if self.driver.proxy().is_none() {
-            return;
+            return Ok(());
         }
         let network_id = held.paused.network_id().cloned();
         drop(lock(&self.proxy_permit).take());
-        if let Some(permit) = self.driver.proxy_permit(held.url()).await {
+        if let Some(permit) = self.driver.proxy_permit(held.url()).await? {
             *lock(&self.proxy_permit) = Some((network_id, permit));
         }
+        Ok(())
     }
 
     /// The Permit of the Session's proxy's limits the main frame's

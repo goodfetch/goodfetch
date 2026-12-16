@@ -74,9 +74,10 @@ use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, TIMEOUT_PLUGIN};
 use secrecy::{ExposeSecret as _, SecretString};
 
-use self::limits::{Account, ProxyLimits};
+use self::limits::{Account, ProxyLimits, ProxyLimitsOpenError, proxy_permit_unavailable};
 pub(crate) use self::limits::{
-    AdaptiveCeiling, ProxyPermit, TABLES, taken as take_politeness_permit, whole_key_state,
+    AdaptiveCeiling, ProxyPermit, TABLES, TakenPermit, taken as take_politeness_permit,
+    whole_key_state,
 };
 pub use self::party::{Answer, Party, party};
 pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
@@ -123,9 +124,10 @@ pub(crate) struct SessionProxy {
     relay: Option<Relay>,
     /// What a Proxy provider gave, if one did.
     provided: Option<Provided>,
-    /// Its limits, shared by every run of the user, unless the Politeness
-    /// file failed to open.
-    limits: Option<Arc<ProxyLimits>>,
+    /// Its mandatory limits, shared by every run of the user, or the local
+    /// open failure that withholds every proxied hop unsent while still
+    /// allowing `proxy.bypass` direct routes.
+    limits: ProxyLimitState,
     /// What the Session's egress relay met on its connections to the
     /// proxy, by the authority each asked for: whether it failed to open,
     /// and whether the proxy refused the credentials.
@@ -133,6 +135,38 @@ pub(crate) struct SessionProxy {
     /// How the proxy's own addresses are judged: as an Operator-configured
     /// endpoint's, under `egress.no_private_endpoints` (ADR 0017).
     judged: EndpointPolicy,
+}
+
+/// A Session proxy's mandatory Politeness limits, or the local store-open
+/// failure that withholds every proxied hop unsent while still allowing
+/// policy-authorized `proxy.bypass` direct routes.
+enum ProxyLimitState {
+    Active(Arc<ProxyLimits>),
+    OpenFailed(CallError),
+}
+
+async fn open_proxy_limits(
+    settings: &Resolved,
+    run: &RunPowers,
+    account: Account<'_>,
+) -> Result<ProxyLimitState, CallError> {
+    match ProxyLimits::open(settings, run, account).await {
+        Ok(limits) => Ok(ProxyLimitState::Active(limits)),
+        Err(ProxyLimitsOpenError::InvalidRule(reason)) => {
+            Err(invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))
+        }
+        Err(ProxyLimitsOpenError::Politeness(error)) => {
+            tracing::warn!(
+                %error,
+                "the Politeness store did not open for the Session's proxy; proxied hops will be withheld unsent"
+            );
+            Ok(ProxyLimitState::OpenFailed(proxy_permit_unavailable(
+                &run.identity,
+                "store failed to open",
+                &error,
+            )))
+        }
+    }
 }
 
 /// The proxy a Proxy provider gave a Session, for its life.
@@ -562,9 +596,7 @@ impl SessionProxy {
             server: &server,
             username: username.as_deref(),
         };
-        let limits = ProxyLimits::open(settings, run, account)
-            .await
-            .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let limits = open_proxy_limits(settings, run, account).await?;
         let bypass = text(&PROXY_BYPASS);
         let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Some(Self {
@@ -662,9 +694,7 @@ impl SessionProxy {
                 username: chosen.username.as_deref(),
             }
         };
-        let limits = ProxyLimits::open(settings, run, account)
-            .await
-            .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let limits = open_proxy_limits(settings, run, account).await?;
         let bypass = settings
             .get::<Option<&str>>(&PROXY_BYPASS)
             .map(str::to_owned);
@@ -777,9 +807,7 @@ impl SessionProxy {
             server: &server,
             username: acquired.username.as_deref(),
         };
-        let limits = ProxyLimits::open(settings, run, account)
-            .await
-            .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let limits = open_proxy_limits(settings, run, account).await?;
         let bypass = settings
             .get::<Option<&str>>(&PROXY_BYPASS)
             .map(str::to_owned);
@@ -876,10 +904,20 @@ impl SessionProxy {
             .map(CountryCode::as_str)
     }
 
-    /// A Permit for one navigation hop through the proxy, once its limits
-    /// admit it; none when it has no limits, and goes unlimited.
-    pub(crate) async fn permit(&self) -> Option<ProxyPermit> {
-        self.limits.as_ref()?.take().await
+    /// A mandatory Permit for one navigation hop through the proxy, once its
+    /// limits admit it.
+    ///
+    /// # Errors
+    ///
+    /// `run_state_unavailable` ("withheld unsent") when the proxy Politeness
+    /// store failed to open or cannot grant a Permit, or `call_cancelled` /
+    /// `limit_reached` if the Session or Run ended while waiting. A withheld
+    /// hop never leaves over the proxy or falls back to a direct route.
+    pub(crate) async fn permit(&self) -> Result<ProxyPermit, CallError> {
+        match &self.limits {
+            ProxyLimitState::Active(limits) => limits.take().await,
+            ProxyLimitState::OpenFailed(error) => Err(error.clone()),
+        }
     }
 
     /// The `proxyServer` the browser context takes: the relay's address, an

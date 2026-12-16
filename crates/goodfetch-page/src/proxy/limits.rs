@@ -17,6 +17,18 @@
 //! included, never changes it. Each rule is a pure function of the wall
 //! time it is given (ADR 0059).
 //!
+//! **Withheld unsent vs. sent requests (ADR 0053, #4904):** a proxied hop's
+//! Permit is mandatory. If the required Politeness file or store cannot open
+//! or fails to grant a Permit, the hop is **withheld unsent** with
+//! `run_state_unavailable` (zero bytes leave through the proxy or a direct
+//! fallback, and neither the site's backoff nor the proxy's learned ceiling
+//! changes). Only a hop that was actually **sent** through the proxy can
+//! produce a proxy failure (`proxy_unavailable` / `proxy_auth_failed`) or
+//! lower the proxy's ceiling on a proxy capacity refusal (`429`/`502`/refused
+//! tunnel). Within the Politeness store's bounded degraded window
+//! (`politeness.degraded_max`), degraded admission still grants Permits as
+//! contracted.
+//!
 //! The per-proxy state lives in the `proxy_limits` table the page crate
 //! adds to the per-user Politeness file; the engine's own tables hold the
 //! Permits and their waiters.
@@ -24,15 +36,22 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::FutureExt as _;
+use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
-    Ending, Hold, Holder, Permit, PermitRule, Politeness, PolitenessTables, SharedRule, Step,
-    Taken, Verdict, milliseconds, moment,
+    Ending, Hold, Holder, Permit, PermitRule, Politeness, PolitenessError, PolitenessTables,
+    SharedRule, Step, Taken, Verdict, milliseconds, moment,
 };
+use goodfetch_engine::run::{limit_reached, state_unavailable};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, CallCancelledDetails, CancelledBy, ClosedValue,
+};
 use goodfetch_protocol::page::proxy::ProxyServer;
 use goodfetch_protocol::politeness::{POLITENESS_PROXY_CONCURRENCY, POLITENESS_PROXY_RATE};
+use goodfetch_protocol::run::StopReason;
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
@@ -427,51 +446,119 @@ impl std::fmt::Debug for ProxyLimits {
     }
 }
 
+/// Why a Session proxy's mandatory Politeness limits failed to open.
+#[derive(Debug)]
+pub(crate) enum ProxyLimitsOpenError {
+    /// `politeness.proxy.concurrency` was invalid (for example `0`).
+    InvalidRule(String),
+    /// The Run's Politeness file or store could not be opened.
+    Politeness(PolitenessError),
+}
+
+/// Outcome of asking Politeness for one Permit under a key.
+#[derive(Debug)]
+pub(crate) enum TakenPermit {
+    /// A Permit was granted and must be held for the hop.
+    Granted(Permit),
+    /// The caller's cancellation token fired before a Permit was granted.
+    Cancelled,
+    /// Politeness explicitly refused admission until the given instant.
+    Refused(SystemTime),
+    /// The local Politeness file or store failed while taking a Permit.
+    Unavailable(PolitenessError),
+}
+
+/// What a proxy Permit wait raises when `run` stops under it: the Limit the
+/// Run reached (ADR 0041), or `call_cancelled` closing the Run (ADR 0113).
+fn proxy_wait_stopped(run: &RunIdentity) -> CallError {
+    match run.stopping().now_or_never() {
+        Some(StopReason::Limit(reached)) => limit_reached(&reached),
+        Some(StopReason::Abort { by, person }) => CallError::new(
+            &CALL_CANCELLED,
+            "the page's Run was stopped while the call was in flight",
+            &CallCancelledDetails {
+                by: by.into(),
+                closed: Some(ClosedValue::Run),
+                person,
+            },
+        ),
+        _ => CallError::new(
+            &CALL_CANCELLED,
+            "the page's Run was stopped while the call was in flight",
+            &CallCancelledDetails {
+                by: CancelledBy::Program,
+                closed: Some(ClosedValue::Run),
+                person: None,
+            },
+        ),
+    }
+}
+
+/// `run_state_unavailable` when a mandatory proxy Permit cannot be established:
+/// the hop is withheld unsent (zero bytes sent to proxy or origin, never
+/// recorded as a site refusal or a proxy capacity response).
+pub(crate) fn proxy_permit_unavailable(
+    run: &RunIdentity,
+    phase: &str,
+    error: &dyn std::fmt::Display,
+) -> CallError {
+    state_unavailable(
+        run.id().clone(),
+        run.folder(),
+        &format!("mandatory proxy Politeness {phase}; hop withheld unsent: {error}"),
+    )
+}
+
 impl ProxyLimits {
     /// The limits of `account`'s proxy, used by a Session of `run`'s Run
-    /// under `settings`; none, with a warning, when the Politeness its Run
-    /// shares cannot be opened, so the Session goes on unlimited.
+    /// under `settings`.
     ///
     /// # Errors
     ///
-    /// Why `settings` give no rule ([`ProxyRule::of`]).
+    /// [`ProxyLimitsOpenError::InvalidRule`] when `settings` give no valid rule
+    /// ([`ProxyRule::of`]), or [`ProxyLimitsOpenError::Politeness`] when the
+    /// Run's Politeness file or store cannot be opened.
     pub(crate) async fn open(
         settings: &Resolved,
         run: &super::RunPowers,
         account: Account<'_>,
-    ) -> Result<Option<Arc<Self>>, String> {
-        let rule = ProxyRule::of(settings)?;
+    ) -> Result<Arc<Self>, ProxyLimitsOpenError> {
+        let rule = ProxyRule::of(settings).map_err(ProxyLimitsOpenError::InvalidRule)?;
         let reclaim_check = settings.waits().politeness_reclaim_check;
-        Ok(match run.politeness.open(settings).await {
-            Ok((politeness, holder)) => Some(Arc::new(Self {
-                run: run.identity.clone(),
-                ending: run.identity.owner().child_token(),
-                politeness,
-                holder,
-                key: key(account),
-                rule: SharedRule::new(rule),
-                reclaim_check,
-            })),
-            Err(error) => {
-                tracing::warn!(%error, "the Politeness file did not open: the Session's proxy goes unlimited");
-                None
-            }
-        })
+        let (politeness, holder) = run
+            .politeness
+            .open(settings)
+            .await
+            .map_err(ProxyLimitsOpenError::Politeness)?;
+        Ok(Arc::new(Self {
+            run: run.identity.clone(),
+            ending: run.identity.owner().child_token(),
+            politeness,
+            holder,
+            key: key(account),
+            rule: SharedRule::new(rule),
+            reclaim_check,
+        }))
     }
 
-    /// A Permit for one request through the proxy, once the rule admits
-    /// it: a wait for a start's interval sleeps until then, and a wait for
-    /// room until the Permit's give back wakes this Run, or the check for a
-    /// holder that died. None once its Session's owner is cancelled, as its
-    /// end and its Run's do, and, with a warning, when the Politeness file
-    /// fails: the request goes unlimited.
+    /// A mandatory Permit for one request through the proxy, once the rule
+    /// admits it: a wait for a start's interval sleeps until then, and a wait
+    /// for room until the Permit's give back wakes this Run, or the check for a
+    /// holder that died.
+    ///
+    /// # Errors
+    ///
+    /// - `call_cancelled` (or `limit_reached` if the Run hit a Limit) once its
+    ///   Session's or Run's owner is cancelled.
+    /// - `run_state_unavailable` ("withheld unsent") when the Politeness file
+    ///   or store fails or refuses the take, so the hop never leaves unlimited.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future may leave a Permit taken for no request, which
     /// its Run's end or another engine's reclaim gives back.
-    pub(crate) async fn take(self: &Arc<Self>) -> Option<ProxyPermit> {
-        let permit = taken(
+    pub(crate) async fn take(self: &Arc<Self>) -> Result<ProxyPermit, CallError> {
+        match taken(
             &self.politeness,
             &self.key,
             &self.holder,
@@ -480,20 +567,49 @@ impl ProxyLimits {
             &self.ending,
             self.reclaim_check,
         )
-        .await?;
-        Some(ProxyPermit {
-            permit: Some(permit),
-            limits: Arc::clone(self),
-        })
+        .await
+        {
+            TakenPermit::Granted(permit) => Ok(ProxyPermit {
+                permit: Some(permit),
+                limits: Arc::clone(self),
+            }),
+            TakenPermit::Cancelled => Err(proxy_wait_stopped(&self.run)),
+            TakenPermit::Refused(until) => {
+                tracing::warn!(
+                    key = %self.key,
+                    ?until,
+                    "the Politeness store refused a proxy's take; the hop is withheld unsent"
+                );
+                Err(proxy_permit_unavailable(
+                    &self.run,
+                    "Permit was refused",
+                    &"admission refused by Politeness",
+                ))
+            }
+            TakenPermit::Unavailable(error) => {
+                tracing::warn!(
+                    %error,
+                    key = %self.key,
+                    "the Politeness store failed a proxy's take; the hop is withheld unsent"
+                );
+                Err(proxy_permit_unavailable(
+                    &self.run,
+                    "Permit could not be taken",
+                    &error,
+                ))
+            }
+        }
     }
 }
 
 /// A Permit under `key` for `holder` from `politeness`, once `rule` admits
 /// it: a wait for a start's interval sleeps on `clock` until then, and a
 /// wait for room until a give back wakes `holder`'s Run, or the check for a
-/// holder that died. None once `ending`, the Run's cancellation, comes, so
-/// its end never waits on another Run's request; none, with a warning, when
-/// the Politeness file fails.
+/// holder that died. Returns [`TakenPermit::Cancelled`] once `ending`, the
+/// Run's cancellation, comes, so its end never waits on another Run's request;
+/// returns [`TakenPermit::Refused`] or [`TakenPermit::Unavailable`] when
+/// Politeness refuses or fails the take so callers can fail closed (mandatory
+/// proxy Permits) or apply contracted degradation (cloud-browser providers).
 ///
 /// # Cancel safety
 ///
@@ -507,20 +623,23 @@ pub(crate) async fn taken(
     clock: &Clock,
     ending: &CancellationToken,
     reclaim_check: Duration,
-) -> Option<Permit> {
+) -> TakenPermit {
     loop {
+        if ending.is_cancelled() {
+            return TakenPermit::Cancelled;
+        }
         let mut wakes = politeness.wakes();
         let wall = clock.wall();
         let take = politeness.take(key, holder, rule.clone(), wall);
         let taken = tokio::select! {
-            () = ending.cancelled() => return None,
+            () = ending.cancelled() => return TakenPermit::Cancelled,
             taken = take => taken,
         };
         match taken {
-            Ok(Taken::Granted(permit)) => return Some(permit),
+            Ok(Taken::Granted(permit)) => return TakenPermit::Granted(permit),
             Ok(Taken::Wait(Some((until, _)))) => {
                 tokio::select! {
-                    () = ending.cancelled() => return None,
+                    () = ending.cancelled() => return TakenPermit::Cancelled,
                     () = clock.sleep(until.duration_since(wall).unwrap_or_default()) => {}
                 }
             }
@@ -529,7 +648,7 @@ pub(crate) async fn taken(
                 tokio::pin!(check);
                 loop {
                     tokio::select! {
-                        () = ending.cancelled() => return None,
+                        () = ending.cancelled() => return TakenPermit::Cancelled,
                         () = &mut check => break,
                         wake = wakes.recv() => match wake {
                             Ok(wake) if wake.run_id == holder.run_id && wake.key == key => break,
@@ -537,7 +656,7 @@ pub(crate) async fn taken(
                             Err(RecvError::Lagged(_)) => break,
                             Err(RecvError::Closed) => {
                                 tokio::select! {
-                                    () = ending.cancelled() => return None,
+                                    () = ending.cancelled() => return TakenPermit::Cancelled,
                                     () = &mut check => break,
                                 }
                             }
@@ -545,11 +664,8 @@ pub(crate) async fn taken(
                     }
                 }
             }
-            Ok(Taken::Refused(_)) => return None,
-            Err(error) => {
-                tracing::warn!(%error, %key, "the Politeness file refused a proxy's take: the request goes unlimited");
-                return None;
-            }
+            Ok(Taken::Refused(until)) => return TakenPermit::Refused(until),
+            Err(error) => return TakenPermit::Unavailable(error),
         }
     }
 }

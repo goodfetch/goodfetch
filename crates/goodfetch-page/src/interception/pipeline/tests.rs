@@ -2756,3 +2756,520 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
         ]
     );
 }
+
+/// Helper building a `RunPoliteness` backed by a dedicated `SharedPoliteness`
+/// whose SQLite path and `TaskOwner` the test controls directly, so tests can
+/// trigger store-open failures and mid-redirect permit-take failures without
+/// cancelling the Run itself (#4904).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture uses deterministic Entropy::seeded (ADR 0059)"
+)]
+fn test_run_politeness(
+    env: &TestEnv,
+    live: &LiveRun,
+    path: std::path::PathBuf,
+    store_owner: &Arc<goodfetch_engine::tasks::TaskOwner>,
+    vfs: Option<String>,
+    storage_failed: Option<Arc<AtomicBool>>,
+) -> goodfetch_engine::politeness::RunPoliteness {
+    use goodfetch_engine::politeness::{
+        PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+
+    let home = goodfetch_engine::home::Home::new(env.home().to_path_buf());
+    let secrets = goodfetch_engine::secrets::Secrets::new(
+        goodfetch_engine::secrets::Carried {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: home.clone(),
+            entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+        },
+        Arc::new(goodfetch_engine::audit::AuditLog::of(
+            &home,
+            None,
+            Arc::clone(store_owner),
+        )),
+        Arc::clone(store_owner),
+        live.run.identity.clock(),
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path,
+        options: PolitenessOptions {
+            vfs,
+            ..PolitenessOptions::default()
+        },
+        tables: vec![crate::proxy::TABLES],
+        holder_gone: |_, _| false,
+        engine: "test-pipeline".to_owned(),
+        clock: live.run.identity.clock(),
+        secrets,
+        owner: store_owner.part("Politeness store"),
+    }));
+    let watch_owner = Arc::clone(store_owner);
+    let on_storage_failures: goodfetch_engine::politeness::OnStorageFailures =
+        Box::new(move |mut rx, _| {
+            if let Some(flag) = &storage_failed {
+                let flag = Arc::clone(flag);
+                let token = watch_owner.child_token();
+                watch_owner.spawn(async move {
+                    tokio::select! {
+                        () = token.cancelled() => {}
+                        res = rx.wait_for(Option::is_some) => {
+                            if res.is_ok() {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: live.run.identity.id().to_string(),
+        epoch: 1,
+        folder: live.run.identity.folder().to_owned(),
+        admits: false,
+        on_storage_failures,
+        on_store_degraded: None,
+        owner: live.run.identity.owner().state_owner(),
+    })
+}
+
+/// Resolves Run-layer settings for Collie proxy tests.
+fn proxy_test_settings(run: Value) -> goodfetch_engine::settings::Resolved {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let Value::Object(map) = run else {
+        unreachable!("settings object");
+    };
+    let layers = Layers {
+        run: Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap(),
+        ..Layers::default()
+    };
+    resolve(&layers, Product::Collie, Product::Collie).unwrap()
+}
+
+/// Expects the next CDP command on `played` to be `Fetch.failRequest` with the
+/// given `errorReason` and answers it cleanly.
+async fn expect_fail_request(played: &mut Played, expected_reason: &str) {
+    let command = played.command().await;
+    assert_eq!(command["method"], "Fetch.failRequest", "{command}");
+    assert_eq!(
+        command["params"]["errorReason"], expected_reason,
+        "{command}"
+    );
+    assert!(played.send(&[answer(&command, json!({}))]).await);
+}
+
+fn paused_redirect_params(req_id: &str, net_id: &str, target: &str, from: &str) -> Value {
+    json!({
+        "requestId": req_id,
+        "networkId": net_id,
+        "frameId": replay::FRAME,
+        "resourceType": "Document",
+        "redirectedRequestId": from,
+        "request": {
+            "url": target,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "VeryHigh",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+    })
+}
+
+/// Collie navigation interception withholds proxied hops unsent on store-open
+/// failure — both on an initial proxied request and after a permitted redirect
+/// from a `proxy.bypass` direct route — while the bypassed direct hop succeeds,
+/// zero proxied `Fetch.continueRequest` commands leave, and the error is
+/// `run_state_unavailable` ("withheld unsent"), never `proxy_unavailable` or
+/// `blocked` (#4904).
+#[test]
+fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        // Point SharedPoliteness at an existing directory so SQLite open fails deterministically.
+        let broken_path = env.home().to_path_buf();
+        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let politeness = test_run_politeness(&env, &live, broken_path, &store_owner, None, None);
+        let powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+            "politeness": { "proxy": { "concurrency": 1 } },
+        }));
+        let proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &powers,
+                &Opening {
+                    session: &SessionId("s-open-fail".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with OpenFailed"),
+        );
+
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_proxy(proxy).with_value(
+            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+            live.run.identity.clock(),
+        );
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            goodfetch_engine::deadline::Deadline::of_resolved(
+                live.run
+                    .identity
+                    .settings()
+                    .map(goodfetch_engine::settings::RunSettings::resolved),
+                &goodfetch_protocol::settings::TIMEOUT_WAIT,
+            ),
+            None,
+        );
+        let mut failed_events = events.listen(PageEventName::RequestFailed, false);
+        let context = page_context_with_favicon(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+            false,
+            refusals,
+        );
+        let cdp = CdpPage::of(&driver);
+
+        let run_case = async {
+            // 1. Initial proxied hop -> withheld unsent with Fetch.failRequest(Failed).
+            let req1 = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-init", "net-init", "http://proxied.test/start"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(req1),
+                expect_fail_request(&mut played, "Failed"),
+            );
+            assert!(
+                played
+                    .send(&network_failed_events(
+                        "net-init",
+                        "http://proxied.test/start",
+                        "http://proxied.test/start",
+                    ))
+                    .await
+            );
+            let initial_failed = failed_events
+                .heard()
+                .await
+                .expect("withheld initial hop must emit RequestFailed");
+            assert_eq!(
+                initial_failed["failure"]["error"]["code"],
+                RUN_STATE_UNAVAILABLE.name
+            );
+            assert!(
+                lock(&context.permit).is_none(),
+                "site gate permit must be released when proxy permit fails"
+            );
+
+            // 2. Policy-authorized direct route (`proxy.bypass`) -> allowed & continued.
+            let req_direct = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-direct", "net-redir", "http://direct.test/start"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(req_direct),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+
+            // 3. Permitted redirect from bypassed direct hop to proxied host -> withheld unsent!
+            let req_redirect = send_paused(
+                &cdp,
+                &mut played,
+                paused_redirect_params(
+                    "req-redir-2",
+                    "net-redir",
+                    "http://proxied.test/after",
+                    "req-direct",
+                ),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(req_redirect),
+                expect_fail_request(&mut played, "Failed"),
+            );
+            assert!(
+                played
+                    .send(&network_failed_events(
+                        "net-redir",
+                        "http://direct.test/start",
+                        "http://proxied.test/after",
+                    ))
+                    .await
+            );
+            let redirect_failed = failed_events
+                .heard()
+                .await
+                .expect("withheld redirect hop must emit RequestFailed");
+            assert_eq!(
+                redirect_failed["failure"]["error"]["code"],
+                RUN_STATE_UNAVAILABLE.name
+            );
+            assert!(
+                lock(&context.permit).is_none(),
+                "site gate permit must be released when redirect proxy permit fails"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        store_owner.stop().await;
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Collie navigation interception withholds proxied hops unsent on permit-take
+/// failure — separately on an initial proxied hop and after a permitted
+/// proxied redirect — and contrasts ordinary grant vs cancellation (#4904).
+#[test]
+fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::connection::CALL_CANCELLED;
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let politeness_path = env.home().join("politeness-take-fail.sqlite");
+        let vfs = goodfetch_test_support::CrashVfs::register(
+            &env.unique_name("collie-proxy-take-fail"),
+            env.seed(),
+        )
+        .unwrap();
+        let storage_failed = Arc::new(AtomicBool::new(false));
+        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let session_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let politeness = test_run_politeness(
+            &env,
+            &live,
+            politeness_path,
+            &store_owner,
+            Some(vfs.name().to_owned()),
+            Some(Arc::clone(&storage_failed)),
+        );
+        let powers = ProxyRunPowers {
+            identity: live.run.identity.starting_on(&session_owner),
+            secrets: live.run.keys.secrets().clone(),
+            politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128", "username": "shared-acct" },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        }));
+        let proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &powers,
+                &Opening {
+                    session: &SessionId("s-take-fail".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens cleanly"),
+        );
+
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_proxy(Arc::clone(&proxy)).with_value(
+            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+            live.run.identity.clock(),
+        );
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            goodfetch_engine::deadline::Deadline::of_resolved(
+                live.run
+                    .identity
+                    .settings()
+                    .map(goodfetch_engine::settings::RunSettings::resolved),
+                &goodfetch_protocol::settings::TIMEOUT_WAIT,
+            ),
+            None,
+        );
+        let mut failed_events = events.listen(PageEventName::RequestFailed, false);
+        let context = page_context_with_favicon(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+            false,
+            refusals,
+        );
+        let cdp = CdpPage::of(&driver);
+
+        let run_case = async {
+            // 1. Ordinary grant on hop 1 -> continued with proxy Permit held.
+            let hop1 = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-1", "net-1", "http://proxied.test/start"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(hop1),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+            assert!(lock(&context.proxy_permit).is_some());
+
+            // 2. Ordinary grant on permitted redirect hop 2 -> previous Permit released,
+            //    new Permit taken, continued cleanly.
+            let hop2 = send_paused(
+                &cdp,
+                &mut played,
+                paused_redirect_params("req-2", "net-1", "http://proxied.test/hop2", "req-1"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(hop2),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+            assert!(lock(&context.proxy_permit).is_some());
+
+            // 3. Permit-take failure after permitted redirect: inject a real SQLite
+            //    storage fault (`IoFault::Full`) before hop 3 arrives -> hop 3 is
+            //    withheld unsent with `run_state_unavailable` and essential storage
+            //    failure watching still fires.
+            vfs.fail_at(vfs.operations(), goodfetch_test_support::IoFault::Full);
+            let hop3 = send_paused(
+                &cdp,
+                &mut played,
+                paused_redirect_params("req-3", "net-1", "http://proxied.test/hop3", "req-2"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(hop3),
+                expect_fail_request(&mut played, "Failed"),
+            );
+            assert!(
+                played
+                    .send(&network_failed_events(
+                        "net-1",
+                        "http://proxied.test/hop2",
+                        "http://proxied.test/hop3",
+                    ))
+                    .await
+            );
+            let redirect_take_failed = failed_events
+                .heard()
+                .await
+                .expect("withheld redirect hop must emit RequestFailed");
+            assert_eq!(
+                redirect_take_failed["failure"]["error"]["code"],
+                RUN_STATE_UNAVAILABLE.name
+            );
+            assert!(lock(&context.proxy_permit).is_none());
+            assert!(lock(&context.permit).is_none());
+            tokio::task::yield_now().await;
+            assert!(
+                storage_failed.load(std::sync::atomic::Ordering::SeqCst),
+                "essential storage failure watcher must still observe Politeness storage fault"
+            );
+
+            // 4. Initial-hop permit-take failure on a fresh request -> also withheld unsent.
+            vfs.fail_at(vfs.operations(), goodfetch_test_support::IoFault::Full);
+            let hop_init = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-4", "net-4", "http://proxied.test/initial-fail"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(hop_init),
+                expect_fail_request(&mut played, "Failed"),
+            );
+            assert!(
+                played
+                    .send(&network_failed_events(
+                        "net-4",
+                        "http://proxied.test/initial-fail",
+                        "http://proxied.test/initial-fail",
+                    ))
+                    .await
+            );
+            let initial_take_failed = failed_events
+                .heard()
+                .await
+                .expect("withheld initial hop must emit RequestFailed");
+            assert_eq!(
+                initial_take_failed["failure"]["error"]["code"],
+                RUN_STATE_UNAVAILABLE.name
+            );
+
+            // 5. Contrast cancellation: cancelling the Session's owner produces `call_cancelled`,
+            //    never `run_state_unavailable` or `proxy_unavailable`.
+            session_owner.cancel();
+            let err = proxy.permit().await.unwrap_err();
+            assert_eq!(err.code(), CALL_CANCELLED.name);
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        store_owner.stop().await;
+        session_owner.stop().await;
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}

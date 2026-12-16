@@ -24,7 +24,7 @@ use url::{Host, Url};
 
 use crate::browser_run::BrowserRun;
 pub(crate) use crate::proxy::take_politeness_permit as taken;
-use crate::proxy::{AdaptiveCeiling, whole_key_state};
+use crate::proxy::{AdaptiveCeiling, TakenPermit, whole_key_state};
 
 /// The table the rule keeps each cloud-browser provider key's shared state in.
 pub(crate) const TABLES: PolitenessTables = PolitenessTables {
@@ -222,9 +222,17 @@ async fn take_outcome(
         return PermitOutcome::Cancelled;
     }
     match taken(politeness, key, holder, rule, clock, ending, reclaim_check).await {
-        Some(permit) => PermitOutcome::Granted(permit),
-        None if ending.is_cancelled() => PermitOutcome::Cancelled,
-        None => PermitOutcome::Unlimited,
+        TakenPermit::Granted(permit) => PermitOutcome::Granted(permit),
+        TakenPermit::Cancelled => PermitOutcome::Cancelled,
+        TakenPermit::Refused(_) => PermitOutcome::Unlimited,
+        TakenPermit::Unavailable(error) => {
+            tracing::warn!(
+                %error,
+                %key,
+                "the Politeness file refused a `cdp_url` provider's take: the open goes unlimited"
+            );
+            PermitOutcome::Unlimited
+        }
     }
 }
 

@@ -720,6 +720,12 @@ impl PageDriver {
             SessionKey(0),
         )
     }
+
+    /// Attaches `proxy` to this played test driver's Session egress.
+    pub(crate) fn with_proxy(mut self, proxy: Arc<SessionProxy>) -> Self {
+        Arc::make_mut(&mut self.shared).egress.proxy = Some(proxy);
+        self
+    }
 }
 
 impl Browser {
@@ -4607,22 +4613,31 @@ impl PageDriver {
             .record(key, pairs, resync, self.run_clock().now());
     }
 
-    /// A Permit for one hop of a navigation through its Session's proxy,
-    /// once the proxy's limits admit it (ADRs 0053 and 0088); none on a
-    /// page without a proxy, and for a hop to `url` that `proxy.bypass`
-    /// sends around the proxy. The wait counts against no deadline of the
-    /// page, and its lease check holds the lease through it.
-    pub(crate) async fn proxy_permit(&self, url: &str) -> Option<ProxyPermit> {
-        let proxy = self
+    /// A mandatory Permit for one hop of a navigation through its Session's
+    /// proxy, once the proxy's limits admit it (ADRs 0053 and 0088); `Ok(None)`
+    /// only on a page without a proxy, and for a hop to `url` that
+    /// `proxy.bypass` sends around the proxy. The wait counts against no
+    /// deadline of the page, and its lease check holds the lease through it.
+    ///
+    /// # Errors
+    ///
+    /// `run_state_unavailable` ("withheld unsent") when the proxy Politeness
+    /// store failed to open or cannot grant a Permit, or cancellation if the
+    /// Session or Run ended while waiting.
+    pub(crate) async fn proxy_permit(&self, url: &str) -> Result<Option<ProxyPermit>, CallError> {
+        let Some(proxy) = self
             .egress
             .proxy
             .as_deref()
-            .filter(|proxy| !proxy.bypasses(url))?;
+            .filter(|proxy| !proxy.bypasses(url))
+        else {
+            return Ok(None);
+        };
         let waiting = self.waits.as_ref().map(PermitWaits::begin);
         let holding = self.value().lease().map(|lease| lease.permit_wait(url));
         let permit = proxy.permit().await;
         drop((holding, waiting));
-        permit
+        permit.map(Some)
     }
 
     /// Whether a navigation call waits on the page now.

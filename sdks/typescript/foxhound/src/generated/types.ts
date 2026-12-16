@@ -965,6 +965,15 @@ export type GuaranteeClass = "fenced" | "record_fenced" | "keyed" | "at_least_on
  */
 export type SinkStatus = "complete" | "complete_with_rejections" | "behind" | "failed" | "inactive";
 /**
+ * Outcome of the crawl's declared minimum useful-document yield check.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "YieldStatus".
+ */
+export type YieldStatus = "not_declared" | "passed" | "shortfall" | "unavailable" | "running";
+/**
  * How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
  * integer count or `"auto"` for one per eligible Group member.
  *
@@ -1267,6 +1276,33 @@ export type OutcomeKind = "succeeded" | "failed" | "skipped" | "blocked" | "unch
  * via the `definition` "OutcomesAfter".
  */
 export type OutcomesAfter = number | Now;
+/**
+ * Severity of one threshold finding.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityFindingSeverity".
+ */
+export type QualityFindingSeverity = "warn" | "reject";
+/**
+ * Whether field coverage inspected the complete population or a bounded sample.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityPopulation".
+ */
+export type QualityPopulation = "complete" | "sample";
+/**
+ * Overall assessment outcome of `run.compare_quality`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityStatus".
+ */
+export type QualityStatus = "disabled" | "suppressed" | "passed" | "warned" | "rejected";
 /**
  * Why `query_invalid` refused a statement.
  *
@@ -4706,6 +4742,10 @@ export interface CrawlRunReport {
    * Every setting that weakened a safeguard for it (ADR 0028).
    */
   weakened?: WeakenedSetting[];
+  /**
+   * Useful-document yield assessment when `crawl.yield.min_documents` is declared (spec #4752).
+   */
+  yieldReport?: YieldReport | null;
   [k: string]: unknown;
 }
 /**
@@ -4986,6 +5026,137 @@ export interface SinkReport {
    * not declare.
    */
   undeclaredDatasets?: string[];
+}
+/**
+ * Useful-document yield report attached to a crawl's `RunReport` when
+ * `crawl.yield.min_documents` is declared (spec #4752, #4846, #4847).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "YieldReport".
+ */
+export interface YieldReport {
+  /**
+   * Typed comparison-input decision summary for downstream consumers (#1045, #1060, #1106).
+   */
+  comparison?: YieldComparisonInput | null;
+  /**
+   * Deterministic eligibility filter (`crawl.yield.eligibility`).
+   */
+  eligibility: string;
+  /**
+   * Minimal hashed identity keys of qualifying documents for Partition union aggregation
+   * without retaining page content or raw URLs.
+   */
+  identities?: string[];
+  /**
+   * Declared minimum useful documents (`crawl.yield.min_documents`).
+   */
+  minimum: number;
+  /**
+   * Final URL normalization rule (`crawl.yield.normalize_url`).
+   */
+  normalizeURL: string;
+  /**
+   * Required output (`crawl.yield.output`).
+   */
+  output: string;
+  /**
+   * Distinct prior ending snapshots preserved across stop/resume cycles, oldest first.
+   */
+  priorEndings?: YieldEndingSnapshot[];
+  /**
+   * Proven distinct qualifying documents; `None` when evidence is unavailable.
+   */
+  qualified?: number | null;
+  /**
+   * Assessment status (`passed`, `shortfall`, `unavailable`, or `running`).
+   */
+  status: YieldStatus;
+}
+/**
+ * Typed comparison input produced from a crawl's ending for downstream
+ * missing-Record comparison and soft-deletion guards (#1045, #1060, #1106).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "YieldComparisonInput".
+ */
+export interface YieldComparisonInput {
+  /**
+   * Whether this ending may advance a Baseline or affect a Schedule failure counter
+   * (`false` for `stopped` or `running`).
+   */
+  baselineEligible: boolean;
+  /**
+   * The Run's Completeness at this ending.
+   */
+  completeness: Completeness;
+  /**
+   * Whether this ending satisfies the prerequisite proof for downstream
+   * missing-Record deletion comparison (never authorizes deletion by itself).
+   */
+  eligibleForDeletionComparison: boolean;
+  /**
+   * The Run's Lifecycle at this ending.
+   */
+  lifecycle: Lifecycle;
+  /**
+   * Declared minimum useful documents, or `None` when no minimum was set.
+   */
+  minimum?: number | null;
+  /**
+   * Proven distinct qualifying documents, if available.
+   */
+  qualified?: number | null;
+  /**
+   * The Run's Verdict at this ending.
+   */
+  verdict: Verdict;
+  /**
+   * Reasons withholding deletion eligibility or Baseline advancement.
+   */
+  withheldReasons?: string[];
+  /**
+   * Yield check status at this ending.
+   */
+  yieldStatus: YieldStatus;
+}
+/**
+ * A preserved ending snapshot of a crawl's yield assessment across stop/resume cycles.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "YieldEndingSnapshot".
+ */
+export interface YieldEndingSnapshot {
+  /**
+   * The Run's Completeness at this ending.
+   */
+  completeness: Completeness;
+  /**
+   * When this ending occurred.
+   */
+  endedAt: PointInTime;
+  /**
+   * The Run's Lifecycle at this ending.
+   */
+  lifecycle: Lifecycle;
+  /**
+   * Proven qualifying documents at this ending; `None` when evidence was unavailable.
+   */
+  qualified?: number | null;
+  /**
+   * Yield check status at this ending.
+   */
+  status: YieldStatus;
+  /**
+   * The Run's Verdict at this ending.
+   */
+  verdict: Verdict;
 }
 /**
  * What `crawl.start` takes.
@@ -6071,6 +6242,48 @@ export interface FetchRequestResult {
   status: number;
 }
 /**
+ * Field presence coverage for one named field.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FieldCoverage".
+ */
+export interface FieldCoverage {
+  /**
+   * Comparable history coverage in basis points; `None` when unavailable or denominator is zero.
+   */
+  baselineCoverageBps?: number | null;
+  /**
+   * Aggregated denominator across comparable history Runs.
+   */
+  baselineDenominator?: number | null;
+  /**
+   * Aggregated numerator across comparable history Runs.
+   */
+  baselineNumerator?: number | null;
+  /**
+   * Current presence coverage in basis points; `None` when `denominator == 0`.
+   */
+  coverageBps?: number | null;
+  /**
+   * Signed change (`coverage_bps - baseline_coverage_bps`); `None` when incomparable.
+   */
+  deltaBps?: number | null;
+  /**
+   * Total inspected Records in the current Run.
+   */
+  denominator: number;
+  /**
+   * Top-level Record field name.
+   */
+  field: string;
+  /**
+   * Inspected Records in the current Run where the field is present and non-null.
+   */
+  numerator: number;
+}
+/**
  * One Record `record.search` found.
  *
  * @experimental
@@ -6287,6 +6500,126 @@ export interface PayloadSchemaChangedDetails {
    * How many of its requests are pending.
    */
   pending: number;
+}
+/**
+ * Distinct breakdown of succeeded, blocked, response-unavailable, failed, and
+ * skipped requests for one Run.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityErrorBreakdown".
+ */
+export interface QualityErrorBreakdown {
+  /**
+   * Requests blocked by the site (counted separately from failures).
+   */
+  blocked: number;
+  /**
+   * Blocked share in basis points; `None` when `denominator == 0`.
+   */
+  blockedBps?: number | null;
+  /**
+   * Denominator (`succeeded + blocked + response_unavailable + failed`).
+   */
+  denominator: number;
+  /**
+   * Requests that ended in a page/handler failure (excluding blocked and unavailable).
+   */
+  failed: number;
+  /**
+   * Page-failure share in basis points; `None` when `denominator == 0`.
+   */
+  failedBps?: number | null;
+  /**
+   * Requests where the site response was unavailable (5xx/408/network/timeout/Retry-After).
+   */
+  responseUnavailable: number;
+  /**
+   * Requests skipped by crawl rules.
+   */
+  skipped: number;
+  /**
+   * Requests that succeeded.
+   */
+  succeeded: number;
+  /**
+   * Response-unavailable share in basis points; `None` when `denominator == 0`.
+   */
+  unavailableBps?: number | null;
+}
+/**
+ * One deterministic threshold finding produced by `run.compare_quality`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityFinding".
+ */
+export interface QualityFinding {
+  /**
+   * Baseline rate in basis points when comparing against history.
+   */
+  baselineBps?: number | null;
+  /**
+   * Machine-readable finding code.
+   */
+  code: string;
+  /**
+   * Affected field name, if field-scoped.
+   */
+  field?: string | null;
+  /**
+   * Human-readable explanation.
+   */
+  message: string;
+  /**
+   * Observed rate or drop in basis points.
+   */
+  observedBps: number;
+  /**
+   * Finding severity (`warn` for samples, `reject` only on complete comparable evidence).
+   */
+  severity: QualityFindingSeverity;
+  /**
+   * Declared threshold in basis points.
+   */
+  thresholdBps: number;
+}
+/**
+ * Explicit deterministic thresholds for `run.compare_quality`, expressed in
+ * basis points (`0..=10_000`, where `10_000` equals 100.00%).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "QualityThresholds".
+ */
+export interface QualityThresholds {
+  /**
+   * Maximum allowed blocked-response share (`blocked_bps > max` breaches).
+   */
+  maxBlockedBps?: number | null;
+  /**
+   * Maximum allowed page-failure share (`failed_bps > max` breaches).
+   */
+  maxErrorBps?: number | null;
+  /**
+   * Maximum allowed field presence coverage drop vs comparable history (`drop_bps > max` breaches).
+   */
+  maxFieldDropBps?: number | null;
+  /**
+   * Maximum allowed response-unavailable share (`unavailable_bps > max` breaches).
+   */
+  maxUnavailableBps?: number | null;
+  /**
+   * Maximum allowed Record volume drop vs comparable history (`drop_bps > max` breaches).
+   */
+  maxVolumeDropBps?: number | null;
+  /**
+   * Minimum required field presence coverage (`observed_bps < min` breaches).
+   */
+  minFieldCoverageBps?: number | null;
 }
 /**
  * What `query_invalid` details.
@@ -6584,6 +6917,172 @@ export interface RunAddSeedsParams {
   runId: RunId;
 }
 /**
+ * Parameters for `run.compare_quality`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "RunCompareQualityParams".
+ */
+export interface RunCompareQualityParams {
+  /**
+   * Dataset to inspect; defaults to `default` (or `pages` if `default` is undeclared).
+   */
+  dataset?: string | null;
+  /**
+   * When `true`, disables comparison with zero Run or Dataset reads.
+   */
+  disabled?: boolean | null;
+  /**
+   * Expected deterministic eligibility filter; mismatches mark history incomparable.
+   */
+  eligibility?: string | null;
+  /**
+   * Field names to measure presence coverage on; empty infers observed top-level fields.
+   */
+  fields?: string[];
+  /**
+   * Bounded prior crawl Run IDs to compare against.
+   */
+  historyRunIds?: RunId[];
+  /**
+   * Current crawl Run ID to evaluate.
+   */
+  runId: RunId;
+  /**
+   * When set, inspect at most this many committed Records per Run (sample can warn only).
+   */
+  sampleSize?: number | null;
+  /**
+   * Explicit deterministic comparison thresholds.
+   */
+  thresholds?: QualityThresholds | null;
+  /**
+   * Maximum number of history Runs to read (default 10, max 50).
+   */
+  window?: number | null;
+}
+/**
+ * Answer of `run.compare_quality`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "RunCompareQualityResult".
+ */
+export interface RunCompareQualityResult {
+  /**
+   * Current Run's preserved quality summary.
+   */
+  current: RunQualityEntry;
+  /**
+   * Inspected Dataset name.
+   */
+  dataset: string;
+  /**
+   * Field presence coverage table with numerator, denominator, coverage, and baseline delta.
+   */
+  fieldCoverage?: FieldCoverage[];
+  /**
+   * Threshold findings (warnings on sample; rejections only on complete comparable evidence).
+   */
+  findings?: QualityFinding[];
+  /**
+   * Bounded history Runs inspected, preserving known counts and marking inaccessible or incomparable entries.
+   */
+  history?: RunQualityEntry[];
+  /**
+   * True when sampling, inaccessible history, or incomplete crawl coverage prevented complete evidence.
+   */
+  incompleteCoverage: boolean;
+  /**
+   * Whether the comparison inspected the complete population or a sample.
+   */
+  population: QualityPopulation;
+  /**
+   * Number of Runs opened/read (`0` when disabled).
+   */
+  readsPerformed: number;
+  /**
+   * Evaluated current Run ID.
+   */
+  runId: RunId;
+  /**
+   * Sample cap per Run when sampling was requested.
+   */
+  sampleSize?: number | null;
+  /**
+   * Overall comparison status (`disabled`, `suppressed`, `passed`, `warned`, or `rejected`).
+   */
+  status: QualityStatus;
+  /**
+   * Reasons conclusions were suppressed, empty when not suppressed.
+   */
+  suppressedReasons?: string[];
+  /**
+   * Effective bounded history window applied.
+   */
+  window: number;
+}
+/**
+ * Preserved summary of one Run inspected by `run.compare_quality`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "RunQualityEntry".
+ */
+export interface RunQualityEntry {
+  /**
+   * Whether this Run was accessible to the calling Client (false reveals zero row data).
+   */
+  accessible: boolean;
+  /**
+   * Whether this Run is comparable with the current Run's scope and eligibility.
+   */
+  comparable: boolean;
+  /**
+   * Run Completeness when accessible.
+   */
+  completeness?: Completeness | null;
+  /**
+   * Effective eligibility filter recorded on this Run, when accessible.
+   */
+  eligibility?: string | null;
+  /**
+   * Separate breakdown of succeeded, blocked, response-unavailable, failed, and skipped requests.
+   */
+  errors?: QualityErrorBreakdown | null;
+  /**
+   * Reason this Run was inaccessible or excluded from historical comparison, if any.
+   */
+  exclusionReason?: string | null;
+  /**
+   * Run Lifecycle when accessible.
+   */
+  lifecycle?: Lifecycle | null;
+  /**
+   * Distinct older endings preserved across resume cycles, kept separate from the current Run.
+   */
+  priorEndings?: YieldEndingSnapshot[];
+  /**
+   * Committed Records inspected for field coverage (`<= sample_size` when sampled).
+   */
+  recordsInspected: number;
+  /**
+   * Total committed Records in the inspected Dataset; `None` when inaccessible.
+   */
+  recordsTotal?: number | null;
+  /**
+   * Run ID.
+   */
+  runId: RunId;
+  /**
+   * Run Verdict when accessible.
+   */
+  verdict?: Verdict | null;
+}
+/**
  * What `run.export` takes.
  *
  * @experimental
@@ -6859,6 +7358,10 @@ export interface RunReportSoFar {
    * Every setting that weakened a safeguard for it (ADR 0028).
    */
   weakened?: WeakenedSetting[];
+  /**
+   * Useful-document yield progress so far when `crawl.yield.min_documents` is declared (spec #4752).
+   */
+  yieldReport?: YieldReport | null;
 }
 /**
  * What `run.retry_failed` takes.

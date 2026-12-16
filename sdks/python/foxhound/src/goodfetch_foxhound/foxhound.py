@@ -98,6 +98,7 @@ from goodfetch_foxhound.generated.operations import (
 from goodfetch_foxhound.generated.operations import (
     OPERATION_CLASSES as FOXHOUND_OPERATION_CLASSES,
 )
+from goodfetch_foxhound.generated.operations import AsyncFoxhoundOperations
 from goodfetch_foxhound.generated.settings import (
     DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
 )
@@ -141,6 +142,8 @@ if TYPE_CHECKING:
         MapPriority,
         MapSources,
         RequestSeed,
+        RunCompareQualityParams,
+        RunCompareQualityResult,
         SitemapSeed,
         SyndicationSeed,
     )
@@ -180,6 +183,15 @@ Collie's variable is another Product's and is never read here.
 def product_package() -> ProductPackage:
     """Returns Foxhound's internal `ProductPackage` for worker processes."""
     return _FOXHOUND
+
+
+async def _async_compare_quality(
+    connection: ClientConnection,
+    params: RunCompareQualityParams,
+) -> RunCompareQualityResult:
+    connection.ensure_owner("run.compare_quality")
+    operations = AsyncFoxhoundOperations(connection)
+    return await operations.run_compare_quality(params)
 
 
 class AsyncFoxhound(AsyncConnection):
@@ -722,6 +734,20 @@ class AsyncFoxhound(AsyncConnection):
         self._connection.ensure_owner("open_batch")
         self._connection.ensure_open("open_batch")
         return AsyncBatchView(self._connection, run_id)
+
+    async def compare_quality(
+        self,
+        params: RunCompareQualityParams,
+    ) -> RunCompareQualityResult:
+        """Compares crawl field coverage, volume, and errors across history.
+
+        Compares field presence coverage, Record volume, blocked responses,
+        unavailable responses, and page failures across a bounded history
+        window of crawl Runs (`run.compare_quality`, spec #4752, #4849).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_compare_quality(self._connection, params)
 
     async def call(
         self,
@@ -1357,6 +1383,24 @@ class Foxhound(Connection):
         except LoopStopped:
             raise closed_error("batch.start") from None
         return BatchRun(self._loop, run)
+
+    def compare_quality(
+        self,
+        params: RunCompareQualityParams,
+    ) -> RunCompareQualityResult:
+        """Compares crawl field coverage, volume, and errors across history.
+
+        Compares field presence coverage, Record volume, blocked responses,
+        unavailable responses, and page failures across a bounded history
+        window of crawl Runs (`run.compare_quality`, spec #4752, #4849).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        comparing = functools.partial(_async_compare_quality, self._connection, params)
+        try:
+            return self._loop.call(comparing)
+        except LoopStopped:
+            raise closed_error("run.compare_quality") from None
 
     def open_batch(self, run_id: str) -> BatchView:
         """Opens a read-only view of an indexed batch Run by its ID.

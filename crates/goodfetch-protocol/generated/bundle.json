@@ -9314,6 +9314,18 @@
             "$ref": "#/$defs/WeakenedSetting"
           },
           "type": "array"
+        },
+        "yield_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Useful-document yield assessment when `crawl.yield.min_documents` is declared (spec #4752)."
         }
       },
       "required": [
@@ -13886,6 +13898,85 @@
         }
       ],
       "open": true
+    },
+    "FieldCoverage": {
+      "description": "Field presence coverage for one named field.",
+      "properties": {
+        "baseline_coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Comparable history coverage in basis points; `None` when unavailable or denominator is zero.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "baseline_denominator": {
+          "arrived_in": "0.1",
+          "description": "Aggregated denominator across comparable history Runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "baseline_numerator": {
+          "arrived_in": "0.1",
+          "description": "Aggregated numerator across comparable history Runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Current presence coverage in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delta_bps": {
+          "arrived_in": "0.1",
+          "description": "Signed change (`coverage_bps - baseline_coverage_bps`); `None` when incomparable.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "denominator": {
+          "arrived_in": "0.1",
+          "description": "Total inspected Records in the current Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "Top-level Record field name.",
+          "type": "string"
+        },
+        "numerator": {
+          "arrived_in": "0.1",
+          "description": "Inspected Records in the current Run where the field is present and non-null.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "field",
+        "numerator",
+        "denominator"
+      ],
+      "type": "object"
     },
     "FieldFilter": {
       "description": "A condition on one top-level field of a Record.",
@@ -30506,6 +30597,279 @@
       ],
       "type": "object"
     },
+    "QualityErrorBreakdown": {
+      "description": "Distinct breakdown of succeeded, blocked, response-unavailable, failed, and\nskipped requests for one Run.",
+      "properties": {
+        "blocked": {
+          "arrived_in": "0.1",
+          "description": "Requests blocked by the site (counted separately from failures).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blocked_bps": {
+          "arrived_in": "0.1",
+          "description": "Blocked share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "denominator": {
+          "arrived_in": "0.1",
+          "description": "Denominator (`succeeded + blocked + response_unavailable + failed`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "arrived_in": "0.1",
+          "description": "Requests that ended in a page/handler failure (excluding blocked and unavailable).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed_bps": {
+          "arrived_in": "0.1",
+          "description": "Page-failure share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "response_unavailable": {
+          "arrived_in": "0.1",
+          "description": "Requests where the site response was unavailable (5xx/408/network/timeout/Retry-After).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "arrived_in": "0.1",
+          "description": "Requests skipped by crawl rules.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succeeded": {
+          "arrived_in": "0.1",
+          "description": "Requests that succeeded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unavailable_bps": {
+          "arrived_in": "0.1",
+          "description": "Response-unavailable share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "succeeded",
+        "blocked",
+        "response_unavailable",
+        "failed",
+        "skipped",
+        "denominator"
+      ],
+      "type": "object"
+    },
+    "QualityFinding": {
+      "description": "One deterministic threshold finding produced by `run.compare_quality`.",
+      "properties": {
+        "baseline_bps": {
+          "arrived_in": "0.1",
+          "description": "Baseline rate in basis points when comparing against history.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "Machine-readable finding code.",
+          "type": "string"
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "Affected field name, if field-scoped.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Human-readable explanation.",
+          "type": "string"
+        },
+        "observed_bps": {
+          "arrived_in": "0.1",
+          "description": "Observed rate or drop in basis points.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severity": {
+          "$ref": "#/$defs/QualityFindingSeverity",
+          "arrived_in": "0.1",
+          "description": "Finding severity (`warn` for samples, `reject` only on complete comparable evidence)."
+        },
+        "threshold_bps": {
+          "arrived_in": "0.1",
+          "description": "Declared threshold in basis points.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "observed_bps",
+        "threshold_bps",
+        "message"
+      ],
+      "type": "object"
+    },
+    "QualityFindingSeverity": {
+      "description": "Severity of one threshold finding.",
+      "oneOf": [
+        {
+          "const": "warn",
+          "description": "Advisory warning (e.g., from a sampled inspection).",
+          "type": "string"
+        },
+        {
+          "const": "reject",
+          "description": "Deterministic rejection backed by complete comparable evidence.",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityPopulation": {
+      "description": "Whether field coverage inspected the complete population or a bounded sample.",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Every committed Record in the Dataset was inspected.",
+          "type": "string"
+        },
+        {
+          "const": "sample",
+          "description": "A bounded sample of Records was inspected (can warn only, never reject).",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityStatus": {
+      "description": "Overall assessment outcome of `run.compare_quality`.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "Comparison was disabled; zero Run or Dataset reads were performed.",
+          "type": "string"
+        },
+        {
+          "const": "suppressed",
+          "description": "Conclusions were suppressed due to missing/inaccessible/incomparable history or zero denominator.",
+          "type": "string"
+        },
+        {
+          "const": "passed",
+          "description": "All declared deterministic checks passed.",
+          "type": "string"
+        },
+        {
+          "const": "warned",
+          "description": "One or more checks breached on a sample (advisory warning only).",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "One or more declared deterministic checks failed on complete comparable evidence.",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityThresholds": {
+      "additionalProperties": false,
+      "description": "Explicit deterministic thresholds for `run.compare_quality`, expressed in\nbasis points (`0..=10_000`, where `10_000` equals 100.00%).",
+      "properties": {
+        "max_blocked_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed blocked-response share (`blocked_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_error_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed page-failure share (`failed_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_field_drop_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed field presence coverage drop vs comparable history (`drop_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_unavailable_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed response-unavailable share (`unavailable_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_volume_drop_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed Record volume drop vs comparable history (`drop_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_field_coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Minimum required field presence coverage (`observed_bps < min` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "QueryColumn": {
       "description": "One column of a query's result.",
       "properties": {
@@ -33713,6 +34077,199 @@
       ],
       "type": "object"
     },
+    "RunCompareQualityParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `run.compare_quality`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Dataset to inspect; defaults to `default` (or `pages` if `default` is undeclared).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "disabled": {
+          "arrived_in": "0.1",
+          "description": "When `true`, disables comparison with zero Run or Dataset reads.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Expected deterministic eligibility filter; mismatches mark history incomparable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "arrived_in": "0.1",
+          "description": "Field names to measure presence coverage on; empty infers observed top-level fields.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "history_run_ids": {
+          "arrived_in": "0.1",
+          "description": "Bounded prior crawl Run IDs to compare against.",
+          "items": {
+            "$ref": "#/$defs/RunId"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Current crawl Run ID to evaluate."
+        },
+        "sample_size": {
+          "arrived_in": "0.1",
+          "description": "When set, inspect at most this many committed Records per Run (sample can warn only).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "thresholds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QualityThresholds"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Explicit deterministic comparison thresholds."
+        },
+        "window": {
+          "arrived_in": "0.1",
+          "description": "Maximum number of history Runs to read (default 10, max 50).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunCompareQualityResult": {
+      "description": "Answer of `run.compare_quality`.",
+      "properties": {
+        "current": {
+          "$ref": "#/$defs/RunQualityEntry",
+          "arrived_in": "0.1",
+          "description": "Current Run's preserved quality summary."
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Inspected Dataset name.",
+          "type": "string"
+        },
+        "field_coverage": {
+          "arrived_in": "0.1",
+          "description": "Field presence coverage table with numerator, denominator, coverage, and baseline delta.",
+          "items": {
+            "$ref": "#/$defs/FieldCoverage"
+          },
+          "type": "array"
+        },
+        "findings": {
+          "arrived_in": "0.1",
+          "description": "Threshold findings (warnings on sample; rejections only on complete comparable evidence).",
+          "items": {
+            "$ref": "#/$defs/QualityFinding"
+          },
+          "type": "array"
+        },
+        "history": {
+          "arrived_in": "0.1",
+          "description": "Bounded history Runs inspected, preserving known counts and marking inaccessible or incomparable entries.",
+          "items": {
+            "$ref": "#/$defs/RunQualityEntry"
+          },
+          "type": "array"
+        },
+        "incomplete_coverage": {
+          "arrived_in": "0.1",
+          "description": "True when sampling, inaccessible history, or incomplete crawl coverage prevented complete evidence.",
+          "type": "boolean"
+        },
+        "population": {
+          "$ref": "#/$defs/QualityPopulation",
+          "arrived_in": "0.1",
+          "description": "Whether the comparison inspected the complete population or a sample."
+        },
+        "reads_performed": {
+          "arrived_in": "0.1",
+          "description": "Number of Runs opened/read (`0` when disabled).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Evaluated current Run ID."
+        },
+        "sample_size": {
+          "arrived_in": "0.1",
+          "description": "Sample cap per Run when sampling was requested.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/QualityStatus",
+          "arrived_in": "0.1",
+          "description": "Overall comparison status (`disabled`, `suppressed`, `passed`, `warned`, or `rejected`)."
+        },
+        "suppressed_reasons": {
+          "arrived_in": "0.1",
+          "description": "Reasons conclusions were suppressed, empty when not suppressed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "window": {
+          "arrived_in": "0.1",
+          "description": "Effective bounded history window applied.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "status",
+        "population",
+        "window",
+        "reads_performed",
+        "incomplete_coverage",
+        "current"
+      ],
+      "type": "object"
+    },
     "RunConflictDetails": {
       "description": "What `run_conflict` details.",
       "properties": {
@@ -34820,6 +35377,122 @@
       ],
       "type": "object"
     },
+    "RunQualityEntry": {
+      "description": "Preserved summary of one Run inspected by `run.compare_quality`.",
+      "properties": {
+        "accessible": {
+          "arrived_in": "0.1",
+          "description": "Whether this Run was accessible to the calling Client (false reveals zero row data).",
+          "type": "boolean"
+        },
+        "comparable": {
+          "arrived_in": "0.1",
+          "description": "Whether this Run is comparable with the current Run's scope and eligibility.",
+          "type": "boolean"
+        },
+        "completeness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Completeness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Completeness when accessible."
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Effective eligibility filter recorded on this Run, when accessible.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QualityErrorBreakdown"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Separate breakdown of succeeded, blocked, response-unavailable, failed, and skipped requests."
+        },
+        "exclusion_reason": {
+          "arrived_in": "0.1",
+          "description": "Reason this Run was inaccessible or excluded from historical comparison, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lifecycle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lifecycle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Lifecycle when accessible."
+        },
+        "prior_endings": {
+          "arrived_in": "0.1",
+          "description": "Distinct older endings preserved across resume cycles, kept separate from the current Run.",
+          "items": {
+            "$ref": "#/$defs/YieldEndingSnapshot"
+          },
+          "type": "array"
+        },
+        "records_inspected": {
+          "arrived_in": "0.1",
+          "description": "Committed Records inspected for field coverage (`<= sample_size` when sampled).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "records_total": {
+          "arrived_in": "0.1",
+          "description": "Total committed Records in the inspected Dataset; `None` when inaccessible.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID."
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Verdict when accessible."
+        }
+      },
+      "required": [
+        "run_id",
+        "accessible",
+        "comparable",
+        "records_inspected"
+      ],
+      "type": "object"
+    },
     "RunRecordsParams": {
       "additionalProperties": false,
       "description": "What `run.records` takes: a crawl's Run, one of its Datasets, and where\nto start.",
@@ -35399,6 +36072,18 @@
             "$ref": "#/$defs/WeakenedSetting"
           },
           "type": "array"
+        },
+        "yield_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Useful-document yield progress so far when `crawl.yield.min_documents` is declared (spec #4752)."
         }
       },
       "required": [
@@ -45069,6 +45754,234 @@
           "type": "string"
         }
       ]
+    },
+    "YieldComparisonInput": {
+      "description": "Typed comparison input produced from a crawl's ending for downstream\nmissing-Record comparison and soft-deletion guards (#1045, #1060, #1106).",
+      "properties": {
+        "baseline_eligible": {
+          "arrived_in": "0.1",
+          "description": "Whether this ending may advance a Baseline or affect a Schedule failure counter\n(`false` for `stopped` or `running`).",
+          "type": "boolean"
+        },
+        "completeness": {
+          "$ref": "#/$defs/Completeness",
+          "arrived_in": "0.1",
+          "description": "The Run's Completeness at this ending."
+        },
+        "eligible_for_deletion_comparison": {
+          "arrived_in": "0.1",
+          "description": "Whether this ending satisfies the prerequisite proof for downstream\nmissing-Record deletion comparison (never authorizes deletion by itself).",
+          "type": "boolean"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle",
+          "arrived_in": "0.1",
+          "description": "The Run's Lifecycle at this ending."
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "Declared minimum useful documents, or `None` when no minimum was set.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven distinct qualifying documents, if available.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict",
+          "arrived_in": "0.1",
+          "description": "The Run's Verdict at this ending."
+        },
+        "withheld_reasons": {
+          "arrived_in": "0.1",
+          "description": "Reasons withholding deletion eligibility or Baseline advancement.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "yield_status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Yield check status at this ending."
+        }
+      },
+      "required": [
+        "lifecycle",
+        "verdict",
+        "completeness",
+        "yield_status",
+        "eligible_for_deletion_comparison",
+        "baseline_eligible"
+      ],
+      "type": "object"
+    },
+    "YieldEndingSnapshot": {
+      "description": "A preserved ending snapshot of a crawl's yield assessment across stop/resume cycles.",
+      "properties": {
+        "completeness": {
+          "$ref": "#/$defs/Completeness",
+          "arrived_in": "0.1",
+          "description": "The Run's Completeness at this ending."
+        },
+        "ended_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When this ending occurred."
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle",
+          "arrived_in": "0.1",
+          "description": "The Run's Lifecycle at this ending."
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven qualifying documents at this ending; `None` when evidence was unavailable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Yield check status at this ending."
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict",
+          "arrived_in": "0.1",
+          "description": "The Run's Verdict at this ending."
+        }
+      },
+      "required": [
+        "ended_at",
+        "lifecycle",
+        "verdict",
+        "completeness",
+        "status"
+      ],
+      "type": "object"
+    },
+    "YieldReport": {
+      "description": "Useful-document yield report attached to a crawl's `RunReport` when\n`crawl.yield.min_documents` is declared (spec #4752, #4846, #4847).",
+      "properties": {
+        "comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldComparisonInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Typed comparison-input decision summary for downstream consumers (#1045, #1060, #1106)."
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Deterministic eligibility filter (`crawl.yield.eligibility`).",
+          "type": "string"
+        },
+        "identities": {
+          "arrived_in": "0.1",
+          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "Declared minimum useful documents (`crawl.yield.min_documents`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "normalize_url": {
+          "arrived_in": "0.1",
+          "description": "Final URL normalization rule (`crawl.yield.normalize_url`).",
+          "type": "string"
+        },
+        "output": {
+          "arrived_in": "0.1",
+          "description": "Required output (`crawl.yield.output`).",
+          "type": "string"
+        },
+        "prior_endings": {
+          "arrived_in": "0.1",
+          "description": "Distinct prior ending snapshots preserved across stop/resume cycles, oldest first.",
+          "items": {
+            "$ref": "#/$defs/YieldEndingSnapshot"
+          },
+          "type": "array"
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven distinct qualifying documents; `None` when evidence is unavailable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Assessment status (`passed`, `shortfall`, `unavailable`, or `running`)."
+        }
+      },
+      "required": [
+        "minimum",
+        "output",
+        "eligibility",
+        "normalize_url",
+        "status"
+      ],
+      "type": "object"
+    },
+    "YieldStatus": {
+      "description": "Outcome of the crawl's declared minimum useful-document yield check.",
+      "oneOf": [
+        {
+          "const": "not_declared",
+          "description": "No minimum useful yield was declared for the Run.",
+          "type": "string"
+        },
+        {
+          "const": "passed",
+          "description": "Proven distinct qualifying documents met or exceeded `minimum`.",
+          "type": "string"
+        },
+        {
+          "const": "shortfall",
+          "description": "Proven distinct qualifying documents fell below `minimum` (`rejected`).",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Yield evidence could not be read or verified (`needs_review` unless already `rejected`).",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The crawl (or at least one Partition) is still running; no terminal yield verdict yet.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -45627,6 +46540,24 @@
                           }
                         },
                         "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "yield": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "min_documents": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
                       }
                     },
                     "type": "object"
@@ -49791,6 +50722,40 @@
                       "avoid": {
                         "description": "Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).",
                         "type": "boolean"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "yield": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "eligibility": {
+                        "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+                        "type": "string"
+                      },
+                      "min_documents": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
+                      },
+                      "normalize_url": {
+                        "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+                        "enum": [
+                          "canonical",
+                          "strip_query",
+                          "exact"
+                        ]
+                      },
+                      "output": {
+                        "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+                        "type": "string"
                       }
                     },
                     "type": "object"
@@ -57887,6 +58852,40 @@
                       "avoid": {
                         "description": "Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).",
                         "type": "boolean"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "yield": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "eligibility": {
+                        "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+                        "type": "string"
+                      },
+                      "min_documents": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
+                      },
+                      "normalize_url": {
+                        "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+                        "enum": [
+                          "canonical",
+                          "strip_query",
+                          "exact"
+                        ]
+                      },
+                      "output": {
+                        "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+                        "type": "string"
                       }
                     },
                     "type": "object"
@@ -66996,6 +67995,40 @@
                       "avoid": {
                         "description": "Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).",
                         "type": "boolean"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "yield": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "eligibility": {
+                        "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+                        "type": "string"
+                      },
+                      "min_documents": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
+                      },
+                      "normalize_url": {
+                        "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+                        "enum": [
+                          "canonical",
+                          "strip_query",
+                          "exact"
+                        ]
+                      },
+                      "output": {
+                        "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+                        "type": "string"
                       }
                     },
                     "type": "object"

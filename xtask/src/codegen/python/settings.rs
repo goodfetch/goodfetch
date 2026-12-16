@@ -87,16 +87,20 @@ const TYPED_KEYWORDS: [&str; 9] = [
     "additionalProperties",
 ];
 
-/// Whether a `TypedDict` class can declare `name` as a key: an identifier
-/// and no keyword, as its own `snake_case` spelling.
-fn key(name: &str) -> bool {
+/// Whether `name` is an ASCII Python identifier (possibly a keyword).
+fn is_identifier(name: &str) -> bool {
     name.chars()
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
-        && snake(name) == name
+}
+
+/// Whether a `TypedDict` class can declare `name` as a key: an identifier
+/// and no keyword, as its own `snake_case` spelling.
+fn key(name: &str) -> bool {
+    is_identifier(name) && snake(name) == name
 }
 
 /// The settings module of Collie's client package: each scope's type, and
@@ -284,49 +288,71 @@ impl Module {
         } else {
             format!("The `{path}` settings of `{}`.", scope.name)
         };
-        let mut class = format!(
-            "class {name}(TypedDict):\n{}",
-            docstring("    ", &summary, Stability::Stable, None)
-        );
-        for (segment, node) in level {
-            let at = if path.is_empty() {
-                segment.clone()
-            } else {
-                format!("{path}.{segment}")
-            };
-            ensure!(
-                key(segment),
-                "`{at}` has a segment a `TypedDict` cannot declare"
+        if level.keys().all(|segment| key(segment)) {
+            let mut class = format!(
+                "class {name}(TypedDict):\n{}",
+                docstring("    ", &summary, Stability::Stable, None)
             );
-            self.imports.insert(("typing", "NotRequired"));
-            match node {
-                Node::Setting(setting) => {
-                    let annotation = self
-                        .value_type(setting)
-                        .with_context(|| format!("typing the setting `{}`", setting.name))?;
-                    let described = if setting.description.is_empty() {
-                        format!("`{}`.", setting.name)
-                    } else {
-                        format!("{}\n\n`{}`.", setting.description, setting.name)
-                    };
-                    let _ = write!(
-                        class,
-                        "\n    {segment}: NotRequired[{annotation}]\n{}",
-                        docstring(
-                            "    ",
-                            &described,
-                            Stability::Stable,
-                            setting.deprecated.as_ref()
-                        )
-                    );
-                }
-                Node::Area(children) => {
-                    let child = self.area(children, scope, &at)?;
-                    let _ = write!(class, "\n    {segment}: NotRequired[{child}]\n");
+            for (segment, node) in level {
+                let at = if path.is_empty() {
+                    segment.clone()
+                } else {
+                    format!("{path}.{segment}")
+                };
+                self.imports.insert(("typing", "NotRequired"));
+                match node {
+                    Node::Setting(setting) => {
+                        let annotation = self
+                            .value_type(setting)
+                            .with_context(|| format!("typing the setting `{}`", setting.name))?;
+                        let described = if setting.description.is_empty() {
+                            format!("`{}`.", setting.name)
+                        } else {
+                            format!("{}\n\n`{}`.", setting.description, setting.name)
+                        };
+                        let _ = write!(
+                            class,
+                            "\n    {segment}: NotRequired[{annotation}]\n{}",
+                            docstring(
+                                "    ",
+                                &described,
+                                Stability::Stable,
+                                setting.deprecated.as_ref()
+                            )
+                        );
+                    }
+                    Node::Area(children) => {
+                        let child = self.area(children, scope, &at)?;
+                        let _ = write!(class, "\n    {segment}: NotRequired[{child}]\n");
+                    }
                 }
             }
+            self.define(&name, class)?;
+        } else {
+            // Functional TypedDict form for areas with a Python keyword segment (e.g. `yield`).
+            let mut fields = String::new();
+            for (segment, node) in level {
+                let at = if path.is_empty() {
+                    segment.clone()
+                } else {
+                    format!("{path}.{segment}")
+                };
+                ensure!(
+                    is_identifier(segment),
+                    "`{at}` has a segment a `TypedDict` cannot declare"
+                );
+                self.imports.insert(("typing", "NotRequired"));
+                let annotation = match node {
+                    Node::Setting(setting) => self
+                        .value_type(setting)
+                        .with_context(|| format!("typing the setting `{}`", setting.name))?,
+                    Node::Area(children) => self.area(children, scope, &at)?,
+                };
+                let _ = writeln!(fields, "        \"{segment}\": NotRequired[{annotation}],");
+            }
+            let def = format!("{name} = TypedDict(\n    \"{name}\",\n    {{\n{fields}    }},\n)\n");
+            self.define(&name, def)?;
         }
-        self.define(&name, class)?;
         Ok(name)
     }
 

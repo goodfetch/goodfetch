@@ -19,6 +19,9 @@ use goodfetch_collie_client::{
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::batch::BatchInput;
+use goodfetch_protocol::foxhound::quality_compare::{
+    RUN_COMPARE_QUALITY, RunCompareQualityParams, RunCompareQualityResult,
+};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
@@ -590,6 +593,27 @@ impl Foxhound {
     pub fn open_batch(&self, run_id: &RunId) -> Result<BatchView, Error> {
         let view = self.linked.connection().open_run(run_id)?;
         Ok(BatchView::new(view, self.linked.connection().clone()))
+    }
+
+    /// Compares field presence coverage, Record volume, blocked responses,
+    /// unavailable responses, and page failures across a bounded history
+    /// window of crawl Runs (`run.compare_quality`, spec #4752, #4849).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// `closed` once the connection is closed, `run_not_found` when `run_id`
+    /// names no accessible Run, or an engine error when parameters are
+    /// invalid or cancelled.
+    pub async fn compare_quality(
+        &self,
+        params: RunCompareQualityParams,
+    ) -> Result<RunCompareQualityResult, Error> {
+        self.linked
+            .connection()
+            .call(RUN_COMPARE_QUALITY.name, &params)
+            .await
     }
 
     /// Closes the connection for every clone: first every Run it started

@@ -13,6 +13,9 @@ use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::ProductConnection;
 use goodfetch_collie_client::{Error, SecretRequest, blocking};
 use goodfetch_protocol::foxhound::batch::BatchInput;
+use goodfetch_protocol::foxhound::quality_compare::{
+    RUN_COMPARE_QUALITY, RunCompareQualityParams, RunCompareQualityResult,
+};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
@@ -264,6 +267,26 @@ impl Foxhound {
         let async_view = self.linked.connection().open_run(run_id)?;
         let inner = crate::BatchView::new(async_view, self.linked.connection().clone());
         Ok(BatchView::new(inner, view, self.connection.clone()))
+    }
+
+    /// Compares field presence coverage, Record volume, blocked responses,
+    /// unavailable responses, and page failures across a bounded history
+    /// window of crawl Runs (`run.compare_quality`, spec #4752, #4849).
+    ///
+    /// As [`crate::Foxhound::compare_quality`], blocking until answered.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Foxhound::compare_quality`].
+    pub fn compare_quality(
+        &self,
+        params: RunCompareQualityParams,
+    ) -> Result<RunCompareQualityResult, Error> {
+        let connection = self.linked.connection().clone();
+        self.connection
+            .wait(async move { connection.call(RUN_COMPARE_QUALITY.name, &params).await })
     }
 
     /// Opens a view of the Run `run_id` names, as

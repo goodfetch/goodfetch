@@ -14,7 +14,7 @@ from .settings import DEPRECATED_SETTINGS
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import PageResponse, RunParams
-    from .models import BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
+    from .models import BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunCompareQualityParams, RunCompareQualityResult, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
 
 
 class AsyncFoxhoundOperations:
@@ -273,6 +273,15 @@ class AsyncFoxhoundOperations:
         warn_experimental("run.add_seeds")
         from .models import RunSeedsAdded
         return result_of(RunSeedsAdded, await self._caller.call("run.add_seeds", params))
+
+    async def run_compare_quality(self, params: RunCompareQualityParams) -> RunCompareQualityResult:
+        """Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.compare_quality")
+        from .models import RunCompareQualityResult
+        return result_of(RunCompareQualityResult, await self._caller.call("run.compare_quality", params))
 
     async def run_export(self, params: RunExportParams) -> Export:
         """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
@@ -641,6 +650,15 @@ class FoxhoundOperations:
         from .models import RunSeedsAdded
         return result_of(RunSeedsAdded, self._caller.call("run.add_seeds", params))
 
+    def run_compare_quality(self, params: RunCompareQualityParams) -> RunCompareQualityResult:
+        """Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.compare_quality")
+        from .models import RunCompareQualityResult
+        return result_of(RunCompareQualityResult, self._caller.call("run.compare_quality", params))
+
     def run_export(self, params: RunExportParams) -> Export:
         """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
 
@@ -778,6 +796,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "record.search",
     "run.add_seed",
     "run.add_seeds",
+    "run.compare_quality",
     "run.export",
     "run.failed_requests",
     "run.outcomes",
@@ -824,6 +843,7 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "record.search": "read",
     "run.add_seed": "idempotent_write",
     "run.add_seeds": "idempotent_write",
+    "run.compare_quality": "read",
     "run.export": "idempotent_write",
     "run.failed_requests": "read",
     "run.outcomes": "read",

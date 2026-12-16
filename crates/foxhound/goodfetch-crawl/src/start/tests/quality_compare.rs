@@ -467,3 +467,338 @@ fn distinguishes_blocked_unavailable_and_page_failure() {
     assert_eq!(breakdown.unavailable_bps, Some(2500));
     assert_eq!(breakdown.failed_bps, Some(2500));
 }
+
+/// Keeps the current Run and an older ending separate across stop/resume, and
+/// shows no historical conclusion from stale (non-finished) or self-referential
+/// history.
+#[test]
+fn resume_keeps_current_run_and_older_ending_separate_and_suppresses_stale_history() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_| Page::html("<html><body>ok</body></html>"));
+    let engine = engine_with(site.tiers());
+
+    let compared = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            // 1. Start a stale Run and stop it before finishing so it is never finished.
+            let stale_start = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "stale-stopped",
+                        "seeds": [
+                            { "url": "https://shop.test/stale/0", "label": "page" },
+                            { "url": "https://shop.test/stale/1", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": { "min_documents": 2 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(stale_start["error"].is_null(), "{stale_start}");
+            let stale_stop = client
+                .call(
+                    "run.stop",
+                    json!({ "run_id": "stale-stopped" }),
+                    &mut |_| Reply::Records(vec![json!({ "title": "S0", "price": 1 })]),
+                )
+                .await;
+            assert!(stale_stop["error"].is_null(), "{stale_stop}");
+
+            // 2. Start `resume-sep` (min_documents=2), stop after committing 1st record
+            //    so an older `stopped` ending is recorded in `yield_endings`.
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-sep",
+                        "seeds": [
+                            { "url": "https://shop.test/res/0", "label": "page" },
+                            { "url": "https://shop.test/res/1", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": { "min_documents": 2 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+            let mut delivered_first = false;
+            let stopped = client
+                .call("run.stop", json!({ "run_id": "resume-sep" }), &mut |req| {
+                    let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                    if !delivered_first && url.ends_with("/0") {
+                        delivered_first = true;
+                        Reply::Records(vec![json!({ "title": "R0", "price": 10 })])
+                    } else {
+                        Reply::Silent
+                    }
+                })
+                .await;
+            assert!(stopped["error"].is_null(), "{stopped}");
+            assert_eq!(
+                stopped["result"]["lifecycle"],
+                json!("stopped"),
+                "{stopped}"
+            );
+
+            // 3. Resume `resume-sep` and finish cleanly with both documents committed.
+            let resumed = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-sep",
+                        "seeds": [
+                            { "url": "https://shop.test/res/0", "label": "page" },
+                            { "url": "https://shop.test/res/1", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": { "min_documents": 2 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(resumed["error"].is_null(), "{resumed}");
+            assert_eq!(
+                resumed["result"]["started_as"],
+                json!("resumed"),
+                "{resumed}"
+            );
+
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "resume-sep" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        Reply::Records(vec![json!({ "title": url, "price": 20 })])
+                    },
+                )
+                .await;
+            assert!(finished["error"].is_null(), "{finished}");
+            assert_eq!(
+                finished["result"]["lifecycle"],
+                json!("finished"),
+                "{finished}"
+            );
+
+            client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "resume-sep",
+                        "history_run_ids": ["resume-sep", "stale-stopped"],
+                        "dataset": "pages",
+                        "fields": ["title", "price"],
+                        "thresholds": { "max_field_drop_bps": 1000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    )
+    .0;
+
+    let res = &compared["result"];
+    assert_eq!(res["status"], json!("suppressed"), "{res}");
+    assert_eq!(res["current"]["lifecycle"], json!("finished"), "{res}");
+    assert_eq!(res["current"]["records_total"], json!(2), "{res}");
+    let prior = res["current"]["prior_endings"]
+        .as_array()
+        .expect("prior_endings array");
+    assert!(
+        prior
+            .iter()
+            .any(|ending| ending["lifecycle"] == json!("stopped")),
+        "older stopped ending must be preserved separately from finished Run: {res}"
+    );
+    assert_eq!(res["history"][0]["comparable"], json!(false), "{res}");
+    assert_eq!(
+        res["history"][0]["exclusion_reason"],
+        json!("same_run_as_current"),
+        "{res}"
+    );
+    assert_eq!(res["history"][1]["comparable"], json!(false), "{res}");
+    assert_eq!(
+        res["history"][1]["exclusion_reason"],
+        json!("history_not_finished"),
+        "{res}"
+    );
+}
+
+/// Live crawl integration test distinguishing blocked responses, unavailable
+/// responses (503), and page handler failures separately with boundary thresholds.
+#[test]
+fn live_crawl_distinguishes_blocked_unavailable_and_page_failure_thresholds() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/unavailable" => Page::new(503, "text/plain", "service unavailable"),
+        _ => Page::html("<html><body>ok</body></html>"),
+    });
+    let engine = engine_with(site.tiers());
+
+    let (at_bound, block_breach, unavail_breach, err_breach) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "live-errors",
+                        "seeds": [
+                            { "url": "https://shop.test/ok", "label": "page" },
+                            { "url": "https://shop.test/blocked", "label": "page" },
+                            { "url": "https://shop.test/unavailable", "label": "page" },
+                            { "url": "https://shop.test/failed", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": { "retry": { "max": 0 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "live-errors" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        if url.ends_with("/blocked") {
+                            Reply::Blocked("captcha")
+                        } else if url.ends_with("/failed") {
+                            Reply::Fails("handler_failed", false)
+                        } else {
+                            Reply::Records(vec![json!({ "title": "ok", "price": 10 })])
+                        }
+                    },
+                )
+                .await;
+            assert!(finished["error"].is_null(), "{finished}");
+
+            let at_bound = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "live-errors",
+                        "dataset": "pages",
+                        "thresholds": {
+                            "max_blocked_bps": 2500,
+                            "max_unavailable_bps": 2500,
+                            "max_error_bps": 2500,
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let block_breach = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "live-errors",
+                        "dataset": "pages",
+                        "thresholds": { "max_blocked_bps": 2499 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let unavail_breach = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "live-errors",
+                        "dataset": "pages",
+                        "thresholds": { "max_unavailable_bps": 2499 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let err_breach = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "live-errors",
+                        "dataset": "pages",
+                        "thresholds": { "max_error_bps": 2499 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (at_bound, block_breach, unavail_breach, err_breach)
+        },
+    )
+    .0;
+
+    let ok = &at_bound["result"];
+    assert_eq!(ok["status"], json!("passed"), "{ok}");
+    let errs = &ok["current"]["errors"];
+    assert_eq!(errs["succeeded"], json!(1), "{ok}");
+    assert_eq!(errs["blocked"], json!(1), "{ok}");
+    assert_eq!(errs["response_unavailable"], json!(1), "{ok}");
+    assert_eq!(errs["failed"], json!(1), "{ok}");
+    assert_eq!(errs["denominator"], json!(4), "{ok}");
+    assert_eq!(errs["blocked_bps"], json!(2500), "{ok}");
+    assert_eq!(errs["unavailable_bps"], json!(2500), "{ok}");
+    assert_eq!(errs["failed_bps"], json!(2500), "{ok}");
+
+    assert_eq!(
+        block_breach["result"]["status"],
+        json!("rejected"),
+        "{block_breach}"
+    );
+    assert_eq!(
+        block_breach["result"]["findings"][0]["code"],
+        json!("blocked_rate_exceeded"),
+        "{block_breach}"
+    );
+
+    assert_eq!(
+        unavail_breach["result"]["status"],
+        json!("rejected"),
+        "{unavail_breach}"
+    );
+    assert_eq!(
+        unavail_breach["result"]["findings"][0]["code"],
+        json!("unavailable_rate_exceeded"),
+        "{unavail_breach}"
+    );
+
+    assert_eq!(
+        err_breach["result"]["status"],
+        json!("rejected"),
+        "{err_breach}"
+    );
+    assert_eq!(
+        err_breach["result"]["findings"][0]["code"],
+        json!("error_rate_exceeded"),
+        "{err_breach}"
+    );
+}

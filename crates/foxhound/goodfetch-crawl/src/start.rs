@@ -921,11 +921,9 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
     let sinks = runtime.sinks;
-    let (starting, serving, resuming) = (tiers.clone(), crawls.clone(), crawls.clone());
-    let context_observer = Arc::clone(&runtime.context_observer);
+    let (starting, serving) = (tiers.clone(), crawls.clone());
     let redeclared = runtime.redeclared.clone();
-    let (redeclaring, redeclared_retry, redeclared_batch) =
-        (redeclared.clone(), redeclared.clone(), redeclared.clone());
+    let (redeclared_retry, redeclared_batch) = (redeclared.clone(), redeclared.clone());
     let pages = runtime.pages.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
@@ -941,7 +939,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             contribution.with_recorded_weakening(setting, &FEATURE_SWITCHED_OFF, setting.default)
         },
     );
-    contribution
+    let contribution = contribution
         .with_handler(start_handler(
             &crawls,
             &starting,
@@ -980,7 +978,18 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
-        .with_handler(crate::report::handler())
+        .with_handler(crate::report::handler());
+    attach_tables_and_driver(contribution, runtime)
+}
+
+fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) -> Contribution {
+    let crawls = runtime.crawls.clone();
+    let tiers = runtime.tiers.clone();
+    let sinks = runtime.sinks;
+    let context_observer = Arc::clone(&runtime.context_observer);
+    let redeclaring = runtime.redeclared.clone();
+    let resuming = crawls.clone();
+    contribution
         .with_run_state_tables(work_items::TABLES)
         .with_run_state_tables(batch_ledger::TABLES)
         .with_run_state_tables(crate::warc::TABLES)
@@ -1369,27 +1378,38 @@ struct StartArgs {
     batch_start: Option<batch::BatchStartInit>,
 }
 
-async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
-    let mut params = args.params;
-    let work = args.context.runs().counted_work();
-    let prep = prepare_start_budget(
-        &mut params,
-        &args.pages,
-        &work,
-        args.require_records,
-        &args.context,
-    )
-    .await?;
+struct StartSetup {
+    invariants: Invariants,
+    datasets: Datasets,
+    avoid_trap_links: labels::TrapLinksAvoidance,
+    unpacked: UnpackedPartitionOptions,
+    existing_seeds: Option<Vec<Enqueued>>,
+    declarations: StartDeclarations,
+    recording: RecordingSetup,
+    egress: Policy,
+    param_seeds: Vec<Seed>,
+    tags: goodfetch_protocol::run::Tags,
+    detached: bool,
+    extraction: Option<goodfetch_protocol::foxhound::crawl::CrawlExtraction>,
+}
+
+async fn build_start_setup(
+    params: CrawlStartParams,
+    prep: &mut PreparedStartBudget,
+    sinks: Sinks,
+    partition_options: Option<PartitionStartOptions>,
+    context: &CallContext,
+) -> Result<StartSetup, CallError> {
     let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
         &params,
         &prep.budget.settings,
-        prep.pages,
-        args.sinks,
+        prep.pages.take(),
+        sinks,
         &prep.own_sinks,
-        &args.context,
+        context,
     )
     .await?;
-    let unpacked = UnpackedPartitionOptions::from_option(args.partition_options);
+    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
         prep.budget.settings.resolved(),
         &params.labels,
@@ -1398,20 +1418,15 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
     )?
     .with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
-        &args.context,
+        context,
         prep.run_id.as_ref(),
         prep.checkpoint.as_deref(),
         &invariants,
         &datasets,
     )
     .await?;
-    let seeds: Vec<Seed> = args
-        .override_seeds
-        .unwrap_or_else(|| params.seeds.iter().cloned().collect());
-    let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let (recording, egress) =
-        prepare_recording_and_egress(&params, prep.budget.settings.resolved(), &args.context)
-            .await?;
+        prepare_recording_and_egress(&params, prep.budget.settings.resolved(), context).await?;
     let declarations = StartDeclarations {
         opening: datasets.clone(),
         declared: params.labels,
@@ -1420,44 +1435,81 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         labels,
         hooks: params.hooks,
     };
+    Ok(StartSetup {
+        invariants,
+        datasets,
+        avoid_trap_links,
+        unpacked,
+        existing_seeds,
+        declarations,
+        recording,
+        egress,
+        param_seeds: params.seeds.iter().cloned().collect(),
+        tags: params.tags,
+        detached: params.detached,
+        extraction: params.extraction,
+    })
+}
+
+async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
+    let mut params = args.params;
+    let work = args.context.runs().counted_work();
+    let mut prep = prepare_start_budget(
+        &mut params,
+        &args.pages,
+        &work,
+        args.require_records,
+        &args.context,
+    )
+    .await?;
+    let rec_param = params.recording.clone();
+    let setup = build_start_setup(
+        params,
+        &mut prep,
+        args.sinks,
+        args.partition_options,
+        &args.context,
+    )
+    .await?;
+    let seeds = args.override_seeds.unwrap_or(setup.param_seeds);
+    let inputs = seed_inputs(&seeds, rec_param.as_ref());
     if let Some(checkpoint) = prep.checkpoint {
         let run_id = prep
             .run_id
             .expect("invariant: checkpoint requires run_id, checked above");
-        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), params.detached);
+        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), setup.detached);
         return resume_from_checkpoint(
             target,
-            recording,
+            setup.recording,
             prep.budget,
             args.redeclared,
             &args.crawls,
-            declarations,
-            existing_seeds,
+            setup.declarations,
+            setup.existing_seeds,
         )
         .await;
     }
-    let admitted = if args.batch_start.is_some() {
-        Vec::new()
-    } else {
-        admitted_seeds(
-            existing_seeds.is_some(),
-            params.extraction.as_ref(),
-            &invariants,
+    let admitted = match args.batch_start {
+        Some(_) => Vec::new(),
+        None => admitted_seeds(
+            setup.existing_seeds.is_some(),
+            setup.extraction.as_ref(),
+            &setup.invariants,
             seeds,
             &work,
-        )?
+        )?,
     };
     open_and_finish_start(OpenAndFinishStartArgs {
         run_id: prep.run_id,
-        tags: params.tags,
+        tags: setup.tags,
         inputs,
-        detached: params.detached,
-        invariants,
-        datasets,
-        avoid_trap_links,
+        detached: setup.detached,
+        invariants: setup.invariants,
+        datasets: setup.datasets,
+        avoid_trap_links: setup.avoid_trap_links,
         admitted,
-        unpacked,
-        recording,
+        unpacked: setup.unpacked,
+        recording: setup.recording,
         context: args.context,
         crawls: args.crawls,
         tiers: args.tiers,
@@ -1465,9 +1517,9 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         own_sinks: prep.own_sinks,
         redeclared: args.redeclared,
         budget: prep.budget,
-        egress,
-        declarations,
-        existing_seeds,
+        egress: setup.egress,
+        declarations: setup.declarations,
+        existing_seeds: setup.existing_seeds,
         batch_start: args.batch_start,
     })
     .await

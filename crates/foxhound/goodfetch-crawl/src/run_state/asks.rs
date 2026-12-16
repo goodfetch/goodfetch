@@ -287,7 +287,7 @@ pub(crate) enum Ask {
         positions: Vec<InputPosition>,
         blocked: bool,
         caller: CallerAuthority,
-        answer: Written<Option<Result<(u64, Vec<InputPosition>), CallError>>>,
+        answer: Written<Option<BatchRetryOutcome>>,
     },
     /// A redirect hop's question.
     Hop {
@@ -296,6 +296,9 @@ pub(crate) enum Ask {
         answer: Answering<Hop>,
     },
 }
+
+/// Outcome of a live `batch.retry` job: `(retried_requests, retried_positions)`.
+pub(crate) type BatchRetryOutcome = Result<(u64, Vec<InputPosition>), CallError>;
 
 /// The other tasks' side of the mailbox: what a live crawl's calls, and
 /// its pages' redirect chains, ask its Run state through.

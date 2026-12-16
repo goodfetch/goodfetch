@@ -5,7 +5,7 @@
 //! appending `null`), both for inline schemas and for `$defs` entries used
 //! exclusively in nullable `anyOf` positions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
@@ -155,10 +155,8 @@ fn make_nullable_in_place(target: &mut Map<String, Value>) {
                 );
             }
         }
-        Some(Value::Array(types)) => {
-            if !types.iter().any(|t| t.as_str() == Some("null")) {
-                types.push(Value::String("null".to_owned()));
-            }
+        Some(Value::Array(types)) if !types.iter().any(|t| t.as_str() == Some("null")) => {
+            types.push(Value::String("null".to_owned()));
         }
         _ => {}
     }
@@ -280,7 +278,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
     });
 
     let mut inline_defs: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    let mut widen_defs: BTreeMap<String, ()> = BTreeMap::new();
+    let mut widen_defs: BTreeSet<String> = BTreeSet::new();
 
     for (name, usage) in &usages {
         if usage.total_refs == 0 || usage.total_refs != usage.nullable_anyof_refs {
@@ -297,7 +295,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
             make_nullable_in_place(&mut inlined);
             inline_defs.insert(name.clone(), inlined);
         } else if !is_nullable_collapsible_one_of(def_obj) {
-            widen_defs.insert(name.clone(), ());
+            widen_defs.insert(name.clone());
         }
     }
 
@@ -306,7 +304,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
     }
 
     if let Some(Value::Object(defs_mut)) = schema.get_mut("$defs") {
-        for name in widen_defs.keys() {
+        for name in &widen_defs {
             if let Some(def_obj) = defs_mut.get_mut(name).and_then(Value::as_object_mut) {
                 make_nullable_in_place(def_obj);
             }
@@ -322,7 +320,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
             for (k, v) in inlined {
                 sub.entry(k.clone()).or_insert_with(|| v.clone());
             }
-        } else if widen_defs.contains_key(&def_name) {
+        } else if widen_defs.contains(&def_name) {
             sub.remove("anyOf");
             sub.insert("$ref".to_owned(), Value::String(raw_ref));
         }

@@ -71,15 +71,13 @@ pub(crate) fn prepare(
                 ..FormatsRequest::default()
             },
             follow: ExtractionFollow::None,
-            fields: Default::default(),
+            fields: goodfetch_protocol::foxhound::crawl::ExtractionFields::default(),
         }))
     } else {
         None
     };
 
-    let default_label = if is_code_free {
-        CODE_FREE_LABEL.to_owned()
-    } else if params.labels.contains_key(CODE_FREE_LABEL) {
+    let default_label = if is_code_free || params.labels.contains_key(CODE_FREE_LABEL) {
         CODE_FREE_LABEL.to_owned()
     } else {
         params
@@ -105,7 +103,7 @@ pub(crate) fn prepare(
                 forefront: input.forefront,
                 method: input.method.clone(),
                 headers: input.headers.clone(),
-                secret_headers: Default::default(),
+                secret_headers: std::collections::BTreeMap::default(),
                 body: input.body.clone(),
                 key: input.key.clone(),
             })

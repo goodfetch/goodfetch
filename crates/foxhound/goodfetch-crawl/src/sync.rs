@@ -2,5 +2,5 @@
 //! re-exported from [`goodfetch_sync`].
 
 pub(crate) use goodfetch_sync::{
-    AsyncMutex, AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU64,
+    AsyncMutex, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU64,
 };

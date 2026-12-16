@@ -222,6 +222,10 @@ pub struct DatasetRecordRef {
     pub sequence: DatasetSequence,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &T"
+)]
 fn is_zero_i64(value: &i64) -> bool {
     *value == 0
 }

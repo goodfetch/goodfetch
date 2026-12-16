@@ -139,234 +139,18 @@ pub(crate) fn admit_inputs(
     let first_raw = next_position(connection)?;
     let first_position = InputPosition(first_raw);
     let mut receipts = Vec::with_capacity(inputs.len());
-    let mut pos_num = first_raw;
+    let mut ctx = AdmitBatchContext {
+        connection,
+        positions,
+        invariants,
+        policy,
+        work,
+        default_label,
+    };
 
-    for input in inputs {
+    for (pos_num, input) in (first_raw..).zip(inputs.iter()) {
         let position = InputPosition(pos_num);
-        pos_num += 1;
-
-        let label = input.label.as_deref().unwrap_or(default_label);
-        let checked_payload = match check_batch_input(invariants, work, label, input) {
-            Ok(payload) => payload,
-            Err(reason) => {
-                let correlation = PositionCorrelation::InvalidInput {
-                    reason: reason.clone(),
-                };
-                insert_position(
-                    connection,
-                    position,
-                    &input.url,
-                    &correlation,
-                    PositionFields {
-                        invalid_reason: Some(&reason),
-                        ..PositionFields::default()
-                    },
-                )?;
-                append_delivery(
-                    connection,
-                    DeliveryInsert {
-                        position,
-                        crawl_request_id: None,
-                        outcome_position: None,
-                        kind: BatchDeliveryKind::InvalidInput,
-                        attempt_superseded: false,
-                        correlation: &correlation,
-                        record_refs: &[],
-                    },
-                )?;
-                receipts.push(BatchInputReceipt {
-                    position,
-                    input_url: input.url.clone(),
-                    correlation,
-                });
-                continue;
-            }
-        };
-
-        let declared = Declared {
-            method: &input.method,
-            body: input.body.as_ref().map(HttpBody::bytes),
-            key: input.key.as_deref(),
-            keeps_fragment: invariants.keeps_fragment(label),
-        };
-        let candidate = Candidate::Seed {
-            url: &input.url,
-            declared,
-        };
-        let adding = Adding {
-            method: &input.method,
-            headers: (!input.headers.is_empty()).then_some(&input.headers),
-            secret_headers: None,
-            body: input.body.as_ref(),
-            label,
-            payload: checked_payload.as_ref(),
-            priority: input.priority,
-            forefront: input.forefront,
-            depth: 0,
-            initial_interval_ms: None,
-        };
-        let admitted = work_items::admit_with_proof(
-            connection, positions, invariants, policy, candidate, adding,
-        )?;
-
-        let correlation = match admitted.enqueued {
-            Enqueued::Added { id, .. } => {
-                let correlation = PositionCorrelation::Admitted {
-                    crawl_request_id: CrawlRequestId(id.clone()),
-                };
-                insert_position(
-                    connection,
-                    position,
-                    &input.url,
-                    &correlation,
-                    PositionFields {
-                        crawl_request_id: Some(&id),
-                        ..PositionFields::default()
-                    },
-                )?;
-                correlation
-            }
-            Enqueued::NotAdded {
-                reason: NotAddedReason::InvalidUrl,
-                ..
-            } => {
-                let reason = "invalid URL".to_owned();
-                let correlation = PositionCorrelation::InvalidInput {
-                    reason: reason.clone(),
-                };
-                insert_position(
-                    connection,
-                    position,
-                    &input.url,
-                    &correlation,
-                    PositionFields {
-                        invalid_reason: Some(&reason),
-                        ..PositionFields::default()
-                    },
-                )?;
-                append_delivery(
-                    connection,
-                    DeliveryInsert {
-                        position,
-                        crawl_request_id: None,
-                        outcome_position: None,
-                        kind: BatchDeliveryKind::InvalidInput,
-                        attempt_superseded: false,
-                        correlation: &correlation,
-                        record_refs: &[],
-                    },
-                )?;
-                correlation
-            }
-            Enqueued::NotAdded {
-                reason: NotAddedReason::Duplicate,
-                ..
-            } => {
-                if let Some(proof) = admitted.duplicate_proof
-                    && work_item_exists(connection, &proof.original_crawl_request_id)?
-                {
-                    let original_position =
-                        position_of_crawl_request(connection, &proof.original_crawl_request_id)?;
-                    let correlation = PositionCorrelation::DuplicateOf {
-                        original_crawl_request_id: CrawlRequestId(
-                            proof.original_crawl_request_id.clone(),
-                        ),
-                        original_position,
-                        proof: AdmissionIdentityProof {
-                            matched_identity: proof.matched_identity.clone(),
-                        },
-                    };
-                    insert_position(
-                        connection,
-                        position,
-                        &input.url,
-                        &correlation,
-                        PositionFields {
-                            duplicate_of_request_id: Some(&proof.original_crawl_request_id),
-                            duplicate_proof_identity: Some(&proof.matched_identity),
-                            ..PositionFields::default()
-                        },
-                    )?;
-                    // If the original already reached a terminal outcome,
-                    // deliver this duplicate position immediately in the same tx.
-                    if let Some(outcome_position) =
-                        latest_outcome_position(connection, &proof.original_crawl_request_id)?
-                    {
-                        let record_refs =
-                            record_refs_of(connection, &proof.original_crawl_request_id)?;
-                        append_delivery(
-                            connection,
-                            DeliveryInsert {
-                                position,
-                                crawl_request_id: Some(&proof.original_crawl_request_id),
-                                outcome_position: Some(outcome_position),
-                                kind: BatchDeliveryKind::Outcome,
-                                attempt_superseded: false,
-                                correlation: &correlation,
-                                record_refs: &record_refs,
-                            },
-                        )?;
-                    }
-                    correlation
-                } else {
-                    let correlation = PositionCorrelation::Refused {
-                        reason: NotAddedReason::Duplicate,
-                    };
-                    let reason_text = reason_str(&NotAddedReason::Duplicate);
-                    insert_position(
-                        connection,
-                        position,
-                        &input.url,
-                        &correlation,
-                        PositionFields {
-                            refusal_reason: Some(&reason_text),
-                            ..PositionFields::default()
-                        },
-                    )?;
-                    append_delivery(
-                        connection,
-                        DeliveryInsert {
-                            position,
-                            crawl_request_id: None,
-                            outcome_position: None,
-                            kind: BatchDeliveryKind::Refused,
-                            attempt_superseded: false,
-                            correlation: &correlation,
-                            record_refs: &[],
-                        },
-                    )?;
-                    correlation
-                }
-            }
-            Enqueued::NotAdded { reason, .. } => {
-                let reason_text = reason_str(&reason);
-                let correlation = PositionCorrelation::Refused { reason };
-                insert_position(
-                    connection,
-                    position,
-                    &input.url,
-                    &correlation,
-                    PositionFields {
-                        refusal_reason: Some(&reason_text),
-                        ..PositionFields::default()
-                    },
-                )?;
-                append_delivery(
-                    connection,
-                    DeliveryInsert {
-                        position,
-                        crawl_request_id: None,
-                        outcome_position: None,
-                        kind: BatchDeliveryKind::Refused,
-                        attempt_superseded: false,
-                        correlation: &correlation,
-                        record_refs: &[],
-                    },
-                )?;
-                correlation
-            }
-        };
-
+        let correlation = admit_one_input(&mut ctx, position, input)?;
         receipts.push(BatchInputReceipt {
             position,
             input_url: input.url.clone(),
@@ -380,6 +164,213 @@ pub(crate) fn admit_inputs(
         upper_bound_delivery,
         receipts,
     })
+}
+
+struct AdmitBatchContext<'a> {
+    connection: &'a Connection,
+    positions: &'a mut Positions,
+    invariants: &'a Invariants,
+    policy: &'a Policy,
+    work: &'a CountedWork,
+    default_label: &'a str,
+}
+
+fn record_invalid_input(
+    connection: &Connection,
+    position: InputPosition,
+    input_url: &str,
+    reason: &str,
+) -> rusqlite::Result<PositionCorrelation> {
+    let correlation = PositionCorrelation::InvalidInput {
+        reason: reason.to_owned(),
+    };
+    insert_position(
+        connection,
+        position,
+        input_url,
+        &correlation,
+        &PositionFields {
+            invalid_reason: Some(reason),
+            ..PositionFields::default()
+        },
+    )?;
+    append_delivery(
+        connection,
+        &DeliveryInsert {
+            position,
+            crawl_request_id: None,
+            outcome_position: None,
+            kind: BatchDeliveryKind::InvalidInput,
+            attempt_superseded: false,
+            correlation: &correlation,
+            record_refs: &[],
+        },
+    )?;
+    Ok(correlation)
+}
+
+fn record_refused_input(
+    connection: &Connection,
+    position: InputPosition,
+    input_url: &str,
+    reason: NotAddedReason,
+) -> rusqlite::Result<PositionCorrelation> {
+    let reason_text = reason_str(&reason);
+    let correlation = PositionCorrelation::Refused { reason };
+    insert_position(
+        connection,
+        position,
+        input_url,
+        &correlation,
+        &PositionFields {
+            refusal_reason: Some(&reason_text),
+            ..PositionFields::default()
+        },
+    )?;
+    append_delivery(
+        connection,
+        &DeliveryInsert {
+            position,
+            crawl_request_id: None,
+            outcome_position: None,
+            kind: BatchDeliveryKind::Refused,
+            attempt_superseded: false,
+            correlation: &correlation,
+            record_refs: &[],
+        },
+    )?;
+    Ok(correlation)
+}
+
+fn record_duplicate_input(
+    connection: &Connection,
+    position: InputPosition,
+    input_url: &str,
+    proof: Option<goodfetch_frontier::DuplicateProof>,
+) -> rusqlite::Result<PositionCorrelation> {
+    let Some(proof) = proof else {
+        return record_refused_input(connection, position, input_url, NotAddedReason::Duplicate);
+    };
+    if !work_item_exists(connection, &proof.original_crawl_request_id)? {
+        return record_refused_input(connection, position, input_url, NotAddedReason::Duplicate);
+    }
+    let original_position =
+        position_of_crawl_request(connection, &proof.original_crawl_request_id)?;
+    let correlation = PositionCorrelation::DuplicateOf {
+        original_crawl_request_id: CrawlRequestId(proof.original_crawl_request_id.clone()),
+        original_position,
+        proof: AdmissionIdentityProof {
+            matched_identity: proof.matched_identity.clone(),
+        },
+    };
+    insert_position(
+        connection,
+        position,
+        input_url,
+        &correlation,
+        &PositionFields {
+            duplicate_of_request_id: Some(&proof.original_crawl_request_id),
+            duplicate_proof_identity: Some(&proof.matched_identity),
+            ..PositionFields::default()
+        },
+    )?;
+    // If the original already reached a terminal outcome, deliver this duplicate
+    // position immediately in the same transaction.
+    if let Some(outcome_position) =
+        latest_outcome_position(connection, &proof.original_crawl_request_id)?
+    {
+        let record_refs = record_refs_of(connection, &proof.original_crawl_request_id)?;
+        append_delivery(
+            connection,
+            &DeliveryInsert {
+                position,
+                crawl_request_id: Some(&proof.original_crawl_request_id),
+                outcome_position: Some(outcome_position),
+                kind: BatchDeliveryKind::Outcome,
+                attempt_superseded: false,
+                correlation: &correlation,
+                record_refs: &record_refs,
+            },
+        )?;
+    }
+    Ok(correlation)
+}
+
+fn admit_one_input(
+    ctx: &mut AdmitBatchContext<'_>,
+    position: InputPosition,
+    input: &BatchInput,
+) -> rusqlite::Result<PositionCorrelation> {
+    let label = input.label.as_deref().unwrap_or(ctx.default_label);
+    let checked_payload = match check_batch_input(ctx.invariants, ctx.work, label, input) {
+        Ok(payload) => payload,
+        Err(reason) => return record_invalid_input(ctx.connection, position, &input.url, &reason),
+    };
+    let declared = Declared {
+        method: &input.method,
+        body: input.body.as_ref().map(HttpBody::bytes),
+        key: input.key.as_deref(),
+        keeps_fragment: ctx.invariants.keeps_fragment(label),
+    };
+    let candidate = Candidate::Seed {
+        url: &input.url,
+        declared,
+    };
+    let adding = Adding {
+        method: &input.method,
+        headers: (!input.headers.is_empty()).then_some(&input.headers),
+        secret_headers: None,
+        body: input.body.as_ref(),
+        label,
+        payload: checked_payload.as_ref(),
+        priority: input.priority,
+        forefront: input.forefront,
+        depth: 0,
+        initial_interval_ms: None,
+    };
+    let admitted = work_items::admit_with_proof(
+        ctx.connection,
+        ctx.positions,
+        ctx.invariants,
+        ctx.policy,
+        candidate,
+        adding,
+    )?;
+
+    match admitted.enqueued {
+        Enqueued::Added { id, .. } => {
+            let correlation = PositionCorrelation::Admitted {
+                crawl_request_id: CrawlRequestId(id.clone()),
+            };
+            insert_position(
+                ctx.connection,
+                position,
+                &input.url,
+                &correlation,
+                &PositionFields {
+                    crawl_request_id: Some(&id),
+                    ..PositionFields::default()
+                },
+            )?;
+            Ok(correlation)
+        }
+        Enqueued::NotAdded {
+            reason: NotAddedReason::InvalidUrl,
+            ..
+        } => record_invalid_input(ctx.connection, position, &input.url, "invalid URL"),
+        Enqueued::NotAdded {
+            reason: NotAddedReason::Duplicate,
+            ..
+        } => record_duplicate_input(
+            ctx.connection,
+            position,
+            &input.url,
+            admitted.duplicate_proof,
+        ),
+        Enqueued::NotAdded { reason, .. } => {
+            record_refused_input(ctx.connection, position, &input.url, reason)
+        }
+    }
 }
 
 /// Emits committed `batch_deliveries` rows for every batch position correlated
@@ -755,7 +746,7 @@ fn insert_position(
     position: InputPosition,
     input_url: &str,
     correlation: &PositionCorrelation,
-    fields: PositionFields<'_>,
+    fields: &PositionFields<'_>,
 ) -> rusqlite::Result<()> {
     let correlation_json =
         serde_json::to_string(correlation).expect("invariant: PositionCorrelation encodes as JSON");
@@ -780,7 +771,7 @@ fn insert_position(
     Ok(())
 }
 
-fn append_delivery(connection: &Connection, insert: DeliveryInsert<'_>) -> rusqlite::Result<u64> {
+fn append_delivery(connection: &Connection, insert: &DeliveryInsert<'_>) -> rusqlite::Result<u64> {
     let (last_seq, prev_digest) = latest_chain_head(connection)?;
     let next_seq = last_seq + 1;
     let correlation_json = serde_json::to_string(insert.correlation)

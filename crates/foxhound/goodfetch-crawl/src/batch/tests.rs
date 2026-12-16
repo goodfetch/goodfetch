@@ -13,7 +13,8 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::TABLES as PAYLOAD_TABLES;
 use goodfetch_frontier::{
-    BOUNDS_TABLES, Patterns, SCOPE_TABLES, Scope, ScopeStrategy, VISITED_TABLES,
+    BOUNDS_TABLES, Patterns, RULES_TABLES, SCOPE_TABLES, Scope, ScopeStrategy, VISITED_TABLES,
+    sitemap, syndication, trap_links,
 };
 use goodfetch_protocol::foxhound::batch::{
     BatchDeliveryKind, BatchInput, DatasetRecordRef, DatasetSequence, DeliveryCursor,
@@ -50,7 +51,11 @@ fn open_batch_db() -> Connection {
         &SCOPE_TABLES,
         &BOUNDS_TABLES,
         &VISITED_TABLES,
+        &RULES_TABLES,
         &PAYLOAD_TABLES,
+        &sitemap::TABLES,
+        &syndication::TABLES,
+        &trap_links::TABLES,
         &PAGE_DECLARED,
         &LABEL_TABLES,
         &WORK_ITEMS_TABLES,
@@ -97,10 +102,10 @@ fn open_scope() -> Scope {
 
 fn empty_policy() -> Policy {
     let empty: [&str; 0] = [];
-    Policy::new(&empty, &empty).unwrap()
+    Policy::new(&["*"], &empty).unwrap()
 }
 
-fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: OutcomeKind) {
+fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: &OutcomeKind) {
     let pos: i64 = conn
         .query_row(
             "SELECT coalesce(max(position), 0) + 1 FROM outcomes",
@@ -109,11 +114,6 @@ fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: OutcomeKi
         )
         .unwrap();
     let ending = match kind {
-        OutcomeKind::Succeeded => Ending::Succeeded {
-            records: Vec::new(),
-            nothing_committed: None,
-            not_added: Vec::new(),
-        },
         OutcomeKind::Failed => Ending::Failed {
             error: AttemptError {
                 attempt: 1,
@@ -185,8 +185,7 @@ fn five_input_batch_correlates_proven_duplicates_and_delivers_fast_before_slow()
     assert!(is_batch_run(&conn).unwrap());
 
     let invariants = within(&conn, open_scope()).unwrap();
-    let empty: [&str; 0] = [];
-    let policy = Policy::new(&empty, &["denied.example"]).unwrap();
+    let policy = Policy::new(&["*"], &["denied.example"]).unwrap();
     let work = CountedWork::default();
     let mut positions = Positions::of(&conn).unwrap();
 
@@ -231,7 +230,7 @@ fn five_input_batch_correlates_proven_duplicates_and_delivers_fast_before_slow()
         } => {
             assert_eq!(original_crawl_request_id.as_str(), b_id);
             assert_eq!(*original_position, Some(InputPosition(1)));
-            assert!(!proof.matched_identity.is_empty());
+            assert_ne!(proof.matched_identity, "");
         }
         other => panic!("expected DuplicateOf for pos 2, got {other:?}"),
     }
@@ -275,7 +274,7 @@ fn five_input_batch_correlates_proven_duplicates_and_delivers_fast_before_slow()
         &conn,
         &b_id,
         "https://allowed.example/fast-b",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &b_id).unwrap();
 
@@ -430,7 +429,7 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
         &conn,
         &ids[0],
         "https://allowed.example/zero",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &ids[0]).unwrap();
 
@@ -444,7 +443,7 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
         &conn,
         &ids[1],
         "https://allowed.example/one",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &ids[1]).unwrap();
 
@@ -458,13 +457,13 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
         &conn,
         &ids[2],
         "https://allowed.example/many",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &ids[2]).unwrap();
 
     let rows = read_deliveries_after(&conn, 0, 10).unwrap();
     assert_eq!(rows.len(), 3);
-    assert!(rows[0].record_refs.is_empty());
+    assert_eq!(rows[0].record_refs, Vec::<DatasetRecordRef>::new());
     assert_eq!(
         rows[1].record_refs,
         vec![DatasetRecordRef {
@@ -554,7 +553,7 @@ fn retry_supersedes_without_creating_new_position_and_pinned_snapshot_stays_isol
         &conn,
         &ok_id,
         "https://allowed.example/ok",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &ok_id).unwrap();
 
@@ -608,7 +607,7 @@ fn retry_supersedes_without_creating_new_position_and_pinned_snapshot_stays_isol
         &conn,
         &retry_id,
         "https://allowed.example/retry-me",
-        OutcomeKind::Succeeded,
+        &OutcomeKind::Succeeded,
     );
     record_work_item_outcome(&conn, &retry_id).unwrap();
 

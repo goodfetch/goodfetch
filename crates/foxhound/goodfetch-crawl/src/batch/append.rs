@@ -1,6 +1,6 @@
 //! `batch.append` handler (spec #4753, #4819, #4820): appends inputs to an
 //! open live batch Run under count and byte caps, linearized through
-//! `Intake::admitting` inside the RunState writer actor so final intake
+//! `Intake::admitting` inside the `RunState` writer actor so final intake
 //! closure never leaves orphaned positions.
 
 use goodfetch_engine::{CallContext, CallError, Handler};

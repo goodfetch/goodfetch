@@ -20,9 +20,9 @@
 //! crawl's Run state (including Partition handoff), kept together so every
 //! admission, claim and outcome queues in one actor order.
 
+use crate::sync::{AtomicBool, Ordering};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -54,7 +54,7 @@ type StagedAnswer<T> = Option<Result<T, CallError>>;
 type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks>;
 
 use super::admission::{self, Enqueue, Link, LinksBatch};
-use super::asks::{self, Answering, Ask, HopAsk, Queued};
+use super::asks::{self, Answering, Ask, BatchRetryOutcome, HopAsk, Queued};
 use super::kept::Whole;
 use super::revisits::OpenedRevisits;
 use super::tally::Tally;
@@ -279,35 +279,15 @@ impl Stored {
         let this = self.clone();
         match ask {
             Ask::Seed { seed, answer } => {
-                let written = self.writer.write_one_off(move |connection| {
-                    let mut positions = Positions::keying(connection, this.keys.clone())?;
-                    let admitted = this.intake.admitting(|| {
-                        admission::seed(
-                            connection,
-                            &mut positions,
-                            (&this.egress, &this.invariants, &this.work),
-                            &seed,
-                            None,
-                        )
-                    })?;
-                    // With no attempt, none ended: it always answers.
-                    Ok((admitted.flatten(), given(connection, &mut positions)?))
-                });
+                let written = self
+                    .writer
+                    .write_one_off(move |connection| this.admit_seed(connection, &seed));
                 return Some(answered(answer, written.await));
             }
             Ask::Seeds { seeds, answer } => {
-                let written = self.writer.write_one_off(move |connection| {
-                    let mut positions = Positions::keying(connection, this.keys.clone())?;
-                    let admitted = this.intake.admitting(|| {
-                        admission::seeds(
-                            connection,
-                            &mut positions,
-                            (&this.egress, &this.invariants, &this.work),
-                            seeds,
-                        )
-                    })?;
-                    Ok((admitted, given(connection, &mut positions)?))
-                });
+                let written = self
+                    .writer
+                    .write_one_off(move |connection| this.admit_seeds(connection, seeds));
                 return Some(answered(answer, written.await));
             }
             Ask::Readmit { blocked, answer } => {
@@ -323,29 +303,7 @@ impl Stored {
                 answer,
             } => {
                 let written = self.writer.write_one_off(move |connection| {
-                    let mut positions = Positions::keying(connection, this.keys.clone())?;
-                    let admitted = this.intake.admitting(|| {
-                        let meta = batch::read_meta(connection)?;
-                        if let Err(err) = batch::authorize_batch(&run_id, meta.as_ref(), &caller) {
-                            return Ok(Err(err));
-                        }
-                        let default_label = meta
-                            .as_ref()
-                            .map_or(goodfetch_protocol::foxhound::crawl::CODE_FREE_LABEL, |m| {
-                                m.default_label.as_str()
-                            });
-                        batch::admit_inputs(
-                            connection,
-                            &mut positions,
-                            &this.invariants,
-                            &this.egress,
-                            &this.work,
-                            &inputs,
-                            default_label,
-                        )
-                        .map(Ok)
-                    })?;
-                    Ok((admitted, given(connection, &mut positions)?))
+                    this.batch_append(connection, &run_id, &inputs, &caller)
                 });
                 return Some(answered(answer, written.await));
             }
@@ -595,6 +553,75 @@ impl Stored {
         Ok((count, (rows, changed)))
     }
 
+    fn admit_seed(
+        &self,
+        connection: &Connection,
+        seed: &Seed,
+    ) -> rusqlite::Result<(StagedAnswer<Enqueued>, Given)> {
+        let mut positions = Positions::keying(connection, self.keys.clone())?;
+        let admitted = self.intake.admitting(|| {
+            admission::seed(
+                connection,
+                &mut positions,
+                (&self.egress, &self.invariants, &self.work),
+                seed,
+                None,
+            )
+        })?;
+        // With no attempt, none ended: it always answers.
+        Ok((admitted.flatten(), given(connection, &mut positions)?))
+    }
+
+    fn admit_seeds(
+        &self,
+        connection: &Connection,
+        seeds: Vec<Seed>,
+    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
+        let mut positions = Positions::keying(connection, self.keys.clone())?;
+        let admitted = self.intake.admitting(|| {
+            admission::seeds(
+                connection,
+                &mut positions,
+                (&self.egress, &self.invariants, &self.work),
+                seeds,
+            )
+        })?;
+        Ok((admitted, given(connection, &mut positions)?))
+    }
+
+    /// Appends inputs to a live batch Run inside `Intake::admitting`.
+    fn batch_append(
+        &self,
+        connection: &Connection,
+        run_id: &RunId,
+        inputs: &[goodfetch_protocol::foxhound::batch::BatchInput],
+        caller: &CallerAuthority,
+    ) -> rusqlite::Result<(Option<Result<batch::BatchAdmitResult, CallError>>, Given)> {
+        let mut positions = Positions::keying(connection, self.keys.clone())?;
+        let admitted = self.intake.admitting(|| {
+            let meta = batch::read_meta(connection)?;
+            if let Err(err) = batch::authorize_batch(run_id, meta.as_ref(), caller) {
+                return Ok(Err(err));
+            }
+            let default_label = meta
+                .as_ref()
+                .map_or(goodfetch_protocol::foxhound::crawl::CODE_FREE_LABEL, |m| {
+                    m.default_label.as_str()
+                });
+            batch::admit_inputs(
+                connection,
+                &mut positions,
+                &self.invariants,
+                &self.egress,
+                &self.work,
+                inputs,
+                default_label,
+            )
+            .map(Ok)
+        })?;
+        Ok((admitted, given(connection, &mut positions)?))
+    }
+
     /// Re-admits failed (and with `blocked`, blocked) work items for the
     /// requested batch positions while intake is open, without allocating new
     /// `InputPosition` rows.
@@ -605,7 +632,7 @@ impl Stored {
         positions: &[InputPosition],
         blocked: bool,
         caller: &CallerAuthority,
-    ) -> rusqlite::Result<(Option<Result<(u64, Vec<InputPosition>), CallError>>, Given)> {
+    ) -> rusqlite::Result<(Option<BatchRetryOutcome>, Given)> {
         let mut changed = Changed::default();
         let readmitted = self.intake.admitting(|| {
             let meta = batch::read_meta(connection)?;

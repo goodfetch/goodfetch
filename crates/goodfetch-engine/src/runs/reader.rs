@@ -357,24 +357,28 @@ impl RunReader {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests create temporary Run folders outside async production workers"
+)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
     use goodfetch_protocol::run::RunId;
-    use goodfetch_test_support::TestEnv;
+    use goodfetch_test_support::{TestEnv, runtime};
 
     use super::RunReader;
     use crate::clock::Clock;
     use crate::runs::RunError;
-    use crate::runs::writer::{LOCK_FILE, take_lock};
+    use crate::runs::writer::take_lock;
     use crate::tasks::{BlockingPolicy, TaskOwner};
 
-    #[tokio::test]
-    async fn probe_live_reports_unavailable_when_writer_lock_probe_fails() {
+    #[test]
+    fn probe_live_reports_unavailable_when_writer_lock_probe_fails() {
         let env = TestEnv::new();
         let folder = env.folder().join("run-unreadable-lock");
-        std::fs::create_dir_all(folder.join(LOCK_FILE)).unwrap();
+        std::fs::write(&folder, b"not-a-directory").unwrap();
 
         let tasks = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let mut reader = RunReader::new(
@@ -387,15 +391,14 @@ mod tests {
             Duration::from_millis(5),
         );
 
-        let err = reader
-            .probe_live()
-            .await
-            .expect_err("directory at writer.lock must surface RunError::Unavailable");
+        let err = runtime()
+            .block_on(reader.probe_live())
+            .expect_err("non-directory run folder must surface RunError::Unavailable");
         assert!(matches!(err, RunError::Unavailable { .. }), "got {err:?}");
     }
 
-    #[tokio::test]
-    async fn probe_live_distinguishes_free_and_held_writer_locks() {
+    #[test]
+    fn probe_live_distinguishes_free_and_held_writer_locks() {
         let env = TestEnv::new();
         let folder = env.folder().join("run-live-check");
         std::fs::create_dir_all(&folder).unwrap();
@@ -411,8 +414,9 @@ mod tests {
             Duration::from_millis(5),
         );
 
-        assert!(!reader.probe_live().await.unwrap());
+        let rt = runtime();
+        assert!(!rt.block_on(reader.probe_live()).unwrap());
         let _guard = take_lock(&folder).ok().expect("lock should be free");
-        assert!(reader.probe_live().await.unwrap());
+        assert!(rt.block_on(reader.probe_live()).unwrap());
     }
 }

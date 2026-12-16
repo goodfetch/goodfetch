@@ -28,6 +28,7 @@ pub use goodfetch_collie_client::blocking::{
 pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,
 };
+pub use map::MapSite;
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use read::ReadUrl;
 pub use seeds::{AddSeed, AddSeeds};
@@ -39,6 +40,7 @@ use crate::foxhound::{ConnectOptions, ENGINE};
 mod crawl;
 mod export;
 mod hooks;
+mod map;
 mod outcomes;
 mod read;
 mod seeds;
@@ -173,6 +175,19 @@ impl Foxhound {
     pub fn read(&self, url: impl Into<String>) -> ReadUrl {
         ReadUrl::new(
             crate::ReadUrl::new(self.linked.connection(), url.into()),
+            self.connection.clone(),
+        )
+    }
+
+    /// Maps allowed sitemaps and seed HTML without visiting candidates,
+    /// returning classified candidates, source statuses, and bounded omissions.
+    ///
+    /// As [`crate::Foxhound::map`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn map(&self, url: impl Into<String>) -> MapSite {
+        MapSite::new(
+            crate::MapSite::new(self.linked.connection(), url.into()),
             self.connection.clone(),
         )
     }

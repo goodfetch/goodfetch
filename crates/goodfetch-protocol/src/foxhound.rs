@@ -98,6 +98,7 @@ pub mod export;
 pub mod fetch;
 pub mod frontier;
 pub mod hook;
+pub mod map;
 pub mod mcp;
 pub mod notifications;
 pub mod outcomes;

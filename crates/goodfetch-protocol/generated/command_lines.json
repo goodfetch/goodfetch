@@ -1487,6 +1487,10 @@
           {
             "commands": [],
             "name": "read"
+          },
+          {
+            "commands": [],
+            "name": "map"
           }
         ],
         "name": "crawl"

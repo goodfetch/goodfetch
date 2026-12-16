@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::site::{HandlerContext, Site, call_handling, path_of};
 
 mod direct_read;
+mod map;
 
 fn seeds(site: &Site) -> Value {
     json!([

@@ -22,6 +22,7 @@ use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 use crate::crawl_requests::CrawlRequests;
+use crate::map::MapSite;
 use crate::read::ReadUrl;
 
 /// Foxhound's linked engine: Foxhound, of [`crate::composition`].
@@ -495,6 +496,14 @@ impl Foxhound {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn read(&self, url: impl Into<String>) -> ReadUrl {
         ReadUrl::new(self.linked.connection(), url.into())
+    }
+
+    /// Maps allowed sitemaps and seed HTML without visiting candidates,
+    /// returning classified candidates, source statuses, and bounded omissions.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn map(&self, url: impl Into<String>) -> MapSite {
+        MapSite::new(self.linked.connection(), url.into())
     }
 
     /// Opens a view of the Run `run_id` names, one another program started

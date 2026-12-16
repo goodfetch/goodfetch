@@ -3,11 +3,17 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
 export interface FoxhoundOperationTypes {
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  "crawl.map": { params: CrawlMapParams; result: CrawlMapResult };
   /**
    * Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.
    *
@@ -211,6 +217,7 @@ const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecate
 
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {
+  "crawl.map": EXPERIMENTAL,
   "crawl.read": EXPERIMENTAL,
   "crawl.run_handler": EXPERIMENTAL,
   "crawl.run_hook": EXPERIMENTAL,
@@ -248,6 +255,7 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
 export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationTypes, string>> = {
+  "crawl.map": "crawl.map",
   "crawl.read": "crawl.read",
   "crawl.run_handler": "crawl.runHandler",
   "crawl.run_hook": "crawl.runHook",
@@ -285,6 +293,7 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
 
 /** The class of each of Foxhound's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
 export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTypes, "read" | "idempotent_write" | "effect">> = {
+  "crawl.map": "read",
   "crawl.read": "effect",
   "crawl.run_handler": "idempotent_write",
   "crawl.run_hook": "idempotent_write",
@@ -326,6 +335,17 @@ export class FoxhoundOperations {
 
   constructor(caller: Caller<FoxhoundOperationTypes>) {
     this.#caller = caller;
+  }
+
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  crawlMap(params: CrawlMapParams, options: CallOptions = {}): Promise<CrawlMapResult> {
+    warnExperimental("crawl.map");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("crawl.map", params, options);
   }
 
   /**

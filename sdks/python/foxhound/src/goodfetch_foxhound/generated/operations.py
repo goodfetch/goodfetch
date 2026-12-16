@@ -14,7 +14,7 @@ from .settings import DEPRECATED_SETTINGS
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import PageResponse, RunParams
-    from .models import CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
+    from .models import CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
 
 
 class AsyncFoxhoundOperations:
@@ -23,6 +23,16 @@ class AsyncFoxhoundOperations:
     def __init__(self, caller: AsyncCaller) -> None:
         """Takes the runtime that sends each call."""
         self._caller = caller
+
+    async def crawl_map(self, params: CrawlMapParams) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl.map")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import CrawlMapResult
+        return result_of(CrawlMapResult, await self._caller.call("crawl.map", params))
 
     async def crawl_read(self, params: CrawlReadParams) -> CrawlReadResult:
         """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.
@@ -334,6 +344,16 @@ class FoxhoundOperations:
         """Takes the runtime that sends each call."""
         self._caller = caller
 
+    def crawl_map(self, params: CrawlMapParams) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl.map")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import CrawlMapResult
+        return result_of(CrawlMapResult, self._caller.call("crawl.map", params))
+
     def crawl_read(self, params: CrawlReadParams) -> CrawlReadResult:
         """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.
 
@@ -637,6 +657,7 @@ class FoxhoundOperations:
         return result_of(SinkProbe, self._caller.call("sink.probe", params))
 
 EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
+    "crawl.map",
     "crawl.read",
     "crawl.run_handler",
     "crawl.run_hook",
@@ -677,6 +698,7 @@ DEPRECATED_OPERATIONS: Final[Mapping[str, str]] = {
 """Each deprecated operation, with its deprecation's one text."""
 
 OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effect"]]] = {
+    "crawl.map": "read",
     "crawl.read": "effect",
     "crawl.run_handler": "idempotent_write",
     "crawl.run_hook": "idempotent_write",

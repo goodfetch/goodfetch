@@ -261,6 +261,26 @@
       ],
       "type": "object"
     },
+    "AdmissionDecision": {
+      "description": "Read-only admission verdict for one mapped candidate.",
+      "oneOf": [
+        {
+          "const": "eligible",
+          "description": "Candidate would be admitted under current Scope, policy, learned rules, and Bounds.",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "Candidate is refused by Scope, policy, robots.txt, learned rules, or Bounds.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Candidate eligibility could not be verified (e.g. robots.txt unreachable).",
+          "type": "string"
+        }
+      ]
+    },
     "AllowanceSource": {
       "description": "What set the Memory allowance: the tightest of them (ADR 0040).",
       "oneOf": [
@@ -2357,6 +2377,34 @@
         }
       ],
       "open": true
+    },
+    "CandidateSourceOccurrence": {
+      "description": "One occurrence of a candidate in a discovery source, preserving duplicate origins.",
+      "properties": {
+        "document_order": {
+          "arrived_in": "0.1",
+          "description": "Zero-based position within that source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MapSourceKind",
+          "arrived_in": "0.1",
+          "description": "Kind of discovery source."
+        },
+        "source_url": {
+          "arrived_in": "0.1",
+          "description": "URL of the source where the candidate appeared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "source_url",
+        "document_order"
+      ],
+      "type": "object"
     },
     "CapabilityUnavailableDetails": {
       "description": "What `capability_unavailable` details.",
@@ -5050,6 +5098,172 @@
         }
       ],
       "open": true
+    },
+    "CrawlMapParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.map` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "Pagination cursor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Max candidates per page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "map_limits": {
+          "$ref": "#/$defs/MapLimits",
+          "arrived_in": "0.1",
+          "description": "Map limits."
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max response bytes per page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MapPriority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional presentation priority rules."
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project settings."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run settings.",
+          "type": "object"
+        },
+        "sources": {
+          "$ref": "#/$defs/MapSources",
+          "arrived_in": "0.1",
+          "description": "Discovery sources."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "Timeout in ms (`null` for none).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Seed URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlMapResult": {
+      "description": "What `crawl.map` answers.",
+      "properties": {
+        "candidates": {
+          "arrived_in": "0.1",
+          "description": "Candidates on this page, preserving origin, decision, reason, order, and optional score.",
+          "items": {
+            "$ref": "#/$defs/MapCandidate"
+          },
+          "type": "array"
+        },
+        "final_seed_url": {
+          "arrived_in": "0.1",
+          "description": "Final seed URL after policy-permitted redirects, when fetched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits_applied": {
+          "$ref": "#/$defs/MapLimits",
+          "arrived_in": "0.1",
+          "description": "Effective limits applied to this discovery map."
+        },
+        "next": {
+          "arrived_in": "0.1",
+          "description": "Cursor for the next page; absent on the final page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Bounded omission summaries.",
+          "items": {
+            "$ref": "#/$defs/MapOmission"
+          },
+          "type": "array"
+        },
+        "seed_url": {
+          "arrived_in": "0.1",
+          "description": "Seed URL submitted to `crawl.map`.",
+          "type": "string"
+        },
+        "sources_read": {
+          "arrived_in": "0.1",
+          "description": "Status of every discovery source considered.",
+          "items": {
+            "$ref": "#/$defs/MapSourceStatus"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/MapStatus",
+          "arrived_in": "0.1",
+          "description": "Overall discovery status (`complete`, `empty`, `unavailable`, `partial`, or `truncated`)."
+        }
+      },
+      "required": [
+        "status",
+        "seed_url",
+        "candidates",
+        "sources_read",
+        "limits_applied"
+      ],
+      "type": "object"
     },
     "CrawlNotImportableDetails": {
       "description": "What `crawl_not_importable` details (ADR 0024).",
@@ -15939,6 +16153,407 @@
         "platforms"
       ],
       "type": "object"
+    },
+    "MapCandidate": {
+      "description": "One discovered candidate classified without visiting it.",
+      "properties": {
+        "canonical_url": {
+          "arrived_in": "0.1",
+          "description": "Canonical Frontier URL key when parsed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "$ref": "#/$defs/AdmissionDecision",
+          "arrived_in": "0.1",
+          "description": "Read-only admission decision."
+        },
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Additional refusal or uncertainty detail (such as `robots_txt` or `robots_txt_unreachable`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "arrived_in": "0.1",
+          "description": "Stable zero-based presentation index preserved across pages.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priority_score": {
+          "arrived_in": "0.1",
+          "description": "Deterministic presentation priority score; present only when `priority` was supplied.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotAddedReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Frontier refusal reason when denied by Scope, policy, rules, or Bounds."
+        },
+        "sources": {
+          "arrived_in": "0.1",
+          "description": "Every discovery source occurrence of this candidate, preserving duplicate origins.",
+          "items": {
+            "$ref": "#/$defs/CandidateSourceOccurrence"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Resolved URL (or raw URL if unparseable).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "decision",
+        "sources",
+        "order"
+      ],
+      "type": "object"
+    },
+    "MapLimits": {
+      "additionalProperties": false,
+      "description": "Independent discovery bounds for `crawl.map`.",
+      "properties": {
+        "max_candidates": {
+          "arrived_in": "0.1",
+          "description": "Max distinct candidates kept.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max total uncompressed sitemap bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_depth": {
+          "arrived_in": "0.1",
+          "description": "Max sitemap nesting depth.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_requests": {
+          "arrived_in": "0.1",
+          "description": "Max sitemap HTTP requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MapOmission": {
+      "description": "Bounded summary of omitted sources or candidates for one reason.",
+      "properties": {
+        "count": {
+          "arrived_in": "0.1",
+          "description": "Total number of omitted items for this reason.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MapOmissionKind",
+          "arrived_in": "0.1",
+          "description": "Reason for omission."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Applied limit value when a limit triggered the omission.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sample_urls": {
+          "arrived_in": "0.1",
+          "description": "Bounded sample of omitted URLs (at most 5).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "count"
+      ],
+      "type": "object"
+    },
+    "MapOmissionKind": {
+      "description": "Why sources or candidates were omitted from the map.",
+      "oneOf": [
+        {
+          "const": "max_sitemap_depth",
+          "description": "Nested sitemap exceeded `max_sitemap_depth`.",
+          "type": "string"
+        },
+        {
+          "const": "max_sitemap_requests",
+          "description": "Sitemap fetch skipped because `max_sitemap_requests` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "max_sitemap_bytes",
+          "description": "Sitemap skipped or stopped because `max_sitemap_bytes` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "max_candidates",
+          "description": "Additional candidates omitted because `max_candidates` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "policy_excluded",
+          "description": "Source excluded by Scope, domain policy, or robots.txt.",
+          "type": "string"
+        },
+        {
+          "const": "source_failed",
+          "description": "Source fetch failed.",
+          "type": "string"
+        },
+        {
+          "const": "source_malformed",
+          "description": "Source body was malformed or unreadable.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapPriority": {
+      "additionalProperties": false,
+      "description": "Optional deterministic presentation-priority configuration.",
+      "properties": {
+        "rules": {
+          "arrived_in": "0.1",
+          "description": "Priority rules evaluated in order.",
+          "items": {
+            "$ref": "#/$defs/MapPriorityRule"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "MapPriorityRule": {
+      "additionalProperties": false,
+      "description": "One deterministic presentation-priority rule.",
+      "properties": {
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "URL glob pattern.",
+          "type": "string"
+        },
+        "priority": {
+          "arrived_in": "0.1",
+          "description": "Priority score added when matched.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pattern",
+        "priority"
+      ],
+      "type": "object"
+    },
+    "MapSourceKind": {
+      "description": "Kind of discovery source that produced a candidate or was read.",
+      "oneOf": [
+        {
+          "const": "seed",
+          "description": "The submitted seed URL itself.",
+          "type": "string"
+        },
+        {
+          "const": "seed_html",
+          "description": "Links extracted from the fetched seed HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "sitemap",
+          "description": "Entries or nested sitemaps from an XML/gzip sitemap.",
+          "type": "string"
+        },
+        {
+          "const": "robots_txt",
+          "description": "Sitemap directives from an origin's `robots.txt`.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapSourceOutcome": {
+      "description": "Outcome of reading one discovery source.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "Source was read and yielded entries or links.",
+          "type": "string"
+        },
+        {
+          "const": "valid_empty",
+          "description": "Source was valid and readable but contained zero entries or links.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Fetching the source failed.",
+          "type": "string"
+        },
+        {
+          "const": "malformed",
+          "description": "Source body was malformed or exceeded sitemap parse limits.",
+          "type": "string"
+        },
+        {
+          "const": "policy_excluded",
+          "description": "Source was excluded by Scope, domain policy, or robots.txt.",
+          "type": "string"
+        },
+        {
+          "const": "limit_omitted",
+          "description": "Source was omitted because a map limit was exhausted.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapSourceStatus": {
+      "description": "Per-source discovery report entry.",
+      "properties": {
+        "bytes_read": {
+          "arrived_in": "0.1",
+          "description": "Uncompressed bytes read from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "candidates_found": {
+          "arrived_in": "0.1",
+          "description": "Candidates discovered from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Nesting depth (0 for seed/root sources, 1+ for nested sitemaps).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Optional detail explaining failure, malformation, exclusion, or omission.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/MapSourceKind",
+          "arrived_in": "0.1",
+          "description": "Kind of discovery source."
+        },
+        "outcome": {
+          "$ref": "#/$defs/MapSourceOutcome",
+          "arrived_in": "0.1",
+          "description": "Outcome for this source."
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Source URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "url",
+        "depth",
+        "outcome",
+        "candidates_found",
+        "bytes_read"
+      ],
+      "type": "object"
+    },
+    "MapSources": {
+      "description": "Which discovery sources `crawl.map` reads.",
+      "oneOf": [
+        {
+          "const": "sitemaps_and_seed",
+          "description": "Allowed sitemaps plus seed HTTP HTML.",
+          "type": "string"
+        },
+        {
+          "const": "sitemaps_only",
+          "description": "Allowed sitemaps only.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapStatus": {
+      "description": "Overall discovery outcome of `crawl.map`.",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Every allowed discovery source was read within limits and yielded candidates.",
+          "type": "string"
+        },
+        {
+          "const": "empty",
+          "description": "Every allowed discovery source was read cleanly within limits with zero candidates.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No discovery source could be read (unreachable, failed, or refused).",
+          "type": "string"
+        },
+        {
+          "const": "partial",
+          "description": "Some sources succeeded while one or more failed, were malformed, or were policy-excluded.",
+          "type": "string"
+        },
+        {
+          "const": "truncated",
+          "description": "Discovery stopped early because one or more map limits were exhausted.",
+          "type": "string"
+        }
+      ]
     },
     "MarkdownContent": {
       "description": "How much of the page a Markdown format holds.",
@@ -40993,6 +41608,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.map",
+      "params": {
+        "$ref": "#/$defs/CrawlMapParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlMapResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.",
@@ -59838,7 +60472,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
       "name": "crawl",
       "product": "foxhound",
       "type": "mcp_profile"

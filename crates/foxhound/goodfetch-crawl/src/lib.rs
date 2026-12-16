@@ -35,6 +35,7 @@ mod invariants;
 mod kept_responses;
 mod labels;
 mod lease;
+mod map;
 mod outcomes;
 pub mod partition;
 mod policy;

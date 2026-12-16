@@ -115,6 +115,21 @@ class AbortedDiscoveryRequest(RootModel[AbortedDiscoveryRequest1]):
     """
 
 
+class AdmissionDecision(StrEnum):
+    """
+    Read-only admission verdict for one mapped candidate.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    eligible = "eligible"
+    """Candidate would be admitted under current Scope, policy, learned rules, and Bounds."""
+    denied = "denied"
+    """Candidate is refused by Scope, policy, robots.txt, learned rules, or Bounds."""
+    unknown = "unknown"
+    """Candidate eligibility could not be verified (e.g. robots.txt unreachable)."""
+
+
 class AttemptEffect(BaseModel):
     """
     One declared Effect observed during a `crawl.run_handler` attempt
@@ -1998,6 +2013,161 @@ class LinkPattern(RootModel[str | UrlMatcher]):
     (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
     matcher shape for regular expressions in the `regex` crate's syntax.
     """
+
+
+class MapLimits(BaseModel):
+    """
+    Independent discovery bounds for `crawl.map`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_candidates: Annotated[int | None, Field(ge=0)] = None
+    """Max distinct candidates kept."""
+    max_sitemap_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max total uncompressed sitemap bytes."""
+    max_sitemap_depth: Annotated[int | None, Field(ge=0)] = None
+    """Max sitemap nesting depth."""
+    max_sitemap_requests: Annotated[int | None, Field(ge=0)] = None
+    """Max sitemap HTTP requests."""
+
+
+class MapOmissionKind(StrEnum):
+    """
+    Why sources or candidates were omitted from the map.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    max_sitemap_depth = "max_sitemap_depth"
+    """Nested sitemap exceeded `max_sitemap_depth`."""
+    max_sitemap_requests = "max_sitemap_requests"
+    """Sitemap fetch skipped because `max_sitemap_requests` was reached."""
+    max_sitemap_bytes = "max_sitemap_bytes"
+    """Sitemap skipped or stopped because `max_sitemap_bytes` was reached."""
+    max_candidates = "max_candidates"
+    """Additional candidates omitted because `max_candidates` was reached."""
+    policy_excluded = "policy_excluded"
+    """Source excluded by Scope, domain policy, or robots.txt."""
+    source_failed = "source_failed"
+    """Source fetch failed."""
+    source_malformed = "source_malformed"
+    """Source body was malformed or unreadable."""
+
+
+class MapPriorityRule(BaseModel):
+    """
+    One deterministic presentation-priority rule.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    pattern: str
+    """URL glob pattern."""
+    priority: int
+    """Priority score added when matched."""
+
+
+class MapSourceKind(StrEnum):
+    """
+    Kind of discovery source that produced a candidate or was read.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    seed = "seed"
+    """The submitted seed URL itself."""
+    seed_html = "seed_html"
+    """Links extracted from the fetched seed HTML document."""
+    sitemap = "sitemap"
+    """Entries or nested sitemaps from an XML/gzip sitemap."""
+    robots_txt = "robots_txt"
+    """Sitemap directives from an origin's `robots.txt`."""
+
+
+class MapSourceOutcome(StrEnum):
+    """
+    Outcome of reading one discovery source.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    read = "read"
+    """Source was read and yielded entries or links."""
+    valid_empty = "valid_empty"
+    """Source was valid and readable but contained zero entries or links."""
+    failed = "failed"
+    """Fetching the source failed."""
+    malformed = "malformed"
+    """Source body was malformed or exceeded sitemap parse limits."""
+    policy_excluded = "policy_excluded"
+    """Source was excluded by Scope, domain policy, or robots.txt."""
+    limit_omitted = "limit_omitted"
+    """Source was omitted because a map limit was exhausted."""
+
+
+class MapSourceStatus(BaseModel):
+    """
+    Per-source discovery report entry.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    bytes_read: Annotated[int, Field(ge=0)]
+    """Uncompressed bytes read from this source."""
+    candidates_found: Annotated[int, Field(ge=0)]
+    """Candidates discovered from this source."""
+    depth: Annotated[int, Field(ge=0)]
+    """Nesting depth (0 for seed/root sources, 1+ for nested sitemaps)."""
+    detail: str | None = None
+    """Optional detail explaining failure, malformation, exclusion, or omission."""
+    kind: MapSourceKind
+    """Kind of discovery source."""
+    outcome: MapSourceOutcome
+    """Outcome for this source."""
+    url: str
+    """Source URL."""
+
+
+class MapSources(StrEnum):
+    """
+    Which discovery sources `crawl.map` reads.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    sitemaps_and_seed = "sitemaps_and_seed"
+    """Allowed sitemaps plus seed HTTP HTML."""
+    sitemaps_only = "sitemaps_only"
+    """Allowed sitemaps only."""
+
+
+class MapStatus(StrEnum):
+    """
+    Overall discovery outcome of `crawl.map`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    complete = "complete"
+    """Every allowed discovery source was read within limits and yielded candidates."""
+    empty = "empty"
+    """Every allowed discovery source was read cleanly within limits with zero candidates."""
+    unavailable = "unavailable"
+    """No discovery source could be read (unreachable, failed, or refused)."""
+    partial = "partial"
+    """Some sources succeeded while one or more failed, were malformed, or were policy-excluded."""
+    truncated = "truncated"
+    """Discovery stopped early because one or more map limits were exhausted."""
 
 
 class MatchedLink(BaseModel):
@@ -4146,6 +4316,24 @@ class AttemptEnd(
     """
 
 
+class CandidateSourceOccurrence(BaseModel):
+    """
+    One occurrence of a candidate in a discovery source, preserving duplicate origins.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    document_order: Annotated[int, Field(ge=0)]
+    """Zero-based position within that source."""
+    kind: MapSourceKind
+    """Kind of discovery source."""
+    source_url: str
+    """URL of the source where the candidate appeared."""
+
+
 class CrawlExtraction(BaseModel):
     """
     What a crawl with no handler reads from each page it fetches (spec
@@ -5461,6 +5649,73 @@ class LearnedRule(BaseModel):
     """
 
 
+class MapCandidate(BaseModel):
+    """
+    One discovered candidate classified without visiting it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    canonical_url: str | None = None
+    """Canonical Frontier URL key when parsed."""
+    decision: AdmissionDecision
+    """Read-only admission decision."""
+    detail: str | None = None
+    """Additional refusal or uncertainty detail (such as `robots_txt` or `robots_txt_unreachable`)."""
+    order: Annotated[int, Field(ge=0)]
+    """Stable zero-based presentation index preserved across pages."""
+    priority_score: int | None = None
+    """Deterministic presentation priority score; present only when `priority` was supplied."""
+    reason: NotAddedReason | None = None
+    """
+    Frontier refusal reason when denied by Scope, policy, rules, or Bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    sources: list[CandidateSourceOccurrence]
+    """Every discovery source occurrence of this candidate, preserving duplicate origins."""
+    url: str
+    """Resolved URL (or raw URL if unparseable)."""
+
+
+class MapOmission(BaseModel):
+    """
+    Bounded summary of omitted sources or candidates for one reason.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    count: Annotated[int, Field(ge=0)]
+    """Total number of omitted items for this reason."""
+    kind: MapOmissionKind
+    """Reason for omission."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Applied limit value when a limit triggered the omission."""
+    sample_urls: list[str] | None = None
+    """Bounded sample of omitted URLs (at most 5)."""
+
+
+class MapPriority(BaseModel):
+    """
+    Optional deterministic presentation-priority configuration.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[MapPriorityRule] | None = None
+    """Priority rules evaluated in order."""
+
+
 class PayloadInvalidDetails(BaseModel):
     """What `payload_invalid` details."""
 
@@ -5884,6 +6139,75 @@ class CrawlHookHandleParams(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class CrawlMapParams(BaseModel):
+    """
+    What `crawl.map` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    after: str | None = None
+    """Pagination cursor."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Max candidates per page."""
+    map_limits: MapLimits | None = None
+    """Map limits."""
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max response bytes per page."""
+    priority: MapPriority | None = None
+    """
+    Optional presentation priority rules.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    project: ProjectSettings | None = None
+    """
+    Project settings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    settings: dict[str, Any] | None = None
+    """Run settings."""
+    sources: MapSources | None = None
+    """Discovery sources."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """Timeout in ms (`null` for none)."""
+    url: str
+    """Seed URL."""
+
+
+class CrawlMapResult(BaseModel):
+    """
+    What `crawl.map` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    candidates: list[MapCandidate]
+    """Candidates on this page, preserving origin, decision, reason, order, and optional score."""
+    final_seed_url: str | None = None
+    """Final seed URL after policy-permitted redirects, when fetched."""
+    limits_applied: MapLimits
+    """Effective limits applied to this discovery map."""
+    next: str | None = None
+    """Cursor for the next page; absent on the final page."""
+    omissions: list[MapOmission] | None = None
+    """Bounded omission summaries."""
+    seed_url: str
+    """Seed URL submitted to `crawl.map`."""
+    sources_read: list[MapSourceStatus]
+    """Status of every discovery source considered."""
+    status: MapStatus
+    """Overall discovery status (`complete`, `empty`, `unavailable`, `partial`, or `truncated`)."""
 
 
 class CrawlReadResult(BaseModel):

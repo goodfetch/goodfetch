@@ -25,6 +25,7 @@ mod auth;
 mod crawl_start;
 mod dataset_erase;
 mod erase;
+mod map;
 mod read;
 mod run_erase;
 mod run_export;
@@ -61,6 +62,7 @@ pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs"
 /// The commands Foxhound's executable writes by hand.
 const OWN: &[OwnCommand] = &[
     crawl_start::COMMAND,
+    map::COMMAND,
     read::COMMAND,
     run_export::COMMAND,
     dataset_erase::COMMAND,
@@ -69,7 +71,7 @@ const OWN: &[OwnCommand] = &[
 ];
 
 /// Top-level hand-written commands that only Foxhound carries.
-const STANDALONE: &[StandaloneCommand] = &[auth::COMMAND, read::STANDALONE];
+const STANDALONE: &[StandaloneCommand] = &[auth::COMMAND, map::STANDALONE, read::STANDALONE];
 
 /// The commands of the generated group `group` of Foxhound's executable.
 fn members(group: Command) -> Command {

@@ -227,6 +227,13 @@ impl FetchTiers {
         }
     }
 
+    /// The in-memory test/benchmark transport override configured via
+    /// [`Self::serving`], when present.
+    #[must_use]
+    pub fn transport_override(&self) -> Option<Arc<dyn Transport>> {
+        self.served.transport_override()
+    }
+
     /// Registers one crawl attempt under `(RunId, crawl_request_id, lease_epoch)`
     /// and returns the [`AttemptPages`] guard that owns every page opened for it
     /// until dropped.

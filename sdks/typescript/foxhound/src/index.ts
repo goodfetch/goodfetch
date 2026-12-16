@@ -86,6 +86,7 @@ export {
   type RetryFailedOptions,
 } from "./crawl-run.ts";
 export { CrawlRunView } from "./crawl-run-view.ts";
+export type { MapOptions } from "./map.ts";
 export type { ReadOptions } from "./read.ts";
 export {
   Export,
@@ -101,10 +102,14 @@ export type {
   SinkHandler,
 } from "./handlers.ts";
 export type {
+  AdmissionDecision,
   AttemptError,
+  CandidateSourceOccurrence,
   CrawlDeclaration,
   CrawlExtraction,
   CrawlHookStage,
+  CrawlMapParams,
+  CrawlMapResult,
   CrawlReadParams,
   CrawlReadResult,
   CrawlRequestOutcome,
@@ -123,6 +128,17 @@ export type {
   FetchTier,
   FoxhoundSettings,
   LabelSettings,
+  MapCandidate,
+  MapLimits,
+  MapOmission,
+  MapOmissionKind,
+  MapPriority,
+  MapPriorityRule,
+  MapSourceKind,
+  MapSourceOutcome,
+  MapSourceStatus,
+  MapSources,
+  MapStatus,
   MatchedLink,
   NothingCommitted,
   OutcomeKind,

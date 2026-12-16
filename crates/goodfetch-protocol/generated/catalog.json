@@ -4716,6 +4716,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.map",
+      "params": {
+        "$ref": "#/$defs/CrawlMapParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlMapResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.",
@@ -23561,7 +23580,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
       "name": "crawl",
       "product": "foxhound",
       "type": "mcp_profile"

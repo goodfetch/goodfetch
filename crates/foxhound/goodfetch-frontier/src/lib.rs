@@ -29,6 +29,7 @@ mod identity;
 mod invariants;
 pub mod lastmod_trust;
 mod learn;
+pub mod map;
 #[cfg(test)]
 mod metamorphic;
 pub mod payload;

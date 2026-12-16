@@ -32,6 +32,18 @@ FoxhoundMcpProfile: TypeAlias = Literal[
 """Foxhound's seven MCP and Framework adapter tool profiles (ADRs 0011, 0095)."""
 
 _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {
+    "crawl_map": McpToolSpec(
+        name="crawl_map",
+        operation="crawl.map",
+        description="Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+        operation_class="read",
+        read_only=True,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+        cancellable=True,
+        input_schema={"$defs": {"MapLimits": {"additionalProperties": False, "properties": {"max_candidates": {"minimum": 0, "type": ["integer", "null"]}, "max_sitemap_bytes": {"minimum": 0, "type": ["integer", "null"]}, "max_sitemap_depth": {"minimum": 0, "type": ["integer", "null"]}, "max_sitemap_requests": {"minimum": 0, "type": ["integer", "null"]}}, "type": "object"}, "MapPriority": {"additionalProperties": False, "properties": {"rules": {"items": {"$ref": "#/$defs/MapPriorityRule"}, "type": "array"}}, "type": "object"}, "MapPriorityRule": {"additionalProperties": False, "properties": {"pattern": {"type": "string"}, "priority": {"type": "integer"}}, "required": ["pattern", "priority"], "type": "object"}, "ProjectSettings": {"additionalProperties": False, "properties": {"path": {"type": "string"}, "settings": {"additionalProperties": True, "type": "object"}}, "required": ["path", "settings"], "type": "object"}}, "additionalProperties": False, "properties": {"after": {"description": "Pagination cursor.", "type": ["string", "null"]}, "limit": {"description": "Max candidates per page.", "minimum": 0, "type": ["integer", "null"]}, "map_limits": {"$ref": "#/$defs/MapLimits", "description": "Map limits."}, "max_bytes": {"description": "Max response bytes per page.", "minimum": 0, "type": ["integer", "null"]}, "priority": {"anyOf": [{"$ref": "#/$defs/MapPriority"}, {"type": "null"}], "description": "Optional presentation priority rules."}, "project": {"anyOf": [{"$ref": "#/$defs/ProjectSettings"}, {"type": "null"}], "description": "Project settings."}, "settings": {"additionalProperties": True, "description": "Run settings.", "type": "object"}, "sources": {"description": "Discovery sources.", "enum": ["sitemaps_and_seed", "sitemaps_only"], "type": "string"}, "timeout": {"description": "Timeout in ms (`null` for none).", "minimum": 0, "type": ["integer", "null"]}, "url": {"description": "Seed URL.", "type": "string"}}, "required": ["url"], "type": "object"},
+    ),
     "crawl_read": McpToolSpec(
         name="crawl_read",
         operation="crawl.read",
@@ -294,6 +306,7 @@ FOXHOUND_MCP_TOOLS: dict[str, McpToolSpec] = {
 
 FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {
     "crawl": (
+        "crawl_map",
         "crawl_read",
         "crawl_start",
         "identity_list",
@@ -517,6 +530,7 @@ FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {
         "catalog_run_start",
         "certs_list",
         "config_explain",
+        "crawl_map",
         "crawl_read",
         "crawl_request_kept_responses",
         "crawl_start",

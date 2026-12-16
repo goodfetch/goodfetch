@@ -505,6 +505,14 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "Foxhound"
+member = "map"
+entry = "crawl.map"
+words = ["map"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Foxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
@@ -548,6 +556,14 @@ receiver = "AsyncFoxhound"
 member = "read"
 entry = "crawl.read"
 words = ["read"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "map"
+entry = "crawl.map"
+words = ["map"]
 form = "round_trip"
 
 [[member]]

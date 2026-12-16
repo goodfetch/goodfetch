@@ -502,6 +502,7 @@ fn in_crawl_profile(operation: &Operation) -> bool {
             operation.name,
             "crawl.start"
                 | "crawl.read"
+                | "crawl.map"
                 | "run.outcomes"
                 | "run.failed_requests"
                 | "run.retry_failed"

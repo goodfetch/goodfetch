@@ -55,6 +55,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "map"
+entry = "crawl.map"
+words = ["map"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
 member = "workers"
 entry = "crawl.serve"
@@ -309,6 +317,14 @@ receiver = "blocking::Foxhound"
 member = "read"
 entry = "crawl.read"
 words = ["read"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "map"
+entry = "crawl.map"
+words = ["map"]
 form = "round_trip"
 
 [[member]]

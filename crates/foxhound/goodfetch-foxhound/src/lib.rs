@@ -46,6 +46,7 @@ mod crawl_requests;
 #[cfg(feature = "executable")]
 pub mod executable;
 mod foxhound;
+mod map;
 mod read;
 mod sample;
 pub mod settings;
@@ -90,6 +91,11 @@ pub use goodfetch_protocol::foxhound::frontier::{
     NotAddedReason, PathBudget,
 };
 pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;
+pub use goodfetch_protocol::foxhound::map::{
+    AdmissionDecision, CandidateSourceOccurrence, CrawlMapParams, CrawlMapResult, MapCandidate,
+    MapLimits, MapOmission, MapOmissionKind, MapPriority, MapPriorityRule, MapSourceKind,
+    MapSourceOutcome, MapSourceStatus, MapSources, MapStatus,
+};
 /// Foxhound's Notification events, each a value of [`NotificationEvent`]
 /// (ADR 0095).
 pub use goodfetch_protocol::foxhound::notifications as notification_event;
@@ -131,6 +137,7 @@ pub use goodfetch_protocol::schedule::{
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
 };
+pub use map::MapSite;
 pub use read::ReadUrl;
 
 #[cfg(doctest)]

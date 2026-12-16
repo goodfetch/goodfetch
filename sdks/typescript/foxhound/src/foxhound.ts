@@ -41,6 +41,8 @@ import {
   type CrawlExtraction,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
+  type CrawlMapParams,
+  type CrawlMapResult,
   type CrawlReadResult,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
@@ -61,6 +63,7 @@ import {
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
+import { mapSite, type MapOptions } from "./map.ts";
 import { readUrl, type ReadOptions } from "./read.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
@@ -283,6 +286,16 @@ export class Foxhound extends BaseConnection<
    */
   read(url: string, options: ReadOptions = {}): Promise<CrawlReadResult> {
     return readUrl(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning
+   * classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  map(url: string, options: MapOptions = {}): Promise<CrawlMapResult> {
+    return mapSite(this.#connection, this.#crawlHost.calls, url, options);
   }
 
   /**

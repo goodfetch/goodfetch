@@ -23,6 +23,15 @@ export type AbortedDiscoveryRequest = {
   url: string;
 };
 /**
+ * Read-only admission verdict for one mapped candidate.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AdmissionDecision".
+ */
+export type AdmissionDecision = "eligible" | "denied" | "unknown";
+/**
  * How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).
  *
  * @experimental
@@ -166,6 +175,15 @@ export type AutoPartitions = "auto";
  */
 export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
 /**
+ * Kind of discovery source that produced a candidate or was read.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSourceKind".
+ */
+export type MapSourceKind = "seed" | "seed_html" | "sitemap" | "robots_txt";
+/**
  * The kind of an invalid-certificate exception (ADR 0042).
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
@@ -289,6 +307,95 @@ export type CrawlHookEnding =
       reason: string;
     };
 /**
+ * Which discovery sources `crawl.map` reads.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSources".
+ */
+export type MapSources = "sitemaps_and_seed" | "sitemaps_only";
+/**
+ * Why the Frontier did not add a request (ADRs 0079, 0093 and 0120): an
+ * open enumeration, so a reason a newer engine gives reads as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `duplicate`: The Frontier already admitted a request of the same identity: its method, its URL's key and its body's hash, or its declared `key`.
+ * - `out_of_scope`: Its URL is outside the crawl's scope (`crawl.scope.*`); or, for a nested sitemap, it is on a host its sitemap seed does not read sitemaps on.
+ * - `domain_policy`: The Run's domain policy refuses its host.
+ * - `max_depth`: It is deeper than `crawl.max_depth`.
+ * - `max_requests`: The crawl already admitted `crawl.max_requests` requests.
+ * - `unsupported_scheme`: Its URL's scheme is one the crawl cannot fetch: only `http` and `https` are.
+ * - `invalid_url`: The WHATWG URL Standard's parser refuses its URL, or it is relative where nothing gives it a base, as a seed is.
+ * - `max_url_length`: Its URL is longer than `crawl.max_url_length`.
+ * - `max_path_segments`: Its URL's path has more segments than `crawl.max_path_segments`.
+ * - `max_segment_repeats`: A segment of its URL's path repeats more than `crawl.max_segment_repeats`.
+ * - `max_sitemap_nesting`: A sitemap nested more levels under its sitemap seed than `crawl.max_sitemap_nesting` (ADR 0093).
+ * - `max_entry_age`: A dated sitemap or syndication entry older than `crawl.continuous.max_entry_age` in a Continuous crawl (ADR 0139).
+ * - `path_budget`: The first entry of `crawl.path_budgets` whose pattern its URL's path and query match already counted that entry's `max_requests`.
+ * - `trap_path`: Its URL's path falls under a trap the Frontier learned and closed (ADR 0005): a path pattern whose pages brought no new page and no URL outside it, which leaves a finished Run `unverified`.
+ * - `no_rule`: A sitemap entry no rule of its sitemap seed matches (ADR 0093).
+ * - `trap_link`: On the browser tier, its link is one a person cannot see, a `nofollow` one among them: a trap a crawl never enters (ADR 0035).
+ * - `link_limit`: The `enqueueLinks` call that matched it already added its `limit` links (ADR 0093).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "NotAddedReason".
+ */
+export type NotAddedReason =
+  | "duplicate"
+  | "out_of_scope"
+  | "domain_policy"
+  | "max_depth"
+  | "max_requests"
+  | "unsupported_scheme"
+  | "invalid_url"
+  | "max_url_length"
+  | "max_path_segments"
+  | "max_segment_repeats"
+  | "max_sitemap_nesting"
+  | "max_entry_age"
+  | "path_budget"
+  | "trap_path"
+  | "no_rule"
+  | "trap_link"
+  | "link_limit"
+  | (string & {});
+/**
+ * Why sources or candidates were omitted from the map.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapOmissionKind".
+ */
+export type MapOmissionKind =
+  | "max_sitemap_depth"
+  | "max_sitemap_requests"
+  | "max_sitemap_bytes"
+  | "max_candidates"
+  | "policy_excluded"
+  | "source_failed"
+  | "source_malformed";
+/**
+ * Outcome of reading one discovery source.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSourceOutcome".
+ */
+export type MapSourceOutcome = "read" | "valid_empty" | "failed" | "malformed" | "policy_excluded" | "limit_omitted";
+/**
+ * Overall discovery outcome of `crawl.map`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapStatus".
+ */
+export type MapStatus = "complete" | "empty" | "unavailable" | "partial" | "truncated";
+/**
  * How one crawl request ended (ADRs 0079 and 0102). A request that
  * `run.retry_failed` re-admits ends again, and its later outcome
  * supersedes this one: a reader keys outcomes by `request.id`.
@@ -381,52 +488,6 @@ export type CrawlRequestOutcome1 =
       tag: string;
       [k: string]: unknown;
     };
-/**
- * Why the Frontier did not add a request (ADRs 0079, 0093 and 0120): an
- * open enumeration, so a reason a newer engine gives reads as received.
- *
- * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
- *
- * - `duplicate`: The Frontier already admitted a request of the same identity: its method, its URL's key and its body's hash, or its declared `key`.
- * - `out_of_scope`: Its URL is outside the crawl's scope (`crawl.scope.*`); or, for a nested sitemap, it is on a host its sitemap seed does not read sitemaps on.
- * - `domain_policy`: The Run's domain policy refuses its host.
- * - `max_depth`: It is deeper than `crawl.max_depth`.
- * - `max_requests`: The crawl already admitted `crawl.max_requests` requests.
- * - `unsupported_scheme`: Its URL's scheme is one the crawl cannot fetch: only `http` and `https` are.
- * - `invalid_url`: The WHATWG URL Standard's parser refuses its URL, or it is relative where nothing gives it a base, as a seed is.
- * - `max_url_length`: Its URL is longer than `crawl.max_url_length`.
- * - `max_path_segments`: Its URL's path has more segments than `crawl.max_path_segments`.
- * - `max_segment_repeats`: A segment of its URL's path repeats more than `crawl.max_segment_repeats`.
- * - `max_sitemap_nesting`: A sitemap nested more levels under its sitemap seed than `crawl.max_sitemap_nesting` (ADR 0093).
- * - `max_entry_age`: A dated sitemap or syndication entry older than `crawl.continuous.max_entry_age` in a Continuous crawl (ADR 0139).
- * - `path_budget`: The first entry of `crawl.path_budgets` whose pattern its URL's path and query match already counted that entry's `max_requests`.
- * - `trap_path`: Its URL's path falls under a trap the Frontier learned and closed (ADR 0005): a path pattern whose pages brought no new page and no URL outside it, which leaves a finished Run `unverified`.
- * - `no_rule`: A sitemap entry no rule of its sitemap seed matches (ADR 0093).
- * - `trap_link`: On the browser tier, its link is one a person cannot see, a `nofollow` one among them: a trap a crawl never enters (ADR 0035).
- * - `link_limit`: The `enqueueLinks` call that matched it already added its `limit` links (ADR 0093).
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "NotAddedReason".
- */
-export type NotAddedReason =
-  | "duplicate"
-  | "out_of_scope"
-  | "domain_policy"
-  | "max_depth"
-  | "max_requests"
-  | "unsupported_scheme"
-  | "invalid_url"
-  | "max_url_length"
-  | "max_path_segments"
-  | "max_segment_repeats"
-  | "max_sitemap_nesting"
-  | "max_entry_age"
-  | "path_budget"
-  | "trap_path"
-  | "no_rule"
-  | "trap_link"
-  | "link_limit"
-  | (string & {});
 /**
  * Why a succeeded request committed no Record (ADR 0103).
  *
@@ -1345,6 +1406,28 @@ export interface BrowserRequiredDetails {
   tier: FetchTier;
 }
 /**
+ * One occurrence of a candidate in a discovery source, preserving duplicate origins.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CandidateSourceOccurrence".
+ */
+export interface CandidateSourceOccurrence {
+  /**
+   * Zero-based position within that source.
+   */
+  documentOrder: number;
+  /**
+   * Kind of discovery source.
+   */
+  kind: MapSourceKind;
+  /**
+   * URL of the source where the candidate appeared.
+   */
+  sourceURL: string;
+}
+/**
  * The invalid-certificate exception a Record's document was fetched
  * under (ADR 0042, pitfall H03).
  *
@@ -1999,6 +2082,264 @@ export interface CrawlHookHandled {
    * ends the request `skipped` (`out_of_scope` or `domain_policy`).
    */
   url?: string | null;
+}
+/**
+ * What `crawl.map` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlMapParams".
+ */
+export interface CrawlMapParams {
+  /**
+   * Pagination cursor.
+   */
+  after?: string | null;
+  /**
+   * Max candidates per page.
+   */
+  limit?: number | null;
+  /**
+   * Map limits.
+   */
+  mapLimits?: MapLimits;
+  /**
+   * Max response bytes per page.
+   */
+  maxBytes?: number | null;
+  /**
+   * Optional presentation priority rules.
+   */
+  priority?: MapPriority | null;
+  /**
+   * Project settings.
+   */
+  project?: ProjectSettings | null;
+  /**
+   * Run settings.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Discovery sources.
+   */
+  sources?: MapSources;
+  /**
+   * Timeout in ms (`null` for none).
+   */
+  timeout?: number | null;
+  /**
+   * Seed URL.
+   */
+  url: string;
+}
+/**
+ * Independent discovery bounds for `crawl.map`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapLimits".
+ */
+export interface MapLimits {
+  /**
+   * Max distinct candidates kept.
+   */
+  maxCandidates?: number | null;
+  /**
+   * Max total uncompressed sitemap bytes.
+   */
+  maxSitemapBytes?: number | null;
+  /**
+   * Max sitemap nesting depth.
+   */
+  maxSitemapDepth?: number | null;
+  /**
+   * Max sitemap HTTP requests.
+   */
+  maxSitemapRequests?: number | null;
+}
+/**
+ * Optional deterministic presentation-priority configuration.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapPriority".
+ */
+export interface MapPriority {
+  /**
+   * Priority rules evaluated in order.
+   */
+  rules?: MapPriorityRule[];
+}
+/**
+ * One deterministic presentation-priority rule.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapPriorityRule".
+ */
+export interface MapPriorityRule {
+  /**
+   * URL glob pattern.
+   */
+  pattern: string;
+  /**
+   * Priority score added when matched.
+   */
+  priority: number;
+}
+/**
+ * What `crawl.map` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlMapResult".
+ */
+export interface CrawlMapResult {
+  /**
+   * Candidates on this page, preserving origin, decision, reason, order, and optional score.
+   */
+  candidates: MapCandidate[];
+  /**
+   * Final seed URL after policy-permitted redirects, when fetched.
+   */
+  finalSeedURL?: string | null;
+  /**
+   * Effective limits applied to this discovery map.
+   */
+  limitsApplied: MapLimits;
+  /**
+   * Cursor for the next page; absent on the final page.
+   */
+  next?: string | null;
+  /**
+   * Bounded omission summaries.
+   */
+  omissions?: MapOmission[];
+  /**
+   * Seed URL submitted to `crawl.map`.
+   */
+  seedURL: string;
+  /**
+   * Status of every discovery source considered.
+   */
+  sourcesRead: MapSourceStatus[];
+  /**
+   * Overall discovery status (`complete`, `empty`, `unavailable`, `partial`, or `truncated`).
+   */
+  status: MapStatus;
+}
+/**
+ * One discovered candidate classified without visiting it.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapCandidate".
+ */
+export interface MapCandidate {
+  /**
+   * Canonical Frontier URL key when parsed.
+   */
+  canonicalURL?: string | null;
+  /**
+   * Read-only admission decision.
+   */
+  decision: AdmissionDecision;
+  /**
+   * Additional refusal or uncertainty detail (such as `robots_txt` or `robots_txt_unreachable`).
+   */
+  detail?: string | null;
+  /**
+   * Stable zero-based presentation index preserved across pages.
+   */
+  order: number;
+  /**
+   * Deterministic presentation priority score; present only when `priority` was supplied.
+   */
+  priorityScore?: number | null;
+  /**
+   * Frontier refusal reason when denied by Scope, policy, rules, or Bounds.
+   */
+  reason?: NotAddedReason | null;
+  /**
+   * Every discovery source occurrence of this candidate, preserving duplicate origins.
+   */
+  sources: CandidateSourceOccurrence[];
+  /**
+   * Resolved URL (or raw URL if unparseable).
+   */
+  url: string;
+}
+/**
+ * Bounded summary of omitted sources or candidates for one reason.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapOmission".
+ */
+export interface MapOmission {
+  /**
+   * Total number of omitted items for this reason.
+   */
+  count: number;
+  /**
+   * Reason for omission.
+   */
+  kind: MapOmissionKind;
+  /**
+   * Applied limit value when a limit triggered the omission.
+   */
+  limit?: number | null;
+  /**
+   * Bounded sample of omitted URLs (at most 5).
+   */
+  sampleUrls?: string[];
+}
+/**
+ * Per-source discovery report entry.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSourceStatus".
+ */
+export interface MapSourceStatus {
+  /**
+   * Uncompressed bytes read from this source.
+   */
+  bytesRead: number;
+  /**
+   * Candidates discovered from this source.
+   */
+  candidatesFound: number;
+  /**
+   * Nesting depth (0 for seed/root sources, 1+ for nested sitemaps).
+   */
+  depth: number;
+  /**
+   * Optional detail explaining failure, malformation, exclusion, or omission.
+   */
+  detail?: string | null;
+  /**
+   * Kind of discovery source.
+   */
+  kind: MapSourceKind;
+  /**
+   * Outcome for this source.
+   */
+  outcome: MapSourceOutcome;
+  /**
+   * Source URL.
+   */
+  url: string;
 }
 /**
  * What `crawl_not_importable` details (ADR 0024).

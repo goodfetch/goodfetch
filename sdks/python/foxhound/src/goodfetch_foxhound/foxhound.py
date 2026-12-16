@@ -92,6 +92,7 @@ from goodfetch_foxhound.generated.operations import (
 from goodfetch_foxhound.generated.settings import (
     DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
 )
+from goodfetch_foxhound.map import async_map as _async_map
 from goodfetch_foxhound.read import async_read as _async_read
 
 if TYPE_CHECKING:
@@ -123,7 +124,11 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
     from goodfetch_foxhound.generated.models import (
+        CrawlMapResult,
         CrawlReadResult,
+        MapLimits,
+        MapPriority,
+        MapSources,
         RequestSeed,
         SitemapSeed,
         SyndicationSeed,
@@ -571,6 +576,39 @@ class AsyncFoxhound(AsyncConnection):
             timeout=timeout,
             settings=settings,
             recording=recording,
+        )
+
+    async def map(
+        self,
+        url: str,
+        *,
+        sources: MapSources | None = None,
+        map_limits: MapLimits | None = None,
+        priority: MapPriority | None = None,
+        after: str | None = None,
+        limit: int | None = None,
+        max_bytes: int | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+    ) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates.
+
+        Maps allowed sitemaps and seed HTML without visiting candidates,
+        returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_map(
+            self._connection,
+            url,
+            sources=sources,
+            map_limits=map_limits,
+            priority=priority,
+            after=after,
+            limit=limit,
+            max_bytes=max_bytes,
+            timeout=timeout,
+            settings=settings,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -1083,6 +1121,44 @@ class Foxhound(Connection):
             return self._loop.call(reading)
         except LoopStopped:
             raise closed_error("crawl.read") from None
+
+    def map(
+        self,
+        url: str,
+        *,
+        sources: MapSources | None = None,
+        map_limits: MapLimits | None = None,
+        priority: MapPriority | None = None,
+        after: str | None = None,
+        limit: int | None = None,
+        max_bytes: int | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+    ) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates.
+
+        Maps allowed sitemaps and seed HTML without visiting candidates,
+        returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        mapping = functools.partial(
+            _async_map,
+            self._connection,
+            url,
+            sources=sources,
+            map_limits=map_limits,
+            priority=priority,
+            after=after,
+            limit=limit,
+            max_bytes=max_bytes,
+            timeout=timeout,
+            settings=settings,
+        )
+        try:
+            return self._loop.call(mapping)
+        except LoopStopped:
+            raise closed_error("crawl.map") from None
 
     def open_run(self, run_id: str) -> RunView:
         """Opens a view of a Run by its ID, as `Collie.open_run`."""

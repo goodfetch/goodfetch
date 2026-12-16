@@ -5,6 +5,7 @@
 pub const COMMANDS: &[&str] = &[
     "auth",
     "crawl-request.kept-responses",
+    "crawl.map",
     "crawl.read",
     "crawl.start",
     "dataset.erase",
@@ -110,6 +111,7 @@ pub const METRICS: &[&str] = &[
 
 /// The operations only Foxhound carries.
 pub const OPERATIONS: &[&str] = &[
+    "crawl.map",
     "crawl.read",
     "crawl.run_handler",
     "crawl.run_hook",

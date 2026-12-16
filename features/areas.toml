@@ -115,6 +115,11 @@ kind = "command"
 prefix = "read"
 
 [[area]]
+number = 6
+kind = "command"
+prefix = "map"
+
+[[area]]
 number = 9
 kind = "operation"
 prefix = "page.aria_snapshot"

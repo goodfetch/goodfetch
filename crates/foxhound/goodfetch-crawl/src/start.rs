@@ -942,6 +942,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             &pages,
         ))
         .with_handler(read_handler(&crawls, &starting, sinks, &redeclared, &pages))
+        .with_handler(crate::map::handler(&starting))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))

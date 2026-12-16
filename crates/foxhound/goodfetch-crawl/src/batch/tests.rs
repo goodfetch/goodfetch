@@ -103,11 +103,9 @@ fn empty_policy() -> Policy {
 
 fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: &OutcomeKind) {
     let pos: i64 = conn
-        .query_row(
-            "SELECT coalesce(max(position), 0) + 1 FROM outcomes",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT coalesce(max(position), 0) + 1 FROM outcomes")
+        .unwrap()
+        .query_row([], |r| r.get(0))
         .unwrap();
     let ending = match kind {
         OutcomeKind::Failed => Ending::Failed {
@@ -137,16 +135,17 @@ fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: &OutcomeK
         ended_at: SystemTime::UNIX_EPOCH,
         ending,
     };
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO outcomes (position, work_item, kind, label, attempts, outcome)
          VALUES (?1, ?2, ?3, 'page', 1, ?4)",
-        (
-            pos,
-            work_item,
-            kind.as_str(),
-            serde_json::to_string(&outcome).unwrap(),
-        ),
     )
+    .unwrap()
+    .execute((
+        pos,
+        work_item,
+        kind.as_str(),
+        serde_json::to_string(&outcome).unwrap(),
+    ))
     .unwrap();
 }
 
@@ -351,7 +350,9 @@ fn unavailable_original_exposes_refusal_alone_and_auth_blocks_foreign_caller() {
         PositionCorrelation::Admitted { crawl_request_id } => crawl_request_id.as_str().to_owned(),
         other => panic!("expected Admitted, got {other:?}"),
     };
-    conn.execute("DELETE FROM work_items WHERE id = ?1", [&orig_id])
+    conn.prepare_cached("DELETE FROM work_items WHERE id = ?1")
+        .unwrap()
+        .execute([&orig_id])
         .unwrap();
 
     // Submitting a duplicate whose original work item is unavailable must expose Refused alone.
@@ -430,11 +431,10 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
     record_work_item_outcome(&conn, &ids[0]).unwrap();
 
     // 1 record for ids[1]
-    conn.execute(
-        "INSERT INTO records (dataset, number, work_item) VALUES ('pages', 1, ?1)",
-        [&ids[1]],
-    )
-    .unwrap();
+    conn.prepare_cached("INSERT INTO records (dataset, number, work_item) VALUES ('pages', 1, ?1)")
+        .unwrap()
+        .execute([&ids[1]])
+        .unwrap();
     insert_outcome(
         &conn,
         &ids[1],
@@ -444,10 +444,11 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
     record_work_item_outcome(&conn, &ids[1]).unwrap();
 
     // N records across multiple datasets for ids[2]
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO records (dataset, number, work_item) VALUES ('items', 2, ?1), ('items', 1, ?1), ('alpha', 3, ?1)",
-        [&ids[2]],
     )
+    .unwrap()
+    .execute([&ids[2]])
     .unwrap();
     insert_outcome(
         &conn,
@@ -685,7 +686,9 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
     let cursor7 = encode_cursor(&run_id, rows[6].delivery_seq, &rows[6].chain_digest);
 
     // Clean writer-epoch migration (epoch 1 -> 2) with identical history preserves cursor!
-    conn.execute("UPDATE run SET epoch = 2 WHERE id = 1", [])
+    conn.prepare_cached("UPDATE run SET epoch = 2 WHERE id = 1")
+        .unwrap()
+        .execute([])
         .unwrap();
     assert_eq!(verify_cursor(&conn, &run_id, &cursor7).unwrap(), Ok(7));
 
@@ -699,7 +702,9 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
     );
 
     // Simulate Checkpoint rollback replacing delivery #7 with a different event at same seq #7.
-    conn.execute("DELETE FROM batch_deliveries WHERE delivery_seq = 7", [])
+    conn.prepare_cached("DELETE FROM batch_deliveries WHERE delivery_seq = 7")
+        .unwrap()
+        .execute([])
         .unwrap();
     let replacement_inputs = vec![input_url("://replaced-7")];
     admit_inputs(
@@ -781,12 +786,13 @@ fn record_missing_outcomes_skips_already_delivered_correlated_positions() {
     // Emit initial deliveries for both correlated positions, then simulate
     // partial recovery where position 1's delivery was missing.
     record_work_item_outcome(&conn, &wid).unwrap();
-    conn.execute(
-        "UPDATE batch_positions SET latest_delivery_seq = NULL WHERE position = 1",
-        [],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM batch_deliveries WHERE position = 1", [])
+    conn.prepare_cached("UPDATE batch_positions SET latest_delivery_seq = NULL WHERE position = 1")
+        .unwrap()
+        .execute([])
+        .unwrap();
+    conn.prepare_cached("DELETE FROM batch_deliveries WHERE position = 1")
+        .unwrap()
+        .execute([])
         .unwrap();
 
     // Partial recovery must emit ONLY for lagging position 1 (no spurious

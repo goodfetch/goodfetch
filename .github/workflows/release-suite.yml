@@ -141,9 +141,6 @@ jobs:
     timeout-minutes: ${{ matrix.cell == 'linux-x64-gnu' && 300 || 210 }}
     permissions:
       contents: read
-      # `xtask perf` reads the "Performance change" section of the pull
-      # request that merged the commit (ADR 0071).
-      pull-requests: read
       # ci/release/reuse.sh lists the pull-request workflow's runs on the
       # tested tree and downloads their gate records (#3384).
       actions: read
@@ -216,18 +213,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
         run: ci/release/cell.sh size
-      # The counted performance gates on the gnu cells (ADR 0071).
-      - name: Install Valgrind and gungraun's runner
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/host/perf-tools.sh
-      - name: Build the base's and the commit's benchmarks
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/release/perf.sh build
-      - name: Read the merging pull request's Performance change section
-        if: endsWith(matrix.cell, '-gnu')
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: ci/release/perf.sh pull-request
       # TLC on every TLA+ model (ADR 0060), on one cell: its outcome does
       # not depend on the target. The runner's own Java runs it.
       - name: Fetch the pinned TLA+ tools
@@ -333,9 +318,6 @@ jobs:
       - name: "Test: LazyFS power cuts"
         if: matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh ci/release/cell.sh lazyfs
-      - name: Measure the base, then the commit, against the Performance budget
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/egress/under-deny.sh ci/release/perf.sh run
       - name: Check that the deny refused nothing else
         if: always()
         run: ci/egress/egress.sh check
@@ -364,6 +346,99 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
           path: target/release-suite/size-report-*.json
           retention-days: 90
+
+  # The counted performance gates for linux-x64-gnu (ADR 0071), sharded by
+  # crate across 3 parallel jobs so each shard stays well inside hosted runner
+  # memory and wall-clock caps while `resolve_base_targets` never splits one
+  # crate across shards. Named under `linux-x64-gnu ` so `xtask release-suite
+  # verdict` counts every shard in that cell.
+  linux-x64-perf:
+    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      # `xtask perf` reads the "Performance change" section of the pull
+      # request that merged the commit (ADR 0071).
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [linux-x64-gnu]
+        shard: [1, 2, 3]
+        shards: [3]
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: x86_64-unknown-linux-gnu
+      PERF_SHARD: ${{ matrix.shard }}
+      PERF_SHARDS: ${{ matrix.shards }}
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          # `xtask perf`'s base is the commit's first parent, and its
+          # reference build the older commit or release tag
+          # ci/perf-reference.toml pins: the whole history, with its tags.
+          fetch-depth: 0
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
+      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
+      - name: Cache perf reference measurements
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Build the base's and the commit's benchmarks
+        run: ci/release/perf.sh build
+      - name: Read the merging pull request's Performance change section
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/release/perf.sh pull-request
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: Measure the base, then the commit, against the Performance budget
+        run: ci/egress/under-deny.sh ci/release/perf.sh run
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          path: target/junit/
+          if-no-files-found: ignore
 
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
@@ -463,9 +538,6 @@ jobs:
     timeout-minutes: ${{ matrix.cell == 'linux-arm64-gnu' && 210 || 120 }}
     permissions:
       contents: read
-      # `xtask perf` reads the "Performance change" section of the pull
-      # request that merged the commit (ADR 0071).
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -517,18 +589,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
         run: ci/release/cell.sh size
-      # The counted performance gates on the gnu cells (ADR 0071).
-      - name: Install Valgrind and gungraun's runner
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/host/perf-tools.sh
-      - name: Build the base's and the commit's benchmarks
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/release/perf.sh build
-      - name: Read the merging pull request's Performance change section
-        if: endsWith(matrix.cell, '-gnu')
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: ci/release/perf.sh pull-request
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Issue #2556: install the distribution's Chromium on linux-arm64-gnu
@@ -561,9 +621,6 @@ jobs:
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
         run: ci/egress/under-deny.sh ci/release/cell.sh rss
-      - name: Measure the base, then the commit, against the Performance budget
-        if: endsWith(matrix.cell, '-gnu')
-        run: ci/egress/under-deny.sh ci/release/perf.sh run
       - name: Check that the deny refused nothing else
         if: always()
         run: ci/egress/egress.sh check
@@ -592,6 +649,96 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
           path: target/release-suite/size-report-*.json
           retention-days: 90
+
+  # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded by
+  # crate across 3 parallel jobs beside the linux-arm64 cell.
+  linux-arm64-perf:
+    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-gnu')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      # `xtask perf` reads the "Performance change" section of the pull
+      # request that merged the commit (ADR 0071).
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [linux-arm64-gnu]
+        shard: [1, 2, 3]
+        shards: [3]
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: aarch64-unknown-linux-gnu
+      PERF_SHARD: ${{ matrix.shard }}
+      PERF_SHARDS: ${{ matrix.shards }}
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          # `xtask perf`'s base is the commit's first parent, and its
+          # reference build the older commit or release tag
+          # ci/perf-reference.toml pins: the whole history, with its tags.
+          fetch-depth: 0
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: aarch64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
+      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
+      - name: Cache perf reference measurements
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Build the base's and the commit's benchmarks
+        run: ci/release/perf.sh build
+      - name: Read the merging pull request's Performance change section
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/release/perf.sh pull-request
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: Measure the base, then the commit, against the Performance budget
+        run: ci/egress/under-deny.sh ci/release/perf.sh run
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          path: target/junit/
+          if-no-files-found: ignore
 
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests
@@ -1237,9 +1384,11 @@ jobs:
       [
         plan,
         linux-x64,
+        linux-x64-perf,
         skew,
         deploy-smoke,
         linux-arm64,
+        linux-arm64-perf,
         windows-x64,
         macos-arm64,
         macos-x64,
@@ -1287,9 +1436,11 @@ jobs:
       [
         plan,
         linux-x64,
+        linux-x64-perf,
         skew,
         deploy-smoke,
         linux-arm64,
+        linux-arm64-perf,
         windows-x64,
         macos-arm64,
         macos-x64,

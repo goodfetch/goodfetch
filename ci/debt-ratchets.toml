@@ -1,0 +1,62 @@
+# Per-crate strictly non-growing structural debt ratchets (`OD-21` / `P2-H`).
+#
+# Enforced by `xtask debt-ratchets` in `just lint`:
+# - Actual > baseline (or an unlisted crate with actual > 0) fails.
+# - Actual < baseline fails (stale ceiling: lower the count or remove the entry
+#   when debt drops to 0).
+# - Keys within each table must be strictly sorted, unique, and > 0.
+# - Scope: production `src/` under `crates/` and `proving-ground/` (excluding
+#   test-only crates, `tests/`, `benches/`, `examples/`, `generated/`, and
+#   `#[cfg(test)] mod ...` blocks/files).
+
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-collie = 10
+goodfetch-collie-client = 2
+goodfetch-confinement = 5
+goodfetch-counted-work = 1
+goodfetch-crawl = 1
+goodfetch-engine = 38
+goodfetch-fetch-tier = 3
+goodfetch-filter-broker = 1
+goodfetch-frontier = 1
+goodfetch-page = 12
+goodfetch-proving-ground = 14
+goodfetch-saved-file = 1
+goodfetch-sql-tab = 1
+goodfetch-sync = 2
+
+[size_header_files]
+goodfetch-cdp = 1
+goodfetch-collie = 5
+goodfetch-collie-client = 2
+goodfetch-confinement = 1
+goodfetch-crawl = 9
+goodfetch-dataset = 1
+goodfetch-engine = 35
+goodfetch-extractor = 2
+goodfetch-fetch-tier = 9
+goodfetch-filter-broker = 1
+goodfetch-foxhound = 4
+goodfetch-frontier = 6
+goodfetch-page = 29
+goodfetch-partitioned-crawl = 9
+goodfetch-plugin-sink-mongodb = 1
+goodfetch-protocol = 11
+goodfetch-proving-ground = 2
+goodfetch-session-pool = 1
+goodfetch-sink = 6
+
+[non_module_cfg_test_items]
+goodfetch-cdp = 2
+goodfetch-collie = 1
+goodfetch-collie-client = 4
+goodfetch-counted-work = 4
+goodfetch-crawl = 6
+goodfetch-engine = 17
+goodfetch-extractor = 1
+goodfetch-fetch-tier = 7
+goodfetch-frontier = 1
+goodfetch-page = 20
+goodfetch-proving-ground = 1

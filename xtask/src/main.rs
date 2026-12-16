@@ -271,6 +271,11 @@ enum Command {
     /// Fails on raw `Command::new` Cargo spawns in test suites or `xtask/src/`
     /// outside the sanctioned `child_cargo` launcher modules (spec #4301 / #4305).
     ChildCargo,
+    /// Enforces strictly non-growing per-crate debt ratchets from
+    /// `ci/debt-ratchets.toml` for module-level `clippy::disallowed_*`
+    /// expectations, `Size:` header files, and non-module `#[cfg(test)]` items
+    /// in production `src/` (`OD-21`).
+    DebtRatchets,
     /// Fails on a dependency against the workspace's enforced directions.
     DependencyDirection,
     /// Fast 5x isolated replay of a single failing test under locked zero-retry
@@ -936,6 +941,9 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
             head,
             records,
         } => Ok(dco::check(root, &base, &head, records.as_deref())?.report()),
+        Command::DebtRatchets => Ok(check::report(&expect_invariant::debt_ratchets::check(
+            root,
+        )?)),
         Command::DependencyDirection => {
             Ok(check::report(&dependency_direction::check(cargo, root)?))
         }

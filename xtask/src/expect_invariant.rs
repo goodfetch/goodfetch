@@ -1,11 +1,14 @@
-//! The `expect("invariant: …")`, SQLite/run-state `Result` drop, and
-//! positional tuple-packing checks (`STYLE.md`, `AGENTS.md`, `CD-04`,
-//! `OD-03`): every production `.expect("…")` call names an invariant with the
-//! `"invariant: "` prefix (anything input can trigger returns an error
-//! instead), production `rusqlite` / `RunState` persistence writes never
-//! silently discard their `Result` ([`sqlite_result_drops::check`]), and
-//! production functions/methods do not pack positional parameters into tuples
-//! ([`tuple_packing::check`]).
+//! The `expect("invariant: …")`, SQLite/run-state `Result` drop, positional
+//! tuple-packing, blanket `disallowed_methods`, and per-crate debt-ratchet
+//! checks (`STYLE.md`, `AGENTS.md`, `CD-04`, `OD-03`, `OD-21`): every
+//! production `.expect("…")` call names an invariant with the `"invariant: "`
+//! prefix (anything input can trigger returns an error instead), production
+//! `rusqlite` / `RunState` persistence writes never silently discard their
+//! `Result` ([`sqlite_result_drops::check`]), production functions/methods do
+//! not pack positional parameters into tuples ([`tuple_packing::check`]),
+//! blanket `clippy::disallowed_methods` waivers cannot grow
+//! ([`disallowed_methods::check`]), and per-crate structural debt counts
+//! cannot grow or go stale ([`debt_ratchets::check`]).
 //!
 //! Scans non-test production Rust source files under `crates/` (`src/**/*.rs`,
 //! skipping test/bench/example/fuzz/generated/test-only crates, `#[cfg(test)]`
@@ -17,6 +20,7 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+pub(crate) mod debt_ratchets;
 pub(crate) mod disallowed_methods;
 pub(crate) mod sqlite_result_drops;
 pub(crate) mod tuple_packing;

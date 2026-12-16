@@ -32,6 +32,7 @@ mod model;
 mod needs_you;
 mod panics;
 mod progress;
+mod quality_compare;
 mod report;
 mod resume;
 mod safe_point;

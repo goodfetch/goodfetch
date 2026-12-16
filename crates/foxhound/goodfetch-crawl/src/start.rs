@@ -978,7 +978,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
-        .with_handler(crate::report::handler());
+        .with_handler(crate::report::handler())
+        .with_handler(crate::quality_compare::handler());
     attach_tables_and_driver(contribution, runtime)
 }
 

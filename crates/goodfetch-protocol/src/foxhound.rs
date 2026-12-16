@@ -105,6 +105,7 @@ pub mod notifications;
 pub mod outcomes;
 pub mod progress;
 pub mod provenance;
+pub mod quality_compare;
 pub mod read;
 pub mod record;
 pub mod rejections;

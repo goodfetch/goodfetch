@@ -43,6 +43,7 @@ pub mod partition;
 mod policy;
 mod progress;
 mod push;
+mod quality_compare;
 mod redeclare;
 mod report;
 mod retry;

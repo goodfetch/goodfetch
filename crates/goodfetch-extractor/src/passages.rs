@@ -8,10 +8,9 @@
 //! hashing, segmentation, link numbering, or tokenizer work.
 
 pub mod links;
+mod markers;
 pub mod selection;
 
-use dom_query::{NodeData, NodeRef};
-use goodfetch_counted_work::ParsedHtml;
 use goodfetch_protocol::page::{
     ExtractionIdentity, MainContentSource, MarkdownContent, Passage, PassageInvalidDetails,
     PassageKind, PassageRef, PassageRejectionReason, PassageSelection, Passages, RangeUnit,
@@ -19,8 +18,10 @@ use goodfetch_protocol::page::{
 };
 use sha2::{Digest as _, Sha256};
 
+pub(crate) use self::markers::{
+    RawPageMarker, align_page_markers, collect_and_redact_page_markers, redact_unavailable_nodes,
+};
 use crate::extractor::ExtractorIdentity;
-use crate::markdown::markdown;
 
 /// Version of Goodfetch's passage segmentation and Markdown citation rules.
 /// Changing this constant invalidates citations independently of source changes.
@@ -172,229 +173,6 @@ pub fn canonical_from_pages(pages: &[DocumentPage<'_>]) -> CanonicalExtraction {
         page_spans,
         unavailable_ranges,
     }
-}
-
-/// Raw page marker collected from a parsed DOM tree before the main-content
-/// step consumes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RawPageMarker {
-    Available { page: u32, markdown: String },
-    Unavailable { page: Option<u32>, reason: String },
-}
-
-/// Collects page-annotated sections (`data-goodfetch-page` / `data-page`) and
-/// unavailable markers (`data-goodfetch-unavailable` / `data-page-unavailable`)
-/// directly from an already-parsed DOM tree without compiling CSS selectors or
-/// re-parsing HTML, removing every unavailable element (including nested
-/// unavailable descendants inside available sections) before Markdown
-/// conversion or readability runs. Returns `(markers, removed_any)`.
-pub(crate) fn collect_and_redact_page_markers(tree: &ParsedHtml) -> (Vec<RawPageMarker>, bool) {
-    let Some(body) = tree.body() else {
-        return (Vec::new(), false);
-    };
-    let mut markers = Vec::new();
-    let mut removed_any = false;
-    let mut stack: Vec<NodeRef<'_>> = body.children_it(true).collect();
-
-    while let Some(node) = stack.pop() {
-        if !node.is_element() {
-            continue;
-        }
-        match page_marker_attrs(node) {
-            Some((page, Some(reason))) => {
-                node.remove_from_parent();
-                removed_any = true;
-                markers.push(RawPageMarker::Unavailable { page, reason });
-            }
-            Some((Some(page), None)) => {
-                let nested = redact_unavailable_descendants(node, &mut removed_any);
-                let rendered = markdown(std::iter::once(node));
-                markers.push(RawPageMarker::Available {
-                    page,
-                    markdown: rendered,
-                });
-                markers.extend(nested);
-            }
-            Some((None, None)) | None => {
-                stack.extend(node.children_it(true));
-            }
-        }
-    }
-
-    (markers, removed_any)
-}
-
-fn redact_unavailable_descendants(root: NodeRef<'_>, removed_any: &mut bool) -> Vec<RawPageMarker> {
-    let mut nested = Vec::new();
-    let mut stack: Vec<NodeRef<'_>> = root.children_it(true).collect();
-    while let Some(child) = stack.pop() {
-        if !child.is_element() {
-            continue;
-        }
-        if let Some((page, Some(reason))) = page_marker_attrs(child) {
-            child.remove_from_parent();
-            *removed_any = true;
-            nested.push(RawPageMarker::Unavailable { page, reason });
-            continue;
-        }
-        stack.extend(child.children_it(true));
-    }
-    nested
-}
-
-/// Removes elements annotated with `data-goodfetch-unavailable` or
-/// `data-page-unavailable` from `tree` without rendering any page markdown.
-/// Returns `true` when at least one element was removed.
-pub(crate) fn redact_unavailable_nodes(tree: &ParsedHtml) -> bool {
-    let Some(body) = tree.body() else {
-        return false;
-    };
-    let mut removed_any = false;
-    let mut stack: Vec<NodeRef<'_>> = body.children_it(true).collect();
-    while let Some(node) = stack.pop() {
-        if !node.is_element() {
-            continue;
-        }
-        if let Some((_, Some(_))) = page_marker_attrs(node) {
-            node.remove_from_parent();
-            removed_any = true;
-            continue;
-        }
-        stack.extend(node.children_it(true));
-    }
-    removed_any
-}
-
-/// Aligns collected DOM [`RawPageMarker`]s onto `canonical_markdown` in
-/// ascending document order so both `full` and `main`/`fit` extractions retain
-/// exact per-page byte spans and zero-width unavailable-page boundaries.
-pub(crate) fn align_page_markers(
-    canonical_markdown: String,
-    markers: &[RawPageMarker],
-) -> CanonicalExtraction {
-    if markers.is_empty() {
-        return CanonicalExtraction {
-            markdown: canonical_markdown,
-            page_spans: Vec::new(),
-            unavailable_ranges: Vec::new(),
-        };
-    }
-
-    let mut page_spans = Vec::new();
-    let mut unavailable_ranges = Vec::new();
-    let mut cursor = 0usize;
-
-    for marker in markers {
-        match marker {
-            RawPageMarker::Unavailable { page, reason } => {
-                let pos = cursor as u64;
-                unavailable_ranges.push(UnavailableRange {
-                    start: pos,
-                    end: pos,
-                    unit: RangeUnit::Utf8Bytes,
-                    page: *page,
-                    reason: reason.clone(),
-                });
-            }
-            RawPageMarker::Available { page, markdown } => {
-                if let Some((start, end)) =
-                    align_markdown_span(&canonical_markdown, cursor, markdown)
-                {
-                    page_spans.push(PageByteSpan {
-                        page: *page,
-                        start,
-                        end,
-                    });
-                    cursor = end;
-                }
-            }
-        }
-    }
-
-    CanonicalExtraction {
-        markdown: canonical_markdown,
-        page_spans,
-        unavailable_ranges,
-    }
-}
-
-fn find_line_bounded(haystack: &str, from: usize, needle: &str) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let mut search_from = from;
-    while search_from <= haystack.len() {
-        let rel = haystack[search_from..].find(needle)?;
-        let start = search_from + rel;
-        let end = start + needle.len();
-        let starts_at_line = start == 0 || bytes[start - 1] == b'\n';
-        let ends_at_line = end == bytes.len() || matches!(bytes[end], b'\n' | b'\r');
-        if starts_at_line && ends_at_line {
-            return Some(start);
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        search_from = start + step;
-    }
-    None
-}
-
-fn align_markdown_span(
-    canonical_markdown: &str,
-    cursor: usize,
-    section_markdown: &str,
-) -> Option<(usize, usize)> {
-    let trimmed = section_markdown.trim_matches(['\r', '\n']);
-    if trimmed.is_empty() || cursor >= canonical_markdown.len() {
-        return None;
-    }
-    if let Some(start) = find_line_bounded(canonical_markdown, cursor, trimmed) {
-        return Some((start, start + trimmed.len()));
-    }
-    // Fallback line-by-line alignment when an extractor altered spacing
-    // or dropped boilerplate inside a page section.
-    let mut page_start: Option<usize> = None;
-    let mut page_end = cursor;
-    let mut scan = cursor;
-    for line in trimmed
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-    {
-        if let Some(start) = find_line_bounded(canonical_markdown, scan, line) {
-            let end = start + line.len();
-            page_start.get_or_insert(start);
-            page_end = end;
-            scan = end;
-        }
-    }
-    page_start.map(|start| (start, page_end))
-}
-
-fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>)> {
-    node.query(|n| {
-        let NodeData::Element(el) = &n.data else {
-            return None;
-        };
-        let mut page: Option<u32> = None;
-        let mut unavailable: Option<String> = None;
-        for attr in &el.attrs {
-            match attr.name.local.as_ref() {
-                "data-goodfetch-page" | "data-page" => {
-                    page = attr.value.trim().parse::<u32>().ok().filter(|&p| p >= 1);
-                }
-                "data-goodfetch-unavailable" | "data-page-unavailable" => {
-                    let text = attr.value.trim();
-                    let reason = if text.is_empty() || text.eq_ignore_ascii_case("true") {
-                        "content unavailable".to_owned()
-                    } else {
-                        text.to_owned()
-                    };
-                    unavailable = Some(reason);
-                }
-                _ => {}
-            }
-        }
-        (page.is_some() || unavailable.is_some()).then_some((page, unavailable))
-    })
-    .flatten()
 }
 
 /// One segmented Markdown block with exact UTF-8 byte offsets and heading ancestry.
@@ -629,6 +407,21 @@ fn overlaps_non_empty_unavailable(start: usize, end: usize, ranges: &[Unavailabl
     })
 }
 
+/// Whether appending the next line ending at `cur_end` to a block currently
+/// ending at `block_end` would cross a zero-width unavailable boundary or
+/// overlap a non-empty unavailable range.
+fn breaks_for_unavailable(block_end: usize, cur_end: usize, ranges: &[UnavailableRange]) -> bool {
+    ranges.iter().any(|unavail| {
+        let u_start = usize::try_from(unavail.start).unwrap_or(usize::MAX);
+        let u_end = usize::try_from(unavail.end).unwrap_or(usize::MAX);
+        if u_start == u_end {
+            u_start >= block_end && u_start < cur_end
+        } else {
+            block_end < u_end && cur_end > u_start
+        }
+    })
+}
+
 /// Computes the active heading hierarchy at `offset` in canonical `markdown`,
 /// ignoring lines covered by non-empty unavailable ranges.
 fn heading_path_at(
@@ -767,7 +560,14 @@ pub(crate) fn segment_markdown(
 
         // GFM table: header row + separator row + contiguous pipe rows.
         if is_table_header_at(markdown, pos, line_end) {
-            let (block_end, next_pos) = consume_table(markdown, pos, line_end, line.len());
+            let (block_end, next_pos) = consume_lines_while(
+                markdown,
+                pos,
+                line_end,
+                line.len(),
+                unavailable_ranges,
+                |cur_line, _, _| cur_line.trim_start().starts_with('|'),
+            );
             blocks.push(SegmentedBlock {
                 kind: PassageKind::Table,
                 start: pos,
@@ -788,7 +588,18 @@ pub(crate) fn segment_markdown(
         } else {
             PassageKind::Paragraph
         };
-        let (block_end, next_pos) = consume_text_block(markdown, pos, line_end, line.len());
+        let (block_end, next_pos) = consume_lines_while(
+            markdown,
+            pos,
+            line_end,
+            line.len(),
+            unavailable_ranges,
+            |cur_line, cursor, next_end| {
+                parse_atx_heading(cur_line).is_none()
+                    && opening_fence(cur_line).is_none()
+                    && !is_table_header_at(markdown, cursor, next_end)
+            },
+        );
         blocks.push(SegmentedBlock {
             kind,
             start: pos,
@@ -830,27 +641,13 @@ fn consume_code_block(
     (block_end, cursor)
 }
 
-fn consume_table(markdown: &str, pos: usize, line_end: usize, first_len: usize) -> (usize, usize) {
-    let len = markdown.len();
-    let mut cursor = line_end;
-    let mut block_end = pos + first_len;
-    while cursor < len {
-        let next_end = next_line_end(markdown, cursor);
-        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
-        if cur_line.trim().is_empty() || !cur_line.trim_start().starts_with('|') {
-            break;
-        }
-        block_end = cursor + cur_line.len();
-        cursor = next_end;
-    }
-    (block_end, cursor)
-}
-
-fn consume_text_block(
+fn consume_lines_while(
     markdown: &str,
     pos: usize,
     line_end: usize,
     first_len: usize,
+    unavailable_ranges: &[UnavailableRange],
+    mut should_continue: impl FnMut(&str, usize, usize) -> bool,
 ) -> (usize, usize) {
     let len = markdown.len();
     let mut cursor = line_end;
@@ -858,14 +655,14 @@ fn consume_text_block(
     while cursor < len {
         let next_end = next_line_end(markdown, cursor);
         let cur_line = strip_line_ending(&markdown[cursor..next_end]);
+        let cur_end = cursor + cur_line.len();
         if cur_line.trim().is_empty()
-            || parse_atx_heading(cur_line).is_some()
-            || opening_fence(cur_line).is_some()
-            || is_table_header_at(markdown, cursor, next_end)
+            || breaks_for_unavailable(block_end, cur_end, unavailable_ranges)
+            || !should_continue(cur_line, cursor, next_end)
         {
             break;
         }
-        block_end = cursor + cur_line.len();
+        block_end = cur_end;
         cursor = next_end;
     }
     (block_end, cursor)

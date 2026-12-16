@@ -189,9 +189,9 @@ pub fn number_markdown_links(markdown: &str) -> String {
 
 /// Scans `markdown` (outside fenced code blocks, backslash escapes, and inline
 /// code spans) for any `CommonMark` numeric bracket label `[ <sp|tab>* digits
-/// <sp|tab>* ]` not immediately followed by `(` — covering `[1]`, `[2][]`,
-/// `[ 1 ]:`, `> [1]:`, `[x][ 1 ]`, and `![1]` while leaving inline links
-/// `[1](url)` unreserved.
+/// <sp|tab>* ]` that does not form a valid inline link `[digits](dest)` —
+/// covering `[1]`, `[2][]`, `[ 1 ]:`, `> [1]:`, `[x][ 1 ]`, `![1]`, and
+/// unclosed `[1](...` while leaving valid inline links `[1](url)` unreserved.
 fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
     let mut reserved = BTreeSet::new();
     let mut active_fence: Option<(char, usize)> = None;
@@ -239,7 +239,7 @@ fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
             if lb[i] == b'['
                 && let Some((num, close)) = parse_numeric_bracket(line_no_nl, i)
             {
-                if lb.get(close + 1) != Some(&b'(') {
+                if lb.get(close + 1) != Some(&b'(') || parse_inline_link(line_no_nl, i).is_none() {
                     reserved.insert(num);
                 }
                 i = close + 1;

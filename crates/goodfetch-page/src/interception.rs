@@ -2208,10 +2208,14 @@ impl Interception {
                         (policy, blocking, lookups),
                         run.clone(),
                     );
+                    let cleanup = Arc::clone(&context);
                     run.identity().spawn(async move {
-                        tokio::select! {
-                            () = gone.cancelled() => {}
-                            () = context.dispatch(events) => {}
+                        let cancelled = tokio::select! {
+                            () = gone.cancelled() => true,
+                            () = context.dispatch(events) => false,
+                        };
+                        if cancelled {
+                            cleanup.clear_on_close();
                         }
                     });
                     true

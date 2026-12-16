@@ -792,7 +792,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             body_base64: data_encoding::BASE64.encode(&SHIFT_JIS),
         };
         tokio::join!(
-            h.context.send_on_fetched(&held_body, &taken_body),
+            h.context.send_on_fetched(&held_body, &taken_body, None),
             ack_command(&mut h.played, "Fetch.fulfillRequest"),
         );
 
@@ -806,7 +806,8 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
         };
         let taken_nothing = Taken::Nothing(Some(StagedBody::Whole(Bytes::from_static(&SHIFT_JIS))));
         tokio::join!(
-            h.context.send_on_fetched(&held_nothing, &taken_nothing),
+            h.context
+                .send_on_fetched(&held_nothing, &taken_nothing, None),
             ack_command(&mut h.played, "Fetch.continueResponse"),
         );
 
@@ -4405,53 +4406,15 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     ),
                 )
                 .await;
-                let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
-                let ((reply, _), (), ()) = tokio::join!(
-                    fx.sw_context
-                        .act_fetch(&mut held, &mut stage, Overrides::default()),
-                    async {
-                        // Answer `Fetch.continueRequest` from `act_fetch`, then signal response delivery,
-                        // then answer `Fetch.getResponseBody`.
-                        let cont = fx.sw_played.command().await;
-                        assert_eq!(cont["method"], "Fetch.continueRequest", "{cont}");
-                        assert!(fx.sw_played.send(&[answer(&cont, json!({}))]).await);
-                        let _ = sent_tx.send(());
-                        let stream_cmd = fx.sw_played.command().await;
-                        assert_eq!(
-                            stream_cmd["method"], "Fetch.takeResponseBodyAsStream",
-                            "{stream_cmd}"
-                        );
-                        assert!(
-                            fx.sw_played
-                                .send(&[answer(&stream_cmd, json!({ "stream": "stream-rf1" }))])
-                                .await
-                        );
-                        let read_cmd = fx.sw_played.command().await;
-                        assert_eq!(read_cmd["method"], "IO.read", "{read_cmd}");
-                        assert!(
-                            fx.sw_played
-                                .send(&[answer(
-                                    &read_cmd,
-                                    json!({ "data": "", "eof": true, "base64Encoded": false }),
-                                )])
-                                .await
-                        );
-                        let close_cmd = fx.sw_played.command().await;
-                        assert_eq!(close_cmd["method"], "IO.close", "{close_cmd}");
-                        assert!(fx.sw_played.send(&[answer(&close_cmd, json!({}))]).await);
-                    },
-                    async {
-                        let _ = sent_rx.await;
-                        let waiting = lock(&fx.sw_context.responses)
-                            .remove(rf1_resp.id())
-                            .expect("act_fetch must register response waiter");
-                        let _ = waiting.response.send(rf1_resp);
-                    },
-                );
-                assert!(
-                    reply.is_ok(),
-                    "act_fetch on carried 302 must succeed: {reply:?}"
-                );
+                drive_sw_act_fetch(
+                    &fx.sw_context,
+                    &mut fx.sw_played,
+                    &mut held,
+                    &mut stage,
+                    rf1_resp,
+                    "stream-rf1",
+                )
+                .await;
                 assert!(
                     lock(&fx.sw_context.carried_redirects).contains_key("net-rf1"),
                     "act_fetch on carried 302 must arm carried_redirects for Hop 2"
@@ -4553,5 +4516,529 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
             drop(live);
             engine.await;
         });
+    });
+}
+
+async fn drive_sw_act_fetch(
+    sw_context: &PageContext,
+    sw_played: &mut Played,
+    held: &mut Held,
+    stage: &mut Stage,
+    resp: PausedRequest,
+    stream_name: &str,
+) {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let ((reply, routed), (), ()) = tokio::join!(
+        sw_context.act_fetch(held, stage, Overrides::default()),
+        async {
+            let cont = sw_played.command().await;
+            assert_eq!(cont["method"], "Fetch.continueRequest", "{cont}");
+            assert!(sw_played.send(&[answer(&cont, json!({}))]).await);
+            let _ = sent_tx.send(());
+            let stream_cmd = sw_played.command().await;
+            assert_eq!(
+                stream_cmd["method"], "Fetch.takeResponseBodyAsStream",
+                "{stream_cmd}"
+            );
+            assert!(
+                sw_played
+                    .send(&[answer(&stream_cmd, json!({ "stream": stream_name }))])
+                    .await
+            );
+            let read_cmd = sw_played.command().await;
+            assert_eq!(read_cmd["method"], "IO.read", "{read_cmd}");
+            assert!(
+                sw_played
+                    .send(&[answer(
+                        &read_cmd,
+                        json!({ "data": "", "eof": true, "base64Encoded": false }),
+                    )])
+                    .await
+            );
+            let close_cmd = sw_played.command().await;
+            assert_eq!(close_cmd["method"], "IO.close", "{close_cmd}");
+            assert!(sw_played.send(&[answer(&close_cmd, json!({}))]).await);
+        },
+        async {
+            let _ = sent_rx.await;
+            let waiting = lock(&sw_context.responses)
+                .remove(resp.id())
+                .expect("act_fetch must register response waiter");
+            let _ = waiting.response.send(resp);
+        },
+    );
+    assert!(reply.is_ok(), "act_fetch must succeed: {reply:?}");
+    assert!(
+        routed.is_none(),
+        "act_fetch leaves route open for follow-up"
+    );
+}
+
+/// Regression tests for Service Worker carried navigations routed through
+/// `route.continue({ url })`, direct `route.fulfill(3xx)`, post-`route.fetch(200)`
+/// `route.fulfill(3xx)`, and post-`route.fetch(200)` `route.abort()` (#4904 R3).
+#[test]
+fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::route::AbortReason;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_test_support::{CrashVfs, IoFault};
+
+    use crate::interception::answers::Fulfillment;
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let store_owner_open = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let open_politeness = test_run_politeness(
+            &env,
+            &live,
+            env.home().to_path_buf(),
+            &store_owner_open,
+            None,
+            None,
+        );
+        let open_powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness: open_politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let open_settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        }));
+        let open_proxy = Arc::new(
+            SessionProxy::open(
+                &open_settings,
+                &open_powers,
+                &Opening {
+                    session: &SessionId("s-sw-r3-open".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with OpenFailed"),
+        );
+
+        let (mut fx_open, mut page_conn_open, mut sw_conn_open) =
+            build_sw_carried_fixture(&live, &open_proxy, "page-sw-r3-open", "s-sw-r3-open");
+        let case_open = async {
+            let _waiting = fx_open.page_driver.navigation_waiting();
+            let route_id = RouteId("route-sw-r3".to_owned());
+
+            // 1. B1: `route.continue({ url })` rewriting direct -> proxied still matches
+            //    pending navigation via `held.paused.url()` and withholds under OpenFailed.
+            fx_open
+                .page_state
+                .navigation
+                .started("http://direct.test/rewrite-start");
+            let rw_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-rw1",
+                    "net-rw1",
+                    "http://direct.test/rewrite-start",
+                    None,
+                ),
+            )
+            .await;
+            let mut rw_held = Held {
+                paused: rw_req,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+            };
+            let mut rw_stage = Stage::Unanswered;
+            let ((rw_reply, _), ()) = tokio::join!(
+                fx_open.sw_context.act(
+                    &mut rw_held,
+                    &route_id,
+                    &mut rw_stage,
+                    Answer::Continue(Overrides {
+                        url: Some("http://proxied.test/rewritten".to_owned()),
+                        ..Overrides::default()
+                    }),
+                ),
+                expect_fail_request(&mut fx_open.sw_played, "Failed"),
+            );
+            assert!(
+                rw_reply.is_ok(),
+                "route.continue reply must succeed: {rw_reply:?}"
+            );
+            let rw_err = lock(&fx_open.page_state.failure)
+                .take()
+                .expect("rewritten SW hop must leave run_state_unavailable on page");
+            assert_eq!(rw_err.code(), RUN_STATE_UNAVAILABLE.name);
+
+            // 2. B2a: Direct `route.fulfill(302)` arms redirect tracking so Hop 2
+            //    (both redirected_request_id and `redirect: "manual"`) withholds under OpenFailed.
+            fx_open
+                .page_state
+                .navigation
+                .started("http://direct.test/fulfill-start");
+            let f1_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-f1",
+                    "net-f1",
+                    "http://direct.test/fulfill-start",
+                    None,
+                ),
+            )
+            .await;
+            let mut f1_held = Held {
+                paused: f1_req,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+            };
+            let mut f1_stage = Stage::Unanswered;
+            let mut f1_headers = BTreeMap::new();
+            f1_headers.insert(
+                "Location".to_owned(),
+                "http://proxied.test/fulfill-hop2".to_owned(),
+            );
+            let ((f1_reply, _), ()) = tokio::join!(
+                fx_open.sw_context.act(
+                    &mut f1_held,
+                    &route_id,
+                    &mut f1_stage,
+                    Answer::Fulfill(Fulfillment {
+                        status: 302,
+                        headers: f1_headers,
+                        body: String::new(),
+                    }),
+                ),
+                ack_command(&mut fx_open.sw_played, "Fetch.fulfillRequest"),
+            );
+            assert!(
+                f1_reply.is_ok(),
+                "direct route.fulfill(302) must succeed: {f1_reply:?}"
+            );
+            let f2_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-f2",
+                    "net-f1",
+                    "http://proxied.test/fulfill-hop2",
+                    Some("req-f1"),
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_open.sw_context.intercept(f2_req),
+                expect_fail_request(&mut fx_open.sw_played, "Failed"),
+            );
+            let f2_err = lock(&fx_open.page_state.failure)
+                .take()
+                .expect("direct route.fulfill(302) Hop 2 must withhold with run_state_unavailable");
+            assert_eq!(f2_err.code(), RUN_STATE_UNAVAILABLE.name);
+
+            // 2b. `redirect: "manual"` after direct `route.fulfill(302)` with fresh networkId.
+            fx_open
+                .page_state
+                .navigation
+                .started("http://direct.test/manual-start");
+            let manual_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-fm1",
+                    "net-fm1",
+                    "http://direct.test/manual-start",
+                    None,
+                ),
+            )
+            .await;
+            let mut manual_held = Held {
+                paused: manual_req,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+            };
+            let mut manual_stage = Stage::Unanswered;
+            let mut manual_headers = BTreeMap::new();
+            manual_headers.insert(
+                "location".to_owned(),
+                "http://proxied.test/manual-hop2".to_owned(),
+            );
+            let ((manual_reply, _), ()) = tokio::join!(
+                fx_open.sw_context.act(
+                    &mut manual_held,
+                    &route_id,
+                    &mut manual_stage,
+                    Answer::Fulfill(Fulfillment {
+                        status: 302,
+                        headers: manual_headers,
+                        body: String::new(),
+                    }),
+                ),
+                ack_command(&mut fx_open.sw_played, "Fetch.fulfillRequest"),
+            );
+            assert!(
+                manual_reply.is_ok(),
+                "manual route.fulfill(302) must succeed: {manual_reply:?}"
+            );
+            let manual_next_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-fm2",
+                    "net-fm2-fresh",
+                    "http://proxied.test/manual-hop2",
+                    None,
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_open.sw_context.intercept(manual_next_req),
+                expect_fail_request(&mut fx_open.sw_played, "Failed"),
+            );
+            let manual_err = lock(&fx_open.page_state.failure)
+                .take()
+                .expect("manual route.fulfill(302) Hop 2 must withhold with run_state_unavailable");
+            assert_eq!(manual_err.code(), RUN_STATE_UNAVAILABLE.name);
+        };
+        tokio::select! {
+            biased;
+            () = case_open => {}
+            () = &mut engine => panic!("engine ended before case_open"),
+            () = &mut page_conn_open => panic!("page_conn_open ended"),
+            () = &mut sw_conn_open => panic!("sw_conn_open ended"),
+        }
+        drop(fx_open);
+        tokio::join!(page_conn_open, sw_conn_open);
+
+        // 3. B2b + NIT 2 under CrashVfs `concurrency: 1`:
+        //    - `route.fetch(200)` -> `route.abort()` releases Hop 1 permit.
+        //    - `route.fetch(200)` -> `route.fulfill(302)` releases Hop 1 permit AND withholds Hop 2 under IoFault::Full.
+        let store_owner_vfs = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let vfs = CrashVfs::register(&env.unique_name("sw-r3-vfs"), env.seed()).unwrap();
+        let vfs_politeness = test_run_politeness(
+            &env,
+            &live,
+            env.home().join("sw-r3-vfs.sqlite"),
+            &store_owner_vfs,
+            Some(vfs.name().to_owned()),
+            None,
+        );
+        let vfs_powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness: vfs_politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let vfs_settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128" },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        }));
+        let vfs_proxy = Arc::new(
+            SessionProxy::open(
+                &vfs_settings,
+                &vfs_powers,
+                &Opening {
+                    session: &SessionId("s-sw-r3-vfs".to_owned()),
+                    ordinal: 2,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with CrashVfs"),
+        );
+        let (mut fx_vfs, mut page_conn_vfs, mut sw_conn_vfs) =
+            build_sw_carried_fixture(&live, &vfs_proxy, "page-sw-r3-vfs", "s-sw-r3-vfs");
+        let case_vfs = async {
+            let _waiting = fx_vfs.page_driver.navigation_waiting();
+            let route_id = RouteId("route-sw-r3-vfs".to_owned());
+
+            // 3a. NIT 2: `route.fetch(200)` -> `route.abort()` releases concurrency: 1 permit.
+            fx_vfs
+                .page_state
+                .navigation
+                .started("http://proxied.test/rf-abort");
+            let ab_req = send_paused(
+                &fx_vfs.sw_cdp,
+                &mut fx_vfs.sw_played,
+                paused_sw_redirect_params(
+                    "req-ab1",
+                    "net-ab1",
+                    "http://proxied.test/rf-abort",
+                    None,
+                ),
+            )
+            .await;
+            let ab_resp = send_paused(
+                &fx_vfs.sw_cdp,
+                &mut fx_vfs.sw_played,
+                paused_sw_response_params(
+                    "req-ab1",
+                    "net-ab1",
+                    "http://proxied.test/rf-abort",
+                    200,
+                    &[],
+                ),
+            )
+            .await;
+            let mut ab_held = Held {
+                paused: ab_req,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+            };
+            let mut ab_stage = Stage::Unanswered;
+            drive_sw_act_fetch(
+                &fx_vfs.sw_context,
+                &mut fx_vfs.sw_played,
+                &mut ab_held,
+                &mut ab_stage,
+                ab_resp,
+                "s-ab1",
+            )
+            .await;
+            let ((ab_reply, _), ()) = tokio::join!(
+                fx_vfs.sw_context.act(
+                    &mut ab_held,
+                    &route_id,
+                    &mut ab_stage,
+                    Answer::Abort(AbortReason::Failed),
+                ),
+                expect_fail_request(&mut fx_vfs.sw_played, "Failed"),
+            );
+            assert!(
+                ab_reply.is_ok(),
+                "post-fetch route.abort must succeed: {ab_reply:?}"
+            );
+            let slot_ab =
+                tokio::time::timeout(std::time::Duration::from_secs(2), vfs_proxy.permit())
+                    .await
+                    .expect("post-fetch route.abort must release concurrency: 1 permit")
+                    .expect("permit must succeed");
+            drop(slot_ab);
+
+            // 3b. B2b: `route.fetch(200)` -> `route.fulfill(302)` releases Hop 1 permit
+            //     AND arms Hop 2 to withhold unsent under IoFault::Full.
+            fx_vfs
+                .page_state
+                .navigation
+                .started("http://proxied.test/rf-200");
+            let rf_req = send_paused(
+                &fx_vfs.sw_cdp,
+                &mut fx_vfs.sw_played,
+                paused_sw_redirect_params(
+                    "req-rf200",
+                    "net-rf200",
+                    "http://proxied.test/rf-200",
+                    None,
+                ),
+            )
+            .await;
+            let rf_resp = send_paused(
+                &fx_vfs.sw_cdp,
+                &mut fx_vfs.sw_played,
+                paused_sw_response_params(
+                    "req-rf200",
+                    "net-rf200",
+                    "http://proxied.test/rf-200",
+                    200,
+                    &[],
+                ),
+            )
+            .await;
+            let mut rf_held = Held {
+                paused: rf_req,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+            };
+            let mut rf_stage = Stage::Unanswered;
+            drive_sw_act_fetch(
+                &fx_vfs.sw_context,
+                &mut fx_vfs.sw_played,
+                &mut rf_held,
+                &mut rf_stage,
+                rf_resp,
+                "s-rf200",
+            )
+            .await;
+            let mut rf_headers = BTreeMap::new();
+            rf_headers.insert(
+                "Location".to_owned(),
+                "http://proxied.test/rf-200-hop2".to_owned(),
+            );
+            let ((rf_reply, _), ()) = tokio::join!(
+                fx_vfs.sw_context.act(
+                    &mut rf_held,
+                    &route_id,
+                    &mut rf_stage,
+                    Answer::Fulfill(Fulfillment {
+                        status: 302,
+                        headers: rf_headers,
+                        body: String::new(),
+                    }),
+                ),
+                ack_command(&mut fx_vfs.sw_played, "Fetch.fulfillRequest"),
+            );
+            assert!(
+                rf_reply.is_ok(),
+                "post-fetch route.fulfill(302) must succeed: {rf_reply:?}"
+            );
+            let slot_rf =
+                tokio::time::timeout(std::time::Duration::from_secs(2), vfs_proxy.permit())
+                    .await
+                    .expect("post-fetch route.fulfill(302) must release Hop 1 permit")
+                    .expect("permit must succeed");
+            drop(slot_rf);
+
+            vfs.fail_at(vfs.operations(), IoFault::Full);
+            let rf_hop2 = send_paused(
+                &fx_vfs.sw_cdp,
+                &mut fx_vfs.sw_played,
+                paused_sw_redirect_params(
+                    "req-rf200-2",
+                    "net-rf200",
+                    "http://proxied.test/rf-200-hop2",
+                    Some("req-rf200"),
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_vfs.sw_context.intercept(rf_hop2),
+                expect_fail_request(&mut fx_vfs.sw_played, "Failed"),
+            );
+            let rf_err = lock(&fx_vfs.page_state.failure)
+                .take()
+                .expect("post-fetch route.fulfill(302) Hop 2 must withhold under IoFault::Full");
+            assert_eq!(rf_err.code(), RUN_STATE_UNAVAILABLE.name);
+        };
+        tokio::select! {
+            biased;
+            () = case_vfs => {}
+            () = &mut engine => panic!("engine ended before case_vfs"),
+            () = &mut page_conn_vfs => panic!("page_conn_vfs ended"),
+            () = &mut sw_conn_vfs => panic!("sw_conn_vfs ended"),
+        }
+        drop(fx_vfs);
+        tokio::join!(page_conn_vfs, sw_conn_vfs);
+        store_owner_open.stop().await;
+        store_owner_vfs.stop().await;
+        drop(live);
+        engine.await;
     });
 }

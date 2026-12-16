@@ -628,8 +628,12 @@ enum Stage {
     /// Waiting for its first answer.
     Unanswered,
     /// Sent on by `fetch`, its response paused at this interception ID,
-    /// and what `fetch` took of it.
-    Fetched(Taken),
+    /// what `fetch` took of it, and any page whose Service Worker navigation
+    /// it carried.
+    Fetched {
+        taken: Taken,
+        carried: Option<Arc<PageState>>,
+    },
 }
 
 /// What a single response-stage `Fetch.getResponseBody` call returned.
@@ -974,20 +978,28 @@ impl PageContext {
                 if held.navigation {
                     *lock(&self.document) = Arc::from(held.url());
                 }
+                self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
                 self.note_routed_document_date(held, &fulfillment).await;
                 self.fulfill(&id, fulfillment).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Abort(reason), _) => {
+                if let Stage::Fetched {
+                    carried: Some(page),
+                    ..
+                } = &*stage
+                {
+                    page.navigation.release_hop();
+                }
                 self.fail(&id, reason).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             // After `fetch`, sending on passes the response it got.
-            (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched(taken)) => {
-                self.send_on_fetched(held, taken).await;
+            (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched { taken, carried }) => {
+                self.send_on_fetched(held, taken, carried.as_deref()).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
-            (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
+            (Answer::Fetch(_), Stage::Fetched { .. }) => (Err(already_handled(route_id)), None),
         }
     }
 
@@ -1086,7 +1098,7 @@ impl PageContext {
                 return (Err(refused), Some(Routed::Ended));
             }
             let (reply, taken) = self.fetched(&paused, read).await;
-            *stage = Stage::Fetched(taken);
+            *stage = Stage::Fetched { taken, carried };
             (reply, None)
         } else {
             lock(&self.sent_at).remove(&id);
@@ -1215,7 +1227,7 @@ impl PageContext {
     /// Sends on the response paused for `held` after a route's `fetch` took
     /// `taken` of it: as it came, as the body read, or failed when a limit
     /// left only part of its body.
-    async fn send_on_fetched(&self, held: &Held, taken: &Taken) {
+    async fn send_on_fetched(&self, held: &Held, taken: &Taken, carried: Option<&PageState>) {
         let id = held.paused.id();
         match taken {
             Taken::Nothing(staged) => {
@@ -1249,7 +1261,12 @@ impl PageContext {
                 self.fulfill_encoded(id, *status, headers.clone(), body_base64.clone())
                     .await;
             }
-            Taken::Refused => self.fail(id, AbortReason::Failed).await,
+            Taken::Refused => {
+                if let Some(page) = carried {
+                    page.navigation.release_hop();
+                }
+                self.fail(id, AbortReason::Failed).await;
+            }
         }
     }
 
@@ -1264,6 +1281,13 @@ impl PageContext {
         let id = held.paused.id();
         match (ended, stage) {
             (Err(ClientRequestError::Failed { message, .. }), _) => {
+                if let Stage::Fetched {
+                    carried: Some(page),
+                    ..
+                } = stage
+                {
+                    page.navigation.release_hop();
+                }
                 // Its failure waits before the request fails, so the call
                 // waiting on it raises it; never sent half-changed.
                 self.handler_failed(route, held, &message);
@@ -1277,8 +1301,8 @@ impl PageContext {
             // Ended without an answer: it falls back.
             (_, Stage::Unanswered) => Routed::Fallback(Overrides::default()),
             // Ended after `fetch`: the page gets the response it got.
-            (_, Stage::Fetched(taken)) => {
-                self.send_on_fetched(held, taken).await;
+            (_, Stage::Fetched { taken, carried }) => {
+                self.send_on_fetched(held, taken, carried.as_deref()).await;
                 Routed::Ended
             }
         }
@@ -2144,7 +2168,7 @@ impl PageContext {
 
     /// Clears pending response, timing, permit, and in-flight tracking once
     /// the target has closed and no more interception events will arrive.
-    fn clear_on_close(&self) {
+    pub(super) fn clear_on_close(&self) {
         self.state.closed.cancel();
         drop(lock(&self.permit).take());
         drop(lock(&self.proxy_permit).take());
@@ -2321,8 +2345,26 @@ impl PageContext {
     /// Releases the current hop's permits on `carried` and arms redirect
     /// tracking for the next hop of a 3xx carried Service Worker response.
     fn arm_carried_redirect(&self, paused: &PausedRequest, carried: &Arc<PageState>) {
-        let next_url = paused.response_header("location").and_then(|location| {
-            url::Url::parse(paused.url())
+        self.arm_carried_redirect_to(
+            paused,
+            paused.url(),
+            paused.response_header("location"),
+            carried,
+        );
+    }
+
+    /// Releases the current hop's permits on `carried` and arms redirect
+    /// tracking for a 3xx carried Service Worker response using `location`
+    /// resolved against `base_url`.
+    fn arm_carried_redirect_to(
+        &self,
+        paused: &PausedRequest,
+        base_url: &str,
+        location: Option<&str>,
+        carried: &Arc<PageState>,
+    ) {
+        let next_url = location.and_then(|location| {
+            url::Url::parse(base_url)
                 .ok()
                 .and_then(|base| base.join(location).ok())
                 .map(String::from)
@@ -2343,6 +2385,37 @@ impl PageContext {
         redirects.insert(paused.id().as_str().to_owned(), weak);
     }
 
+    /// Arms carried-redirect tracking when a route fulfills a Service Worker
+    /// navigation request (directly or after `route.fetch()`) with a 3xx status.
+    fn arm_fulfilled_carried_redirect(
+        &self,
+        held: &Held,
+        stage: &Stage,
+        fulfillment: &Fulfillment,
+    ) {
+        if !cdp_response::redirects(fulfillment.status) {
+            return;
+        }
+        let carried = match stage {
+            Stage::Fetched {
+                carried: Some(page),
+                ..
+            } => Some(Arc::clone(page)),
+            Stage::Unanswered | Stage::Fetched { carried: None, .. } => {
+                self.take_carried_worker_page(held)
+            }
+        };
+        let Some(carried) = carried else {
+            return;
+        };
+        let location = fulfillment
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .map(|(_, value)| value.as_str());
+        self.arm_carried_redirect_to(&held.paused, held.url(), location, &carried);
+    }
+
     /// Resolves a carried Service Worker navigation redirect hop from its
     /// `NetworkId` or `redirected_request_id`, consuming any armed keys.
     fn take_carried_redirect(&self, paused: &PausedRequest) -> Option<Arc<PageState>> {
@@ -2355,6 +2428,23 @@ impl PageContext {
         let carried = by_network.or(by_redirect).and_then(|page| page.upgrade())?;
         carried.navigation.mark_taken();
         Some(carried)
+    }
+
+    /// Claims the page whose pending navigation `held` carries as a Service
+    /// Worker request, matching armed redirect hops first and then pending
+    /// navigation URLs (falling back to the pre-override URL when a route
+    /// rewrote `held.url()`).
+    fn take_carried_worker_page(&self, held: &Held) -> Option<Arc<PageState>> {
+        let Sender::ServiceWorker { pending, .. } = &self.sender else {
+            return None;
+        };
+        self.take_carried_redirect(&held.paused)
+            .or_else(|| pending.take(held.url()))
+            .or_else(|| {
+                (held.url() != held.paused.url())
+                    .then(|| pending.take(held.paused.url()))
+                    .flatten()
+            })
     }
 
     /// Asks the navigation gate to admit `held`, a service worker's request,
@@ -2373,16 +2463,13 @@ impl PageContext {
         &self,
         held: &Held,
     ) -> Result<Option<Arc<PageState>>, WorkerAdmitError> {
-        let Sender::ServiceWorker { pending, .. } = &self.sender else {
+        if !matches!(self.sender, Sender::ServiceWorker { .. }) {
             return Ok(None);
-        };
+        }
         if self.driver.value().gate().is_none() && self.driver.proxy().is_none() {
             return Ok(None);
         }
-        let Some(carried) = self
-            .take_carried_redirect(&held.paused)
-            .or_else(|| pending.take(held.url()))
-        else {
+        let Some(carried) = self.take_carried_worker_page(held) else {
             return Ok(None);
         };
         let driver = carried

@@ -202,6 +202,16 @@ impl Clock {
         monotonic()
     }
 
+    /// Whether this clock runs on Tokio's paused virtual time rather than the
+    /// OS's real monotonic clock (ADR 0059).
+    #[must_use]
+    pub(crate) fn is_paused(&self) -> bool {
+        match self.0 {
+            Source::System => false,
+            Source::Paused { .. } | Source::PausedJump(_) => true,
+        }
+    }
+
     /// Waits until `moment`.
     ///
     /// # Cancel safety

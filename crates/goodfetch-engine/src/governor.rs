@@ -413,7 +413,34 @@ struct Sampler {
 struct Previous {
     at: Instant,
     cpu_time: Duration,
-    tokio_busy: Duration,
+    /// Real wall-clock Tokio worker busy time at the previous sample; `None`
+    /// when `Clock` is paused, because `worker_total_busy_duration` measures
+    /// real wall time while `at` advances in virtual time.
+    tokio_busy: Option<Duration>,
+}
+
+impl Previous {
+    fn shares(
+        &self,
+        now: Instant,
+        cpu_time: Duration,
+        parallelism: usize,
+        tokio_busy: Option<Duration>,
+    ) -> (u64, u64) {
+        let elapsed = now.duration_since(self.at);
+        let cpu_busy = percent(cpu_time.saturating_sub(self.cpu_time), elapsed, parallelism);
+        let tokio_share = match (tokio_busy, self.tokio_busy) {
+            (Some(current), Some(before)) => {
+                let workers = tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_workers()
+                    .max(1);
+                percent(current.saturating_sub(before), elapsed, workers)
+            }
+            _ => 0,
+        };
+        (cpu_busy, tokio_share)
+    }
 }
 
 impl Sampler {
@@ -439,26 +466,10 @@ impl Sampler {
             let browsers;
             (read, browsers, levels) = self.sample(settings, &cgroup, inputs, &levels).await;
             let now = self.clock.now();
-            let tokio_busy = tokio_busy();
+            let tokio_busy = (!self.clock.is_paused()).then(tokio_busy);
             let parallelism = read.parallelism;
-            let workers = tokio::runtime::Handle::current()
-                .metrics()
-                .num_workers()
-                .max(1);
             let (cpu_busy, tokio_share) = previous.as_ref().map_or((0, 0), |previous| {
-                let elapsed = now.duration_since(previous.at);
-                (
-                    percent(
-                        read.cpu_time.saturating_sub(previous.cpu_time),
-                        elapsed,
-                        parallelism,
-                    ),
-                    percent(
-                        tokio_busy.saturating_sub(previous.tokio_busy),
-                        elapsed,
-                        workers,
-                    ),
-                )
+                previous.shares(now, read.cpu_time, parallelism, tokio_busy)
             });
             previous = Some(Previous {
                 at: now,
@@ -683,3 +694,6 @@ fn info(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

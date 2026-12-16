@@ -416,3 +416,231 @@ fn strips_input_src_multi_rel_imagesrcset_and_svg_xml_pi_smil_presentation_xlink
         );
     }
 }
+
+#[test]
+fn css_image_functions_fail_closed_on_var_env_attr_and_reject_data_imports() {
+    let ns = sample_namespace();
+    let mut missing = MissingCollector::default();
+    let css = r#"
+        :root { --x: "https://evil.test/var.png"; }
+        @import "data:image/png,@import url(https://evil.test/di.css)";
+        @import "data:,";
+        .a { background-image: image-set(var(--x) 1x, linear-gradient(red, blue) 2x); }
+        .b { background-image: -webkit-image-set(var(--x) 1x); }
+        .c { background-image: image(var(--x)); }
+        .d { background-image: cross-fade(var(--x) 50%, red); }
+        .e { background-image: -webkit-cross-fade(var(--x), url("https://evil.test/cf.png"), 50%); }
+        .f { background-image: image-set(attr(data-u) 1x, env(--e) 2x, cross-fade(var(--x) 50%, red) 3x); }
+    "#;
+    let out = rewrite_css_text(
+        css,
+        "https://example.test/sub/app.css",
+        "assets/example.test/sub/app.css",
+        &ns,
+        &mut missing,
+    );
+    assert!(!out.contains("var(--x)"), "var() survived: {out}");
+    assert!(!out.contains("attr(data-u)"), "attr() survived: {out}");
+    assert!(!out.contains("env(--e)"), "env() survived: {out}");
+    assert!(!out.contains("@import"), "data: @import survived: {out}");
+    assert!(
+        !out.contains("evil.test/di.css") && !out.contains("evil.test/cf.png"),
+        "external URL leaked: {out}"
+    );
+    assert!(
+        out.contains("linear-gradient(red, blue)"),
+        "pure gradient inside image-set should be preserved: {out}"
+    );
+    assert!(
+        out.contains(r#"image-set("data:," 1x, linear-gradient(red, blue) 2x)"#),
+        "expected fail-closed image-set: {out}"
+    );
+    assert!(
+        out.contains(r#"-webkit-image-set("data:," 1x)"#),
+        "expected fail-closed -webkit-image-set: {out}"
+    );
+    assert!(
+        out.contains(r#"image(url("data:,"))"#),
+        "expected fail-closed image(): {out}"
+    );
+    assert!(
+        out.contains(r#"cross-fade(url("data:,") 50%, red)"#),
+        "expected fail-closed cross-fade(): {out}"
+    );
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "var(--x)"
+                && m.reason == StaticMissingReason::ExternalReferenceStripped),
+        "expected stripped var(--x) in report: {report:?}"
+    );
+}
+
+#[test]
+fn prefixed_svg_xml_tags_attrs_doctype_and_split_style_chunks_strip_leaks() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let svg = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg SYSTEM "https://evil.test/ext.dtd">
+<!ENTITY leak SYSTEM "https://evil.test/ent">
+<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <xhtml:head><title>NotHtmlHead</title></xhtml:head>
+  <svg:script x:href="https://evil.test/ns-script.js">alert(1)</svg:script>
+  <svg:style>rect { fill: url(https://evil.test/ns-plain.svg#g); }</svg:style>
+  <svg:style><![CDATA[rect { background: url(https://evil.test/ns-cdata.png); }]]></svg:style>
+  <svg:image x:href="https://evil.test/ns-img.png" width="10" height="10"/>
+  <svg:set attributeName="href" to="https://evil.test/ns-set.png"/>
+  <xhtml:iframe src="https://evil.test/ns-frame.html"/>
+  <svg:a x:href="https://example.test/sub/next.html#ns">Next</svg:a>
+</svg:svg>"#;
+    let svg_out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg,
+                "https://example.test/sub/ns.svg",
+                "assets/example.test/sub/ns.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(svg_out.contains("<?xml version=\"1.0\""), "{svg_out}");
+    assert!(
+        !svg_out.contains("<!DOCTYPE"),
+        "DOCTYPE survived: {svg_out}"
+    );
+    assert!(!svg_out.contains("<!ENTITY"), "ENTITY survived: {svg_out}");
+    assert!(
+        !svg_out.contains("svg:script"),
+        "svg:script survived: {svg_out}"
+    );
+    assert!(!svg_out.contains("svg:set"), "svg:set survived: {svg_out}");
+    assert!(
+        !svg_out.contains("rel=\"icon\""),
+        "HTML favicon leaked into SVG: {svg_out}"
+    );
+    assert!(!svg_out.contains("evil.test/ns-plain.svg"), "{svg_out}");
+    assert!(!svg_out.contains("evil.test/ns-cdata.png"), "{svg_out}");
+    assert!(
+        !svg_out.contains("x:href=\"https://evil.test/ns-img.png\""),
+        "{svg_out}"
+    );
+    assert!(
+        !svg_out.contains("src=\"https://evil.test/ns-frame.html\""),
+        "{svg_out}"
+    );
+    assert!(
+        svg_out.contains(r#"x:href="../../../pages/example.test/sub/next.html#ns""#),
+        "captured x:href should be rewritten: {svg_out}"
+    );
+
+    // Inline `<svg><style>` comment-split and CDATA-split CSS tokens + HTML `<style>` combinator.
+    let html = br#"<html><head><style>div > p { color: red; } .x { background: url(https://evil.test/h.png); }</style></head>
+<body><svg><style>a { background: u<!--x-->rl(https://evil.test/comment-split.png); }</style>
+<style>b { background: u<![CDATA[rl(https://evil.test/cdata-split.png)]]>; }</style></svg></body></html>"#;
+    let html_out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        html_out.contains("div > p { color: red; }"),
+        "HTML <style> child combinator should not be entity-escaped: {html_out}"
+    );
+    assert!(
+        !html_out.contains("comment-split.png"),
+        "comment-split url() leaked: {html_out}"
+    );
+    assert!(
+        !html_out.contains("cdata-split.png"),
+        "CDATA-split url() leaked: {html_out}"
+    );
+    assert!(!html_out.contains("evil.test/h.png"), "{html_out}");
+}
+
+#[test]
+fn data_uri_allowlist_and_stylesheet_frame_rejection() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let html = br#"<html><head>
+        <link rel="stylesheet" href="data:image/png,@import url(https://evil.test/quirks.css)">
+        <link rel="stylesheet" href="data:,">
+        <link rel="icon" href="data:,">
+    </head><body>
+        <img id="good-png" src="data:image/png;base64,iVBORw0KGgo=">
+        <img id="bad-empty" src="data:,@import url(https://evil.test/e.css)">
+        <img id="bad-b64" src="data:;base64,SGVsbG8=">
+        <img id="bad-nocomma" src="data:image/png">
+        <audio id="bad-m3u" src="data:audio/x-mpegurl,https://evil.test/p.m3u8"></audio>
+        <audio id="good-mp3" src="data:audio/mpeg;base64,AAAA"></audio>
+        <iframe id="bad-frame" src="data:image/png;base64,iVBORw0KGgo="></iframe>
+    </body></html>"#;
+
+    let out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        !out.contains("quirks.css"),
+        "quirks data: stylesheet survived: {out}"
+    );
+    assert!(
+        !out.contains(r#"rel="stylesheet""#),
+        "data: stylesheet link survived: {out}"
+    );
+    assert!(
+        out.contains(r#"<link rel="icon" href="data:,">"#),
+        "inert icon missing: {out}"
+    );
+    assert!(
+        out.contains(r#"id="good-png" src="data:image/png;base64,iVBORw0KGgo=""#),
+        "safe raster data: PNG should remain: {out}"
+    );
+    assert!(
+        out.contains(r#"id="good-mp3" src="data:audio/mpeg;base64,AAAA""#),
+        "safe audio/mpeg data: URI should remain: {out}"
+    );
+    assert!(
+        !out.contains("data:,@import"),
+        "non-empty empty-meta data: survived: {out}"
+    );
+    assert!(
+        !out.contains("data:;base64"),
+        "empty media-type base64 data: survived: {out}"
+    );
+    assert!(
+        !out.contains("audio/x-mpegurl"),
+        "playlist data: survived: {out}"
+    );
+    assert!(
+        !out.contains(r#"id="bad-frame" src="data:"#),
+        "iframe data: src survived: {out}"
+    );
+}

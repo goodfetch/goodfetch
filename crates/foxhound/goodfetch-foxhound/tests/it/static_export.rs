@@ -1823,3 +1823,158 @@ fn static_export_mcp_and_http_daemon_parity() {
         "HTTP Daemon manifest_sha256 must match MCP export"
     );
 }
+
+fn assert_zero_egress_in_chromium(
+    env: &TestEnv,
+    cache: &Path,
+    file_path: &Path,
+    net_log_name: &str,
+) -> String {
+    let proxy = CountingProxy::start();
+    let net_log_path = env.folder().join(net_log_name);
+    let file_url = url::Url::from_file_path(file_path).unwrap().to_string();
+    let mut owned_switches = goodfetch_engine::pinned_download::chromium_background_traffic_off();
+    owned_switches.push(format!("--proxy-server={}", proxy.proxy_url()));
+    owned_switches.push(format!("--log-net-log={}", net_log_path.display()));
+    owned_switches.push("--virtual-time-budget=3000".to_owned());
+    let switch_refs: Vec<&str> = owned_switches.iter().map(String::as_str).collect();
+
+    let browser = chrome_for_testing_dumping_dom(
+        env,
+        cache,
+        ("static.test", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        &switch_refs,
+        &file_url,
+    )
+    .expect("Chrome for Testing launches for static export");
+
+    let mut dom = String::new();
+    let mut browser_stdout = browser.child().stdout.take().unwrap();
+    browser_stdout.read_to_string(&mut dom).unwrap();
+    let status = browser.close_stdin_and_wait().unwrap();
+    assert!(status.success(), "Chrome for Testing exited with {status}");
+
+    let unexpected: Vec<String> = proxy
+        .requests()
+        .into_iter()
+        .filter(|line| {
+            let target = line.split_whitespace().nth(1).unwrap_or("");
+            !(target.starts_with("components.invalid:")
+                || target.starts_with("https://components.invalid/")
+                || target.starts_with("http://components.invalid/")
+                || target.starts_with("gaia.invalid:")
+                || target.starts_with("https://gaia.invalid/")
+                || target.starts_with("http://gaia.invalid/"))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "opening {} triggered unexpected proxy requests: {unexpected:#?}",
+        file_path.display()
+    );
+    let net_log = NetLog::read(&net_log_path).expect("NetLog parses cleanly");
+    let ipv6_route_probe: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
+    let non_loopback: Vec<_> = net_log
+        .sockets()
+        .filter(|sock| !sock.address.ip().is_loopback() && sock.address != ipv6_route_probe)
+        .collect();
+    assert!(
+        non_loopback.is_empty(),
+        "opening {} opened non-loopback sockets: {non_loopback:#?}",
+        file_path.display()
+    );
+    dom
+}
+
+/// Real Chromium browser-observer regression for R3 static-export bypasses:
+/// CSS `image-set(var(...))`, `-webkit-image-set(var(...))`, `image(var(...))`,
+/// `cross-fade(var(...))`, `image-set(attr(...))`, quirks-mode `data:`
+/// stylesheet / `@import "data:..."`, non-empty `data:,...` / `data:;base64,`
+/// / `data:audio/x-mpegurl,`, inline `<svg><style>` comment/CDATA-split `url()`,
+/// and standalone namespace-prefixed `.svg` -> 0 outbound requests in Chromium
+/// (#4867).
+#[test]
+fn static_export_r3_css_functions_svg_namespaces_and_data_uris_zero_egress_in_chromium() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Playwright Chrome for Testing installed");
+
+    let fixture = StaticFixture::start(|_port| {
+        let html = "\
+<html><head>
+  <link rel=\"stylesheet\" href=\"data:image/png,@import url(https://leak-quirks.example.invalid/q.css)\">
+  <style>
+    :root { --x: \"https://leak-var.example.invalid/v.png\"; }
+    @import \"data:image/png,@import url(https://leak-data-imp.example.invalid/i.css)\";
+    .a { background-image: image-set(var(--x) 1x); }
+    .b { background-image: -webkit-image-set(var(--x) 1x); }
+    .c { background-image: image(var(--x)); }
+    .d { background-image: cross-fade(var(--x) 50%, red); }
+    .e { background-image: image-set(attr(data-u) 1x); }
+  </style>
+</head><body class=\"a b c d e\" data-u=\"https://leak-attr.example.invalid/a.png\">
+  <h1>R3 Static Export Hardening</h1>
+  <img id=\"safe-png\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=\">
+  <img src=\"data:,@import url(https://leak-empty-data.example.invalid/e.css)\">
+  <img src=\"data:;base64,SGVsbG8=\">
+  <audio src=\"data:audio/x-mpegurl,https://leak-m3u.example.invalid/list.m3u8\"></audio>
+  <iframe src=\"data:image/png;base64,iVBORw0KGgo=\"></iframe>
+  <svg><style>body { background: u<!--x-->rl(https://leak-split-comment.example.invalid/c.png); }</style>
+  <style>p { background: u<![CDATA[rl(https://leak-split-cdata.example.invalid/d.png)]]>; }</style></svg>
+</body></html>";
+        let svg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE svg SYSTEM \"https://leak-dtd.example.invalid/s.dtd\">\n\
+<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://www.w3.org/1999/xlink\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\" viewBox=\"0 0 10 10\">\n\
+  <svg:script>fetch('https://leak-ns-script.example.invalid/s.js')</svg:script>\n\
+  <svg:style>rect { fill: url(https://leak-ns-style.example.invalid/p.svg#g); }</svg:style>\n\
+  <svg:style><![CDATA[rect { background: url(https://leak-ns-cdata.example.invalid/c.png); }]]></svg:style>\n\
+  <svg:image x:href=\"https://leak-ns-img.example.invalid/i.png\" width=\"10\" height=\"10\"/>\n\
+  <svg:set attributeName=\"href\" to=\"https://leak-ns-set.example.invalid/s.png\"/>\n\
+  <xhtml:iframe src=\"https://leak-ns-frame.example.invalid/f.html\"/>\n\
+  <svg:rect width=\"10\" height=\"10\"/>\n\
+</svg:svg>\n";
+        BTreeMap::from([
+            ("/".to_owned(), Route::html(html)),
+            ("/ns.svg".to_owned(), Route::svg(svg)),
+        ])
+    });
+
+    let svg_url = fixture.url("/ns.svg");
+    let seeds = vec![fixture.url("/"), svg_url.clone()];
+    let mut engine = attached(&env);
+    crawl_warc_run(&mut engine, "static-r3-hardening", &seeds);
+    drop(fixture);
+
+    let out_dir = env.folder().join("exported-r3");
+    let reply = engine.call(
+        "export-r3",
+        "run.export_static",
+        &json!({ "run_id": "static-r3-hardening", "path": out_dir.display().to_string() }),
+        &mut |_| None,
+    );
+    assert!(reply.get("result").is_some(), "export failed: {reply}");
+    assert!(engine.finished());
+
+    let files = reply["result"]["files"].as_array().unwrap();
+    let svg_local = files
+        .iter()
+        .find(|f| f["url"].as_str() == Some(svg_url.as_str()))
+        .unwrap()["local_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let html_dom =
+        assert_zero_egress_in_chromium(&env, &cache, &out_dir.join("index.html"), "r3-html.json");
+    assert!(
+        html_dom.contains("R3 Static Export Hardening"),
+        "{html_dom}"
+    );
+    assert!(
+        html_dom.contains("id=\"safe-png\" src=\"data:image/png;base64,"),
+        "{html_dom}"
+    );
+
+    let svg_dom =
+        assert_zero_egress_in_chromium(&env, &cache, &out_dir.join(&svg_local), "r3-svg.json");
+    assert!(!svg_dom.contains("svg:script"), "{svg_dom}");
+}

@@ -23,7 +23,9 @@ use goodfetch_extractor::{decode_attribute_value, decode_text};
 use goodfetch_protocol::foxhound::static_export::{
     StaticMissingReason, StaticMissingResource, StaticResourceKind,
 };
-use lol_html::html_content::{Comment, ContentType, TextChunk, TextType};
+use lol_html::html_content::{
+    Comment, ContentType, Doctype, DocumentEnd, EndTag, TextChunk, TextType,
+};
 use lol_html::send::{
     DocumentContentHandlers, Element, ElementContentHandlers, HtmlRewriter, Settings,
 };
@@ -39,8 +41,10 @@ mod markup;
 
 pub(super) use css::rewrite_css_text;
 use markup::{
-    append_missing_badge, decoded_attr, extract_meta_refresh_url, extract_pi_href,
-    is_dangerous_scheme, normalized_scheme, set_escaped_attr, split_next_srcset_candidate,
+    decoded_attr, extract_pi_href, handle_anchor, handle_img_or_source, handle_meta,
+    handle_removed_element, href_attr_names, is_dangerous_scheme, normalized_scheme,
+    record_stripped_srcset, rewrite_or_strip_attr, set_escaped_attr, strip_external_attr,
+    strip_universal_attrs, xml_local_name,
 };
 
 /// Maximum nesting depth when recursively sanitizing `<iframe srcdoc>`.
@@ -52,20 +56,6 @@ pub(super) enum DocumentKind {
     Html,
     Svg,
 }
-
-/// SVG presentation attributes whose value may carry CSS `url(...)` references.
-const SVG_PRESENTATION_URL_ATTRS: &[&str] = &[
-    "fill",
-    "stroke",
-    "filter",
-    "mask",
-    "clip-path",
-    "marker",
-    "marker-start",
-    "marker-mid",
-    "marker-end",
-    "cursor",
-];
 
 /// Collects missing/stripped dependencies in deterministic sorted order.
 #[derive(Default, Debug)]
@@ -109,7 +99,6 @@ impl MissingCollector {
 pub(super) struct HtmlSanitizer {
     base: Selector,
     every: Selector,
-    style: Selector,
 }
 
 impl HtmlSanitizer {
@@ -122,7 +111,6 @@ impl HtmlSanitizer {
         Self {
             base: compile("base[href]"),
             every: compile("*"),
-            style: compile("style"),
         }
     }
 
@@ -162,12 +150,10 @@ impl HtmlSanitizer {
             doc_kind,
             svg_depth: usize::from(doc_kind == DocumentKind::Svg),
             missing: Vec::new(),
-            style_buf: String::new(),
-            style_text_type: None,
+            style_stack: Vec::new(),
             depth,
             base: self.base.clone(),
             every: self.every.clone(),
-            style: self.style.clone(),
         }));
         let output = Arc::new(Mutex::new(Vec::with_capacity(input.len())));
 
@@ -176,12 +162,28 @@ impl HtmlSanitizer {
             .with_adjust_charset_on_meta_tag(false)
             .with_encoding(AsciiCompatibleEncoding::utf_8());
 
+        let dt_state = Arc::clone(&state);
         let cm_state = Arc::clone(&state);
+        let tx_state = Arc::clone(&state);
+        let end_state = Arc::clone(&state);
         settings = settings.append_document_content_handler(
-            DocumentContentHandlers::default().comments(move |comment: &mut Comment<'_>| {
-                handle_comment(&cm_state, comment);
-                Ok(())
-            }),
+            DocumentContentHandlers::default()
+                .doctype(move |doctype: &mut Doctype<'_>| {
+                    handle_doctype(&dt_state, doctype);
+                    Ok(())
+                })
+                .comments(move |comment: &mut Comment<'_>| {
+                    handle_comment(&cm_state, comment);
+                    Ok(())
+                })
+                .text(move |chunk: &mut TextChunk<'_>| {
+                    handle_document_text(&tx_state, chunk);
+                    Ok(())
+                })
+                .end(move |end: &mut DocumentEnd<'_>| {
+                    handle_document_end(&end_state, end);
+                    Ok(())
+                }),
         );
 
         let el_state = Arc::clone(&state);
@@ -189,15 +191,6 @@ impl HtmlSanitizer {
             Cow::Borrowed(&self.every),
             ElementContentHandlers::default()
                 .element(move |el: &mut Element<'_, '_>| handle_element(&el_state, el)),
-        ));
-
-        let st_state = Arc::clone(&state);
-        settings = settings.append_element_content_handler((
-            Cow::Borrowed(&self.style),
-            ElementContentHandlers::default().text(move |chunk: &mut TextChunk<'_>| {
-                handle_style_text(&st_state, chunk);
-                Ok(())
-            }),
         ));
 
         let out_sink = Arc::clone(&output);
@@ -269,23 +262,31 @@ impl HtmlSanitizer {
     }
 }
 
-struct RewriteState {
-    effective_base: String,
-    local_path: String,
-    ns: Arc<Namespace>,
+/// Buffered state for one open `<style>` or `<*:style>` element so comments
+/// and CDATA boundaries cannot split CSS tokens across chunks.
+struct StyleFrame {
+    node_buf: String,
+    node_text_type: Option<TextType>,
+    full_css: String,
+    xml_entities: bool,
+    is_html_style: bool,
+}
+
+pub(super) struct RewriteState {
+    pub(super) effective_base: String,
+    pub(super) local_path: String,
+    pub(super) ns: Arc<Namespace>,
     doc_kind: DocumentKind,
     svg_depth: usize,
     missing: Vec<(String, StaticResourceKind, StaticMissingReason)>,
-    style_buf: String,
-    style_text_type: Option<TextType>,
+    style_stack: Vec<StyleFrame>,
     depth: usize,
     base: Selector,
     every: Selector,
-    style: Selector,
 }
 
 impl RewriteState {
-    fn record_missing(
+    pub(super) fn record_missing(
         &mut self,
         url: String,
         kind: StaticResourceKind,
@@ -307,11 +308,12 @@ impl RewriteState {
     /// Resolves `raw_ref` against `self.effective_base`, returning either a
     /// safe rewritten attribute value or `Missing`/`ActiveRemoved` after
     /// recording it in `self.missing`.
-    fn rewrite_ref(
+    pub(super) fn rewrite_ref(
         &mut self,
         raw_ref: &str,
         kind: StaticResourceKind,
         allow_mailto_tel: bool,
+        allow_data: bool,
     ) -> RefOutcome {
         let trimmed = raw_ref.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -327,7 +329,15 @@ impl RewriteState {
                 return RefOutcome::ActiveRemoved;
             }
             if scheme == "data" {
-                return RefOutcome::Keep;
+                if allow_data {
+                    return RefOutcome::Keep;
+                }
+                self.record_missing(
+                    trimmed.to_owned(),
+                    kind,
+                    StaticMissingReason::ActiveCodeRemoved,
+                );
+                return RefOutcome::ActiveRemoved;
             }
             if allow_mailto_tel && matches!(scheme.as_str(), "mailto" | "tel") {
                 return RefOutcome::Keep;
@@ -368,23 +378,71 @@ impl RewriteState {
         HtmlSanitizer {
             base: self.base.clone(),
             every: self.every.clone(),
-            style: self.style.clone(),
         }
     }
 }
 
-enum RefOutcome {
+pub(super) enum RefOutcome {
     Keep,
     Rewritten(String),
     Missing(String),
     ActiveRemoved,
 }
 
-/// Strips XML processing instructions (`<?xml-stylesheet ...?>`, etc.), which
-/// `lol_html` emits as bogus comments starting with `?`, while keeping the
-/// harmless `<?xml ...?>` declaration.
+/// Strips `<!DOCTYPE ...>` in standalone SVG/XML documents to prevent external
+/// DTD or entity resolution.
+fn handle_doctype(state: &Arc<Mutex<RewriteState>>, doctype: &mut Doctype<'_>) {
+    let mut guard = state.lock();
+    if guard.doc_kind != DocumentKind::Svg {
+        return;
+    }
+    if let Some(sys_id) = doctype.system_id()
+        && !sys_id.trim().is_empty()
+    {
+        let resolved = resolve_url(&guard.effective_base, &sys_id)
+            .map_or_else(|| sys_id.trim().to_owned(), |(u, _)| u);
+        guard.record_missing(
+            resolved,
+            StaticResourceKind::Other,
+            StaticMissingReason::ExternalReferenceStripped,
+        );
+    }
+    doctype.remove();
+}
+
+/// Handles comments, bogus-comment CDATA inside `<style>`/`<*:style>`, bogus
+/// XML DTD declarations (`!entity`, `!doctype`, `!element`, `!attlist`,
+/// `!notation`), and XML processing instructions (keeping only `<?xml ...?>`).
 fn handle_comment(state: &Arc<Mutex<RewriteState>>, comment: &mut Comment<'_>) {
     let text = comment.text();
+    {
+        let mut guard = state.lock();
+        if let Some(frame) = guard.style_stack.last_mut() {
+            flush_style_node_buf(frame);
+            if let Some(after_cdata) = text.strip_prefix("[CDATA[") {
+                let inner = after_cdata.strip_suffix("]]").unwrap_or(after_cdata);
+                frame.full_css.push_str(inner);
+            }
+            comment.remove();
+            return;
+        }
+    }
+
+    let bang_body = text.strip_prefix('!').unwrap_or(&text);
+    let kw = bang_body
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '[' | '>' | '"' | '\''))
+        .next()
+        .unwrap_or("");
+    if kw.eq_ignore_ascii_case("entity")
+        || kw.eq_ignore_ascii_case("doctype")
+        || kw.eq_ignore_ascii_case("element")
+        || kw.eq_ignore_ascii_case("attlist")
+        || kw.eq_ignore_ascii_case("notation")
+    {
+        comment.remove();
+        return;
+    }
+
     let Some(pi_body) = text.strip_prefix('?') else {
         return;
     };
@@ -417,40 +475,96 @@ fn handle_comment(state: &Arc<Mutex<RewriteState>>, comment: &mut Comment<'_>) {
     comment.remove();
 }
 
-fn handle_style_text(state: &Arc<Mutex<RewriteState>>, chunk: &mut TextChunk<'_>) {
+fn flush_style_node_buf(frame: &mut StyleFrame) {
+    if frame.node_buf.is_empty() {
+        frame.node_text_type = None;
+        return;
+    }
+    let raw = std::mem::take(&mut frame.node_buf);
+    let text_type = frame.node_text_type.take();
+    let should_decode = text_type != Some(TextType::CDataSection)
+        && (text_type == Some(TextType::Data) || frame.xml_entities);
+    if should_decode {
+        frame.full_css.push_str(&decode_text(&raw));
+    } else {
+        frame.full_css.push_str(&raw);
+    }
+}
+
+fn handle_document_text(state: &Arc<Mutex<RewriteState>>, chunk: &mut TextChunk<'_>) {
     let mut guard = state.lock();
-    guard.style_buf.push_str(chunk.as_str());
-    let text_type = *guard
-        .style_text_type
+    let Some(frame) = guard.style_stack.last_mut() else {
+        return;
+    };
+    frame.node_buf.push_str(chunk.as_str());
+    let _ = frame
+        .node_text_type
         .get_or_insert_with(|| chunk.text_type());
     if chunk.last_in_text_node() {
-        let raw_css = std::mem::take(&mut guard.style_buf);
-        guard.style_text_type = None;
-        let base = guard.effective_base.clone();
-        let local_path = guard.local_path.clone();
-        let ns = Arc::clone(&guard.ns);
-        let xml_entity_text = text_type != TextType::CDataSection
-            && (text_type == TextType::Data
-                || guard.doc_kind == DocumentKind::Svg
-                || guard.svg_depth > 0);
-        let decoded: Cow<'_, str> = if xml_entity_text {
-            decode_text(&raw_css)
-        } else {
-            Cow::Borrowed(&raw_css)
-        };
-        let mut local_missing = MissingCollector::default();
-        let rewritten = rewrite_css_text(&decoded, &base, &local_path, &ns, &mut local_missing);
-        for item in local_missing.into_vec() {
-            guard.record_missing(item.url, item.kind, item.reason);
-        }
-        if text_type == TextType::CDataSection {
-            let safe = rewritten.replace("]]>", "] ]>");
-            chunk.replace(&safe, ContentType::Html);
-        } else {
-            chunk.replace(&rewritten, ContentType::Text);
-        }
+        flush_style_node_buf(frame);
+    }
+    chunk.remove();
+}
+
+fn rewrite_buffered_style(state: &Arc<Mutex<RewriteState>>, mut frame: StyleFrame) -> String {
+    flush_style_node_buf(&mut frame);
+    let (base, local_path, ns) = {
+        let guard = state.lock();
+        (
+            guard.effective_base.clone(),
+            guard.local_path.clone(),
+            Arc::clone(&guard.ns),
+        )
+    };
+    let mut local_missing = MissingCollector::default();
+    let rewritten = rewrite_css_text(&frame.full_css, &base, &local_path, &ns, &mut local_missing);
+    let mut guard = state.lock();
+    for item in local_missing.into_vec() {
+        guard.record_missing(item.url, item.kind, item.reason);
+    }
+    rewritten
+}
+
+fn neutralize_html_style_close(css: &str) -> Cow<'_, str> {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("</style") {
+        return Cow::Borrowed(css);
+    }
+    let mut out = String::with_capacity(css.len() + 8);
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("</style") {
+        let pos = cursor + rel;
+        out.push_str(&css[cursor..pos]);
+        out.push_str("<\\/style");
+        cursor = pos + 7;
+    }
+    out.push_str(&css[cursor..]);
+    Cow::Owned(out)
+}
+
+fn emit_style_before_end_tag(end_tag: &mut EndTag<'_>, rewritten: &str, is_html_style: bool) {
+    if is_html_style {
+        let safe = neutralize_html_style_close(rewritten);
+        end_tag.before(&safe, ContentType::Html);
     } else {
-        chunk.remove();
+        end_tag.before(rewritten, ContentType::Text);
+    }
+}
+
+fn handle_document_end(state: &Arc<Mutex<RewriteState>>, end: &mut DocumentEnd<'_>) {
+    let remaining: Vec<StyleFrame> = {
+        let mut guard = state.lock();
+        std::mem::take(&mut guard.style_stack)
+    };
+    for frame in remaining.into_iter().rev() {
+        let is_html_style = frame.is_html_style;
+        let rewritten = rewrite_buffered_style(state, frame);
+        if is_html_style {
+            let safe = neutralize_html_style_close(&rewritten);
+            end.append(&safe, ContentType::Html);
+        } else {
+            end.append(&rewritten, ContentType::Text);
+        }
     }
 }
 
@@ -458,15 +572,16 @@ fn handle_element(
     state: &Arc<Mutex<RewriteState>>,
     el: &mut Element<'_, '_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let tag = el.tag_name().to_ascii_lowercase();
+    let raw_tag = el.tag_name().to_ascii_lowercase();
+    let local = xml_local_name(&raw_tag);
 
-    // 1. Completely remove active/base/noscript/SMIL elements.
-    if handle_removed_element(state, el, &tag) {
+    // 1. Completely remove active/base/noscript/SMIL elements (matched by local name).
+    if handle_removed_element(state, el, local) {
         return Ok(());
     }
 
-    // Track inline `<svg>` depth for SVG `<style>` XML-entity handling.
-    if tag == "svg" && !el.is_self_closing() {
+    // Track inline `<svg>` / `<*:svg>` depth for SVG `<style>` and `href` handling.
+    if local == "svg" && !el.is_self_closing() {
         state.lock().svg_depth += 1;
         let end_state = Arc::clone(state);
         el.on_end_tag(Box::new(move |_| {
@@ -476,14 +591,45 @@ fn handle_element(
         }))?;
     }
 
+    // Buffer full `<style>` / `<*:style>` contents across text/CDATA/comment chunks.
+    if local == "style" && !el.is_self_closing() {
+        let is_html_style = {
+            let mut guard = state.lock();
+            let is_xml_or_svg =
+                guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0 || raw_tag.contains(':');
+            let is_html_style = !is_xml_or_svg;
+            guard.style_stack.push(StyleFrame {
+                node_buf: String::new(),
+                node_text_type: None,
+                full_css: String::new(),
+                xml_entities: is_xml_or_svg,
+                is_html_style,
+            });
+            is_html_style
+        };
+        let end_state = Arc::clone(state);
+        el.on_end_tag(Box::new(move |end_tag| {
+            let frame = end_state.lock().style_stack.pop();
+            if let Some(frame) = frame {
+                let rewritten = rewrite_buffered_style(&end_state, frame);
+                emit_style_before_end_tag(end_tag, &rewritten, is_html_style);
+            }
+            Ok(())
+        }))?;
+    }
+
     // 2. Strip inline event handlers (`on*`), `ping`, `attributionsrc`,
     //    neutralize inline `style="..."`, and sanitize SVG presentation `url()`.
     strip_universal_attrs(state, el);
 
-    // 3. Tag-specific link/asset/frame/form/SVG rewriting.
-    match tag.as_str() {
+    // 3. Tag-specific link/asset/frame/form/SVG rewriting (matched by XML local name).
+    let in_svg = {
+        let guard = state.lock();
+        guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0
+    };
+    match local {
         "head" => {
-            if state.lock().doc_kind == DocumentKind::Html {
+            if state.lock().doc_kind == DocumentKind::Html && raw_tag == "head" {
                 el.prepend("<link rel=\"icon\" href=\"data:,\">", ContentType::Html);
             }
         }
@@ -497,184 +643,55 @@ fn handle_element(
         "button" => strip_external_attr(state, el, "formaction"),
         "input" => {
             strip_external_attr(state, el, "formaction");
-            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Image, false);
+            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Image, false, true);
         }
         "video" => {
-            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Media, true);
-            rewrite_or_strip_attr(state, el, "poster", StaticResourceKind::Image, false);
+            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Media, true, true);
+            rewrite_or_strip_attr(state, el, "poster", StaticResourceKind::Image, false, true);
         }
         "audio" | "track" => {
-            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Media, false);
+            rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Media, false, true);
         }
         "use" | "image" | "feimage" | "pattern" | "lineargradient" | "radialgradient"
         | "filter" | "cursor" | "font-face-uri" | "color-profile" | "tref" | "altglyph" => {
-            rewrite_or_strip_attr(state, el, "href", StaticResourceKind::Image, false);
-            rewrite_or_strip_attr(state, el, "xlink:href", StaticResourceKind::Image, false);
+            for attr_name in href_attr_names(el) {
+                rewrite_or_strip_attr(
+                    state,
+                    el,
+                    &attr_name,
+                    StaticResourceKind::Image,
+                    false,
+                    true,
+                );
+            }
+        }
+        _ if in_svg => {
+            for attr_name in href_attr_names(el) {
+                rewrite_or_strip_attr(
+                    state,
+                    el,
+                    &attr_name,
+                    StaticResourceKind::Image,
+                    false,
+                    true,
+                );
+            }
         }
         _ => {}
     }
 
     // Legacy `background` attribute on `<body>`/`<table>`/`<td>`.
     if el.get_attribute("background").is_some() {
-        rewrite_or_strip_attr(state, el, "background", StaticResourceKind::Image, false);
-    }
-    Ok(())
-}
-
-fn handle_removed_element(
-    state: &Arc<Mutex<RewriteState>>,
-    el: &mut Element<'_, '_>,
-    tag: &str,
-) -> bool {
-    match tag {
-        "base" | "noscript" => {
-            el.remove();
-            true
-        }
-        "script" => {
-            let ref_attr = decoded_attr(el, "src")
-                .or_else(|| decoded_attr(el, "href"))
-                .or_else(|| decoded_attr(el, "xlink:href"));
-            if let Some(src) = ref_attr {
-                let mut guard = state.lock();
-                let resolved = resolve_url(&guard.effective_base, &src)
-                    .map_or_else(|| src.trim().to_owned(), |(u, _)| u);
-                guard.record_missing(
-                    resolved,
-                    StaticResourceKind::ScriptStripped,
-                    StaticMissingReason::ActiveCodeRemoved,
-                );
-            }
-            el.remove();
-            true
-        }
-        "object" | "embed" | "applet" => {
-            let ref_attr = decoded_attr(el, "data")
-                .or_else(|| decoded_attr(el, "src"))
-                .or_else(|| decoded_attr(el, "codebase"));
-            if let Some(raw) = ref_attr {
-                let mut guard = state.lock();
-                let resolved = resolve_url(&guard.effective_base, &raw)
-                    .map_or_else(|| raw.trim().to_owned(), |(u, _)| u);
-                guard.record_missing(
-                    resolved,
-                    StaticResourceKind::Other,
-                    StaticMissingReason::ActiveCodeRemoved,
-                );
-            }
-            el.remove();
-            true
-        }
-        "set" | "animate" | "animatemotion" | "animatetransform" | "mpath" | "discard" => {
-            for attr_name in ["to", "from", "href", "xlink:href"] {
-                if let Some(raw) = decoded_attr(el, attr_name) {
-                    let trimmed = raw.trim();
-                    if normalized_scheme(trimmed).is_some() {
-                        let mut guard = state.lock();
-                        let resolved = resolve_url(&guard.effective_base, trimmed)
-                            .map_or_else(|| trimmed.to_owned(), |(u, _)| u);
-                        guard.record_missing(
-                            resolved,
-                            StaticResourceKind::Other,
-                            StaticMissingReason::ActiveCodeRemoved,
-                        );
-                    }
-                }
-            }
-            el.remove();
-            true
-        }
-        _ => false,
-    }
-}
-
-fn strip_universal_attrs(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
-    let mut to_remove: Vec<String> = Vec::new();
-    let mut ping_urls: Vec<String> = Vec::new();
-    let mut css_attrs: Vec<(String, String)> = Vec::new();
-
-    for attr in el.attributes() {
-        let name = attr.name();
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with("on") && lower.len() > 2 {
-            to_remove.push(name);
-        } else if lower == "ping" {
-            let raw = attr.value();
-            let decoded = decode_attribute_value(&raw);
-            for token in decoded.split_ascii_whitespace() {
-                ping_urls.push(token.to_owned());
-            }
-            to_remove.push(name);
-        } else if lower == "attributionsrc" {
-            let raw = attr.value();
-            let decoded = decode_attribute_value(&raw);
-            if !decoded.trim().is_empty() {
-                ping_urls.push(decoded.trim().to_owned());
-            }
-            to_remove.push(name);
-        } else if lower == "style" {
-            let raw = attr.value();
-            css_attrs.push((name, decode_attribute_value(&raw).into_owned()));
-        } else if SVG_PRESENTATION_URL_ATTRS.contains(&lower.as_str()) {
-            let raw = attr.value();
-            let decoded = decode_attribute_value(&raw);
-            if decoded.contains('(') || decoded.contains('\\') {
-                css_attrs.push((name, decoded.into_owned()));
-            }
-        }
-    }
-
-    for name in to_remove {
-        el.remove_attribute(&name);
-    }
-
-    if !ping_urls.is_empty() {
-        let mut guard = state.lock();
-        for raw in ping_urls {
-            let resolved = resolve_url(&guard.effective_base, &raw).map_or(raw, |(u, _)| u);
-            guard.record_missing(
-                resolved,
-                StaticResourceKind::Other,
-                StaticMissingReason::ExternalReferenceStripped,
-            );
-        }
-    }
-
-    for (attr_name, css) in css_attrs {
-        let rewritten = {
-            let mut guard = state.lock();
-            let base = guard.effective_base.clone();
-            let local_path = guard.local_path.clone();
-            let ns = Arc::clone(&guard.ns);
-            let mut local_missing = MissingCollector::default();
-            let out = rewrite_css_text(&css, &base, &local_path, &ns, &mut local_missing);
-            for item in local_missing.into_vec() {
-                guard.record_missing(item.url, item.kind, item.reason);
-            }
-            out
-        };
-        set_escaped_attr(el, &attr_name, &rewritten);
-    }
-}
-
-fn handle_meta(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
-    let is_refresh =
-        decoded_attr(el, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
-    if !is_refresh {
-        return;
-    }
-    if let Some(content) = decoded_attr(el, "content")
-        && let Some(target) = extract_meta_refresh_url(&content)
-    {
-        let mut guard = state.lock();
-        let resolved = resolve_url(&guard.effective_base, &target).map_or(target, |(u, _)| u);
-        guard.record_missing(
-            resolved,
-            StaticResourceKind::Document,
-            StaticMissingReason::ExternalReferenceStripped,
+        rewrite_or_strip_attr(
+            state,
+            el,
+            "background",
+            StaticResourceKind::Image,
+            false,
+            true,
         );
     }
-    el.remove();
+    Ok(())
 }
 
 fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
@@ -698,9 +715,10 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
             el.remove();
             return;
         };
-        let outcome = state
-            .lock()
-            .rewrite_ref(&raw_href, StaticResourceKind::Stylesheet, false);
+        let outcome =
+            state
+                .lock()
+                .rewrite_ref(&raw_href, StaticResourceKind::Stylesheet, false, false);
         match outcome {
             RefOutcome::Keep => {
                 set_escaped_attr(el, "rel", "stylesheet");
@@ -729,7 +747,7 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
         let normalized_rel = icon_rels.join(" ");
         let outcome = state
             .lock()
-            .rewrite_ref(&raw_href, StaticResourceKind::Image, false);
+            .rewrite_ref(&raw_href, StaticResourceKind::Image, false, true);
         match outcome {
             RefOutcome::Keep => {
                 set_escaped_attr(el, "rel", &normalized_rel);
@@ -759,88 +777,6 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
         );
     }
     el.remove();
-}
-
-fn record_stripped_srcset(
-    state: &Arc<Mutex<RewriteState>>,
-    srcset: &str,
-    kind: StaticResourceKind,
-) {
-    let mut rest = srcset.trim();
-    while !rest.is_empty() {
-        let (candidate, next) = split_next_srcset_candidate(rest);
-        rest = next;
-        let candidate = candidate.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        let url_part = match candidate.find(char::is_whitespace) {
-            Some(idx) => &candidate[..idx],
-            None => candidate,
-        };
-        let mut guard = state.lock();
-        let resolved = resolve_url(&guard.effective_base, url_part)
-            .map_or_else(|| url_part.to_owned(), |(u, _)| u);
-        guard.record_missing(
-            resolved,
-            kind,
-            StaticMissingReason::ExternalReferenceStripped,
-        );
-    }
-}
-
-fn handle_anchor(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
-    let mut badged = false;
-    rewrite_anchor_attr(state, el, "href", &mut badged);
-    rewrite_anchor_attr(state, el, "xlink:href", &mut badged);
-}
-
-fn rewrite_anchor_attr(
-    state: &Arc<Mutex<RewriteState>>,
-    el: &mut Element<'_, '_>,
-    attr_name: &str,
-    badged: &mut bool,
-) {
-    let Some(raw_href) = decoded_attr(el, attr_name) else {
-        return;
-    };
-    let outcome = state
-        .lock()
-        .rewrite_ref(&raw_href, StaticResourceKind::Document, true);
-    match outcome {
-        RefOutcome::Keep => {}
-        RefOutcome::Rewritten(rel) => set_escaped_attr(el, attr_name, &rel),
-        RefOutcome::Missing(url) => {
-            el.remove_attribute(attr_name);
-            set_escaped_attr(el, "data-goodfetch-missing", &url);
-            set_escaped_attr(el, "aria-disabled", "true");
-            if !*badged {
-                append_missing_badge(el, &url);
-                *badged = true;
-            }
-        }
-        RefOutcome::ActiveRemoved => {
-            el.remove_attribute(attr_name);
-            set_escaped_attr(el, "data-goodfetch-stripped", "active");
-        }
-    }
-}
-
-fn handle_img_or_source(
-    state: &Arc<Mutex<RewriteState>>,
-    el: &mut Element<'_, '_>,
-    kind: StaticResourceKind,
-    show_badge: bool,
-) {
-    rewrite_or_strip_attr(state, el, "src", kind, show_badge);
-    if let Some(srcset) = decoded_attr(el, "srcset") {
-        let rewritten = rewrite_srcset(state, &srcset, kind);
-        if rewritten.is_empty() {
-            el.remove_attribute("srcset");
-        } else {
-            set_escaped_attr(el, "srcset", &rewritten);
-        }
-    }
 }
 
 fn handle_frame(
@@ -891,100 +827,8 @@ fn handle_frame(
         }
     }
 
-    rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Frame, true);
+    rewrite_or_strip_attr(state, el, "src", StaticResourceKind::Frame, true, false);
     Ok(())
-}
-
-fn rewrite_or_strip_attr(
-    state: &Arc<Mutex<RewriteState>>,
-    el: &mut Element<'_, '_>,
-    attr_name: &str,
-    kind: StaticResourceKind,
-    show_badge: bool,
-) {
-    let Some(raw) = decoded_attr(el, attr_name) else {
-        return;
-    };
-    let outcome = state.lock().rewrite_ref(&raw, kind, false);
-    match outcome {
-        RefOutcome::Keep => {}
-        RefOutcome::Rewritten(rel) => set_escaped_attr(el, attr_name, &rel),
-        RefOutcome::Missing(url) => {
-            el.remove_attribute(attr_name);
-            set_escaped_attr(el, "data-goodfetch-missing", &url);
-            if show_badge {
-                append_missing_badge(el, &url);
-            }
-        }
-        RefOutcome::ActiveRemoved => {
-            el.remove_attribute(attr_name);
-            set_escaped_attr(el, "data-goodfetch-stripped", "active");
-        }
-    }
-}
-
-fn strip_external_attr(
-    state: &Arc<Mutex<RewriteState>>,
-    el: &mut Element<'_, '_>,
-    attr_name: &str,
-) {
-    let Some(raw) = decoded_attr(el, attr_name) else {
-        return;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return;
-    }
-    let resolved = {
-        let mut guard = state.lock();
-        let resolved = resolve_url(&guard.effective_base, trimmed)
-            .map_or_else(|| trimmed.to_owned(), |(u, _)| u);
-        let reason = if normalized_scheme(trimmed)
-            .is_some_and(|scheme| is_dangerous_scheme(&scheme, trimmed))
-        {
-            StaticMissingReason::ActiveCodeRemoved
-        } else {
-            StaticMissingReason::ExternalReferenceStripped
-        };
-        guard.record_missing(resolved.clone(), StaticResourceKind::Other, reason);
-        resolved
-    };
-    el.remove_attribute(attr_name);
-    set_escaped_attr(el, "data-goodfetch-missing", &resolved);
-}
-
-fn rewrite_srcset(
-    state: &Arc<Mutex<RewriteState>>,
-    srcset: &str,
-    kind: StaticResourceKind,
-) -> String {
-    let mut kept = Vec::new();
-    let mut rest = srcset.trim();
-    while !rest.is_empty() {
-        let (candidate, next) = split_next_srcset_candidate(rest);
-        rest = next;
-        let candidate = candidate.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        let (url_part, descriptor) = match candidate.find(char::is_whitespace) {
-            Some(idx) => (&candidate[..idx], candidate[idx..].trim()),
-            None => (candidate, ""),
-        };
-        let outcome = state.lock().rewrite_ref(url_part, kind, false);
-        match outcome {
-            RefOutcome::Keep => kept.push(candidate.to_owned()),
-            RefOutcome::Rewritten(rel) => {
-                if descriptor.is_empty() {
-                    kept.push(rel);
-                } else {
-                    kept.push(format!("{rel} {descriptor}"));
-                }
-            }
-            RefOutcome::Missing(_) | RefOutcome::ActiveRemoved => {}
-        }
-    }
-    kept.join(", ")
 }
 
 #[cfg(test)]

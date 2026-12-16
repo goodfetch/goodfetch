@@ -521,6 +521,14 @@ form = "opener"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "Foxhound"
+member = "compare_quality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Foxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
@@ -581,6 +589,14 @@ member = "start_batch"
 entry = "batch.start"
 words = ["start", "batch"]
 form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "compare_quality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_foxhound"

@@ -58,6 +58,7 @@ fn find_run_sqlite(root: &std::path::Path) -> std::path::PathBuf {
 /// Refuses unavailable required output before sending any request:
 /// `crawl.yield.min_documents` with default `records` output while
 /// `dataset.records` is `false` fails with `setting_not_applicable`.
+/// Covers: `setting:crawl.yield.min_documents`, `setting:crawl.yield.output`
 #[test]
 fn refuses_unavailable_required_output_before_sending() {
     let env = TestEnv::new();
@@ -174,6 +175,7 @@ fn blocked_seed_zero_passes_without_minimum_and_rejects_with_minimum_one() {
 /// A redirect, five pushed Records, a retry, and a second request hitting the
 /// same normalized final URL earn 1 credit total; a distinct mirror earns a
 /// second credit (2 total); a failed attempt earns 0.
+/// Covers: `setting:crawl.yield.min_documents`, `setting:crawl.yield.output`, `setting:crawl.yield.normalize_url`
 #[test]
 fn redirect_five_records_retry_and_duplicate_final_url_earn_one_distinct_mirror_earns_two() {
     let env = TestEnv::new();

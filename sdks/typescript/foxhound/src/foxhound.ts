@@ -334,7 +334,7 @@ export class Foxhound extends BaseConnection<
   /**
    * Compares field presence coverage, Record volume, blocked responses,
    * unavailable responses, and page failures across a bounded history window of
-   * crawl Runs (`run.compare_quality`, spec #4752, #4849).
+   * crawl Runs.
    *
    * @experimental
    */

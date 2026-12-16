@@ -52,7 +52,7 @@ async fn run_records_crawl(
     assert!(finished["error"].is_null(), "finish {run_id}: {finished}");
 }
 
-/// Disabled mode performs zero reads; invalid window, sample_size=0, and
+/// Disabled mode performs zero reads; invalid window, `sample_size=0`, and
 /// out-of-range basis points are refused before reading any Run.
 #[test]
 fn disabled_performs_zero_reads_and_invalid_params_are_refused() {
@@ -312,6 +312,7 @@ fn population_vs_sample_disappearing_vs_wrong_present_and_boundaries() {
 
 /// Suppresses conclusions on inaccessible history (without inventing zero or revealing rows),
 /// changed eligibility filter, and zero denominator while preserving known counts.
+/// Covers: `setting:crawl.yield.eligibility`
 #[test]
 fn suppresses_on_inaccessible_changed_eligibility_and_zero_denominator() {
     let env = TestEnv::new();
@@ -436,7 +437,7 @@ fn suppresses_on_inaccessible_changed_eligibility_and_zero_denominator() {
     );
 }
 
-/// Distinguishes blocked responses, response_unavailable, and page failures separately.
+/// Distinguishes blocked responses, `response_unavailable`, and page failures separately.
 #[test]
 fn distinguishes_blocked_unavailable_and_page_failure() {
     let counts = RequestCounts {

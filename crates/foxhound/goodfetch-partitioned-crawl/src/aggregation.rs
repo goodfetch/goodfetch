@@ -944,7 +944,10 @@ mod tests {
         let agg = aggregate_reports(&RunId::parse("crawl-union-pass").unwrap(), &[p0, p1]);
         assert_eq!(agg.lifecycle, Lifecycle::Finished);
         assert_eq!(agg.verdict, Verdict::Verified);
-        assert!(agg.verdict_reasons.is_empty());
+        assert_eq!(
+            agg.verdict_reasons,
+            [] as [goodfetch_protocol::run::AxisReason; 0]
+        );
         let yr: YieldReport =
             serde_json::from_value(agg.kind_parts["yield_report"].clone()).unwrap();
         assert_eq!(yr.qualified, Some(90));
@@ -1013,7 +1016,10 @@ mod tests {
         );
         assert_eq!(agg_running.lifecycle, Lifecycle::Running);
         assert_eq!(agg_running.verdict, Verdict::Verified);
-        assert!(agg_running.verdict_reasons.is_empty());
+        assert_eq!(
+            agg_running.verdict_reasons,
+            [] as [goodfetch_protocol::run::AxisReason; 0]
+        );
         let yr_running: YieldReport =
             serde_json::from_value(agg_running.kind_parts["yield_report"].clone()).unwrap();
         assert_eq!(yr_running.status, YieldStatus::Running);

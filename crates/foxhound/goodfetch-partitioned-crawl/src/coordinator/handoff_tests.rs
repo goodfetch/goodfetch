@@ -9612,6 +9612,35 @@ async fn reconcile_unacked_withdrawn_move(
     serde_json::from_value(raw).unwrap()
 }
 
+async fn place_unactivated_worker_b_epoch2_fence(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    snapshot_installed: bool,
+) {
+    if snapshot_installed {
+        let ack = install_moving_handoff_from(
+            session,
+            crawl_id,
+            source_run_id,
+            "worker-b",
+            1,
+            2,
+            DomainHandoffSnapshot {
+                domain_key: "moving.test".to_owned(),
+                seen_fingerprints: Vec::new(),
+                pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
+                domain_state: BTreeMap::new(),
+                useful_identities: Vec::new(),
+            },
+        )
+        .await;
+        assert!(ack.acked);
+    } else {
+        publish_single_slot_return_map(session, crawl_id, source_run_id, 2, "worker-b").await;
+    }
+}
+
 /// Regression for #4512 (Disprove R3 #1a): in `reconcile_withdrawn_target_moves`'s
 /// `None` branch, a fence with `fence.map_epoch <= map_epoch` can never belong
 /// to `withdrawn_member`'s later withdrawal (it belongs to an earlier unactivated
@@ -9646,28 +9675,13 @@ async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
         peer,
         move |mut session| async move {
             // Step 1: Epoch 2 `worker-b -> lead` places an unactivated fence.
-            if snapshot_installed {
-                let ack = install_moving_handoff_from(
-                    &session,
-                    &crawl_id,
-                    &source_run_id,
-                    "worker-b",
-                    1,
-                    2,
-                    DomainHandoffSnapshot {
-                        domain_key: "moving.test".to_owned(),
-                        seen_fingerprints: Vec::new(),
-                        pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
-                        domain_state: BTreeMap::new(),
-                        useful_identities: Vec::new(),
-                    },
-                )
-                .await;
-                assert!(ack.acked);
-            } else {
-                publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 2, "worker-b")
-                    .await;
-            }
+            place_unactivated_worker_b_epoch2_fence(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                snapshot_installed,
+            )
+            .await;
 
             // Step 2: Epoch 3 `worker-c` joined (unacked) and withdrew at epoch 4;
             // `on_member_removed`'s hold PublishMap dropped, so `reconcile_drain_batch`
@@ -9751,28 +9765,13 @@ async fn reconcile_withdrawn_target_unacked_preserves_prior_unactivated_source_p
         peer,
         move |mut session| async move {
             // Step 1: Epoch 2 `worker-b -> lead` places an unactivated fence.
-            if prior_snapshot_installed {
-                let ack = install_moving_handoff_from(
-                    &session,
-                    &crawl_id,
-                    &source_run_id,
-                    "worker-b",
-                    1,
-                    2,
-                    DomainHandoffSnapshot {
-                        domain_key: "moving.test".to_owned(),
-                        seen_fingerprints: Vec::new(),
-                        pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
-                        domain_state: BTreeMap::new(),
-                        useful_identities: Vec::new(),
-                    },
-                )
-                .await;
-                assert!(ack.acked);
-            } else {
-                publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 2, "worker-b")
-                    .await;
-            }
+            place_unactivated_worker_b_epoch2_fence(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                prior_snapshot_installed,
+            )
+            .await;
 
             // Step 2: Epoch 4 `worker-c` withdrawal PublishMap arrives with
             // `hold_incoming_from: {"moving.test": "worker-c"}`.

@@ -24,7 +24,7 @@ fn base_params(run_id: &str) -> RunCompareQualityParams {
     }
 }
 
-/// Covers: operation:run.compare_quality
+/// Covers: `operation:run.compare_quality`
 #[test]
 fn async_compare_quality_supports_disabled_refusals_and_closed() {
     let env = TestEnv::new();
@@ -70,7 +70,7 @@ fn async_compare_quality_supports_disabled_refusals_and_closed() {
     });
 }
 
-/// Covers: operation:run.compare_quality
+/// Covers: `operation:run.compare_quality`
 #[test]
 fn blocking_compare_quality_supports_disabled_and_refusals() {
     let env = TestEnv::new();

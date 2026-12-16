@@ -115,6 +115,14 @@ form = "opener"
 
 [[member]]
 package = "@goodfetch/foxhound"
+receiver = "Foxhound"
+member = "compareQuality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
 receiver = "BatchRun"
 member = "append"
 entry = "batch.append"

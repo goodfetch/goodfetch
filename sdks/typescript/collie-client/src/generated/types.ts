@@ -2174,8 +2174,6 @@ export type NotificationData = FullNotification | ThinNotification;
  * A table of the Operator policy: what it sets, what it sets and locks, and
  * its caps.
  *
- * @experimental
- *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyTable".
  */
@@ -2575,6 +2573,15 @@ export type PluginResourceLimit = "memory" | "cpu_time" | "processes" | "open_fi
  * via the `definition` "PluginSetupComponent".
  */
 export type PluginSetupComponent = "sandbox_helper" | "filter_broker";
+/**
+ * Confirmation state of a settings edit and its Audit log entry.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SettingsEditConfirmation".
+ */
+export type SettingsEditConfirmation = "confirmed";
 /**
  * Whether the state a Run index row points at is there (ADRs 0031 and
  * 0036).
@@ -13182,7 +13189,8 @@ export interface PolicyWriteParams {
   digest: string;
 }
 /**
- * What `config.policy_write` answers.
+ * What `config.policy_write` answers once the change and its Audit log entry
+ * are confirmed.
  *
  * @experimental
  *
@@ -13191,8 +13199,12 @@ export interface PolicyWriteParams {
  */
 export interface PolicyWritten {
   /**
-   * Each key the write changed, with its values before and after, as the
-   * Audit log records them.
+   * Confirmation state of the write and its Audit log record (`confirmed`).
+   */
+  confirmation?: SettingsEditConfirmation & string;
+  /**
+   * Each key the write changed, with its protected values before and after,
+   * as the Audit log records them.
    */
   diff: SettingDiff[];
   /**
@@ -13202,8 +13214,6 @@ export interface PolicyWritten {
 }
 /**
  * One key's values before and after a write.
- *
- * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SettingDiff".
@@ -17040,6 +17050,30 @@ export interface SettingUnknownDetails {
   layer?: SettingsLayer | null;
 }
 /**
+ * What `settings_audit_unconfirmed` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SettingsAuditUnconfirmedDetails".
+ */
+export interface SettingsAuditUnconfirmedDetails {
+  /**
+   * Always `true`: the settings file was replaced and the change took effect.
+   */
+  applied: boolean;
+  /**
+   * Each key the write changed, with protected values before and after.
+   */
+  diff?: SettingDiff[];
+  /**
+   * The Operator policy's digest after replacement, when the Operator policy changed.
+   */
+  digest?: string | null;
+  /**
+   * Which machine settings layer was updated.
+   */
+  layer: SettingsLayer;
+}
+/**
  * What `config.explain` answers and `config explain --json` prints:
  * every setting's effective value, the layer that set it and the layer
  * that locked it (ADR 0028), and the files read.
@@ -17627,7 +17661,8 @@ export interface UserChange {
   };
 }
 /**
- * What `config.user_write` answers.
+ * What `config.user_write` answers once the change and its Audit log entry
+ * are confirmed.
  *
  * @experimental
  *
@@ -17636,7 +17671,11 @@ export interface UserChange {
  */
 export interface UserConfigurationWritten {
   /**
-   * Each key the write changed, with its values before and after.
+   * Confirmation state of the write and its Audit log record (`confirmed`).
+   */
+  confirmation?: SettingsEditConfirmation & string;
+  /**
+   * Each key the write changed, with its protected values before and after.
    */
   diff: SettingDiff[];
 }

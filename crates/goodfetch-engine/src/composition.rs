@@ -784,7 +784,7 @@ impl<'read> ReadParams<'read> {
 }
 
 /// A call started by [`PreparedHandler::call`]: its boxed answer future, and whether
-/// a guard opted into cooperative cancellation settlement before returning.
+/// its handler or guard opted into cooperative cancellation settlement before returning.
 pub(crate) struct StartedCall {
     pub(crate) answer: Answer,
     pub(crate) settles_cancellation: bool,
@@ -821,6 +821,7 @@ type Call = dyn for<'params> Fn(
         CallContext,
         &[GuardEntry],
         Option<CallError>,
+        bool,
     ) -> Result<StartedCall, CallError>
     + Send
     + Sync;
@@ -848,6 +849,7 @@ pub struct Handler {
     encloses: Arc<[Enclose]>,
     streams: bool,
     input: Option<(&'static str, usize)>,
+    settles_cancellation: bool,
 }
 
 impl Handler {
@@ -868,7 +870,8 @@ impl Handler {
         let call = move |params: Params<'_>,
                          context: CallContext,
                          guards: &[GuardEntry],
-                         refusal: Option<CallError>|
+                         refusal: Option<CallError>,
+                         settles_cancellation: bool|
               -> Result<StartedCall, CallError> {
             // The one read of the params (ADR 0140's E1): into `P`, and in
             // the same pass what dispatch takes of them. It changes
@@ -904,7 +907,7 @@ impl Handler {
                     let result = answering.await?;
                     Answered::of(&id, &result)
                 }),
-                settles_cancellation: false,
+                settles_cancellation,
             })
         };
         Self {
@@ -914,7 +917,16 @@ impl Handler {
             encloses: Arc::new([]),
             streams: false,
             input: None,
+            settles_cancellation: false,
         }
+    }
+
+    /// The same handler, whose cancellable calls settle cancellation
+    /// cooperatively before returning instead of being aborted on `$/cancel`.
+    #[must_use]
+    pub fn settling_cancellation(mut self) -> Self {
+        self.settles_cancellation = true;
+        self
     }
 
     /// The same handler, whose calls stream notifications under the credits
@@ -1019,10 +1031,22 @@ impl PreparedHandler<'_> {
     ) -> Result<StartedCall, CallError> {
         let handler = self.handler;
         if handler.encloses.is_empty() || !handler.operation.cancellable {
-            return (handler.call)(params, context, self.guards, self.refusal);
+            return (handler.call)(
+                params,
+                context,
+                self.guards,
+                self.refusal,
+                handler.settles_cancellation,
+            );
         }
         let enclosed = context.clone();
-        let started = (handler.call)(params, context, self.guards, self.refusal)?;
+        let started = (handler.call)(
+            params,
+            context,
+            self.guards,
+            self.refusal,
+            handler.settles_cancellation,
+        )?;
         let answer = handler
             .encloses
             .iter()

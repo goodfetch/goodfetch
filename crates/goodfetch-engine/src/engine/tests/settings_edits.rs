@@ -27,8 +27,15 @@ use serde_json::{Value, json};
 
 use super::consent_walls::{audit_entries, unrecordable};
 use super::run::call;
-use super::{Client, attached_on, engine_with, per_major};
-use crate::settings_editor::LOCK_FILE;
+use super::{
+    Client, attached_on, attached_on_runtime, cancel, dependencies, engine_with, per_major,
+};
+use crate::audit::settings_journal::{
+    SETTINGS_JOURNAL_FILE as JOURNAL_FILE, SETTINGS_LOCK_FILE as LOCK_FILE,
+};
+use crate::engine::Dependencies;
+use crate::home::Home;
+use crate::tasks::BlockingPolicy;
 
 const POLICY: &str =
     "# Kept by the platform team.\nversion = \"0.1\"\n\n[cap.timeout]\nrun = 900000\n";
@@ -207,12 +214,276 @@ fn a_policy_write_sent_again_after_it_was_made_answers_as_written() {
     assert_eq!(
         (
             &again["result"]["digest"],
+            &again["result"]["diff"],
+            &again["result"]["confirmation"],
             recorded(&env, "operator_policy_written").len(),
             written.contains("run = 600000"),
         ),
-        (&first["result"]["digest"], 1, true),
+        (
+            &first["result"]["digest"],
+            &json!([]),
+            &json!("confirmed"),
+            1,
+            true
+        ),
         "{again}"
     );
+}
+
+/// Equal contents alone cannot prove authorship or establish confirmation:
+/// an external hand edit with identical entries refuses a stale
+/// `config.policy_write` with `policy_conflict` and records no Audit event
+/// (#4942).
+///
+/// Covers: `operation:config.policy_write`, `error:policy_conflict`
+#[test]
+fn stale_policy_retry_refuses_equal_external_hand_edit() {
+    let hand_env = TestEnv::new();
+    write(&hand_env, OPERATOR_POLICY_FILE, POLICY);
+    let hand_policy_path = file(&hand_env, OPERATOR_POLICY_FILE);
+    let equal_hand_edit = POLICY.replace("run = 900000", "run = 600000");
+
+    let (hand_read, hand_retry) = attached_on(
+        &engine_with(Product::Collie, None),
+        &hand_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            std::fs::write(&hand_policy_path, &equal_hand_edit).unwrap();
+            let retry = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            (read, retry)
+        },
+    );
+
+    assert_eq!(
+        (
+            &hand_retry["error"]["data"]["code"],
+            &hand_retry["error"]["data"]["digest"],
+            recorded(&hand_env, "operator_policy_written").len(),
+        ),
+        (&json!("policy_conflict"), &hand_read["result"]["digest"], 0),
+        "{hand_retry}"
+    );
+}
+
+/// An unconfirmed prior `config.policy_write` refuses confirmation while Audit
+/// storage is down, refuses another surface's stale retry with
+/// `policy_conflict`, and once storage recovers recovers the original
+/// publication once with accurate attribution so the original surface's stale
+/// retry succeeds with an unchanged diff (#4942).
+///
+/// Covers: `operation:config.policy_write`, `error:policy_conflict`, `error:settings_audit_unconfirmed`
+#[test]
+fn stale_policy_retry_refuses_unresolved_evidence_until_recovered() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+
+    let (orig_digest, first_unconfirmed, same_actor_still_down, params) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let orig_digest = read["result"]["digest"].clone();
+            unrecordable(&home);
+            let params = json!({
+                "digest": orig_digest,
+                "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+            });
+            let first = call(&mut client, 2, "config.policy_write", params.clone()).await;
+            let retry = call(&mut client, 3, "config.policy_write", params.clone()).await;
+            (orig_digest, first, retry, params)
+        },
+    );
+
+    let applied_digest = first_unconfirmed["error"]["data"]["digest"].clone();
+    assert_eq!(
+        (
+            &first_unconfirmed["error"]["data"]["code"],
+            &first_unconfirmed["error"]["data"]["applied"],
+            &same_actor_still_down["error"]["data"]["code"],
+            &same_actor_still_down["error"]["data"]["applied"],
+            &same_actor_still_down["error"]["data"]["digest"],
+        ),
+        (
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &applied_digest,
+        ),
+        "first={first_unconfirmed} retry={same_actor_still_down}"
+    );
+
+    let retry_as = |surface: &'static str, body: Value| {
+        attached_on(
+            &engine_with(Product::Collie, None),
+            &env,
+            move |mut client| async move {
+                opened(&mut client, surface, "collie").await;
+                call(&mut client, 1, "config.policy_write", body).await
+            },
+        )
+    };
+
+    // Another surface retrying while Audit is down gets `policy_conflict`.
+    let other_while_down = retry_as("cli", params.clone());
+    assert_eq!(
+        other_while_down["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{other_while_down}"
+    );
+
+    // Restore Audit storage: another surface recovers the original `kennel`
+    // entry once but still receives `policy_conflict`.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let other_after_restore = retry_as("cli", params.clone());
+    assert_eq!(
+        other_after_restore["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{other_after_restore}"
+    );
+
+    // Original surface retrying on a fresh engine start gets Confirmed with
+    // current digest and unchanged diff, without another write or Audit event.
+    let same_after_restore = retry_as(
+        "kennel",
+        json!({
+            "digest": orig_digest,
+            "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+        }),
+    );
+    assert_eq!(
+        (
+            &same_after_restore["error"],
+            &same_after_restore["result"]["digest"],
+            &same_after_restore["result"]["diff"],
+            &same_after_restore["result"]["confirmation"],
+        ),
+        (
+            &Value::Null,
+            &applied_digest,
+            &json!([]),
+            &json!("confirmed")
+        ),
+        "{same_after_restore}"
+    );
+
+    let entries = audit_entries(&env);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["kind"], json!("operator_policy_written"));
+    assert_eq!(entries[0]["surface"], json!("kennel"));
+}
+
+/// A differing stale `config.policy_write` returns `policy_conflict` and leaves
+/// the winning file, Audit event count, and redacted protected diff intact
+/// across a fresh start, while `config.user_write` keeps its own rules (#4942).
+///
+/// Covers: `operation:config.policy_write`, `operation:config.user_write`, `error:policy_conflict`
+#[test]
+fn differing_stale_policy_write_returns_policy_conflict_and_preserves_winning_protected_diff() {
+    let env = TestEnv::new();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+    let secret_cookie = "session=top-secret-policy-cookie-4942";
+
+    let (read, winner, stale_conflict) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let winner = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [
+                        { "table": "cap", "key": "timeout.run", "value": 600_000 },
+                        {
+                            "table": "settings",
+                            "key": "session.source",
+                            "value": {
+                                "kind": "cookie_header",
+                                "header": secret_cookie,
+                                "domain": "example.com",
+                            },
+                        },
+                    ],
+                }),
+            )
+            .await;
+            let stale_conflict = call(
+                &mut client,
+                3,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 300_000 }],
+                }),
+            )
+            .await;
+            (read, winner, stale_conflict)
+        },
+    );
+
+    assert_eq!(winner["error"], Value::Null, "{winner}");
+    assert_eq!(
+        (
+            &stale_conflict["error"]["data"]["code"],
+            &stale_conflict["error"]["data"]["digest"],
+            &stale_conflict["error"]["data"]["current"],
+        ),
+        (
+            &json!("policy_conflict"),
+            &read["result"]["digest"],
+            &winner["result"]["digest"],
+        ),
+        "{stale_conflict}"
+    );
+
+    // Fresh engine start: winning file, single protected Audit event, and
+    // unaffected `config.user_write` rules.
+    let (re_read, exported, user_written) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let re_read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let exported = call(&mut client, 2, "audit.export", json!({})).await;
+            let user_written = call(
+                &mut client,
+                3,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 45_000 }] }),
+            )
+            .await;
+            (re_read, exported, user_written)
+        },
+    );
+
+    assert_eq!(re_read["result"]["digest"], winner["result"]["digest"]);
+    assert_eq!(user_written["error"], Value::Null, "{user_written}");
+    assert!(
+        !exported.to_string().contains(secret_cookie),
+        "Audit export must redact policy cookie_header: {exported}"
+    );
+    let entries = exported["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{exported}");
+    assert_eq!(entries[0]["details"]["diff"], winner["result"]["diff"]);
+    let file_text = std::fs::read_to_string(file(&env, OPERATOR_POLICY_FILE)).unwrap();
+    assert!(file_text.contains("run = 600000"), "{file_text}");
+    assert!(!file_text.contains("run = 300000"), "{file_text}");
 }
 
 /// A user-level value written from the Kennel takes effect: `config.explain`
@@ -420,10 +691,11 @@ fn a_policy_write_with_no_changes_writes_the_file_its_digest_names() {
 }
 
 /// A user-level value the Audit log cannot record is written all the same,
-/// and the write answers `internal_error` saying the entry is missing
-/// rather than succeeding unrecorded.
+/// and the write answers typed `settings_audit_unconfirmed` (`applied: true`)
+/// rather than claiming confirmation; once storage recovers, restarting twice
+/// recovers exactly one original Audit entry without rewriting the file (#4941).
 ///
-/// Covers: `operation:config.user_write`
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`
 #[test]
 fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
     let env = TestEnv::new();
@@ -447,13 +719,792 @@ fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
 
     assert_eq!(
         (
-            &written["error"]["code"],
+            &written["error"]["data"]["code"],
+            &written["error"]["data"]["applied"],
+            &written["error"]["data"]["layer"],
+            &written["error"]["data"]["diff"],
             std::fs::read_to_string(file(&env, USER_CONFIGURATION_FILE))
                 .unwrap()
                 .contains("navigation = 45000"),
         ),
-        (&json!(-32603), true),
+        (
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &json!("user_configuration"),
+            &json!([{ "key": "timeout.navigation", "before": null, "after": 45_000 }]),
+            true,
+        ),
         "{written}"
+    );
+
+    // Restore Audit storage, restart twice, and verify exactly one original
+    // Audit entry is recovered without duplicating or touching the file.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let exported_first = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+    let exported_second = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+
+    let first_entries = exported_first["result"]["entries"].as_array().unwrap();
+    let second_entries = exported_second["result"]["entries"].as_array().unwrap();
+    assert_eq!(first_entries.len(), 1, "{exported_first}");
+    assert_eq!(second_entries.len(), 1, "{exported_second}");
+    assert_eq!(
+        first_entries[0]["kind"],
+        json!("user_configuration_written")
+    );
+    assert_eq!(first_entries[0]["surface"], json!("kennel"));
+    assert_eq!(
+        first_entries[0]["details"],
+        json!({ "diff": [{ "key": "timeout.navigation", "before": null, "after": 45_000 }] })
+    );
+    assert_eq!(first_entries[0]["hash"], second_entries[0]["hash"]);
+}
+
+/// If recoverable Audit attribution proof cannot be saved before replacement,
+/// both `config.user_write` and `config.policy_write` refuse BEFORE touching
+/// the settings file with `file_write_failed` (`replaced: false`) (#4941).
+///
+/// Covers: `operation:config.policy_write`, `operation:config.user_write`, `error:file_write_failed`
+#[test]
+fn settings_edit_refuses_before_replacement_when_recovery_proof_is_unavailable() {
+    let env = TestEnv::new();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+    // Obstruct the durable recovery journal path with a directory.
+    std::fs::create_dir_all(file(&env, JOURNAL_FILE)).unwrap();
+
+    let (policy_failed, user_failed) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let policy_failed = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            let user_failed = call(
+                &mut client,
+                3,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 45_000 }] }),
+            )
+            .await;
+            (policy_failed, user_failed)
+        },
+    );
+
+    assert_eq!(
+        policy_failed["error"]["data"]["code"],
+        json!("file_write_failed"),
+        "{policy_failed}"
+    );
+    assert_eq!(
+        policy_failed["error"]["data"]["reason"],
+        json!("is_a_directory"),
+        "{policy_failed}"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        policy_failed["error"]["data"]["os_code"],
+        json!("EISDIR"),
+        "{policy_failed}"
+    );
+    assert!(
+        !policy_failed["error"]["data"]["replaced"]
+            .as_bool()
+            .unwrap_or(false),
+        "{policy_failed}"
+    );
+    assert_eq!(
+        user_failed["error"]["data"]["code"],
+        json!("file_write_failed"),
+        "{user_failed}"
+    );
+    assert!(
+        !user_failed["error"]["data"]["replaced"]
+            .as_bool()
+            .unwrap_or(false),
+        "{user_failed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(file(&env, OPERATOR_POLICY_FILE)).unwrap(),
+        POLICY
+    );
+    assert!(!file(&env, USER_CONFIGURATION_FILE).exists());
+    assert_eq!(audit_entries(&env), Vec::<Value>::new());
+}
+
+/// A settings edit cancelled before replacement answers `call_cancelled` and
+/// leaves the settings file and Audit log untouched (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:call_cancelled`
+#[test]
+fn a_cancelled_settings_edit_before_replacement_writes_nothing() {
+    let env = TestEnv::new();
+
+    let reply = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            client
+                .send(&[
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "config.user_write",
+                        "params": { "changes": [{ "key": "timeout.navigation", "value": 45_000 }] },
+                    }),
+                    cancel(1),
+                ])
+                .await;
+            client.next().await.unwrap()
+        },
+    );
+
+    assert_eq!(
+        (
+            &reply["error"]["data"]["code"],
+            &reply["error"]["data"]["by"],
+        ),
+        (&json!("call_cancelled"), &json!("client")),
+        "{reply}"
+    );
+    assert!(!file(&env, USER_CONFIGURATION_FILE).exists());
+    assert_eq!(audit_entries(&env), Vec::<Value>::new());
+}
+
+/// Cancelling a settings edit *after* file replacement (while Audit recording
+/// is blocked on SQLite under `BlockingPolicy::Threads`) settles cooperatively
+/// as `settings_audit_unconfirmed` (`applied: true`) instead of `call_cancelled`,
+/// preserves the effective file, and recovers exactly one original Audit entry
+/// on restart (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`, `operation:audit.export`, `operation:audit.verify`
+#[test]
+fn a_cancelled_settings_edit_after_replacement_returns_audit_unconfirmed_and_recovers_once() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    let user_path = file(&env, USER_CONFIGURATION_FILE);
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let threads_deps = |env: &TestEnv| Dependencies {
+        blocking: BlockingPolicy::Threads,
+        ..dependencies(env)
+    };
+
+    // Prime the Audit SQLite store so an external `BEGIN IMMEDIATE` holds the
+    // write lock cleanly while the second write's `record_intent` waits on it.
+    let primed = attached_on_runtime(
+        &runtime,
+        &engine_with(Product::Collie, None),
+        || threads_deps(&env),
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.run", "value": 120_000 }] }),
+            )
+            .await
+        },
+    );
+    assert_eq!(primed["error"], Value::Null, "{primed}");
+
+    let reply = attached_on_runtime(
+        &runtime,
+        &engine_with(Product::Collie, None),
+        || threads_deps(&env),
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let audit_db = Home::new(home).audit_log();
+            let blocker = rusqlite::Connection::open(&audit_db).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "config.user_write",
+                    "params": { "changes": [{ "key": "timeout.navigation", "value": 77_000 }] },
+                })])
+                .await;
+
+            // Wait until the blocking thread finishes replacing the settings
+            // file and releases the settings lock into `record_intent`.
+            let mut replaced = false;
+            for _ in 0..400 {
+                if std::fs::read_to_string(&user_path)
+                    .is_ok_and(|text| text.contains("navigation = 77000"))
+                {
+                    replaced = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                replaced,
+                "expected settings file replacement to complete before cancellation"
+            );
+
+            client.send(&[cancel(2)]).await;
+            let reply = tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .expect("settled post-replacement cancel must answer promptly")
+                .unwrap();
+            blocker.execute_batch("ROLLBACK;").unwrap();
+            drop(blocker);
+            reply
+        },
+    );
+
+    assert_eq!(
+        (
+            &reply["error"]["data"]["code"],
+            &reply["error"]["data"]["applied"],
+            &reply["error"]["data"]["layer"],
+            &reply["error"]["data"]["diff"],
+        ),
+        (
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &json!("user_configuration"),
+            &json!([{ "key": "timeout.navigation", "before": null, "after": 77_000 }]),
+        ),
+        "{reply}"
+    );
+    assert!(
+        std::fs::read_to_string(file(&env, USER_CONFIGURATION_FILE))
+            .unwrap()
+            .contains("navigation = 77000")
+    );
+
+    // Restart twice under `BlockingPolicy::Threads` and verify single
+    // idempotent Audit recovery and an intact chain.
+    let (exported_one, verified_one) = attached_on_runtime(
+        &runtime,
+        &engine_with(Product::Collie, None),
+        || threads_deps(&env),
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            let exported = call(&mut client, 1, "audit.export", json!({})).await;
+            let verified = call(&mut client, 2, "audit.verify", json!({})).await;
+            (exported, verified)
+        },
+    );
+    let exported_two = attached_on_runtime(
+        &runtime,
+        &engine_with(Product::Collie, None),
+        || threads_deps(&env),
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+
+    let entries_one = exported_one["result"]["entries"].as_array().unwrap();
+    let entries_two = exported_two["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries_one.len(), 2, "{exported_one}");
+    assert_eq!(entries_two.len(), 2, "{exported_two}");
+    assert_eq!(entries_one[1]["surface"], json!("kennel"));
+    assert_eq!(
+        entries_one[1]["details"]["diff"][0]["key"],
+        json!("timeout.navigation")
+    );
+    assert_eq!(entries_one[1]["hash"], entries_two[1]["hash"]);
+    assert_eq!(
+        verified_one["result"],
+        json!({ "intact": true, "entries": 2 })
+    );
+}
+
+/// Historical `confirmed_policies` entries never authorize a stale retry once
+/// a later engine publication superseded them: both a revert + external hand
+/// edit, an unconfirmed `D2 -> D1` pending write, and a non-`policy_write`
+/// Operator policy edit refuse stale retries with `policy_conflict` (#4942).
+///
+/// Covers: `operation:config.policy_write`, `error:policy_conflict`
+#[test]
+fn stale_policy_retry_refuses_superseded_history_and_unconfirmed_pending_writes() {
+    // Scenario 1: kennel publishes D0 -> D1 (confirmed), cli reverts D1 -> D0
+    // (confirmed), external hand edit rewrites D0 -> D1; kennel retries D0 -> D1.
+    let revert_env = TestEnv::new();
+    write(&revert_env, OPERATOR_POLICY_FILE, POLICY);
+    let revert_policy_path = file(&revert_env, OPERATOR_POLICY_FILE);
+
+    let (d0, d1_text) = attached_on(
+        &engine_with(Product::Collie, None),
+        &revert_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let d0 = read["result"]["digest"].clone();
+            let first = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            assert_eq!(first["error"], Value::Null, "{first}");
+            (d0, std::fs::read_to_string(&revert_policy_path).unwrap())
+        },
+    );
+    let reverted = attached_on(
+        &engine_with(Product::Collie, None),
+        &revert_env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 900_000 }],
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(reverted["error"], Value::Null, "{reverted}");
+    std::fs::write(file(&revert_env, OPERATOR_POLICY_FILE), &d1_text).unwrap();
+    let revert_retry = attached_on(
+        &engine_with(Product::Collie, None),
+        &revert_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        revert_retry["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{revert_retry}"
+    );
+    assert_eq!(recorded(&revert_env, "operator_policy_written").len(), 2);
+
+    // Scenario 2: kennel publishes D0 -> D1 (confirmed), cli publishes D1 -> D2
+    // (confirmed), then cli publishes D2 -> D1 while Audit is down; kennel
+    // retries stale D0 -> D1 while Audit is still down.
+    let pending_env = TestEnv::new();
+    let pending_home = pending_env.home().to_path_buf();
+    write(&pending_env, OPERATOR_POLICY_FILE, POLICY);
+    let d0 = attached_on(
+        &engine_with(Product::Collie, None),
+        &pending_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let d0 = read["result"]["digest"].clone();
+            let w1 = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            assert_eq!(w1["error"], Value::Null, "{w1}");
+            d0
+        },
+    );
+    let d2 = attached_on(
+        &engine_with(Product::Collie, None),
+        &pending_env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let w2 = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 300_000 }],
+                }),
+            )
+            .await;
+            assert_eq!(w2["error"], Value::Null, "{w2}");
+            w2["result"]["digest"].clone()
+        },
+    );
+    std::fs::remove_file(Home::new(pending_home.clone()).audit_log()).unwrap();
+    unrecordable(&pending_home);
+    let unconfirmed = attached_on(
+        &engine_with(Product::Collie, None),
+        &pending_env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.policy_write",
+                json!({
+                    "digest": d2,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        unconfirmed["error"]["data"]["code"],
+        json!("settings_audit_unconfirmed"),
+        "{unconfirmed}"
+    );
+    let stale_while_other_pending = attached_on(
+        &engine_with(Product::Collie, None),
+        &pending_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        stale_while_other_pending["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{stale_while_other_pending}"
+    );
+
+    // Scenario 3: non-`config.policy_write` Operator policy edit (`needs_you`)
+    // supersedes prior `confirmed_policy` so hand-reverting to D1 refuses retry.
+    let other_op_env = TestEnv::new();
+    write(&other_op_env, OPERATOR_POLICY_FILE, POLICY);
+    let other_policy_path = file(&other_op_env, OPERATOR_POLICY_FILE);
+    let (d0, d1_text) = attached_on(
+        &engine_with(Product::Collie, None),
+        &other_op_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let d0 = read["result"]["digest"].clone();
+            let w1 = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            assert_eq!(w1["error"], Value::Null, "{w1}");
+            let d1_text = std::fs::read_to_string(&other_policy_path).unwrap();
+            let denied = call(
+                &mut client,
+                3,
+                "needs_you.deny_wall_domain",
+                json!({ "domain": "superseded.test", "reason": "operator policy update" }),
+            )
+            .await;
+            assert_eq!(denied["error"], Value::Null, "{denied}");
+            (d0, d1_text)
+        },
+    );
+    std::fs::write(file(&other_op_env, OPERATOR_POLICY_FILE), &d1_text).unwrap();
+    let after_non_policy_write = attached_on(
+        &engine_with(Product::Collie, None),
+        &other_op_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.policy_write",
+                json!({
+                    "digest": d0,
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        after_non_policy_write["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{after_non_policy_write}"
+    );
+}
+
+/// Deleting and recreating `settings-audit-journal.json` while `audit-log.sqlite`
+/// persists under the same fixed clock never regenerates a colliding
+/// `idempotency_key` that silently drops the new settings edit (#4941).
+///
+/// Covers: `operation:config.user_write`, `operation:audit.export`
+#[test]
+fn recreated_settings_journal_under_fixed_clock_does_not_collide_with_prior_idempotent_entries() {
+    let env = TestEnv::new();
+    let journal_path = file(&env, JOURNAL_FILE);
+
+    let first = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 45_000 }] }),
+            )
+            .await
+        },
+    );
+    assert_eq!(first["error"], Value::Null, "{first}");
+    assert_eq!(audit_entries(&env).len(), 1);
+
+    // Delete the journal while preserving `audit-log.sqlite`, then run another
+    // edit in the same process under the exact same fixed test clock.
+    std::fs::remove_file(&journal_path).unwrap();
+
+    let second = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.run", "value": 90_000 }] }),
+            )
+            .await
+        },
+    );
+    assert_eq!(second["error"], Value::Null, "{second}");
+
+    let entries = audit_entries(&env);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(
+        entries[1]["details"]["diff"][0]["key"],
+        json!("timeout.run")
+    );
+    assert_eq!(entries[1]["details"]["diff"][0]["after"], json!(90_000));
+}
+
+/// Failure after SQLite append before acknowledgement (head-file write failure)
+/// reports `settings_audit_unconfirmed`, and once the head file is writable
+/// again, restarting twice recovers/repairs the head file with exactly one
+/// Audit entry and an intact chain (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`, `operation:audit.verify`
+#[test]
+fn failure_after_audit_append_before_ack_recovers_single_entry_without_duplication() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    // Allow audit-log.sqlite to commit, but obstruct audit-log-head.json so
+    // confirmation fails after append before acknowledgement.
+    std::fs::create_dir_all(Home::new(home.clone()).audit_log_head()).unwrap();
+
+    let written = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 33_000 }] }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(
+        written["error"]["data"]["code"],
+        json!("settings_audit_unconfirmed"),
+        "{written}"
+    );
+    assert_eq!(written["error"]["data"]["applied"], json!(true));
+    assert_eq!(audit_entries(&env).len(), 1);
+
+    // Clear the head-file obstruction and restart twice.
+    std::fs::remove_dir_all(Home::new(home).audit_log_head()).unwrap();
+    let (verified_one, exported_one) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let verified = call(&mut client, 1, "audit.verify", json!({})).await;
+            let exported = call(&mut client, 2, "audit.export", json!({})).await;
+            (verified, exported)
+        },
+    );
+    let verified_two = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.verify", json!({})).await
+        },
+    );
+
+    assert_eq!(
+        verified_one["result"],
+        json!({ "intact": true, "entries": 1 })
+    );
+    assert_eq!(
+        verified_two["result"],
+        json!({ "intact": true, "entries": 1 })
+    );
+    assert_eq!(
+        exported_one["result"]["entries"].as_array().unwrap().len(),
+        1
+    );
+}
+
+/// Recovering an unconfirmed edit after another writer interleaves preserves
+/// the later writer's file change, attributes each entry to its original
+/// surface and actor, and redacts sensitive `session.source` `cookie_header`
+/// values in diffs, recovery journal, and Audit export (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`, `operation:audit.export`
+#[test]
+fn interleaved_writer_and_restart_preserve_original_attribution_and_redact_sensitive_diff() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    let secret_cookie = "session=super-secret-cookie-value-4941";
+
+    // Writer A (surface: kennel) sets a sensitive cookie_header while Audit is down.
+    let first = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            unrecordable(&home);
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "session.source",
+                        "value": {
+                            "kind": "cookie_header",
+                            "header": secret_cookie,
+                            "domain": "example.com",
+                        },
+                    }],
+                }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(
+        first["error"]["data"]["code"],
+        json!("settings_audit_unconfirmed"),
+        "{first}"
+    );
+    assert!(
+        !first.to_string().contains(secret_cookie),
+        "unconfirmed error must redact raw cookie_header: {first}"
+    );
+    let journal_text = std::fs::read_to_string(file(&env, JOURNAL_FILE)).unwrap();
+    assert!(
+        !journal_text.contains(secret_cookie),
+        "recovery journal must never persist raw cookie_header: {journal_text}"
+    );
+
+    // Restore Audit storage, then Writer B (surface: cli) edits another key.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let second = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.run", "value": 90_000 }] }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(second["error"], Value::Null, "{second}");
+    assert_eq!(second["result"]["confirmation"], json!("confirmed"));
+
+    // Restart again and inspect the file + Audit export.
+    let exported = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+
+    let file_text = std::fs::read_to_string(file(&env, USER_CONFIGURATION_FILE)).unwrap();
+    assert!(
+        file_text.contains("run = 90000"),
+        "later writer edit must not be overwritten: {file_text}"
+    );
+    assert!(
+        file_text.contains("cookie_header"),
+        "earlier writer edit must remain effective: {file_text}"
+    );
+    assert!(
+        !exported.to_string().contains(secret_cookie),
+        "Audit export must never disclose raw cookie_header: {exported}"
+    );
+    let entries = exported["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{exported}");
+    assert_eq!(entries[0]["surface"], json!("kennel"));
+    assert_eq!(
+        entries[0]["details"]["diff"][0]["after"]["header"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(entries[1]["surface"], json!("cli"));
+    assert_eq!(
+        entries[1]["details"]["diff"][0]["key"],
+        json!("timeout.run")
     );
 }
 

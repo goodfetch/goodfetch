@@ -380,6 +380,38 @@ fn an_exported_log_verifies_intact_and_an_edit_to_it_shows() {
     );
 }
 
+/// Human-readable `audit verify --file` explains that export verification
+/// checks through the final exported line without the head file, while live
+/// `audit verify` omits that boundary note (#4945).
+/// Covers: `story:4-70`, `story:4-71`, `command:audit.verify`
+#[test]
+fn audit_verify_human_output_explains_export_boundary_only_for_file_mode() {
+    let env = TestEnv::new();
+    written(&env, 2);
+    let jsonl = exported(&env);
+    let export_file = env.folder().join("audit-export-human.jsonl");
+    std::fs::write(&export_file, &jsonl).unwrap();
+
+    let file_human = cli(&env, COLLIE)
+        .args(["audit", "verify", "--file", export_file.to_str().unwrap()])
+        .run()
+        .unwrap();
+    let live_human = cli(&env, COLLIE).args(["audit", "verify"]).run().unwrap();
+
+    assert_eq!(file_human.exit, Some(0), "{file_human}");
+    assert!(
+        file_human.stdout.contains(
+            "boundary: verified through final exported line only; without the log's head file, a missing suffix cannot be detected"
+        ),
+        "expected export boundary explanation in human output: {file_human}"
+    );
+    assert_eq!(live_human.exit, Some(0), "{live_human}");
+    assert!(
+        !live_human.stdout.contains("boundary:"),
+        "live audit verify must not emit export-only boundary note: {live_human}"
+    );
+}
+
 /// `config explain audit` shows each of the Audit log's keys with the
 /// layer that set it: `audit.retention` from the user configuration, and
 /// the defaults of `audit.otlp`, off, and `audit.refusals_per_minute`, 10

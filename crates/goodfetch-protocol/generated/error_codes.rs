@@ -714,7 +714,7 @@ impl ErrorCode {
 
     /// `policy_conflict`, in the `refused` group, not retryable.
     ///
-    /// The Operator policy's digest changed since it was read, as by a hand edit, so nothing was written; `fix` says to read it again.
+    /// The Operator policy's digest changed since it was read without confirmed prior publication evidence for this write (such as another writer's change or an external hand edit), so nothing was written; `fix` says to read it again.
     pub const POLICY_CONFLICT: Self = ErrorCode::from_static("policy_conflict");
 
     /// `profile_directory_browser_mismatch`, in the `program` group, not retryable.
@@ -1028,6 +1028,12 @@ impl ErrorCode {
     /// A key no Product knows, or an unknown `GOODFETCH_` variable. The message names the closest valid one.
     pub const SETTING_UNKNOWN: Self = ErrorCode::from_static("setting_unknown");
 
+    /// `settings_audit_unconfirmed`, in the `unavailable` group, not retryable.
+    ///
+    /// The settings change was applied to the file and is effective for new Runs, but its Audit log entry could not be confirmed before answering. Recoverable attribution evidence was saved before replacement, so the engine recovers one original Audit entry on restart or the next settings edit without rewriting the file. Inspect effective settings or the Audit log after storage recovers rather than assuming nothing changed.
+    pub const SETTINGS_AUDIT_UNCONFIRMED: Self =
+        ErrorCode::from_static("settings_audit_unconfirmed");
+
     /// `setup_required`, in the `refused` group, not retryable.
     ///
     /// This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).
@@ -1286,6 +1292,7 @@ impl ErrorCode {
         Self::SETTING_LOCKED,
         Self::SETTING_NOT_APPLICABLE,
         Self::SETTING_UNKNOWN,
+        Self::SETTINGS_AUDIT_UNCONFIRMED,
         Self::SETUP_REQUIRED,
         Self::SITE_PREFERENCES_REFUSED,
         Self::SKILL_INSTALL_REFUSED,

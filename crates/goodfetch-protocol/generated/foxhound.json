@@ -24457,11 +24457,17 @@
       "type": "object"
     },
     "PolicyWritten": {
-      "description": "What `config.policy_write` answers.",
+      "description": "What `config.policy_write` answers once the change and its Audit log entry\nare confirmed.",
       "properties": {
+        "confirmation": {
+          "$ref": "#/$defs/SettingsEditConfirmation",
+          "arrived_in": "0.1",
+          "default": "confirmed",
+          "description": "Confirmation state of the write and its Audit log record (`confirmed`)."
+        },
         "diff": {
           "arrived_in": "0.1",
-          "description": "Each key the write changed, with its values before and after, as the\nAudit log records them.",
+          "description": "Each key the write changed, with its protected values before and after,\nas the Audit log records them.",
           "items": {
             "$ref": "#/$defs/SettingDiff"
           },
@@ -33534,6 +33540,58 @@
       ],
       "type": "object"
     },
+    "SettingsAuditUnconfirmedDetails": {
+      "description": "What `settings_audit_unconfirmed` details.",
+      "properties": {
+        "applied": {
+          "arrived_in": "0.1",
+          "description": "Always `true`: the settings file was replaced and the change took effect.",
+          "type": "boolean"
+        },
+        "diff": {
+          "arrived_in": "0.1",
+          "description": "Each key the write changed, with protected values before and after.",
+          "items": {
+            "$ref": "#/$defs/SettingDiff"
+          },
+          "type": "array"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The Operator policy's digest after replacement, when the Operator policy changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do next.",
+          "type": "string"
+        },
+        "layer": {
+          "$ref": "#/$defs/SettingsLayer",
+          "arrived_in": "0.1",
+          "description": "Which machine settings layer was updated."
+        }
+      },
+      "required": [
+        "applied",
+        "layer",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "SettingsEditConfirmation": {
+      "description": "Confirmation state of a settings edit and its Audit log entry.",
+      "oneOf": [
+        {
+          "const": "confirmed",
+          "description": "The settings file was replaced and its Audit log entry is confirmed.",
+          "type": "string"
+        }
+      ]
+    },
     "SettingsExplanation": {
       "description": "What `config.explain` answers and `config explain --json` prints:\nevery setting's effective value, the layer that set it and the layer\nthat locked it (ADR 0028), and the files read.",
       "properties": {
@@ -37210,11 +37268,17 @@
       "type": "object"
     },
     "UserConfigurationWritten": {
-      "description": "What `config.user_write` answers.",
+      "description": "What `config.user_write` answers once the change and its Audit log entry\nare confirmed.",
       "properties": {
+        "confirmation": {
+          "$ref": "#/$defs/SettingsEditConfirmation",
+          "arrived_in": "0.1",
+          "default": "confirmed",
+          "description": "Confirmation state of the write and its Audit log record (`confirmed`)."
+        },
         "diff": {
           "arrived_in": "0.1",
-          "description": "Each key the write changed, with its values before and after.",
+          "description": "Each key the write changed, with its protected values before and after.",
           "items": {
             "$ref": "#/$defs/SettingDiff"
           },
@@ -40335,7 +40399,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The Operator policy's digest changed since it was read, as by a hand edit, so nothing was written; `fix` says to read it again.",
+      "description": "The Operator policy's digest changed since it was read without confirmed prior publication evidence for this write (such as another writer's change or an external hand edit), so nothing was written; `fix` says to read it again.",
       "details": {
         "$ref": "#/$defs/PolicyConflictDetails"
       },
@@ -41227,6 +41291,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "setting_unknown",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The settings change was applied to the file and is effective for new Runs, but its Audit log entry could not be confirmed before answering. Recoverable attribution evidence was saved before replacement, so the engine recovers one original Audit entry on restart or the next settings edit without rewriting the file. Inspect effective settings or the Audit log after storage recovers rather than assuming nothing changed.",
+      "details": {
+        "$ref": "#/$defs/SettingsAuditUnconfirmedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "settings_audit_unconfirmed",
       "product": "collie",
       "retryable": false
     },
@@ -43193,10 +43270,10 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Writes changes to the Operator policy in one atomic write, only if its digest is still the one `config.policy_read` gave, every other byte of the file kept, and records the values before and after in the Audit log; a changed digest answers `policy_conflict` and writes nothing. Every change, a tightened cap included, applies to new Runs: a Run resolves its settings once, as it opens. A person's entry: no agent surface offers it.",
+      "description": "Writes changes to the Operator policy in one atomic write, only if its digest is still the one `config.policy_read` gave, every other byte of the file kept, after persisting recoverable Audit attribution evidence before replacement. Returns `PolicyWritten` with `confirmation: \"confirmed\"` only once both replacement and Audit recording are confirmed. Cancellation before replacement raises `call_cancelled` and writes nothing; failure before replacement (including unavailable recovery evidence) raises `file_write_failed` with `replaced: false` and writes nothing; failure after replacement while confirming the Audit entry raises `settings_audit_unconfirmed` with `applied: true` so the Client knows the policy is effective while one original Audit entry is recovered on restart or the next edit; a changed digest without confirmed prior publication raises `policy_conflict` and writes nothing. Every change, a tightened cap included, applies to new Runs: a Run resolves its settings once, as it opens. A person's entry: no agent surface offers it.",
       "events": [],
       "kind": "round_trip",
       "name": "config.policy_write",
@@ -43212,10 +43289,10 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Writes user-level values to user configuration in one atomic write, every other byte of the file kept, once the resolver accepts them under the Operator policy, and records the values before and after in the Audit log; they apply to new Runs. A person's entry: no agent surface offers it.",
+      "description": "Writes user-level values to user configuration in one atomic write, every other byte of the file kept, once the resolver accepts them under the Operator policy and recoverable Audit attribution evidence is saved before replacement. Returns `UserConfigurationWritten` with `confirmation: \"confirmed\"` only once both replacement and Audit recording are confirmed. Cancellation before replacement raises `call_cancelled` and writes nothing; failure before replacement (including unavailable recovery evidence) raises `file_write_failed` with `replaced: false` and writes nothing; failure after replacement while confirming the Audit entry raises `settings_audit_unconfirmed` with `applied: true` so the Client knows the change is effective while one original Audit entry is recovered on restart or the next edit. Changes apply to new Runs. A person's entry: no agent surface offers it.",
       "events": [],
       "kind": "round_trip",
       "name": "config.user_write",

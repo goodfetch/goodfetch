@@ -4592,6 +4592,17 @@
       ]
     },
     {
+      "id": "error:settings_audit_unconfirmed",
+      "kind": "error",
+      "area": 12,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:setup_required",
       "kind": "error",
       "area": 4,

@@ -15,21 +15,26 @@
 //! in the Audit log.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::CLOSED;
+use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
+use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
     CONFIG_POLICY_READ, CONFIG_POLICY_WRITE, CONFIG_USER_WRITE, OPERATOR_POLICY_WRITTEN,
     OperatorPolicyRead, POLICY_CONFLICT, PolicyConflictDetails, PolicyEntry, PolicyReadParams,
-    PolicyTable, PolicyWriteParams, PolicyWritten, SettingDiff, USER_CONFIGURATION_WRITTEN,
+    PolicyTable, PolicyWriteParams, PolicyWritten, SETTINGS_AUDIT_UNCONFIRMED, SettingDiff,
+    SettingsAuditUnconfirmedDetails, SettingsEditConfirmation, USER_CONFIGURATION_WRITTEN,
     UserConfigurationWritten, UserWriteParams,
 };
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SettingsExplanation, SettingsLayer,
+    CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SESSION_SOURCE, SettingsExplanation,
+    SettingsLayer,
 };
+use goodfetch_saved_file::{os_code, reason_of};
 use serde_json::{Value, json};
 
 use crate::audit::AuditError;
@@ -41,15 +46,17 @@ use crate::run::{run_error, run_id, settings_error};
 use crate::settings::{
     Opening, Policy, SettingsError, Values, beneath_connection, operator_policy, policy_version,
 };
-use crate::settings_editor::{self, Change, SettingsEditor};
+use crate::settings_editor::{
+    self, PolicyPublicationStatus, SettingsEditor, TrackedChange, TrackedRefused,
+};
 
 /// The `config.*` handlers.
 pub(crate) fn handlers() -> [Handler; 4] {
     [
         Handler::new(&CONFIG_EXPLAIN, explain),
         Handler::new(&CONFIG_POLICY_READ, policy_read),
-        Handler::new(&CONFIG_POLICY_WRITE, policy_write),
-        Handler::new(&CONFIG_USER_WRITE, user_write),
+        Handler::new(&CONFIG_POLICY_WRITE, policy_write).settling_cancellation(),
+        Handler::new(&CONFIG_USER_WRITE, user_write).settling_cancellation(),
     ]
 }
 
@@ -197,7 +204,8 @@ async fn settings_schemas(context: &CallContext) -> Result<Vec<PluginSettingsSch
         })
 }
 
-/// Why a person's entry failed: each but `Unrecorded` wrote nothing.
+/// Why a person's entry failed: each but `Unrecorded` and `AuditUnconfirmed`
+/// wrote nothing.
 enum Refused {
     /// A setting's refusal, such as an unknown key or an Operator policy's
     /// lock.
@@ -207,9 +215,22 @@ enum Refused {
     InvalidPluginSettings(InvalidSettings),
     /// The Operator policy's digest is no longer the one read: it is this.
     Conflict { read: String, current: String },
-    /// A file could not be read or written.
+    /// The call was cancelled before replacement; nothing was written.
+    Cancelled,
+    /// Publication failed before replacement; nothing took effect.
+    PublishFailed { path: PathBuf, error: io::Error },
+    /// The change was applied to the file, but its Audit log entry could not
+    /// be confirmed yet (#4941).
+    AuditUnconfirmed {
+        layer: SettingsLayer,
+        digest: Option<String>,
+        diff: Vec<SettingDiff>,
+        error: String,
+    },
+    /// A file could not be read or written (used by non-config editors).
     File(io::Error),
-    /// The entry was written, but the Audit log could not record it.
+    /// The entry was written, but the Audit log could not record it (used by
+    /// non-config editors).
     Unrecorded(AuditError),
 }
 
@@ -231,6 +252,27 @@ impl From<settings_editor::Refused> for Refused {
             settings_editor::Refused::Settings(error) => Self::Settings(error),
             settings_editor::Refused::File(error) => Self::File(error),
             settings_editor::Refused::Unrecorded(error) => Self::Unrecorded(error),
+        }
+    }
+}
+
+impl From<TrackedRefused> for Refused {
+    fn from(refused: TrackedRefused) -> Self {
+        match refused {
+            TrackedRefused::Settings(error) => Self::Settings(error),
+            TrackedRefused::Cancelled => Self::Cancelled,
+            TrackedRefused::PublishFailed { path, error } => Self::PublishFailed { path, error },
+            TrackedRefused::AuditUnconfirmed {
+                layer,
+                digest,
+                diff,
+                error,
+            } => Self::AuditUnconfirmed {
+                layer,
+                digest,
+                diff,
+                error,
+            },
         }
     }
 }
@@ -271,6 +313,46 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
                 digest: read,
                 current,
                 fix: "read the Operator policy again with `config.policy_read`, then make the changes against what it holds now".to_owned(),
+            },
+        ),
+        Refused::Cancelled => CallError::new(
+            &CALL_CANCELLED,
+            "the settings edit was cancelled before replacement, so nothing was written",
+            &CallCancelledDetails {
+                by: CancelledBy::Client,
+                closed: None,
+                person: None,
+            },
+        ),
+        Refused::PublishFailed { path, error } => CallError::new(
+            &FILE_WRITE_FAILED,
+            format!(
+                "the settings edit could not be published before replacement, so nothing was written: {error}"
+            ),
+            &FileWriteFailedDetails::before_replacement(
+                reason_of(error.kind()),
+                error.raw_os_error().and_then(os_code).map(str::to_owned),
+                Some(path.display().to_string()),
+                WriteSide::Engine,
+            ),
+        ),
+        Refused::AuditUnconfirmed {
+            layer,
+            digest,
+            diff,
+            error,
+        } => CallError::new(
+            &SETTINGS_AUDIT_UNCONFIRMED,
+            format!(
+                "the settings change was applied to {}, but its Audit log entry could not be confirmed: {error}",
+                layer.as_str()
+            ),
+            &SettingsAuditUnconfirmedDetails {
+                applied: true,
+                layer,
+                digest,
+                diff,
+                fix: "the settings change is effective for new Runs; once Audit storage recovers, restart or perform another settings edit so one original Audit entry is recovered, then inspect `audit.export` or `config.explain`".to_owned(),
             },
         ),
         Refused::File(error) => CallError::protocol(
@@ -315,7 +397,7 @@ async fn policy_write(
     let editor = SettingsEditor::of(&context);
     let plugins_folder = context.engine().home().plugins();
     editor
-        .edit(move |draft| {
+        .edit_tracked(move |draft| {
             let layer = SettingsLayer::OperatorPolicy;
             let current = policy_version(draft.found(layer)?.unwrap_or_default());
             let stale = current != params.digest;
@@ -354,14 +436,29 @@ async fn policy_write(
                 |table, key| table.and_then(|table| entry(&after, table, key)),
             );
             if stale {
-                // A write the file already holds, as when a Client resent it
-                // after its Connection dropped before the reply, was made:
-                // answered as written, the file left as it is (#874).
+                // A stale write whose entries already hold is an idempotent
+                // retry only when the durable journal proves this actor and
+                // surface published `params.digest -> current` (#4942). Equal
+                // contents alone cannot establish authorship or confirmation.
                 if entries(&after) == entries(&before) {
-                    return Ok(Change::Kept(PolicyWritten {
-                        digest: current,
-                        diff,
-                    }));
+                    match draft.policy_publication_status(&params.digest, &current)? {
+                        PolicyPublicationStatus::Confirmed => {
+                            return Ok(TrackedChange::Kept(PolicyWritten {
+                                digest: current,
+                                diff,
+                                confirmation: SettingsEditConfirmation::Confirmed,
+                            }));
+                        }
+                        PolicyPublicationStatus::PendingUnconfirmed { diff: pending_diff } => {
+                            return Err(Refused::AuditUnconfirmed {
+                                layer,
+                                digest: Some(current),
+                                diff: pending_diff,
+                                error: "a prior Operator policy publication for these changes is still awaiting Audit log confirmation".to_owned(),
+                            });
+                        }
+                        PolicyPublicationStatus::Unverified => {}
+                    }
                 }
                 return Err(Refused::Conflict {
                     read: params.digest,
@@ -369,11 +466,16 @@ async fn policy_write(
                 });
             }
             let digest = policy_version(draft.text(layer)?);
-            Ok(Change::Made {
+            Ok(TrackedChange::Made {
                 details: json!({ "digest_before": current, "digest_after": digest, "diff": diff }),
-                answer: PolicyWritten { digest, diff },
+                answer: PolicyWritten {
+                    digest,
+                    diff: diff.clone(),
+                    confirmation: SettingsEditConfirmation::Confirmed,
+                },
                 layer,
                 kind: &OPERATOR_POLICY_WRITTEN,
+                diff,
             })
         })
         .await
@@ -387,7 +489,7 @@ async fn user_write(
     let editor = SettingsEditor::resolving(&context).await;
     let plugins_folder = context.engine().home().plugins();
     editor
-        .edit(move |draft| {
+        .edit_tracked(move |draft| {
             let layer = SettingsLayer::UserConfiguration;
             draft.machine()?;
             let before = draft.user_configuration()?;
@@ -403,11 +505,15 @@ async fn user_write(
                 |_, key| value_of(&before, key),
                 |_, key| value_of(&after, key),
             );
-            Ok::<_, Refused>(Change::Made {
+            Ok::<_, Refused>(TrackedChange::Made {
                 details: json!({ "diff": diff }),
-                answer: UserConfigurationWritten { diff },
+                answer: UserConfigurationWritten {
+                    diff: diff.clone(),
+                    confirmation: SettingsEditConfirmation::Confirmed,
+                },
                 layer,
                 kind: &USER_CONFIGURATION_WRITTEN,
+                diff,
             })
         })
         .await
@@ -489,12 +595,30 @@ fn diff<'a>(
             diff.push(SettingDiff {
                 table,
                 key: key.clone(),
-                before: before.unwrap_or(Value::Null),
-                after: after.unwrap_or(Value::Null),
+                before: before.map_or(Value::Null, |value| protect_setting_value(key, value)),
+                after: after.map_or(Value::Null, |value| protect_setting_value(key, value)),
             });
         }
     }
     diff
+}
+
+/// Redacts raw secret material from a setting value before placing it in a
+/// `SettingDiff`, durable recovery journal, Audit log entry, or OTLP event
+/// (ADRs 0056 and 0092; #4941, #4945).
+fn protect_setting_value(key: &str, value: Value) -> Value {
+    if key == SESSION_SOURCE.name {
+        SessionSource::redact_json_value(&value)
+    } else if key == "session.pool.sources" {
+        match value {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(SessionSource::redact_json_value).collect())
+            }
+            other => other,
+        }
+    } else {
+        value
+    }
 }
 
 /// The value `values` gives `key`, applied or the other Product's.

@@ -5473,35 +5473,11 @@ impl Registry {
                 let aborted = self.abort(&run_id, by, forwarded, raw).await;
                 self.reply(&run_id, aborted, answer);
             }
-            Command::End(origin, mut end) => {
-                if let Some(live) = self.live_origin(&origin) {
-                    if let End::Stopped(
-                        reason @ StopReason::Resources {
-                            resource: goodfetch_protocol::run::Resource::Storage,
-                            ..
-                        },
-                    ) = &mut end
-                        && let Some(failed) = live
-                            .run
-                            .as_ref()
-                            .and_then(|run| run.shared.essential_write_failed.borrow().clone())
-                    {
-                        *reason = failed;
-                    }
-                    let _ = self.end_or_report(&origin.run_id, end).await;
-                }
-            }
+            Command::End(origin, end) => self.end_origin(&origin, end).await,
             Command::Panicked(origin) => self.panicked(&origin).await,
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
-            Command::StopAll(cause, answer) => {
-                let ids: Vec<RunId> = self.live.keys().cloned().collect();
-                let stopped = match cause {
-                    Cause::Asked => self.stop_by_client(ids).await,
-                    Cause::Panic => self.stop_on_panic(ids).await,
-                };
-                let _ = answer.send(stopped);
-            }
+            Command::StopAll(cause, answer) => _ = answer.send(self.stop_all(cause).await),
             Command::StopConnection(connection, answer) => {
                 _ = answer.send(self.connection_ended(connection).await);
             }
@@ -5521,12 +5497,7 @@ impl Registry {
             Command::Checkpoint(run_id, location, answer) => {
                 self.checkpoint(run_id, location, answer);
             }
-            Command::Checkpointed(run_id, checkpoint) => {
-                if let Some(live) = self.live.get_mut(&run_id) {
-                    live.progress.record_checkpoint(checkpoint.time);
-                    live.checkpoint = Some(*checkpoint);
-                }
-            }
+            Command::Checkpointed(run_id, checkpoint) => self.checkpointed(&run_id, *checkpoint),
             Command::Stop(run_id, reason, location, _, answer) => {
                 let stopped = self.stop(&run_id, reason, location).await;
                 self.reply(&run_id, stopped, answer);
@@ -5560,6 +5531,45 @@ impl Registry {
             // The loop takes it before any command waits.
             Command::Done(_) => {}
             Command::Decide(decision) => self.decide(*decision),
+        }
+    }
+
+    /// Ends the live Run matching `origin`, upgrading a generic storage stop
+    /// reason when the Run already recorded an essential write failure.
+    async fn end_origin(&mut self, origin: &Arc<end::Origin>, mut end: End) {
+        let Some(live) = self.live_origin(origin) else {
+            return;
+        };
+        if let End::Stopped(
+            reason @ StopReason::Resources {
+                resource: goodfetch_protocol::run::Resource::Storage,
+                ..
+            },
+        ) = &mut end
+            && let Some(failed) = live
+                .run
+                .as_ref()
+                .and_then(|run| run.shared.essential_write_failed.borrow().clone())
+        {
+            *reason = failed;
+        }
+        let _ = self.end_or_report(&origin.run_id, end).await;
+    }
+
+    /// Stops every live Run for `cause` and answers the waits for their reports.
+    async fn stop_all(&mut self, cause: Cause) -> Vec<watch::Receiver<Option<Ended>>> {
+        let ids: Vec<RunId> = self.live.keys().cloned().collect();
+        match cause {
+            Cause::Asked => self.stop_by_client(ids).await,
+            Cause::Panic => self.stop_on_panic(ids).await,
+        }
+    }
+
+    /// Records the latest completed `checkpoint` on the live Run `run_id`.
+    fn checkpointed(&mut self, run_id: &RunId, checkpoint: Checkpoint) {
+        if let Some(live) = self.live.get_mut(run_id) {
+            live.progress.record_checkpoint(checkpoint.time);
+            live.checkpoint = Some(checkpoint);
         }
     }
 

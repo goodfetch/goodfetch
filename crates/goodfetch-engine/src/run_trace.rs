@@ -1346,6 +1346,30 @@ struct Files {
     warc: Option<warc::WarcOutput>,
 }
 
+/// Per-batch state accumulated while [`Files::write`] processes a drained
+/// mailbox group.
+struct WriteBatch {
+    failed: [Option<io::ErrorKind>; Log::COUNT],
+    touched: [bool; Log::COUNT],
+    pending_lines: [u64; Log::COUNT],
+    waiting: Vec<(usize, oneshot::Sender<io::Result<()>>)>,
+}
+
+impl WriteBatch {
+    fn new() -> Self {
+        Self {
+            failed: [None; Log::COUNT],
+            touched: [false; Log::COUNT],
+            pending_lines: [0_u64; Log::COUNT],
+            waiting: Vec::new(),
+        }
+    }
+
+    fn any_failed(&self) -> bool {
+        self.failed.iter().any(Option::is_some)
+    }
+}
+
 impl Files {
     fn new(run_folder: &Path, work: CountedWork) -> Self {
         Self::new_shared(
@@ -1393,67 +1417,18 @@ impl Files {
     /// diagnostic tracing permanently with `"no_trace"` (`"write_failed"`),
     /// and leaves essential WARC output unaffected (#4902; ADRs 0031 and 0122).
     fn write(&mut self, group: Vec<Entry>) {
-        let mut failed: [Option<io::ErrorKind>; Log::COUNT] = [None; Log::COUNT];
-        let mut touched = [false; Log::COUNT];
-        let mut pending_lines = [0_u64; Log::COUNT];
-        let mut waiting = Vec::new();
+        let mut batch = WriteBatch::new();
         for entry in group {
             match entry {
                 Entry::Append { log, line, written } => {
-                    if self.stopped_local || self.stopped.load(Ordering::Acquire) {
-                        if let Some(written) = written {
-                            let _ = written.send(Ok(()));
-                        }
-                        continue;
-                    }
-                    let at = log.at();
-                    if failed[at].is_some() {
-                        if let Some(written) = written {
-                            waiting.push((at, written));
-                        }
-                        continue;
-                    }
-                    if failed.iter().any(Option::is_some) {
-                        if let Some(written) = written {
-                            let _ = written.send(Ok(()));
-                        }
-                        continue;
-                    }
-                    touched[at] = true;
-                    match self.append(log, &line) {
-                        Ok(()) => {
-                            pending_lines[at] = pending_lines[at].saturating_add(1);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
-                            failed[at].get_or_insert(error.kind());
-                        }
-                    }
-                    if let Some(written) = written {
-                        waiting.push((at, written));
-                    }
+                    self.append_entry(&mut batch, log, &line, written);
                 }
                 Entry::Stop {
                     folder,
                     stopped_at,
                     done,
                 } => {
-                    self.flush_touched(touched, &mut pending_lines, &mut failed);
-                    touched = [false; Log::COUNT];
-                    self.discard_failed(&failed);
-                    let info = if self.stopped_local {
-                        self.stop_info
-                            .get()
-                            .cloned()
-                            .unwrap_or_else(|| TraceStopped::storage_critical(&folder, stopped_at))
-                    } else if failed.iter().any(Option::is_some) {
-                        let trace_folder = self.folder.join("trace");
-                        let info = self.stop_now(&trace_folder, "write_failed", stopped_at);
-                        self.notify_stopped(info.clone());
-                        info
-                    } else {
-                        self.stop_now(&folder, "storage_critical", stopped_at)
-                    };
+                    let info = self.stop_entry(&mut batch, &folder, stopped_at);
                     let _ = done.send(info);
                 }
                 Entry::WarcConfigure { config, done } => {
@@ -1464,39 +1439,100 @@ impl Files {
                     let _ = done.send(result);
                 }
                 Entry::WarcAppend { exchanges, done } => {
-                    let result = match self.warc.as_mut() {
-                        Some(warc) => warc.append(&exchanges),
-                        None => Err(io::Error::other(
-                            "WARC output is not configured for this Run",
-                        )),
-                    };
-                    let _ = done.send(result);
+                    let _ = done.send(self.warc_mut().and_then(|warc| warc.append(&exchanges)));
                 }
                 Entry::WarcRollback { done } => {
-                    let result = match self.warc.as_mut() {
-                        Some(warc) => warc.rollback(),
-                        None => Err(io::Error::other(
-                            "WARC output is not configured for this Run",
-                        )),
-                    };
-                    let _ = done.send(result);
+                    let _ = done.send(self.warc_mut().and_then(warc::WarcOutput::rollback));
                 }
             }
         }
-        self.flush_touched(touched, &mut pending_lines, &mut failed);
-        self.discard_failed(&failed);
-        if failed.iter().any(Option::is_some) && !self.stopped_local {
+        self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+        self.discard_failed(&batch.failed);
+        if batch.any_failed() && !self.stopped_local {
             let stopped_at = Timestamp::try_from(self.clock.point_in_time())
                 .map_or_else(|_| "1970-01-01T00:00:00Z".to_owned(), |ts| ts.to_string());
-            let trace_folder = self.folder.join("trace");
-            let info = self.stop_now(&trace_folder, "write_failed", stopped_at);
-            self.notify_stopped(info);
+            let _ = self.stop_on_write_failure(stopped_at);
         }
-        for (at, written) in waiting {
-            let _ = written.send(failed[at].map_or(Ok(()), |kind| {
+        for (at, written) in batch.waiting {
+            let _ = written.send(batch.failed[at].map_or(Ok(()), |kind| {
                 Err(io::Error::new(kind, "the Run trace cannot be written"))
             }));
         }
+    }
+
+    fn append_entry(
+        &mut self,
+        batch: &mut WriteBatch,
+        log: Log,
+        line: &[u8],
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    ) {
+        if self.stopped_local || self.stopped.load(Ordering::Acquire) {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        let at = log.at();
+        if batch.failed[at].is_some() {
+            if let Some(written) = written {
+                batch.waiting.push((at, written));
+            }
+            return;
+        }
+        if batch.any_failed() {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        batch.touched[at] = true;
+        match self.append(log, line) {
+            Ok(()) => {
+                batch.pending_lines[at] = batch.pending_lines[at].saturating_add(1);
+            }
+            Err(error) => {
+                tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
+                batch.failed[at].get_or_insert(error.kind());
+            }
+        }
+        if let Some(written) = written {
+            batch.waiting.push((at, written));
+        }
+    }
+
+    fn stop_entry(
+        &mut self,
+        batch: &mut WriteBatch,
+        folder: &Path,
+        stopped_at: String,
+    ) -> TraceStopped {
+        self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+        batch.touched = [false; Log::COUNT];
+        self.discard_failed(&batch.failed);
+        if self.stopped_local {
+            self.stop_info
+                .get()
+                .cloned()
+                .unwrap_or_else(|| TraceStopped::storage_critical(folder, stopped_at))
+        } else if batch.any_failed() {
+            self.stop_on_write_failure(stopped_at)
+        } else {
+            self.stop_now(folder, "storage_critical", stopped_at)
+        }
+    }
+
+    fn stop_on_write_failure(&mut self, stopped_at: String) -> TraceStopped {
+        let trace_folder = self.folder.join("trace");
+        let info = self.stop_now(&trace_folder, "write_failed", stopped_at);
+        self.notify_stopped(info.clone());
+        info
+    }
+
+    fn warc_mut(&mut self) -> io::Result<&mut warc::WarcOutput> {
+        self.warc
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WARC output is not configured for this Run"))
     }
 
     fn discard_failed(&mut self, failed: &[Option<io::ErrorKind>; Log::COUNT]) {

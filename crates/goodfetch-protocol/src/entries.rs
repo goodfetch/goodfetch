@@ -678,7 +678,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 181] = [
+    const COLLIE: [&str; 182] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -813,6 +813,7 @@ mod tests {
         "recipe.start",
         "catalog_run.start",
         "recording.save_as",
+        "recording.report_write_failure",
         "run.checkpoint",
         "run.pause",
         "run.migrate",

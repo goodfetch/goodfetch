@@ -190,6 +190,8 @@ pub(crate) async fn check(run: &RunIdentity, warnings: &ReportWarnings, product:
                 message,
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             };
             if let Err(error) = warnings.warn_once(warning).await {
                 tracing::warn!(%error, "the warning of the outdated browser build was not kept");

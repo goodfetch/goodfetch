@@ -160,6 +160,8 @@ pub(super) fn assemble(
             ),
             sessions: Vec::new(),
             folder: Some(folder.clone()),
+            path: None,
+            details: None,
         });
     }
     report.nothing_done = nothing_done(connection)?;
@@ -177,6 +179,8 @@ pub(super) fn assemble(
             message: "Usage figures come from a Plugin.".to_owned(),
             sessions: Vec::new(),
             folder: None,
+            path: None,
+            details: None,
         });
     }
     for part in parts {
@@ -781,8 +785,21 @@ impl ReportWarnings {
     /// `warning` with every value a Run resolved masked, as what the engine
     /// keeps.
     fn masked(&self, mut warning: RunWarning) -> RunWarning {
-        if let Cow::Owned(message) = self.mask.masks().apply(&warning.message, Scope::Kept) {
+        let masks = self.mask.masks();
+        if let Cow::Owned(message) = masks.apply(&warning.message, Scope::Kept) {
             warning.message = message;
+        }
+        if let Some(path) = &mut warning.path
+            && let Cow::Owned(masked) = masks.apply(path, Scope::Kept)
+        {
+            *path = masked;
+        }
+        if let Some(details) = &mut warning.details {
+            let mut value = serde_json::Value::Object(std::mem::take(details));
+            masks.apply_value(&mut value, Scope::Kept);
+            if let serde_json::Value::Object(map) = value {
+                *details = map;
+            }
         }
         warning
     }
@@ -919,17 +936,62 @@ impl ReportWarnings {
 /// # Errors
 ///
 /// When its run state cannot be written.
-fn warn(connection: &Connection, warning: &RunWarning) -> rusqlite::Result<()> {
+pub(super) fn warn(connection: &Connection, warning: &RunWarning) -> rusqlite::Result<()> {
     let sessions =
         serde_json::to_string(&warning.sessions).expect("invariant: Session names encode");
+    let details = warning
+        .details
+        .as_ref()
+        .map(|details| serde_json::to_string(details).expect("invariant: warning details encode"));
     connection
         .prepare_cached(
-            "INSERT INTO warnings (code, message, sessions, folder) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO warnings (code, message, sessions, folder, path, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .and_then(|mut cached| {
-            cached.execute((&warning.code, &warning.message, sessions, &warning.folder))
+            cached.execute((
+                &warning.code,
+                &warning.message,
+                sessions,
+                &warning.folder,
+                &warning.path,
+                details,
+            ))
         })?;
     Ok(())
+}
+
+/// Appends `warning` to an ended Run's persisted `warnings` table and stored
+/// `report` JSON, idempotently: if `report.warnings` already holds an identical
+/// warning, writes nothing. Returns `true` when the ended Run's stored report
+/// was found, `false` when no ended report is stored yet.
+///
+/// # Errors
+///
+/// When its run state cannot be read or written.
+pub(super) fn append_ended_warning(
+    connection: &Connection,
+    warning: &RunWarning,
+) -> rusqlite::Result<bool> {
+    let stored: Option<String> = connection
+        .prepare_cached("SELECT report FROM run WHERE ended_at IS NOT NULL")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let Some(raw) = stored else {
+        return Ok(false);
+    };
+    let mut report: RunReport = serde_json::from_str(&raw)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    if report.warnings.contains(warning) {
+        return Ok(true);
+    }
+    warn(connection, warning)?;
+    report.warnings.push(warning.clone());
+    let updated = serde_json::to_string(&report).expect("invariant: a Run report encodes");
+    connection
+        .prepare_cached("UPDATE run SET report = ?1 WHERE ended_at IS NOT NULL")?
+        .execute([updated])?;
+    Ok(true)
 }
 
 /// Whether the Run's report holds a warning of `code` for `folder`, or
@@ -942,16 +1004,25 @@ fn warned(connection: &Connection, code: &str, folder: Option<&str>) -> rusqlite
 
 /// The Run's warnings, in the order handed over.
 fn warnings(connection: &Connection) -> rusqlite::Result<Vec<RunWarning>> {
-    let mut statement = connection
-        .prepare_cached("SELECT code, message, sessions, folder FROM warnings ORDER BY position")?;
+    let mut statement = connection.prepare_cached(
+        "SELECT code, message, sessions, folder, path, details FROM warnings ORDER BY position",
+    )?;
     let warnings = statement.query_map([], |row| {
         let sessions: String = row.get(2)?;
+        let details: Option<String> = row.get(5)?;
         Ok(RunWarning {
             code: row.get(0)?,
             message: row.get(1)?,
             sessions: serde_json::from_str(&sessions)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
             folder: row.get(3)?,
+            path: row.get(4)?,
+            details: details
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+                })
+                .transpose()?,
         })
     })?;
     warnings.collect()

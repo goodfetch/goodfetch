@@ -175,7 +175,9 @@ const SCHEMA: &[&str] = &[
         code TEXT NOT NULL,
         message TEXT NOT NULL,
         sessions TEXT NOT NULL,
-        folder TEXT
+        folder TEXT,
+        path TEXT,
+        details TEXT
     ) STRICT",
     // Each switch to a newer Clean-up rules version adopted at a Safe point
     // under `clean_up.follow_latest` (ADRs 0047 and 0139).

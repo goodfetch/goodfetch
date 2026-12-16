@@ -7221,6 +7221,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "recording.report_write_failure",
+      "params": {
+        "$ref": "#/$defs/RecordingReportWriteFailureParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RecordingWriteFailureReported"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,

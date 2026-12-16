@@ -459,6 +459,8 @@ impl Chosen {
             ),
             sessions: vec![session.to_owned()],
             folder: None,
+            path: None,
+            details: None,
         })
     }
 }

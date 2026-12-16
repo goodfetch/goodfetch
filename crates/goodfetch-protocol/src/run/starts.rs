@@ -308,6 +308,60 @@ pub const RECORDING_SAVE_AS: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+/// What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+/// records a program-side Response recording write failure as a
+/// [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+/// the file in Daemon mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingReportWriteFailureParams {
+    /// The Run whose Response recording write failed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Error code raised by the program-side write (`file_write_failed`
+    /// or `path_not_writable`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub code: String,
+    /// What failed, for people, naming the path and whether the destination
+    /// was left unchanged or replaced with uncertain durability.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: String,
+    /// The destination path the program tried to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub path: Option<String>,
+    /// Structured details of the file write failure (`reason`, `os_code`,
+    /// `path`, `side`, `replaced`, `durability`, or `fix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub details: Option<Map<String, Value>>,
+}
+
+/// What `recording.report_write_failure` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingWriteFailureReported {
+    /// The Run whose report now carries the warning.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+}
+
+/// `recording.report_write_failure`.
+pub const RECORDING_REPORT_WRITE_FAILURE: Operation = Operation {
+    name: "recording.report_write_failure",
+    description: "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+    class: OperationClass::IdempotentWrite,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::SdkOnly,
+    params: schema_of::<RecordingReportWriteFailureParams>,
+    result: schema_of::<RecordingWriteFailureReported>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// A start of a Run this engine does not run yet.
 pub const RUN_TARGET_UNBUILT: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "run_target_unbuilt",

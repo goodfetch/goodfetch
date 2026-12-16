@@ -248,7 +248,9 @@ export type CollieWireType =
   | "RecordProvenance"
   | "RecordRead"
   | "RecordingReport"
+  | "RecordingReportWriteFailureParams"
   | "RecordingSaveAsParams"
+  | "RecordingWriteFailureReported"
   | "RedoneReport"
   | "RequestFailure"
   | "RequestSeed"
@@ -614,7 +616,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RecordProvenance": f(["certificate_exception", t("CertificateExceptionMark")], "clean_up_rules", ["origin", t("ResponseOrigin")], ["payment", t("PaymentMark")], "request_id", "robots_txt", ["tier", t("TierProvenance")], "unread_fields", ["value_transforms", i(t("TransformProvenance"))]),
     "RecordRead": f(["record", t("DatasetRecord")]),
     "RecordingReport": f(["recorded_from", "time"], ["recorded_to", "time"], "responses_used", "written_by"),
+    "RecordingReportWriteFailureParams": f("run_id"),
     "RecordingSaveAsParams": f("run_id"),
+    "RecordingWriteFailureReported": f("run_id"),
     "RedoneReport": f("batch_writes"),
     "RequestFailure": f("error_text"),
     "RequestSeed": f("secret_headers"),
@@ -829,6 +833,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.wait_for_response": t("WaitForExchangeParams"),
     "page.wait_for_url": t("WaitForUrlParams"),
     "recipe.start": t("RecipeStartParams"),
+    "recording.report_write_failure": t("RecordingReportWriteFailureParams"),
     "recording.save_as": t("RecordingSaveAsParams"),
     "response.body": t("ResponseBodyParams"),
     "route.abort": t("RouteAbortParams"),
@@ -917,6 +922,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "plugin.list": t("PluginListResult"),
     "plugin.search": t("PluginSearchResult"),
     "recipe.start": t("RunStarted"),
+    "recording.report_write_failure": t("RecordingWriteFailureReported"),
     "response.body": t("BodyHandle"),
     "route.fetch": t("RouteFetched"),
     "run.abort": t("RunReport"),

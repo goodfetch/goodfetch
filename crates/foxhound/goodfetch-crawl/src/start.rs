@@ -1840,6 +1840,8 @@ async fn notify_personal_data(
         message: notice,
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.warnings().warn_once(warning).await {
         tracing::warn!(

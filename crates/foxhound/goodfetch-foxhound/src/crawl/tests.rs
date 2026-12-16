@@ -1727,6 +1727,10 @@ fn exhausted_crawl_requests_stream_kept_in_scope_does_not_block_resumed_stop_dra
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous Daemon export test setup and filesystem verification outside any async worker"
+)]
 fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacces() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -1740,6 +1744,19 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
     use goodfetch_protocol::run::RunId;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: &Value) {
+        let mut bytes = serde_json::to_vec(msg).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+    }
+
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("daemon.sock");
     let out_path = folder.path().join("nested/export.jsonl");
@@ -1750,13 +1767,6 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
     let test_eacces = std::fs::metadata(folder.path()).unwrap().uid() != 0;
     if test_eacces {
         std::fs::set_permissions(&eacces_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-    }
-
-    struct Restore(std::path::PathBuf);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-        }
     }
     let guard = Restore(eacces_dir.clone());
 
@@ -1775,16 +1785,11 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
-            async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value) {
-                let mut bytes = serde_json::to_vec(&msg).unwrap();
-                bytes.push(b'\n');
-                writer.write_all(&bytes).await.unwrap();
-            }
             let hello: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             send(
                 &mut writer,
-                json!({
+                &json!({
                     "jsonrpc": "2.0",
                     "id": hello["id"],
                     "result": {
@@ -1814,7 +1819,7 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
                 };
                 send(
                     &mut writer,
-                    json!({
+                    &json!({
                         "jsonrpc": "2.0",
                         "method": "$/chunk",
                         "params": { "id": req["id"], "offset": 0, "data": payload },
@@ -1824,7 +1829,7 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
                 let _credit_after = lines.next_line().await.unwrap().unwrap();
                 send(
                     &mut writer,
-                    json!({
+                    &json!({
                         "jsonrpc": "2.0",
                         "id": req["id"],
                         "result": {

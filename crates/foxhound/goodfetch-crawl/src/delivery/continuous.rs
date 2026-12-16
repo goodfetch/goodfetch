@@ -240,6 +240,8 @@ async fn warn_continuous_no_sink(run: &CrawlRun, resolved: &Resolved) {
             message: "This Continuous crawl has no Sink configured, so committed Records are kept in the run file and it will keep growing until a Sink acknowledges them or the Run ends.".to_owned(),
             sessions: Vec::new(),
             folder: None,
+            path: None,
+            details: None,
         })
         .await
     {
@@ -405,6 +407,8 @@ pub(super) async fn warn_domains_behind(
                     ),
                     sessions: Vec::new(),
                     folder: None,
+                    path: None,
+                    details: None,
                 };
                 if let Err(error) = run.warnings().warn(warning).await {
                     tracing::warn!(%error, run_id = %run.identity().id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");

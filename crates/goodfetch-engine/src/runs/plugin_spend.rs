@@ -253,6 +253,8 @@ async fn emit_spend_warnings(
                 message: "Usage figures come from a Plugin.".to_owned(),
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             })
             .await
     {
@@ -275,6 +277,8 @@ async fn emit_spend_warnings(
                     message,
                     sessions: Vec::new(),
                     folder: None,
+                    path: None,
+                    details: None,
                 })
                 .await
             {

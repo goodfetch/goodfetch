@@ -70,6 +70,41 @@ async function* csvParts(): AsyncIterable<Uint8Array> {
 }
 const runsAsRoot = process.getuid?.() === 0;
 
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("expected object record");
+  }
+  return Object.fromEntries(Object.entries(value));
+}
+
+function runStarted(runId: string): Record<string, unknown> {
+  return {
+    run_id: runId,
+    started_as: "new",
+    lifecycle: "running",
+    run_epoch: 1,
+  };
+}
+
+function runReport(
+  runId: string,
+  lifecycle: string,
+  error?: Record<string, unknown>,
+  warnings: unknown[] = [],
+): Record<string, unknown> {
+  return {
+    run_id: runId,
+    lifecycle,
+    verdict: lifecycle === "failed" ? "needs_review" : "verified",
+    completeness: lifecycle === "finished" ? "complete" : "incomplete",
+    started_at: "2026-12-16T00:00:00Z",
+    ended_at: "2026-12-16T00:00:01Z",
+    usage: {},
+    warnings,
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
 describe("writeFileWhole", () => {
   test("makes the missing folders and leaves only the file", async () => {
     const path = join(folder, "a", "b", "report.pdf");
@@ -1042,7 +1077,7 @@ describe("saveFile", () => {
 
   test("keeps lost acknowledgement after possible Attached replacement unknown, distinct from post-install dir-sync failure", async () => {
     const engine = playedEngine();
-    const connection = await connected(engine, { kind: "attached", home: null, target: null });
+    const connection = await connected(engine, { kind: "attached", home: null, url: null });
     const target = join(folder, "attached-cp.sqlite");
     await writeFile(target, "before-attached");
 
@@ -1127,6 +1162,236 @@ describe("saveFile", () => {
         expect(new Uint8Array(await readFile(postPath))).toEqual(png);
         await chmod(writeOnly, 0o700);
         expect(await namesIn(writeOnly)).toEqual(["shot.png"]);
+      } finally {
+        await chmod(writeOnly, 0o700).catch(() => undefined);
+      }
+    },
+  );
+
+  test("reports Daemon recording write failures as RunWarning and stays silent on healthy Runs", async () => {
+    const warcB64 = Buffer.from("WARC/1.1\r\n").toString("base64");
+
+    const engine = playedEngine();
+    const connection = await connected(engine, LOCAL_DAEMON);
+
+    // 1. Clean Daemon recording Run with pre-replacement failure (directory at target)
+    const dirTarget = join(folder, "rec-dir");
+    await mkdir(dirTarget);
+    const startClean = connection.start({
+      recording: { mode: "record", path: dirTarget },
+    });
+    const startCall = await engine.next();
+    engine.send({ jsonrpc: "2.0", id: startCall.id, result: runStarted("ts-clean-pre") });
+    const cleanRun = await startClean;
+
+    const finishingClean = failure(cleanRun.finish());
+    const finishCall = await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      id: finishCall.id,
+      result: runReport("ts-clean-pre", "finished"),
+    });
+    const saveCall = await engine.next();
+    expect(saveCall.method).toBe("recording.save_as");
+    await engine.next(); // initial credits
+    engine.send({
+      jsonrpc: "2.0",
+      method: "$/chunk",
+      params: { id: saveCall.id, offset: 0, data: warcB64 },
+    });
+    engine.send({
+      jsonrpc: "2.0",
+      id: saveCall.id,
+      result: { size: 10, digest: "0".repeat(64), written: false },
+    });
+    // Wait for recording.report_write_failure (skipping $/cancel or $/credit)
+    let warnCall = await engine.next();
+    while (warnCall.method === "$/cancel" || warnCall.method === "$/credit") {
+      warnCall = await engine.next();
+    }
+    expect(warnCall.method).toBe("recording.report_write_failure");
+    expect(warnCall.params).toMatchObject({
+      run_id: "ts-clean-pre",
+      code: "path_not_writable",
+      path: dirTarget,
+      details: { reason: "is_a_directory", path: dirTarget },
+    });
+    expect(asRecord(asRecord(warnCall.params)["details"])["replaced"]).toBeUndefined();
+    engine.send({ jsonrpc: "2.0", id: warnCall.id, result: { run_id: "ts-clean-pre" } });
+    const cleanErr = await finishingClean;
+    expect(cleanErr).toBeInstanceOf(PathNotWritableError);
+
+    // 2. Healthy ordinary + healthy recording Runs send ZERO recording.report_write_failure calls
+    const okPath = join(folder, "healthy.warc");
+    const startOk = connection.start({ recording: { mode: "record", path: okPath } });
+    const startOkCall = await engine.next();
+    engine.send({ jsonrpc: "2.0", id: startOkCall.id, result: runStarted("ts-ok") });
+    const okRun = await startOk;
+    const finishingOk = okRun.finish();
+    const finishOkCall = await engine.next();
+    engine.send({ jsonrpc: "2.0", id: finishOkCall.id, result: runReport("ts-ok", "finished") });
+    const saveOkCall = await engine.next();
+    await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      method: "$/chunk",
+      params: { id: saveOkCall.id, offset: 0, data: warcB64 },
+    });
+    await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      id: saveOkCall.id,
+      result: { size: 10, digest: "0".repeat(64), written: false },
+    });
+    await finishingOk;
+    expect(await readFile(okPath, "utf8")).toBe("WARC/1.1\r\n");
+
+    const startOrd = connection.start();
+    const startOrdCall = await engine.next();
+    engine.send({ jsonrpc: "2.0", id: startOrdCall.id, result: runStarted("ts-ord") });
+    const ordRun = await startOrd;
+    const finishingOrd = ordRun.finish();
+    const finishOrdCall = await engine.next();
+    engine.send({ jsonrpc: "2.0", id: finishOrdCall.id, result: runReport("ts-ord", "finished") });
+    await finishingOrd;
+    expect(
+      engine.written.filter((m) => m.method === "recording.report_write_failure"),
+    ).toHaveLength(1);
+
+    await connection.close();
+  });
+
+  test.skipIf(runsAsRoot || process.platform === "win32")(
+    "reports failed Daemon Run post-install EACCES without masking the Run error",
+    async () => {
+      const warcB64 = Buffer.from("WARC/1.1\r\n").toString("base64");
+      const engine = playedEngine();
+      const connection = await connected(engine, LOCAL_DAEMON);
+      const writeOnly = join(folder, "ts-failed-post");
+      await mkdir(writeOnly);
+      const postTarget = join(writeOnly, "failed.warc");
+      await writeFile(postTarget, "prior-warc");
+      await chmod(writeOnly, 0o300);
+      try {
+        const startFail = connection.start({ recording: { mode: "record", path: postTarget } });
+        const startFailCall = await engine.next();
+        engine.send({ jsonrpc: "2.0", id: startFailCall.id, result: runStarted("ts-fail-post") });
+        const failRun = await startFail;
+
+        const finishingFail = failure(failRun.finish());
+        const finishFailCall = await engine.next();
+        engine.send({
+          jsonrpc: "2.0",
+          id: finishFailCall.id,
+          error: {
+            code: -32000,
+            message: "the Run hit its limit",
+            data: { code: "limit_reached", group: "limit", retryable: false },
+          },
+        });
+        const saveFailCall = await engine.next();
+        expect(saveFailCall.method).toBe("recording.save_as");
+        await engine.next();
+        engine.send({
+          jsonrpc: "2.0",
+          method: "$/chunk",
+          params: { id: saveFailCall.id, offset: 0, data: warcB64 },
+        });
+        await engine.next();
+        engine.send({
+          jsonrpc: "2.0",
+          id: saveFailCall.id,
+          result: { size: 10, digest: "0".repeat(64), written: false },
+        });
+        const failWarnCall = await engine.next();
+        expect(failWarnCall.method).toBe("recording.report_write_failure");
+        expect(failWarnCall.params).toMatchObject({
+          run_id: "ts-fail-post",
+          code: "file_write_failed",
+          path: postTarget,
+          details: {
+            reason: "permission_denied",
+            os_code: "EACCES",
+            path: postTarget,
+            side: "program",
+            replaced: true,
+            durability: "uncertain",
+          },
+        });
+        engine.send({ jsonrpc: "2.0", id: failWarnCall.id, result: { run_id: "ts-fail-post" } });
+
+        const primaryErr = await finishingFail;
+        if (!(primaryErr instanceof GoodfetchError)) {
+          throw new Error("expected GoodfetchError");
+        }
+        expect(primaryErr.code).toBe("limit_reached");
+        expect(await readFile(postTarget, "utf8")).toBe("WARC/1.1\r\n");
+
+        // openRun(id).report() carries both the Run's own error and the typed RunWarning.
+        const view = await connection.openRun("ts-fail-post");
+        const repPromise = view.report();
+        const repCall = await engine.next();
+        const p = asRecord(failWarnCall.params);
+        engine.send({
+          jsonrpc: "2.0",
+          id: repCall.id,
+          result: runReport(
+            "ts-fail-post",
+            "failed",
+            { code: "limit_reached", message: "the Run hit its limit" },
+            [{ code: p["code"], message: p["message"], path: p["path"], details: p["details"] }],
+          ),
+        });
+        const rep = await repPromise;
+        expect(rep.error?.code).toBe("limit_reached");
+        expect(rep.warnings).toHaveLength(1);
+        expect(rep.warnings?.[0]).toMatchObject({
+          code: "file_write_failed",
+          path: postTarget,
+          details: { replaced: true, durability: "uncertain", os_code: "EACCES" },
+        });
+
+        const closing = connection.close();
+        const abortCall = await engine.next();
+        expect(abortCall.method).toBe("run.abort");
+        engine.send({
+          jsonrpc: "2.0",
+          id: abortCall.id,
+          result: runReport("ts-fail-post", "failed", {
+            code: "limit_reached",
+            message: "the Run hit its limit",
+          }),
+        });
+        await closing;
+      } finally {
+        await chmod(writeOnly, 0o700).catch(() => undefined);
+        engine.end();
+        await connection.close().catch(() => undefined);
+      }
+    },
+  );
+
+  test.skipIf(runsAsRoot || process.platform === "win32")(
+    "publishes Plan JSON bytes through the common writer without disturbing an intervening writer",
+    async () => {
+      const writeOnly = join(folder, "plan-write-only");
+      await mkdir(writeOnly);
+      const planPath = join(writeOnly, "site.plan.json");
+      const planA = JSON.stringify({ version: 2, steps: ["open"] });
+      const planB = JSON.stringify({ version: 3, steps: ["submit"] });
+      await writeFile(planPath, JSON.stringify({ version: 1 }));
+      await chmod(writeOnly, 0o300);
+      try {
+        const err = await failure(writeFileWhole(planPath, bytes(planA), { call: "plan.save" }));
+        expect(err).toBeInstanceOf(FileWriteFailedError);
+        expect(err).toMatchObject({
+          details: { replaced: true, durability: "uncertain", os_code: "EACCES" },
+        });
+        expect(await readFile(planPath, "utf8")).toBe(planA);
+        await writeFile(planPath, planB);
+        expect(await readFile(planPath, "utf8")).toBe(planB);
+        await chmod(writeOnly, 0o700);
+        expect(await namesIn(writeOnly)).toEqual(["site.plan.json"]);
       } finally {
         await chmod(writeOnly, 0o700).catch(() => undefined);
       }

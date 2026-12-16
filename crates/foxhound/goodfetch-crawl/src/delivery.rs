@@ -180,6 +180,8 @@ async fn warn_switched_off(run: &CrawlRun, code: &str, message: &str) {
         message: message.to_owned(),
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.warnings().warn_once_deferred(warning).await {
         tracing::warn!(%error, run_id = %run.identity().id(), code, "the warning of a feature switched off was not kept");
@@ -722,6 +724,8 @@ async fn warn_rotated(run: &CrawlRun, rotated: Rotated) {
         ),
         sessions: vec![rotated.session.0],
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.warnings().warn(warning).await {
         tracing::warn!(%error, run_id = %run.identity().id(), "the warning of a Session rotating within a block was not kept");

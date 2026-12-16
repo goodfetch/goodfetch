@@ -257,6 +257,8 @@ impl ReportPart for Seeded {
                 message: "The Plan file `plans/shop.plan` could not be written.".to_owned(),
                 sessions: Vec::new(),
                 folder: Some("plans".to_owned()),
+                path: None,
+                details: None,
             });
             report.error = Some(EndingError {
                 code: "path_not_writable".to_owned(),

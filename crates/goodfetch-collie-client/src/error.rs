@@ -125,6 +125,12 @@ impl Error {
         self.text(key)
     }
 
+    /// The error's raw wire-named details map.
+    #[must_use]
+    pub(crate) fn raw_details(&self) -> &Map<String, Value> {
+        &self.0.data
+    }
+
     /// Clones this error's identity, message and wire details without its
     /// in-process `source`, for propagating a cancellation error out of a
     /// custom error wrapper in `run.effect` (ADR 0106).

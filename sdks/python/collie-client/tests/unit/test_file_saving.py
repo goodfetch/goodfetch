@@ -816,13 +816,12 @@ async def test_omits_path_for_local_and_remote_daemons_via_checkpoint_and_trace(
         await connection.close()
 
 
-@pytest.mark.skipif(
-    RUNS_AS_ROOT or sys.platform == "win32", reason="permissions bind a user, not root"
-)
 async def test_post_install_dir_open_eacces_reports_replaced_durability_uncertain(
     tmp_path: Path,
 ) -> None:
     """Post-install dir-open EACCES reports file_write_failed with replaced=True."""
+    if RUNS_AS_ROOT or sys.platform == "win32":
+        return
     write_only = tmp_path / "write-only"
     write_only.mkdir()
     target = write_only / "checkpoint.sqlite"
@@ -901,13 +900,12 @@ async def test_post_install_dir_open_eacces_reports_replaced_durability_uncertai
         write_only.chmod(0o700)
 
 
-@pytest.mark.skipif(
-    RUNS_AS_ROOT or sys.platform == "win32", reason="permissions bind a user, not root"
-)
 async def test_intervening_writer_untouched_after_post_install_sync_failure_and_abort(
     tmp_path: Path,
 ) -> None:
     """Writer B's replacement is never rolled back or unlinked by Writer A."""
+    if RUNS_AS_ROOT or sys.platform == "win32":
+        return
     write_only = tmp_path / "intervening"
     write_only.mkdir()
     target = write_only / "data.bin"
@@ -1463,3 +1461,282 @@ async def test_capture_bytes_with_path_writer_returns_no_bytes_on_failure(
             assert names_in(write_only) == ["shot.png"]
         finally:
             write_only.chmod(0o700)
+
+
+async def test_daemon_recording_run_endings_report_warnings_without_masking_run_error(
+    tmp_path: Path,
+) -> None:
+    """Daemon recording Run endings report RunWarning without masking Run errors."""
+    from goodfetch_collie_client.generated.models import (
+        Recording,
+        RecordingMode,
+        RunReport,
+    )
+
+    def run_started(run_id: str) -> dict[str, object]:
+        return {
+            "run_id": run_id,
+            "started_as": "new",
+            "lifecycle": "running",
+            "run_epoch": 1,
+        }
+
+    def run_report(
+        run_id: str,
+        lifecycle: str,
+        error: dict[str, object] | None = None,
+        warnings: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "run_id": run_id,
+            "lifecycle": lifecycle,
+            "verdict": "needs_review" if lifecycle == "failed" else "verified",
+            "completeness": "complete" if lifecycle == "finished" else "incomplete",
+            "started_at": "2026-12-16T00:00:00Z",
+            "ended_at": "2026-12-16T00:00:01Z",
+            "usage": {},
+            "warnings": warnings or [],
+        }
+        if error is not None:
+            payload["error"] = error
+        return payload
+
+    engine = PlayedEngine()
+    connection = await connected(engine, reached=LOCAL_DAEMON)
+    dir_target = tmp_path / "py-rec-dir"
+    dir_target.mkdir()
+    ok_path = tmp_path / "py-healthy.warc"
+    reported_calls: list[dict[str, object]] = []
+
+    # 1. Clean Daemon recording Run with pre-replacement failure (directory at target)
+    clean_err: BaseException | None = None
+
+    async def drive_clean() -> None:
+        nonlocal clean_err
+        run = await connection.start(
+            recording=Recording(mode=RecordingMode.record, path=str(dir_target))
+        )
+        clean_err = await failure(run.finish())
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_clean)
+        start_call = await engine.next()
+        await engine.play(
+            {"id": start_call["id"], "result": run_started("py-clean-pre")}
+        )
+        finish_call = await engine.next()
+        await engine.play(
+            {"id": finish_call["id"], "result": run_report("py-clean-pre", "finished")}
+        )
+        save_call = await engine.next()
+        assert save_call["method"] == "recording.save_as"
+        await engine.next()  # credits
+        await engine.play(chunk(save_call["id"], 0, b"WARC/1.1\r\n"))
+        await engine.play(
+            {
+                "id": save_call["id"],
+                "result": {"size": 10, "digest": "0" * 64, "written": False},
+            }
+        )
+        warn_call = await engine.next()
+        while warn_call.get("method") in ("$/cancel", "$/credit"):
+            warn_call = await engine.next()
+        assert warn_call["method"] == "recording.report_write_failure"
+        reported_calls.append(cast("dict[str, object]", warn_call["params"]))
+        await engine.play({"id": warn_call["id"], "result": {"run_id": "py-clean-pre"}})
+
+    assert isinstance(clean_err, PathNotWritableError)
+    assert len(reported_calls) == 1
+    assert reported_calls[0]["code"] == "path_not_writable"
+    assert reported_calls[0]["path"] == str(dir_target)
+    pre_details = cast("dict[str, object]", reported_calls[0]["details"])
+    assert pre_details["reason"] == "is_a_directory"
+    assert "replaced" not in pre_details
+
+    # 2. Healthy recording and ordinary Runs send no write-failure warnings.
+    async def drive_healthy() -> None:
+        ok_run = await connection.start(
+            recording=Recording(mode=RecordingMode.record, path=str(ok_path))
+        )
+        await ok_run.finish()
+        ord_run = await connection.start()
+        await ord_run.finish()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_healthy)
+        s1 = await engine.next()
+        await engine.play({"id": s1["id"], "result": run_started("py-ok")})
+        f1 = await engine.next()
+        await engine.play({"id": f1["id"], "result": run_report("py-ok", "finished")})
+        sv = await engine.next()
+        assert sv["method"] == "recording.save_as"
+        await engine.next()
+        await engine.play(chunk(sv["id"], 0, b"WARC/1.1\r\n"))
+        await engine.next()
+        await engine.play(
+            {
+                "id": sv["id"],
+                "result": {"size": 10, "digest": "0" * 64, "written": False},
+            }
+        )
+        s2 = await engine.next()
+        await engine.play({"id": s2["id"], "result": run_started("py-ord")})
+        f2 = await engine.next()
+        await engine.play({"id": f2["id"], "result": run_report("py-ord", "finished")})
+
+    assert ok_path.read_bytes() == b"WARC/1.1\r\n"
+
+    # 3. Failed Run with post-install dir-open EACCES (0o300): raises Run's own error,
+    #    reports RunWarning with replaced=True, durability="uncertain".
+    if not RUNS_AS_ROOT and sys.platform != "win32":
+        write_only = tmp_path / "py-failed-post"
+        write_only.mkdir()
+        post_target = write_only / "failed.warc"
+        post_target.write_bytes(b"prior-warc")
+        write_only.chmod(0o300)
+        try:
+            fail_err: BaseException | None = None
+            fail_report: RunReport | None = None
+            post_warn_params: dict[str, object] = {}
+
+            async def drive_failed() -> None:
+                nonlocal fail_err, fail_report
+                run = await connection.start(
+                    recording=Recording(
+                        mode=RecordingMode.record, path=str(post_target)
+                    )
+                )
+                fail_err = await failure(run.finish())
+                view = await connection.open_run("py-fail-post")
+                fail_report = await view.report()
+                await run.close()
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(drive_failed)
+                sf = await engine.next()
+                await engine.play(
+                    {"id": sf["id"], "result": run_started("py-fail-post")}
+                )
+                ff = await engine.next()
+                await engine.play(
+                    {
+                        "id": ff["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "the Run hit its limit",
+                            "data": {
+                                "code": "limit_reached",
+                                "group": "limit",
+                                "retryable": False,
+                            },
+                        },
+                    }
+                )
+                svf = await engine.next()
+                assert svf["method"] == "recording.save_as"
+                await engine.next()
+                await engine.play(chunk(svf["id"], 0, b"WARC/1.1\r\n"))
+                await engine.next()
+                await engine.play(
+                    {
+                        "id": svf["id"],
+                        "result": {"size": 10, "digest": "0" * 64, "written": False},
+                    }
+                )
+                wf = await engine.next()
+                assert wf["method"] == "recording.report_write_failure"
+                post_warn_params = cast("dict[str, object]", wf["params"])
+                await engine.play(
+                    {"id": wf["id"], "result": {"run_id": "py-fail-post"}}
+                )
+                rp = await engine.next()
+                assert rp["method"] == "run.report"
+                await engine.play(
+                    {
+                        "id": rp["id"],
+                        "result": run_report(
+                            "py-fail-post",
+                            "failed",
+                            error={
+                                "code": "limit_reached",
+                                "message": "the Run hit its limit",
+                            },
+                            warnings=[
+                                {
+                                    "code": post_warn_params["code"],
+                                    "message": post_warn_params["message"],
+                                    "path": post_warn_params["path"],
+                                    "details": post_warn_params["details"],
+                                }
+                            ],
+                        ),
+                    }
+                )
+                ab = await engine.next()
+                assert ab["method"] == "run.abort"
+                await engine.play(
+                    {
+                        "id": ab["id"],
+                        "result": run_report(
+                            "py-fail-post",
+                            "failed",
+                            error={
+                                "code": "limit_reached",
+                                "message": "the Run hit its limit",
+                            },
+                        ),
+                    }
+                )
+
+            assert isinstance(fail_err, GoodfetchError)
+            assert fail_err.code == "limit_reached"
+            assert post_warn_params["code"] == "file_write_failed"
+            assert post_warn_params["path"] == str(post_target)
+            post_details = cast("dict[str, object]", post_warn_params["details"])
+            assert post_details["replaced"] is True
+            assert post_details["durability"] == "uncertain"
+            assert post_details["os_code"] == "EACCES"
+            assert post_target.read_bytes() == b"WARC/1.1\r\n"
+            assert fail_report is not None
+            assert fail_report.error is not None
+            assert fail_report.error.code == "limit_reached"
+            warnings = fail_report.warnings or []
+            assert len(warnings) == 1
+            assert warnings[0].code == "file_write_failed"
+            assert warnings[0].path == str(post_target)
+            assert warnings[0].details is not None
+            assert warnings[0].details["replaced"] is True
+            assert warnings[0].details["durability"] == "uncertain"
+        finally:
+            write_only.chmod(0o700)
+
+    await connection.close()
+
+
+async def test_plan_json_bytes_publication_leaves_intervening_writer_untouched(
+    tmp_path: Path,
+) -> None:
+    """Common writer publishes Plan JSON bytes without disturbing later writers."""
+    if RUNS_AS_ROOT or sys.platform == "win32":
+        return
+    write_only = tmp_path / "py-plan-dir"
+    write_only.mkdir()
+    plan_path = write_only / "site.plan.json"
+    plan_a = json.dumps({"version": 2, "steps": ["open"]}).encode()
+    plan_b = json.dumps({"version": 3, "steps": ["submit"]}).encode()
+    plan_path.write_bytes(json.dumps({"version": 1}).encode())
+    write_only.chmod(0o300)
+    try:
+        err = await failure(write_file_whole(plan_path, plan_a, call="plan.save"))
+        assert isinstance(err, FileWriteFailedError)
+        assert err.details.get("replaced") is True
+        assert err.details.get("durability") == "uncertain"
+        assert err.details.get("os_code") == "EACCES"
+        assert plan_path.read_bytes() == plan_a
+
+        plan_path.write_bytes(plan_b)
+        assert plan_path.read_bytes() == plan_b
+        write_only.chmod(0o700)
+        assert names_in(write_only) == ["site.plan.json"]
+    finally:
+        write_only.chmod(0o700)

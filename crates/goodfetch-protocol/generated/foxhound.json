@@ -24004,6 +24004,53 @@
       ],
       "type": "object"
     },
+    "RecordingReportWriteFailureParams": {
+      "description": "What `recording.report_write_failure` takes (ADRs 0105 and 0116):\nrecords a program-side Response recording write failure as a\n[`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote\nthe file in Daemon mode.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The Error code raised by the program-side write (`file_write_failed`\nor `path_not_writable`).",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Structured details of the file write failure (`reason`, `os_code`,\n`path`, `side`, `replaced`, `durability`, or `fix`).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "What failed, for people, naming the path and whether the destination\nwas left unchanged or replaced with uncertain durability.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The destination path the program tried to write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Response recording write failed."
+        }
+      },
+      "required": [
+        "run_id",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
     "RecordingSaveAsParams": {
       "additionalProperties": false,
       "description": "What `recording.save_as` takes (ADRs 0105 and 0116).",
@@ -24064,6 +24111,20 @@
         "size",
         "digest",
         "written"
+      ],
+      "type": "object"
+    },
+    "RecordingWriteFailureReported": {
+      "description": "What `recording.report_write_failure` answers.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose report now carries the warning."
+        }
+      },
+      "required": [
+        "run_id"
       ],
       "type": "object"
     },
@@ -28358,6 +28419,15 @@
           "description": "Its code.",
           "type": "string"
         },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Structured details of the warning, such as a file write failure's `reason`,\n`os_code`, `side`, `replaced`, and `durability` (ADR 0116).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "folder": {
           "arrived_in": "0.1",
           "description": "The folder it concerns.",
@@ -28370,6 +28440,14 @@
           "arrived_in": "0.1",
           "description": "What it says, for people.",
           "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The file path it concerns, such as a Saved file whose publication failed (ADR 0116).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "sessions": {
           "arrived_in": "0.1",
@@ -43257,6 +43335,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/RecordSearchResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "recording.report_write_failure",
+      "params": {
+        "$ref": "#/$defs/RecordingReportWriteFailureParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RecordingWriteFailureReported"
       },
       "stability": "experimental"
     },

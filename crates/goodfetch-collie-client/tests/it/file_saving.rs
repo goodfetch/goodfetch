@@ -1586,6 +1586,453 @@ mod saver {
             assert_eq!(names(&write_only), ["shot.png"]);
         }
     }
+
+    fn run_started_reply(run_id: &str) -> Value {
+        json!({
+            "run_id": run_id,
+            "started_as": "new",
+            "lifecycle": "running",
+            "needs": "collie",
+        })
+    }
+
+    fn run_report_reply(
+        run_id: &str,
+        lifecycle: &str,
+        error: Option<Value>,
+        warnings: &[Value],
+    ) -> Value {
+        let mut report = json!({
+            "run_id": run_id,
+            "kind": "collie",
+            "lifecycle": lifecycle,
+            "verdict": if lifecycle == "failed" { "needs_review" } else { "verified" },
+            "completeness": if lifecycle == "finished" { "complete" } else { "incomplete" },
+            "started_at": "2026-12-16T00:00:00Z",
+            "ended_at": "2026-12-16T00:00:01Z",
+            "usage": {
+                "model": {
+                    "calls": 0, "tokens": 0, "input_tokens": 0,
+                    "cache_read_tokens": 0, "cache_write_tokens": 0,
+                    "output_tokens": 0, "reasoning_tokens": 0, "price": null
+                },
+                "browser_time": 0, "proxy_bytes": 0, "requests": 0
+            },
+            "warnings": warnings,
+        });
+        if let Some(error) = error {
+            report["error"] = error;
+        }
+        report
+    }
+
+    /// Daemon recording Run endings (#4923):
+    /// - Clean `finish()` whose program-side write fails raises the file error
+    ///   AND sends `recording.report_write_failure` with path + details so
+    ///   `open_run(id).report()` retains the `RunWarning`, and `save_recording`
+    ///   recovers without re-running.
+    /// - Failed `finish()` raises the Run's own error (never masked!) AND still
+    ///   sends `recording.report_write_failure` distinguishing pre-replacement
+    ///   unchanged output from post-install `replaced: true, durability: "uncertain"`.
+    /// - Healthy ordinary and successful recording Runs send ZERO
+    ///   `recording.report_write_failure` calls.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_recording_run_endings_report_write_failure_warnings_without_masking_run_error() {
+        use goodfetch_protocol::run::{Recording, RecordingMode};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let dir_target = folder.path().join("blocked-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let good_target = folder.path().join("healthy.warc");
+        let recovered_target = folder.path().join("recovered.warc");
+
+        // Base64 of "WARC/1.1\r\n".
+        let warc_b64 = "V0FSQy8xLjENCg==".to_owned();
+
+        // 1. Clean Run with pre-replacement dir failure + healthy ordinary Run + healthy recording Run.
+        let (reported_warnings, (clean_err, clean_report, recovered)) = with_daemon(
+            |mut daemon| {
+                let warc_b64 = warc_b64.clone();
+                async move {
+                    let mut reported_warnings: Vec<Value> = Vec::new();
+                    // Start clean recording Run (pre-replacement fail)
+                    let start = daemon.read().await;
+                    assert_eq!(start["method"], "run.start");
+                    daemon
+                        .answer(&start, run_started_reply("run-clean-pre"))
+                        .await;
+
+                    // finish() -> clean RunReport
+                    let finish = daemon.read().await;
+                    assert_eq!(finish["method"], "run.finish");
+                    daemon
+                        .answer(
+                            &finish,
+                            run_report_reply("run-clean-pre", "finished", None, &[]),
+                        )
+                        .await;
+
+                    // SDK triggers recording.save_as (dir target fails before first chunk completes or during create)
+                    // FileSaving::create fails immediately on directory before streaming completes, or sends cancel.
+                    let mut saved_warnings = Vec::new();
+                    loop {
+                        let msg = daemon.read().await;
+                        match msg["method"].as_str() {
+                            Some("recording.save_as") => {
+                                let _credit = daemon.read().await;
+                                daemon.chunk(&msg, 0, &warc_b64).await;
+                                // Client may cancel on create error or re-grant credit then finish.
+                                daemon
+                                    .answer(
+                                        &msg,
+                                        json!({
+                                            "size": 10,
+                                            "digest": "0".repeat(64),
+                                            "written": false,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            Some("$/cancel" | "$/credit") => {}
+                            Some("recording.report_write_failure") => {
+                                reported_warnings.push(msg["params"].clone());
+                                saved_warnings.push(json!({
+                                    "code": msg["params"]["code"],
+                                    "message": msg["params"]["message"],
+                                    "path": msg["params"]["path"],
+                                    "details": msg["params"]["details"],
+                                }));
+                                daemon
+                                    .answer(&msg, json!({ "run_id": "run-clean-pre" }))
+                                    .await;
+                            }
+                            Some("run.report") => {
+                                daemon
+                                    .answer(
+                                        &msg,
+                                        run_report_reply(
+                                            "run-clean-pre",
+                                            "finished",
+                                            None,
+                                            &saved_warnings,
+                                        ),
+                                    )
+                                    .await;
+                                break;
+                            }
+                            other => panic!("unexpected daemon message: {other:?} {msg}"),
+                        }
+                    }
+
+                    // Authorized recovery via open_run(id).save_recording(recovered_target)
+                    let rec = daemon.read().await;
+                    assert_eq!(rec["method"], "recording.save_as");
+                    let _credit = daemon.read().await;
+                    daemon.chunk(&rec, 0, &warc_b64).await;
+                    let _regrant = daemon.read().await;
+                    daemon
+                        .answer(
+                            &rec,
+                            json!({ "size": 10, "digest": "0".repeat(64), "written": false }),
+                        )
+                        .await;
+
+                    // Healthy recording Run: must send ZERO recording.report_write_failure calls!
+                    let start_ok = daemon.read().await;
+                    assert_eq!(start_ok["method"], "run.start");
+                    daemon.answer(&start_ok, run_started_reply("run-ok")).await;
+                    let finish_ok = daemon.read().await;
+                    assert_eq!(finish_ok["method"], "run.finish");
+                    daemon
+                        .answer(
+                            &finish_ok,
+                            run_report_reply("run-ok", "finished", None, &[]),
+                        )
+                        .await;
+                    let save_ok = daemon.read().await;
+                    assert_eq!(save_ok["method"], "recording.save_as");
+                    let _credit = daemon.read().await;
+                    daemon.chunk(&save_ok, 0, &warc_b64).await;
+                    let _regrant = daemon.read().await;
+                    daemon
+                        .answer(
+                            &save_ok,
+                            json!({ "size": 10, "digest": "0".repeat(64), "written": false }),
+                        )
+                        .await;
+
+                    // Ordinary non-recording Run: zero recording RPCs.
+                    let start_ord = daemon.read().await;
+                    assert_eq!(start_ord["method"], "run.start");
+                    daemon
+                        .answer(&start_ord, run_started_reply("run-ord"))
+                        .await;
+                    let finish_ord = daemon.read().await;
+                    assert_eq!(finish_ord["method"], "run.finish");
+                    daemon
+                        .answer(
+                            &finish_ord,
+                            run_report_reply("run-ord", "finished", None, &[]),
+                        )
+                        .await;
+
+                    daemon.closed().await;
+                    reported_warnings
+                }
+            },
+            |connection| {
+                let dir_target = dir_target.clone();
+                let good_target = good_target.clone();
+                let recovered_target = recovered_target.clone();
+                async move {
+                    let run = connection
+                        .start()
+                        .recording(Recording {
+                            mode: RecordingMode::Record,
+                            path: dir_target.display().to_string(),
+                        })
+                        .await
+                        .unwrap();
+                    let run_id = run.id().clone();
+                    let clean_err = run.finish().await.unwrap_err();
+                    let view = connection.open_run(&run_id).unwrap();
+                    let clean_report = view.report().await.unwrap();
+                    let recovered = view.save_recording(&recovered_target).await.unwrap();
+
+                    let ok_run = connection
+                        .start()
+                        .recording(Recording {
+                            mode: RecordingMode::Record,
+                            path: good_target.display().to_string(),
+                        })
+                        .await
+                        .unwrap();
+                    ok_run.finish().await.unwrap();
+
+                    let ord_run = connection.start().await.unwrap();
+                    ord_run.finish().await.unwrap();
+
+                    (clean_err, clean_report, recovered)
+                }
+            },
+        );
+
+        assert_eq!(clean_err.code(), ErrorCode::PATH_NOT_WRITABLE);
+        assert_eq!(reported_warnings.len(), 1);
+        assert_eq!(reported_warnings[0]["code"], json!("path_not_writable"));
+        assert_eq!(
+            reported_warnings[0]["path"],
+            json!(dir_target.display().to_string())
+        );
+        assert!(reported_warnings[0]["details"].get("replaced").is_none());
+        assert_eq!(clean_report.warnings.len(), 1);
+        assert_eq!(clean_report.warnings[0].code, "path_not_writable");
+        assert_eq!(
+            clean_report.warnings[0].path.as_deref(),
+            Some(dir_target.to_string_lossy().as_ref())
+        );
+        assert!(!recovered.written);
+        assert_eq!(std::fs::read(&recovered_target).unwrap(), b"WARC/1.1\r\n");
+        assert_eq!(std::fs::read(&good_target).unwrap(), b"WARC/1.1\r\n");
+
+        // 2. Failed Run with post-install dir-open EACCES (0o300): raises Run's own error,
+        //    persists RunWarning with replaced=true, durability=uncertain, leaves destination installed.
+        if super::rustix_is_root() {
+            return;
+        }
+        let write_only = folder.path().join("write-only-4923");
+        std::fs::create_dir(&write_only).unwrap();
+        let post_target = write_only.join("failed-post.warc");
+        std::fs::write(&post_target, b"prior-warc").unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let guard = super::RestoreMode {
+            dir: write_only.clone(),
+        };
+
+        let (post_reported, (failed_err, failed_report)) = with_daemon(
+            |mut daemon| {
+                let warc_b64 = warc_b64.clone();
+                async move {
+                    let start = daemon.read().await;
+                    daemon
+                        .answer(&start, run_started_reply("run-fail-post"))
+                        .await;
+                    let finish = daemon.read().await;
+                    assert_eq!(finish["method"], "run.finish");
+                    daemon
+                        .send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": finish["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "the Run hit its limit",
+                                "data": {
+                                    "code": "limit_reached",
+                                    "group": "limit",
+                                    "retryable": false,
+                                },
+                            },
+                        }))
+                        .await;
+                    let save = daemon.read().await;
+                    assert_eq!(save["method"], "recording.save_as");
+                    let _credit = daemon.read().await;
+                    daemon.chunk(&save, 0, &warc_b64).await;
+                    let _regrant = daemon.read().await;
+                    daemon
+                        .answer(
+                            &save,
+                            json!({ "size": 10, "digest": "0".repeat(64), "written": false }),
+                        )
+                        .await;
+                    let warn_rpc = daemon.read().await;
+                    assert_eq!(warn_rpc["method"], "recording.report_write_failure");
+                    let warn_params = warn_rpc["params"].clone();
+                    daemon
+                        .answer(&warn_rpc, json!({ "run_id": "run-fail-post" }))
+                        .await;
+                    let rep = daemon.read().await;
+                    assert_eq!(rep["method"], "run.report");
+                    daemon
+                        .answer(
+                            &rep,
+                            run_report_reply(
+                                "run-fail-post",
+                                "failed",
+                                Some(json!({
+                                    "code": "limit_reached",
+                                    "message": "the Run hit its limit",
+                                })),
+                                &[json!({
+                                    "code": warn_params["code"],
+                                    "message": warn_params["message"],
+                                    "path": warn_params["path"],
+                                    "details": warn_params["details"],
+                                })],
+                            ),
+                        )
+                        .await;
+                    let abort = daemon.read().await;
+                    assert_eq!(abort["method"], "run.abort");
+                    daemon
+                        .answer(
+                            &abort,
+                            run_report_reply(
+                                "run-fail-post",
+                                "failed",
+                                Some(json!({
+                                    "code": "limit_reached",
+                                    "message": "the Run hit its limit",
+                                })),
+                                &[],
+                            ),
+                        )
+                        .await;
+                    daemon.closed().await;
+                    warn_params
+                }
+            },
+            |connection| {
+                let post_target = post_target.clone();
+                async move {
+                    let run = connection
+                        .start()
+                        .recording(Recording {
+                            mode: RecordingMode::Record,
+                            path: post_target.display().to_string(),
+                        })
+                        .await
+                        .unwrap();
+                    let run_id = run.id().clone();
+                    let err = run.finish().await.unwrap_err();
+                    let report = connection
+                        .open_run(&run_id)
+                        .unwrap()
+                        .report()
+                        .await
+                        .unwrap();
+                    run.close().await.unwrap();
+                    (err, report)
+                }
+            },
+        );
+        drop(guard);
+
+        assert_eq!(failed_err.code(), ErrorCode::LIMIT_REACHED);
+        assert_eq!(post_reported["code"], json!("file_write_failed"));
+        assert_eq!(
+            post_reported["path"],
+            json!(post_target.display().to_string())
+        );
+        assert_eq!(post_reported["details"]["replaced"], json!(true));
+        assert_eq!(post_reported["details"]["durability"], json!("uncertain"));
+        assert_eq!(post_reported["details"]["os_code"], json!("EACCES"));
+        assert_eq!(
+            failed_report.error.as_ref().map(|e| e.code.as_str()),
+            Some("limit_reached")
+        );
+        assert_eq!(failed_report.warnings.len(), 1);
+        assert_eq!(failed_report.warnings[0].code, "file_write_failed");
+        assert_eq!(
+            failed_report.warnings[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("replaced")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            failed_report.warnings[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("durability")),
+            Some(&json!("uncertain"))
+        );
+        assert_eq!(std::fs::read(&post_target).unwrap(), b"WARC/1.1\r\n");
+    }
+
+    /// Exercises `FileSaving` with serialized Plan JSON bytes and an intervening
+    /// writer after post-install directory-open `EACCES` (#4923).
+    #[cfg(unix)]
+    #[test]
+    fn plan_json_bytes_publication_leaves_intervening_writer_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if super::rustix_is_root() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let write_only = folder.path().join("plan-dir");
+        std::fs::create_dir(&write_only).unwrap();
+        let plan_path = write_only.join("site.plan.json");
+        let plan_a = serde_json::to_vec(&json!({ "version": 2, "steps": ["open"] })).unwrap();
+        let plan_b = serde_json::to_vec(&json!({ "version": 3, "steps": ["submit"] })).unwrap();
+        std::fs::write(&plan_path, b"{\"version\":1}").unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let guard = super::RestoreMode {
+            dir: write_only.clone(),
+        };
+
+        let mut writer_a = super::FileSaving::create(&plan_path, "plan.save").unwrap();
+        writer_a.write(&plan_a).unwrap();
+        let err = writer_a.finish().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::FILE_WRITE_FAILED);
+        let (details, is_path) = super::failure(&err);
+        assert!(!is_path);
+        assert!(details.replaced());
+        assert_eq!(
+            details.durability(),
+            Some(goodfetch_protocol::checkpoint::WriteDurability::Uncertain)
+        );
+        assert_eq!(std::fs::read(&plan_path).unwrap(), plan_a);
+
+        // Intervening Writer B replaces the Plan file; Writer A never rolled back.
+        std::fs::write(&plan_path, &plan_b).unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(&plan_path).unwrap(), plan_b);
+        assert_eq!(names(&write_only), ["site.plan.json"]);
+    }
 }
 
 #[test]

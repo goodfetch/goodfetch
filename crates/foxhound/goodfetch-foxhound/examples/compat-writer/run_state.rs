@@ -1009,9 +1009,35 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             message: "The run folder's filesystem met the `low` storage level.".to_owned(),
             sessions: vec!["laptop".to_owned()],
             folder: Some("runs/paused".to_owned()),
+            path: None,
+            details: None,
         };
         let warnings = &run.warnings;
         warnings.warn(warning).await.expect("the warning is kept");
+        let file_warning = RunWarning {
+            code: "file_write_failed".to_owned(),
+            message: "The Response recording replaced `recording.warc`, but synchronizing its folder failed.".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+            path: Some("recording.warc".to_owned()),
+            details: Some(
+                serde_json::json!({
+                    "reason": "permission_denied",
+                    "os_code": "EACCES",
+                    "path": "recording.warc",
+                    "side": "program",
+                    "replaced": true,
+                    "durability": "uncertain",
+                })
+                .as_object()
+                .cloned()
+                .expect("object"),
+            ),
+        };
+        warnings
+            .warn(file_warning)
+            .await
+            .expect("the file warning is kept");
         warnings
             .nothing_done(NothingDone::NothingPending)
             .await

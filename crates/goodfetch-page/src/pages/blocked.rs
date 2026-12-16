@@ -195,6 +195,8 @@ impl ReportPart {
                     .to_owned(),
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             });
         }
         report.needs_review(AxisReason {

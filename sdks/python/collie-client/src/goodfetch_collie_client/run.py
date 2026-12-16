@@ -47,7 +47,7 @@ from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
 )
-from goodfetch_collie_client.goodfetch_error import runtime_message
+from goodfetch_collie_client.goodfetch_error import GoodfetchError, runtime_message
 from goodfetch_collie_client.handle import AsyncOpens, Subscription
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.key_value_store import AsyncKeyValueStore, KeyValueStore
@@ -910,13 +910,19 @@ class AsyncRun(AsyncRunMembers):
             async def _save_on_end() -> RecordingSaved:
                 from goodfetch_collie_client.generated.models import RecordingSaved
 
-                raw = await save_file(
-                    conn,
-                    "recording.save_as",
-                    {"run_id": scope.id, "filename": os.path.basename(target)},
-                    target,
-                    call="save_recording",
-                )
+                try:
+                    raw = await save_file(
+                        conn,
+                        "recording.save_as",
+                        {"run_id": scope.id, "filename": os.path.basename(target)},
+                        target,
+                        call="save_recording",
+                    )
+                except Exception as write_error:
+                    await _report_recording_write_failure(
+                        conn, scope.id, target, write_error
+                    )
+                    raise
                 return result_of(RecordingSaved, raw)
 
             scope.save_recording_on_end = _save_on_end
@@ -1421,3 +1427,44 @@ class Run(RunMembers):
     def __exit__(self, *_: object) -> None:
         """Closes the Run."""
         self.close()
+
+
+_RECORDING_WRITE_FAILURE_CODES = frozenset({"file_write_failed", "path_not_writable"})
+
+
+async def _report_recording_write_failure(
+    connection: RunHost,
+    run_id: str,
+    record_path: str,
+    error: Exception,
+) -> None:
+    """Reports a program-side recording write failure to the Daemon best-effort.
+
+    Persists a `RunWarning` carrying the path and structured details on the
+    ended Run's report (ADRs 0105 and 0116). Called only on the failure path;
+    never masks the write error or the Run's own error.
+    """
+    if (
+        not isinstance(error, GoodfetchError)
+        or error.code not in _RECORDING_WRITE_FAILURE_CODES
+    ):
+        return
+    details = {key: value for key, value in error.details.items() if value is not None}
+    reported_path = (
+        details["path"] if isinstance(details.get("path"), str) else record_path
+    )
+    params: dict[str, object] = {
+        "run_id": run_id,
+        "code": error.code,
+        "message": str(error),
+        "path": reported_path,
+    }
+    if details:
+        params["details"] = details
+    try:
+        await connection.raw("recording.report_write_failure", params)
+    except Exception as report_error:
+        _logger.debug(
+            "Could not record Response recording write failure as RunWarning: %s",
+            report_error,
+        )

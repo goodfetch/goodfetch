@@ -7471,10 +7471,17 @@ class RunWarning(BaseModel):
     )
     code: str
     """Its code."""
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the warning, such as a file write failure's `reason`,
+    `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+    """
     folder: str | None = None
     """The folder it concerns."""
     message: str
     """What it says, for people."""
+    path: str | None = None
+    """The file path it concerns, such as a Saved file whose publication failed (ADR 0116)."""
     sessions: list[str] | None = None
     """The Sessions it concerns."""
 
@@ -14303,6 +14310,40 @@ class Recording(BaseModel):
     """
 
 
+class RecordingReportWriteFailureParams(BaseModel):
+    """
+    What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+    records a program-side Response recording write failure as a
+    [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+    the file in Daemon mode.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    The Error code raised by the program-side write (`file_write_failed`
+    or `path_not_writable`).
+    """
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the file write failure (`reason`, `os_code`,
+    `path`, `side`, `replaced`, `durability`, or `fix`).
+    """
+    message: str
+    """
+    What failed, for people, naming the path and whether the destination
+    was left unchanged or replaced with uncertain durability.
+    """
+    path: str | None = None
+    """The destination path the program tried to write."""
+    run_id: RunId
+    """The Run whose Response recording write failed."""
+
+
 class RecordingSaveAsParams(BaseModel):
     """
     What `recording.save_as` takes (ADRs 0105 and 0116).
@@ -14326,6 +14367,20 @@ class RecordingSaveAsParams(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+
+
+class RecordingWriteFailureReported(BaseModel):
+    """
+    What `recording.report_write_failure` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    run_id: RunId
+    """The Run whose report now carries the warning."""
 
 
 class RefetchDomainRemoved(BaseModel):

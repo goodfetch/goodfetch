@@ -343,6 +343,8 @@ impl Plan {
                 message: "Cursory's mouse-movement recordings were not in the Browser cache: human-like input fell back to the ghost-cursor port.".to_owned(),
                 sessions: vec![session.0.clone()],
                 folder: None,
+                path: None,
+                details: None,
             };
             if let Err(error) = run.warnings.warn(warning).await {
                 tracing::warn!(%error, "the warning of a Session's human-like input fallback was not kept");

@@ -37,7 +37,12 @@ import {
 import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import { Page, Session } from "./generated/handles.ts";
 import { Response } from "./response.ts";
-import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
+import {
+  isGoodfetchError,
+  runtimeMessage,
+  spelledOperation,
+  type OperationNames,
+} from "./goodfetch-error.ts";
 import { collieWire } from "./generated/wire.ts";
 import type { HandleHost, Listener, Opens, Subscription } from "./handle.ts";
 import { KeyValueStore, keyValueStoreHost } from "./key-value-store.ts";
@@ -709,13 +714,18 @@ export class Run extends RunMembers implements AsyncDisposable {
     this.#detached = detached;
     if (recordPath !== undefined && host.connection.engine().kind !== "attached") {
       scope.saveRecordingOnEnd = async (signal) => {
-        await saveFile<RecordingSaved>(
-          host.connection,
-          "recording.save_as",
-          { run_id: scope.id, filename: basename(recordPath) },
-          recordPath,
-          { call: "saveRecording", signal },
-        );
+        try {
+          await saveFile<RecordingSaved>(
+            host.connection,
+            "recording.save_as",
+            { run_id: scope.id, filename: basename(recordPath) },
+            recordPath,
+            { call: "saveRecording", signal },
+          );
+        } catch (writeError) {
+          await reportRecordingWriteFailure(host, scope.id, recordPath, writeError);
+          throw writeError;
+        }
       };
     }
     this.keyValueStore = new KeyValueStore(
@@ -938,5 +948,46 @@ export class Run extends RunMembers implements AsyncDisposable {
     } finally {
       this.#host.forget(this);
     }
+  }
+}
+
+const RECORDING_WRITE_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "file_write_failed",
+  "path_not_writable",
+]);
+
+/**
+ * Reports a program-side Response recording publication failure to the Daemon
+ * so the ended Run's report retains a `RunWarning` carrying the path and
+ * structured details (ADRs 0105 and 0116). Called only on the failure path;
+ * never masks the write error or the Run's own error.
+ */
+async function reportRecordingWriteFailure(
+  host: RunHost,
+  runId: string,
+  recordPath: string,
+  error: unknown,
+): Promise<void> {
+  if (!isGoodfetchError(error) || !RECORDING_WRITE_FAILURE_CODES.has(error.code)) {
+    return;
+  }
+  const details: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(error.details)) {
+    if (value !== undefined) {
+      details[key] = value;
+    }
+  }
+  const reportedPath = typeof details["path"] === "string" ? details["path"] : recordPath;
+  const params: Record<string, unknown> = {
+    run_id: runId,
+    code: error.code,
+    message: error.message,
+    path: reportedPath,
+    ...(Object.keys(details).length > 0 ? { details } : {}),
+  };
+  try {
+    await host.raw("recording.report_write_failure", params, {});
+  } catch {
+    // Best-effort warning persistence; never mask the write error or Run error.
   }
 }

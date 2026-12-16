@@ -539,6 +539,10 @@ entries = ["connection.set_log_level"]
 reason = "The Connection sends it itself, following the level the program's logging asks of the engine's logs (ADR 0078); no member sets it."
 
 [[unreached]]
+entries = ["recording.report_write_failure"]
+reason = "Sent internally by the SDK only on the failure path when a Daemon Run's end-of-run Response recording write fails, to retain a `RunWarning` on the Run's report (ADRs 0105 and 0116); no public member calls it."
+
+[[unreached]]
 entries = [
   "dialog.accept",
   "dialog.dismiss",

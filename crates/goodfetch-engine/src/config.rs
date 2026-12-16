@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
-use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
@@ -621,7 +620,7 @@ fn diff<'a>(
 fn protect_setting_value(key: &str, value: Value) -> Value {
     if key == SESSION_SOURCE.name {
         SessionSource::redact_json_value(&value)
-    } else if key == SESSION_POOL_SOURCES.name {
+    } else if key == "session.pool.sources" {
         match value {
             Value::Array(items) => {
                 Value::Array(items.iter().map(SessionSource::redact_json_value).collect())

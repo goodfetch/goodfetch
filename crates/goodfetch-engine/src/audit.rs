@@ -30,6 +30,8 @@
 //! read side by side.
 
 use std::collections::BTreeSet;
+use std::fs::{File as FsFile, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -47,6 +49,7 @@ use goodfetch_protocol::formats::{AUDIT_LOG, Compatibility};
 use goodfetch_protocol::group::PeerAuditEntry;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_protocol::settings::edit::SettingDiff;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast;
@@ -59,7 +62,7 @@ use sha2::{Digest as _, Sha256};
 use crate::clock::Clock;
 use crate::durable;
 use crate::home::Home;
-use crate::settings::Settings;
+use crate::settings::{Settings, policy_version};
 use crate::sqlite_store::{
     Access, Counting, Durability, File, Folder, OpenError, Opening, Schema, Synchronous, Wait,
 };
@@ -604,6 +607,15 @@ impl AuditLog {
         });
     }
 
+    /// Recovers any pending settings-edit Audit intents left behind by an
+    /// earlier crash, cancellation after replacement, or Audit storage outage
+    /// (#4941), when this log is retained under machine settings.
+    pub(crate) async fn recover_pending_settings_edits(&self, owner: &Arc<TaskOwner>) {
+        if let Some(settings) = &self.store.retained_under {
+            recover_pending_settings_journal(settings, self, owner).await;
+        }
+    }
+
     /// Prunes as `audit.retention` sets it now, then again each day, for
     /// ever.
     ///
@@ -611,9 +623,7 @@ impl AuditLog {
     ///
     /// Dropping the future may leave the log pruned.
     async fn prune_daily(&self, clock: Clock, recovery_owner: Arc<TaskOwner>) {
-        if let Some(settings) = &self.store.retained_under {
-            crate::settings_editor::recover_pending(settings, self, &recovery_owner).await;
-        }
+        self.recover_pending_settings_edits(&recovery_owner).await;
         loop {
             let every = match &self.store.retained_under {
                 Some(settings) => settings.waits().await.audit_prune_every,
@@ -1780,6 +1790,312 @@ fn decode(hash: &str) -> Option<[u8; 32]> {
         .ok()?
         .try_into()
         .ok()
+}
+
+/// The lock file beside the Operator policy, held during settings edits and
+/// journal updates.
+pub(crate) const SETTINGS_LOCK_FILE: &str = "operator-policy.lock";
+
+/// The durable settings-edit Audit recovery journal beside
+/// [`SETTINGS_LOCK_FILE`] (spec #4878, issues #4941 and #4942).
+pub(crate) const SETTINGS_JOURNAL_FILE: &str = "settings-audit-journal.json";
+
+/// Maximum confirmed Operator policy publications retained in the journal
+/// ring for stale retry verification (#4942).
+const MAX_CONFIRMED_POLICIES: usize = 64;
+
+/// Durable pre-publish recovery journal stored beside [`SETTINGS_LOCK_FILE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuditJournal {
+    /// Unique identifier for this journal instance so idempotency keys never
+    /// collide across majors or recreated folders.
+    #[serde(default)]
+    pub(crate) journal_id: String,
+    /// Monotonic intent counter.
+    #[serde(default)]
+    pub(crate) next_id: u64,
+    /// Settings edits awaiting Audit log confirmation.
+    #[serde(default)]
+    pub(crate) pending: Vec<PendingIntent>,
+    /// Confirmed Operator policy publications (bounded ring, newest last).
+    #[serde(default)]
+    pub(crate) confirmed_policies: Vec<ConfirmedPolicyPublication>,
+}
+
+/// Lifecycle state of a pending recovery intent in [`AuditJournal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntentState {
+    /// Persisted before `durable::replace`; reconciled against the target file
+    /// on recovery to tell whether replacement actually happened before a crash.
+    Prepared,
+    /// Confirmed replaced on disk; must be recorded into the Audit log once
+    /// without rewriting the settings file.
+    Published,
+}
+
+/// One pending settings-edit Audit record preserved across crashes, restarts,
+/// and Audit storage outages (#4941).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingIntent {
+    pub(crate) id: u64,
+    pub(crate) idempotency_key: String,
+    pub(crate) layer: SettingsLayer,
+    pub(crate) existed_before: bool,
+    pub(crate) digest_before: String,
+    pub(crate) digest_after: String,
+    pub(crate) state: IntentState,
+    pub(crate) person: String,
+    pub(crate) surface: Surface,
+    pub(crate) time: String,
+    pub(crate) kind: String,
+    pub(crate) details: Value,
+    #[serde(default)]
+    pub(crate) diff: Vec<SettingDiff>,
+}
+
+/// A confirmed Operator policy publication recorded once its Audit log entry
+/// is confirmed (#4942).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConfirmedPolicyPublication {
+    pub(crate) digest_before: String,
+    pub(crate) digest_after: String,
+    pub(crate) person: String,
+    pub(crate) surface: Surface,
+}
+
+/// Recovers any pending settings-edit Audit intents left behind by an earlier
+/// crash, cancellation after replacement, or Audit storage outage (#4941).
+/// Fast-paths with zero locks and zero SQLite calls when no pending intents
+/// exist on disk.
+pub(crate) async fn recover_pending_settings_journal(
+    settings: &Settings,
+    audit: &AuditLog,
+    owner: &Arc<TaskOwner>,
+) {
+    let journal_path = settings_journal_path(settings);
+    let settings_for_load = settings.clone();
+    let pending: Vec<PendingIntent> = owner
+        .blocking(move || {
+            if !has_pending_intents_fast(&journal_path) {
+                return Vec::new();
+            }
+            let Ok(_lock) = lock_settings_files(&settings_for_load) else {
+                return Vec::new();
+            };
+            let Ok(mut journal) = read_settings_journal(&journal_path) else {
+                return Vec::new();
+            };
+            if reconcile_prepared_intents(&mut journal, &settings_for_load) {
+                let _ = write_settings_journal(&journal_path, &journal);
+            }
+            journal
+                .pending
+                .into_iter()
+                .filter(|entry| entry.state == IntentState::Published)
+                .collect()
+        })
+        .await;
+
+    for intent in pending {
+        let origin = Origin {
+            actor: Actor::Person {
+                name: intent.person.clone(),
+            },
+            surface: Some(intent.surface),
+            layer: Some(intent.layer),
+            run_id: None,
+        };
+        let Ok(time) = intent.time.parse::<Timestamp>() else {
+            continue;
+        };
+        match audit
+            .record_idempotent(
+                intent.idempotency_key.clone(),
+                origin,
+                intent.kind.clone(),
+                intent.details.clone(),
+                time,
+            )
+            .await
+        {
+            Ok(_) => {
+                clear_confirmed_settings_intent(settings, owner, intent).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    intent_id = intent.id,
+                    "pending settings-edit Audit recovery failed; it will retry on next restart or edit"
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Removes a confirmed `intent` from the durable journal under lock and records
+/// confirmed Operator policy publication evidence for `#4942`.
+pub(crate) async fn clear_confirmed_settings_intent(
+    settings: &Settings,
+    owner: &Arc<TaskOwner>,
+    intent: PendingIntent,
+) {
+    let settings_clone = settings.clone();
+    owner
+        .blocking(move || {
+            let Ok(_lock) = lock_settings_files(&settings_clone) else {
+                return;
+            };
+            let journal_path = settings_journal_path(&settings_clone);
+            let Ok(mut journal) = read_settings_journal(&journal_path) else {
+                return;
+            };
+            let before_len = journal.pending.len();
+            journal.pending.retain(|entry| entry.id != intent.id);
+            if intent.layer == SettingsLayer::OperatorPolicy {
+                let publication = ConfirmedPolicyPublication {
+                    digest_before: intent.digest_before,
+                    digest_after: intent.digest_after,
+                    person: intent.person,
+                    surface: intent.surface,
+                };
+                if !journal.confirmed_policies.contains(&publication) {
+                    journal.confirmed_policies.push(publication);
+                    if journal.confirmed_policies.len() > MAX_CONFIRMED_POLICIES {
+                        let excess = journal.confirmed_policies.len() - MAX_CONFIRMED_POLICIES;
+                        journal.confirmed_policies.drain(..excess);
+                    }
+                }
+            }
+            if journal.pending.len() != before_len || intent.layer == SettingsLayer::OperatorPolicy
+            {
+                let _ = write_settings_journal(&journal_path, &journal);
+            }
+        })
+        .await;
+}
+
+/// Lock-free fast-path check for whether `journal_path` exists and holds any
+/// pending intents.
+fn has_pending_intents_fast(journal_path: &Path) -> bool {
+    match read_optional_text(journal_path) {
+        Ok(Some(text)) => serde_json::from_str::<AuditJournal>(&text)
+            .is_ok_and(|journal| !journal.pending.is_empty()),
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Reconciles any `Prepared` intents left by a crash between intent write and
+/// `Published` mark against the target settings file on disk.
+pub(crate) fn reconcile_prepared_intents(journal: &mut AuditJournal, settings: &Settings) -> bool {
+    let mut changed = false;
+    let mut keep = Vec::with_capacity(journal.pending.len());
+    for mut intent in journal.pending.drain(..) {
+        if intent.state == IntentState::Prepared {
+            let path = settings_target_path(settings, intent.layer);
+            match read_optional_text(path) {
+                Ok(on_disk) => {
+                    let on_disk_digest = policy_version(on_disk.as_deref().unwrap_or_default());
+                    let replaced = on_disk_digest == intent.digest_after
+                        && (intent.digest_before != intent.digest_after
+                            || (!intent.existed_before && on_disk.is_some()));
+                    changed = true;
+                    if replaced {
+                        intent.state = IntentState::Published;
+                        keep.push(intent);
+                    }
+                }
+                Err(_) => {
+                    keep.push(intent);
+                }
+            }
+        } else {
+            keep.push(intent);
+        }
+    }
+    journal.pending = keep;
+    changed
+}
+
+pub(crate) fn ensure_settings_journal_id(
+    journal: &mut AuditJournal,
+    journal_path: &Path,
+    now: Timestamp,
+) {
+    if journal.journal_id.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(journal_path.to_string_lossy().as_bytes());
+        hasher.update(now.as_nanosecond().to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        journal.journal_id = data_encoding::HEXLOWER.encode(&digest[..8]);
+    }
+}
+
+pub(crate) fn settings_journal_path(settings: &Settings) -> PathBuf {
+    parent_folder(settings.files().operator_policy()).join(SETTINGS_JOURNAL_FILE)
+}
+
+pub(crate) fn settings_target_path(settings: &Settings, layer: SettingsLayer) -> &Path {
+    match layer {
+        SettingsLayer::OperatorPolicy => settings.files().operator_policy(),
+        _ => settings.files().user_configuration(),
+    }
+}
+
+pub(crate) fn read_settings_journal(path: &Path) -> io::Result<AuditJournal> {
+    match read_optional_text(path)? {
+        None => Ok(AuditJournal::default()),
+        Some(text) => serde_json::from_str(&text).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("settings Audit recovery journal is invalid: {error}"),
+            )
+        }),
+    }
+}
+
+pub(crate) fn write_settings_journal(path: &Path, journal: &AuditJournal) -> io::Result<()> {
+    let bytes = serde_json::to_vec(journal)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    durable::create_folder(parent_folder(path))?;
+    durable::replace(path, &bytes)
+}
+
+/// The lock beside the Operator policy, held until it drops. Blocking.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0140: a file opened on no counted row yet; the Shared paths audit moves it onto its counted function"
+)]
+pub(crate) fn lock_settings_files(settings: &Settings) -> io::Result<FsFile> {
+    let folder = parent_folder(settings.files().operator_policy());
+    durable::create_folder(folder)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join(SETTINGS_LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn parent_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn read_optional_text(path: &Path) -> io::Result<Option<String>> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "settings recovery journal reads run under the engine's blocking policy"
+    )]
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

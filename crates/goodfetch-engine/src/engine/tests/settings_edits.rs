@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use super::consent_walls::{audit_entries, unrecordable};
 use super::run::call;
 use super::{Client, attached_on, cancel, engine_with, per_major};
+use crate::audit::{SETTINGS_JOURNAL_FILE as JOURNAL_FILE, SETTINGS_LOCK_FILE as LOCK_FILE};
 use crate::home::Home;
-use crate::settings_editor::{JOURNAL_FILE, LOCK_FILE};
 
 const POLICY: &str =
     "# Kept by the platform team.\nversion = \"0.1\"\n\n[cap.timeout]\nrun = 900000\n";

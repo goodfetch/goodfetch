@@ -320,7 +320,6 @@ fn waited_for(wait_until: WaitUntil) -> WaitedFor {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use data_encoding::BASE64;
     use goodfetch_engine::clock::Clock;
@@ -343,11 +342,11 @@ mod tests {
     use goodfetch_test_support::{TestEnv, runtime};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::net::{TcpListener, TcpStream};
 
     use super::{Navigating, To, WaitUntil};
     use crate::cdp::driver::{PageDriver, replay};
     use crate::egress_relay::{EgressRelay, RelayTls, RunPowers};
+    use crate::sync::{AtomicUsize, Ordering};
 
     const BARE_CR_OP: Operation = Operation {
         name: "test.nav_bare_cr",
@@ -370,7 +369,12 @@ mod tests {
         clippy::disallowed_methods,
         reason = "loopback origin server and test relay client in unit test"
     )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback origin server and test relay client in unit test"
+    )]
     async fn run_bare_cr_op(params: Value, context: CallContext) -> Result<Value, CallError> {
+        use tokio::net::{TcpListener, TcpStream};
         let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
         let run = context.runs().live(run_id).await.unwrap();
         let session_owner = run.identity.owner().child();
@@ -486,7 +490,7 @@ mod tests {
         let mark2 = relay.mark();
         let hostile_redirect_bytes =
             send_via_relay("/bare-cr-redirect".to_owned(), auth.clone()).await;
-        assert!(hostile_redirect_bytes.is_empty());
+        assert_eq!(hostile_redirect_bytes, b"");
         let refusal2 = relay
             .take_refusal(
                 &format!("http://127.0.0.1:{}/bare-cr-redirect", addr.port()),

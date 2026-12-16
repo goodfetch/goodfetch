@@ -40,6 +40,10 @@ fn an_unknown_failure_wrapped_in_an_io_error_maps_to_the_generic_case() {
 /// remote server responds to the client's first stream with either a
 /// per-stream `RST_STREAM(reason)` or a connection-level `GOAWAY(reason)`
 /// whose `last_stream_id` includes the request stream.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory h2 duplex peer task in unit test"
+)]
 fn remote_h2_error(reason: h2::Reason, go_away: bool) -> h2::Error {
     goodfetch_test_support::runtime().block_on(async {
         let (client_io, server_io) = tokio::io::duplex(4096);

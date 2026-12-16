@@ -141,6 +141,10 @@ fn each_failure_wreq_meets_has_its_variant(
 /// Drives an in-memory `http2` handshake over `tokio::io::duplex` where the
 /// remote server replies with either a per-stream `RST_STREAM(reason)` or a
 /// connection-level `GOAWAY(reason)`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory http2 duplex peer task in unit test"
+)]
 fn remote_http2_error(reason: http2::Reason, go_away: bool) -> http2::Error {
     goodfetch_test_support::runtime().block_on(async {
         let (client_io, server_io) = tokio::io::duplex(4096);

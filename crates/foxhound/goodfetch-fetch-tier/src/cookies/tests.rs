@@ -282,17 +282,14 @@ async fn a_full_jar_makes_room_from_cookies_expired_on_the_clock() {
 #[rstest::rstest]
 #[case::reqwest(false)]
 #[case::wreq(true)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "loopback TCP test peer inside unit test"
-)]
 fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
     #[case] use_wreq: bool,
 ) {
     use std::collections::BTreeSet;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
+
+    use crate::sync::{AtomicU64, Ordering};
 
     use goodfetch_counted_work::CountedWork;
     use goodfetch_engine::deadline::Deadline;
@@ -304,7 +301,6 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
     use goodfetch_page::page_value::Permit;
     use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
 
     use crate::chain::{FollowRuntime, Following, Gating, HopGate, Stop, follow};
     use crate::driver::{FetchBounds, Hop, Transport, fetch};
@@ -338,11 +334,19 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         }
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP test peer inside unit test"
+    )]
+    async fn bind_loopback() -> tokio::net::TcpListener {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
     let rt = goodfetch_test_support::runtime();
     rt.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_loopback().await;
         let addr = listener.local_addr().unwrap();
-        let redirects = Arc::new(AtomicUsize::new(0));
+        let redirects = Arc::new(AtomicU64::new(0));
         let seen_cookies = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
         let s_redirs = Arc::clone(&redirects);
         let s_cookies = Arc::clone(&seen_cookies);
@@ -394,7 +398,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
                 .with_private_ranges(&["jar-barecr.test"])
                 .unwrap(),
             resolve: HostMapping::new(vec![("jar-barecr.test".to_owned(), vec![addr.ip()])]),
-            clock: clock.clone(),
+            clock,
             resolver: ResolverSource::system(),
             local: None,
             delays: goodfetch_engine::happy_eyeballs::Delays::default(),
@@ -404,7 +408,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         } else {
             Arc::new(Reqwest::new(cfg).unwrap())
         };
-        let jar = Arc::new(Jar::new(clock.clone()));
+        let jar = Arc::new(Jar::new(clock));
         let wrapped = super::WithJar {
             transport: inner,
             jar: Arc::clone(&jar),

@@ -83,7 +83,7 @@ use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -113,6 +113,7 @@ use crate::driver::{
     Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
 use crate::headers::Headers;
+use crate::sync::StaticAtomicU64;
 
 mod connect;
 mod impersonated;
@@ -882,7 +883,7 @@ struct OriginSlot {
     idle_http1: usize,
     raced_epoch: u64,
     observed: bool,
-    read_bytes: Arc<AtomicU64>,
+    read_bytes: Arc<StaticAtomicU64>,
 }
 
 /// Positive-evidence outcome of one pooled hop's response head.
@@ -966,9 +967,9 @@ impl OriginPoolState {
     /// Returns the post-TLS decrypted byte counter for `uri`'s origin and
     /// marks that origin as observed so `ClosedAtReuse` has positive proof
     /// that zero response bytes arrived before close (ADR 0118).
-    pub(super) fn read_counter_for_uri(&self, uri: &http::Uri) -> Arc<AtomicU64> {
+    pub(super) fn read_counter_for_uri(&self, uri: &http::Uri) -> Arc<StaticAtomicU64> {
         let Some(origin) = origin_of_uri(uri) else {
-            return Arc::new(AtomicU64::new(0));
+            return Arc::new(StaticAtomicU64::new(0));
         };
         let mut inner = self.lock();
         let slot = Self::slot_mut(&mut inner, &origin);

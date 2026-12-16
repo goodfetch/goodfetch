@@ -517,6 +517,10 @@ mod resend_matrix {
     /// - original hop's Politeness `Permit` is preserved with 0 extra Politeness
     ///   starts or crawl retries (ADR 0118, #4916 AC3).
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test uses deterministic Clock::paused and Entropy::seeded (ADR 0059)"
+    )]
     fn wrapped_resend_charges_proxied_bytes_zero_requests_preserves_permit_and_skips_direct_proxy_bytes()
      {
         use std::collections::BTreeMap;
@@ -598,7 +602,7 @@ mod resend_matrix {
                 panic!("run already existed");
             };
 
-            let clock = run.identity.clock().clone();
+            let clock = run.identity.clock();
             let work = context.runs().counted_work();
 
             // Direct Reqwest and Wreq without proxy must return None from resend_charging
@@ -610,7 +614,7 @@ mod resend_matrix {
                 proxy: None,
                 resolve: HostMapping::default(),
                 egress: Policy::new(&["*"], &[] as &[&str]).unwrap(),
-                clock: clock.clone(),
+                clock,
                 resolver: ResolverSource::system(),
                 local: None,
                 delays: goodfetch_engine::happy_eyeballs::Delays::default(),
@@ -693,7 +697,7 @@ mod resend_matrix {
             let warc_capture = WarcCapture::new(
                 WarcContent::All,
                 Masks::new().for_run(Redaction::On),
-                clock.clone(),
+                clock,
                 run.identity.owner().state_owner(),
             );
             let warc_wrapped = wrap_warc(warc_capture, Arc::new(inner));
@@ -708,11 +712,11 @@ mod resend_matrix {
                 ResponseSource::of(&cache, CacheMode::Revalidate),
                 "tester",
                 run_id.clone(),
-                clock.clone(),
+                clock,
             )
             .unwrap();
             let cached_wrapped = cached_transport(&caching, warc_wrapped);
-            let jar = Arc::new(Jar::new(clock.clone()));
+            let jar = Arc::new(Jar::new(clock));
             let wrapped = WithJar {
                 transport: cached_wrapped,
                 jar,

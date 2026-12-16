@@ -48,7 +48,7 @@ use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
-use super::{HOST_HANDLES_UNINITIALIZED, PendingRebalance, PreparedPartition, State};
+use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
@@ -57,7 +57,7 @@ use crate::handoff::{
     ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PendingRebalance};
 use crate::sync::Mutex;
 
 /// Runs when the caller polls its request, so a script can act while the
@@ -8235,6 +8235,8 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
 
     let withdrawn_drain_seen = Arc::new(Mutex::new(false));
     let withdrawn_drain_for_peer = Arc::clone(&withdrawn_drain_seen);
+    let transient_drain_attempts = Arc::new(Mutex::new(0usize));
+    let transient_drain_for_peer = Arc::clone(&transient_drain_attempts);
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
         "lead",
         move |method, payload| {
@@ -8249,6 +8251,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
                     })
                     .unwrap());
                 }
+                *transient_drain_for_peer.lock() += 1;
                 return Err(CallError::protocol(
                     ProtocolFailure::InternalError,
                     "transient drain failure",
@@ -8314,7 +8317,11 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         })
         .await
         .unwrap();
-    super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
+    super::handoff::resume_publications(&state);
+    assert!(
+        state.reconcilers.lock().active.contains_key(&crawl_id),
+        "resume_publications must spawn the added-handoff reconciler"
+    );
 
     // Advance paused virtual time long enough for all 40 attempts to exhaust.
     for _ in 0..80 {
@@ -8327,6 +8334,11 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
     assert!(
         !state.reconcilers.lock().active.contains_key(&crawl_id),
         "reconciler should have exited after exhausting RECONCILE_MAX_ATTEMPTS"
+    );
+    assert_eq!(
+        *transient_drain_attempts.lock(),
+        40,
+        "reconciler should have executed all 40 transient drain attempts before retiring"
     );
     assert_eq!(
         state.pending_added_handoffs(&crawl_id).domains.len(),

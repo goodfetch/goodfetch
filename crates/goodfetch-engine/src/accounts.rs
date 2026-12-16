@@ -13,7 +13,6 @@ mod store;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use goodfetch_protocol::accounts::{ACCOUNTS_ENABLED, TokenRefusalReason};
 use goodfetch_protocol::catalog::{Operation, OperationClass};
@@ -22,7 +21,7 @@ use goodfetch_protocol::connection::Surface;
 pub use store::{AccountsStore, AccountsStoreError, NamedTokenLookup, NamedTokenRecord};
 
 use crate::settings::{Resolved, get_or_default};
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex, Ordering};
 
 /// Whether a Daemon resolving `settings` has accounts: `accounts.enabled`
 /// when it is set, and otherwise whether the Daemon is `exposed`, as

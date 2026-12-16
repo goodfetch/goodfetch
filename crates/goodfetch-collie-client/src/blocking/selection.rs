@@ -13,134 +13,20 @@ use crate::error::Error;
 use crate::run::DispatchFlag;
 use crate::selection::{
     DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
-    SelectedRunKind, SelectionCancel, SelectionReview, StartFailureKind, StartRunOutcome,
-    StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason,
-    classify_start_error,
+    SelectedRunKind, SelectionCancel, SelectionReview, StartOutcome, StartSelectionOptions,
+    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, configure_handlerless,
+    configure_start,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum BlockingStartRunOutcome {
-    /// The engine accepted the start and opened the blocking [`Run`].
-    Started {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned (and accepted) Run ID.
-        run_id: RunId,
-        /// Opened blocking Run handle.
-        run: Run,
-    },
-    /// The start was never sent to the engine; `run_id` is only the planned ID,
-    /// never proof of acceptance.
-    Unsent {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID that was not sent.
-        run_id: RunId,
-        /// Why this entry was not sent.
-        reason: UnsentReason,
-        /// Underlying client error when rejected locally or expired in queue.
-        error: Option<Error>,
-    },
-    /// The engine explicitly refused the start.
-    Refused {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID that was refused.
-        run_id: RunId,
-        /// The refusal returned by the engine.
-        error: Error,
-    },
-    /// The start was sent with automatic transport replay suppressed and its
-    /// reply was lost, timed out, or cancelled in flight; reconcile through
-    /// authorized reads.
-    Uncertain {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID whose outcome is uncertain.
-        run_id: RunId,
-        /// The error that left the outcome uncertain.
-        error: Error,
-    },
-}
+pub type BlockingStartRunOutcome = StartOutcome<Run>;
 
-impl BlockingStartRunOutcome {
-    /// Zero-based position of this entry in the reviewed selection.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        match self {
-            Self::Started { position, .. }
-            | Self::Unsent { position, .. }
-            | Self::Refused { position, .. }
-            | Self::Uncertain { position, .. } => *position,
-        }
-    }
-
-    /// Planned Run ID of this entry.
-    #[must_use]
-    pub fn run_id(&self) -> &RunId {
-        match self {
-            Self::Started { run_id, .. }
-            | Self::Unsent { run_id, .. }
-            | Self::Refused { run_id, .. }
-            | Self::Uncertain { run_id, .. } => run_id,
-        }
-    }
-}
-
-impl From<StartRunOutcome> for BlockingStartRunOutcome {
-    fn from(outcome: StartRunOutcome) -> Self {
-        match outcome {
-            StartRunOutcome::Started {
-                position,
-                run_id,
-                run,
-            } => Self::Started {
-                position,
-                run_id,
-                run: Run::from(run),
-            },
-            StartRunOutcome::Unsent {
-                position,
-                run_id,
-                reason,
-                error,
-            } => Self::Unsent {
-                position,
-                run_id,
-                reason,
-                error,
-            },
-            StartRunOutcome::Refused {
-                position,
-                run_id,
-                error,
-            } => Self::Refused {
-                position,
-                run_id,
-                error,
-            },
-            StartRunOutcome::Uncertain {
-                position,
-                run_id,
-                error,
-            } => Self::Uncertain {
-                position,
-                run_id,
-                error,
-            },
-        }
-    }
-}
-
-fn wait_start_builder(
-    builder: super::Start,
+fn wait_future(
+    core: &crate::connection::Core,
+    fut: impl std::future::Future<Output = Result<crate::Run, Error>> + Send + 'static,
     cancel: Option<SelectionCancel>,
 ) -> Result<Run, Error> {
-    let super::Start(start, core) = builder;
     core.wait(async move {
-        let fut = start.into_future();
         match cancel {
             Some(cancel) => tokio::select! {
                 biased;
@@ -151,59 +37,6 @@ fn wait_start_builder(
         }
     })
     .map(Run::from)
-}
-
-fn wait_handlerless_builder(
-    builder: super::HandlerlessStart,
-    cancel: Option<SelectionCancel>,
-) -> Result<Run, Error> {
-    let super::HandlerlessStart(start, core) = builder;
-    core.wait(async move {
-        let fut = start.into_future();
-        match cancel {
-            Some(cancel) => tokio::select! {
-                biased;
-                () = cancel.wait() => Err(Error::cancelled_by_program()),
-                outcome = fut => outcome,
-            },
-            None => fut.await,
-        }
-    })
-    .map(Run::from)
-}
-
-fn configure_blocking_handlerless(
-    mut builder: super::HandlerlessStart,
-    planned: &PlannedRun,
-    detached: bool,
-    options: &StartSelectionOptions,
-    dispatched: DispatchFlag,
-) -> super::HandlerlessStart {
-    builder = builder
-        .run_id(&planned.run_id)
-        .tags(planned.spec.tags.clone())
-        .limits(planned.spec.limits.clone())
-        .settings(planned.spec.settings.clone())
-        .no_resend()
-        .on_dispatch(dispatched);
-    if detached {
-        builder = builder.detached();
-    }
-    if let Some(recording) = &planned.spec.recording {
-        builder = builder.recording(recording.clone());
-    }
-    match planned.spec.timeout {
-        Some(Some(timeout)) => builder = builder.timeout(timeout),
-        Some(None) => builder = builder.no_timeout(),
-        None => {}
-    }
-    if let Some(member) = &planned.spec.group_member {
-        builder = builder.group_member(member.clone());
-    }
-    if let Some(timeout) = options.dispatch_timeout {
-        builder = builder.dispatch_timeout(timeout);
-    }
-    builder
 }
 
 fn send_blocking_start(
@@ -230,86 +63,41 @@ fn send_blocking_start(
     let dispatched = DispatchFlag::new();
     let cancel = options.cancel.clone();
     let result = match &planned.spec.kind {
-        SelectedRunKind::Run {
-            plan,
-            accept_plugin_change,
-        } => {
-            let mut builder = connection
-                .start()
-                .run_id(&planned.run_id)
-                .tags(planned.spec.tags.clone())
-                .limits(planned.spec.limits.clone())
-                .settings(planned.spec.settings.clone())
-                .no_resend()
-                .on_dispatch(dispatched.clone());
-            if let Some(plan) = plan {
-                builder = builder.plan(plan.clone());
-            }
-            for plugin in accept_plugin_change {
-                builder = builder.accept_plugin_change(plugin.clone());
-            }
-            if let Some(recording) = &planned.spec.recording {
-                builder = builder.recording(recording.clone());
-            }
-            match planned.spec.timeout {
-                Some(Some(timeout)) => builder = builder.timeout(timeout),
-                Some(None) => builder = builder.no_timeout(),
-                None => {}
-            }
-            if let Some(member) = &planned.spec.group_member {
-                builder = builder.group_member(member.clone());
-            }
-            if let Some(timeout) = options.dispatch_timeout {
-                builder = builder.dispatch_timeout(timeout);
-            }
-            wait_start_builder(builder, cancel)
+        SelectedRunKind::Run { .. } => {
+            let super::Start(inner, core) = connection.start();
+            let configured =
+                configure_start(inner, planned, options.dispatch_timeout, dispatched.clone());
+            wait_future(&core, configured.into_future(), cancel)
         }
-        SelectedRunKind::Recipe { recipe, detached } => wait_handlerless_builder(
-            configure_blocking_handlerless(
-                connection.start_recipe(recipe),
+        SelectedRunKind::Recipe { recipe, detached } => {
+            let super::HandlerlessStart(inner, core) = connection.start_recipe(recipe);
+            let configured = configure_handlerless(
+                inner,
                 planned,
                 *detached,
-                options,
+                options.dispatch_timeout,
                 dispatched.clone(),
-            ),
-            cancel,
-        ),
-        SelectedRunKind::Catalog { target, detached } => wait_handlerless_builder(
-            configure_blocking_handlerless(
-                connection.start_catalog_run(target.clone()),
+            );
+            wait_future(&core, configured.into_future(), cancel)
+        }
+        SelectedRunKind::Catalog { target, detached } => {
+            let super::HandlerlessStart(inner, core) = connection.start_catalog_run(target.clone());
+            let configured = configure_handlerless(
+                inner,
                 planned,
                 *detached,
-                options,
+                options.dispatch_timeout,
                 dispatched.clone(),
-            ),
-            cancel,
-        ),
+            );
+            wait_future(&core, configured.into_future(), cancel)
+        }
     };
-    match result {
-        Ok(run) => BlockingStartRunOutcome::Started {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            run,
-        },
-        Err(error) => match classify_start_error(&error, dispatched.is_marked()) {
-            StartFailureKind::Unsent(reason) => BlockingStartRunOutcome::Unsent {
-                position: planned.position,
-                run_id: planned.run_id.clone(),
-                reason,
-                error: Some(error),
-            },
-            StartFailureKind::Refused => BlockingStartRunOutcome::Refused {
-                position: planned.position,
-                run_id: planned.run_id.clone(),
-                error,
-            },
-            StartFailureKind::Uncertain => BlockingStartRunOutcome::Uncertain {
-                position: planned.position,
-                run_id: planned.run_id.clone(),
-                error,
-            },
-        },
-    }
+    BlockingStartRunOutcome::from_result(
+        planned.position,
+        planned.run_id.clone(),
+        result,
+        dispatched.is_marked(),
+    )
 }
 
 /// Starts every selected Run in `review` over a blocking [`Connection`] with
@@ -641,7 +429,7 @@ impl ClientConnection {
         })?;
         Ok(outcomes
             .into_iter()
-            .map(BlockingStartRunOutcome::from)
+            .map(|outcome| outcome.map_run(Run::from))
             .collect())
     }
 }

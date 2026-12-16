@@ -87,6 +87,15 @@ export {
 } from "./crawl-run.ts";
 export { CrawlRunView } from "./crawl-run-view.ts";
 export {
+  CrawlSelection,
+  type CrawlSelectionReview,
+  type IsolatedCrawlSpec,
+  type PlannedCrawl,
+  type SelectedCrawlSpec,
+  type StartCrawlOutcome,
+  type StartCrawlSelectionOptions,
+} from "./selection.ts";
+export {
   Export,
   type ExportOptions,
   type ExportSaveOptions,

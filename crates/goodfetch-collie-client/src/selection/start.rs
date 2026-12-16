@@ -191,19 +191,19 @@ impl StartSelectionOptions {
     }
 }
 
-/// Independent per-entry outcome reported by starting a reviewed
-/// [`RunSelection`].
+/// Independent per-entry outcome reported by starting a reviewed selection
+/// (shared across Collie and Foxhound, async and blocking).
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum StartRunOutcome {
-    /// The engine accepted the start and opened the Run.
+pub enum StartOutcome<R> {
+    /// The engine accepted the start and opened the Run handle.
     Started {
         /// Zero-based position from the review.
         position: usize,
         /// The planned (and accepted) Run ID.
         run_id: RunId,
-        /// Opened Run handle (`detached` preserved for Recipe/catalog starts).
-        run: Run,
+        /// Opened Run handle (`detached` preserved where eligible).
+        run: R,
     },
     /// The start was never sent to the engine; `run_id` is only the planned ID
     /// and must not be treated as proof of acceptance.
@@ -239,7 +239,7 @@ pub enum StartRunOutcome {
     },
 }
 
-impl StartRunOutcome {
+impl<R> StartOutcome<R> {
     /// Zero-based position of this entry in the reviewed selection.
     #[must_use]
     pub fn position(&self) -> usize {
@@ -261,7 +261,93 @@ impl StartRunOutcome {
             | Self::Uncertain { run_id, .. } => run_id,
         }
     }
+
+    /// Maps the opened Run handle (e.g., async to blocking) while preserving
+    /// every other variant unchanged.
+    #[doc(hidden)]
+    pub fn map_run<T>(self, map: impl FnOnce(R) -> T) -> StartOutcome<T> {
+        match self {
+            Self::Started {
+                position,
+                run_id,
+                run,
+            } => StartOutcome::Started {
+                position,
+                run_id,
+                run: map(run),
+            },
+            Self::Unsent {
+                position,
+                run_id,
+                reason,
+                error,
+            } => StartOutcome::Unsent {
+                position,
+                run_id,
+                reason,
+                error,
+            },
+            Self::Refused {
+                position,
+                run_id,
+                error,
+            } => StartOutcome::Refused {
+                position,
+                run_id,
+                error,
+            },
+            Self::Uncertain {
+                position,
+                run_id,
+                error,
+            } => StartOutcome::Uncertain {
+                position,
+                run_id,
+                error,
+            },
+        }
+    }
+
+    /// Converts a start call's `Result<R, Error>` into a [`StartOutcome`] using
+    /// [`classify_start_error`].
+    #[doc(hidden)]
+    pub fn from_result(
+        position: usize,
+        run_id: RunId,
+        result: Result<R, Error>,
+        was_dispatched: bool,
+    ) -> Self {
+        match result {
+            Ok(run) => Self::Started {
+                position,
+                run_id,
+                run,
+            },
+            Err(error) => match classify_start_error(&error, was_dispatched) {
+                StartFailureKind::Unsent(reason) => Self::Unsent {
+                    position,
+                    run_id,
+                    reason,
+                    error: Some(error),
+                },
+                StartFailureKind::Refused => Self::Refused {
+                    position,
+                    run_id,
+                    error,
+                },
+                StartFailureKind::Uncertain => Self::Uncertain {
+                    position,
+                    run_id,
+                    error,
+                },
+            },
+        }
+    }
 }
+
+/// Independent per-entry outcome reported by starting a reviewed
+/// [`RunSelection`].
+pub type StartRunOutcome = StartOutcome<Run>;
 
 /// Classification of a failed start call, shared with Foxhound's
 /// `CrawlSelection`.
@@ -371,19 +457,40 @@ impl RunSelection {
     }
 }
 
-fn configure_start(
-    mut builder: Start,
+macro_rules! apply_common_start_fields {
+    ($builder:expr, $planned:expr, $dispatch_timeout:expr, $dispatched:expr) => {{
+        let mut builder = $builder
+            .run_id(&$planned.run_id)
+            .tags($planned.spec.tags.clone())
+            .limits($planned.spec.limits.clone())
+            .settings($planned.spec.settings.clone())
+            .no_resend()
+            .on_dispatch($dispatched);
+        if let Some(recording) = &$planned.spec.recording {
+            builder = builder.recording(recording.clone());
+        }
+        match $planned.spec.timeout {
+            Some(Some(timeout)) => builder = builder.timeout(timeout),
+            Some(None) => builder = builder.no_timeout(),
+            None => {}
+        }
+        if let Some(member) = &$planned.spec.group_member {
+            builder = builder.group_member(member.clone());
+        }
+        if let Some(timeout) = $dispatch_timeout {
+            builder = builder.dispatch_timeout(timeout);
+        }
+        builder
+    }};
+}
+
+pub(crate) fn configure_start(
+    builder: Start,
     planned: &PlannedRun,
     dispatch_timeout: Option<Duration>,
     dispatched: DispatchFlag,
 ) -> Start {
-    builder = builder
-        .run_id(&planned.run_id)
-        .tags(planned.spec.tags.clone())
-        .limits(planned.spec.limits.clone())
-        .settings(planned.spec.settings.clone())
-        .no_resend()
-        .on_dispatch(dispatched);
+    let mut builder = apply_common_start_fields!(builder, planned, dispatch_timeout, dispatched);
     if let SelectedRunKind::Run {
         plan,
         accept_plugin_change,
@@ -396,53 +503,19 @@ fn configure_start(
             builder = builder.accept_plugin_change(plugin.clone());
         }
     }
-    if let Some(recording) = &planned.spec.recording {
-        builder = builder.recording(recording.clone());
-    }
-    match planned.spec.timeout {
-        Some(Some(timeout)) => builder = builder.timeout(timeout),
-        Some(None) => builder = builder.no_timeout(),
-        None => {}
-    }
-    if let Some(member) = &planned.spec.group_member {
-        builder = builder.group_member(member.clone());
-    }
-    if let Some(timeout) = dispatch_timeout {
-        builder = builder.dispatch_timeout(timeout);
-    }
     builder
 }
 
-fn configure_handlerless(
-    mut builder: HandlerlessStart,
+pub(crate) fn configure_handlerless(
+    builder: HandlerlessStart,
     planned: &PlannedRun,
     detached: bool,
     dispatch_timeout: Option<Duration>,
     dispatched: DispatchFlag,
 ) -> HandlerlessStart {
-    builder = builder
-        .run_id(&planned.run_id)
-        .tags(planned.spec.tags.clone())
-        .limits(planned.spec.limits.clone())
-        .settings(planned.spec.settings.clone())
-        .no_resend()
-        .on_dispatch(dispatched);
+    let mut builder = apply_common_start_fields!(builder, planned, dispatch_timeout, dispatched);
     if detached {
         builder = builder.detached();
-    }
-    if let Some(recording) = &planned.spec.recording {
-        builder = builder.recording(recording.clone());
-    }
-    match planned.spec.timeout {
-        Some(Some(timeout)) => builder = builder.timeout(timeout),
-        Some(None) => builder = builder.no_timeout(),
-        None => {}
-    }
-    if let Some(member) = &planned.spec.group_member {
-        builder = builder.group_member(member.clone());
-    }
-    if let Some(timeout) = dispatch_timeout {
-        builder = builder.dispatch_timeout(timeout);
     }
     builder
 }
@@ -513,34 +586,12 @@ where
         None => fut.await,
     };
 
-    match result {
-        Ok(run) => StartRunOutcome::Started {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            run,
-        },
-        Err(error) => {
-            let was_dispatched = dispatched.is_marked();
-            match classify_start_error(&error, was_dispatched) {
-                StartFailureKind::Unsent(reason) => StartRunOutcome::Unsent {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    reason,
-                    error: Some(error),
-                },
-                StartFailureKind::Refused => StartRunOutcome::Refused {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    error,
-                },
-                StartFailureKind::Uncertain => StartRunOutcome::Uncertain {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    error,
-                },
-            }
-        }
-    }
+    StartRunOutcome::from_result(
+        planned.position,
+        planned.run_id.clone(),
+        result,
+        dispatched.is_marked(),
+    )
 }
 
 async fn start_planned_with<FS, FR, FC>(

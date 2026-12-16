@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use goodfetch_collie_client::{
-    DispatchDecision, DispatchFlag, Error, Limits, SelectionCancel, StartFailureKind, UnsentReason,
-    classify_start_error, new_planned_run_id, verify_review_header,
+    DispatchDecision, DispatchFlag, Error, Limits, SelectionCancel, SelectionCore, StartOutcome,
+    UnsentReason, verify_review_header,
 };
 use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
 use goodfetch_protocol::run::{Recording, RunId, Tags};
@@ -167,24 +167,17 @@ impl SelectedCrawlSpec {
         self
     }
 
-    /// Inserts one isolated credential binding on this entry.
-    #[must_use]
-    pub fn credential(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.credentials.insert(key.into(), value.into());
-        self
-    }
-
-    /// Replaces the isolated credentials map on this entry.
+    /// Sets the isolated credentials map and inserts one binding if desired.
     #[must_use]
     pub fn credentials(mut self, credentials: BTreeMap<String, String>) -> Self {
         self.credentials = credentials;
         self
     }
 
-    /// Approves one Effect identifier/scope for this entry.
+    /// Inserts one isolated credential binding on this entry.
     #[must_use]
-    pub fn approve_effect(mut self, effect: impl Into<String>) -> Self {
-        self.effect_approvals.insert(effect.into());
+    pub fn credential(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.credentials.insert(key.into(), value.into());
         self
     }
 
@@ -195,6 +188,13 @@ impl SelectedCrawlSpec {
         approvals: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.effect_approvals = approvals.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Approves one Effect identifier/scope for this entry.
+    #[must_use]
+    pub fn approve_effect(mut self, effect: impl Into<String>) -> Self {
+        self.effect_approvals.insert(effect.into());
         self
     }
 
@@ -259,159 +259,16 @@ impl CrawlSelectionReview {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CrawlEntry {
-    run_id: RunId,
-    selected: bool,
-    spec: SelectedCrawlSpec,
-}
-
 /// Editable selection of independent Foxhound crawl Runs reviewed before
 /// dispatch (ADR 0081).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CrawlSelection {
-    selection_id: String,
-    revision: u64,
-    entries: Vec<CrawlEntry>,
+    core: SelectionCore<SelectedCrawlSpec>,
 }
 
-impl Default for CrawlSelection {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+goodfetch_collie_client::__impl_selection_core!(CrawlSelection, SelectedCrawlSpec);
 
 impl CrawlSelection {
-    /// Creates an empty crawl selection with a fresh selection identifier.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            selection_id: new_planned_run_id().as_str().to_owned(),
-            revision: 0,
-            entries: Vec::new(),
-        }
-    }
-
-    /// Unique identifier of this selection.
-    #[must_use]
-    pub fn selection_id(&self) -> &str {
-        &self.selection_id
-    }
-
-    /// Monotonic mutation revision; incremented on every edit.
-    #[must_use]
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Total number of entries (both selected and deselected).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether this selection contains no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Appends a selected crawl entry with a distinct pre-assigned ULID
-    /// [`RunId`], bumps [`Self::revision`], and returns its position.
-    pub fn add(&mut self, spec: SelectedCrawlSpec) -> usize {
-        let mut run_id = new_planned_run_id();
-        while self.entries.iter().any(|entry| entry.run_id == run_id) {
-            run_id = new_planned_run_id();
-        }
-        let position = self.entries.len();
-        self.entries.push(CrawlEntry {
-            run_id,
-            selected: true,
-            spec,
-        });
-        self.revision += 1;
-        position
-    }
-
-    /// Appends a selected crawl entry with caller-supplied `run_id`, rejecting
-    /// duplicates before mutating.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `run_id` is already assigned in this selection.
-    pub fn add_with_run_id(
-        &mut self,
-        run_id: RunId,
-        spec: SelectedCrawlSpec,
-    ) -> Result<usize, Error> {
-        if self.entries.iter().any(|entry| entry.run_id == run_id) {
-            return Err(Error::refused(
-                "selection.add",
-                &format!("planned Run ID `{run_id}` is already assigned in this selection"),
-                "Assign a distinct Run ID to each position in the selection.",
-            ));
-        }
-        let position = self.entries.len();
-        self.entries.push(CrawlEntry {
-            run_id,
-            selected: true,
-            spec,
-        });
-        self.revision += 1;
-        Ok(position)
-    }
-
-    /// Removes the entry at `position` and bumps [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn remove(&mut self, position: usize) -> Result<(), Error> {
-        if position >= self.entries.len() {
-            return Err(position_out_of_range(
-                "selection.remove",
-                position,
-                self.entries.len(),
-            ));
-        }
-        self.entries.remove(position);
-        self.revision += 1;
-        Ok(())
-    }
-
-    /// Marks the entry at `position` as selected and bumps [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn select(&mut self, position: usize) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.select", position, len))?;
-        entry.selected = true;
-        self.revision += 1;
-        Ok(())
-    }
-
-    /// Marks the entry at `position` as deselected and bumps
-    /// [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn deselect(&mut self, position: usize) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.deselect", position, len))?;
-        entry.selected = false;
-        self.revision += 1;
-        Ok(())
-    }
-
     /// Replaces the isolated Effect approvals for `position` and bumps
     /// [`Self::revision`].
     ///
@@ -423,13 +280,11 @@ impl CrawlSelection {
         position: usize,
         approvals: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self.entries.get_mut(position).ok_or_else(|| {
-            position_out_of_range("selection.set_effect_approvals", position, len)
-        })?;
-        entry.spec.effect_approvals = approvals.into_iter().map(Into::into).collect();
-        self.revision += 1;
-        Ok(())
+        let updated: BTreeSet<String> = approvals.into_iter().map(Into::into).collect();
+        self.core
+            .update_spec("selection.set_effect_approvals", position, |spec| {
+                spec.effect_approvals = updated;
+            })
     }
 
     /// Snapshots all currently selected crawl entries with
@@ -437,19 +292,17 @@ impl CrawlSelection {
     #[must_use]
     pub fn review(&self) -> CrawlSelectionReview {
         let planned = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.selected)
-            .map(|(position, entry)| PlannedCrawl {
+            .core
+            .selected_entries()
+            .map(|(position, run_id, spec)| PlannedCrawl {
                 position,
-                run_id: entry.run_id.clone(),
-                spec: entry.spec.clone(),
+                run_id: run_id.clone(),
+                spec: spec.clone(),
             })
             .collect();
         CrawlSelectionReview {
-            selection_id: self.selection_id.clone(),
-            revision: self.revision,
+            selection_id: self.core.selection_id().to_owned(),
+            revision: self.core.revision(),
             planned,
         }
     }
@@ -463,8 +316,8 @@ impl CrawlSelection {
     /// contains duplicate planned Run IDs.
     pub fn verify_review(&self, review: &CrawlSelectionReview) -> Result<(), Error> {
         verify_review_header(
-            &self.selection_id,
-            self.revision,
+            self.core.selection_id(),
+            self.core.revision(),
             &review.selection_id,
             review.revision,
             review.planned.iter().map(|entry| &entry.run_id),
@@ -525,14 +378,6 @@ impl CrawlSelection {
         });
         Ok(join_all(futures).await)
     }
-}
-
-fn position_out_of_range(operation: &str, position: usize, len: usize) -> Error {
-    Error::refused(
-        operation,
-        &format!("selection position {position} is out of range (length {len})"),
-        "Pass a valid zero-based entry position from this selection.",
-    )
 }
 
 type CrawlAuthorizeHook = Arc<dyn Fn(&PlannedCrawl) -> DispatchDecision + Send + Sync>;
@@ -621,74 +466,7 @@ impl StartCrawlSelectionOptions {
 
 /// Independent per-entry outcome reported by starting a reviewed
 /// [`CrawlSelection`].
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum StartCrawlOutcome {
-    /// The engine accepted `crawl.start` and opened the [`CrawlRun`].
-    Started {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned (and accepted) Run ID.
-        run_id: RunId,
-        /// Opened crawl Run handle (`detached` preserved when set).
-        run: CrawlRun,
-    },
-    /// The start was never sent to the engine; `run_id` is only the planned ID,
-    /// never proof of acceptance.
-    Unsent {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID that was not sent.
-        run_id: RunId,
-        /// Why this entry was not sent.
-        reason: UnsentReason,
-        /// Underlying client error when rejected locally or expired in queue.
-        error: Option<Error>,
-    },
-    /// The engine explicitly refused `crawl.start`.
-    Refused {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID that was refused.
-        run_id: RunId,
-        /// The refusal returned by the engine.
-        error: Error,
-    },
-    /// The start was dispatched with automatic transport replay suppressed and
-    /// its reply was lost, timed out, or cancelled in flight.
-    Uncertain {
-        /// Zero-based position from the review.
-        position: usize,
-        /// The planned Run ID whose outcome is uncertain.
-        run_id: RunId,
-        /// The error that left the outcome uncertain.
-        error: Error,
-    },
-}
-
-impl StartCrawlOutcome {
-    /// Zero-based position of this entry in the reviewed selection.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        match self {
-            Self::Started { position, .. }
-            | Self::Unsent { position, .. }
-            | Self::Refused { position, .. }
-            | Self::Uncertain { position, .. } => *position,
-        }
-    }
-
-    /// Planned Run ID of this entry.
-    #[must_use]
-    pub fn run_id(&self) -> &RunId {
-        match self {
-            Self::Started { run_id, .. }
-            | Self::Unsent { run_id, .. }
-            | Self::Refused { run_id, .. }
-            | Self::Uncertain { run_id, .. } => run_id,
-        }
-    }
-}
+pub type StartCrawlOutcome = StartOutcome<CrawlRun>;
 
 async fn start_one_crawl(
     planned: &PlannedCrawl,
@@ -744,34 +522,12 @@ async fn start_one_crawl(
     }
 
     let result = builder.into_future().await;
-    match result {
-        Ok(run) => StartCrawlOutcome::Started {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            run,
-        },
-        Err(error) => {
-            let was_dispatched = dispatched.is_marked();
-            match classify_start_error(&error, was_dispatched) {
-                StartFailureKind::Unsent(reason) => StartCrawlOutcome::Unsent {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    reason,
-                    error: Some(error),
-                },
-                StartFailureKind::Refused => StartCrawlOutcome::Refused {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    error,
-                },
-                StartFailureKind::Uncertain => StartCrawlOutcome::Uncertain {
-                    position: planned.position,
-                    run_id: planned.run_id.clone(),
-                    error,
-                },
-            }
-        }
-    }
+    StartCrawlOutcome::from_result(
+        planned.position,
+        planned.run_id.clone(),
+        result,
+        dispatched.is_marked(),
+    )
 }
 
 /// C-SEND-SYNC: crawl selection types move across threads freely (ADR 0081).

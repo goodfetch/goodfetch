@@ -10,11 +10,18 @@ import {
   collieOperationClasses,
   collieOperationNames,
 } from "./generated/index.ts";
-import { inspectRuns, sortNeedsYouItems, stopRuns } from "./selection.ts";
+import {
+  RunSelection,
+  inspectRuns,
+  newPlannedRunId,
+  sortNeedsYouItems,
+  stopRuns,
+  type DispatchDecision,
+} from "./selection.ts";
 
 class TestConnection extends BaseConnection {
-  constructor(connection: ClientConnection) {
-    super(connection);
+  static wrap(connection: ClientConnection): TestConnection {
+    return new TestConnection(connection);
   }
 }
 
@@ -22,16 +29,28 @@ function paramsOf(message: Record<string, unknown>): Record<string, unknown> {
   return isRecord(message["params"]) ? message["params"] : {};
 }
 
-async function openPlayed(reopen?: () => Promise<PlayedEngine>): Promise<{
+interface OpenPlayedOptions {
+  readonly reopen?: () => Promise<PlayedEngine>;
+  readonly maxCallsInFlight?: number;
+  readonly maxPendingCalls?: number;
+}
+
+async function openPlayed(
+  reopenOrOptions?: (() => Promise<PlayedEngine>) | OpenPlayedOptions,
+): Promise<{
   readonly connection: TestConnection;
   readonly engine: PlayedEngine;
 }> {
+  const options: OpenPlayedOptions =
+    typeof reopenOrOptions === "function" ? { reopen: reopenOrOptions } : (reopenOrOptions ?? {});
+  const { reopen, maxCallsInFlight, maxPendingCalls } = options;
   const engine = playedEngine();
   const opening = ClientConnection.open({
     transport: engine.transport,
     needs: "collie",
     errorClasses: collieErrorClasses,
     operationNames: collieOperationNames,
+    bounds: maxPendingCalls === undefined ? undefined : { maxPendingCalls },
     reconnect:
       reopen === undefined
         ? undefined
@@ -49,10 +68,11 @@ async function openPlayed(reopen?: () => Promise<PlayedEngine>): Promise<{
       product: "collie",
       product_version: "0.0.0",
       engine_instance: "0123456789abcdef",
+      ...(maxCallsInFlight === undefined ? {} : { max_calls_in_flight: maxCallsInFlight }),
     },
   });
   const client = await opening;
-  const connection = new TestConnection(client);
+  const connection = TestConnection.wrap(client);
   onTestFinished(async () => {
     engine.end();
     await connection.close().catch(() => undefined);
@@ -306,9 +326,337 @@ describe("inspectRuns and stopRuns (#4833)", () => {
   test("sortNeedsYouItems orders by parsed timestamp across offsets then ID", () => {
     const sorted = sortNeedsYouItems([
       { id: "b-later", since: new Date("2026-11-03T09:30:00.600Z") },
-      { id: "z-earliest", since: "2026-11-03T11:30:00.500+02:00" as unknown as Date },
+      { id: "z-earliest", since: "2026-11-03T11:30:00.500+02:00" },
       { id: "a-tie", since: new Date("2026-11-03T09:30:00.500Z") },
     ]);
     expect(sorted.map((item) => item.id)).toEqual(["a-tie", "z-earliest", "b-later"]);
+  });
+});
+
+function wireRunStarted(runId: string) {
+  return {
+    run_id: runId,
+    lifecycle: "running",
+    started_at: "2026-12-01T09:00:00Z",
+    started_as: "new",
+    needs: "collie",
+  };
+}
+
+describe("RunSelection (#4832)", () => {
+  test("newPlannedRunId emits distinct 26-char lowercase Crockford Base32 ULIDs", () => {
+    const seen = new Set<string>();
+    for (let index = 0; index < 128; index += 1) {
+      const id = newPlannedRunId();
+      expect(id).toMatch(/^[0-9a-hjkmnp-tv-z]{26}$/);
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+  });
+
+  test("empty selection and stale review send zero wire calls, and entries stay deeply isolated", async () => {
+    const { connection, engine } = await openPlayed();
+
+    const empty = new RunSelection();
+    const emptyReview = empty.review();
+    expect(await empty.start(emptyReview, connection)).toEqual([]);
+    expect(engine.written).toHaveLength(1); // Only hello
+
+    const sharedTags = ["shared"];
+    const sharedCreds: Record<string, string> = { account: "a" };
+    const sharedSettings = { timeout: { navigation: 15_000 } };
+
+    const selection = new RunSelection();
+    const p0 = selection.add({
+      kind: { kind: "run" },
+      label: "acct-a",
+      tags: sharedTags,
+      settings: sharedSettings,
+      sessionName: "sess-a",
+      credentials: sharedCreds,
+      effectApprovals: ["submit-order"],
+    });
+    const p1 = selection.add({
+      kind: { kind: "recipe", recipe: "checkout", detached: true },
+      label: "acct-b",
+      tags: sharedTags,
+      settings: sharedSettings,
+      sessionName: "sess-b",
+      credentials: { account: "b" },
+      effectApprovals: ["submit-order"],
+    });
+    const p2 = selection.add({ kind: { kind: "run" }, label: "deselected" });
+    selection.deselect(p2);
+
+    // Mutating caller objects after add() must not leak into the selection.
+    sharedTags.push("leaked");
+    sharedCreds["account"] = "mutated";
+    sharedSettings.timeout.navigation = 99_999;
+
+    const review = selection.review();
+    expect(review.planned).toHaveLength(2);
+    expect(review.planned[0]?.runId).not.toBe(review.planned[1]?.runId);
+    expect(review.planned[0]?.spec.tags).toEqual(["shared"]);
+    expect(review.planned[0]?.spec.credentials).toEqual({ account: "a" });
+    expect(review.planned[0]?.spec.settings).toEqual({ timeout: { navigation: 15_000 } });
+    expect(review.planned[1]?.spec.credentials).toEqual({ account: "b" });
+
+    // Any mutation bumps revision and rejects the earlier review with invalid_params & 0 wire calls.
+    selection.setEffectApprovals(p0, ["submit-order", "send-receipt"]);
+    await expect(selection.start(review, connection)).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+    expect(engine.written).toHaveLength(1); // Still only hello
+
+    // Duplicate explicit runId rejected before mutating revision.
+    const revBefore = selection.revision;
+    const existingId = selection.plannedRunId(p1);
+    expect(existingId).toBeDefined();
+    expect(() => selection.addWithRunId(existingId ?? "", { kind: { kind: "run" } })).toThrow(
+      /already assigned/,
+    );
+    expect(selection.revision).toBe(revBefore);
+  });
+
+  test("preserves detached on recipe.start & catalog_run.start, rechecks authorize pre-dispatch, and reports mixed outcomes", async () => {
+    const { connection, engine } = await openPlayed();
+
+    const selection = new RunSelection();
+    const p0 = selection.add({
+      kind: { kind: "recipe", recipe: "daily-sync", detached: true },
+      tags: ["nightly"],
+      effectApprovals: ["write-report"],
+    });
+    const p1 = selection.add({
+      kind: {
+        kind: "catalogRun",
+        target: { kind: "plan_replay", plan: "checkout.plan.json" },
+        detached: true,
+      },
+      effectApprovals: ["submit-order"],
+    });
+    const p2 = selection.add({
+      kind: { kind: "run" },
+      effectApprovals: ["submit-order"],
+    });
+    const review = selection.review();
+    const id0 = review.planned[0]?.runId ?? "";
+    const id1 = review.planned[1]?.runId ?? "";
+    const id2 = review.planned[2]?.runId ?? "";
+
+    const seenPositions: number[] = [];
+    const starting = selection.start(review, connection, {
+      authorize: (planned): DispatchDecision => {
+        seenPositions.push(planned.position);
+        if (planned.position === p2) {
+          return {
+            kind: "deny",
+            reason: {
+              kind: "effectApprovalRevoked",
+              effect: "submit-order",
+              reason: "revoked before dispatch",
+            },
+          };
+        }
+        return { kind: "allow" };
+      },
+    });
+
+    const req0 = await engine.next();
+    expect(req0["method"]).toBe("recipe.start");
+    expect(paramsOf(req0)).toMatchObject({
+      recipe: "daily-sync",
+      run_id: id0,
+      detached: true,
+      tags: ["nightly"],
+    });
+    engine.send({ id: req0["id"], result: wireRunStarted(id0) });
+
+    const req1 = await engine.next();
+    expect(req1["method"]).toBe("catalog_run.start");
+    expect(paramsOf(req1)).toMatchObject({
+      run_id: id1,
+      detached: true,
+    });
+    engine.send({
+      id: req1["id"],
+      error: {
+        code: -32000,
+        message: "Detach unsupported on attached engine",
+        data: {
+          code: "detach_unsupported",
+          group: "program",
+          retryable: false,
+          details: { target: "catalog_run" },
+        },
+      },
+    });
+
+    const outcomes = await starting;
+    expect(seenPositions).toEqual([p0, p1, p2]);
+    expect(outcomes.map((o) => [o.position, o.runId, o.kind])).toEqual([
+      [p0, id0, "started"],
+      [p1, id1, "refused"],
+      [p2, id2, "unsent"],
+    ]);
+    expect(outcomes[2]).toMatchObject({
+      kind: "unsent",
+      reason: {
+        kind: "effectApprovalRevoked",
+        effect: "submit-order",
+        reason: "revoked before dispatch",
+      },
+    });
+    // Entry 2 was denied pre-dispatch so only recipe.start + catalog_run.start hit the wire.
+    const methods = engine.written.map((frame) => frame["method"]);
+    expect(methods).toEqual(["hello", "recipe.start", "catalog_run.start"]);
+  });
+
+  test("dropped reply + reconnect produces uncertain with 0 replays for RunSelection while direct start still replays", async () => {
+    const second = playedEngine();
+    let reopened = false;
+    const { connection, engine: first } = await openPlayed(async () => {
+      if (reopened) {
+        throw new Error("no third transport");
+      }
+      reopened = true;
+      return second;
+    });
+
+    const selection = new RunSelection();
+    selection.add({ kind: { kind: "run" } });
+    const review = selection.review();
+    const plannedId = review.planned[0]?.runId ?? "";
+
+    const selectionStarting = selection.start(review, connection);
+    const directStarting = connection.start({ runId: "01j00000000000000000000001" });
+
+    const req1 = await first.next();
+    const req2 = await first.next();
+    expect([req1["method"], req2["method"]]).toEqual(["run.start", "run.start"]);
+
+    // Drop the first transport before replying to either start!
+    first.end();
+
+    const secondHello = await second.next();
+    expect(secondHello["method"]).toBe("hello");
+    second.send({
+      id: secondHello["id"],
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.0.0",
+        engine_instance: "0123456789abcdef",
+      },
+    });
+
+    // Only the direct single start (default resend: true) is replayed on `second`!
+    const replayed = await second.next();
+    expect(replayed["method"]).toBe("run.start");
+    expect(paramsOf(replayed)["run_id"]).toBe("01j00000000000000000000001");
+    second.send({ id: replayed["id"], result: wireRunStarted("01j00000000000000000000001") });
+
+    const [outcomes, directRun] = await Promise.all([selectionStarting, directStarting]);
+    expect(directRun.id()).toBe("01j00000000000000000000001");
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({ kind: "uncertain", runId: plannedId });
+
+    const secondStarts = second.written.filter((frame) => frame["method"] === "run.start");
+    expect(secondStarts).toHaveLength(1);
+    expect(paramsOf(secondStarts[0] ?? {})["run_id"]).toBe("01j00000000000000000000001");
+
+    // Cleanly close connection before ending the reconnected transport.
+    const closing = connection.close();
+    const abortReq = await second.next();
+    if (abortReq["method"] === "run.abort") {
+      second.send({
+        id: abortReq["id"],
+        result: wireReport("01j00000000000000000000001", "stopped"),
+      });
+    }
+    second.end();
+    await closing;
+  });
+
+  test("#4870: queued expiry (waited_for=calls_in_flight), queued cancel, and overload classify unsent with 0 wire sends", async () => {
+    // 1. Cap=1 with maxConcurrency=3 and dispatchTimeout=60ms -> queued entry expires with waited_for=calls_in_flight.
+    const { connection: cappedConn, engine: cappedEngine } = await openPlayed({
+      maxCallsInFlight: 1,
+    });
+    const selExpiry = new RunSelection();
+    selExpiry.add({ kind: { kind: "run" } });
+    selExpiry.add({ kind: { kind: "run" } });
+    const revExpiry = selExpiry.review();
+
+    const expiryPromise = selExpiry.start(revExpiry, cappedConn, {
+      maxConcurrency: 2,
+      dispatchTimeout: 80,
+    });
+    const firstStart = await cappedEngine.next();
+    expect(firstStart["method"]).toBe("run.start");
+    // Wait long enough for the queued second start to expire while the first holds the single slot.
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    // Now answer the first start (which timed out in flight after dispatchTimeout OR if answered earlier).
+    const expiryOutcomes = await expiryPromise;
+    expect(expiryOutcomes[0]?.kind).toBe("uncertain");
+    expect(expiryOutcomes[1]).toMatchObject({
+      kind: "unsent",
+      reason: { kind: "queueExpired", waitedFor: "calls_in_flight" },
+    });
+    // Only the first start was ever written to the wire!
+    expect(cappedEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
+
+    // 2. Cap=1 + midway AbortSignal: in-flight becomes uncertain, queued becomes unsent (cancelled) with 0 sends.
+    const { connection: cancelConn, engine: cancelEngine } = await openPlayed({
+      maxCallsInFlight: 1,
+    });
+    const selCancel = new RunSelection();
+    selCancel.add({ kind: { kind: "run" } });
+    selCancel.add({ kind: { kind: "run" } });
+    const revCancel = selCancel.review();
+    const cancel = new AbortController();
+
+    const cancelPromise = selCancel.start(revCancel, cancelConn, {
+      maxConcurrency: 2,
+      signal: cancel.signal,
+    });
+    const sentFirst = await cancelEngine.next();
+    expect(sentFirst["method"]).toBe("run.start");
+    cancel.abort(new DOMException("operator stop", "AbortError"));
+
+    const cancelOutcomes = await cancelPromise;
+    expect(cancelOutcomes[0]?.kind).toBe("uncertain");
+    expect(cancelOutcomes[1]).toMatchObject({
+      kind: "unsent",
+      reason: { kind: "cancelled" },
+    });
+    expect(cancelEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
+
+    // 3. maxPendingCalls=1 -> second concurrent start rejected locally as unsent (overloaded).
+    const { connection: overloadedConn, engine: overloadedEngine } = await openPlayed({
+      maxPendingCalls: 1,
+    });
+    const selOverload = new RunSelection();
+    selOverload.add({ kind: { kind: "run" } });
+    selOverload.add({ kind: { kind: "run" } });
+    const revOverload = selOverload.review();
+
+    const overloadPromise = selOverload.start(revOverload, overloadedConn, {
+      maxConcurrency: 2,
+    });
+    const firstOverload = await overloadedEngine.next();
+    expect(firstOverload["method"]).toBe("run.start");
+    overloadedEngine.send({
+      id: firstOverload["id"],
+      result: wireRunStarted(revOverload.planned[0]?.runId ?? ""),
+    });
+
+    const overloadOutcomes = await overloadPromise;
+    expect(overloadOutcomes[0]?.kind).toBe("started");
+    expect(overloadOutcomes[1]).toMatchObject({
+      kind: "unsent",
+      reason: { kind: "overloaded" },
+    });
+    expect(overloadedEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
   });
 });

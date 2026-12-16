@@ -114,10 +114,10 @@ pub use schemars;
 pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
 pub use selection::{
     DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
-    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, StartFailureKind,
-    StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
-    UnsentReason, classify_start_error, inspect_runs, new_planned_run_id, sort_needs_you_items,
-    stop_runs, verify_review_header,
+    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore, SelectionReview,
+    StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
+    StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error, inspect_runs,
+    new_planned_run_id, sort_needs_you_items, stop_runs, verify_review_header,
 };
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

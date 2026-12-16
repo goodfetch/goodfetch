@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import re
+from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
@@ -11,21 +14,35 @@ import anyio.lowlevel
 import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client._relink import ChannelRelinking
-from goodfetch_collie_client._rpc import Channel, ServedRequest, TransportEnd
+from goodfetch_collie_client._rpc import (
+    Channel,
+    ChannelBounds,
+    ServedRequest,
+    TransportEnd,
+)
 from goodfetch_collie_client.connection import ClientConnection
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
     CallCancelledError,
     ConnectionLostError,
+    ProgramError,
 )
 from goodfetch_collie_client.generated.models import NeedsYouItem, RunId, RunReport
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
+from goodfetch_collie_client.handlerless import PlanReplayTarget
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.selection import (
+    AsyncRunSelection,
+    DispatchDecision,
+    RunSelection,
+    SelectedRunSpec,
+    StartSelectionOptions,
     StopRunTarget,
+    UnsentReason,
     async_inspect_runs,
     async_stop_runs,
     inspect_runs,
+    new_planned_run_id,
     sort_needs_you_items,
     stop_runs,
 )
@@ -83,6 +100,15 @@ class _FakeAsyncConnection:
     def __init__(self, conn: ClientConnection) -> None:
         self._conn = conn
 
+    async def start(self, **kwargs: object) -> object:
+        return await self._conn.start(**kwargs)  # type: ignore[arg-type]
+
+    async def start_recipe(self, recipe: str, **kwargs: object) -> object:
+        return await self._conn.start_recipe(recipe, **kwargs)  # type: ignore[arg-type]
+
+    async def start_catalog_run(self, target: object, **kwargs: object) -> object:
+        return await self._conn.start_catalog_run(target, **kwargs)  # type: ignore[arg-type]
+
     async def call(
         self,
         operation: str,
@@ -124,31 +150,51 @@ def _wire_report(run_id: str, lifecycle: str) -> dict[str, object]:
     }
 
 
-async def _open_client(peer: _ScriptedPeer) -> ClientConnection:
+async def _open_client(
+    peer: _ScriptedPeer,
+    *,
+    max_calls_in_flight: int | None = None,
+    max_pending_calls: int | None = None,
+    reopen: object | None = None,
+) -> ClientConnection:
     async def greet() -> None:
         hello = await peer.next_frame()
         assert hello["method"] == "hello"
-        peer.reply(
-            {
-                "jsonrpc": "2.0",
-                "id": hello["id"],
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "collie",
-                    "product_version": "0.0.0",
-                    "engine_instance": "0123456789abcdef",
-                },
-            }
-        )
+        result: dict[str, object] = {
+            "protocol_version": "0.1",
+            "product": "collie",
+            "product_version": "0.0.0",
+            "engine_instance": "0123456789abcdef",
+        }
+        if max_calls_in_flight is not None:
+            result["max_calls_in_flight"] = max_calls_in_flight
+        peer.reply({"jsonrpc": "2.0", "id": hello["id"], "result": result})
 
     conn: ClientConnection | None = None
 
     async def opening() -> None:
         nonlocal conn
+        from goodfetch_collie_client._relink import Reconnect
+
+        reconnect = (
+            None
+            if reopen is None
+            else Reconnect(
+                operation_classes=OPERATION_CLASSES,
+                reopen=reopen,  # type: ignore[arg-type]
+            )
+        )
+        bounds = (
+            None
+            if max_pending_calls is None
+            else ChannelBounds(max_pending_calls=max_pending_calls)
+        )
         conn = await ClientConnection.open(
             peer,
             needs="collie",
             error_classes=ERROR_CLASSES,
+            bounds=bounds,
+            reconnect=reconnect,
         )
 
     async with anyio.create_task_group() as group:
@@ -156,6 +202,16 @@ async def _open_client(peer: _ScriptedPeer) -> ClientConnection:
         group.start_soon(opening)
     assert conn is not None
     return conn
+
+
+def _wire_run_started(run_id: str) -> dict[str, object]:
+    return {
+        "run_id": run_id,
+        "lifecycle": "running",
+        "started_at": "2026-12-01T09:00:00Z",
+        "started_as": "new",
+        "needs": "collie",
+    }
 
 
 @pytest.mark.anyio
@@ -498,3 +554,397 @@ def test_sync_inspect_and_stop_runs_parity() -> None:
     assert stopped[0].kind == "stopped"
     # Verify unused imports kept clean by ruff
     assert RunView is not None and RunId is not None
+
+
+def test_planned_run_ids_are_distinct_26_char_crockford_ulids() -> None:
+    """new_planned_run_id emits distinct 26-char lowercase Crockford ULIDs."""
+    pattern = re.compile(r"^[0-9a-hjkmnp-tv-z]{26}$")
+    seen: set[str] = set()
+    for _ in range(128):
+        run_id = new_planned_run_id()
+        assert pattern.match(run_id)
+        assert run_id not in seen
+        seen.add(run_id)
+
+
+@pytest.mark.anyio
+async def test_async_run_selection_review_isolation_detached_and_auth() -> None:
+    """Selection enforces revision freshness, isolation, detached, and authorize."""
+    peer = _ScriptedPeer()
+    conn = await _open_client(peer)
+    adapter = _FakeAsyncConnection(conn)
+
+    # Empty selection sends zero wire calls.
+    empty = AsyncRunSelection()
+    assert await empty.start(empty.review(), adapter) == []  # type: ignore[arg-type]
+    assert len(peer.written) == 1  # Only hello
+
+    shared_tags = ["shared"]
+    shared_creds = {"account": "a"}
+    shared_settings = {"timeout": {"navigation": 15_000}}
+
+    selection = AsyncRunSelection()
+    p0 = selection.add(
+        SelectedRunSpec.recipe_run(
+            "daily-sync",
+            detached=True,
+            label="acct-a",
+            tags=shared_tags,
+            settings=shared_settings,  # type: ignore[arg-type]
+            session_name="sess-a",
+            credentials=shared_creds,
+            effect_approvals=["write-report"],
+        )
+    )
+    p1 = selection.add(
+        SelectedRunSpec.catalog_run(
+            PlanReplayTarget(plan="checkout.plan.json"),
+            detached=True,
+            label="acct-b",
+            session_name="sess-b",
+            credentials={"account": "b"},
+            effect_approvals=["submit-order"],
+        )
+    )
+    p2 = selection.add(
+        SelectedRunSpec.run(
+            label="acct-c",
+            effect_approvals=["submit-order"],
+        )
+    )
+    p3 = selection.add(SelectedRunSpec.run(label="deselected"))
+    selection.deselect(p3)
+
+    # Mutating caller inputs must not leak into stored selection specs.
+    shared_tags.append("leaked")
+    shared_creds["account"] = "mutated"
+    shared_settings["timeout"]["navigation"] = 99_999
+
+    stale_review = selection.review()
+    assert len(stale_review) == 3
+    assert stale_review.planned[0].spec.tags == ("shared",)
+    assert stale_review.planned[0].spec.credentials == {"account": "a"}
+    assert stale_review.planned[0].spec.settings == {"timeout": {"navigation": 15_000}}
+
+    # Any mutation bumps revision and rejects stale review unsent with 0 wire calls.
+    selection.set_effect_approvals(p0, ["write-report", "audit"])
+    with pytest.raises(ProgramError) as exc_info:
+        await selection.start(stale_review, adapter)  # type: ignore[arg-type]
+    assert exc_info.value.code == "invalid_params"
+    assert len(peer.written) == 1
+
+    review = selection.review()
+    id0, id1, id2 = [entry.run_id for entry in review.planned]
+
+    async def drive() -> None:
+        req0 = await peer.next_frame()
+        assert req0["method"] == "recipe.start"
+        params0 = cast("dict[str, object]", req0["params"])
+        assert params0["run_id"] == id0
+        assert params0["detached"] is True
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req0["id"],
+                "result": _wire_run_started(id0),
+            }
+        )
+
+        req1 = await peer.next_frame()
+        assert req1["method"] == "catalog_run.start"
+        params1 = cast("dict[str, object]", req1["params"])
+        assert params1["run_id"] == id1
+        assert params1["detached"] is True
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req1["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "Detach unsupported on attached engine",
+                    "data": {
+                        "code": "detach_unsupported",
+                        "group": "program",
+                        "retryable": False,
+                        "target": "catalog_run",
+                    },
+                },
+            }
+        )
+
+    outcomes = []
+
+    async def run_start() -> None:
+        outcomes.extend(
+            await selection.start(
+                review,
+                adapter,  # type: ignore[arg-type]
+                StartSelectionOptions(
+                    authorize=lambda planned: (
+                        DispatchDecision.effect_approval_revoked(
+                            "submit-order", "revoked before dispatch"
+                        )
+                        if planned.position == p2
+                        else DispatchDecision.allow()
+                    )
+                ),
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive)
+        group.start_soon(run_start)
+
+    assert [(o.position, o.run_id, o.kind) for o in outcomes] == [
+        (p0, id0, "started"),
+        (p1, id1, "refused"),
+        (p2, id2, "unsent"),
+    ]
+    assert outcomes[2].reason == UnsentReason.effect_approval_revoked(
+        "submit-order", "revoked before dispatch"
+    )
+    assert [f.get("method") for f in peer.written] == [
+        "hello",
+        "recipe.start",
+        "catalog_run.start",
+    ]
+    await peer.aclose()
+    await conn.close()
+
+
+@pytest.mark.anyio
+async def test_async_run_selection_no_resend_on_reconnect() -> None:
+    """Selection starts fail uncertain with 0 replays; single start still replays."""
+    first = _ScriptedPeer()
+    second = _ScriptedPeer()
+    reopened = False
+
+    async def reopen() -> ByteStream:
+        nonlocal reopened
+        if reopened:
+            msg = "no third transport"
+            raise RuntimeError(msg)
+        reopened = True
+        return second
+
+    conn = await _open_client(first, reopen=reopen)
+    adapter = _FakeAsyncConnection(conn)
+
+    selection = AsyncRunSelection()
+    selection.add(SelectedRunSpec.run())
+    review = selection.review()
+    planned_id = review.planned[0].run_id
+    direct_id = "01j00000000000000000000001"
+
+    selection_outcomes = []
+    direct_runs = []
+
+    async def run_selection() -> None:
+        selection_outcomes.extend(
+            await selection.start(review, adapter)  # type: ignore[arg-type]
+        )
+
+    async def run_direct() -> None:
+        direct_runs.append(await conn.start(run_id=direct_id))
+
+    async def drive() -> None:
+        req1 = await first.next_frame()
+        req2 = await first.next_frame()
+        assert {req1["method"], req2["method"]} == {"run.start"}
+        await first.send_eof()
+
+        hello2 = await second.next_frame()
+        assert hello2["method"] == "hello"
+        second.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": hello2["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef",
+                },
+            }
+        )
+
+        # Only direct single start replays on `second`!
+        replayed = await second.next_frame()
+        assert replayed["method"] == "run.start"
+        assert cast("dict[str, object]", replayed["params"])["run_id"] == direct_id
+        second.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": replayed["id"],
+                "result": _wire_run_started(direct_id),
+            }
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_selection)
+        group.start_soon(run_direct)
+        group.start_soon(drive)
+
+    assert len(selection_outcomes) == 1
+    assert selection_outcomes[0].kind == "uncertain"
+    assert selection_outcomes[0].run_id == planned_id
+    assert len(direct_runs) == 1
+    assert direct_runs[0].id == direct_id
+    second_starts = [f for f in second.written if f.get("method") == "run.start"]
+    assert len(second_starts) == 1
+    assert cast("dict[str, object]", second_starts[0]["params"])["run_id"] == direct_id
+
+    async def drive_close() -> None:
+        req = await second.next_frame()
+        if req.get("method") == "run.abort":
+            second.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": _wire_report(direct_id, "stopped"),
+                }
+            )
+        await second.aclose()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_close)
+        group.start_soon(conn.close)
+
+
+@pytest.mark.anyio
+async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
+    """#4870: queued expiry (calls_in_flight) & overload classify unsent, 0 sends."""
+    # 1. max_calls_in_flight=1 + dispatch_timeout=80ms -> queued entry expires unsent.
+    peer = _ScriptedPeer()
+    conn = await _open_client(peer, max_calls_in_flight=1)
+    adapter = _FakeAsyncConnection(conn)
+
+    sel = AsyncRunSelection()
+    sel.add(SelectedRunSpec.run())
+    sel.add(SelectedRunSpec.run())
+    review = sel.review()
+
+    outcomes = []
+
+    async def run_expiry() -> None:
+        outcomes.extend(
+            await sel.start(
+                review,
+                adapter,  # type: ignore[arg-type]
+                StartSelectionOptions(
+                    max_concurrency=2,
+                    dispatch_timeout=timedelta(milliseconds=80),
+                ),
+            )
+        )
+
+    async def drive_expiry() -> None:
+        first_req = await peer.next_frame()
+        assert first_req["method"] == "run.start"
+        # Hold the single slot past 80ms so the queued entry expires in the queue.
+        await anyio.sleep(0.15)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_expiry)
+        group.start_soon(drive_expiry)
+
+    assert {o.kind for o in outcomes} == {"uncertain", "unsent"}
+    unsent = [o for o in outcomes if o.kind == "unsent"]
+    assert len(unsent) == 1
+    assert unsent[0].reason == UnsentReason.queue_expired("calls_in_flight")
+    assert [f.get("method") for f in peer.written].count("run.start") == 1
+    await peer.aclose()
+    with contextlib.suppress(Exception):
+        await conn.close()
+
+    # 2. max_pending_calls=1 -> second concurrent start rejected locally as overloaded.
+    peer2 = _ScriptedPeer()
+    conn2 = await _open_client(peer2, max_pending_calls=1)
+    adapter2 = _FakeAsyncConnection(conn2)
+
+    sel2 = AsyncRunSelection()
+    sel2.add(SelectedRunSpec.run())
+    sel2.add(SelectedRunSpec.run())
+    review2 = sel2.review()
+    outcomes2 = []
+
+    async def run_overload() -> None:
+        outcomes2.extend(
+            await sel2.start(
+                review2,
+                adapter2,  # type: ignore[arg-type]
+                StartSelectionOptions(max_concurrency=2),
+            )
+        )
+
+    async def drive_overload() -> None:
+        req = await peer2.next_frame()
+        assert req["method"] == "run.start"
+        started_id = str(cast("dict[str, object]", req["params"])["run_id"])
+        await anyio.sleep(0.05)
+        peer2.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": _wire_run_started(started_id),
+            }
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_overload)
+        group.start_soon(drive_overload)
+
+    assert {o.kind for o in outcomes2} == {"started", "unsent"}
+    unsent2 = [o for o in outcomes2 if o.kind == "unsent"]
+    assert len(unsent2) == 1
+    assert unsent2[0].reason == UnsentReason.overloaded()
+    assert [f.get("method") for f in peer2.written].count("run.start") == 1
+    await peer2.aclose()
+    with contextlib.suppress(Exception):
+        await conn2.close()
+
+
+def test_sync_run_selection_parity() -> None:
+    """Sync RunSelection reviews, checks revision freshness, and sets resend=False."""
+    started_calls: list[dict[str, object]] = []
+
+    class _SyncStartConn:
+        def start(self, **kwargs: object) -> str:
+            on_dispatch = kwargs.get("on_dispatch")
+            assert kwargs.get("resend") is False
+            if callable(on_dispatch):
+                on_dispatch()
+            started_calls.append({"op": "run.start", **kwargs})
+            return f"run:{kwargs['run_id']}"
+
+        def start_recipe(self, recipe: str, **kwargs: object) -> str:
+            on_dispatch = kwargs.get("on_dispatch")
+            assert kwargs.get("resend") is False
+            assert kwargs.get("detached") is True
+            if callable(on_dispatch):
+                on_dispatch()
+            started_calls.append({"op": "recipe.start", "recipe": recipe, **kwargs})
+            return f"recipe:{kwargs['run_id']}"
+
+    selection = RunSelection()
+    p0 = selection.add(SelectedRunSpec.run(label="a"))
+    p1 = selection.add(SelectedRunSpec.recipe_run("sync-rec", detached=True))
+    stale = selection.review()
+    selection.set_session_name(p0, "sess-sync")
+
+    with pytest.raises(ProgramError) as exc_info:
+        selection.start(stale, _SyncStartConn())  # type: ignore[arg-type]
+    assert exc_info.value.code == "invalid_params"
+    assert started_calls == []
+
+    review = selection.review()
+    outcomes = selection.start(
+        review,
+        _SyncStartConn(),  # type: ignore[arg-type]
+        StartSelectionOptions(max_concurrency=2),
+    )
+    assert [(o.position, o.kind) for o in outcomes] == [
+        (p0, "started"),
+        (p1, "started"),
+    ]
+    assert len(started_calls) == 2

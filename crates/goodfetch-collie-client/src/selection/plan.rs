@@ -394,32 +394,31 @@ impl SelectionReview {
 }
 
 #[derive(Clone, Debug)]
-struct SelectionEntry {
+struct SelectionEntry<S> {
     run_id: RunId,
     selected: bool,
-    spec: SelectedRunSpec,
+    spec: S,
 }
 
-/// Editable selection of independent Runs reviewed before dispatch (ADR 0081).
-///
-/// Every entry receives its own distinct planned [`RunId`] and isolated
-/// [`SelectedRunSpec`]. Every mutation bumps [`Self::revision`], invalidating
-/// any earlier [`SelectionReview`] until reviewed again.
+/// Shared editable selection core storing distinct planned ULID [`RunId`]s,
+/// selection flags, and monotonic mutation revision; reused by Foxhound's
+/// `CrawlSelection`.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct RunSelection {
+pub struct SelectionCore<S> {
     selection_id: String,
     revision: u64,
-    entries: Vec<SelectionEntry>,
+    entries: Vec<SelectionEntry<S>>,
 }
 
-impl Default for RunSelection {
+impl<S> Default for SelectionCore<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RunSelection {
-    /// Creates an empty selection with a fresh selection identifier.
+impl<S> SelectionCore<S> {
+    /// Creates an empty core with a fresh selection identifier.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -454,8 +453,8 @@ impl RunSelection {
     }
 
     /// Appends a selected entry with a freshly pre-assigned distinct ULID
-    /// [`RunId`], bumps [`Self::revision`], and returns its position.
-    pub fn add(&mut self, spec: SelectedRunSpec) -> usize {
+    /// [`RunId`], bumps revision, and returns its position.
+    pub fn add(&mut self, spec: S) -> usize {
         let mut run_id = new_planned_run_id();
         while self.entries.iter().any(|entry| entry.run_id == run_id) {
             run_id = new_planned_run_id();
@@ -471,17 +470,12 @@ impl RunSelection {
     }
 
     /// Appends a selected entry using caller-supplied `run_id`, rejecting
-    /// duplicate Run IDs within the selection before mutating.
+    /// duplicates before mutating.
     ///
     /// # Errors
     ///
-    /// `invalid_params` if `run_id` is already assigned to another entry in
-    /// this selection.
-    pub fn add_with_run_id(
-        &mut self,
-        run_id: RunId,
-        spec: SelectedRunSpec,
-    ) -> Result<usize, Error> {
+    /// `invalid_params` if `run_id` is already assigned in this selection.
+    pub fn add_with_run_id(&mut self, run_id: RunId, spec: S) -> Result<usize, Error> {
         if self.entries.iter().any(|entry| entry.run_id == run_id) {
             return Err(Error::refused(
                 "selection.add",
@@ -499,7 +493,7 @@ impl RunSelection {
         Ok(position)
     }
 
-    /// Removes the entry at `position` and bumps [`Self::revision`].
+    /// Removes the entry at `position` and bumps revision.
     ///
     /// # Errors
     ///
@@ -517,35 +511,23 @@ impl RunSelection {
         Ok(())
     }
 
-    /// Marks the entry at `position` as selected and bumps [`Self::revision`].
+    /// Sets the selected flag at `position` and bumps revision.
     ///
     /// # Errors
     ///
     /// `invalid_params` if `position` is out of range.
-    pub fn select(&mut self, position: usize) -> Result<(), Error> {
+    pub fn set_selected(
+        &mut self,
+        operation: &str,
+        position: usize,
+        selected: bool,
+    ) -> Result<(), Error> {
         let len = self.entries.len();
         let entry = self
             .entries
             .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.select", position, len))?;
-        entry.selected = true;
-        self.revision += 1;
-        Ok(())
-    }
-
-    /// Marks the entry at `position` as deselected and bumps
-    /// [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn deselect(&mut self, position: usize) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.deselect", position, len))?;
-        entry.selected = false;
+            .ok_or_else(|| position_out_of_range(operation, position, len))?;
+        entry.selected = selected;
         self.revision += 1;
         Ok(())
     }
@@ -562,6 +544,150 @@ impl RunSelection {
         self.entries.get(position).map(|entry| &entry.run_id)
     }
 
+    /// Mutates the spec at `position` through `update` and bumps revision.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_params` if `position` is out of range.
+    pub fn update_spec(
+        &mut self,
+        operation: &str,
+        position: usize,
+        update: impl FnOnce(&mut S),
+    ) -> Result<(), Error> {
+        let len = self.entries.len();
+        let entry = self
+            .entries
+            .get_mut(position)
+            .ok_or_else(|| position_out_of_range(operation, position, len))?;
+        update(&mut entry.spec);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Iterates over currently selected entries in position order.
+    pub fn selected_entries(&self) -> impl Iterator<Item = (usize, &RunId, &S)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.selected)
+            .map(|(position, entry)| (position, &entry.run_id, &entry.spec))
+    }
+}
+
+/// Delegates core editable selection methods to `self.core` for both Collie's
+/// [`RunSelection`] and Foxhound's `CrawlSelection`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_selection_core {
+    ($sel:ident, $spec:ty) => {
+        impl $sel {
+            /// Creates an empty selection with a fresh selection identifier.
+            #[must_use]
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            /// Unique identifier of this selection.
+            #[must_use]
+            pub fn selection_id(&self) -> &str {
+                self.core.selection_id()
+            }
+
+            /// Monotonic mutation revision; incremented on every edit.
+            #[must_use]
+            pub fn revision(&self) -> u64 {
+                self.core.revision()
+            }
+
+            /// Total number of entries (both selected and deselected).
+            #[must_use]
+            pub fn len(&self) -> usize {
+                self.core.len()
+            }
+
+            /// Whether this selection contains no entries.
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.core.is_empty()
+            }
+
+            /// Appends a selected entry with a distinct pre-assigned ULID
+            /// [`RunId`], bumps [`Self::revision`], and returns its position.
+            pub fn add(&mut self, spec: $spec) -> usize {
+                self.core.add(spec)
+            }
+
+            /// Appends a selected entry using caller-supplied `run_id`,
+            /// rejecting duplicate Run IDs before mutating.
+            ///
+            /// # Errors
+            ///
+            /// `invalid_params` if `run_id` is already assigned in this
+            /// selection.
+            pub fn add_with_run_id(&mut self, run_id: RunId, spec: $spec) -> Result<usize, Error> {
+                self.core.add_with_run_id(run_id, spec)
+            }
+
+            /// Removes the entry at `position` and bumps [`Self::revision`].
+            ///
+            /// # Errors
+            ///
+            /// `invalid_params` if `position` is out of range.
+            pub fn remove(&mut self, position: usize) -> Result<(), Error> {
+                self.core.remove(position)
+            }
+
+            /// Marks the entry at `position` as selected and bumps
+            /// [`Self::revision`].
+            ///
+            /// # Errors
+            ///
+            /// `invalid_params` if `position` is out of range.
+            pub fn select(&mut self, position: usize) -> Result<(), Error> {
+                self.core.set_selected("selection.select", position, true)
+            }
+
+            /// Marks the entry at `position` as deselected and bumps
+            /// [`Self::revision`].
+            ///
+            /// # Errors
+            ///
+            /// `invalid_params` if `position` is out of range.
+            pub fn deselect(&mut self, position: usize) -> Result<(), Error> {
+                self.core
+                    .set_selected("selection.deselect", position, false)
+            }
+
+            /// Whether the entry at `position` is currently selected.
+            #[must_use]
+            pub fn is_selected(&self, position: usize) -> Option<bool> {
+                self.core.is_selected(position)
+            }
+
+            /// Returns the planned [`RunId`] assigned to `position`, if
+            /// present.
+            #[must_use]
+            pub fn planned_run_id(&self, position: usize) -> Option<&RunId> {
+                self.core.planned_run_id(position)
+            }
+        }
+    };
+}
+
+/// Editable selection of independent Runs reviewed before dispatch (ADR 0081).
+///
+/// Every entry receives its own distinct planned [`RunId`] and isolated
+/// [`SelectedRunSpec`]. Every mutation bumps [`Self::revision`], invalidating
+/// any earlier [`SelectionReview`] until reviewed again.
+#[derive(Clone, Debug, Default)]
+pub struct RunSelection {
+    core: SelectionCore<SelectedRunSpec>,
+}
+
+crate::__impl_selection_core!(RunSelection, SelectedRunSpec);
+
+impl RunSelection {
     /// Replaces the isolated Effect approvals for `position` and bumps
     /// [`Self::revision`].
     ///
@@ -573,13 +699,11 @@ impl RunSelection {
         position: usize,
         approvals: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self.entries.get_mut(position).ok_or_else(|| {
-            position_out_of_range("selection.set_effect_approvals", position, len)
-        })?;
-        entry.spec.effect_approvals = approvals.into_iter().map(Into::into).collect();
-        self.revision += 1;
-        Ok(())
+        let updated: BTreeSet<String> = approvals.into_iter().map(Into::into).collect();
+        self.core
+            .update_spec("selection.set_effect_approvals", position, |spec| {
+                spec.effect_approvals = updated;
+            })
     }
 
     /// Replaces the isolated credentials map for `position` and bumps
@@ -593,14 +717,10 @@ impl RunSelection {
         position: usize,
         credentials: BTreeMap<String, String>,
     ) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.set_credentials", position, len))?;
-        entry.spec.credentials = credentials;
-        self.revision += 1;
-        Ok(())
+        self.core
+            .update_spec("selection.set_credentials", position, |spec| {
+                spec.credentials = credentials;
+            })
     }
 
     /// Replaces the isolated Session name for `position` and bumps
@@ -614,14 +734,10 @@ impl RunSelection {
         position: usize,
         session_name: Option<String>,
     ) -> Result<(), Error> {
-        let len = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(position)
-            .ok_or_else(|| position_out_of_range("selection.set_session_name", position, len))?;
-        entry.spec.session_name = session_name;
-        self.revision += 1;
-        Ok(())
+        self.core
+            .update_spec("selection.set_session_name", position, |spec| {
+                spec.session_name = session_name;
+            })
     }
 
     /// Snapshots all currently selected entries with `(selection_id, revision)`
@@ -629,19 +745,17 @@ impl RunSelection {
     #[must_use]
     pub fn review(&self) -> SelectionReview {
         let planned = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.selected)
-            .map(|(position, entry)| PlannedRun {
+            .core
+            .selected_entries()
+            .map(|(position, run_id, spec)| PlannedRun {
                 position,
-                run_id: entry.run_id.clone(),
-                spec: entry.spec.clone(),
+                run_id: run_id.clone(),
+                spec: spec.clone(),
             })
             .collect();
         SelectionReview {
-            selection_id: self.selection_id.clone(),
-            revision: self.revision,
+            selection_id: self.core.selection_id().to_owned(),
+            revision: self.core.revision(),
             planned,
         }
     }
@@ -656,8 +770,8 @@ impl RunSelection {
     /// entries share a Run ID.
     pub fn verify_review(&self, review: &SelectionReview) -> Result<(), Error> {
         verify_review_header(
-            &self.selection_id,
-            self.revision,
+            self.core.selection_id(),
+            self.core.revision(),
             &review.selection_id,
             review.revision,
             review.planned.iter().map(|entry| &entry.run_id),

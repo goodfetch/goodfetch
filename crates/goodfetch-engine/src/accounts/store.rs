@@ -520,6 +520,10 @@ impl AccountsStore {
 
 /// Ensures older pre-release `accounts-store.sqlite` files carry the `scope`
 /// and `revoked` columns on `named_tokens`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-time DDL schema migration runs once when opening the accounts store"
+)]
 fn ensure_named_token_columns(connection: &Connection) -> rusqlite::Result<()> {
     let mut statement = connection.prepare("PRAGMA table_info(named_tokens)")?;
     let columns: Vec<String> = statement

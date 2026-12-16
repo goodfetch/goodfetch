@@ -2200,6 +2200,24 @@ fn stop_at_safe_point(run: &LiveRun, reason: StopReason) {
     run.shared.stop.at_safe_point(reason);
 }
 
+fn verify_expected_instance(
+    run_id: &RunId,
+    actual: Option<&RunInstance>,
+    expected: &RunInstance,
+) -> Result<(), RunError> {
+    match actual {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err(RunError::ContinuityMismatch {
+            run_id: run_id.clone(),
+            reason: RunConflictReason::RunReplaced,
+        }),
+        None => Err(RunError::ContinuityMismatch {
+            run_id: run_id.clone(),
+            reason: RunConflictReason::ContinuityUnproved,
+        }),
+    }
+}
+
 /// Starts the tasks that ask `run` to stop at its next safe point: once
 /// its `timeout` passes; and for a Run its program drives, which has
 /// nothing in flight in the engine, the one that then stops it.
@@ -7054,6 +7072,48 @@ impl Registry {
         }
     }
 
+    fn safe_stop_ended(
+        &mut self,
+        run_id: &RunId,
+        expected_instance: Option<RunInstance>,
+    ) -> Reply<Result<SafeStop, RunError>> {
+        let reply = self.ended_report(run_id);
+        let Some(expected) = expected_instance else {
+            return reply.map(|report| {
+                report.map(|report| SafeStop::Local {
+                    report: LocalReport(report),
+                    settings: None,
+                    phase: None,
+                })
+            });
+        };
+        let file = self.folder(run_id).join(RUN_FILE);
+        let vfs = self.setup.run_state.vfs.clone();
+        let disk = Arc::clone(&self.disk);
+        let id = run_id.clone();
+        Reply::later(async move {
+            let recorded = disk
+                .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+                .await
+                .map_err(|error| RunError::Unavailable {
+                    run_id: id.clone(),
+                    folder: PathBuf::new(),
+                    error: error.to_string(),
+                })?;
+            let actual = recorded.and_then(|row| row.run_instance);
+            verify_expected_instance(&id, actual.as_ref(), &expected)?;
+            let report = match reply {
+                Reply::Now(result) => result?,
+                Reply::Later(future) => future.await?,
+            };
+            Ok(SafeStop::Local {
+                report: LocalReport(report),
+                settings: None,
+                phase: None,
+            })
+        })
+    }
+
     /// Asks a live Run of this engine's to stop at its next safe point as an
     /// abort by `by`, answers the report of an ended one, forwards `run.stop`
     /// to the owner of one another engine writes (#1656), and takes over one
@@ -7067,22 +7127,11 @@ impl Registry {
         raw: Option<RawMark>,
     ) -> Reply<Result<SafeStop, RunError>> {
         if let Some(live) = self.live.get(run_id) {
-            if let Some(expected) = &expected_instance {
-                match &live.run_instance {
-                    Some(actual) if actual == expected => {}
-                    Some(_) => {
-                        return Reply::Now(Err(RunError::ContinuityMismatch {
-                            run_id: run_id.clone(),
-                            reason: RunConflictReason::RunReplaced,
-                        }));
-                    }
-                    None => {
-                        return Reply::Now(Err(RunError::ContinuityMismatch {
-                            run_id: run_id.clone(),
-                            reason: RunConflictReason::ContinuityUnproved,
-                        }));
-                    }
-                }
+            if let Some(expected) = &expected_instance
+                && let Err(error) =
+                    verify_expected_instance(run_id, live.run_instance.as_ref(), expected)
+            {
+                return Reply::Now(Err(error));
             }
             let (settings, phase) = if let Some(run) = &live.run {
                 stop_at_safe_point(run, Aborter::by(by).reason());
@@ -7102,58 +7151,10 @@ impl Registry {
             }));
         }
         if self.ended.contains(run_id) || self.found_ended.contains(run_id) {
-            let reply = self.ended_report(run_id);
-            let Some(expected) = expected_instance else {
-                return reply.map(|report| {
-                    report.map(|report| SafeStop::Local {
-                        report: LocalReport(report),
-                        settings: None,
-                        phase: None,
-                    })
-                });
-            };
-            let file = self.folder(run_id).join(RUN_FILE);
-            let vfs = self.setup.run_state.vfs.clone();
-            let disk = Arc::clone(&self.disk);
-            let id = run_id.clone();
-            return Reply::later(async move {
-                let recorded = disk
-                    .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
-                    .await
-                    .map_err(|error| RunError::Unavailable {
-                        run_id: id.clone(),
-                        folder: PathBuf::new(),
-                        error: error.to_string(),
-                    })?;
-                let actual = recorded.and_then(|row| row.run_instance);
-                match actual {
-                    Some(actual) if actual == expected => {}
-                    Some(_) => {
-                        return Err(RunError::ContinuityMismatch {
-                            run_id: id,
-                            reason: RunConflictReason::RunReplaced,
-                        });
-                    }
-                    None => {
-                        return Err(RunError::ContinuityMismatch {
-                            run_id: id,
-                            reason: RunConflictReason::ContinuityUnproved,
-                        });
-                    }
-                }
-                let report = match reply {
-                    Reply::Now(result) => result?,
-                    Reply::Later(future) => future.await?,
-                };
-                Ok(SafeStop::Local {
-                    report: LocalReport(report),
-                    settings: None,
-                    phase: None,
-                })
-            });
+            return self.safe_stop_ended(run_id, expected_instance);
         }
         let mut take_over = self.take_over(run_id, Aborter::by(by));
-        take_over.expected_instance = expected_instance.clone();
+        take_over.expected_instance.clone_from(&expected_instance);
         let reached_at = self.setup.reached_at.clone();
         let (answer, answered) = oneshot::channel();
         self.ending_owner.spawn(async move {

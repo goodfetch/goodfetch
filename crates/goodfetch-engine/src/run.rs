@@ -947,31 +947,33 @@ pub fn run_error(error: RunError, context: &CallContext) -> CallError {
         RunError::Interrupted(run_id) => interrupted(run_id),
         RunError::Discarding { run_id, folder } => discarding(run_id, &folder),
         RunError::Forwarded(failure) => forwarded(*failure),
-        RunError::ContinuityMismatch { run_id, reason } => {
-            let message = match reason {
-                RunConflictReason::RunReplaced => format!(
-                    "The Run ID `{run_id}` now names a different Run instance; select the Run again before stopping it."
-                ),
-                RunConflictReason::ContinuityUnproved => format!(
-                    "Continuity of the Run `{run_id}` could not be proved; select the Run again before stopping it."
-                ),
-                _ => format!(
-                    "Continuity verification failed for the Run `{run_id}`; select the Run again before stopping it."
-                ),
-            };
-            CallError::new(
-                &RUN_CONFLICT,
-                message,
-                &RunConflictDetails {
-                    run_id,
-                    differences: Vec::new(),
-                    reason: Some(reason),
-                },
-            )
-        }
+        RunError::ContinuityMismatch { run_id, reason } => continuity_mismatch(run_id, reason),
         RunError::FixedSetting(changed) => changed.into(),
         RunError::Stopped => stopped(),
     }
+}
+
+fn continuity_mismatch(run_id: RunId, reason: RunConflictReason) -> CallError {
+    let message = match reason {
+        RunConflictReason::RunReplaced => format!(
+            "The Run ID `{run_id}` now names a different Run instance; select the Run again before stopping it."
+        ),
+        RunConflictReason::ContinuityUnproved => format!(
+            "Continuity of the Run `{run_id}` could not be proved; select the Run again before stopping it."
+        ),
+        _ => format!(
+            "Continuity verification failed for the Run `{run_id}`; select the Run again before stopping it."
+        ),
+    };
+    CallError::new(
+        &RUN_CONFLICT,
+        message,
+        &RunConflictDetails {
+            run_id,
+            differences: Vec::new(),
+            reason: Some(reason),
+        },
+    )
 }
 
 /// Refusal for a run-file or install-store format mismatch.

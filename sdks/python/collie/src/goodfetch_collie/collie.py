@@ -238,6 +238,9 @@ class AsyncCollie(AsyncConnection):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -295,6 +298,11 @@ class AsyncCollie(AsyncConnection):
                 last ran a resume accepts (ADR 0033).
             group_member: Optional Group member pin in a Daemon group
                 (ADR 0055).
+            resend: When False, suppresses automatic transport resend on
+                reconnect (ADR 0081).
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                the start RPC call without rewriting `timeout.run`.
+            on_dispatch: Invoked once the start request is written to the wire.
 
         A start whose task is cancelled once it is sent sends `$/cancel`
         naming it, and the cancellation propagates.
@@ -311,6 +319,9 @@ class AsyncCollie(AsyncConnection):
             recording=recording,
             accept_plugin_change=accept_plugin_change,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_recipe(
@@ -325,6 +336,9 @@ class AsyncCollie(AsyncConnection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -351,6 +365,11 @@ class AsyncCollie(AsyncConnection):
                 value, or the Connection, then sends no `run.abort`.
             group_member: Optional Group member pin in a Daemon group
                 (ADR 0055).
+            resend: When False, suppresses automatic transport resend on
+                reconnect (ADR 0081).
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                the start RPC call without rewriting `timeout.run`.
+            on_dispatch: Invoked once the start request is written to the wire.
         """
         warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -364,6 +383,9 @@ class AsyncCollie(AsyncConnection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_catalog_run(
@@ -378,6 +400,9 @@ class AsyncCollie(AsyncConnection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -404,6 +429,11 @@ class AsyncCollie(AsyncConnection):
                 `start_recipe`'s.
             group_member: Optional Group member pin in a Daemon group,
                 as `start_recipe`'s.
+            resend: When False, suppresses automatic transport resend on
+                reconnect (ADR 0081).
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                the start RPC call.
+            on_dispatch: Invoked once the start request is written to the wire.
         """
         warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -417,6 +447,9 @@ class AsyncCollie(AsyncConnection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -649,6 +682,9 @@ class Collie(Connection):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -701,6 +737,12 @@ class Collie(Connection):
                 accepts, as `AsyncCollie.start`'s.
             group_member: Optional Group member pin in a Daemon group,
                 as `AsyncCollie.start`'s.
+            resend: When False, suppresses automatic transport resend on
+                reconnect, as `AsyncCollie.start`'s.
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                the start RPC call, as `AsyncCollie.start`'s.
+            on_dispatch: Invoked once the start request is written to the wire,
+                as `AsyncCollie.start`'s.
         """
         warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -717,6 +759,9 @@ class Collie(Connection):
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)
@@ -736,6 +781,9 @@ class Collie(Connection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe` says.
 
@@ -759,6 +807,9 @@ class Collie(Connection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)
@@ -778,6 +829,9 @@ class Collie(Connection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run` says.
 
@@ -804,6 +858,9 @@ class Collie(Connection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)

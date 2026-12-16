@@ -1609,11 +1609,10 @@ impl Session<'_> {
             return Flow::Close;
         }
         // A Connection answers one `hello`: the first sets it.
-        let principal = self
-            .named_token
-            .take()
-            .map(Principal::named_token)
-            .unwrap_or_else(|| self.access.principal(accepted.behind_gateway));
+        let principal = self.named_token.take().map_or_else(
+            || self.access.principal(accepted.behind_gateway),
+            Principal::named_token,
+        );
         let _ = self.connection.principal.set(principal);
         let _ = self.connection.surface.set(surface);
         let _ = self.connection.form.set(form);

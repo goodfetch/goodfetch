@@ -974,7 +974,9 @@ fn insert(connection: &Connection, row: &RunIndexRow) -> rusqlite::Result<()> {
             .as_ref()
             .map(|reason| serde_json::to_string(reason).expect("invariant: a stop reason encodes")),
         row.replayed,
-        row.run_instance.as_ref().map(|instance| instance.as_str()),
+        row.run_instance
+            .as_ref()
+            .map(goodfetch_protocol::run::RunInstance::as_str),
     ))?;
     Ok(())
 }
@@ -1027,6 +1029,10 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<RunIndexRow> {
 
 /// Ensures older pre-release `run-index.sqlite` files carry the `run_instance`
 /// column on `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-time DDL schema migration runs once when opening the run index"
+)]
 fn ensure_run_instance_column(connection: &Connection) -> rusqlite::Result<()> {
     let mut statement = connection.prepare("PRAGMA table_info(runs)")?;
     let columns: Vec<String> = statement

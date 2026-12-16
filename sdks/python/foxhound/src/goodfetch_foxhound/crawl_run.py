@@ -919,7 +919,10 @@ class AsyncCrawlRun(AsyncRun):
         return report
 
     async def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+        expected_instance: str | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run with a Checkpoint and answers its report, a crawl's.
 
@@ -937,7 +940,9 @@ class AsyncCrawlRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(self._host.id, timeout)
+        params = _stop_params(
+            self._host.id, timeout, expected_instance=expected_instance
+        )
         answer = await self._host.call(
             "run.stop", params, timeout_setting="timeout.close"
         )
@@ -1902,7 +1907,10 @@ class CrawlRun(Run):
         return result_of(CrawlRunReport, answer)
 
     def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+        expected_instance: str | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run and answers its report, as the async Run's.
 
@@ -1920,7 +1928,9 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(self._host.id, timeout)
+        params = _stop_params(
+            self._host.id, timeout, expected_instance=expected_instance
+        )
         answer = self._host.call("run.stop", params, timeout_setting="timeout.close")
         return result_of(CrawlRunReport, answer)
 
@@ -2413,6 +2423,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun:
         """Starts `crawl` from `seeds`: `AsyncFoxhound.start_crawl`.
 
@@ -2439,6 +2452,9 @@ class CrawlRuns:
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_threaded(
@@ -2456,6 +2472,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CrawlRun:
         """Starts the sync `crawl` from `seeds` on `loop`: `Foxhound.start_crawl`.
 
@@ -2491,6 +2510,9 @@ class CrawlRuns:
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         return threaded[0]
 
@@ -2509,6 +2531,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun:
         """Sends `crawl.start`, and `opened` builds the Run it answers.
 
@@ -2570,13 +2595,23 @@ class CrawlRuns:
         if detached:
             fields["detached"] = True
         params = CrawlStartParams.model_construct(None, **fields)
-        operations = AsyncFoxhoundOperations(self._connection)
         starting = anyio.Event()
         self._starting.add(starting)
         started_seeds: list[Enqueued] = []
 
         async def start_crawl() -> RunStarted:
-            crawl_started = await operations.crawl_start(params)
+            from goodfetch_foxhound.generated.models import CrawlStarted
+
+            crawl_started = result_of(
+                CrawlStarted,
+                await self._connection.call(
+                    "crawl.start",
+                    params,
+                    resend=resend,
+                    dispatch_timeout=dispatch_timeout,
+                    on_dispatch=on_dispatch,
+                ),
+            )
             if crawl_started.seeds:
                 started_seeds.extend(crawl_started.seeds)
             return RunStarted(
@@ -2880,11 +2915,20 @@ def _finish_params(
     return params
 
 
-def _stop_params(run_id: RunId, timeout: timedelta | NotGiven | None) -> RunStopParams:
+def _stop_params(
+    run_id: RunId,
+    timeout: timedelta | NotGiven | None,
+    *,
+    expected_instance: str | NotGiven | None = not_given,
+) -> RunStopParams:
     """`run.stop`'s params, its `timeout` off the wire when not given."""
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
         params.timeout = timeout_of(timeout, "timeout.close")
+    if isinstance(expected_instance, str):
+        from goodfetch_collie_client.generated.models import RunInstance
+
+        params.expected_instance = RunInstance(expected_instance)
     return params
 
 

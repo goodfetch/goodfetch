@@ -24,13 +24,14 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 pub use plan::{
-    PlannedRun, RunSelection, SelectedRunKind, SelectedRunSpec, SelectionReview,
+    PlannedRun, RunSelection, SelectedRunKind, SelectedRunSpec, SelectionCore, SelectionReview,
     new_planned_run_id, verify_review_header,
 };
 pub use start::{
-    DispatchDecision, StartFailureKind, StartRunOutcome, StartSelectionOptions, UnsentReason,
-    classify_start_error,
+    DispatchDecision, StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions,
+    UnsentReason, classify_start_error,
 };
+pub(crate) use start::{configure_handlerless, configure_start};
 
 use crate::answer::Answer;
 use crate::connection::ClientConnection;

@@ -115,14 +115,18 @@ pub(crate) fn kept(copy: Option<Copy>, answer: &Answer, now: i64) -> Option<Copy
             status: *status,
             body: capped(body),
         }),
-        Answer::Response { .. } | Answer::Unreachable(_) => copy,
+        Answer::Response { .. } | Answer::Unreachable(_) | Answer::Withheld(_) => copy,
     }
 }
 
 /// What applies after a fetch answered `answer`, `copy` being the last
 /// good copy before it: the answer when it applies as it is; else that
-/// copy, however old; else nothing is allowed.
+/// copy, however old; else nothing is allowed. A local withheld failure
+/// never falls back to a stale copy or blames the site.
 pub(crate) fn applies(copy: Option<&Copy>, answer: &Answer) -> Fetched {
+    if let Answer::Withheld(error) = answer {
+        return Fetched::Withheld(error.clone());
+    }
     match copy {
         Some(copy) if !answer.usable() => copy.applies(),
         Some(_) | None => answer.fetched(),
@@ -306,15 +310,18 @@ impl Held {
         }
     }
 
-    async fn get_or_init<F>(&self, init: impl FnOnce() -> F) -> Arc<Fetched>
+    async fn get_or_try_init<F>(&self, init: impl FnOnce() -> F) -> Arc<Fetched>
     where
-        F: Future<Output = Arc<Fetched>>,
+        F: Future<Output = Result<Arc<Fetched>, goodfetch_engine::robots_txt::Withheld>>,
     {
         let reading = self
             .reading
             .as_ref()
             .expect("invariant: a hold keeps its reading until it drops");
-        Arc::clone(reading.get_or_init(init).await)
+        match reading.get_or_try_init(init).await {
+            Ok(fetched) => Arc::clone(fetched),
+            Err(withheld) => Arc::new(Fetched::Withheld(withheld)),
+        }
     }
 }
 
@@ -380,16 +387,20 @@ impl SharedRobotsTxt {
             return applies;
         }
         let held = Held::on(&self.in_flight, location.as_str().to_owned());
-        held.get_or_init(|| self.fetched(location, fetch)).await
+        held.get_or_try_init(|| self.fetched(location, fetch)).await
     }
 
     /// What applies at `location`, the parse the Run keeps, else from the
     /// copy while it is fresh, else from what `fetch` answered. The parse
     /// is looked for again here, under the origin's reading, as the reader
     /// before may have kept it after this one first looked.
-    async fn fetched(&self, location: &Url, fetch: Fetch<'_>) -> Arc<Fetched> {
+    async fn fetched(
+        &self,
+        location: &Url,
+        fetch: Fetch<'_>,
+    ) -> Result<Arc<Fetched>, goodfetch_engine::robots_txt::Withheld> {
         if let Some(applies) = self.kept_parse(location.as_str()) {
-            return applies;
+            return Ok(applies);
         }
         let key = location.as_str().to_owned();
         self.politeness.work().count(Row::RobotsReads);
@@ -412,9 +423,12 @@ impl SharedRobotsTxt {
                 copy.body.len(),
                 &applies,
             );
-            return applies;
+            return Ok(applies);
         }
         let answer = fetch.await;
+        if let Answer::Withheld(error) = answer {
+            return Err(error);
+        }
         let applied = self.parsed(applies(copy.as_ref(), &answer));
         if answer.usable()
             && let Some(kept) = kept(copy, &answer, milliseconds(self.clock.wall()))
@@ -437,7 +451,7 @@ impl SharedRobotsTxt {
                 }
             }
         }
-        applied
+        Ok(applied)
     }
 
     /// The parse the Run keeps of `location`'s copy, while the copy is

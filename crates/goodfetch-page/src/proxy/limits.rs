@@ -468,9 +468,11 @@ pub(crate) enum TakenPermit {
     Unavailable(PolitenessError),
 }
 
-/// What a proxy Permit wait raises when `run` stops under it: the Limit the
-/// Run reached (ADR 0041), or `call_cancelled` closing the Run (ADR 0113).
-fn proxy_wait_stopped(run: &RunIdentity) -> CallError {
+/// What a proxy Permit wait raises when `run` or its Session stops under it:
+/// the Limit the Run reached (ADR 0041), `call_cancelled` closing the Run
+/// when the Run itself is stopping, or `call_cancelled` closing the Session
+/// when only the Session ended while the Run stays alive (ADR 0113).
+pub(crate) fn proxy_wait_stopped(run: &RunIdentity) -> CallError {
     match run.stopping().now_or_never() {
         Some(StopReason::Limit(reached)) => limit_reached(&reached),
         Some(StopReason::Abort { by, person }) => CallError::new(
@@ -482,12 +484,21 @@ fn proxy_wait_stopped(run: &RunIdentity) -> CallError {
                 person,
             },
         ),
-        _ => CallError::new(
+        Some(_) => CallError::new(
             &CALL_CANCELLED,
             "the page's Run was stopped while the call was in flight",
             &CallCancelledDetails {
                 by: CancelledBy::Program,
                 closed: Some(ClosedValue::Run),
+                person: None,
+            },
+        ),
+        None => CallError::new(
+            &CALL_CANCELLED,
+            "the page's Session was closed while the call was in flight",
+            &CallCancelledDetails {
+                by: CancelledBy::Program,
+                closed: Some(ClosedValue::Session),
                 person: None,
             },
         ),

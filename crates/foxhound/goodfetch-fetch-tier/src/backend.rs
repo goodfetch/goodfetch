@@ -48,7 +48,7 @@ use goodfetch_protocol::settings::{
 use crate::driver::{
     Body, CallFailure as DriverCallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
-use crate::proxied::{BackendProxy, Proxied};
+use crate::proxied::{BackendProxyPermit, Proxied};
 use crate::transports::AddressCheck;
 
 /// A boxed future returned by [`FetchBackendPrimitives`].
@@ -788,13 +788,15 @@ impl Transport for FetchBackendTransport {
                 return self.fallback.send(hop, reuse).await;
             }
 
-            let proxy = match &self.session_proxy {
+            let (proxy, _proxy_permit) = match &self.session_proxy {
                 Some(proxied) => match proxied.proxy_for_backend(&hop.url).await? {
-                    BackendProxy::None => None,
-                    BackendProxy::Plain(url) => Some(url),
-                    BackendProxy::Credentialed => return self.fallback.send(hop, reuse).await,
+                    BackendProxyPermit::None => (None, None),
+                    BackendProxyPermit::Plain { url, permit } => (Some(url), Some(permit)),
+                    BackendProxyPermit::Credentialed => {
+                        return self.fallback.send(hop, reuse).await;
+                    }
                 },
-                None => None,
+                None => (None, None),
             };
 
             let resolved = self

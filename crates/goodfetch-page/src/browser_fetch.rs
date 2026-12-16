@@ -79,6 +79,7 @@ use crate::interception::{EngineRequest, EngineRequests, Overrides, authenticati
 use crate::page_value::{Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
 use crate::placeholders::Placeholders;
+use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
 
 /// Next step after a 3xx redirect during recording replay.
 enum ReplayStep {
@@ -588,6 +589,7 @@ pub(crate) struct PendingBody {
     received_decoded: u64,
     recording_request: Option<CacheRequest>,
     caching: Option<Arc<Caching>>,
+    proxy_permit: Option<ProxyPermit>,
 }
 
 impl PendingBody {
@@ -745,6 +747,7 @@ impl PendingBody {
         network_id: &str,
         encoded: f64,
     ) -> Result<Body, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.raw_headers);
         let is_cut = cut_though_finished(
             self.method.as_deref(),
@@ -808,6 +811,7 @@ impl PendingBody {
         network_id: &str,
         error: &NetError,
     ) -> Result<Body, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.raw_headers);
         if *error == NetError::Aborted && bodiless(self.method.as_deref(), self.response.status) {
             record_hop(
@@ -855,6 +859,7 @@ impl PendingBody {
 
     /// Fails the paused response unread on `driver`.
     pub(crate) async fn abort(mut self, driver: &PageDriver) {
+        self.proxy_permit = None;
         if let Some(paused) = self.paused.take() {
             went(
                 CdpPage::of(driver)
@@ -910,6 +915,7 @@ pub(crate) async fn open(
                 from_the_network,
                 header_encoded,
                 recording_request,
+                proxy_permit,
             } = *head;
             let forwarded = is_forwarded(driver, &response);
             let pending = Box::new(PendingBody {
@@ -928,6 +934,7 @@ pub(crate) async fn open(
                 received_decoded: 0,
                 recording_request,
                 caching: sender.caching().cloned(),
+                proxy_permit,
             });
             Ok(Opened::Paused {
                 response,
@@ -1010,6 +1017,7 @@ struct PausedHead {
     from_the_network: bool,
     header_encoded: Option<u64>,
     recording_request: Option<CacheRequest>,
+    proxy_permit: Option<ProxyPermit>,
 }
 
 /// What [`Load::follow`] yields when it ends.
@@ -1064,6 +1072,9 @@ struct Load<'a> {
     /// The permit the page's navigation gate gave the hop under way, held
     /// until its response arrives.
     permit: Option<Permit>,
+    /// The mandatory Permit of the Session's proxy for the hop under way,
+    /// held until the hop's response ends, redirects, or fails.
+    proxy_permit: Option<ProxyPermit>,
     /// The outgoing hop request being sent, kept for `mode: "record"` capture.
     recording_request: Option<CacheRequest>,
     /// Raw response header list of `answered`, for `mode: "record"` capture.
@@ -1120,6 +1131,7 @@ impl<'a> Load<'a> {
             header_encoded: None,
             received_decoded: 0,
             permit: None,
+            proxy_permit: None,
             recording_request: None,
             recording_headers: Vec::new(),
             sent_at: None,
@@ -1248,6 +1260,7 @@ impl<'a> Load<'a> {
         response: PageResponse,
         encoded: f64,
     ) -> Result<FollowOutcome, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.recording_headers);
         let is_cut = cut_though_finished(
             self.request.method,
@@ -1378,6 +1391,15 @@ impl<'a> Load<'a> {
                 return Some(Err(gate_refused(&navigation.url, &refusal)));
             }
         }
+        self.proxy_permit = None;
+        match self.driver.proxy_permit(&navigation.url).await {
+            Ok(permit) => self.proxy_permit = permit,
+            Err(error) => {
+                self.permit = None;
+                self.fail(paused.id(), AbortReason::Failed).await;
+                return Some(Err(error));
+            }
+        }
         // Step 7: the Secret placeholders' values, at a hop admitted above.
         if let Some(placeholders) = self.request.placeholders
             && let Err(refused) = placeholders
@@ -1390,6 +1412,7 @@ impl<'a> Load<'a> {
                 .await
         {
             self.permit = None;
+            self.proxy_permit = None;
             self.fail(paused.id(), AbortReason::BlockedByClient).await;
             return Some(Err(refused));
         }
@@ -1400,7 +1423,12 @@ impl<'a> Load<'a> {
             .gate()
             .and_then(|_| self.driver.clock())
             .map(|clock| clock.now());
-        went(self.page.continue_request(command).await);
+        if let Err(failure) = self.page.continue_request(command).await {
+            self.permit = None;
+            self.proxy_permit = None;
+            went(Err(failure));
+            return None;
+        }
         // The gate that admitted it hears it leave (ADR 0086).
         self.driver.sent(&navigation.url).await;
         None
@@ -1708,6 +1736,15 @@ impl<'a> Load<'a> {
             return None;
         }
         let response = self.response_of(&paused);
+        if let Some(proxy) = self.driver.proxy() {
+            let proxy_status = paused.response_header(PROXY_STATUS);
+            let answer = proxy.response(&response.url, proxy_status);
+            if proxy.refusal(&response.url, answer, Some(response.status))
+                && let Some(permit) = self.proxy_permit.take()
+            {
+                permit.refused().await;
+            }
+        }
         if let (Some(sent), Some(clock)) = (self.sent_at.take(), self.driver.clock()) {
             self.driver
                 .answered(&response.url, clock.now().duration_since(sent))
@@ -1716,6 +1753,7 @@ impl<'a> Load<'a> {
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
+            self.proxy_permit = None;
             self.record_hop(response.status, raw_headers, &[], false)
                 .await;
             let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
@@ -1751,6 +1789,7 @@ impl<'a> Load<'a> {
                 from_the_network: self.from_the_network,
                 header_encoded: self.header_encoded,
                 recording_request: self.recording_request.take(),
+                proxy_permit: self.proxy_permit.take(),
             }))));
         }
         if self.request.read == BodyRead::Streamed {
@@ -1764,6 +1803,7 @@ impl<'a> Load<'a> {
             .await;
             // Its body taken, the request cannot go on to the page: the
             // load ends here.
+            self.proxy_permit = None;
             self.fail(paused.id(), AbortReason::Aborted).await;
             let fetched = match read {
                 Ok(bytes) => {
@@ -1821,6 +1861,15 @@ impl<'a> Load<'a> {
     /// body that broke off after its response arrived is cut; one whose content
     /// coding failed to decode, or a request with no response, fails.
     async fn failed(&mut self, network_id: &str, error: &NetError) -> Result<Fetched, CallError> {
+        if let Some(permit) = self.proxy_permit.take()
+            && self.answered.is_none()
+            && let Some(proxy) = self.driver.proxy()
+        {
+            let url = self.chain.last().map_or(self.request.url, String::as_str);
+            if proxy.refusal(url, proxy::Answer::Failure { error }, None) {
+                permit.refused().await;
+            }
+        }
         let raw_headers = std::mem::take(&mut self.recording_headers);
         match self.answered.take() {
             Some(response)

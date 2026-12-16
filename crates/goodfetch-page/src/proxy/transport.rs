@@ -183,7 +183,8 @@ impl TransportProxy {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future leaves the limits as they were.
+    /// Dropping the future may leave a Permit taken for no request, which its
+    /// Run's end or another engine's reclaim gives back.
     pub async fn permit(&self) -> Result<TransportPermit, CallError> {
         self.proxy.permit().await.map(TransportPermit)
     }

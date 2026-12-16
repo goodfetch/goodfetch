@@ -35,6 +35,7 @@ use data_encoding::BASE64;
 
 use crate::sync::Mutex;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
@@ -74,7 +75,9 @@ use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, TIMEOUT_PLUGIN};
 use secrecy::{ExposeSecret as _, SecretString};
 
-use self::limits::{Account, ProxyLimits, ProxyLimitsOpenError, proxy_permit_unavailable};
+use self::limits::{
+    Account, ProxyLimits, ProxyLimitsOpenError, proxy_permit_unavailable, proxy_wait_stopped,
+};
 pub(crate) use self::limits::{
     AdaptiveCeiling, ProxyPermit, TABLES, TakenPermit, taken as take_politeness_permit,
     whole_key_state,
@@ -142,7 +145,11 @@ pub(crate) struct SessionProxy {
 /// policy-authorized `proxy.bypass` direct routes.
 enum ProxyLimitState {
     Active(Arc<ProxyLimits>),
-    OpenFailed(CallError),
+    OpenFailed {
+        error: CallError,
+        ending: CancellationToken,
+        stopped: Box<dyn Fn() -> CallError + Send + Sync>,
+    },
 }
 
 async fn open_proxy_limits(
@@ -160,11 +167,12 @@ async fn open_proxy_limits(
                 %error,
                 "the Politeness store did not open for the Session's proxy; proxied hops will be withheld unsent"
             );
-            Ok(ProxyLimitState::OpenFailed(proxy_permit_unavailable(
-                &run.identity,
-                "store failed to open",
-                &error,
-            )))
+            let run_identity = run.identity.clone();
+            Ok(ProxyLimitState::OpenFailed {
+                error: proxy_permit_unavailable(&run.identity, "store failed to open", &error),
+                ending: run.identity.owner().child_token(),
+                stopped: Box::new(move || proxy_wait_stopped(&run_identity)),
+            })
         }
     }
 }
@@ -916,7 +924,17 @@ impl SessionProxy {
     pub(crate) async fn permit(&self) -> Result<ProxyPermit, CallError> {
         match &self.limits {
             ProxyLimitState::Active(limits) => limits.take().await,
-            ProxyLimitState::OpenFailed(error) => Err(error.clone()),
+            ProxyLimitState::OpenFailed {
+                error,
+                ending,
+                stopped,
+            } => {
+                if ending.is_cancelled() {
+                    Err(stopped())
+                } else {
+                    Err(error.clone())
+                }
+            }
         }
     }
 

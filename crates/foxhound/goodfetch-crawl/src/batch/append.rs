@@ -10,7 +10,7 @@ use goodfetch_protocol::foxhound::batch::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{RUN_STATE_UNAVAILABLE, RunDetails, RunId};
 
-use super::auth::{CallerAuthority, batch_not_found};
+use crate::batch_ledger::{CallerAuthority, batch_not_found};
 use crate::run_state::StateError;
 use crate::serving::{Crawls, LiveCrawl};
 

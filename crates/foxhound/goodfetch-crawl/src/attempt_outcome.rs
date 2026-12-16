@@ -220,7 +220,26 @@ impl Outcome {
     /// # Errors
     ///
     /// The run state's: the job's savepoint then rolls it back whole.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tests call the non-batch shorthand")
+    )]
     pub(crate) fn write(self, connection: &Connection) -> rusqlite::Result<Written> {
+        self.write_with_batch(connection, false)
+    }
+
+    /// Writes it in `connection`'s transaction, additionally emitting
+    /// `batch_deliveries` rows in the same transaction when `batch_enabled` is
+    /// true (zero SQL and zero allocation cost when `false`).
+    ///
+    /// # Errors
+    ///
+    /// The run state's: the job's savepoint then rolls it back whole.
+    pub(crate) fn write_with_batch(
+        self,
+        connection: &Connection,
+        batch_enabled: bool,
+    ) -> rusqlite::Result<Written> {
         let Self {
             scored,
             chosen,
@@ -239,29 +258,40 @@ impl Outcome {
         }
         let mut changed = Changed::default();
         let ended = match ending {
-            Ending::Commit(commit) => match commit.write(connection, &mut changed)? {
-                Some(mut committed) => {
-                    if let Some(row) = revisit {
-                        write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
+            Ending::Commit(commit) => {
+                let batch_work_item = batch_enabled.then(|| commit.work_item().to_owned());
+                match commit.write(connection, &mut changed)? {
+                    Some(mut committed) => {
+                        if let Some(work_item) = batch_work_item.as_deref() {
+                            crate::batch_ledger::record_work_item_outcome(connection, work_item)?;
+                        }
+                        if let Some(row) = revisit {
+                            write_revisit_and_claim(
+                                connection,
+                                &row,
+                                touch_visited,
+                                claim_judgement,
+                            )?;
+                        }
+                        if let Some(discovered) = discovered_feeds {
+                            let added = work_items::admit_discovered_feeds(
+                                connection,
+                                &discovered.invariants,
+                                &discovered.egress,
+                                &discovered.feeds,
+                                &discovered.label,
+                                (&discovered.keys, &mut changed),
+                            )?;
+                            committed.bytes = committed
+                                .bytes
+                                .saturating_add(crate::lease::leasable_bytes(&added));
+                            committed.keyed.extend(added);
+                        }
+                        Ended::Committed(committed)
                     }
-                    if let Some(discovered) = discovered_feeds {
-                        let added = work_items::admit_discovered_feeds(
-                            connection,
-                            &discovered.invariants,
-                            &discovered.egress,
-                            &discovered.feeds,
-                            &discovered.label,
-                            (&discovered.keys, &mut changed),
-                        )?;
-                        committed.bytes = committed
-                            .bytes
-                            .saturating_add(crate::lease::leasable_bytes(&added));
-                        committed.keyed.extend(added);
-                    }
-                    Ended::Committed(committed)
+                    None => Ended::LeaseLost,
                 }
-                None => Ended::LeaseLost,
-            },
+            }
             Ending::End {
                 work_item,
                 lease_epoch,
@@ -277,6 +307,18 @@ impl Outcome {
                     AttemptKey::new(&work_item, lease_epoch),
                     unsuccessful,
                 )?;
+                if batch_enabled
+                    && matches!(
+                        ended,
+                        Ended::Unsuccessful {
+                            ended: true,
+                            again: Again::Not,
+                            ..
+                        }
+                    )
+                {
+                    crate::batch_ledger::record_work_item_outcome(connection, &work_item)?;
+                }
                 if matches!(ended, Ended::Unsuccessful { ended: true, .. })
                     && let Some(row) = revisit
                 {

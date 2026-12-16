@@ -12,11 +12,11 @@ use goodfetch_protocol::foxhound::batch::{
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::auth::{CallerAuthority, authorize_batch};
 use super::deliver::{cursor_invalid_error, validate_page_caps};
-use super::ledger::{
-    CursorRejection, StoredSnapshotRow, count_positions, read_meta, read_snapshot_entries,
-    read_snapshot_head, snapshot_is_complete, verify_snapshot_pin,
+use crate::batch_ledger::{
+    CallerAuthority, CursorRejection, StoredSnapshotRow, authorize_batch, count_positions,
+    read_meta, read_snapshot_entries, read_snapshot_head, snapshot_is_complete,
+    verify_snapshot_pin,
 };
 
 /// Returns the RPC handler for `batch.snapshot`.

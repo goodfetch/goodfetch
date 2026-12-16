@@ -20,7 +20,8 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             owner_principal TEXT NOT NULL,
             owner_account_id TEXT,
-            detached INTEGER NOT NULL DEFAULT 0
+            detached INTEGER NOT NULL DEFAULT 0,
+            default_label TEXT NOT NULL DEFAULT 'page'
         )",
         "CREATE TABLE IF NOT EXISTS batch_positions (
             position INTEGER PRIMARY KEY,

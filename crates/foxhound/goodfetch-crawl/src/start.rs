@@ -51,6 +51,7 @@ use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
     client_start_preflight, resume_run, run_error, run_id, run_layer, settings_error, start_error,
 };
+use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
     Started,
@@ -60,6 +61,7 @@ use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::batch::{BATCH_START, BatchStartParams, BatchStarted};
 use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
 };
@@ -89,6 +91,8 @@ use goodfetch_protocol::site_preferences::{
 use goodfetch_sink::Sinks;
 use tokio::sync::mpsc::OwnedPermit;
 
+use crate::batch;
+use crate::batch_ledger;
 use crate::code_free::{self, CodeFree, CodeFreeCrawl};
 use crate::crawl_run::CrawlRun;
 use crate::delivery;
@@ -224,6 +228,7 @@ impl CrawlRuntime {
             redeclared: self.redeclared.clone(),
             pages: self.pages.clone(),
             require_records: false,
+            batch_start: None,
         }));
         future.await.map(|started| started.started)
     }
@@ -919,10 +924,13 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let (starting, serving, resuming) = (tiers.clone(), crawls.clone(), crawls.clone());
     let context_observer = Arc::clone(&runtime.context_observer);
     let redeclared = runtime.redeclared.clone();
-    let (redeclaring, redeclared_retry) = (redeclared.clone(), redeclared.clone());
+    let (redeclaring, redeclared_retry, redeclared_batch) =
+        (redeclared.clone(), redeclared.clone(), redeclared.clone());
     let pages = runtime.pages.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
+    let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
+        batch::handlers(&crawls, redeclared_batch);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -942,6 +950,17 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             &pages,
         ))
         .with_handler(read_handler(&crawls, &starting, sinks, &redeclared, &pages))
+        .with_handler(batch_start_handler(
+            &crawls,
+            &starting,
+            sinks,
+            &redeclared,
+            &pages,
+        ))
+        .with_handler(batch_append)
+        .with_handler(batch_deliver)
+        .with_handler(batch_snapshot)
+        .with_handler(batch_retry)
         .with_handler(crate::map::handler(&starting))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
@@ -963,6 +982,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
+        .with_run_state_tables(batch_ledger::TABLES)
         .with_run_state_tables(crate::warc::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
@@ -1049,6 +1069,32 @@ fn read_handler(
     );
     Handler::new(&CRAWL_READ, move |params, context| {
         read_direct(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
+}
+
+fn batch_start_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&BATCH_START, move |params, context| {
+        start_batch(
             params,
             context,
             crawls.clone(),
@@ -1157,6 +1203,7 @@ async fn start(
         redeclared,
         pages,
         require_records: false,
+        batch_start: None,
     }))
     .await
 }
@@ -1182,9 +1229,38 @@ async fn read_direct(
         redeclared,
         pages,
         require_records: true,
+        batch_start: None,
     }))
     .await?;
     direct_read::finish(prepared, started, &context).await
+}
+
+async fn start_batch(
+    params: BatchStartParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+) -> Result<BatchStarted, CallError> {
+    let (start_params, batch_init) = batch::prepare_start(params, &context)?;
+    let result_cell = Arc::clone(&batch_init.result);
+    let started = Box::pin(start_with_options(StartArgs {
+        params: start_params,
+        override_seeds: None,
+        partition_options: None,
+        context: context.clone(),
+        crawls,
+        tiers,
+        sinks,
+        redeclared,
+        pages,
+        require_records: false,
+        batch_start: Some(batch_init),
+    }))
+    .await?;
+    batch::finish_start(started, result_cell, &context).await
 }
 
 struct UnpackedPartitionOptions {
@@ -1290,6 +1366,7 @@ struct StartArgs {
     redeclared: Redeclared,
     pages: code_free::Pages,
     require_records: bool,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
 async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
@@ -1359,13 +1436,17 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         )
         .await;
     }
-    let admitted = admitted_seeds(
-        existing_seeds.is_some(),
-        params.extraction.as_ref(),
-        &invariants,
-        seeds,
-        &work,
-    )?;
+    let admitted = if args.batch_start.is_some() {
+        Vec::new()
+    } else {
+        admitted_seeds(
+            existing_seeds.is_some(),
+            params.extraction.as_ref(),
+            &invariants,
+            seeds,
+            &work,
+        )?
+    };
     open_and_finish_start(OpenAndFinishStartArgs {
         run_id: prep.run_id,
         tags: params.tags,
@@ -1387,6 +1468,7 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         egress,
         declarations,
         existing_seeds,
+        batch_start: args.batch_start,
     })
     .await
 }
@@ -1488,6 +1570,7 @@ struct OpenAndFinishStartArgs {
     egress: Policy,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
 async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
@@ -1504,6 +1587,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         admitted: args.admitted,
         membership_writer: args.unpacked.membership_writer,
         kept_answers: Arc::clone(&new_answers),
+        batch_start: args.batch_start,
     });
     let started = open_crawl_run(OpenCrawlRunArgs {
         context: &args.context,
@@ -2437,6 +2521,7 @@ struct InitializeArgs {
     admitted: Vec<CheckedSeed>,
     membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
 /// A new crawl's first rows: its `invariants`, declared Labels, Datasets,
@@ -2455,6 +2540,7 @@ fn initialize(args: InitializeArgs) -> Initialize {
         admitted,
         membership_writer,
         kept_answers,
+        batch_start,
     } = args;
     Box::new(move |connection| {
         invariants.record(connection)?;
@@ -2469,6 +2555,26 @@ fn initialize(args: InitializeArgs) -> Initialize {
             Some(keys) => work_items::Positions::keying(connection, keys)?,
             None => work_items::Positions::of(connection)?,
         };
+        if let Some(batch_init) = batch_start {
+            batch_ledger::init_meta(connection, &batch_init.meta)?;
+            let admitted_batch = batch_ledger::admit_inputs(
+                connection,
+                &mut positions,
+                &invariants,
+                &seeding,
+                &batch_init.work,
+                &batch_init.inputs,
+                &batch_init.default_label,
+            )?;
+            let run_epoch = run_row::epoch(connection)?;
+            goodfetch_frontier::seeds::answered(connection, &[])?;
+            let _ = kept_answers.set(Vec::new());
+            let _ = batch_init.result.set(batch::BatchStartResult {
+                run_epoch,
+                admitted: admitted_batch,
+            });
+            return Ok(());
+        }
         let answers = run_state::admission::admit_seeds(
             connection,
             &mut positions,

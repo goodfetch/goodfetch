@@ -22,8 +22,10 @@ use goodfetch_protocol::run::{
 use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_RUN};
 use rusqlite::Connection;
 
-use super::auth::{CallerAuthority, authorize_batch};
-use super::ledger::{positions_for_work_items, read_meta, work_item_ids_for_positions};
+use crate::batch_ledger::{
+    CallerAuthority, authorize_batch, positions_for_work_items, read_meta,
+    work_item_ids_for_positions,
+};
 use crate::redeclare::Redeclared;
 use crate::run_state::StateError;
 use crate::serving::{Crawls, LiveCrawl};

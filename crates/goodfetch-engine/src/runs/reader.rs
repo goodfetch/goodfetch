@@ -169,6 +169,44 @@ impl RunReader {
         self.elsewhere
     }
 
+    /// Like [`RunReader::is_live`], but surfaces a failed writer-lock probe
+    /// (`test_writer`) as [`RunError::Unavailable`] rather than silently
+    /// reporting `false` (ADR 0103, spec #4753).
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Unavailable`] when probing the Run folder's writer lock
+    /// fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future only stops waiting.
+    pub async fn probe_live(&mut self) -> Result<bool, RunError> {
+        if let Some(following) = &self.following
+            && following.report.borrow().is_some()
+        {
+            self.following = None;
+        }
+        if self.following.is_some() {
+            return Ok(true);
+        }
+        if self.ours {
+            return Ok(false);
+        }
+        let folder = self.folder.clone();
+        let writer = self
+            .tasks
+            .blocking(move || test_writer(&folder))
+            .await
+            .map_err(|error| RunError::Unavailable {
+                run_id: self.run_id.clone(),
+                folder: self.folder.clone(),
+                error: error.to_string(),
+            })?;
+        self.elsewhere = writer == Writer::Live;
+        Ok(self.elsewhere)
+    }
+
     /// Runs `work` on a read-only connection of the run file's committed
     /// state, on the writer's readers while it follows the Run, otherwise
     /// on one opened for it, under the engine's blocking policy. A
@@ -315,5 +353,66 @@ impl RunReader {
         if registry_gone {
             self.following = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::TestEnv;
+
+    use super::RunReader;
+    use crate::clock::Clock;
+    use crate::runs::RunError;
+    use crate::runs::writer::{LOCK_FILE, take_lock};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    #[tokio::test]
+    async fn probe_live_reports_unavailable_when_writer_lock_probe_fails() {
+        let env = TestEnv::new();
+        let folder = env.folder().join("run-unreadable-lock");
+        std::fs::create_dir_all(folder.join(LOCK_FILE)).unwrap();
+
+        let tasks = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let mut reader = RunReader::new(
+            RunId::parse("run-probe-fail").unwrap(),
+            folder,
+            None,
+            tasks,
+            None,
+            Clock::system(),
+            Duration::from_millis(5),
+        );
+
+        let err = reader
+            .probe_live()
+            .await
+            .expect_err("directory at writer.lock must surface RunError::Unavailable");
+        assert!(matches!(err, RunError::Unavailable { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn probe_live_distinguishes_free_and_held_writer_locks() {
+        let env = TestEnv::new();
+        let folder = env.folder().join("run-live-check");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let tasks = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let mut reader = RunReader::new(
+            RunId::parse("run-probe-live").unwrap(),
+            folder.clone(),
+            None,
+            tasks,
+            None,
+            Clock::system(),
+            Duration::from_millis(5),
+        );
+
+        assert!(!reader.probe_live().await.unwrap());
+        let _guard = take_lock(&folder).ok().expect("lock should be free");
+        assert!(reader.probe_live().await.unwrap());
     }
 }

@@ -8,23 +8,32 @@
 
 use std::sync::{Arc, OnceLock};
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::run::run_error;
+use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::foxhound::batch::{
-    BatchInput, BatchInputReceipt, BatchStartParams, BatchStarted,
+    BatchInput, BatchInputReceipt, BatchStartParams, BatchStarted, InputPosition,
 };
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CrawlExtraction, CrawlStartParams, CrawlStarted, ExtractionFollow,
     RequestSeed, Seed, Seeds,
 };
-use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
 use rusqlite::Connection;
 
-use super::auth::CallerAuthority;
-use super::ledger::{BatchAdmitResult, BatchMeta};
+use crate::batch_ledger::{
+    BatchAdmitResult, BatchMeta, CallerAuthority, authorize_batch, read_meta,
+};
+
+/// Outcome captured by the opening transaction of a new batch Run.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchStartResult {
+    pub(crate) run_epoch: u64,
+    pub(crate) admitted: BatchAdmitResult,
+}
 
 /// State passed from `batch.start` into `start.rs::initialize` so the Run's
 /// opening transaction initializes `batch_meta` and admits every input.
@@ -32,7 +41,8 @@ pub(crate) struct BatchStartInit {
     pub(crate) meta: BatchMeta,
     pub(crate) inputs: Vec<BatchInput>,
     pub(crate) default_label: String,
-    pub(crate) result: Arc<OnceLock<BatchAdmitResult>>,
+    pub(crate) work: CountedWork,
+    pub(crate) result: Arc<OnceLock<BatchStartResult>>,
 }
 
 /// Validates `params` atomically and builds the [`CrawlStartParams`] +
@@ -80,22 +90,27 @@ pub(crate) fn prepare(
             .unwrap_or_else(|| CODE_FREE_LABEL.to_owned())
     };
 
-    let placeholder_url = params
+    // Map every batch input deterministically into `StartInput::Seeds` so
+    // idempotent `run_id` conflict checks see the full input list while
+    // per-input validation happens in `batch::admit_inputs` inside `initialize`.
+    let start_seeds: Vec<Seed> = params
         .inputs
-        .first()
-        .map_or_else(|| "https://example.invalid/".to_owned(), |i| i.url.clone());
-    let placeholder_seed = Seed::Request(RequestSeed {
-        url: placeholder_url,
-        label: default_label.clone(),
-        payload: None,
-        priority: 0,
-        forefront: false,
-        method: HttpMethod::default(),
-        headers: Default::default(),
-        secret_headers: Default::default(),
-        body: None,
-        key: None,
-    });
+        .iter()
+        .map(|input| {
+            Seed::Request(RequestSeed {
+                url: input.url.clone(),
+                label: input.label.clone().unwrap_or_else(|| default_label.clone()),
+                payload: input.payload.clone(),
+                priority: input.priority,
+                forefront: input.forefront,
+                method: input.method.clone(),
+                headers: input.headers.clone(),
+                secret_headers: Default::default(),
+                body: input.body.clone(),
+                key: input.key.clone(),
+            })
+        })
+        .collect();
 
     let caller = CallerAuthority::from_context(context);
     let batch_init = BatchStartInit {
@@ -103,9 +118,11 @@ pub(crate) fn prepare(
             owner_principal: caller.principal.to_owned(),
             owner_account_id: caller.account_id,
             detached: params.detached,
+            default_label: default_label.clone(),
         },
         inputs: params.inputs,
         default_label,
+        work: context.runs().counted_work(),
         result: Arc::new(OnceLock::new()),
     };
 
@@ -113,8 +130,7 @@ pub(crate) fn prepare(
         run_id: params.run_id,
         checkpoint: params.checkpoint,
         tags: params.tags,
-        seeds: Seeds::new(vec![placeholder_seed])
-            .expect("invariant: placeholder seed list is non-empty"),
+        seeds: Seeds::new(start_seeds).expect("invariant: batch inputs are non-empty"),
         labels: params.labels,
         datasets: params.datasets,
         extraction,
@@ -139,30 +155,46 @@ pub(crate) fn prepare(
 /// committed `batch_positions` + `batch_deliveries`.
 pub(crate) async fn finish(
     started: CrawlStarted,
-    result_cell: Arc<OnceLock<BatchAdmitResult>>,
+    result_cell: Arc<OnceLock<BatchStartResult>>,
     context: &CallContext,
 ) -> Result<BatchStarted, CallError> {
     let run_id = started.started.run_id;
-    let run_epoch = started.started.run_epoch;
 
-    if let Some(admitted) = result_cell.get() {
+    if let Some(BatchStartResult {
+        run_epoch,
+        admitted,
+    }) = result_cell.get()
+    {
         return Ok(BatchStarted {
             run_id,
-            run_epoch,
+            run_epoch: *run_epoch,
             accepted_positions: u64::try_from(admitted.receipts.len()).unwrap_or(u64::MAX),
             initial_upper_bound: admitted.upper_bound_delivery,
             positions: admitted.receipts.clone(),
         });
     }
 
-    // Existing / Checkpoint-resumed batch: read committed receipts and upper bound.
+    // Existing / Checkpoint-resumed batch: authorize and read committed receipts.
+    let caller = CallerAuthority::from_context(context);
     let failed = |error: RunError| run_error(error, context);
     let mut reader = context
         .runs()
         .reader(run_id.clone())
         .await
         .map_err(failed)?;
-    let (upper_bound, positions) = reader.read(read_existing_batch).await.map_err(failed)?;
+    let run_id_check = run_id.clone();
+    let (run_epoch, upper_bound, positions) = reader
+        .read(move |connection| {
+            let meta = read_meta(connection)?;
+            if let Err(err) = authorize_batch(&run_id_check, meta.as_ref(), &caller) {
+                return Ok(Err(err));
+            }
+            let epoch = run_row::epoch(connection)?;
+            let (upper_bound, receipts) = read_existing_batch(connection)?;
+            Ok(Ok((epoch, upper_bound, receipts)))
+        })
+        .await
+        .map_err(failed)??;
     Ok(BatchStarted {
         run_id,
         run_epoch,
@@ -196,7 +228,7 @@ fn read_existing_batch(connection: &Connection) -> rusqlite::Result<(u64, Vec<Ba
                 )
             })?;
             Ok(BatchInputReceipt {
-                position: goodfetch_protocol::foxhound::batch::InputPosition(pos),
+                position: InputPosition(pos),
                 input_url,
                 correlation,
             })

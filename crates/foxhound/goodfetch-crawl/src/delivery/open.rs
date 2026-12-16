@@ -417,6 +417,9 @@ pub(crate) async fn resume(args: ResumeArgs) {
             let recovered = &mut Changed::default();
             let recovered_leases =
                 work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
+            if recovered_leases > 0 && crate::batch_ledger::is_batch_run(connection)? {
+                crate::batch_ledger::record_missing_outcomes(connection)?;
+            }
             let fragments = labels::Fragments::read(connection)?;
             let invariants = Invariants::read(connection, fragments.clone())?;
             invariants.configure_continuous(&resolved);

@@ -22,6 +22,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -39,8 +40,10 @@ use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::ChainHop;
 use goodfetch_frontier::revisit::{self, DueEntry};
 use goodfetch_frontier::{Lookup, SharedBudget};
+use goodfetch_protocol::foxhound::batch::InputPosition;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
+use goodfetch_protocol::run::RunId;
 use goodfetch_session_pool::SessionPool;
 use rusqlite::Connection;
 
@@ -58,12 +61,13 @@ use super::tally::Tally;
 use super::teacher::{Taught, Teacher};
 use super::{Claim, Counted, StateError};
 use crate::attempt_outcome::{self, Ended, Ending, Outcome, Written};
+use crate::batch_ledger::{self as batch, CallerAuthority};
 use crate::completeness;
 use crate::intake::Intake;
 use crate::invariants::Invariants;
 use crate::staging::Staging;
 use crate::work_items::{
-    self, AttemptKey, Changed, EndWrite, Failure, Leased, Positions, Unsuccessful,
+    self, Again, AttemptKey, Changed, EndWrite, Failure, Leased, Positions, Unsuccessful,
 };
 
 /// How many unkeyed work items each round keys at once.
@@ -126,6 +130,10 @@ pub(crate) struct Stored {
     work: CountedWork,
     teacher: Arc<Teacher>,
     recorder: Option<Arc<goodfetch_engine::response_recording::Recorder>>,
+    /// Whether this Run is an indexed batch Run (`batch_meta` populated);
+    /// read once in [`Stored::open`] so non-batch crawls pay zero SQL or
+    /// allocation cost on attempt outcomes.
+    batch_enabled: Arc<AtomicBool>,
 }
 
 /// When the delivery loop found work items with no domain key.
@@ -239,6 +247,7 @@ impl Stored {
             work,
             teacher,
             recorder,
+            batch_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -305,6 +314,51 @@ impl Stored {
                 let written = self
                     .writer
                     .write_one_off(move |connection| this.readmit(connection, blocked));
+                return Some(answered(answer, written.await));
+            }
+            Ask::BatchAppend {
+                run_id,
+                inputs,
+                caller,
+                answer,
+            } => {
+                let written = self.writer.write_one_off(move |connection| {
+                    let mut positions = Positions::keying(connection, this.keys.clone())?;
+                    let admitted = this.intake.admitting(|| {
+                        let meta = batch::read_meta(connection)?;
+                        if let Err(err) = batch::authorize_batch(&run_id, meta.as_ref(), &caller) {
+                            return Ok(Err(err));
+                        }
+                        let default_label = meta
+                            .as_ref()
+                            .map_or(goodfetch_protocol::foxhound::crawl::CODE_FREE_LABEL, |m| {
+                                m.default_label.as_str()
+                            });
+                        batch::admit_inputs(
+                            connection,
+                            &mut positions,
+                            &this.invariants,
+                            &this.egress,
+                            &this.work,
+                            &inputs,
+                            default_label,
+                        )
+                        .map(Ok)
+                    })?;
+                    Ok((admitted, given(connection, &mut positions)?))
+                });
+                return Some(answered(answer, written.await));
+            }
+            Ask::BatchRetry {
+                run_id,
+                positions,
+                blocked,
+                caller,
+                answer,
+            } => {
+                let written = self.writer.write_one_off(move |connection| {
+                    this.batch_retry(connection, &run_id, &positions, blocked, &caller)
+                });
                 return Some(answered(answer, written.await));
             }
             Ask::StagedSeed {
@@ -541,6 +595,55 @@ impl Stored {
         Ok((count, (rows, changed)))
     }
 
+    /// Re-admits failed (and with `blocked`, blocked) work items for the
+    /// requested batch positions while intake is open, without allocating new
+    /// `InputPosition` rows.
+    fn batch_retry(
+        &self,
+        connection: &Connection,
+        run_id: &RunId,
+        positions: &[InputPosition],
+        blocked: bool,
+        caller: &CallerAuthority,
+    ) -> rusqlite::Result<(Option<Result<(u64, Vec<InputPosition>), CallError>>, Given)> {
+        let mut changed = Changed::default();
+        let readmitted = self.intake.admitting(|| {
+            let meta = batch::read_meta(connection)?;
+            if let Err(err) = batch::authorize_batch(run_id, meta.as_ref(), caller) {
+                return Ok(Err(err));
+            }
+            let candidates = batch::work_item_ids_for_positions(connection, positions)?;
+            if candidates.is_empty() {
+                return Ok(Ok((Vec::new(), Vec::new())));
+            }
+            let eligible = work_items::filter_readmittable_ids(connection, &candidates, blocked)?;
+            if eligible.is_empty() {
+                return Ok(Ok((Vec::new(), Vec::new())));
+            }
+            let retried_labels =
+                work_items::readmitted_labels_for_ids(connection, &eligible, blocked)?;
+            if let Err(refused) = self.invariants.payloads().readmits(&retried_labels) {
+                return Ok(Err(refused));
+            }
+            let ids = work_items::readmit_ids(connection, &eligible, blocked, &mut changed)?;
+            let retried_positions = batch::positions_for_work_items(connection, &ids)?;
+            Ok(Ok((ids, retried_positions)))
+        })?;
+        let rows = match &readmitted {
+            Some(Ok((ids, _))) if !ids.is_empty() => work_items::leasable(connection, ids)?,
+            _ => Vec::new(),
+        };
+        let result = readmitted.map(|res| {
+            res.map(|(ids, retried_positions)| {
+                (
+                    u64::try_from(ids.len()).unwrap_or(u64::MAX),
+                    retried_positions,
+                )
+            })
+        });
+        Ok((result, (rows, changed)))
+    }
+
     /// Stages `enqueue` with its attempt.
     fn enqueue(
         &self,
@@ -725,9 +828,11 @@ impl Stored {
         self.fill_memory().await?;
         let budget = self.shared_budget();
         let beside = self.frontier_bytes();
+        let batch_enabled = Arc::clone(&self.batch_enabled);
         Ok(self
             .writer
             .read(move |connection| {
+                batch_enabled.store(batch::is_batch_run(connection)?, Ordering::Relaxed);
                 let whole = match budget.clone() {
                     Some(budget) => Whole::read(connection, budget, beside)?,
                     None => None,
@@ -1103,6 +1208,7 @@ impl Stored {
     /// answered once in it (ADR 0142).
     pub(super) async fn end(&self, outcome: Outcome) -> QueuedEnd {
         let recorder = self.recorder.clone();
+        let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
         match self.writer.reserve().await {
             Ok(place) => {
                 let commits = self.writer.commits();
@@ -1111,7 +1217,7 @@ impl Stored {
                     if let Some(recorder) = recorder.as_ref() {
                         recorder.flush_staged(connection)?;
                     }
-                    let written = outcome.write(connection)?;
+                    let written = outcome.write_with_batch(connection, batch_enabled)?;
                     let bytes = written.bytes;
                     Ok((
                         Ran {
@@ -1141,6 +1247,7 @@ impl Stored {
         unsuccessful: Unsuccessful,
         ended_at: SystemTime,
     ) -> Result<Ran<(Ended, Changed)>, StateError> {
+        let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
         Ok(self
             .writer
             .write_with(
@@ -1156,6 +1263,18 @@ impl Stored {
                         attempt.borrowed(),
                         unsuccessful,
                     )?;
+                    if batch_enabled
+                        && matches!(
+                            ended,
+                            Ended::Unsuccessful {
+                                ended: true,
+                                again: Again::Not,
+                                ..
+                            }
+                        )
+                    {
+                        batch::record_work_item_outcome(connection, &attempt.work_item)?;
+                    }
                     Ok((ended, changed.with_sitemaps(connection)?))
                 }),
             )
@@ -1180,6 +1299,7 @@ impl Stored {
             ended: u64::try_from(unsent.len()).unwrap_or(u64::MAX),
             bytes: 0,
         };
+        let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
         Ok(self
             .writer
             .write_with(
@@ -1188,14 +1308,17 @@ impl Stored {
                     let mut changed = Changed::default();
                     for (id, failure) in unsent {
                         for leased in work_items::lease(connection, std::slice::from_ref(&id))? {
-                            work_items::end(
+                            if work_items::end(
                                 connection,
                                 &id,
                                 leased.lease_epoch,
                                 Unsuccessful::Failed(failure.clone()),
                                 ended_at,
                                 &mut changed,
-                            )?;
+                            )? && batch_enabled
+                            {
+                                batch::record_work_item_outcome(connection, &id)?;
+                            }
                         }
                     }
                     changed.with_sitemaps(connection)
@@ -1259,6 +1382,7 @@ impl Stored {
         ended_at: SystemTime,
     ) -> Result<(Option<Vec<CompletenessReason>>, Changed), StateError> {
         let (intake, teacher) = (self.intake.clone(), Arc::clone(&self.teacher));
+        let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
         Ok(self
             .writer
             .write_deferred(move |connection| {
@@ -1268,13 +1392,16 @@ impl Stored {
                 // one whose attempt ended with its outcome unwritten. It
                 // is retried or fails before the crawl may finish.
                 let mut changed = Changed::default();
-                work_items::recover_leases(
+                let recovered = work_items::recover_leases(
                     connection,
                     &unwritten,
                     retry_max,
                     ended_at,
                     &mut changed,
                 )?;
+                if batch_enabled && recovered > 0 {
+                    batch::record_missing_outcomes(connection)?;
+                }
                 let short = if intake.close_if_drained(connection)? {
                     Some(completeness::short_of_scope(connection)?)
                 } else {

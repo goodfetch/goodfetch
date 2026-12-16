@@ -14,10 +14,9 @@ use goodfetch_protocol::foxhound::batch::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunId;
 
-use super::auth::{CallerAuthority, authorize_batch};
-use super::ledger::{
-    CursorRejection, StoredDeliveryRow, encode_cursor, read_deliveries_after, read_meta,
-    verify_cursor,
+use crate::batch_ledger::{
+    CallerAuthority, CursorRejection, StoredDeliveryRow, authorize_batch, encode_cursor,
+    read_deliveries_after, read_meta, verify_cursor,
 };
 
 /// Returns the RPC handler for `batch.deliver`.

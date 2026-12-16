@@ -694,6 +694,71 @@ impl PageContext {
         }
     }
 
+    /// Records a live browser-tier document read by `read_document` when
+    /// `Response recording` is active (`mode: "record"`), preserving original
+    /// headers when `truncated` is true (`WARC-Truncated: disconnect`) and
+    /// stripping decoded headers when complete. Never writes to the Response
+    /// cache on cut documents (ADR 0105, #4915).
+    pub(super) async fn record_live_document(
+        &self,
+        paused: &PausedRequest,
+        storing: Storing,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        let Some(caching) = self.state.caching.as_ref() else {
+            return;
+        };
+        if !caching.recording() {
+            return;
+        }
+        let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
+        let recorded_head = if truncated {
+            head
+        } else {
+            ResponseHead {
+                status: head.status,
+                headers: without_codings(head.headers),
+            }
+        };
+        let body_bytes = Bytes::copy_from_slice(body);
+        if let Some(sequence) = caching
+            .record(storing.request, recorded_head, body_bytes, truncated)
+            .await
+            && !truncated
+            && let Some(network_id) = storing.network_id.as_ref()
+        {
+            self.note_recorded_response(network_id, sequence);
+        }
+    }
+
+    /// Records a paused response whose body has already been read once into
+    /// `read`, marking `truncated = true` if the body failed to read or fell
+    /// short of `Content-Length` (ADR 0105, #4915).
+    pub(super) async fn record_live_read_body(
+        &self,
+        paused: &PausedRequest,
+        storing: Storing,
+        read: &ReadBody,
+    ) {
+        match read {
+            ReadBody::Whole(bytes) => {
+                let headers = cdp_response::headers_of_list(&paused.response_header_list());
+                let short = cdp_response::short_of_declared(
+                    Some(&storing.request.method),
+                    paused.status(),
+                    &headers,
+                    bytes.len(),
+                );
+                self.record_live_document(paused, storing, bytes, short)
+                    .await;
+            }
+            ReadBody::PastAMessage | ReadBody::Missing => {
+                self.record_live_document(paused, storing, &[], true).await;
+            }
+        }
+    }
+
     /// Stores the response paused at `paused` for `storing`'s request,
     /// or answers it with the stored body a 304 revalidated: whether it
     /// answered it, read its body once, or left it unread.

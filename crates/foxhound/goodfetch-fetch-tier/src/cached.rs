@@ -395,6 +395,7 @@ impl Body for Teed {
 
     fn finish(&mut self) -> Finishing<'_> {
         Box::pin(async move {
+            self.body.finish().await;
             if !self.ended {
                 return;
             }
@@ -432,6 +433,7 @@ impl Body for Teed {
 
     fn truncated(&mut self) -> Finishing<'_> {
         Box::pin(async move {
+            self.body.truncated().await;
             if let Some(storing) = self.storing.take()
                 && storing.record_live
             {
@@ -441,6 +443,12 @@ impl Body for Teed {
                     .record(storing.request, storing.head, body, true)
                     .await;
             }
+        })
+    }
+
+    fn abort(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            self.body.abort().await;
         })
     }
 }

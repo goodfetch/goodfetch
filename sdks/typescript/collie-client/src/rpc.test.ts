@@ -9,7 +9,9 @@ import {
   ClosedError,
   ConnectionLostError,
   ConnectionOverloadedError,
+  EnginePanickedError,
   RunNotFoundError,
+  TooManyCallsError,
 } from "./generated/index.ts";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import {
@@ -661,6 +663,231 @@ describe("a Channel under the engine's cap on calls in flight", () => {
       expect(engine.written).toHaveLength(1);
     },
   );
+
+  test("sends 600 ms after waiting 400 ms of 1,000 ms and floors positive remainders at 1 ms", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = playedEngine();
+      const channel = openedChannel(engine);
+      channel.capCallsInFlight(1);
+      const first = channel.call("sample.echo", {});
+      const second = channel.call(
+        "page.goto",
+        { url: "https://example.test/600", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+      const third = channel.call(
+        "page.goto",
+        { url: "https://example.test/floor", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+
+      await vi.advanceTimersByTimeAsync(400);
+      engine.send({ id: 0, result: "first" });
+      await first;
+      await settled();
+
+      await vi.advanceTimersByTimeAsync(599);
+      engine.send({ id: 1, result: "second" });
+      await second;
+      await settled();
+
+      engine.send({ id: 2, result: "third" });
+      await third;
+
+      const secondParams =
+        isRecord(engine.written[1]) && isRecord(engine.written[1]["params"])
+          ? engine.written[1]["params"]
+          : {};
+      const thirdParams =
+        isRecord(engine.written[2]) && isRecord(engine.written[2]["params"])
+          ? engine.written[2]["params"]
+          : {};
+      expect(secondParams["timeout"]).toBe(600);
+      expect(thirdParams["timeout"]).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test(
+    "expires a queued call at dispatch when elapsed time reached its deadline before the timer fired",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const engine = playedEngine();
+        const channel = openedChannel(engine);
+        channel.capCallsInFlight(1);
+        const first = channel.call("sample.echo", {});
+        const expired = failure(
+          channel.call(
+            "page.goto",
+            { url: "https://example.test/late", timeout: 500 },
+            { deadline: { key: "timeout.navigation", value: 500 } },
+          ),
+        );
+        const follower = channel.call("sample.echo", { after: true });
+        await engine.next();
+
+        // Advance the clock past the deadline without firing timers (event-loop stall).
+        vi.setSystemTime(Date.now() + 550);
+        engine.send({ id: 0, result: "first" });
+        await first;
+        const error = await expired;
+        await engine.next();
+        engine.send({ id: 2, result: "follower" });
+
+        expect(error).toMatchObject({
+          code: "deadline_exceeded",
+          retryable: true,
+          limit: { key: "timeout.navigation", value: 500, layer: "run", origin: "argument" },
+          details: { waited_for: "calls_in_flight", elapsed: 550 },
+        });
+        expect(await follower).toBe("follower");
+        expect(engine.written).toEqual([
+          expect.objectContaining({ id: 0, method: "sample.echo" }),
+          expect.objectContaining({ id: 2, method: "sample.echo", params: { after: true } }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("ignores invalid or zero deadline values and lets the engine validate them", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = playedEngine();
+      const channel = openedChannel(engine);
+      channel.capCallsInFlight(1);
+      channel.boundByTimeoutSettings([
+        { key: "timeout.navigation", value: 0, layer: "user_configuration" },
+      ]);
+      const first = channel.call("sample.echo", {});
+      const zeroExplicit = channel.call(
+        "page.goto",
+        { timeout: 0 },
+        { deadline: { key: "timeout", value: 0 } },
+      );
+      const zeroSetting = channel.call(
+        "page.goto",
+        {},
+        { deadline: { key: "timeout.navigation", value: undefined } },
+      );
+      await engine.next();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      engine.send({ id: 0, result: "first" });
+      await first;
+      await engine.next();
+      engine.send({ id: 1, result: "zero-explicit" });
+      await engine.next();
+      engine.send({ id: 2, result: "zero-setting" });
+
+      expect(await Promise.all([zeroExplicit, zeroSetting])).toEqual([
+        "zero-explicit",
+        "zero-setting",
+      ]);
+      expect(engine.written[1]).toMatchObject({ id: 1, params: { timeout: 0 } });
+      expect(engine.written[2]).toMatchObject({ id: 2, params: {} });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.for([
+    {
+      name: "a normal answer",
+      reply: { id: 0, result: "answered" },
+    },
+    {
+      name: "engine_panicked",
+      reply: {
+        id: 0,
+        error: {
+          code: -32007,
+          message: "engine panicked",
+          data: { code: "engine_panicked", retryable: false },
+        },
+      },
+    },
+  ])(
+    "races $name with cancellation of an in-flight call and dispatches the next queued call exactly once",
+    async ({ reply }) => {
+      const engine = playedEngine();
+      const channel = new Channel(engine.transport, {
+        ...owner,
+        failure: () => new EnginePanickedError("engine panicked"),
+      });
+      onTestFinished(async () => {
+        engine.end();
+        await channel.ended;
+      });
+      channel.capCallsInFlight(1);
+      const aborting = new AbortController();
+      const cancelled = failure(channel.call("sample.echo", {}, { signal: aborting.signal }));
+      const queued = channel.call("sample.echo", { second: true });
+      await engine.next();
+
+      aborting.abort(new CallCancelledError("the program cancelled the call"));
+      await cancelled;
+      await engine.next();
+      expect(engine.written).toHaveLength(2);
+
+      engine.send(reply);
+      await engine.next();
+      await settled();
+      engine.send({ id: 1, result: "second-done" });
+
+      expect(await queued).toBe("second-done");
+      expect(
+        engine.written.filter(
+          (message) => message["id"] === 1 && message["method"] === "sample.echo",
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  test(
+    "surfaces too_many_calls directly without retrying",
+    { tags: ["error:too_many_calls"] },
+    async () => {
+      const engine = playedEngine();
+      const channel = new Channel(engine.transport, {
+        ...owner,
+        failure: () =>
+          new TooManyCallsError("the engine already has 1 call in flight", {
+            details: { max: 1 },
+          }),
+      });
+      onTestFinished(async () => {
+        engine.end();
+        await channel.ended;
+      });
+
+      const call = failure(channel.call("sample.echo", {}));
+      await engine.next();
+      engine.send({
+        id: 0,
+        error: {
+          code: -32004,
+          message: "too many calls",
+          data: { code: "too_many_calls", retryable: true, max: 1 },
+        },
+      });
+      const error = await call;
+      await settled();
+
+      expect(error).toBeInstanceOf(TooManyCallsError);
+      expect(error).toMatchObject({
+        code: "too_many_calls",
+        retryable: true,
+        details: { max: 1 },
+      });
+      expect(engine.written).toHaveLength(1);
+    },
+  );
 });
 
 /** A Channel to `engine` whose owner serves `crawl_request.handle` with `served`, and no other method. */
@@ -1137,6 +1364,129 @@ describe("a Channel that reconnects after its link dropped", () => {
         second.end();
         await channel.ended;
       }
+    },
+  );
+
+  test("preserves the first-dispatched 600 ms timeout when resending after reconnect", async () => {
+    const [first, second] = [playedEngine(), playedEngine()];
+    const { channel } = relinkingChannel(first, [second]);
+    channel.capCallsInFlight(1);
+    const blocker = channel.call("sample.echo", {});
+    const read = channel.call(
+      "run.report",
+      { run_id: "nightly", timeout: 1_000 },
+      { deadline: { key: "timeout", value: 1_000 } },
+    );
+    await settled();
+
+    // Queue `run.report` for 400 ms so first dispatch sends 600 ms.
+    await vi.advanceTimersByTimeAsync(400);
+    first.send({ id: 0, result: "done" });
+    await blocker;
+    await settled();
+    const firstSent = first.written[1];
+    expect(firstSent).toMatchObject({
+      id: 1,
+      method: "run.report",
+      params: { run_id: "nightly", timeout: 600 },
+    });
+
+    // Drop the link and reconnect after 250 ms; resent frame must keep 600 ms, not 1,000 ms.
+    first.end();
+    await vi.advanceTimersByTimeAsync(250);
+    await settled();
+    answerHello(second);
+    await settled();
+    second.send({ id: 1, result: { report: "ok" } });
+
+    expect(await read).toEqual({ report: "ok" });
+    expect(second.written[1]).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "run.report",
+      params: { run_id: "nightly", timeout: 600 },
+    });
+  });
+
+  test(
+    "expires a held call on reconnect greeting when its deadline passed before its timer fired",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const { channel } = relinkingChannel(first, [second]);
+      const read = failure(
+        channel.call(
+          "run.report",
+          { run_id: "nightly", timeout: 500 },
+          { deadline: { key: "timeout", value: 500 } },
+        ),
+      );
+      await settled();
+
+      first.end();
+      await vi.advanceTimersByTimeAsync(250);
+      await settled();
+      // Advance clock past the 500 ms deadline without firing the timer before hello answers.
+      vi.setSystemTime(Date.now() + 300);
+      answerHello(second);
+      const error = await read;
+      await settled();
+
+      expect(error).toMatchObject({
+        code: "deadline_exceeded",
+        retryable: true,
+        limit: { key: "timeout", value: 500, layer: "run", origin: "argument" },
+        details: { waited_for: "hello", elapsed: 550 },
+      });
+      expect(second.written).toEqual([
+        { jsonrpc: "2.0", id: 1, method: "hello", params: { protocol_version: "1" } },
+      ]);
+    },
+  );
+
+  test(
+    "starts a fresh reconnect hold timer for a resolved setting default while keeping an explicit deadline's start time",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const { channel } = relinkingChannel(first, [second]);
+      channel.boundByTimeoutSettings([
+        { key: "timeout.wait", value: 500, layer: "user_configuration" },
+      ]);
+      const resolvedDefault = channel.call(
+        "run.report",
+        { run_id: "default" },
+        { deadline: { key: "timeout.wait", value: undefined } },
+      );
+      const explicit = failure(
+        channel.call(
+          "run.list",
+          { timeout: 500 },
+          { deadline: { key: "timeout.wait", value: 500 } },
+        ),
+      );
+      await settled();
+
+      // Both calls run in flight for 400 ms before the link drops.
+      await vi.advanceTimersByTimeAsync(400);
+      first.end();
+      // Reconnect takes 250 ms: total 650 ms (> 500 ms explicit), but only 250 ms since drop (< 500 ms fresh default hold).
+      await vi.advanceTimersByTimeAsync(250);
+      await settled();
+      answerHello(second);
+      await settled();
+      second.send({ id: 0, result: { report: "survived" } });
+
+      expect(await explicit).toMatchObject({
+        code: "deadline_exceeded",
+        limit: { key: "timeout.wait", value: 500, layer: "run", origin: "argument" },
+        details: { waited_for: "hello" },
+      });
+      expect(await resolvedDefault).toEqual({ report: "survived" });
+      expect(second.written).toEqual([
+        expect.objectContaining({ method: "hello" }),
+        expect.objectContaining({ id: 0, method: "run.report", params: { run_id: "default" } }),
+      ]);
     },
   );
 });

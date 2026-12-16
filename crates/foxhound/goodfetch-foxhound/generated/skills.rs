@@ -7,6 +7,10 @@
         contents: include_bytes!("skills/goodfetch-foxhound-cli/SKILL.md"),
     },
     SkillFile {
+        path: "goodfetch-foxhound-crawl/SKILL.md",
+        contents: include_bytes!("skills/goodfetch-foxhound-crawl/SKILL.md"),
+    },
+    SkillFile {
         path: "goodfetch-foxhound-mcp/SKILL.md",
         contents: include_bytes!("skills/goodfetch-foxhound-mcp/SKILL.md"),
     },

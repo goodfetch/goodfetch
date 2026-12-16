@@ -532,3 +532,196 @@ fn a_document_sent_again_without_a_redirect_keeps_its_request_id() {
         "{arrived:?}"
     );
 }
+
+fn finished_document_with(
+    method: &str,
+    status: u16,
+    headers: &Value,
+    source_flag: Option<&str>,
+    data_length: Option<i64>,
+    encoded: f64,
+) -> Vec<RawEvent> {
+    let mut response = json!({
+        "url": URL,
+        "status": status,
+        "statusText": "OK",
+        "headers": headers,
+        "mimeType": "text/html",
+        "charset": "utf-8",
+        "connectionReused": false,
+        "connectionId": 1.0,
+        "encodedDataLength": 67.0,
+        "securityState": "neutral",
+    });
+    if let Some(flag) = source_flag {
+        response[flag] = json!(true);
+    }
+    let mut events = vec![
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": DOCUMENT_REQUEST,
+                "loaderId": LOADER,
+                "documentURL": URL,
+                "request": {
+                    "url": URL,
+                    "method": method,
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": DOCUMENT_REQUEST,
+                "loaderId": LOADER,
+                "timestamp": 1.0,
+                "type": "Document",
+                "response": response,
+                "hasExtraInfo": false,
+                "frameId": FRAME,
+            }),
+        ),
+        event(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": FRAME,
+                    "loaderId": LOADER,
+                    "url": URL,
+                    "domainAndRegistry": "site.test",
+                    "securityOrigin": "https://site.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        ),
+    ];
+    if let Some(length) = data_length {
+        events.push(event(
+            "Network.dataReceived",
+            json!({
+                "requestId": DOCUMENT_REQUEST,
+                "timestamp": 1.0,
+                "dataLength": length,
+                "encodedDataLength": 0,
+            }),
+        ));
+    }
+    events.push(event(
+        "Network.loadingFinished",
+        json!({
+            "requestId": DOCUMENT_REQUEST,
+            "timestamp": 1.0,
+            "encodedDataLength": encoded,
+        }),
+    ));
+    events.push(event(
+        "Page.lifecycleEvent",
+        json!({ "frameId": FRAME, "loaderId": LOADER, "name": "DOMContentLoaded", "timestamp": 1.0 }),
+    ));
+    events.push(event(
+        "Page.lifecycleEvent",
+        json!({ "frameId": FRAME, "loaderId": LOADER, "name": "load", "timestamp": 1.0 }),
+    ));
+    events
+}
+
+/// Exempt responses (HEAD, 1xx, 204, 304, prefetch cache, service worker) with
+/// zero encoded bytes and legitimate empty/close-delimited responses with
+/// counted headers must never be misclassified as cut (#4912).
+#[rstest::rstest]
+#[case::head_zero_bytes("HEAD", 200, json!({ "Content-Length": "500" }), None, None, 0.0)]
+#[case::status_103_zero_bytes("GET", 103, json!({}), None, None, 0.0)]
+#[case::status_204_zero_bytes("GET", 204, json!({}), None, None, 0.0)]
+#[case::status_304_zero_bytes("GET", 304, json!({}), None, None, 0.0)]
+#[case::prefetch_cache_zero_bytes("GET", 200, json!({}), Some("fromPrefetchCache"), None, 0.0)]
+#[case::service_worker_zero_bytes("GET", 200, json!({}), Some("fromServiceWorker"), None, 0.0)]
+#[case::empty_payload_counted_headers("GET", 200, json!({ "Content-Length": "0" }), None, None, 67.0)]
+#[case::close_delimited_completion("GET", 200, json!({}), None, Some(12), 80.0)]
+fn exempt_and_valid_empty_or_close_delimited_documents_arrive_whole(
+    #[case] method: &str,
+    #[case] status: u16,
+    #[case] headers: Value,
+    #[case] source_flag: Option<&str>,
+    #[case] data_length: Option<i64>,
+    #[case] encoded: f64,
+) {
+    let events =
+        finished_document_with(method, status, &headers, source_flag, data_length, encoded);
+    let outcome = ended_after(&events);
+    assert!(
+        matches!(outcome, Some(Ok(Arrived::Document(Some(_))))),
+        "expected whole document, got {outcome:?}"
+    );
+}
+
+/// `WaitUntil::Commit` returns the committed response status even when the
+/// document body is cut after commit, whereas `DomContentLoaded` and `Load`
+/// report `Ended::Truncated` with observed `received` and declared `expected`
+/// (#4912).
+#[test]
+fn commit_returns_status_while_domcontentloaded_and_load_report_cut() {
+    let mut events = finished_document_with(
+        "GET",
+        200,
+        &json!({ "Content-Length": "100" }),
+        None,
+        Some(42),
+        0.0,
+    );
+    // Drop load/DOMContentLoaded and replace LoadingFinished with LoadingFailed
+    // after commit to exercise post-commit body failure too.
+    events.truncate(4);
+    events.push(event(
+        "Network.loadingFailed",
+        json!({
+            "requestId": DOCUMENT_REQUEST,
+            "timestamp": 1.1,
+            "type": "Document",
+            "errorText": "net::ERR_CONTENT_LENGTH_MISMATCH",
+            "canceled": false,
+        }),
+    ));
+    let mut navigation = Navigation::of(FRAME.to_owned());
+    for ev in &events {
+        navigation.feed(ev);
+    }
+
+    let commit = navigation.outcome(
+        &Expected::Loader(LOADER.to_owned()),
+        WaitUntil::Commit,
+        false,
+    );
+    assert!(
+        matches!(&commit, Some(Ok(Arrived::Document(Some(doc)))) if doc.response.status == 200),
+        "commit must return status: {commit:?}"
+    );
+    let expected_cut = Some(Err(Ended::Truncated {
+        received: 42,
+        expected: Some(100),
+    }));
+    assert_eq!(
+        navigation.outcome(
+            &Expected::Loader(LOADER.to_owned()),
+            WaitUntil::DomContentLoaded,
+            false
+        ),
+        expected_cut,
+    );
+    assert_eq!(
+        navigation.outcome(&Expected::Loader(LOADER.to_owned()), WaitUntil::Load, false),
+        expected_cut,
+    );
+}

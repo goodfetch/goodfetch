@@ -791,3 +791,154 @@ fn peek_reads_without_advancing_the_sequential_replay_cursor() {
         other => panic!("expected response #1 from second answer, got {other:?}"),
     }
 }
+
+#[test]
+fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_order() {
+    use goodfetch_protocol::page::ResponseTruncatedDetails;
+
+    let cut_url = "https://example.test/cut";
+    let digest_revisit_url = "https://example.test/revisit-digest";
+    let not_modified_url = "https://example.test/revisit-304";
+    let empty_url = "https://example.test/empty";
+    let ordered_url = "https://example.test/cut-then-complete";
+
+    let mut file = response(
+        "<urn:uuid:cut-orig>",
+        cut_url,
+        &[
+            ("WARC-Truncated", "disconnect"),
+            ("WARC-Payload-Digest", "sha1:CUTDIGEST"),
+        ],
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\nETag: \"v1\"\r\n\r\nhello",
+    );
+    // Identical-payload-digest revisit that omits Content-Length in its own head.
+    file.extend(response(
+        "<urn:uuid:revisit-digest>",
+        digest_revisit_url,
+        &[
+            ("WARC-Type", "revisit"),
+            ("WARC-Payload-Digest", "sha1:CUTDIGEST"),
+            (
+                "WARC-Profile",
+                "http://netpreserve.org/warc/1.1/revisit/identical-payload-digest",
+            ),
+        ],
+        "HTTP/1.1 200 OK\r\nX-Copy: yes\r\n\r\n",
+    ));
+    // Server-not-modified (304) revisit referencing the cut original (even with Content-Length: 0).
+    file.extend(response(
+        "<urn:uuid:revisit-304>",
+        not_modified_url,
+        &[
+            ("WARC-Type", "revisit"),
+            ("WARC-Refers-To", "<urn:uuid:cut-orig>"),
+            (
+                "WARC-Profile",
+                "http://netpreserve.org/warc/1.1/revisit/server-not-modified",
+            ),
+        ],
+        "HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nContent-Length: 0\r\n\r\n",
+    ));
+    // Valid complete empty response.
+    file.extend(response(
+        "<urn:uuid:empty-ok>",
+        empty_url,
+        &[],
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
+    ));
+    // Cut first record followed by a complete second record for the same URL.
+    file.extend(response(
+        "<urn:uuid:ordered-1>",
+        ordered_url,
+        &[("WARC-Truncated", "disconnect")],
+        "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\npart",
+    ));
+    file.extend(response(
+        "<urn:uuid:ordered-2>",
+        ordered_url,
+        &[],
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ncomplete",
+    ));
+
+    let replayed = super::Replayed {
+        path: "cut-test.warc".to_owned(),
+        replay: Arc::new(replay(file)),
+    };
+
+    let parse_truncated = |err: crate::CallError| -> ResponseTruncatedDetails {
+        assert_eq!(err.code(), "response_truncated");
+        let details = serde_json::Value::Object(err.details().cloned().unwrap_or_default());
+        serde_json::from_value(details)
+            .expect("response_truncated details must deserialize as typed ResponseTruncatedDetails")
+    };
+
+    // 1. Original cut record
+    let orig_details = parse_truncated(
+        replayed
+            .lookup("GET", &cut_url.parse().unwrap())
+            .unwrap_err(),
+    );
+    assert_eq!(
+        orig_details,
+        ResponseTruncatedDetails {
+            url: cut_url.to_owned(),
+            received: 5,
+            expected: Some(500),
+        }
+    );
+
+    // 2. Identical-payload-digest revisit inherits cut + original Content-Length
+    let digest_details = parse_truncated(
+        replayed
+            .lookup("GET", &digest_revisit_url.parse().unwrap())
+            .unwrap_err(),
+    );
+    assert_eq!(
+        digest_details,
+        ResponseTruncatedDetails {
+            url: digest_revisit_url.to_owned(),
+            received: 5,
+            expected: Some(500),
+        }
+    );
+
+    // 3. Server-not-modified revisit inherits cut + preserves original Content-Length
+    let not_mod_details = parse_truncated(
+        replayed
+            .lookup("GET", &not_modified_url.parse().unwrap())
+            .unwrap_err(),
+    );
+    assert_eq!(
+        not_mod_details,
+        ResponseTruncatedDetails {
+            url: not_modified_url.to_owned(),
+            received: 5,
+            expected: Some(500),
+        }
+    );
+
+    // 4. Valid complete empty response replays cleanly
+    let (empty_served, _) = replayed
+        .lookup("GET", &empty_url.parse().unwrap())
+        .expect("complete empty body must not be treated as cut");
+    assert!(empty_served.body.is_empty());
+
+    // 5. Cut-then-complete order: peek & first lookup must see the cut (never skip to complete);
+    // second lookup (retry) receives the complete second recording.
+    let ordered: url::Url = ordered_url.parse().unwrap();
+    let peek_details = parse_truncated(replayed.peek("GET", &ordered).unwrap_err());
+    assert_eq!(
+        peek_details,
+        ResponseTruncatedDetails {
+            url: ordered_url.to_owned(),
+            received: 4,
+            expected: Some(200),
+        }
+    );
+    let first_details = parse_truncated(replayed.lookup("GET", &ordered).unwrap_err());
+    assert_eq!(first_details, peek_details);
+    let (second_served, _) = replayed
+        .lookup("GET", &ordered)
+        .expect("retry after consuming cut entry should receive second complete record");
+    assert_eq!(second_served.body.as_ref(), b"complete");
+}

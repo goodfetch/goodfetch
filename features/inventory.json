@@ -16537,6 +16537,16 @@
       ]
     },
     {
+      "id": "skill:goodfetch-foxhound-crawl",
+      "kind": "skill",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:1-1",
       "kind": "story",
       "area": 1,

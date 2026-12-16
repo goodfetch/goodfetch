@@ -23,9 +23,9 @@ export interface CallDeadline {
   readonly key: string;
   /**
    * Its `timeout` in milliseconds, already checked by `timeoutOf`: `null`
-   * for none, and left out for the setting's own, which the engine alone
-   * knows, so a call queued without one waits for its place for as long as
-   * it takes.
+   * for none, and left out to bound queued waits by the setting's value
+   * resolved in `hello.timeouts` (unbounded when that resolved setting is
+   * `null` or absent).
    */
   readonly value: number | null | undefined;
 }

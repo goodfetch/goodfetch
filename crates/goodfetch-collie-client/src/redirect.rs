@@ -224,7 +224,10 @@ impl Redirector {
 
     /// Tighter of the Connection's `timeout.connect` and the call's timeout.
     fn handshake_timeout(&self, call_timeout: Option<Deadline>) -> Option<Duration> {
-        match (self.connect_timeout, call_timeout.map(|d| d.after)) {
+        match (
+            self.connect_timeout,
+            call_timeout.and_then(Deadline::explicit_after),
+        ) {
             (Some(connect), Some(call)) => Some(connect.min(call)),
             (Some(connect), None) => Some(connect),
             (None, Some(call)) => Some(call),
@@ -320,7 +323,10 @@ impl Redirector {
             None => hello_rx.await,
         }
         .map_err(|_| Error::closed())??;
-        let _said: HelloResult = serde_json::from_value(greeted).map_err(Error::shape)?;
+        let said: HelloResult = serde_json::from_value(greeted).map_err(Error::shape)?;
+        guard
+            .sender()
+            .greeted(said.max_calls_in_flight, said.timeouts);
         Ok(guard)
     }
 

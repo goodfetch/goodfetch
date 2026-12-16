@@ -7,7 +7,18 @@ import { MessageChannel } from "node:worker_threads";
 import { playScript, test } from "@goodfetch/test-support";
 import { describe, expect, onTestFinished, vi } from "vitest";
 import { startAndFinish } from "../tests/programs/tracer.ts";
-import { EngineExitedError, NotInProductError, PageCrashedError } from "@goodfetch/collie-client";
+import {
+  EngineExitedError,
+  NotInProductError,
+  PageCrashedError,
+  TooManyCallsError,
+  type Logger,
+} from "@goodfetch/collie-client";
+import {
+  DEFAULT_MAX_LISTENER_QUEUE,
+  DEFAULT_MAX_PENDING_CALLS,
+  DEFAULT_MAX_QUEUED_WRITE_BYTES,
+} from "@goodfetch/collie-client/generated";
 import { pageOf } from "@goodfetch/collie-client/runtime";
 import { Collie } from "./collie.ts";
 import { connectOver } from "./testing.ts";
@@ -302,24 +313,29 @@ describe("connect() over a transport whose writes the engine's side rejects", ()
 
 /**
  * An engine played by hand whose `hello` result caps its calls in flight
- * at `cap` and resolves `timeouts`: each later request it reads waits in
- * `calls` for `answer`.
+ * at `cap` (omitted when `undefined`) and resolves `timeouts`: each later
+ * request it reads waits in `calls` for `answer`, and notifications are
+ * recorded in `notifications`.
  */
 function cappingEngine(
-  cap: number,
+  cap: number | undefined,
   timeouts: readonly unknown[] = [],
 ): {
   transport: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[];
+  notifications: { readonly method: unknown; readonly params: unknown }[];
   callAt(
     index: number,
   ): Promise<{ readonly id: unknown; readonly method: unknown; readonly params: unknown }>;
   answer(id: unknown, result: unknown): void;
+  fail(id: unknown, error: unknown): void;
+  notify(method: string, params: unknown): void;
   close(): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[] = [];
+  const notifications: { readonly method: unknown; readonly params: unknown }[] = [];
   const waiting: {
     readonly index: number;
     readonly resolve: (call: {
@@ -337,6 +353,10 @@ function cappingEngine(
   };
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
+  const fail = (id: unknown, error: unknown): void =>
+    replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, error })}\n`));
+  const notify = (method: string, params: unknown): void =>
+    replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`));
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
       replies = controller;
@@ -350,21 +370,25 @@ function cappingEngine(
       const lines = decoder.decode(bytes).split("\n");
       for (const line of lines.filter((text) => text !== "")) {
         const message: unknown = JSON.parse(line);
-        if (typeof message !== "object" || message === null || !("id" in message)) {
+        if (typeof message !== "object" || message === null) {
           continue;
         }
         const method = "method" in message ? message.method : undefined;
+        const params = "params" in message ? message.params : undefined;
+        if (!("id" in message)) {
+          notifications.push({ method, params });
+          continue;
+        }
         if (method === "hello") {
           reply(message.id, {
             protocol_version: "0.1",
             product: "collie",
             product_version: "0.0.0",
             engine_instance: "0123456789abcdef",
-            max_calls_in_flight: cap,
+            ...(cap === undefined ? {} : { max_calls_in_flight: cap }),
             timeouts,
           });
         } else {
-          const params = "params" in message ? message.params : undefined;
           calls.push({ id: message.id, method, params });
           for (let index = waiting.length - 1; index >= 0; index -= 1) {
             const waiter = waiting[index];
@@ -389,7 +413,16 @@ function cappingEngine(
       waiting.push({ index, resolve });
     });
   };
-  return { transport: { readable, writable }, calls, callAt, answer: reply, close: closeReplies };
+  return {
+    transport: { readable, writable },
+    calls,
+    notifications,
+    callAt,
+    answer: reply,
+    fail,
+    notify,
+    close: closeReplies,
+  };
 }
 
 /** Answers with `result` the call `engine` reads in place `index`, once it is sent. */
@@ -513,6 +546,289 @@ describe("a Connection whose engine caps its calls in flight", () => {
       expect(engine.calls.map((call) => call.method)).toEqual(["run.start", "run.list"]);
     },
   );
+
+  test(
+    "enforces queued deadline expiry and wire timeout subtraction on raw calls through a handler's page",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const engine = cappingEngine(1);
+        const collie = await connectOver(engine.transport);
+        onTestFinished(async () => {
+          engine.close();
+          await collie.close().catch(() => undefined);
+        });
+        const starting = collie.start();
+        await answerCall(engine, 0, {
+          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          lifecycle: "running",
+          needs: "collie",
+          started_as: "new",
+        });
+        const run = await starting;
+        const holding = collie.call("run.list", {});
+        await engine.callAt(1);
+        const page = pageOf(run, "page-1", "session-1", new AbortController().signal);
+
+        const subtracted = page.call("page.goto", {
+          url: "https://example.com/slow",
+          timeout: 1_000,
+        });
+        let expiredError: unknown;
+        const expired = failure(
+          page.call("page.goto", { url: "https://example.com/fast", timeout: 300 }),
+        ).then((error) => {
+          expiredError = error;
+          return error;
+        });
+
+        await vi.advanceTimersByTimeAsync(400);
+        expect(expiredError).toMatchObject({
+          code: "deadline_exceeded",
+          limit: { key: "timeout", value: 300, layer: "run", origin: "argument" },
+          details: { waited_for: "calls_in_flight" },
+        });
+        await expired;
+
+        await answerCall(engine, 1, { runs: [] });
+        await holding;
+        const gotoCall = await engine.callAt(2);
+        expect(gotoCall.method).toBe("page.goto");
+        expect(gotoCall.params).toMatchObject({
+          page_id: "page-1",
+          url: "https://example.com/slow",
+          timeout: 600,
+        });
+        engine.answer(gotoCall.id, { url: "https://example.com/slow" });
+        await subtracted;
+        expect(engine.calls.map((call) => call.method)).toEqual([
+          "run.start",
+          "run.list",
+          "page.goto",
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("answers out-of-order replies at a higher cap, sends control traffic under load, and allows concurrency when cap is omitted", async () => {
+    // Higher cap with out-of-order replies + $/cancel control traffic while cap is full.
+    const capped = cappingEngine(2);
+    const collieCapped = await connectOver(capped.transport);
+    onTestFinished(() => collieCapped.close());
+    const cancelFirst = new AbortController();
+    const first = failure(
+      collieCapped.call("run.list", { tag: "a" }, { signal: cancelFirst.signal }),
+    );
+    const second = collieCapped.call("run.list", { tag: "b" });
+    const third = collieCapped.call("run.list", { tag: "c" });
+    await capped.callAt(1);
+    expect(capped.calls).toHaveLength(2);
+
+    // Control traffic ($/cancel) writes immediately even while cap is full.
+    cancelFirst.abort(new Error("stop first"));
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(capped.notifications).toContainEqual({
+      method: "$/cancel",
+      params: { id: capped.calls[0]?.id },
+    });
+
+    // Reply out of order: answer second before first; third dispatches once a slot frees.
+    await answerCall(capped, 1, { runs: ["b"] });
+    expect(await second).toEqual({ runs: ["b"] });
+    await answerCall(capped, 2, { runs: ["c"] });
+    expect(await third).toEqual({ runs: ["c"] });
+    await answerCall(capped, 0, { runs: ["a"] });
+
+    // Greeting without a cap dispatches concurrently without queueing.
+    const uncapped = cappingEngine(undefined);
+    const collieUncapped = await connectOver(uncapped.transport);
+    onTestFinished(() => collieUncapped.close());
+    const batch = Array.from({ length: 5 }, (_, index) =>
+      collieUncapped.call("run.list", { index }),
+    );
+    await uncapped.callAt(4);
+    expect(uncapped.calls).toHaveLength(5);
+    for (let index = 4; index >= 0; index -= 1) {
+      await answerCall(uncapped, index, { runs: [index] });
+    }
+    expect(await Promise.all(batch)).toEqual([
+      { runs: [0] },
+      { runs: [1] },
+      { runs: [2] },
+      { runs: [3] },
+      { runs: [4] },
+    ]);
+  });
+
+  test("preserves Run lifetime on start while honoring call wait deadlines on run.finish and resolved defaults on queued calls", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = cappingEngine(1, [
+        { key: "timeout.run", value: 500, layer: "user_configuration" },
+        { key: "timeout.navigation", value: 500, layer: "user_configuration" },
+      ]);
+      const collie = await connectOver(engine.transport);
+      onTestFinished(async () => {
+        engine.close();
+        await collie.close().catch(() => undefined);
+      });
+
+      // Hold the single slot for 600 ms while starting a Run with 5,000 ms lifetime.
+      const holdingStart = collie.call("run.list", {});
+      await engine.callAt(0);
+      const starting = collie.start({ timeout: 5_000 });
+      await vi.advanceTimersByTimeAsync(600);
+      await answerCall(engine, 0, { runs: [] });
+      await holdingStart;
+
+      const startCall = await engine.callAt(1);
+      expect(startCall.method).toBe("run.start");
+      expect(startCall.params).toMatchObject({ timeout: 5_000 });
+      engine.answer(startCall.id, {
+        run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      });
+      const run = await starting;
+
+      // Resolved default bounds waiting only and leaves the engine its full setting (no wire `timeout` added).
+      const holdingPage = collie.call("run.list", {});
+      await engine.callAt(2);
+      const page = pageOf(run, "page-1", "session-1", new AbortController().signal);
+      const navigated = page.goto("https://example.com/");
+      await vi.advanceTimersByTimeAsync(400);
+      await answerCall(engine, 2, { runs: [] });
+      await holdingPage;
+      const gotoCall = await engine.callAt(3);
+      expect(gotoCall.method).toBe("page.goto");
+      expect(gotoCall.params).not.toHaveProperty("timeout");
+      engine.answer(gotoCall.id, { url: "https://example.com/" });
+      await navigated;
+
+      // Contrast: `run.finish()` without explicit timeout honors `timeout.run` (500 ms) while queued.
+      const holdingFinish = collie.call("run.list", {});
+      await engine.callAt(4);
+      const finishing = failure(run.finish());
+      await vi.advanceTimersByTimeAsync(500);
+      const finishError = await finishing;
+      await answerCall(engine, 4, { runs: [] });
+      await holdingFinish;
+
+      expect(finishError).toMatchObject({
+        code: "deadline_exceeded",
+        limit: { key: "timeout.run", value: 500, layer: "user_configuration" },
+        details: { waited_for: "calls_in_flight" },
+      });
+      expect(engine.calls.some((call) => call.method === "run.finish")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("exposes default connection bounds, never retries too_many_calls, and keeps RPC calls progressing while a slow listener overflows", async () => {
+    expect({
+      maxPendingCalls: DEFAULT_MAX_PENDING_CALLS,
+      maxQueuedWriteBytes: DEFAULT_MAX_QUEUED_WRITE_BYTES,
+      maxListenerQueue: DEFAULT_MAX_LISTENER_QUEUE,
+    }).toEqual({
+      maxPendingCalls: 10_000,
+      maxQueuedWriteBytes: 64 * 1024 * 1024,
+      maxListenerQueue: 1_024,
+    });
+
+    const engine = cappingEngine(4);
+    const loggedErrors: Array<{ readonly message: string; readonly fields: unknown }> = [];
+    const logger: Logger = {
+      level: "off",
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (message, fields) => {
+        loggedErrors.push({ message, fields });
+      },
+    };
+    const collie = await connectOver(engine.transport, {
+      logger,
+      settings: { connection: { maxListenerQueue: 1 } },
+    });
+    onTestFinished(async () => {
+      engine.close();
+      await collie.close().catch(() => undefined);
+    });
+
+    // `too_many_calls` is never auto-retried by the Client.
+    const refused = failure(collie.call("run.list", {}));
+    const firstCall = await engine.callAt(0);
+    engine.fail(firstCall.id, {
+      code: -32004,
+      message: "too many calls in flight",
+      data: { code: "too_many_calls", retryable: true, max: 4 },
+    });
+    const tooMany = await refused;
+    expect(tooMany).toBeInstanceOf(TooManyCallsError);
+    expect(tooMany).toMatchObject({ code: "too_many_calls", retryable: true, details: { max: 4 } });
+    expect(engine.calls).toHaveLength(1);
+
+    // Start a Run and Session, attach a stalled listener, overflow its queue, and prove RPC calls still make progress.
+    const starting = collie.start();
+    await answerCall(engine, 1, {
+      run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+      lifecycle: "running",
+      needs: "collie",
+      started_as: "new",
+    });
+    const run = await starting;
+    const openingSession = run.newSession();
+    await answerCall(engine, 2, { session_id: "session-1" });
+    const session = await openingSession;
+
+    const { promise: stalled, resolve: release } = Promise.withResolvers<void>();
+    const seen: unknown[] = [];
+    session.on("page", async (page) => {
+      seen.push(page);
+      await stalled;
+    });
+    const subCall = await engine.callAt(3);
+    expect(subCall.method).toBe("events.subscribe");
+    await engine.callAt(4);
+
+    // Push 3 page events while the listener is stalled on the first (maxListenerQueue: 1 -> 2 lost).
+    engine.notify("$/events", {
+      id: subCall.id,
+      events: [
+        { position: 1, event: "session.page", data: { session_id: "session-1", page_id: "p1" } },
+        { position: 2, event: "session.page", data: { session_id: "session-1", page_id: "p2" } },
+        { position: 3, event: "session.page", data: { session_id: "session-1", page_id: "p3" } },
+      ],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Other RPC calls on the same Connection continue to make progress while the listener is stalled.
+    const rpcDuringStall = collie.call("run.list", {});
+    await answerCall(engine, 5, { runs: ["ok"] });
+    expect(await rpcDuringStall).toEqual({ runs: ["ok"] });
+
+    // Release the stalled listener -> isolated and reported via logger.error (`listener_events_lost`).
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(seen).toHaveLength(1);
+    expect(loggedErrors).toContainEqual(
+      expect.objectContaining({
+        fields: expect.objectContaining({
+          event: "session.page",
+          error: expect.objectContaining({
+            code: "listener_events_lost",
+            details: { event: "session.page", lost: 2 },
+          }),
+        }),
+      }),
+    );
+  });
 });
 
 describe("handler pages", () => {

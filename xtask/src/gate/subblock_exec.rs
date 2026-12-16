@@ -15,11 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer};
 
 use super::evidence::{self, RustInputs};
@@ -709,7 +708,7 @@ impl SubblockSession {
                     }
                     xml.clone()
                 } else if manifest.exit_status == 0 && !any_input_suite_failure {
-                    empty_junit_xml()
+                    junit::write::empty_junit_xml()
                 } else {
                     continue;
                 };
@@ -878,7 +877,10 @@ impl SubblockSession {
 
         let mut recorded = 0_usize;
         for pkg_opt in target_pkgs {
-            let xml = split.get(&pkg_opt).cloned().unwrap_or_else(empty_junit_xml);
+            let xml = split
+                .get(&pkg_opt)
+                .cloned()
+                .unwrap_or_else(junit::write::empty_junit_xml);
             let cases = junit::test_case_outcomes(runner_name, &xml)?;
             if cases.iter().any(|c| c.ending == Ending::Failed)
                 || junit::has_suite_level_failure(&xml)?
@@ -1033,7 +1035,7 @@ impl SubblockSession {
             }
             let stage = tempfile::tempdir().context("creating stress sub-block stage dir")?;
             let ev_stage = stage.path().join("evidence");
-            let summary_xml = render_stress_summary_xml(selected_tests);
+            let summary_xml = render_stress_summary_xml(selected_tests)?;
             let slug_member = strip_runner_prefix(member).replace(['/', ':'], "_");
             stage_single_runner_evidence(
                 &ev_stage,
@@ -1925,7 +1927,10 @@ impl SubblockSession {
         let mut siblings = Vec::new();
 
         for krate in chunk_crates {
-            let crate_xml = split.get(krate).cloned().unwrap_or_else(empty_junit_xml);
+            let crate_xml = split
+                .get(krate)
+                .cloned()
+                .unwrap_or_else(junit::write::empty_junit_xml);
             let Ok(cases) = junit::test_case_outcomes("nextest", &crate_xml) else {
                 return Ok(None);
             };
@@ -2984,7 +2989,13 @@ fn finalize_non_rust_split(
     let mut split_suite_errors = 0_usize;
     let mut split_outcomes: BTreeMap<(String, String, Ending), usize> = BTreeMap::new();
     for (pkg, acc) in by_pkg {
-        let xml = wrap_testsuites_xml(acc.tests, acc.failures, acc.errors, &acc.suites_xml)?;
+        let xml = junit::write::wrap_testsuites(
+            acc.tests,
+            acc.failures,
+            acc.errors,
+            None,
+            &acc.suites_xml,
+        )?;
         let cases = junit::test_case_outcomes(runner.name(), &xml)?;
         let (f, e) = junit::suite_failure_error_totals(&xml)?;
         split_suite_failures += f;
@@ -3187,27 +3198,22 @@ impl PytestSuiteSplit {
             dest.tests += pkg_acc.tests;
             dest.failures += pkg_acc.failures;
             dest.errors += pkg_acc.errors;
-            let mut suite_el = BytesStart::new("testsuite");
-            let t = pkg_acc.tests.to_string();
-            let f = pkg_acc.failures.to_string();
-            let e = pkg_acc.errors.to_string();
-            let s = pkg_acc.skipped.to_string();
-            suite_el.push_attribute(("name", self.suite_name.as_str()));
-            suite_el.push_attribute(("tests", t.as_str()));
-            suite_el.push_attribute(("failures", f.as_str()));
-            suite_el.push_attribute(("errors", e.as_str()));
-            suite_el.push_attribute(("skipped", s.as_str()));
-            Writer::new(&mut dest.suites_xml)
-                .write_event(Event::Start(suite_el))
-                .context("writing split pytest <testsuite>")?;
-            dest.suites_xml.push(b'\n');
-            for (start, end) in pkg_acc.case_ranges {
-                dest.suites_xml.extend_from_slice(&input_bytes[start..end]);
-                dest.suites_xml.push(b'\n');
-            }
-            Writer::new(&mut dest.suites_xml)
-                .write_event(Event::End(BytesEnd::new("testsuite")))
-                .context("writing split pytest </testsuite>")?;
+            junit::write::write_testsuite_raw_cases(
+                &mut dest.suites_xml,
+                &self.suite_name,
+                junit::write::TestSuiteCounts {
+                    tests: pkg_acc.tests,
+                    failures: pkg_acc.failures,
+                    errors: pkg_acc.errors,
+                    skipped: pkg_acc.skipped,
+                    time_seconds: None,
+                },
+                pkg_acc
+                    .case_ranges
+                    .into_iter()
+                    .map(|(start, end)| &input_bytes[start..end]),
+                b"",
+            )?;
             dest.suites_xml.push(b'\n');
         }
         Ok(())
@@ -3309,35 +3315,6 @@ fn suite_package_owner(element: &BytesStart<'_>, workspace: &WorkspaceMembers) -
     None
 }
 
-fn wrap_testsuites_xml(
-    tests: usize,
-    failures: usize,
-    errors: usize,
-    inner: &[u8],
-) -> Result<String> {
-    let mut out = Vec::with_capacity(inner.len() + 128);
-    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let mut root = BytesStart::new("testsuites");
-    let t = tests.to_string();
-    let f = failures.to_string();
-    let e = errors.to_string();
-    root.push_attribute(("tests", t.as_str()));
-    root.push_attribute(("failures", f.as_str()));
-    root.push_attribute(("errors", e.as_str()));
-    Writer::new(&mut out)
-        .write_event(Event::Start(root))
-        .context("writing <testsuites> start")?;
-    if !inner.is_empty() {
-        out.push(b'\n');
-        out.extend_from_slice(inner);
-    }
-    Writer::new(&mut out)
-        .write_event(Event::End(BytesEnd::new("testsuites")))
-        .context("writing <testsuites> end")?;
-    out.push(b'\n');
-    String::from_utf8(out).context("encoding split non-Rust JUnit XML")
-}
-
 /// Stages a verified green single-runner `manifest.json` + `<runner>.xml`
 /// directory ready for [`SubblockStore::record`].
 pub(super) fn stage_single_runner_evidence(
@@ -3386,43 +3363,23 @@ pub(super) fn stage_single_runner_evidence_with_status(
     Ok(())
 }
 
-fn empty_junit_xml() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"0\" failures=\"0\" errors=\"0\" time=\"0.000\"></testsuites>\n".to_owned()
-}
-
-fn render_stress_summary_xml(selected_tests: &[(u32, String)]) -> String {
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let total: usize = selected_tests
+fn render_stress_summary_xml(selected_tests: &[(u32, String)]) -> Result<String> {
+    let names: Vec<String> = selected_tests
         .iter()
-        .map(|(count, _)| usize::try_from(*count).unwrap_or(1))
-        .sum();
-    let _ = writeln!(
-        xml,
-        "<testsuites tests=\"{total}\" failures=\"0\" errors=\"0\">"
-    );
-    let _ = writeln!(
-        xml,
-        "  <testsuite name=\"stress\" tests=\"{total}\" failures=\"0\" errors=\"0\">"
-    );
-    for (count, test_id) in selected_tests {
-        let escaped = escape_xml_attr(test_id);
-        for iter in 1..=*count {
-            let _ = writeln!(
-                xml,
-                "    <testcase classname=\"stress\" name=\"{escaped} (iter {iter})\" time=\"0.001\"/>"
-            );
-        }
-    }
-    xml.push_str("  </testsuite>\n</testsuites>\n");
-    xml
-}
-
-fn escape_xml_attr(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+        .flat_map(|(count, test_id)| {
+            (1..=*count).map(move |iter| format!("{test_id} (iter {iter})"))
+        })
+        .collect();
+    let cases: Vec<junit::write::SyntheticTestCase<'_>> = names
+        .iter()
+        .map(|name| junit::write::SyntheticTestCase {
+            classname: "stress",
+            name: name.as_str(),
+            time: Some("0.001"),
+            failure_message: None,
+        })
+        .collect();
+    junit::write::render_single_suite("stress", &cases)
 }
 
 fn partition_test_records_by_crate(dir: &Path) -> BTreeMap<String, Vec<PathBuf>> {

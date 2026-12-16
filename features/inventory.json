@@ -8285,7 +8285,7 @@
     {
       "id": "operation:static_export.save_as",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [

@@ -68,18 +68,32 @@ def _cookie_header(observations: Mapping[str, object], target: str) -> str | Non
 
 
 def _leaked_paths(home_str: str, canaries: tuple[str, ...]) -> list[str]:
+    # Skip `<home>/browsers` (Playwright's Chrome for Testing cached by
+    # `@journey(..., browser=True)`) so the canary scan checks every data
+    # file Goodfetch wrote without reading 500+ MB of browser binaries.
+    home = Path(home_str)
+    browsers_dir = home / "browsers"
     leaked: list[str] = []
     encoded = tuple(canary.encode("utf-8") for canary in canaries)
-    for path in Path(home_str).rglob("*"):
-        if path.is_file():
-            data = path.read_bytes()
-            if any(token in data for token in encoded):
-                leaked.append(str(path))
+    stack = [home]
+    while stack:
+        current = stack.pop()
+        if current == browsers_dir:
+            continue
+        for entry in current.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                stack.append(entry)
+            elif entry.is_file():
+                data = entry.read_bytes()
+                if any(token in data for token in encoded):
+                    leaked.append(str(entry))
     return leaked
 
 
 @pytest.mark.covers("story:11-93")
-@journey("J-131", "sdk-python")
+@journey("J-131", "sdk-python", browser=True)
 async def test_j131(run: JourneyRun) -> None:
     """Save, list, export, delete, and re-import a Saved identity cleanly."""
     proving_ground = run.proving_ground

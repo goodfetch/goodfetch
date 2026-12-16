@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.covers("story:8-72", "story:8-73", "story:8-74")
-@journey("J-169", "sdk-python")
+@journey("J-169", "sdk-python", browser=True)
 async def test_j169(run: JourneyRun) -> None:
     """Unattended Challenge raises challenge_unsolved at once with no Human pause."""
     proving_ground = run.proving_ground

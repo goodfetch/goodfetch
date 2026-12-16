@@ -2,8 +2,7 @@
 //! through the public crawl interface over the in-memory network
 //! (spec #4752, issue #4846).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use goodfetch_sync::{Arc, AtomicBool, AtomicUsize, Ordering};
 
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_memory_site::{MemorySite, Page};
@@ -262,7 +261,7 @@ fn redirect_five_records_retry_and_duplicate_final_url_earn_one_distinct_mirror_
     );
 }
 
-/// Stop below minimum -> stopped, rejected, incomplete, baseline_eligible=false;
+/// Stop below minimum -> stopped, rejected, incomplete, `baseline_eligible=false`;
 /// resume in a fresh engine instance and earn remaining credits -> finished,
 /// verified, complete, preserving the earlier stopped ending in `prior_endings`.
 #[test]
@@ -735,4 +734,256 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         d6.withheld_reasons
             .contains(&YIELD_EVIDENCE_UNAVAILABLE.to_owned())
     );
+}
+
+async fn wait_progress(
+    client: &mut super::Client,
+    run_id: &str,
+    handler: &mut impl FnMut(&Value) -> Reply,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value {
+    let mut after: Option<Value> = None;
+    for _ in 0..100 {
+        let params = match &after {
+            None => json!({ "run_id": run_id }),
+            Some(pos) => json!({ "run_id": run_id, "after": pos }),
+        };
+        let resp = client.call("run.progress", params, handler).await;
+        assert!(
+            resp["error"].is_null(),
+            "run.progress failed while waiting for progress: {resp}"
+        );
+        let result = resp["result"].clone();
+        if predicate(&result) {
+            return result;
+        }
+        after = Some(result["position"].clone());
+    }
+    panic!("wait_progress exceeded 100 polls without matching predicate");
+}
+
+/// In a Continuous crawl with `crawl.yield.min_documents` enabled (#4847):
+/// - First visit commits a qualifying Record -> minimal SHA-256 identity stored (zero raw URL or content retention).
+/// - A subsequent failed revisit preserves previously demonstrated coverage (`qualified == 1`) while Freshness / request counts reflect the failure distinctly.
+/// - After `forget_after`, re-seeding readmits the URL (`added == 1`, not duplicate) without earning duplicate credit (`qualified` stays `1`).
+/// - Separate `revisit.gone_after` still ends a dead URL as `gone` without erasing prior coverage.
+#[test]
+fn continuous_crawl_keeps_coverage_across_failed_revisit_forget_after_and_gone() {
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let fail_item1 = Arc::new(AtomicBool::new(false));
+    let fail_item1_site = Arc::clone(&fail_item1);
+    let gone_hits = Arc::new(AtomicUsize::new(0));
+    let gone_hits_site = Arc::clone(&gone_hits);
+
+    let site = MemorySite::new(move |url| {
+        if url.path() == "/item-1" {
+            if fail_item1_site.load(Ordering::SeqCst) {
+                // Revisit fails with 404 (streak 1/2 -> failed immediately) -> must NOT erase demonstrated coverage.
+                return Page::not_found();
+            }
+            return Page::html("<html><body>secret-body-content</body></html>");
+        }
+        if url.path() == "/vanishing" {
+            let n = gone_hits_site.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return Page::html("<html><body>alive-once</body></html>");
+            }
+            // Subsequent revisits return 410 Gone -> triggers revisit.gone_after.
+            return Page::new(410, "text/html", "<html><body>Gone</body></html>");
+        }
+        Page::not_found()
+    });
+    let engine = engine_with(site.tiers());
+    let home = env.home().to_owned();
+
+    let (add_after_forget, report, outcomes) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let mut handler = |params: &Value| {
+                let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
+                Reply::Records(vec![json!({
+                    "url": url,
+                    "personal_email": "alice@example.test",
+                })])
+            };
+
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "cont-yield-revisit",
+                        "seeds": [
+                            { "url": "https://site.test/item-1", "label": "page" },
+                            { "url": "https://site.test/vanishing", "label": "vanish" },
+                        ],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 10_000 },
+                                        "change_check": "none",
+                                        "gone_after": 2,
+                                        "on_error": 60_000
+                                    }
+                                }
+                            },
+                            "vanish": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 10_000 },
+                                        "change_check": "none",
+                                        "gone_after": 1
+                                    }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "continuous": {
+                                    "enabled": true,
+                                    "forget_after": 15_000
+                                },
+                                "yield": {
+                                    "min_documents": 2
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+
+            // Wait for initial visits of both /item-1 and /vanishing to settle.
+            let _ = wait_progress(client, "cont-yield-revisit", &mut handler, |p| {
+                p["idle"] == json!(true) && p["requests"]["succeeded"] == json!(2)
+            })
+            .await;
+
+            // Advance 12s -> revisit triggers: /item-1 fails (404, streak 1/2), /vanishing returns 410 (gone).
+            fail_item1.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let _ = wait_progress(client, "cont-yield-revisit", &mut handler, |p| {
+                p["idle"] == json!(true)
+                    && p["requests"]["gone"] == json!(1)
+                    && p["requests"]["failed"] == json!(1)
+            })
+            .await;
+
+            // Previously demonstrated coverage (2) must remain intact right after the failed revisit.
+            let mid_report = client
+                .call(
+                    "run.report_so_far",
+                    json!({ "run_id": "cont-yield-revisit" }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(
+                mid_report["result"]["yield_report"]["qualified"],
+                json!(2),
+                "failed revisit must keep previously demonstrated coverage: {mid_report}"
+            );
+            assert_eq!(
+                mid_report["result"]["yield_report"]["status"],
+                json!("running"),
+                "live continuous crawl stays running: {mid_report}"
+            );
+
+            // Advance 20s past forget_after=15s -> re-seeding /item-1 must readmit it as new,
+            // NOT duplicate, and succeeding again must NOT grant duplicate yield credit.
+            fail_item1.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let add_after_forget = client
+                .call(
+                    "run.add_seed",
+                    json!({
+                        "run_id": "cont-yield-revisit",
+                        "seed": { "url": "https://site.test/item-1", "label": "page" }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            let _ = wait_progress(client, "cont-yield-revisit", &mut handler, |p| {
+                p["idle"] == json!(true) && p["requests"]["succeeded"] == json!(1)
+            })
+            .await;
+
+            let outcomes = client
+                .call(
+                    "run.outcomes",
+                    json!({ "run_id": "cont-yield-revisit" }),
+                    &mut handler,
+                )
+                .await;
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "cont-yield-revisit" }),
+                    &mut handler,
+                )
+                .await;
+            (add_after_forget, report, outcomes)
+        },
+    )
+    .0;
+
+    // Readmission after forget_after succeeded as new (not duplicate).
+    assert_eq!(
+        add_after_forget["result"]["kind"],
+        json!("added"),
+        "after forget_after, re-seeding must readmit /item-1: {add_after_forget}"
+    );
+
+    let report = &report["result"];
+    assert_eq!(report["verdict"], json!("verified"), "{report}");
+    assert_eq!(
+        report["yield_report"]["status"],
+        json!("passed"),
+        "previously demonstrated coverage must persist across failed revisit & gone: {report}"
+    );
+    // Only 2 distinct documents (/item-1 and /vanishing) — re-admitting /item-1 did NOT earn a 3rd credit!
+    assert_eq!(
+        report["yield_report"]["qualified"],
+        json!(2),
+        "revisited/readmitted URL must not earn duplicate credit: {report}"
+    );
+    // Freshness is reported distinctly for the Continuous crawl.
+    assert!(
+        report.get("freshness").is_some(),
+        "Continuous crawl report must keep Freshness distinct: {report}"
+    );
+
+    // Separate gone-URL rule in #1862 still marked /vanishing as `gone`.
+    let has_gone = outcomes["result"]["outcomes"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["kind"] == json!("gone")));
+    assert!(
+        has_gone,
+        "revisit.gone_after must still end /vanishing as gone: {outcomes}"
+    );
+
+    // Inspect SQLite directly: useful_documents stores ONLY 64-char hex digests — zero raw URLs or content!
+    let db_path = find_run_sqlite(&home);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let stored: Vec<String> = conn
+        .prepare("SELECT identity FROM useful_documents")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    for id in &stored {
+        assert_eq!(
+            id.len(),
+            32,
+            "identity must be a compact 32-char hex digest"
+        );
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!id.contains("item-1") && !id.contains("alice") && !id.contains("secret"));
+    }
 }

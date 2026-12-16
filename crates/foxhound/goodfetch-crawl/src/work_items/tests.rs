@@ -960,12 +960,14 @@ fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
             "https://sub.example.org/item".to_owned(),
         ],
         domain_state: BTreeMap::new(),
+        useful_identities: Vec::new(),
     };
     let snap_other = crate::partition::DomainHandoffSnapshot {
         domain_key: "other-group".to_owned(),
         pending: Vec::new(),
         seen_fingerprints: vec!["key:other-99".to_owned()],
         domain_state: BTreeMap::new(),
+        useful_identities: Vec::new(),
     };
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_custom).unwrap();
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_other).unwrap();
@@ -1066,6 +1068,7 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
         }],
         seen_fingerprints: Vec::new(),
         domain_state,
+        useful_identities: Vec::new(),
     };
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snapshot).unwrap();
 
@@ -1377,6 +1380,7 @@ fn install_domain_handoff_purges_preexisting_pending_items_in_seen_fingerprints(
             "https://moving.test/new-from-handoff",
         )],
         domain_state: BTreeMap::new(),
+        useful_identities: Vec::new(),
     };
     let keys = goodfetch_engine::admission::Keys::new(|_| "moving.test".to_owned());
     let mut dst_positions = super::Positions::committing(&conn, Some(keys)).unwrap();
@@ -1489,6 +1493,7 @@ fn install_domain_handoff_purges_redirect_retried_pending_items_with_multi_row_v
         ],
         pending: Vec::new(),
         domain_state: BTreeMap::new(),
+        useful_identities: Vec::new(),
     };
     let keys = goodfetch_engine::admission::Keys::new(|_| "moving.test".to_owned());
     let mut dst_positions = super::Positions::committing(&conn, Some(keys)).unwrap();
@@ -1718,4 +1723,47 @@ fn export_domains_preserves_declared_key_after_redirect_retry_multi_row_visited(
     assert_eq!(exported[0].pending[0].key.as_deref(), Some("k1"));
     assert_eq!(exported[0].pending[1].url, "https://moving.test/z-plain");
     assert_eq!(exported[0].pending[1].key, None);
+    assert!(
+        exported[0].useful_identities.is_empty(),
+        "disabled yield tracking must export empty useful_identities"
+    );
+}
+
+/// Domain handoff carries `useful_documents` identity hashes when yield
+/// checking is enabled and merges them without duplicate credit on the receiver
+/// (#4847).
+#[test]
+fn domain_handoff_preserves_useful_identities_without_duplicates() {
+    let (src_conn, _src_inv) = open_handoff_purge_fixture();
+    let (dst_conn, dst_inv) = open_handoff_purge_fixture();
+    let mut dst_positions = super::Positions::of(&dst_conn).unwrap();
+
+    // Source recorded 3 qualifying document hashes; receiver already has 1 overlapping hash.
+    let shared_hash = "a".repeat(64);
+    let src_only_1 = "b".repeat(64);
+    let src_only_2 = "c".repeat(64);
+    let dst_only = "d".repeat(64);
+
+    crate::yield_check::insert_identities(
+        &src_conn,
+        &[shared_hash.clone(), src_only_1.clone(), src_only_2.clone()],
+    )
+    .unwrap();
+    crate::yield_check::insert_identities(&dst_conn, &[shared_hash.clone(), dst_only.clone()])
+        .unwrap();
+
+    let exported = super::export_domains(&src_conn, &["moving.test".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].useful_identities,
+        vec![shared_hash.clone(), src_only_1.clone(), src_only_2.clone()]
+    );
+
+    super::install_domain_handoff(&dst_conn, &mut dst_positions, &dst_inv, &exported[0]).unwrap();
+    let merged = crate::yield_check::read_identities(&dst_conn).unwrap();
+    assert_eq!(
+        merged,
+        vec![shared_hash, src_only_1, src_only_2, dst_only],
+        "receiver useful_documents must contain the deduplicated union after handoff"
+    );
 }

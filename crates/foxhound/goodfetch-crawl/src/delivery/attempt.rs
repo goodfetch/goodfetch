@@ -2542,12 +2542,11 @@ impl On<'_> {
             .response
             .as_ref()
             .and_then(|response| served.light_exception(&response.url));
-        let recorded = tier_provenance(choice, how);
         record_tier(RecordTierArgs {
             trace: run.trace(),
             leased,
             lease,
-            tier: recorded,
+            tier: tier_provenance(choice, how),
             no_wall_test,
             encoding: encoding.clone(),
             certificate_exception,
@@ -2565,14 +2564,10 @@ impl On<'_> {
             .lock()
             .await
             .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-        let url = navigated
-            .response
-            .as_ref()
-            .map(|response| response.url.clone());
+        let url = navigated.response.as_ref().map(|r| r.url.clone());
         let params = served.handle_params(run, leased, self.session, navigated.response);
         let answer = self.page_ready(&params).await;
-        let escalated = served.escalated();
-        let ended_at = served.ended_at();
+        let (escalated, ended_at) = (served.escalated(), served.ended_at());
         let sample_facts = served.sample_facts().await;
         let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
         served.close().await;

@@ -361,49 +361,26 @@ pub(crate) fn validate(
     labels: &BTreeMap<String, LabelDeclaration>,
     datasets: &Datasets,
 ) -> Result<(), CallError> {
-    let raw_output = resolved.get::<&str>(&CRAWL_YIELD_OUTPUT);
-    let output = YieldOutput::parse(raw_output).map_err(|message| {
-        CallError::new(
-            &SETTING_INVALID,
-            message.clone(),
-            &SettingInvalidDetails {
-                key: CRAWL_YIELD_OUTPUT.name.to_owned(),
-                layer: Some(SettingsLayer::Run),
-                reason: message,
-                limit: None,
-                fix: Some("Use `records`, `documents`, or `dataset:<name>`.".to_owned()),
-            },
+    let output = YieldOutput::parse(resolved.get::<&str>(&CRAWL_YIELD_OUTPUT)).map_err(|msg| {
+        setting_invalid(
+            CRAWL_YIELD_OUTPUT.name,
+            msg,
+            "Use `records`, `documents`, or `dataset:<name>`.",
         )
     })?;
-    let raw_eligibility = resolved.get::<&str>(&CRAWL_YIELD_ELIGIBILITY);
-    let eligibility = YieldEligibility::parse(raw_eligibility).map_err(|message| {
-        CallError::new(
-            &SETTING_INVALID,
-            message.clone(),
-            &SettingInvalidDetails {
-                key: CRAWL_YIELD_ELIGIBILITY.name.to_owned(),
-                layer: Some(SettingsLayer::Run),
-                reason: message,
-                limit: None,
-                fix: Some(
-                    "Use `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`."
-                        .to_owned(),
-                ),
-            },
-        )
-    })?;
-    let raw_norm = resolved.get::<&str>(&CRAWL_YIELD_NORMALIZE_URL);
-    UrlNormalization::parse(raw_norm).map_err(|message| {
-        CallError::new(
-            &SETTING_INVALID,
-            message.clone(),
-            &SettingInvalidDetails {
-                key: CRAWL_YIELD_NORMALIZE_URL.name.to_owned(),
-                layer: Some(SettingsLayer::Run),
-                reason: message,
-                limit: None,
-                fix: Some("Use `canonical`, `strip_query`, or `exact`.".to_owned()),
-            },
+    let eligibility = YieldEligibility::parse(resolved.get::<&str>(&CRAWL_YIELD_ELIGIBILITY))
+        .map_err(|msg| {
+            setting_invalid(
+                CRAWL_YIELD_ELIGIBILITY.name,
+                msg,
+                "Use `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`.",
+            )
+        })?;
+    UrlNormalization::parse(resolved.get::<&str>(&CRAWL_YIELD_NORMALIZE_URL)).map_err(|msg| {
+        setting_invalid(
+            CRAWL_YIELD_NORMALIZE_URL.name,
+            msg,
+            "Use `canonical`, `strip_query`, or `exact`.",
         )
     })?;
 
@@ -414,108 +391,119 @@ pub(crate) fn validate(
         return Ok(());
     }
 
+    validate_declared_yield(resolved, &output, &eligibility, labels, datasets)
+}
+
+fn setting_invalid(key: &str, message: String, fix: &str) -> CallError {
+    CallError::new(
+        &SETTING_INVALID,
+        message.clone(),
+        &SettingInvalidDetails {
+            key: key.to_owned(),
+            layer: Some(SettingsLayer::Run),
+            reason: message,
+            limit: None,
+            fix: Some(fix.to_owned()),
+        },
+    )
+}
+
+fn setting_not_applicable(key: &str, message: String, fix: String) -> CallError {
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        message,
+        &SettingNotApplicableDetails {
+            key: key.to_owned(),
+            layer: SettingsLayer::Run,
+            fix,
+        },
+    )
+}
+
+fn validate_declared_yield(
+    resolved: &Resolved,
+    output: &YieldOutput,
+    eligibility: &YieldEligibility,
+    labels: &BTreeMap<String, LabelDeclaration>,
+    datasets: &Datasets,
+) -> Result<(), CallError> {
     let keeps_records = resolved.get::<bool>(&DATASET_RECORDS);
-    match &output {
-        YieldOutput::Records => {
-            if !keeps_records {
-                return Err(CallError::new(
-                    &SETTING_NOT_APPLICABLE,
-                    format!(
-                        "`{}` requires committed Records (`{}` = `records`), which is unavailable while `{}` is false.",
-                        CRAWL_YIELD_MIN_DOCUMENTS.name,
-                        CRAWL_YIELD_OUTPUT.name,
-                        DATASET_RECORDS.name
-                    ),
-                    &SettingNotApplicableDetails {
-                        key: CRAWL_YIELD_OUTPUT.name.to_owned(),
-                        layer: SettingsLayer::Run,
-                        fix: format!(
-                            "Enable `{}` or set `{}: documents`.",
-                            DATASET_RECORDS.name, CRAWL_YIELD_OUTPUT.name
-                        ),
-                    },
-                ));
-            }
+    let enable_records_fix = format!(
+        "Enable `{}` or set `{}: documents`.",
+        DATASET_RECORDS.name, CRAWL_YIELD_OUTPUT.name
+    );
+    match output {
+        YieldOutput::Records if !keeps_records => {
+            return Err(setting_not_applicable(
+                CRAWL_YIELD_OUTPUT.name,
+                format!(
+                    "`{}` requires committed Records (`{}` = `records`), which is unavailable while `{}` is false.",
+                    CRAWL_YIELD_MIN_DOCUMENTS.name, CRAWL_YIELD_OUTPUT.name, DATASET_RECORDS.name
+                ),
+                enable_records_fix,
+            ));
         }
         YieldOutput::Dataset(name) => {
             if !keeps_records {
-                return Err(CallError::new(
-                    &SETTING_NOT_APPLICABLE,
+                return Err(setting_not_applicable(
+                    CRAWL_YIELD_OUTPUT.name,
                     format!(
                         "`{}` requires Dataset `{name}`, which is unavailable while `{}` is false.",
                         CRAWL_YIELD_MIN_DOCUMENTS.name, DATASET_RECORDS.name
                     ),
-                    &SettingNotApplicableDetails {
-                        key: CRAWL_YIELD_OUTPUT.name.to_owned(),
-                        layer: SettingsLayer::Run,
-                        fix: format!(
-                            "Enable `{}` or set `{}: documents`.",
-                            DATASET_RECORDS.name, CRAWL_YIELD_OUTPUT.name
-                        ),
-                    },
+                    enable_records_fix,
                 ));
             }
             if name != "default" && !datasets.declarations().iter().any(|d| d.name == *name) {
-                return Err(CallError::new(
-                    &SETTING_NOT_APPLICABLE,
+                return Err(setting_not_applicable(
+                    CRAWL_YIELD_OUTPUT.name,
                     format!(
                         "`{}` names Dataset `{name}`, which the crawl does not declare.",
                         CRAWL_YIELD_OUTPUT.name
                     ),
-                    &SettingNotApplicableDetails {
-                        key: CRAWL_YIELD_OUTPUT.name.to_owned(),
-                        layer: SettingsLayer::Run,
-                        fix: format!(
-                            "Declare Dataset `{name}` or change `{}`.",
-                            CRAWL_YIELD_OUTPUT.name
-                        ),
-                    },
+                    format!(
+                        "Declare Dataset `{name}` or change `{}`.",
+                        CRAWL_YIELD_OUTPUT.name
+                    ),
                 ));
             }
         }
-        YieldOutput::Documents => {
+        YieldOutput::Documents
             if matches!(
                 eligibility,
                 YieldEligibility::NonEmpty | YieldEligibility::Fields(_)
-            ) {
-                return Err(CallError::new(
-                    &SETTING_NOT_APPLICABLE,
-                    format!(
-                        "`{}` requires Record field inspection, which is unavailable when `{}` is `documents`.",
-                        CRAWL_YIELD_ELIGIBILITY.name, CRAWL_YIELD_OUTPUT.name
-                    ),
-                    &SettingNotApplicableDetails {
-                        key: CRAWL_YIELD_ELIGIBILITY.name.to_owned(),
-                        layer: SettingsLayer::Run,
-                        fix: format!(
-                            "Set `{}: records` or `{}: committed`.",
-                            CRAWL_YIELD_OUTPUT.name, CRAWL_YIELD_ELIGIBILITY.name
-                        ),
-                    },
-                ));
-            }
+            ) =>
+        {
+            return Err(setting_not_applicable(
+                CRAWL_YIELD_ELIGIBILITY.name,
+                format!(
+                    "`{}` requires Record field inspection, which is unavailable when `{}` is `documents`.",
+                    CRAWL_YIELD_ELIGIBILITY.name, CRAWL_YIELD_OUTPUT.name
+                ),
+                format!(
+                    "Set `{}: records` or `{}: committed`.",
+                    CRAWL_YIELD_OUTPUT.name, CRAWL_YIELD_ELIGIBILITY.name
+                ),
+            ));
         }
+        _ => {}
     }
 
-    if let YieldEligibility::Labels(required) = &eligibility
+    if let YieldEligibility::Labels(required) = eligibility
         && !labels.is_empty()
     {
         for label in required {
             if !labels.contains_key(label) {
-                return Err(CallError::new(
-                    &SETTING_NOT_APPLICABLE,
+                return Err(setting_not_applicable(
+                    CRAWL_YIELD_ELIGIBILITY.name,
                     format!(
                         "`{}` names Label `{label}`, which the crawl does not declare.",
                         CRAWL_YIELD_ELIGIBILITY.name
                     ),
-                    &SettingNotApplicableDetails {
-                        key: CRAWL_YIELD_ELIGIBILITY.name.to_owned(),
-                        layer: SettingsLayer::Run,
-                        fix: format!(
-                            "Declare Label `{label}` or update `{}`.",
-                            CRAWL_YIELD_ELIGIBILITY.name
-                        ),
-                    },
+                    format!(
+                        "Declare Label `{label}` or update `{}`.",
+                        CRAWL_YIELD_ELIGIBILITY.name
+                    ),
                 ));
             }
         }
@@ -541,6 +529,25 @@ pub(crate) fn record_useful_document(
             "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, ?2)",
         )?
         .execute((&identity, recorded_at))?;
+    Ok(())
+}
+
+/// Installs transferred minimal hashed identities during Partition domain
+/// handoff inside the existing handoff transaction (0 extra syncs/batches).
+/// Does nothing when `identities` is empty.
+pub(crate) fn insert_identities(
+    connection: &Connection,
+    identities: &[String],
+) -> rusqlite::Result<()> {
+    if identities.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = connection.prepare_cached(
+        "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, 0)",
+    )?;
+    for identity in identities {
+        stmt.execute([identity.as_str()])?;
+    }
     Ok(())
 }
 

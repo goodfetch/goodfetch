@@ -323,6 +323,7 @@ fn empty_handoff_request(
             seen_fingerprints: Vec::new(),
             pending: Vec::new(),
             domain_state: BTreeMap::new(),
+            useful_identities: Vec::new(),
         },
         refetch_stops: Vec::new(),
         adopted: false,
@@ -3355,6 +3356,7 @@ async fn replaying_a_removal_map_does_not_hold_an_activated_domain_again() {
                     seen_fingerprints: Vec::new(),
                     pending: Vec::new(),
                     domain_state: BTreeMap::new(),
+                    useful_identities: Vec::new(),
                 },
             )
             .await;
@@ -9002,6 +9004,7 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
                                 make_item("https://moving.test/page-2"),
                             ],
                             domain_state,
+                            useful_identities: Vec::new(),
                         },
                         refetch_stops: vec![crate::handoff::TransferredRefetchStop {
                             domain: "moving.test".to_owned(),
@@ -9162,6 +9165,7 @@ async fn adopt_activate_and_assert_fetched_moving(
                 .map(|url| moving_handoff_item(url))
                 .collect(),
             domain_state: BTreeMap::new(),
+            useful_identities: Vec::new(),
         },
     )
     .await;
@@ -9655,6 +9659,7 @@ async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
                         seen_fingerprints: Vec::new(),
                         pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
                         domain_state: BTreeMap::new(),
+                        useful_identities: Vec::new(),
                     },
                 )
                 .await;
@@ -9759,6 +9764,7 @@ async fn reconcile_withdrawn_target_unacked_preserves_prior_unactivated_source_p
                         seen_fingerprints: Vec::new(),
                         pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
                         domain_state: BTreeMap::new(),
+                        useful_identities: Vec::new(),
                     },
                 )
                 .await;

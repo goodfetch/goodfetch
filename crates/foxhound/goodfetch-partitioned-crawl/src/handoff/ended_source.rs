@@ -466,6 +466,7 @@ fn export_domains_in_txn(
             return Err(EndedSourceError::NotEnded { lifecycle });
         }
         let run_epoch = run_row::epoch(conn)?;
+        let useful_identities = goodfetch_crawl::partition::read_useful_identities(conn)?;
 
         let mut snapshots = Vec::with_capacity(domains.len());
         for domain_key in domains {
@@ -511,6 +512,7 @@ fn export_domains_in_txn(
                 pending: Vec::new(),
                 seen_fingerprints: seen.into_iter().collect(),
                 domain_state,
+                useful_identities: useful_identities.clone(),
             });
         }
         Ok(EndedSourceExport {
@@ -1165,6 +1167,14 @@ pub(crate) fn install_ended_domain_snapshot(
                 let encoded = serde_json::to_string(val)
                     .expect("invariant: domain state value encodes as JSON");
                 stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            }
+        }
+        if !snapshot.useful_identities.is_empty() && has_sqlite_table(conn, "useful_documents")? {
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, 0)",
+            )?;
+            for identity in &snapshot.useful_identities {
+                stmt.execute([identity.as_str()])?;
             }
         }
         Ok(())

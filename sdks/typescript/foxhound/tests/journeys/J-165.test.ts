@@ -53,7 +53,8 @@ function liveSettingsFor(provingGround: ProvingGroundDescription): CrawlSettings
 }
 
 function replaySettings(): CrawlSettings {
-  // Omit `network.resolve` on replay per ADR 0105 (`replays_url`).
+  // Clear `network.resolve` written by `journey({ browser: true })`'s user
+  // configuration on replay per ADR 0105 (`replays_url`), matching J-046.
   return {
     consent: { handling: "off" },
     politeness: {
@@ -65,6 +66,7 @@ function replaySettings(): CrawlSettings {
       retry: { max: 0 },
     },
     warc: { enabled: false },
+    network: { resolve: {} },
   };
 }
 
@@ -127,105 +129,108 @@ async function handlePage(context: CrawlContext, items: Dataset<ArchivedRecord>)
 test(
   "J-165@sdk-typescript",
   {
-    tags: ["hermetic", "J-165", "sdk-typescript"],
+    tags: ["browser", "J-165", "sdk-typescript"],
   },
-  journey(async (run) => {
-    const provingGround = run.provingGround;
-    if (provingGround === undefined) {
-      throw new Error("J-165 requires a Proving ground");
-    }
+  journey(
+    async (run) => {
+      const provingGround = run.provingGround;
+      if (provingGround === undefined) {
+        throw new Error("J-165 requires a Proving ground");
+      }
 
-    const crawl = new Crawl();
-    const staticLabel = crawl.label("static", { settings: { fetch: { tier: "http" } } });
-    const browserLabel = crawl.label("browser", { settings: { fetch: { tier: "browser" } } });
-    const items = crawl.dataset<ArchivedRecord>("items");
+      const crawl = new Crawl();
+      const staticLabel = crawl.label("static", { settings: { fetch: { tier: "http" } } });
+      const browserLabel = crawl.label("browser", { settings: { fetch: { tier: "browser" } } });
+      const items = crawl.dataset<ArchivedRecord>("items");
 
-    for (const label of [staticLabel, browserLabel]) {
-      crawl.handle(label, (context) => handlePage(context, items));
-    }
+      for (const label of [staticLabel, browserLabel]) {
+        crawl.handle(label, (context) => handlePage(context, items));
+      }
 
-    const staticUrl = provingGroundUrl(provingGround, "catalog.test", "/catalog/1");
-    const browserUrl = provingGroundUrl(provingGround, "tiers.test", "/pictured/1");
-    const seeds = [seed(staticUrl, staticLabel), seed(browserUrl, browserLabel)] as const;
+      const staticUrl = provingGroundUrl(provingGround, "catalog.test", "/catalog/1");
+      const browserUrl = provingGroundUrl(provingGround, "tiers.test", "/pictured/1");
+      const seeds = [seed(staticUrl, staticLabel), seed(browserUrl, browserLabel)] as const;
 
-    let foxhound: Foxhound | undefined;
-    let liveRun: CrawlRun | undefined;
-    let replayRun: CrawlRun | undefined;
-    let liveLifecycle = "";
-    let replayLifecycle = "";
-    let liveRecords: ArchivedRecord[] = [];
-    let replayRecords: ArchivedRecord[] = [];
-    let warcPath = "";
-    let beforeReplay = 0;
-    let afterReplay = 0;
+      let foxhound: Foxhound | undefined;
+      let liveRun: CrawlRun | undefined;
+      let replayRun: CrawlRun | undefined;
+      let liveLifecycle = "";
+      let replayLifecycle = "";
+      let liveRecords: ArchivedRecord[] = [];
+      let replayRecords: ArchivedRecord[] = [];
+      let warcPath = "";
+      let beforeReplay = 0;
+      let afterReplay = 0;
 
-    try {
-      await run.step(
-        "Run a crawl against Proving ground pages with `warc.enabled` set to true and collect its committed Records and written WARC file",
-        async () => {
-          const home = run.env.GOODFETCH_HOME;
-          if (home === undefined) throw new Error("GOODFETCH_HOME must be set");
-          foxhound = await Foxhound.connect({ env: run.env });
-          liveRun = await foxhound.startCrawl(crawl, {
-            runId: LIVE_RUN_ID,
-            seeds,
-            settings: liveSettingsFor(provingGround),
-          });
-          const report = await liveRun.finish();
-          liveLifecycle = report.lifecycle;
-          const committed: ArchivedRecord[] = [];
-          for await (const record of liveRun.records(items)) {
-            committed.push(record.value);
-          }
-          liveRecords = committed;
-          warcPath = findSingleWarc(home, LIVE_RUN_ID);
-          beforeReplay = (await provingGroundObservations(provingGround)).requests.length;
-        },
-      );
+      try {
+        await run.step(
+          "Run a crawl against Proving ground pages with `warc.enabled` set to true and collect its committed Records and written WARC file",
+          async () => {
+            const home = run.env.GOODFETCH_HOME;
+            if (home === undefined) throw new Error("GOODFETCH_HOME must be set");
+            foxhound = await Foxhound.connect({ env: run.env });
+            liveRun = await foxhound.startCrawl(crawl, {
+              runId: LIVE_RUN_ID,
+              seeds,
+              settings: liveSettingsFor(provingGround),
+            });
+            const report = await liveRun.finish();
+            liveLifecycle = report.lifecycle;
+            const committed: ArchivedRecord[] = [];
+            for await (const record of liveRun.records(items)) {
+              committed.push(record.value);
+            }
+            liveRecords = committed;
+            warcPath = findSingleWarc(home, LIVE_RUN_ID);
+            beforeReplay = (await provingGroundObservations(provingGround)).requests.length;
+          },
+        );
 
-      await run.step(
-        "Run the same crawl again with that WARC file as its Response recording in `replay` mode and collect its committed Records and the Proving ground's observed requests",
-        async () => {
-          if (foxhound === undefined) throw new Error("foxhound not connected");
-          replayRun = await foxhound.startCrawl(crawl, {
-            runId: REPLAY_RUN_ID,
-            seeds,
-            settings: replaySettings(),
-            recording: { mode: "replay", path: warcPath },
-          });
-          const report = await replayRun.finish();
-          replayLifecycle = report.lifecycle;
-          const committed: ArchivedRecord[] = [];
-          for await (const record of replayRun.records(items)) {
-            committed.push(record.value);
-          }
-          replayRecords = committed;
-          afterReplay = (await provingGroundObservations(provingGround)).requests.length;
-        },
-      );
+        await run.step(
+          "Run the same crawl again with that WARC file as its Response recording in `replay` mode and collect its committed Records and the Proving ground's observed requests",
+          async () => {
+            if (foxhound === undefined) throw new Error("foxhound not connected");
+            replayRun = await foxhound.startCrawl(crawl, {
+              runId: REPLAY_RUN_ID,
+              seeds,
+              settings: replaySettings(),
+              recording: { mode: "replay", path: warcPath },
+            });
+            const report = await replayRun.finish();
+            replayLifecycle = report.lifecycle;
+            const committed: ArchivedRecord[] = [];
+            for await (const record of replayRun.records(items)) {
+              committed.push(record.value);
+            }
+            replayRecords = committed;
+            afterReplay = (await provingGroundObservations(provingGround)).requests.length;
+          },
+        );
 
-      await run.check(
-        "Both the live crawl and the replayed crawl finish and commit the exact same Records",
-        () => {
-          expect(liveLifecycle).toBe("finished");
-          expect(replayLifecycle).toBe("finished");
-          expect(liveRecords.some((r) => r.source === staticUrl)).toBe(true);
-          expect(liveRecords.some((r) => r.source === browserUrl)).toBe(true);
-          expect(canonical(replayRecords)).toEqual(canonical(liveRecords));
-        },
-      );
+        await run.check(
+          "Both the live crawl and the replayed crawl finish and commit the exact same Records",
+          () => {
+            expect(liveLifecycle).toBe("finished");
+            expect(replayLifecycle).toBe("finished");
+            expect(liveRecords.some((r) => r.source === staticUrl)).toBe(true);
+            expect(liveRecords.some((r) => r.source === browserUrl)).toBe(true);
+            expect(canonical(replayRecords)).toEqual(canonical(liveRecords));
+          },
+        );
 
-      await run.check(
-        "The Proving ground received requests during the live crawl and zero requests during replay",
-        () => {
-          expect(beforeReplay).toBeGreaterThan(0);
-          expect(afterReplay).toBe(beforeReplay);
-        },
-      );
-    } finally {
-      await replayRun?.close();
-      await liveRun?.close();
-      await foxhound?.close();
-    }
-  }),
+        await run.check(
+          "The Proving ground received requests during the live crawl and zero requests during replay",
+          () => {
+            expect(beforeReplay).toBeGreaterThan(0);
+            expect(afterReplay).toBe(beforeReplay);
+          },
+        );
+      } finally {
+        await replayRun?.close();
+        await liveRun?.close();
+        await foxhound?.close();
+      }
+    },
+    { browser: true },
+  ),
 );

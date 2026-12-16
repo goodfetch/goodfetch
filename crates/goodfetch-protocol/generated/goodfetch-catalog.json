@@ -17435,7 +17435,7 @@
         },
         "url": {
           "arrived_in": "0.1",
-          "description": "Resolved URL (or raw URL if unparseable).",
+          "description": "Resolved URL (or raw URL if unparsable).",
           "type": "string"
         }
       },

@@ -3020,7 +3020,7 @@ export interface MapCandidate {
    */
   sources: CandidateSourceOccurrence[];
   /**
-   * Resolved URL (or raw URL if unparseable).
+   * Resolved URL (or raw URL if unparsable).
    */
   url: string;
 }

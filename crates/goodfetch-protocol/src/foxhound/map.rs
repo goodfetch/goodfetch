@@ -199,7 +199,7 @@ pub struct CandidateSourceOccurrence {
 /// One discovered candidate classified without visiting it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MapCandidate {
-    /// Resolved URL (or raw URL if unparseable).
+    /// Resolved URL (or raw URL if unparsable).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub url: String,
     /// Canonical Frontier URL key when parsed.

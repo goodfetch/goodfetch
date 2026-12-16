@@ -6063,7 +6063,7 @@ class MapCandidate(BaseModel):
     sources: list[CandidateSourceOccurrence]
     """Every discovery source occurrence of this candidate, preserving duplicate origins."""
     url: str
-    """Resolved URL (or raw URL if unparseable)."""
+    """Resolved URL (or raw URL if unparsable)."""
 
 
 class MapOmission(BaseModel):

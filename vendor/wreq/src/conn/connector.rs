@@ -16,7 +16,7 @@ use tower::{
 use super::net::UnixConnector;
 use super::{
     AsyncConnWithInfo, BoxedConnectorLayer, BoxedTransportConnector, Conn, Connection,
-    HttpConnector, TlsConn, TlsInfoFactory, Unnameable,
+    HttpConnector, ReadObserver, TlsConn, TlsInfoFactory, Unnameable,
     descriptor::ConnectionDescriptor,
     http::HttpConnect,
     net::TcpConnector,
@@ -47,6 +47,7 @@ use crate::{
 struct Config {
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: Verbose,
+    read_observer: Option<ReadObserver>,
     nodelay: bool,
     tls_info: bool,
 }
@@ -100,6 +101,7 @@ impl ConnectorBuilder {
             config: Config {
                 proxies: Arc::new(proxies),
                 verbose: Verbose::OFF,
+                read_observer: None,
                 nodelay: true,
                 tls_info: false,
             },
@@ -150,6 +152,13 @@ impl ConnectorBuilder {
     #[inline]
     pub fn verbose(mut self, enabled: bool) -> ConnectorBuilder {
         self.config.verbose.0 = enabled;
+        self
+    }
+
+    /// Set post-TLS decrypted read byte observer.
+    #[inline]
+    pub(crate) fn read_observer(mut self, observer: Option<ReadObserver>) -> ConnectorBuilder {
+        self.config.read_observer = observer;
         self
     }
 
@@ -277,11 +286,13 @@ impl TransportConnector {
                 stream: self.config.verbose.wrap(stream),
                 tls_info: false,
                 proxy: None,
+                read_bytes: None,
             },
             MaybeHttpsStream::Https(stream) => Conn {
                 stream: self.config.verbose.wrap(TlsConn { stream }),
                 tls_info: self.config.tls_info,
                 proxy: None,
+                read_bytes: None,
             },
         };
 
@@ -304,6 +315,7 @@ impl TransportConnector {
             stream: conn,
             tls_info: self.config.tls_info,
             proxy: proxy.into(),
+            read_bytes: None,
         })
     }
 
@@ -516,6 +528,16 @@ impl Service<ConnectionDescriptor> for TransportConnector {
 
     #[inline]
     fn call(&mut self, descriptor: ConnectionDescriptor) -> Self::Future {
-        Box::pin(self.clone().connect_auto(descriptor))
+        let read_bytes = self
+            .config
+            .read_observer
+            .as_ref()
+            .map(|observer| observer(descriptor.uri()));
+        let fut = self.clone().connect_auto(descriptor);
+        Box::pin(async move {
+            let mut conn = fut.await?;
+            conn.read_bytes = read_bytes;
+            Ok(conn)
+        })
     }
 }

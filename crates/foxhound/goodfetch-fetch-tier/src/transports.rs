@@ -83,6 +83,7 @@ use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -470,7 +471,12 @@ impl Reqwest {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never());
         let builder = match pool {
-            Some(pool) => builder.connector_layer(MarkConnects(pool)),
+            Some(pool) => {
+                let observer_pool = pool.clone();
+                builder
+                    .connector_layer(MarkConnects(pool))
+                    .read_observer(move |uri| observer_pool.read_counter_for_uri(uri))
+            }
             None => builder.pool_max_idle_per_host(0),
         };
         let builder = if alpn.contains(&&b"h2"[..]) {
@@ -662,7 +668,7 @@ impl Reqwest {
             self.http1_alpn_origins.insert(&hop.url);
             response = Self::send_once(client, hop, None).await;
         }
-        let reused_idle = checkout.is_some_and(PoolCheckout::finish_head);
+        let head = checkout.map(PoolCheckout::finish_head).unwrap_or_default();
         let response = response.map_err(|error| {
             let failure = match failure_of(&error, &hop.url) {
                 // Every connection a proxied transport opens goes to its
@@ -675,7 +681,7 @@ impl Reqwest {
                     TransportFailure::ProxyUnreachable
                 }
                 TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if reused_idle =>
+                    if head.reused_idle && head.zero_response_bytes =>
                 {
                     TransportFailure::ClosedAtReuse
                 }
@@ -693,7 +699,7 @@ impl Reqwest {
         let headers = headers_from_map(response.headers());
         // Only an HTTP/1.1 response on a positively proven idle reused
         // connection qualifies for 408 resend (ADR 0118).
-        let reused = reused_idle && version == http::Version::HTTP_11;
+        let reused = head.reused_idle && version == http::Version::HTTP_11;
         let idle_on_finish = origin.and_then(|origin| {
             is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
                 .then(|| (group.pool.clone(), origin))
@@ -875,6 +881,19 @@ struct OriginSlot {
     in_flight: usize,
     idle_http1: usize,
     raced_epoch: u64,
+    observed: bool,
+    read_bytes: Arc<AtomicU64>,
+}
+
+/// Positive-evidence outcome of one pooled hop's response head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HeadOutcome {
+    /// Whether the hop positively proved it reused an idle HTTP/1.1
+    /// connection (zero connects and zero concurrent races).
+    pub(super) reused_idle: bool,
+    /// Whether zero post-TLS decrypted response bytes arrived for this origin
+    /// between checkout and head completion.
+    pub(super) zero_response_bytes: bool,
 }
 
 /// RAII checkout guard for one pooled hop on an origin: decrements `in_flight`
@@ -884,8 +903,22 @@ pub(super) struct PoolCheckout {
     origin: Arc<str>,
     connects_before: u64,
     raced_before: u64,
+    read_bytes_before: u64,
     eligible: bool,
     active: bool,
+}
+
+/// Canonical ASCII origin (`scheme://host[:port]`) of a connector destination
+/// URI, matching `Url::origin().ascii_serialization()`.
+fn origin_of_uri(uri: &http::Uri) -> Option<Arc<str>> {
+    let scheme = uri.scheme_str()?;
+    let host = uri.host()?;
+    let formatted = match uri.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let url = Url::parse(&formatted).ok()?;
+    Some(Arc::<str>::from(url.origin().ascii_serialization()))
 }
 
 impl OriginPoolState {
@@ -930,6 +963,19 @@ impl OriginPoolState {
             .expect("invariant: origin was just ensured in map")
     }
 
+    /// Returns the post-TLS decrypted byte counter for `uri`'s origin and
+    /// marks that origin as observed so `ClosedAtReuse` has positive proof
+    /// that zero response bytes arrived before close (ADR 0118).
+    pub(super) fn read_counter_for_uri(&self, uri: &http::Uri) -> Arc<AtomicU64> {
+        let Some(origin) = origin_of_uri(uri) else {
+            return Arc::new(AtomicU64::new(0));
+        };
+        let mut inner = self.lock();
+        let slot = Self::slot_mut(&mut inner, &origin);
+        slot.observed = true;
+        Arc::clone(&slot.read_bytes)
+    }
+
     /// Begins tracking one pooled hop to `origin`.
     pub(super) fn checkout(&self, origin: Arc<str>) -> PoolCheckout {
         let mut inner = self.lock();
@@ -941,6 +987,7 @@ impl OriginPoolState {
             slot.raced_epoch = slot.raced_epoch.wrapping_add(1);
         }
         let raced_before = slot.raced_epoch;
+        let read_bytes_before = slot.read_bytes.load(Ordering::Acquire);
         slot.in_flight += 1;
         let eligible = was_alone && had_idle;
         if eligible {
@@ -951,6 +998,7 @@ impl OriginPoolState {
             origin,
             connects_before,
             raced_before,
+            read_bytes_before,
             eligible,
             active: true,
         }
@@ -966,20 +1014,26 @@ impl OriginPoolState {
 }
 
 impl PoolCheckout {
-    /// Finishes head checkout and returns `true` only on positive proof that
-    /// this hop reused a previously completed idle HTTP/1.1 connection with
-    /// zero connects and zero concurrent races.
-    pub(super) fn finish_head(mut self) -> bool {
+    /// Finishes head checkout and returns positive proof of whether this hop
+    /// reused a previously completed idle HTTP/1.1 connection with zero
+    /// connects, zero concurrent races, and zero post-TLS response bytes.
+    pub(super) fn finish_head(mut self) -> HeadOutcome {
         self.active = false;
         let mut inner = self.pool.lock();
         let connects_after = inner.connects;
         let Some(slot) = inner.origins.get_mut(self.origin.as_ref()) else {
-            return false;
+            return HeadOutcome::default();
         };
         slot.in_flight = slot.in_flight.saturating_sub(1);
-        self.eligible
+        let reused_idle = self.eligible
             && connects_after == self.connects_before
-            && slot.raced_epoch == self.raced_before
+            && slot.raced_epoch == self.raced_before;
+        let zero_response_bytes =
+            slot.observed && slot.read_bytes.load(Ordering::Acquire) == self.read_bytes_before;
+        HeadOutcome {
+            reused_idle,
+            zero_response_bytes,
+        }
     }
 }
 

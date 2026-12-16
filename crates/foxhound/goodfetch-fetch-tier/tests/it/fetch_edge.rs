@@ -454,13 +454,21 @@ mod positive_evidence_loopback {
         GoAwayError,
         /// Remote error `GOAWAY(REFUSED_STREAM)` with `last_stream_id = 0` -> zero resend.
         GoAwayRefusedStream,
+        /// Remote error `GOAWAY(HTTP_1_1_REQUIRED)` with `last_stream_id = stream_id` -> zero resend on POST.
+        GoAwayHttp11Required,
+        /// Per-stream remote `RST_STREAM(REFUSED_STREAM)` on conn 0, then 200 OK on conn 1 -> resends once.
+        RstStreamRefused,
+        /// Per-stream remote `RST_STREAM(HTTP_1_1_REQUIRED)` on conn 0 (H2), then 200 OK over HTTP/1.1 on conn 1 -> resends once.
+        RstStreamHttp11Required,
+        /// Abrupt mid-exchange close without `GOAWAY` or `RST_STREAM` -> zero resend.
+        AbruptClose,
         /// Stream 1 answers 200 OK; stream 3 on the reused H2 connection answers 408 -> zero resend.
         ReusedH2Status408,
         /// First connection answers 421; second (dedicated) connection answers 200 -> resends once.
         Status421Then200,
     }
 
-    fn self_signed_tls() -> (TlsAcceptor, Vec<u8>) {
+    fn self_signed_tls_alpn(alpn: Vec<Vec<u8>>) -> (TlsAcceptor, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec![H2_HOST.to_owned()]).unwrap();
         let pem = cert.cert.pem().into_bytes();
         let key =
@@ -476,8 +484,12 @@ mod positive_evidence_loopback {
             .with_no_client_auth()
             .with_single_cert(vec![cert.cert.der().clone()], key)
             .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
+        config.alpn_protocols = alpn;
         (TlsAcceptor::from(Arc::new(config)), pem)
+    }
+
+    fn self_signed_tls() -> (TlsAcceptor, Vec<u8>) {
+        self_signed_tls_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
     }
 
     fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
@@ -571,6 +583,34 @@ mod positive_evidence_loopback {
                     let _ = tls.flush().await;
                     return;
                 }
+                (H2Behavior::GoAwayHttp11Required, _, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(stream_id, 0x0d)))
+                        .await;
+                    let _ = tls.flush().await;
+                    return;
+                }
+                (H2Behavior::RstStreamRefused, 0, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(3, 0, stream_id, &7_u32.to_be_bytes()))
+                        .await;
+                    let _ = tls.flush().await;
+                    let mut drain = [0u8; 64];
+                    let _ = tls.read(&mut drain).await;
+                    return;
+                }
+                (H2Behavior::RstStreamHttp11Required, 0, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(3, 0, stream_id, &0x0d_u32.to_be_bytes()))
+                        .await;
+                    let _ = tls.flush().await;
+                    let mut drain = [0u8; 64];
+                    let _ = tls.read(&mut drain).await;
+                    return;
+                }
+                (H2Behavior::AbruptClose, _, _) => {
+                    return;
+                }
                 (H2Behavior::ReusedH2Status408, _, 1) => {
                     // Literal `:status: 408` without indexing.
                     let _ = tls
@@ -619,8 +659,21 @@ mod positive_evidence_loopback {
                 let acceptor = acceptor.clone();
                 let reqs = Arc::clone(&reqs);
                 tokio::spawn(async move {
-                    if let Ok(tls) = acceptor.accept(stream).await {
-                        serve_h2_conn(tls, behavior, idx, reqs).await;
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        if tls.get_ref().1.alpn_protocol() == Some(b"http/1.1") {
+                            let mut buf = [0u8; 1024];
+                            if tls.read(&mut buf).await.unwrap_or(0) > 0 {
+                                reqs.fetch_add(1, Ordering::SeqCst);
+                                let _ = tls
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                    )
+                                    .await;
+                                let _ = tls.shutdown().await;
+                            }
+                        } else {
+                            serve_h2_conn(tls, behavior, idx, reqs).await;
+                        }
                     }
                 });
             }
@@ -679,6 +732,25 @@ mod positive_evidence_loopback {
     #[case::goaway_below_never_resends(H2Behavior::GoAwayBelow, false, 1, None)]
     #[case::goaway_error_never_resends(H2Behavior::GoAwayError, false, 1, None)]
     #[case::goaway_refused_error_never_resends(H2Behavior::GoAwayRefusedStream, false, 1, None)]
+    #[case::goaway_http11_required_never_resends_post(
+        H2Behavior::GoAwayHttp11Required,
+        false,
+        1,
+        None
+    )]
+    #[case::rst_stream_refused_resends_post(
+        H2Behavior::RstStreamRefused,
+        true,
+        2,
+        Some("refused_stream")
+    )]
+    #[case::rst_stream_http11_required_resends_post(
+        H2Behavior::RstStreamHttp11Required,
+        true,
+        2,
+        Some("http_1_1_required")
+    )]
+    #[case::abrupt_h2_close_never_resends_post(H2Behavior::AbruptClose, false, 1, None)]
     #[case::status_421_resends_on_dedicated_conn(
         H2Behavior::Status421Then200,
         true,
@@ -812,5 +884,264 @@ mod positive_evidence_loopback {
 
         assert_eq!(status, 408);
         assert_eq!(seen_reqs, 1, "fresh HTTP/1.1 408 must never be resent");
+    }
+
+    async fn read_http1_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                return false;
+            };
+            if n == 0 {
+                return false;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        true
+    }
+
+    async fn serve_reused_h1_case<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        mut stream: S,
+        conn_idx: usize,
+        send_partial_head: bool,
+        reqs: Arc<AtomicUsize>,
+    ) {
+        if conn_idx == 0 {
+            if !read_http1_head(&mut stream).await {
+                return;
+            }
+            reqs.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .await;
+            let _ = stream.flush().await;
+            if !read_http1_head(&mut stream).await {
+                return;
+            }
+            reqs.fetch_add(1, Ordering::SeqCst);
+            if send_partial_head {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Partial: 1").await;
+                let _ = stream.flush().await;
+            }
+            let _ = stream.shutdown().await;
+        } else if read_http1_head(&mut stream).await {
+            reqs.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    /// A reused idle HTTP/1.1 connection that sends partial response header
+    /// bytes before EOF/close proves the server processed the request and MUST
+    /// NEVER be classified as `ClosedAtReuse` or resent (both plain HTTP and
+    /// post-TLS HTTPS), whereas a 0-byte close on the same reused connection
+    /// resends once (ADR 0118, #4916 disp-B5).
+    #[rstest]
+    #[case::plain_partial_head_never_resends(false, true)]
+    #[case::plain_zero_byte_close_resends_once(false, false)]
+    #[case::tls_partial_head_never_resends(true, true)]
+    #[case::tls_zero_byte_close_resends_once(true, false)]
+    fn reused_http1_partial_head_eof_is_never_resent_while_zero_byte_close_resends(
+        #[case] use_tls: bool,
+        #[case] send_partial_head: bool,
+        #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
+    ) {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            CountedWork::default(),
+            false,
+        );
+        let log = RequestLog::new(&trace);
+        let rt = running_clock_runtime();
+        let (second_result, seen_reqs, seen_conns) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reqs = Arc::new(AtomicUsize::new(0));
+            let conns = Arc::new(AtomicUsize::new(0));
+            let (acceptor, pem) = if use_tls {
+                let (acc, pem) = self_signed_tls_alpn(vec![b"http/1.1".to_vec()]);
+                (Some(acc), Some(pem))
+            } else {
+                (None, None)
+            };
+            let s_reqs = Arc::clone(&reqs);
+            let s_conns = Arc::clone(&conns);
+            tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    let idx = s_conns.fetch_add(1, Ordering::SeqCst);
+                    let reqs = Arc::clone(&s_reqs);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Some(acceptor) = acceptor {
+                            if let Ok(tls) = acceptor.accept(sock).await {
+                                serve_reused_h1_case(tls, idx, send_partial_head, reqs).await;
+                            }
+                        } else {
+                            serve_reused_h1_case(sock, idx, send_partial_head, reqs).await;
+                        }
+                    });
+                }
+            });
+
+            let transport = loopback_transport(stack, H2_HOST, pem.as_deref(), Some(log));
+            let scheme = if use_tls { "https" } else { "http" };
+            let warm_url =
+                Url::parse(&format!("{scheme}://{H2_HOST}:{}/warm", addr.port())).unwrap();
+            let second_url =
+                Url::parse(&format!("{scheme}://{H2_HOST}:{}/second", addr.port())).unwrap();
+            let warm = fetch(
+                transport.as_ref(),
+                &Hop::get(warm_url),
+                &deadlines(),
+                &Clock::system(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(warm.status, 200);
+            let second = fetch(
+                transport.as_ref(),
+                &Hop::get(second_url),
+                &deadlines(),
+                &Clock::system(),
+            )
+            .await;
+            owner.stop().await;
+            (
+                second,
+                reqs.load(Ordering::SeqCst),
+                conns.load(Ordering::SeqCst),
+            )
+        });
+
+        if send_partial_head {
+            assert!(
+                second_result.is_err(),
+                "partial response head before EOF must never be resent: {second_result:?}"
+            );
+            assert_eq!(
+                seen_reqs, 2,
+                "partial-head EOF must send warm + 1 attempt only"
+            );
+            assert_eq!(seen_conns, 1);
+            assert!(!env.folder().join(RUN_TRACE_REQUESTS).exists());
+        } else {
+            assert_eq!(second_result.unwrap().status, 200);
+            assert_eq!(
+                seen_reqs, 3,
+                "0-byte idle close on reused HTTP/1.1 must resend once"
+            );
+            assert_eq!(seen_conns, 2);
+            let lines: Vec<serde_json::Value> =
+                std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["event"], TRANSPORT_RESEND);
+            assert_eq!(lines[0]["data"]["reason"], "reused_connection_closed");
+        }
+    }
+
+    /// Concurrent hops racing on the same HTTP/1.1 origin fail closed: even
+    /// when the server closes the reused idle connection with 0 bytes, neither
+    /// concurrent hop may assume positive reuse proof or resend (ADR 0118,
+    /// #4916 spec-N2).
+    #[rstest]
+    fn concurrent_uncertain_http1_reuse_fails_closed_on_both_stacks(
+        #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
+    ) {
+        let rt = running_clock_runtime();
+        let (first_res, second_res, seen_reqs) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reqs = Arc::new(AtomicUsize::new(0));
+            let conns = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let s_reqs = Arc::clone(&reqs);
+            let s_conns = Arc::clone(&conns);
+            let s_barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let idx = s_conns.fetch_add(1, Ordering::SeqCst);
+                    let reqs = Arc::clone(&s_reqs);
+                    let barrier = Arc::clone(&s_barrier);
+                    tokio::spawn(async move {
+                        if idx == 0 {
+                            if !read_http1_head(&mut sock).await {
+                                return;
+                            }
+                            reqs.fetch_add(1, Ordering::SeqCst);
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = sock.flush().await;
+                            if !read_http1_head(&mut sock).await {
+                                return;
+                            }
+                            reqs.fetch_add(1, Ordering::SeqCst);
+                            // Wait for the concurrent 2nd connection to arrive so both hops
+                            // are in flight on the same origin before closing conn 0.
+                            barrier.wait().await;
+                            let _ = sock.shutdown().await;
+                        } else if read_http1_head(&mut sock).await {
+                            reqs.fetch_add(1, Ordering::SeqCst);
+                            if idx == 1 {
+                                barrier.wait().await;
+                            }
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = sock.shutdown().await;
+                        }
+                    });
+                }
+            });
+
+            let transport = loopback_transport(stack, "h1-race.test", None, None);
+            let base = format!("http://h1-race.test:{}", addr.port());
+            let warm = fetch(
+                transport.as_ref(),
+                &Hop::get(Url::parse(&format!("{base}/warm")).unwrap()),
+                &deadlines(),
+                &Clock::system(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(warm.status, 200);
+
+            let bounds = deadlines();
+            let clock = Clock::system();
+            let hop_a = Hop::get(Url::parse(&format!("{base}/race-a")).unwrap());
+            let hop_b = Hop::get(Url::parse(&format!("{base}/race-b")).unwrap());
+            let (res_a, res_b) = tokio::join!(
+                fetch(transport.as_ref(), &hop_a, &bounds, &clock),
+                fetch(transport.as_ref(), &hop_b, &bounds, &clock),
+            );
+            (res_a, res_b, reqs.load(Ordering::SeqCst))
+        });
+
+        let ok_count = usize::from(first_res.is_ok()) + usize::from(second_res.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "the raced reused connection close must fail closed without resending: a={first_res:?} b={second_res:?}"
+        );
+        assert_eq!(
+            seen_reqs, 3,
+            "warm + 2 concurrent hops only (zero transport resend)"
+        );
     }
 }

@@ -3027,4 +3027,143 @@ mod tests {
             "expected Body::Cut for interrupted stream"
         );
     }
+
+    /// When the egress relay rejects a malformed bare-CR response head before
+    /// any byte reaches Chromium, `browser_fetch` (`Send` and `OpenAndRead`)
+    /// fails with `navigation_failed` carrying `net::ERR_INVALID_HTTP_RESPONSE`,
+    /// delivers zero response-stage headers/cookies/redirects to the handler,
+    /// and a subsequent control fetch succeeds cleanly (ADRs 0067 and 0118,
+    /// #4911 spec-B4/disp-B7).
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open_and_read(ScriptedEntry::OpenAndRead)]
+    fn browser_fetch_rejects_bare_cr_before_response_delivery_and_keeps_control_clean(
+        #[case] entry: ScriptedEntry,
+    ) {
+        let run_early_fail = |url: &str| {
+            runtime().block_on(async {
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection);
+                let reading = driver.reading(None);
+                let session = session_side();
+                let held = hold_page(&PageId("page-1".to_owned()), &session);
+                let sender = held
+                    .engine_requests()
+                    .expect("held page provides engine requests");
+                let request = Request {
+                    url,
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let mut document_continued = false;
+                let (result, (), ()) = tokio::join!(
+                    async {
+                        let outcome = match entry {
+                            ScriptedEntry::Send => {
+                                send(&driver, &mut document_continued, &sender, &request)
+                                    .await
+                                    .map(|f| f.body)
+                            }
+                            ScriptedEntry::OpenAndRead => {
+                                let mut isolated = false;
+                                match open(
+                                    &driver,
+                                    &mut document_continued,
+                                    &mut isolated,
+                                    &sender,
+                                    &request,
+                                )
+                                .await
+                                {
+                                    Ok(Opened::Ready { fetched, .. }) => Ok(fetched.body),
+                                    Ok(Opened::Paused { pending, .. }) => {
+                                        pending.read(&driver, &mut document_continued).await
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                        };
+                        drop(driver);
+                        outcome
+                    },
+                    async {
+                        // Drive Navigate -> requestPaused -> continueRequest -> immediate
+                        // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
+                        // or responseReceived delivery.
+                        let nav = played.command().await;
+                        assert_eq!(nav["method"], "Page.navigate");
+                        played
+                            .send(&[
+                                replay::answer(
+                                    &nav,
+                                    json!({ "frameId": replay::FRAME, "loaderId": "loader-1" }),
+                                ),
+                                request_paused_event("pause-req-0", "req-bare-cr", url),
+                            ])
+                            .await;
+                        let cont = played.command().await;
+                        assert_eq!(cont["method"], "Fetch.continueRequest");
+                        played
+                            .send(&[
+                                replay::answer(&cont, json!({})),
+                                loading_failed_event(
+                                    "req-bare-cr",
+                                    "net::ERR_INVALID_HTTP_RESPONSE",
+                                ),
+                            ])
+                            .await;
+                        played.hold().await;
+                    },
+                    async {
+                        let _ = tokio::join!(conn_driver.run(), reading);
+                    },
+                );
+                result
+            })
+        };
+
+        for hostile_url in [
+            "http://barecr.test/bare-cr-cookie",
+            "http://barecr.test/bare-cr-redirect",
+        ] {
+            let err = run_early_fail(hostile_url)
+                .err()
+                .expect("bare-CR refusal must fail browser_fetch before response delivery");
+            assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("error"))
+                    .and_then(Value::as_str),
+                Some("net::ERR_INVALID_HTTP_RESPONSE")
+            );
+        }
+
+        // Control request succeeds cleanly with zero side effects.
+        let control = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://barecr.test/control".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Length", "0".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 40.0,
+                loading_finished_encoded: 40.0,
+                loading_failed: None,
+            },
+        )
+        .expect("control browser_fetch must succeed cleanly");
+        assert!(matches!(control, Body::Whole(_)));
+    }
 }

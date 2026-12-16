@@ -21,22 +21,30 @@
  categories = ["web-programming::http-client", "wasm"]
 --- a/src/async_impl/client.rs
 +++ b/src/async_impl/client.rs
-@@ -1,3 +1,5 @@
+@@ -1,8 +1,13 @@
 +// Modified by Goodfetch (2026-11-14): `ClientBuilder::tcp_connector`, the
 +// service the client opens its TCP connections through, in place of its own.
++// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
++// post-TLS decrypted bytes read on each established `Conn` per destination URI.
  #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
  use std::any::Any;
  use std::future::Future;
-@@ -49,7 +51,7 @@
+ use std::net::IpAddr;
+ use std::pin::Pin;
++use std::sync::atomic::AtomicU64;
+ use std::sync::Arc;
+ use std::task::{ready, Context, Poll};
+ use std::time::Duration;
+@@ -49,7 +54,7 @@
  use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
  use http::uri::Scheme;
  use http::Uri;
 -use hyper_util::client::legacy::connect::HttpConnector;
-+use crate::connect::{HttpConnector, TcpConnector};
++use crate::connect::{HttpConnector, ReadObserver, TcpConnector};
  #[cfg(feature = "__native-tls")]
  use native_tls_crate::TlsConnector;
  use pin_project_lite::pin_project;
-@@ -58,7 +60,7 @@
+@@ -58,7 +63,7 @@
  #[cfg(feature = "http3")]
  use quinn::VarInt;
  use tokio::time::Sleep;
@@ -45,23 +53,25 @@
  use tower::{Layer, Service};
  #[cfg(any(
      feature = "gzip",
-@@ -202,6 +204,7 @@
+@@ -202,6 +207,8 @@
      #[cfg(feature = "__tls")]
      tls: TlsBackend,
      connector_layers: Vec<BoxedConnectorLayer>,
 +    tcp_connector: Option<TcpConnector>,
++    read_observer: Option<ReadObserver>,
      http_version_pref: HttpVersionPref,
      http09_responses: bool,
      http1_title_case_headers: bool,
-@@ -330,6 +333,7 @@
+@@ -330,6 +337,8 @@
                  #[cfg(feature = "__tls")]
                  tls: TlsBackend::default(),
                  connector_layers: Vec::new(),
 +                tcp_connector: None,
++                read_observer: None,
                  http_version_pref: HttpVersionPref::All,
                  http09_responses: false,
                  http1_title_case_headers: false,
-@@ -451,6 +455,9 @@
+@@ -451,6 +460,9 @@
  
              let mut http = HttpConnector::new_with_resolver(resolver.clone());
              http.set_connect_timeout(config.connect_timeout);
@@ -71,7 +81,15 @@
  
              #[cfg(all(feature = "http3", feature = "__rustls"))]
              let build_h3_connector =
-@@ -2485,6 +2492,31 @@
+@@ -921,6 +933,7 @@
+ 
+         connector_builder.set_timeout(config.connect_timeout);
+         connector_builder.set_verbose(config.connection_verbose);
++        connector_builder.set_read_observer(config.read_observer);
+         connector_builder.set_keepalive(config.tcp_keepalive);
+         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
+         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
+@@ -2485,6 +2498,41 @@
  
          self
      }
@@ -100,19 +118,39 @@
 +        ));
 +        self
 +    }
++
++    /// Observes decrypted bytes read from each established connection for a
++    /// destination URI.
++    pub fn read_observer<F>(mut self, observer: F) -> ClientBuilder
++    where
++        F: Fn(&Uri) -> Arc<AtomicU64> + Send + Sync + 'static,
++    {
++        self.config.read_observer = Some(Arc::new(observer));
++        self
++    }
  }
  
  type HyperClient = hyper_util::client::legacy::Client<Connector, super::Body>;
 --- a/src/connect.rs
 +++ b/src/connect.rs
-@@ -1,3 +1,6 @@
+@@ -1,3 +1,8 @@
 +// Modified by Goodfetch (2026-11-14): `HttpConnector` wraps hyper-util's
 +// connector and opens the client's TCP connections through the service
 +// `ClientBuilder::tcp_connector` gave, when it gave one.
++// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
++// post-TLS decrypted bytes read on each established `Conn` per destination URI.
  #[cfg(feature = "__tls")]
  use http::header::HeaderValue;
  #[cfg(feature = "__tls")]
-@@ -31,7 +34,84 @@
+@@ -18,6 +23,7 @@
+ use std::io::{self, IoSlice};
+ use std::net::IpAddr;
+ use std::pin::Pin;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::task::{Context, Poll};
+ use std::time::Duration;
+@@ -31,7 +37,88 @@
  use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
  use sealed::{Conn, Unnameable};
  
@@ -120,6 +158,10 @@
 +/// The service a client opens its TCP connections through when
 +/// `ClientBuilder::tcp_connector` gave one.
 +pub(crate) type TcpConnector = BoxCloneSyncService<Uri, tokio::net::TcpStream, BoxError>;
++
++/// Observes decrypted bytes read from each established connection for a
++/// destination URI.
++pub(crate) type ReadObserver = Arc<dyn Fn(&Uri) -> Arc<AtomicU64> + Send + Sync>;
 +
 +/// hyper-util's HTTP connector, which opens the client's TCP connections,
 +/// or, when a [`TcpConnector`] is set, that connector, with the client's
@@ -198,3 +240,284 @@
  
  #[derive(Clone)]
  pub(crate) enum Connector {
+@@ -71,6 +158,7 @@
+     inner: Inner,
+     proxies: Arc<Vec<ProxyMatcher>>,
+     verbose: verbose::Wrapper,
++    read_observer: Option<ReadObserver>,
+     timeout: Option<Duration>,
+     #[cfg(feature = "__tls")]
+     nodelay: bool,
+@@ -94,6 +182,7 @@
+             inner: self.inner,
+             proxies: self.proxies,
+             verbose: self.verbose,
++            read_observer: self.read_observer,
+             #[cfg(feature = "__tls")]
+             nodelay: self.nodelay,
+             #[cfg(feature = "__tls")]
+@@ -212,6 +301,7 @@
+             inner: Inner::Http(http),
+             proxies,
+             verbose: verbose::OFF,
++            read_observer: None,
+             timeout: None,
+             #[cfg(feature = "socks")]
+             resolver: None,
+@@ -322,6 +412,7 @@
+             inner: Inner::NativeTls(http, tls),
+             proxies,
+             verbose: verbose::OFF,
++            read_observer: None,
+             nodelay,
+             tls_info,
+             user_agent,
+@@ -397,6 +488,7 @@
+             },
+             proxies,
+             verbose: verbose::OFF,
++            read_observer: None,
+             nodelay,
+             tls_info,
+             user_agent,
+@@ -418,6 +510,10 @@
+         self.verbose.0 = enabled;
+     }
+ 
++    pub(crate) fn set_read_observer(&mut self, observer: Option<ReadObserver>) {
++        self.read_observer = observer;
++    }
++
+     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
+         match &mut self.inner {
+             #[cfg(feature = "__native-tls")]
+@@ -485,6 +581,7 @@
+     inner: Inner,
+     proxies: Arc<Vec<ProxyMatcher>>,
+     verbose: verbose::Wrapper,
++    read_observer: Option<ReadObserver>,
+     /// When there is a single timeout layer and no other layers,
+     /// we embed it directly inside our base Service::call().
+     /// This lets us avoid an extra `Box::pin` indirection layer
+@@ -559,6 +656,7 @@
+                         inner: self.verbose.wrap(NativeTlsConn { inner: io }),
+                         is_proxy: false,
+                         tls_info: self.tls_info,
++                        read_bytes: None,
+                     });
+                 }
+             }
+@@ -584,6 +682,7 @@
+                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
+                         is_proxy: false,
+                         tls_info: false,
++                        read_bytes: None,
+                     });
+                 }
+             }
+@@ -594,6 +693,7 @@
+                     inner: self.verbose.wrap(TokioIo::new(conn)),
+                     is_proxy: false,
+                     tls_info: false,
++                    read_bytes: None,
+                 });
+             }
+         }
+@@ -606,6 +706,7 @@
+                 inner: self.verbose.wrap(TokioIo::new(tcp)),
+                 is_proxy: false,
+                 tls_info: false,
++                read_bytes: None,
+             })
+             .map_err(Into::into)
+     }
+@@ -619,6 +720,7 @@
+                     inner: self.verbose.wrap(io),
+                     is_proxy,
+                     tls_info: false,
++                    read_bytes: None,
+                 })
+             }
+             #[cfg(feature = "__native-tls")]
+@@ -651,12 +753,14 @@
+                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
+                         is_proxy,
+                         tls_info: self.tls_info,
++                        read_bytes: None,
+                     })
+                 } else {
+                     Ok(Conn {
+                         inner: self.verbose.wrap(io),
+                         is_proxy,
+                         tls_info: false,
++                        read_bytes: None,
+                     })
+                 }
+             }
+@@ -683,12 +787,14 @@
+                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
+                         is_proxy,
+                         tls_info: self.tls_info,
++                        read_bytes: None,
+                     })
+                 } else {
+                     Ok(Conn {
+                         inner: self.verbose.wrap(io),
+                         is_proxy,
+                         tls_info: false,
++                        read_bytes: None,
+                     })
+                 }
+             }
+@@ -736,6 +842,7 @@
+                     inner: self.verbose.wrap(io),
+                     is_proxy,
+                     tls_info: false,
++                    read_bytes: None,
+                 })
+             }
+             #[cfg(feature = "__native-tls")]
+@@ -749,12 +856,14 @@
+                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
+                         is_proxy,
+                         tls_info: self.tls_info,
++                        read_bytes: None,
+                     })
+                 } else {
+                     Ok(Conn {
+                         inner: self.verbose.wrap(io),
+                         is_proxy,
+                         tls_info: false,
++                        read_bytes: None,
+                     })
+                 }
+             }
+@@ -768,12 +877,14 @@
+                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
+                         is_proxy,
+                         tls_info: self.tls_info,
++                        read_bytes: None,
+                     })
+                 } else {
+                     Ok(Conn {
+                         inner: self.verbose.wrap(io),
+                         is_proxy,
+                         tls_info: false,
++                        read_bytes: None,
+                     })
+                 }
+             }
+@@ -834,6 +945,7 @@
+                         }),
+                         is_proxy: false,
+                         tls_info: false,
++                        read_bytes: None,
+                     });
+                 }
+             }
+@@ -881,6 +993,7 @@
+                         }),
+                         is_proxy: false,
+                         tls_info: false,
++                        read_bytes: None,
+                     });
+                 }
+             }
+@@ -916,6 +1029,18 @@
+     }
+ }
+ 
++async fn attach_read_bytes<F>(
++    f: F,
++    read_bytes: Option<Arc<AtomicU64>>,
++) -> Result<Conn, BoxError>
++where
++    F: Future<Output = Result<Conn, BoxError>>,
++{
++    let mut conn = f.await?;
++    conn.read_bytes = read_bytes;
++    Ok(conn)
++}
++
+ impl Service<Uri> for ConnectorService {
+     type Response = Conn;
+     type Error = BoxError;
+@@ -928,28 +1053,29 @@
+     fn call(&mut self, dst: Uri) -> Self::Future {
+         log::debug!("starting new connection '{:?}'", dst.host());
+         let timeout = self.simple_timeout;
++        let read_bytes = self.read_observer.as_ref().map(|observer| observer(&dst));
+ 
+         // Local transports (UDS, Windows Named Pipes) skip proxies
+         #[cfg(any(unix, target_os = "windows"))]
+         if self.should_use_local_transport() {
+-            return Box::pin(with_timeout(
+-                self.clone().connect_local_transport(dst),
+-                timeout,
++            return Box::pin(attach_read_bytes(
++                with_timeout(self.clone().connect_local_transport(dst), timeout),
++                read_bytes,
+             ));
+         }
+ 
+         for prox in self.proxies.iter() {
+             if let Some(intercepted) = prox.intercept(&dst) {
+-                return Box::pin(with_timeout(
+-                    self.clone().connect_via_proxy(dst, intercepted),
+-                    timeout,
++                return Box::pin(attach_read_bytes(
++                    with_timeout(self.clone().connect_via_proxy(dst, intercepted), timeout),
++                    read_bytes,
+                 ));
+             }
+         }
+ 
+-        Box::pin(with_timeout(
+-            self.clone().connect_with_maybe_proxy(dst, false),
+-            timeout,
++        Box::pin(attach_read_bytes(
++            with_timeout(self.clone().connect_with_maybe_proxy(dst, false), timeout),
++            read_bytes,
+         ))
+     }
+ }
+@@ -1349,6 +1475,7 @@
+             pub(super) is_proxy: bool,
+             // Only needed for __tls, but #[cfg()] on fields breaks pin_project!
+             pub(super) tls_info: bool,
++            pub(super) read_bytes: Option<Arc<AtomicU64>>,
+         }
+     }
+ 
+@@ -1374,10 +1501,29 @@
+         fn poll_read(
+             self: Pin<&mut Self>,
+             cx: &mut Context,
+-            buf: ReadBufCursor<'_>,
++            mut buf: ReadBufCursor<'_>,
+         ) -> Poll<io::Result<()>> {
+             let this = self.project();
+-            Read::poll_read(this.inner, cx, buf)
++            let Some(counter) = this.read_bytes.as_ref() else {
++                return Read::poll_read(this.inner, cx, buf);
++            };
++            // SAFETY: Passing to a ReadBuf will never de-initialize any bytes.
++            let mut rbuf = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
++            match Read::poll_read(this.inner, cx, rbuf.unfilled()) {
++                Poll::Ready(Ok(())) => {
++                    let len = rbuf.filled().len();
++                    if len > 0 {
++                        counter.fetch_add(len as u64, Ordering::Release);
++                    }
++                    // SAFETY: The two cursors were for the same buffer. What was
++                    // filled in one is safe in the other.
++                    unsafe {
++                        buf.advance(len);
++                    }
++                    Poll::Ready(Ok(()))
++                }
++                other => other,
++            }
+         }
+     }
+ 

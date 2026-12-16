@@ -152,7 +152,10 @@ async fn site(stream: DuplexStream, (certificate, key): (Vec<u8>, Vec<u8>), rece
         return;
     }
     // It answers once, then reads to the end, so it keeps every byte the
-    // relay sent even after the relay ended the connection.
+    // relay sent even after the relay ended the connection. Over HTTP/1.1 it
+    // sends a valid HTTP/1.1 response carrying `pong` so the relay's strict
+    // HTTP/1.1 response-head boundary validates it; over h2 it sends `pong`.
+    let is_h2 = stream.ssl().selected_alpn_protocol() == Some(b"h2");
     let mut answered = false;
     let mut buffer = [0; 64];
     while let Ok(count) = stream.read(&mut buffer).await {
@@ -165,7 +168,12 @@ async fn site(stream: DuplexStream, (certificate, key): (Vec<u8>, Vec<u8>), rece
             .unwrap()
             .extend_from_slice(&buffer[..count]);
         if !std::mem::replace(&mut answered, true) {
-            let _ = stream.write_all(b"pong").await;
+            let reply: &[u8] = if is_h2 {
+                b"pong"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"
+            };
+            let _ = stream.write_all(reply).await;
         }
     }
 }
@@ -217,9 +225,16 @@ async fn browser_sending(stream: DuplexStream, host: &str, sent: &[u8]) -> Shown
     shown.chain = seen.lock().unwrap().clone();
     shown.protocol = stream.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
     stream.write_all(sent).await.unwrap();
-    let mut answer = [0; 4];
-    if stream.read_exact(&mut answer).await.is_ok() {
-        shown.answer = answer.to_vec();
+    if shown.protocol.as_deref() == Some(b"http/1.1") {
+        let mut reply = [0; 42];
+        if stream.read_exact(&mut reply).await.is_ok() {
+            shown.answer = reply[reply.len() - 4..].to_vec();
+        }
+    } else {
+        let mut answer = [0; 4];
+        if stream.read_exact(&mut answer).await.is_ok() {
+            shown.answer = answer.to_vec();
+        }
     }
     drop(stream);
     shown
@@ -1492,4 +1507,140 @@ fn terminated_http1_rejects_bare_cr_before_forwarding_and_keeps_folded_and_lone_
     assert!(matches!(terminated, Terminated::Relayed { .. }));
     assert_eq!(received, lone_lf);
     assert_eq!(saw_ended, None);
+
+    // 1-byte / non-`HTTP/` prefix bypass attempts (leading CRLF, leading space,
+    // lowercase `http/1.1`) must fail closed with zero bytes forwarded (#4911 disp-B1).
+    for bypass in [
+        b"\r\nHTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
+        b" HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
+        b"http/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
+    ] {
+        let (terminated, received, saw_ended) = run(bypass);
+        assert!(
+            matches!(terminated, Terminated::Stopped),
+            "non-HTTP prefix bypass must stop: {:?}",
+            String::from_utf8_lossy(bypass)
+        );
+        assert!(
+            received.is_empty(),
+            "zero bytes may reach browser on bypass, got: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(saw_ended, Some(false));
+    }
+
+    // Chunked trailers with bare CR or NUL must fail closed before forwarding
+    // the malformed trailer line (#4911 disp-N3).
+    for bad_trailer in [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Note: a\rSet-Cookie: bad=1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Note: a\0b\r\n\r\n".as_slice(),
+    ] {
+        let (terminated, received, saw_ended) = run(bad_trailer);
+        assert!(
+            matches!(terminated, Terminated::Stopped),
+            "malformed chunked trailer must stop"
+        );
+        assert!(
+            !received.windows(10).any(|w| w == b"Set-Cookie") && !received.contains(&0),
+            "malformed trailer bytes must never reach browser: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(saw_ended, Some(false));
+    }
+}
+
+/// Pipelined/keep-alive `HEAD` with a non-zero `Content-Length` followed by a
+/// hostile bare-CR `GET` response on a TLS-terminated HTTP/1.1 connection keeps
+/// `HEAD` tracking in exact lockstep so the second response head is validated
+/// and rejected before any byte of it reaches the browser (#4911 disp-B2).
+#[test]
+fn terminated_http1_head_tracking_rejects_following_bare_cr_response() {
+    let trusted = authority("Site authority");
+    let host = "head-track.listed.test";
+    let certificate = site_certificate(host, Made::Valid, &trusted);
+    let terminating = Terminating {
+        authority: Arc::new(Authority::new(vec![host.to_owned()]).unwrap()),
+        exceptions: CertificateExceptions::default(),
+        trust: trust(&trusted),
+        client_certificates: ClientCertificates::default(),
+        examiner: Arc::new(trust(&trusted).examiner(Clock::system())),
+        application_settings: Arc::new(ApplicationSettings::default()),
+        sessions: Arc::default(),
+    };
+    let head_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n";
+    let hostile_second =
+        b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    let invalid_called = Arc::new(AtomicBool::new(false));
+    let invalid_flag = Arc::clone(&invalid_called);
+
+    let (terminated, received) = runtime().block_on(async {
+        let (browser_end, relay_browser) = duplex(1 << 16);
+        let (relay_site, site_end) = duplex(1 << 16);
+        let site_task = async move {
+            let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            builder
+                .set_certificate(&X509::from_der(&certificate.0).unwrap())
+                .unwrap();
+            builder
+                .set_private_key(&PKey::private_key_from_pkcs8(&certificate.1).unwrap())
+                .unwrap();
+            builder.set_alpn_select_callback(|_, offered| {
+                btls::ssl::select_next_proto(b"\x08http/1.1", offered)
+                    .ok_or(btls::ssl::AlpnError::NOACK)
+            });
+            let acceptor = builder.build();
+            let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut stream = tokio_btls::SslStream::new(ssl, site_end).unwrap();
+            std::pin::Pin::new(&mut stream).accept().await.unwrap();
+            let mut req = [0_u8; 1024];
+            let _ = stream.read(&mut req).await;
+            let _ = stream.write_all(head_reply).await;
+            let _ = stream.write_all(hostile_second).await;
+            let _ = stream.shutdown().await;
+        };
+        let browser_task = async move {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_alpn_protos(b"\x08http/1.1").unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            let ssl = builder.build().configure().unwrap().into_ssl(host).unwrap();
+            let mut stream = tokio_btls::SslStream::new(ssl, browser_end).unwrap();
+            std::pin::Pin::new(&mut stream).connect().await.unwrap();
+            let reqs = format!(
+                "HEAD /one HTTP/1.1\r\nHost: {host}\r\n\r\nGET /two HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reqs.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out).await;
+            out
+        };
+        let (terminated, received, ()) = tokio::join!(
+            terminate(
+                relay_browser,
+                relay_site,
+                TerminatedPeer {
+                    rest: Vec::new(),
+                    host,
+                },
+                &terminating,
+                TerminateEvents {
+                    passed: |_: Option<&ExceptionUsed>| {},
+                    stopped: |_: &Stop| {},
+                    invalid_response: || {
+                        invalid_flag.store(true, Ordering::SeqCst);
+                    },
+                },
+            ),
+            browser_task,
+            site_task,
+        );
+        (terminated, received)
+    });
+
+    assert!(matches!(terminated, Terminated::Stopped));
+    assert!(invalid_called.load(Ordering::SeqCst));
+    assert_eq!(
+        received, head_reply,
+        "HEAD response passes, and zero bytes of the hostile bare-CR second response may reach browser"
+    );
 }

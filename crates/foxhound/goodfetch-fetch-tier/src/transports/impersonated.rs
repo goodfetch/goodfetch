@@ -434,7 +434,12 @@ impl Builder {
             None => builder,
         };
         let builder = match pool {
-            Some(pool) => builder.connector_layer(MarkConnects(pool)),
+            Some(pool) => {
+                let observer_pool = pool.clone();
+                builder
+                    .connector_layer(MarkConnects(pool))
+                    .read_observer(move |uri| observer_pool.read_counter_for_uri(uri))
+            }
             None => builder.pool_max_idle_per_host(0),
         };
         let builder = if http1_only {
@@ -591,7 +596,7 @@ impl Wreq {
                 .as_ref()
                 .map(|origin| group.pool.checkout(Arc::clone(origin)));
             let response = request.send().await;
-            let reused_idle = checkout.is_some_and(PoolCheckout::finish_head);
+            let head = checkout.map(PoolCheckout::finish_head).unwrap_or_default();
             let response = response.map_err(|error| match failure_of(&error, &hop.url) {
                 // Every connection a proxied transport opens goes to its
                 // proxy, so one that could not open is the proxy's, never
@@ -604,7 +609,7 @@ impl Wreq {
                     undecided(TransportFailure::ProxyUnreachable)
                 }
                 TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if reused_idle =>
+                    if head.reused_idle && head.zero_response_bytes =>
                 {
                     undecided(TransportFailure::ClosedAtReuse)
                 }
@@ -634,7 +639,7 @@ impl Wreq {
             let headers = super::headers_from_map(response.headers());
             // Only an HTTP/1.1 response on a positively proven idle reused
             // connection qualifies for 408 resend (ADR 0118).
-            let reused = reused_idle && version == http::Version::HTTP_11;
+            let reused = head.reused_idle && version == http::Version::HTTP_11;
             let idle_on_finish = origin.and_then(|origin| {
                 is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
                     .then(|| (group.pool.clone(), origin))

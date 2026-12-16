@@ -314,14 +314,14 @@ where
 {
     let (mut browser_reads, mut browser_writes) = tokio::io::split(browser);
     let (mut site_reads, mut site_writes) = tokio::io::split(site);
-    let (heads_tx, mut heads_rx) = tokio::sync::mpsc::channel(64);
+    let (heads_tx, heads_rx) = tokio::sync::mpsc::channel(64);
     let up = cookies::requests_with_tracking(
         &mut browser_reads,
         &mut site_writes,
         forbid_cookies,
-        Some(&heads_tx),
+        Some(heads_tx),
     );
-    let down = cookies::responses(&mut site_reads, &mut browser_writes, &mut heads_rx);
+    let down = cookies::responses(&mut site_reads, &mut browser_writes, heads_rx);
     tokio::pin!(up, down);
     let mut copied = None;
     let guarded = loop {

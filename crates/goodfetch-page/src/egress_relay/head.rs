@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 pub(crate) const HEAD_LIMIT: usize = 16 * 1024;
 
 /// The most header fields a head may carry.
-const FIELD_LIMIT: usize = 128;
+pub(crate) const FIELD_LIMIT: usize = 128;
 
 /// The header fields that concern only the connection to the relay, never
 /// sent on (RFC 9110, sections 6.5 and 7.6.1; `"trailers"` kept for RFC 2616

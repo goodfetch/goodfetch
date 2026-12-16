@@ -315,3 +315,336 @@ fn waited_for(wait_until: WaitUntil) -> WaitedFor {
         WaitUntil::Load => WaitedFor::LOAD,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use data_encoding::BASE64;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::tls::{CertificateExceptions, ClientCertificates, Trust};
+    use goodfetch_engine::transport::{self, Network as EngineNetwork};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+        Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::page::NAVIGATION_FAILED;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{Navigating, To, WaitUntil};
+    use crate::cdp::driver::{PageDriver, replay};
+    use crate::egress_relay::{EgressRelay, RelayTls, RunPowers};
+
+    const BARE_CR_OP: Operation = Operation {
+        name: "test.nav_bare_cr",
+        description: "Drives live EgressRelay bare-CR refusal with waiting follow-up and Navigating.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loopback origin server and test relay client in unit test"
+    )]
+    async fn run_bare_cr_op(params: Value, context: CallContext) -> Result<Value, CallError> {
+        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+        let run = context.runs().live(run_id).await.unwrap();
+        let session_owner = run.identity.owner().child();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let seen_cookies = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
+        let s_redirs = Arc::clone(&redirect_hits);
+        let s_cookies = Arc::clone(&seen_cookies);
+        let origin_server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if path == "/redirected" {
+                    s_redirs.fetch_add(1, Ordering::SeqCst);
+                }
+                if path == "/control" {
+                    for line in raw.lines() {
+                        if line.to_ascii_lowercase().starts_with("cookie:") {
+                            s_cookies.lock().push(line.to_owned());
+                        }
+                    }
+                }
+                let reply: &[u8] = match path {
+                    "/bare-cr-cookie" => b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    "/bare-cr-redirect" => b"HTTP/1.1 302 Found\r\nX-Note: one\rLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "/control" => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontrol",
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = sock.write_all(reply).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let relay = EgressRelay::open(
+            RunPowers {
+                identity: run.identity.starting_on(&session_owner),
+                trace: run.trace.clone(),
+                refusals: context.engine().refusals(),
+            },
+            None,
+            RelayTls {
+                authority: None,
+                exceptions: CertificateExceptions::default(),
+                trust: Trust::default_roots(),
+                client_certificates: ClientCertificates::default(),
+                application_settings: Arc::new(BTreeMap::new()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let endpoint = relay.endpoint();
+        let proxy_addr = endpoint.address;
+        let auth = format!(
+            "Basic {}",
+            BASE64.encode(format!("{}:{}", endpoint.username, endpoint.password).as_bytes())
+        );
+
+        let send_via_relay = |path: String, auth: String| async move {
+            let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {auth}\r\nConnection: close\r\n\r\n",
+                addr.port(),
+                addr.port(),
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out).await;
+            out
+        };
+
+        // Drive bare-CR cookie request concurrently with a waiting follow-up `/control`
+        // request on the same relay, then drive bare-CR redirect + `/control`.
+        let mark1 = relay.mark();
+        let (hostile_cookie_bytes, waiting_control_bytes) = tokio::join!(
+            send_via_relay("/bare-cr-cookie".to_owned(), auth.clone()),
+            send_via_relay("/control".to_owned(), auth.clone()),
+        );
+        assert!(
+            hostile_cookie_bytes.is_empty(),
+            "zero bytes may reach browser on bare-CR cookie head: {:?}",
+            String::from_utf8_lossy(&hostile_cookie_bytes)
+        );
+        let refusal1 = relay
+            .take_refusal(
+                &format!("http://127.0.0.1:{}/bare-cr-cookie", addr.port()),
+                Some(mark1),
+            )
+            .expect("relay must record Refusal::InvalidResponse for bare-CR cookie")
+            .error();
+        assert_eq!(refusal1.code(), NAVIGATION_FAILED.name);
+        assert_eq!(
+            refusal1.details().unwrap()["error"],
+            json!("net::ERR_INVALID_HTTP_RESPONSE")
+        );
+        assert!(
+            String::from_utf8_lossy(&waiting_control_bytes).ends_with("control"),
+            "waiting follow-up control request must succeed cleanly"
+        );
+
+        let mark2 = relay.mark();
+        let hostile_redirect_bytes =
+            send_via_relay("/bare-cr-redirect".to_owned(), auth.clone()).await;
+        assert!(hostile_redirect_bytes.is_empty());
+        let refusal2 = relay
+            .take_refusal(
+                &format!("http://127.0.0.1:{}/bare-cr-redirect", addr.port()),
+                Some(mark2),
+            )
+            .expect("relay must record Refusal::InvalidResponse for bare-CR redirect")
+            .error();
+        assert_eq!(refusal2.code(), NAVIGATION_FAILED.name);
+        assert_eq!(
+            refusal2.details().unwrap()["error"],
+            json!("net::ERR_INVALID_HTTP_RESPONSE")
+        );
+        let final_control = send_via_relay("/control".to_owned(), auth).await;
+        assert!(String::from_utf8_lossy(&final_control).ends_with("control"));
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+        assert!(seen_cookies.lock().is_empty());
+
+        // Drive Navigating::go over a played CDP page: bare-CR failure surfaces
+        // navigation_failed (net::ERR_INVALID_HTTP_RESPONSE) with zero committed
+        // document.
+        let ((connection, conn_driver), mut played) = replay::connected();
+        let driver = PageDriver::played(connection);
+        let reading = driver.reading(None);
+        let nav_driver = driver.clone();
+        let (nav_err, (), ()) = tokio::join!(
+            async move {
+                let result = Navigating {
+                    page: nav_driver,
+                    wait_until: WaitUntil::Commit,
+                    deadline: None,
+                }
+                .go(To::Url("http://127.0.0.1/bare-cr-cookie".to_owned()))
+                .await;
+                drop(driver);
+                result
+            },
+            async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.navigate");
+                played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({
+                            "frameId": replay::FRAME,
+                            "errorText": "net::ERR_INVALID_HTTP_RESPONSE"
+                        }),
+                    )])
+                    .await;
+                played.hold().await;
+            },
+            async {
+                let _ = tokio::join!(conn_driver.run(), reading);
+            },
+        );
+        let Err(nav_err) = nav_err else {
+            panic!("bare-CR navigation must fail without committing");
+        };
+        assert_eq!(nav_err.code(), NAVIGATION_FAILED.name);
+        assert_eq!(
+            nav_err
+                .details()
+                .and_then(|d| d.get("error"))
+                .and_then(Value::as_str),
+            Some("net::ERR_INVALID_HTTP_RESPONSE")
+        );
+
+        drop(relay);
+        session_owner.stop().await;
+        origin_server.await.unwrap();
+        Ok(json!({ "ok": true }))
+    }
+
+    /// End-to-end bare-CR boundary check across the live `EgressRelay` (with a
+    /// concurrent waiting follow-up request on the relay) and
+    /// `page_navigation::Navigating` (ADRs 0067 and 0118, #4911).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-memory engine test runs on paused Clock and seeded Entropy"
+    )]
+    fn bare_cr_refusal_blocks_session_side_effects_with_waiting_followup_and_surfaces_navigation_failed()
+     {
+        let env = TestEnv::new();
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(
+                Contribution::new("test").with_handler(Handler::new(&BARE_CR_OP, run_bare_cr_op)),
+            );
+        let engine = Engine::new(identity, &composition).unwrap();
+        runtime().block_on(async {
+            let dependencies = Dependencies {
+                environment: BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: Home::new(env.home().to_owned()),
+                clock: Clock::paused(env.start_time()),
+                entropy: Entropy::seeded(env.seed()),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let client = async {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut reply = async |id: i64, method: &str, params: Value| {
+                    let mut line = serde_json::to_vec(
+                        &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                    )
+                    .unwrap();
+                    line.push(b'\n');
+                    writer.write_all(&line).await.unwrap();
+                    loop {
+                        let line = lines.next_line().await.unwrap().unwrap();
+                        let message: Value = serde_json::from_str(&line).unwrap();
+                        if message["id"] == json!(id) {
+                            return message;
+                        }
+                    }
+                };
+                let _ = reply(
+                    0,
+                    "hello",
+                    json!({
+                        "protocol_version": "0.1",
+                        "surface": "rust",
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                    }),
+                )
+                .await;
+                let started = reply(
+                    1,
+                    "run.start",
+                    json!({
+                        "run_id": "nav-bare-cr",
+                        "settings": { "egress": { "private_ranges": ["127.0.0.0/8"] } },
+                    }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let checked =
+                    reply(2, "test.nav_bare_cr", json!({ "run_id": "nav-bare-cr" })).await;
+                assert_eq!(checked["result"], json!({ "ok": true }), "{checked}");
+                let _ = reply(3, "run.finish", json!({ "run_id": "nav-bare-cr" })).await;
+                drop(reply);
+                writer.shutdown().await.unwrap();
+            };
+            let (served, ()) = tokio::join!(
+                engine.run_attached(EngineNetwork::InMemory(network), dependencies),
+                client
+            );
+            served.unwrap();
+        });
+    }
+}

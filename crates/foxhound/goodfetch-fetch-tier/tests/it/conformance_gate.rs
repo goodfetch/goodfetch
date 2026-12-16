@@ -425,26 +425,95 @@ fn distinguishes_coding_failure_ten_layer_bound_mixed_codings_and_cut_over_http(
     runtime.block_on(server).unwrap();
 }
 
-/// Both HTTP transports reject bare CR (including cookie-injection and
+/// Both HTTP transports wrapped in a cookie jar and redirect-following driver
+/// (`chain::follow`) reject bare CR (including cookie-injection and
 /// redirect-injection variants), NUL, and missing-colon heads with
-/// `navigation_failed` (`net::ERR_INVALID_HTTP_RESPONSE`), leave zero cookies
-/// or redirect visits on the subsequent request, and accept lone-LF, folded,
-/// and ordinary control responses (ADRs 0067 and 0118, #4911).
+/// `navigation_failed` (`net::ERR_INVALID_HTTP_RESPONSE`), leave zero injected
+/// cookies or redirect visits on subsequent requests, accept lone-LF, folded,
+/// and control responses, and prove non-vacuously that valid `Set-Cookie` and
+/// `302 Location` responses ARE stored/followed (ADRs 0067 and 0118, #4911).
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
 fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_lf_and_folded(
     #[case] stack: Stack,
 ) {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
 
+    use goodfetch_counted_work::CountedWork;
     use goodfetch_engine::dns::{HostMapping, ResolverSource};
     use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_engine::tls::{CertificateExceptions, Trust};
-    use goodfetch_fetch_tier::TransportConfig;
+    use goodfetch_fetch_tier::{
+        FollowRuntime, Following, Gating, Headers, HopGate, Permit, Reuse, Sending, Sent, Stop,
+        Transport, TransportConfig, follow,
+    };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
+
+    /// Real cookie-jar Transport wrapper exercising `Set-Cookie` capture and
+    /// `Cookie` replay across requests (non-vacuous: verified by `/valid-cookie`).
+    struct JarWrapped {
+        inner: Box<dyn Transport>,
+        cookies: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Transport for JarWrapped {
+        fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                let sent = self.inner.send(hop, reuse).await?;
+                for raw in sent.headers.all("set-cookie") {
+                    if let Some(pair) = raw.split(';').next() {
+                        let pair = pair.trim();
+                        if !pair.is_empty() {
+                            self.cookies.lock().unwrap().push(pair.to_owned());
+                        }
+                    }
+                }
+                Ok(sent)
+            })
+        }
+
+        fn presents(&self, url: &Url) -> Headers {
+            let mut headers = self.inner.presents(url);
+            let stored = self.cookies.lock().unwrap();
+            if !stored.is_empty() {
+                headers.push("cookie", stored.join("; "));
+            }
+            headers
+        }
+    }
+
+    struct PassGate;
+    impl HopGate for PassGate {
+        fn admit<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, Result<Permit, Stop>> {
+            Box::pin(async { Ok(Permit::new(|| {})) })
+        }
+        fn wait_until<'a>(&'a self, _hop: &'a Hop, _until: SystemTime) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn unparsable_retry_after<'a>(
+            &'a self,
+            _hop: &'a Hop,
+            _status: u16,
+            _value: &'a str,
+        ) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn sending<'a>(&'a self, _hop: &'a Hop, _lead: bool) -> Gating<'a, Result<(), Stop>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn answered<'a>(&'a self, _hop: &'a Hop, _latency: Duration) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn reached<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, Result<(), Stop>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     let runtime = running_clock_runtime();
     let (addr, redirect_hits, seen_cookies, server) = runtime.block_on(async {
@@ -456,7 +525,7 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
         let server_cookies = Arc::clone(&seen_cookies);
 
         let server = tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..12 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut req = [0_u8; 4096];
                 let n = stream.read(&mut req).await.unwrap();
@@ -486,6 +555,9 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
                     "/lone-lf" => b"HTTP/1.1 200 OK\nX-Note: one\nContent-Length: 7\nConnection: close\n\nlone-lf",
                     "/folded" => b"HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfolded",
                     "/control" => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontrol",
+                    "/valid-cookie" => b"HTTP/1.1 200 OK\r\nSet-Cookie: legit=1; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlegit",
+                    "/valid-redirect" => b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "/redirected" => b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nredirected",
                     _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 };
                 let _ = stream.write_all(response).await;
@@ -510,18 +582,47 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
         local: None,
         delays: goodfetch_engine::happy_eyeballs::Delays::default(),
     };
-    let transport = crate::built(stack, config);
+    let transport = JarWrapped {
+        inner: crate::built(stack, config),
+        cookies: std::sync::Mutex::new(Vec::new()),
+    };
     let bounds = FetchBounds {
         first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
         navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
         limits: Limits::default(),
     };
+    let following = Following {
+        max: 5,
+        refresh: false,
+        refresh_max_delay: None,
+        handled: BTreeSet::new(),
+        retry_after_max: None,
+        conditional_revisit: false,
+    };
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let work = CountedWork::default();
+    let clock = Clock::system();
     let call = |path: &str| {
         let url = Url::parse(&format!("http://barecr.test:{}{path}", addr.port())).unwrap();
         let hop = Hop::get(url);
-        runtime
-            .block_on(fetch(transport.as_ref(), &hop, &bounds, &Clock::system()))
-            .map_err(FetchFailure::into_error)
+        runtime.block_on(async {
+            follow(
+                hop,
+                &following,
+                &PassGate,
+                FollowRuntime {
+                    clock: &clock,
+                    owner: &owner,
+                    work: &work,
+                },
+                |next| async { fetch(&transport, &next, &bounds, &clock).await },
+            )
+            .await
+            .map_err(|stop| match stop {
+                Stop::Failed(failure) => failure.into_error(),
+                other => panic!("unexpected chain stop: {other:?}"),
+            })
+        })
     };
 
     for path in ["/bare-cr-cookie", "/bare-cr-redirect", "/nul", "/no-colon"] {
@@ -535,14 +636,12 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
         );
     }
 
-    // Subsequent control request must carry zero injected cookies, while
-    // lone-LF and folded responses succeed cleanly.
+    // Subsequent control request must carry zero injected cookies and zero
+    // redirects, while lone-LF and folded responses succeed cleanly.
     assert_eq!(call("/control").unwrap().body.as_ref(), b"control");
     assert_eq!(call("/lone-lf").unwrap().body.as_ref(), b"lone-lf");
-    let folded = call("/folded").unwrap();
-    assert_eq!(folded.body.as_ref(), b"folded");
+    assert_eq!(call("/folded").unwrap().body.as_ref(), b"folded");
     assert_eq!(call("/control").unwrap().body.as_ref(), b"control");
-
     assert_eq!(
         redirect_hits.load(Ordering::SeqCst),
         0,
@@ -553,5 +652,27 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
         "no injected cookie may appear on subsequent requests: {:?}",
         seen_cookies.lock().unwrap()
     );
+
+    // Non-vacuous positive controls: valid Set-Cookie IS stored and sent on
+    // `/control`, and valid 302 Location IS followed to `/redirected`.
+    assert_eq!(call("/valid-cookie").unwrap().body.as_ref(), b"legit");
+    assert_eq!(call("/control").unwrap().body.as_ref(), b"control");
+    let after_valid_cookie = seen_cookies.lock().unwrap().clone();
+    assert!(
+        after_valid_cookie
+            .iter()
+            .any(|line| line.contains("legit=1") && !line.contains("injected=1")),
+        "positive control proves cookie jar is active while injected cookie stayed absent: {after_valid_cookie:?}"
+    );
+    assert_eq!(
+        call("/valid-redirect").unwrap().body.as_ref(),
+        b"redirected"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        1,
+        "positive control proves redirect driver follows valid 302 Location"
+    );
+    runtime.block_on(owner.stop());
     runtime.block_on(server).unwrap();
 }

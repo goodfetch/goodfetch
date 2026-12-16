@@ -1,6 +1,8 @@
 // Modified by Goodfetch (2026-11-14): `HttpConnector` wraps hyper-util's
 // connector and opens the client's TCP connections through the service
 // `ClientBuilder::tcp_connector` gave, when it gave one.
+// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
+// post-TLS decrypted bytes read on each established `Conn` per destination URI.
 #[cfg(feature = "__tls")]
 use http::header::HeaderValue;
 #[cfg(feature = "__tls")]
@@ -21,6 +23,7 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -37,6 +40,10 @@ use sealed::{Conn, Unnameable};
 /// The service a client opens its TCP connections through when
 /// `ClientBuilder::tcp_connector` gave one.
 pub(crate) type TcpConnector = BoxCloneSyncService<Uri, tokio::net::TcpStream, BoxError>;
+
+/// Observes decrypted bytes read from each established connection for a
+/// destination URI.
+pub(crate) type ReadObserver = Arc<dyn Fn(&Uri) -> Arc<AtomicU64> + Send + Sync>;
 
 /// hyper-util's HTTP connector, which opens the client's TCP connections,
 /// or, when a [`TcpConnector`] is set, that connector, with the client's
@@ -151,6 +158,7 @@ pub(crate) struct ConnectorBuilder {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: verbose::Wrapper,
+    read_observer: Option<ReadObserver>,
     timeout: Option<Duration>,
     #[cfg(feature = "__tls")]
     nodelay: bool,
@@ -174,6 +182,7 @@ where {
             inner: self.inner,
             proxies: self.proxies,
             verbose: self.verbose,
+            read_observer: self.read_observer,
             #[cfg(feature = "__tls")]
             nodelay: self.nodelay,
             #[cfg(feature = "__tls")]
@@ -292,6 +301,7 @@ where {
             inner: Inner::Http(http),
             proxies,
             verbose: verbose::OFF,
+            read_observer: None,
             timeout: None,
             #[cfg(feature = "socks")]
             resolver: None,
@@ -402,6 +412,7 @@ where {
             inner: Inner::NativeTls(http, tls),
             proxies,
             verbose: verbose::OFF,
+            read_observer: None,
             nodelay,
             tls_info,
             user_agent,
@@ -477,6 +488,7 @@ where {
             },
             proxies,
             verbose: verbose::OFF,
+            read_observer: None,
             nodelay,
             tls_info,
             user_agent,
@@ -496,6 +508,10 @@ where {
 
     pub(crate) fn set_verbose(&mut self, enabled: bool) {
         self.verbose.0 = enabled;
+    }
+
+    pub(crate) fn set_read_observer(&mut self, observer: Option<ReadObserver>) {
+        self.read_observer = observer;
     }
 
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
@@ -565,6 +581,7 @@ pub(crate) struct ConnectorService {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: verbose::Wrapper,
+    read_observer: Option<ReadObserver>,
     /// When there is a single timeout layer and no other layers,
     /// we embed it directly inside our base Service::call().
     /// This lets us avoid an extra `Box::pin` indirection layer
@@ -639,6 +656,7 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: io }),
                         is_proxy: false,
                         tls_info: self.tls_info,
+                        read_bytes: None,
                     });
                 }
             }
@@ -664,6 +682,7 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
                         is_proxy: false,
                         tls_info: false,
+                        read_bytes: None,
                     });
                 }
             }
@@ -674,6 +693,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(TokioIo::new(conn)),
                     is_proxy: false,
                     tls_info: false,
+                    read_bytes: None,
                 });
             }
         }
@@ -686,6 +706,7 @@ impl ConnectorService {
                 inner: self.verbose.wrap(TokioIo::new(tcp)),
                 is_proxy: false,
                 tls_info: false,
+                read_bytes: None,
             })
             .map_err(Into::into)
     }
@@ -699,6 +720,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(io),
                     is_proxy,
                     tls_info: false,
+                    read_bytes: None,
                 })
             }
             #[cfg(feature = "__native-tls")]
@@ -731,12 +753,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        read_bytes: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        read_bytes: None,
                     })
                 }
             }
@@ -763,12 +787,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        read_bytes: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        read_bytes: None,
                     })
                 }
             }
@@ -816,6 +842,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(io),
                     is_proxy,
                     tls_info: false,
+                    read_bytes: None,
                 })
             }
             #[cfg(feature = "__native-tls")]
@@ -829,12 +856,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        read_bytes: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        read_bytes: None,
                     })
                 }
             }
@@ -848,12 +877,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        read_bytes: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        read_bytes: None,
                     })
                 }
             }
@@ -914,6 +945,7 @@ impl ConnectorService {
                         }),
                         is_proxy: false,
                         tls_info: false,
+                        read_bytes: None,
                     });
                 }
             }
@@ -961,6 +993,7 @@ impl ConnectorService {
                         }),
                         is_proxy: false,
                         tls_info: false,
+                        read_bytes: None,
                     });
                 }
             }
@@ -996,6 +1029,18 @@ where
     }
 }
 
+async fn attach_read_bytes<F>(
+    f: F,
+    read_bytes: Option<Arc<AtomicU64>>,
+) -> Result<Conn, BoxError>
+where
+    F: Future<Output = Result<Conn, BoxError>>,
+{
+    let mut conn = f.await?;
+    conn.read_bytes = read_bytes;
+    Ok(conn)
+}
+
 impl Service<Uri> for ConnectorService {
     type Response = Conn;
     type Error = BoxError;
@@ -1008,28 +1053,29 @@ impl Service<Uri> for ConnectorService {
     fn call(&mut self, dst: Uri) -> Self::Future {
         log::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
+        let read_bytes = self.read_observer.as_ref().map(|observer| observer(&dst));
 
         // Local transports (UDS, Windows Named Pipes) skip proxies
         #[cfg(any(unix, target_os = "windows"))]
         if self.should_use_local_transport() {
-            return Box::pin(with_timeout(
-                self.clone().connect_local_transport(dst),
-                timeout,
+            return Box::pin(attach_read_bytes(
+                with_timeout(self.clone().connect_local_transport(dst), timeout),
+                read_bytes,
             ));
         }
 
         for prox in self.proxies.iter() {
             if let Some(intercepted) = prox.intercept(&dst) {
-                return Box::pin(with_timeout(
-                    self.clone().connect_via_proxy(dst, intercepted),
-                    timeout,
+                return Box::pin(attach_read_bytes(
+                    with_timeout(self.clone().connect_via_proxy(dst, intercepted), timeout),
+                    read_bytes,
                 ));
             }
         }
 
-        Box::pin(with_timeout(
-            self.clone().connect_with_maybe_proxy(dst, false),
-            timeout,
+        Box::pin(attach_read_bytes(
+            with_timeout(self.clone().connect_with_maybe_proxy(dst, false), timeout),
+            read_bytes,
         ))
     }
 }
@@ -1429,6 +1475,7 @@ pub(crate) mod sealed {
             pub(super) is_proxy: bool,
             // Only needed for __tls, but #[cfg()] on fields breaks pin_project!
             pub(super) tls_info: bool,
+            pub(super) read_bytes: Option<Arc<AtomicU64>>,
         }
     }
 
@@ -1454,10 +1501,29 @@ pub(crate) mod sealed {
         fn poll_read(
             self: Pin<&mut Self>,
             cx: &mut Context,
-            buf: ReadBufCursor<'_>,
+            mut buf: ReadBufCursor<'_>,
         ) -> Poll<io::Result<()>> {
             let this = self.project();
-            Read::poll_read(this.inner, cx, buf)
+            let Some(counter) = this.read_bytes.as_ref() else {
+                return Read::poll_read(this.inner, cx, buf);
+            };
+            // SAFETY: Passing to a ReadBuf will never de-initialize any bytes.
+            let mut rbuf = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
+            match Read::poll_read(this.inner, cx, rbuf.unfilled()) {
+                Poll::Ready(Ok(())) => {
+                    let len = rbuf.filled().len();
+                    if len > 0 {
+                        counter.fetch_add(len as u64, Ordering::Release);
+                    }
+                    // SAFETY: The two cursors were for the same buffer. What was
+                    // filled in one is safe in the other.
+                    unsafe {
+                        buf.advance(len);
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
         }
     }
 

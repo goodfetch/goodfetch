@@ -217,6 +217,7 @@ mod resend_matrix {
         seen_reuse: Mutex<Vec<Reuse>>,
         aborted: Arc<Mutex<usize>>,
         trace: Option<RequestLog>,
+        charging: Option<(goodfetch_engine::ledger::RunCharging, Option<String>)>,
     }
 
     impl Scripted {
@@ -226,13 +227,32 @@ mod resend_matrix {
                 seen_reuse: Mutex::new(Vec::new()),
                 aborted: Arc::new(Mutex::new(0)),
                 trace,
+                charging: None,
             }
+        }
+
+        fn with_charging(
+            mut self,
+            charging: goodfetch_engine::ledger::RunCharging,
+            proxy_kind: Option<String>,
+        ) -> Self {
+            self.charging = Some((charging, proxy_kind));
+            self
         }
     }
 
     impl Transport for Scripted {
         fn resend_trace(&self) -> Option<&RequestLog> {
             self.trace.as_ref()
+        }
+
+        fn resend_charging(
+            &self,
+            _url: &Url,
+        ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+            self.charging
+                .as_ref()
+                .map(|(charging, kind)| (charging, kind.as_deref()))
         }
 
         fn send<'a>(&'a self, _hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
@@ -482,6 +502,395 @@ mod resend_matrix {
             ]
             .map(|row| work.read(row)),
             [0, 0, 0, 0, 0]
+        );
+    }
+
+    /// Transport resend accounting through stacked production wrappers
+    /// (`WithJar` -> `Cached`/`Teed` -> `WarcTap`/`TappedBody`), verifying:
+    /// - proxied resend charges `PROXY_BYTES` > 0 under its proxy kind,
+    /// - `REQUESTS` == 0 (never charges a second request),
+    /// - `E3` covered charge does 0 ledger SQL statements (`Row::ChargeStatements`),
+    /// - direct (unproxied) `Reqwest` and `Wreq` return `None` from `resend_charging`
+    ///   so direct resends charge 0 `PROXY_BYTES`,
+    /// - wrapped `Body::protocol()` (`"h2"`) and `Body::abort()` survive `Teed` and
+    ///   `TappedBody` on `421` resends,
+    /// - original hop's Politeness `Permit` is preserved with 0 extra Politeness
+    ///   starts or crawl retries (ADR 0118, #4916 AC3).
+    #[test]
+    fn wrapped_resend_charges_proxied_bytes_zero_requests_preserves_permit_and_skips_direct_proxy_bytes()
+     {
+        use std::collections::BTreeMap;
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::dns::{HostMapping, ResolverSource};
+        use goodfetch_engine::egress::Policy;
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::{Ending, Holder, Politeness, PolitenessOptions, Taken};
+        use goodfetch_engine::response_cache::{Caching, ResponseCache, ResponseSource};
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::runs::{EndedBy, Start, Started};
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_engine::tls::{CertificateExceptions, Trust};
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine,
+            Handler, Identity,
+        };
+        use goodfetch_protocol::catalog::{
+            Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+        };
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_protocol::foxhound::warc::WarcContent;
+        use goodfetch_protocol::response_cache::CacheMode;
+        use goodfetch_protocol::run::{RunId, RunKind, Tags};
+        use goodfetch_protocol::usage::PROXY_BYTES;
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::cookies::{Jar, WithJar};
+        use crate::transports::{Reqwest, TransportConfig, Wreq};
+        use crate::warc::{WarcCapture, wrap as wrap_warc};
+        use crate::{HttpProfile, cached_transport};
+
+        const RESEND_ACCOUNTING_OP: Operation = Operation {
+            name: "test.resend_accounting",
+            description: "Verifies wrapped resend trace, Usage charging, E3 statements, and Permit preservation.",
+            class: OperationClass::Effect,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: schema_of::<Value>,
+            result: schema_of::<Value>,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+        };
+
+        async fn op(params: Value, context: CallContext) -> Result<Value, CallError> {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let proxied = params["proxied"].as_bool().unwrap();
+            let started = context
+                .runs()
+                .start(Start {
+                    run_id: Some(run_id.clone()),
+                    tags: Tags::default(),
+                    kind: RunKind::Collie,
+                    needs: Product::Collie,
+                    inputs: BTreeMap::new(),
+                    ended_by: EndedBy::Finish,
+                    initialize: None,
+                    policy_version: None,
+                    weakened: Vec::new(),
+                    binding: None,
+                    clean_up_digest: None,
+                    checkpoint_interval: None,
+                    timeout: None,
+                    settings: None,
+                    detached: false,
+                })
+                .await
+                .map_err(goodfetch_engine::run::start_error)?;
+            let Started::New(run) = started else {
+                panic!("run already existed");
+            };
+
+            let clock = run.identity.clock().clone();
+            let work = context.runs().counted_work();
+
+            // Direct Reqwest and Wreq without proxy must return None from resend_charging
+            // even when `.with_resend_charging(...)` is attached.
+            let cfg = TransportConfig {
+                trust: Trust::default_roots(),
+                exceptions: CertificateExceptions::default(),
+                client_certificates: None,
+                proxy: None,
+                resolve: HostMapping::default(),
+                egress: Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                clock: clock.clone(),
+                resolver: ResolverSource::system(),
+                local: None,
+                delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+            };
+            let direct_reqwest = Reqwest::new(cfg.clone())
+                .unwrap()
+                .with_resend_charging(run.charging.clone(), None);
+            let direct_wreq = Wreq::new(cfg, HttpProfile::default())
+                .unwrap()
+                .with_resend_charging(run.charging.clone(), None);
+            let target_url = Url::parse("https://site.test/item").unwrap();
+            assert!(
+                direct_reqwest.resend_charging(&target_url).is_none(),
+                "direct Reqwest must never expose PROXY_BYTES resend charging"
+            );
+            assert!(
+                direct_wreq.resend_charging(&target_url).is_none(),
+                "direct Wreq must never expose PROXY_BYTES resend charging"
+            );
+
+            // Warm a PROXY_BYTES slice so the resend charge is a covered charge (E3).
+            let warm_bytes = if proxied {
+                run.charging
+                    .charge_part(PROXY_BYTES, "residential", 1, None)
+                    .await
+                    .unwrap();
+                1_u64
+            } else {
+                0_u64
+            };
+
+            // Acquire one Politeness Permit for `site.test` and verify the transport resend
+            // keeps it with zero extra starts / round trips.
+            let mut layers = Layers::default();
+            let raw = json!({ "politeness": { "domain": { "concurrency": 1 } } });
+            layers.run = Values::read(
+                SettingsLayer::Run,
+                raw.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap();
+            let settings = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+            let politeness_owner = TaskOwner::root(BlockingPolicy::Inline);
+            let politeness =
+                Politeness::in_memory(&PolitenessOptions::default(), &politeness_owner).unwrap();
+            let holder = Holder {
+                run_id: run_id.as_str().to_owned(),
+                epoch: 1,
+                run_folder: run.identity.folder().to_path_buf(),
+                delegates: false,
+            };
+            let rule = goodfetch_frontier::domain_rule(&settings, Entropy::seeded(1));
+            let Taken::Granted(permit) = politeness
+                .take("site.test", &holder, rule.clone(), clock.wall())
+                .await
+                .unwrap()
+            else {
+                panic!("expected initial Politeness permit");
+            };
+
+            let log = RequestLog::new(&run.trace);
+            let mut inner = Scripted::new(
+                vec![
+                    Outcome::Ok {
+                        status: 421,
+                        reused: false,
+                        protocol: "h2",
+                        cut: false,
+                    },
+                    ok_200(),
+                ],
+                Some(log),
+            );
+            if proxied {
+                inner = inner.with_charging(run.charging.clone(), Some("residential".to_owned()));
+            }
+            let aborted = Arc::clone(&inner.aborted);
+
+            // Stack production wrappers: WithJar -> Cached (Teed) -> WarcTap (TappedBody) -> Scripted.
+            let warc_capture = WarcCapture::new(
+                WarcContent::All,
+                Masks::new().for_run(Redaction::On),
+                clock.clone(),
+                run.identity.owner().state_owner(),
+            );
+            let warc_wrapped = wrap_warc(warc_capture, Arc::new(inner));
+            let cache_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let cache = ResponseCache::of(
+                run.identity.folder().join("cache"),
+                None,
+                Arc::clone(&cache_owner),
+                CountedWork::default(),
+            );
+            let caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate),
+                "tester",
+                run_id.clone(),
+                clock.clone(),
+            )
+            .unwrap();
+            let cached_wrapped = cached_transport(&caching, warc_wrapped);
+            let jar = Arc::new(Jar::new(clock.clone()));
+            let wrapped = WithJar {
+                transport: cached_wrapped,
+                jar,
+            };
+
+            let statements_before = work.read(Row::ChargeStatements);
+            let second_copies_before = work.read(Row::SecondCopyRoundTrips);
+            let politeness_reads_before = work.read(Row::PolitenessReadRoundTrips);
+
+            let fetched = fetch(&wrapped, &hop(false), &bounds(), &clock)
+                .await
+                .unwrap();
+
+            let statements_delta = work.read(Row::ChargeStatements) - statements_before;
+            let second_copies_delta = work.read(Row::SecondCopyRoundTrips) - second_copies_before;
+            let politeness_reads_delta =
+                work.read(Row::PolitenessReadRoundTrips) - politeness_reads_before;
+
+            assert_eq!(fetched.status, 200);
+            assert_eq!(
+                *aborted.lock(),
+                1,
+                "Body::abort() must propagate through Teed + TappedBody on 421 resend"
+            );
+            assert_eq!(
+                second_copies_delta, 0,
+                "transport resend must not acquire a second Politeness copy"
+            );
+            assert_eq!(
+                politeness_reads_delta, 0,
+                "transport resend must not start a new Politeness turn"
+            );
+            assert_eq!(
+                statements_delta, 0,
+                "E3: covered PROXY_BYTES resend charge must execute 0 SQLite statements"
+            );
+
+            // Original Permit is still uniquely held (a second take_beside with max_concurrency=1
+            // sees the slot still occupied by the original permit).
+            let beside = politeness
+                .take_beside("site.test", &holder, rule.clone(), clock.wall())
+                .await
+                .unwrap();
+            assert!(
+                !matches!(beside, Taken::Granted(_)),
+                "original Permit must remain held across the transport resend"
+            );
+            politeness
+                .give_back(permit, rule, Ending::Done, clock.wall())
+                .await
+                .unwrap();
+            politeness_owner.stop().await;
+            cache_owner.stop().await;
+
+            Ok(json!({
+                "warm_bytes": warm_bytes,
+                "run_folder": run.identity.folder().to_string_lossy(),
+            }))
+        }
+
+        let run_case = |run_id: &str, proxied: bool| {
+            let env = TestEnv::new();
+            let identity = Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(
+                    Contribution::new("test").with_handler(Handler::new(&RESEND_ACCOUNTING_OP, op)),
+                );
+            let engine = Engine::new(identity, &composition).unwrap();
+            let answers = goodfetch_test_support::runtime().block_on(async {
+                let deps = Dependencies {
+                    environment: BTreeMap::new(),
+                    keychain: goodfetch_engine::secrets::Keychain::absent(),
+                    home: Home::new(env.home().to_owned()),
+                    clock: Clock::paused(env.start_time()),
+                    entropy: Entropy::seeded(env.seed()),
+                    blocking: BlockingPolicy::Inline,
+                    run_state_location: RunStateLocation::PerMajor,
+                    run_state: RunStateOptions::default(),
+                    politeness: PolitenessOptions::default(),
+                };
+                let (network, dialer) = transport::in_memory();
+                let client = async {
+                    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let mut call = async |id: i64, method: &str, params: Value| {
+                        let mut line = serde_json::to_vec(
+                            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                        )
+                        .unwrap();
+                        line.push(b'\n');
+                        writer.write_all(&line).await.unwrap();
+                        loop {
+                            let line = lines.next_line().await.unwrap().unwrap();
+                            let msg: Value = serde_json::from_str(&line).unwrap();
+                            if msg["id"] == json!(id) {
+                                return msg;
+                            }
+                        }
+                    };
+                    let _ = call(
+                        0,
+                        "hello",
+                        json!({
+                            "protocol_version": "0.1",
+                            "surface": "rust",
+                            "needs": "collie",
+                            "product_version": "1.4.0",
+                        }),
+                    )
+                    .await;
+                    let a = call(
+                        1,
+                        "test.resend_accounting",
+                        json!({ "run_id": run_id, "proxied": proxied }),
+                    )
+                    .await;
+                    let b = call(2, "run.finish", json!({ "run_id": run_id })).await;
+                    let c = call(3, "run.usage", json!({ "run_id": run_id })).await;
+                    drop(call);
+                    writer.shutdown().await.unwrap();
+                    (a, b, c)
+                };
+                let (served, answers) =
+                    tokio::join!(engine.run_attached(Network::InMemory(network), deps), client);
+                served.unwrap();
+                answers
+            });
+
+            assert!(answers.0.get("result").is_some(), "{:?}", answers.0);
+            assert!(answers.1.get("result").is_some(), "{:?}", answers.1);
+            let run_folder =
+                std::path::PathBuf::from(answers.0["result"]["run_folder"].as_str().unwrap());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test reads the Run trace file after run.finish flushed it"
+            )]
+            let raw = std::fs::read_to_string(run_folder.join(RUN_TRACE_REQUESTS)).unwrap();
+            let entries: Vec<Value> = raw
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["event"], TRANSPORT_RESEND);
+            assert_eq!(entries[0]["data"]["reason"], "misdirected_request_421");
+            assert_eq!(
+                entries[0]["data"]["protocol"], "h2",
+                "Body::protocol() must survive WithJar/Cached/WarcTap wrapping"
+            );
+            answers.2["result"].clone()
+        };
+
+        let proxied_usage = run_case("resend-proxied", true);
+        let proxied_bytes = proxied_usage["proxy_bytes"].as_u64().unwrap();
+        assert!(
+            proxied_bytes > 1,
+            "proxied resend must charge PROXY_BYTES beyond the 1-byte warmup: {proxied_usage}"
+        );
+        assert_eq!(
+            proxied_usage["requests"].as_u64().unwrap_or(0),
+            0,
+            "transport resend must never increment REQUESTS: {proxied_usage}"
+        );
+
+        let direct_usage = run_case("resend-direct", false);
+        assert_eq!(
+            direct_usage["proxy_bytes"].as_u64().unwrap_or(0),
+            0,
+            "direct resend must charge 0 PROXY_BYTES: {direct_usage}"
+        );
+        assert_eq!(
+            direct_usage["requests"].as_u64().unwrap_or(0),
+            0,
+            "direct resend must charge 0 REQUESTS: {direct_usage}"
         );
     }
 }

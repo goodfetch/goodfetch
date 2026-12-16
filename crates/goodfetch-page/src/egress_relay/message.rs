@@ -180,11 +180,14 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
             if trailers > HEAD_LIMIT {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            to.write_all(&line).await?;
-            passed = passed.saturating_add(widened(line.len()));
             if line == b"\r\n" {
+                to.write_all(&line).await?;
+                passed = passed.saturating_add(widened(line.len()));
                 return Ok(passed);
             }
+            validate_trailer_line(&line)?;
+            to.write_all(&line).await?;
+            passed = passed.saturating_add(widened(line.len()));
         }
     }
 
@@ -235,6 +238,51 @@ fn chunk_size(line: &[u8]) -> io::Result<u64> {
     }
     let digits = std::str::from_utf8(&line[..digits]).map_err(|_| invalid())?;
     u64::from_str_radix(digits, 16).map_err(|_| invalid())
+}
+
+/// Validates a non-empty chunked trailer field line against bare CR, NUL, and
+/// missing-colon smuggling before forwarding it (ADRs 0067 and 0118).
+fn validate_trailer_line(line: &[u8]) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let content = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .ok_or_else(invalid)?;
+    if content.is_empty() || content.contains(&b'\r') || content.contains(&0) {
+        return Err(invalid());
+    }
+    if !content.starts_with(b" ") && !content.starts_with(b"\t") {
+        let colon = content
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or_else(invalid)?;
+        if colon == 0 || content[..colon].iter().any(|b| !is_tchar(*b)) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// RFC 9110 §5.6.2 token character (`tchar`).
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 #[cfg(test)]

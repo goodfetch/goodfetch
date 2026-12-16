@@ -194,37 +194,58 @@ use std::sync::Arc;
 #[test]
 fn origin_pool_state_proves_idle_reuse_and_fails_closed_when_uncertain() {
     let pool = OriginPoolState::default();
-    let origin: Arc<str> = Arc::from("http://site.test:80");
+    let origin: Arc<str> = Arc::from("http://site.test");
+    let uri: http::Uri = "http://site.test:80/".parse().unwrap();
 
     // Fresh origin with no completed idle HTTP/1.1 connection fails closed.
-    assert!(!pool.checkout(Arc::clone(&origin)).finish_head());
+    let fresh = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(!fresh.reused_idle);
+    assert!(!fresh.zero_response_bytes);
 
-    // After positive idle mark, an uncontested checkout with zero connects succeeds
-    // and consumes that idle connection token.
+    // Without an observed read counter, `zero_response_bytes` fails closed
+    // even when `reused_idle` is true.
     pool.mark_idle(&origin);
-    assert!(pool.checkout(Arc::clone(&origin)).finish_head());
-    assert!(!pool.checkout(Arc::clone(&origin)).finish_head());
+    let unobserved = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(unobserved.reused_idle);
+    assert!(!unobserved.zero_response_bytes);
+
+    // Once observed, zero decrypted response bytes proves `ClosedAtReuse`,
+    // while even 1 received byte disqualifies `zero_response_bytes`.
+    let counter = pool.read_counter_for_uri(&uri);
+    pool.mark_idle(&origin);
+    let zero_bytes = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(zero_bytes.reused_idle);
+    assert!(zero_bytes.zero_response_bytes);
+
+    pool.mark_idle(&origin);
+    let partial_head = pool.checkout(Arc::clone(&origin));
+    counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let partial_outcome = partial_head.finish_head();
+    assert!(partial_outcome.reused_idle);
+    assert!(!partial_outcome.zero_response_bytes);
 
     // A connect observed during checkout fails closed even if idle_http1 > 0.
     pool.mark_idle(&origin);
     let checkout = pool.checkout(Arc::clone(&origin));
     pool.note_connect();
-    assert!(!checkout.finish_head());
+    assert!(!checkout.finish_head().reused_idle);
 
     // Concurrent checkouts on the same origin taint both sides (fail closed).
     pool.mark_idle(&origin);
     pool.mark_idle(&origin);
     let first = pool.checkout(Arc::clone(&origin));
     let second = pool.checkout(Arc::clone(&origin));
-    assert!(!first.finish_head());
-    assert!(!second.finish_head());
+    assert!(!first.finish_head().reused_idle);
+    assert!(!second.finish_head().reused_idle);
 
     // Dropped (cancelled) checkout frees `in_flight` cleanly.
     pool.mark_idle(&origin);
     let cancelled = pool.checkout(Arc::clone(&origin));
     drop(cancelled);
     pool.mark_idle(&origin);
-    assert!(pool.checkout(Arc::clone(&origin)).finish_head());
+    let recovered = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(recovered.reused_idle);
+    assert!(recovered.zero_response_bytes);
 }
 
 #[test]

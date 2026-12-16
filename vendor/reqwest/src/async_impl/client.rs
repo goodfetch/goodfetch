@@ -1,10 +1,13 @@
 // Modified by Goodfetch (2026-11-14): `ClientBuilder::tcp_connector`, the
 // service the client opens its TCP connections through, in place of its own.
+// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
+// post-TLS decrypted bytes read on each established `Conn` per destination URI.
 #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
 use std::any::Any;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -51,7 +54,7 @@ use crate::{IntoUrl, Method, Proxy, Url};
 use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
 use http::uri::Scheme;
 use http::Uri;
-use crate::connect::{HttpConnector, TcpConnector};
+use crate::connect::{HttpConnector, ReadObserver, TcpConnector};
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::TlsConnector;
 use pin_project_lite::pin_project;
@@ -205,6 +208,7 @@ struct Config {
     tls: TlsBackend,
     connector_layers: Vec<BoxedConnectorLayer>,
     tcp_connector: Option<TcpConnector>,
+    read_observer: Option<ReadObserver>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
     http1_title_case_headers: bool,
@@ -334,6 +338,7 @@ impl ClientBuilder {
                 tls: TlsBackend::default(),
                 connector_layers: Vec::new(),
                 tcp_connector: None,
+                read_observer: None,
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
                 http1_title_case_headers: false,
@@ -928,6 +933,7 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        connector_builder.set_read_observer(config.read_observer);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -2515,6 +2521,16 @@ impl ClientBuilder {
         self.config.tcp_connector = Some(BoxCloneSyncService::new(
             connector.map_err(Into::into),
         ));
+        self
+    }
+
+    /// Observes decrypted bytes read from each established connection for a
+    /// destination URI.
+    pub fn read_observer<F>(mut self, observer: F) -> ClientBuilder
+    where
+        F: Fn(&Uri) -> Arc<AtomicU64> + Send + Sync + 'static,
+    {
+        self.config.read_observer = Some(Arc::new(observer));
         self
     }
 }

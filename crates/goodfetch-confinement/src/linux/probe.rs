@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::limits::Resource;
 use super::{ConfineError, Mechanism, MechanismKind, SIGNAL_SCOPE_ABI};
 use crate::policy::Policy;
-use crate::probes::{Access, Arg, Errno, Outcome};
+use crate::probes::{Access, Arg, Outcome, UnixErrno, classify_unix_errno, unix_errno_number};
 use crate::seccomp::Call;
 
 /// The probe to make, confined to `policy` first when there is one, with
@@ -112,31 +112,20 @@ const FAULTS: &[(Fault, u8)] = &[
 impl Report {
     /// An error by its number on this OS.
     pub fn errno(number: i32) -> Self {
-        let Ok(number) = u8::try_from(number) else {
-            return Self::Fault(Fault::ErrnoOutOfRange);
-        };
-        if number >= MECHANISM_BASE - ERRNO_BASE {
-            return Self::Fault(Fault::ErrnoOutOfRange);
+        match classify_unix_errno(number, MECHANISM_BASE - ERRNO_BASE) {
+            UnixErrno::Known(errno) => Self::Outcome(Outcome::Errno(errno)),
+            UnixErrno::Other(number) => Self::OtherErrno(number),
+            UnixErrno::OutOfRange => Self::Fault(Fault::ErrnoOutOfRange),
         }
-        ERRNOS
-            .iter()
-            .find(|(_, known)| i32::from(number) == *known)
-            .map_or(Self::OtherErrno(number), |(errno, _)| {
-                Self::Outcome(Outcome::Errno(*errno))
-            })
     }
 
     pub fn status(self) -> u8 {
         match self {
             Self::Outcome(Outcome::Ok) => 0,
             Self::Outcome(Outcome::Exit(status)) => status,
-            Self::Outcome(Outcome::Errno(errno)) => ERRNO_BASE.saturating_add(
-                ERRNOS
-                    .iter()
-                    .find(|(known, _)| *known == errno)
-                    .and_then(|(_, number)| u8::try_from(*number).ok())
-                    .expect("invariant: `ERRNOS` numbers every `Errno`, each below 100"),
-            ),
+            Self::Outcome(Outcome::Errno(errno)) => {
+                ERRNO_BASE.saturating_add(unix_errno_number(errno))
+            }
             Self::OtherErrno(number) => ERRNO_BASE.saturating_add(number),
             Self::Mechanism(Mechanism::Landlock { abi } | Mechanism::PidNamespace { abi }) => {
                 MECHANISM_BASE.saturating_add(abi)
@@ -186,18 +175,47 @@ impl From<&ConfineError> for Fault {
     }
 }
 
-/// The probe tables' errors by their numbers on Linux.
-const ERRNOS: &[(Errno, i32)] = &[
-    (Errno::Eperm, libc::EPERM),
-    (Errno::Enoent, libc::ENOENT),
-    (Errno::Esrch, libc::ESRCH),
-    (Errno::Ebadf, libc::EBADF),
-    (Errno::Echild, libc::ECHILD),
-    (Errno::Eacces, libc::EACCES),
-    (Errno::Efault, libc::EFAULT),
-    (Errno::Einval, libc::EINVAL),
-    (Errno::Erofs, libc::EROFS),
-    (Errno::Erange, libc::ERANGE),
-    (Errno::Enosys, libc::ENOSYS),
-    (Errno::Eopnotsupp, libc::EOPNOTSUPP),
-];
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{ERRNO_BASE, Fault, Report};
+    use crate::probes::{Outcome, UNIX_ERRNOS};
+
+    #[test]
+    fn every_unix_errno_round_trips_through_linux_report_status() {
+        for &(errno, raw) in UNIX_ERRNOS {
+            let report = Report::errno(raw);
+            assert_eq!(report, Report::Outcome(Outcome::Errno(errno)));
+            let status = report.status();
+            let raw_u8 = u8::try_from(raw).unwrap();
+            assert_eq!(status, ERRNO_BASE + raw_u8);
+            assert_eq!(Report::of_status(status), Some(report));
+        }
+    }
+
+    #[rstest]
+    #[case::zero(0, 0)]
+    #[case::eagain(libc::EAGAIN, u8::try_from(libc::EAGAIN).unwrap())]
+    #[case::highest_in_range(99, 99)]
+    fn unknown_in_range_errno_round_trips_as_other_errno(#[case] raw: i32, #[case] expected: u8) {
+        let report = Report::errno(raw);
+        assert_eq!(report, Report::OtherErrno(expected));
+        assert_eq!(report.status(), ERRNO_BASE + expected);
+        assert_eq!(Report::of_status(report.status()), Some(report));
+    }
+
+    #[rstest]
+    #[case::negative_one(-1)]
+    #[case::i32_min(i32::MIN)]
+    #[case::at_mechanism_boundary(100)]
+    #[case::above_mechanism_boundary(101)]
+    #[case::u8_max(255)]
+    #[case::above_u8(256)]
+    #[case::i32_max(i32::MAX)]
+    fn out_of_range_errno_maps_to_fault_and_round_trips(#[case] raw: i32) {
+        let report = Report::errno(raw);
+        assert_eq!(report, Report::Fault(Fault::ErrnoOutOfRange));
+        assert_eq!(Report::of_status(report.status()), Some(report));
+    }
+}

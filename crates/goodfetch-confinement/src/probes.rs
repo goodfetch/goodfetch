@@ -448,6 +448,70 @@ impl Errno {
     }
 }
 
+/// The probe tables' errors by their numbers on this Unix OS.
+#[cfg(unix)]
+pub(crate) const UNIX_ERRNOS: &[(Errno, i32)] = &[
+    (Errno::Eperm, libc::EPERM),
+    (Errno::Enoent, libc::ENOENT),
+    (Errno::Esrch, libc::ESRCH),
+    (Errno::Ebadf, libc::EBADF),
+    (Errno::Echild, libc::ECHILD),
+    (Errno::Eacces, libc::EACCES),
+    (Errno::Efault, libc::EFAULT),
+    (Errno::Einval, libc::EINVAL),
+    (Errno::Erofs, libc::EROFS),
+    (Errno::Erange, libc::ERANGE),
+    (Errno::Enosys, libc::ENOSYS),
+    (Errno::Eopnotsupp, libc::EOPNOTSUPP),
+];
+
+/// Result of classifying a raw Unix `errno` against a probe exit-status range
+/// `0..max_exclusive`.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnixErrno {
+    /// A known probe-table error.
+    Known(Errno),
+    /// An in-range OS error that no probe table names.
+    Other(u8),
+    /// Negative or `>= max_exclusive`, so it has no probe exit status.
+    OutOfRange,
+}
+
+/// Classifies a raw Unix `errno` value within `0..max_exclusive`.
+#[cfg(unix)]
+#[must_use]
+pub(crate) fn classify_unix_errno(number: i32, max_exclusive: u8) -> UnixErrno {
+    let Ok(number) = u8::try_from(number) else {
+        return UnixErrno::OutOfRange;
+    };
+    if number >= max_exclusive {
+        return UnixErrno::OutOfRange;
+    }
+    unix_errno_of_number(number).map_or(UnixErrno::Other(number), UnixErrno::Known)
+}
+
+/// Looks up the probe-table [`Errno`] for an OS error number on this Unix OS.
+#[cfg(unix)]
+#[must_use]
+pub(crate) fn unix_errno_of_number(number: u8) -> Option<Errno> {
+    UNIX_ERRNOS
+        .iter()
+        .find(|(_, known)| i32::from(number) == *known)
+        .map(|(errno, _)| *errno)
+}
+
+/// Returns this Unix OS's numeric error code for `errno`.
+#[cfg(unix)]
+#[must_use]
+pub(crate) fn unix_errno_number(errno: Errno) -> u8 {
+    UNIX_ERRNOS
+        .iter()
+        .find(|(known, _)| *known == errno)
+        .and_then(|(_, number)| u8::try_from(*number).ok())
+        .expect("invariant: `UNIX_ERRNOS` numbers every `Errno` within `u8`")
+}
+
 /// Why a probe table does not match the rules it probes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mismatch {
@@ -694,3 +758,70 @@ pub(crate) fn check_os_table(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod unix_errno_tests {
+    use rstest::rstest;
+
+    use super::{
+        ERRNOS, Errno, UNIX_ERRNOS, UnixErrno, classify_unix_errno, unix_errno_number,
+        unix_errno_of_number,
+    };
+
+    #[test]
+    fn unix_errnos_covers_every_probe_errno_and_round_trips() {
+        assert_eq!(UNIX_ERRNOS.len(), ERRNOS.len());
+        for &(errno, _) in ERRNOS {
+            let number = unix_errno_number(errno);
+            assert_eq!(
+                unix_errno_of_number(number),
+                Some(errno),
+                "round-trip failed for {} ({number})",
+                errno.name()
+            );
+        }
+        for &(errno, raw) in UNIX_ERRNOS {
+            let number = u8::try_from(raw).expect("Unix probe errno fits u8");
+            assert_eq!(unix_errno_number(errno), number);
+            assert_eq!(unix_errno_of_number(number), Some(errno));
+        }
+    }
+
+    #[test]
+    fn classify_unix_errno_maps_known_errnos_below_limit() {
+        for &(errno, raw) in UNIX_ERRNOS {
+            if raw < 100 {
+                assert_eq!(classify_unix_errno(raw, 100), UnixErrno::Known(errno));
+            } else {
+                assert_eq!(classify_unix_errno(raw, 100), UnixErrno::OutOfRange);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::zero(0, 0)]
+    #[case::eagain(libc::EAGAIN, u8::try_from(libc::EAGAIN).unwrap())]
+    #[case::highest_in_range(99, 99)]
+    fn classify_unix_errno_maps_unknown_in_range_to_other(#[case] raw: i32, #[case] expected: u8) {
+        assert_eq!(unix_errno_of_number(expected), None);
+        assert_eq!(classify_unix_errno(raw, 100), UnixErrno::Other(expected));
+    }
+
+    #[rstest]
+    #[case::negative_one(-1)]
+    #[case::i32_min(i32::MIN)]
+    #[case::at_limit(100)]
+    #[case::above_limit(101)]
+    #[case::u8_max(255)]
+    #[case::above_u8(256)]
+    #[case::i32_max(i32::MAX)]
+    fn classify_unix_errno_rejects_out_of_range_values(#[case] raw: i32) {
+        assert_eq!(classify_unix_errno(raw, 100), UnixErrno::OutOfRange);
+    }
+
+    #[test]
+    fn unix_errno_of_number_returns_known_eperm() {
+        let eperm = u8::try_from(libc::EPERM).unwrap();
+        assert_eq!(unix_errno_of_number(eperm), Some(Errno::Eperm));
+    }
+}

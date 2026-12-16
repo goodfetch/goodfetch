@@ -1986,7 +1986,7 @@ fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallb
 
     // 1. Real CLI `xtask gate t3 phase-meta`
     let meta_out = Command::new(xtask_bin())
-        .current_dir(&root)
+        .current_dir(root)
         .args([
             "gate",
             "t3",
@@ -2025,7 +2025,7 @@ fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallb
     // 2. Real CLI `xtask gate t3 write-metrology-junit`
     let pass_xml_path = dir.path().join("cli/counts-deep/metrology-counts-deep.xml");
     let pass_out = Command::new(xtask_bin())
-        .current_dir(&root)
+        .current_dir(root)
         .args([
             "gate",
             "t3",
@@ -2056,7 +2056,7 @@ fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallb
 
     let fail_xml_path = dir.path().join("cli/perf/metrology-perf.xml");
     let fail_out = Command::new(xtask_bin())
-        .current_dir(&root)
+        .current_dir(root)
         .args([
             "gate",
             "t3",
@@ -2098,7 +2098,7 @@ fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallb
     let mut bash = Command::new("bash");
     strip_gate_runtime_env(&mut bash);
     let shell_out = bash
-        .current_dir(&root)
+        .current_dir(root)
         .env("REAL_XTASK", xtask_bin())
         .env("EMPTY_STUB", &empty_stub)
         .env("SENTINEL_STUB", &sentinel_stub)

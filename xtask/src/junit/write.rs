@@ -230,11 +230,7 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"0\" failures=\"0\" errors=\"0\" time=\"0.000\"></testsuites>\n"
         );
         assert_eq!(junit::declared_tests(&empty).unwrap(), Some(0));
-        assert!(
-            junit::test_case_outcomes("nextest", &empty)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(junit::test_case_outcomes("nextest", &empty).unwrap(), []);
 
         let suite = br#"<testsuite name="pkg::it" tests="1" failures="0" errors="0"><testcase name="alpha" time="0.100"/></testsuite>"#;
         let wrapped = wrap_testsuites(1, 0, 0, Some(0.1), suite).unwrap();

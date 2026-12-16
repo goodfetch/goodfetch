@@ -190,14 +190,14 @@ run_lambda() {
     # check works when run.sh executes inside goodfetch-egress netns; RIE
     # returns HTTP 500 Runtime.ExitError after `--version` exits 0, so any HTTP
     # status line confirms the invocation completed.
-    # shellcheck disable=SC2016
-    if docker exec "$cid" /bin/bash -c '
+    if docker exec -i "$cid" /bin/bash >/dev/null 2>&1 <<'EOF'
       exec 3<>/dev/tcp/127.0.0.1/8080 || exit 1
       printf "POST /2015-03-31/functions/function/invocations HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" >&3
       IFS= read -r -t 5 status <&3 || true
       exec 3>&- 3<&-
       [[ -n "$status" ]]
-    ' >/dev/null 2>&1; then
+EOF
+    then
       invoked=1
       break
     fi
@@ -288,25 +288,25 @@ EOF
   # (http://127.0.0.1:8080/) from inside the container via bash /dev/tcp so
   # the check works when run.sh executes inside goodfetch-egress netns.
   for _ in $(seq 40); do
-    # shellcheck disable=SC2016
-    if docker exec "$cid" /bin/bash -c '
+    if docker exec -i "$cid" /bin/bash >/dev/null 2>&1 <<'EOF'
       exec 3<>/dev/tcp/127.0.0.1/8081 || exit 1
       printf "GET /livez HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n" >&3
       IFS= read -r -t 5 status <&3 || exit 1
       exec 3>&- 3<&-
-      status=${status%$'\''\r'\''}
+      status=${status%$'\r'}
       [[ "$status" =~ ^HTTP/1\.[01][[:space:]]+200([[:space:]]|$) ]]
-    ' >/dev/null 2>&1; then
-      # shellcheck disable=SC2016
-      daemon_code=$(docker exec "$cid" /bin/bash -c '
+EOF
+    then
+      daemon_code=$(docker exec -i "$cid" /bin/bash 2>/dev/null <<'EOF' || true
         exec 3<>/dev/tcp/127.0.0.1/8080 || exit 0
         printf "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: 127.0.0.1:8080\r\nConnection: close\r\n\r\n" >&3
         IFS= read -r -t 5 status <&3 || exit 0
         exec 3>&- 3<&-
-        status=${status%$'\''\r'\''}
+        status=${status%$'\r'}
         set -- $status
         printf "%s" "${2:-}"
-      ' 2>/dev/null || true)
+EOF
+      )
       if [[ "$daemon_code" =~ ^(101|200|400|403|404|426)$ ]]; then
         ready=1
         break

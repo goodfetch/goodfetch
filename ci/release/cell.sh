@@ -289,7 +289,7 @@ case "$part" in
     # tests compile and link without host `*-linux-musl-gcc`.
     nextest=(cargo nextest)
     if [[ "$target" == *-linux-musl ]]; then
-      # shellcheck disable=SC1091
+      # shellcheck source=ci/musl/toolchain.sh
       source "$root/ci/musl/toolchain.sh"
       musl_wrappers="$root/target/release-suite/musl-wrappers"
       mkdir -p "$musl_wrappers"

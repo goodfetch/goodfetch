@@ -90,9 +90,9 @@ use goodfetch_protocol::run::{
     MAX_PROGRESS_MESSAGE_CHARACTERS, NothingDone, Presence, ProgressMessage, RUN_IN_USE,
     RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
     RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL,
-    RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunId, RunIndexRow, RunKind, RunListParams,
-    RunOwner, RunProgress, RunReport, RunStarted, RunStorage, RunUsage, RunWarning, RunWriter,
-    StartInput, StartedAs, StopReason, Tags,
+    RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunConflictReason, RunId, RunIndexRow,
+    RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
+    RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
@@ -1262,6 +1262,16 @@ pub enum RunError {
     /// this failure (ADR 0102).
     #[error("the Run's owner answered `{}`", .0.data.code)]
     Forwarded(Box<ErrorObject>),
+    /// A selected `run.stop` failed atomic continuity verification at the
+    /// applying owner (ADR 0081): the Run was replaced or lacks continuity
+    /// proof.
+    #[error("the Run `{run_id}` no longer matches the selected Run instance")]
+    ContinuityMismatch {
+        /// The Run ID.
+        run_id: RunId,
+        /// Why continuity failed.
+        reason: RunConflictReason,
+    },
     /// The resume's settings change a key fixed for the Run's life (ADRs
     /// 0102 and 0120).
     #[error("{0}")]
@@ -1675,6 +1685,7 @@ enum Command {
         RunId,
         StoppedBy,
         StopTimeout,
+        Option<RunInstance>,
         Option<RawMark>,
         oneshot::Sender<Result<SafeStop, RunError>>,
     ),
@@ -1713,6 +1724,7 @@ struct NewResumedRun {
     recipe: Option<crate::settings::RunRecipe>,
     keys: Keys,
     extra_limit_scopes: Vec<LimitScope>,
+    run_instance: Option<RunInstance>,
 }
 
 /// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
@@ -3221,11 +3233,24 @@ impl Runs {
         by: StoppedBy,
         timeout: StopTimeout,
     ) -> Stopping {
+        self.stop_at_safe_point_matching(run_id, by, timeout, None)
+    }
+
+    /// As [`Self::stop_at_safe_point`], additionally enforcing an atomic
+    /// `expected_instance` continuity check at the applying owner (ADR 0081).
+    pub fn stop_at_safe_point_matching(
+        &self,
+        run_id: RunId,
+        by: StoppedBy,
+        timeout: StopTimeout,
+        expected_instance: Option<RunInstance>,
+    ) -> Stopping {
         let (answer, answered) = oneshot::channel();
         self.send_now(Command::SafeStop(
             run_id,
             by,
             timeout,
+            expected_instance,
             trace::raw_mark(),
             answer,
         ));
@@ -4769,6 +4794,7 @@ impl Ended {
 /// once it ends, so the end is the last to hold its writer.
 struct Live {
     id: RunId,
+    run_instance: Option<RunInstance>,
     run: Option<LiveRun>,
     /// Lets it finish, once `run.finish` does, for its end to read: set
     /// only here (ADR 0145).
@@ -5323,8 +5349,8 @@ impl Registry {
                 self.resume(request, client, answer);
             }
             Command::Machine(answer) => self.machine(answer),
-            Command::SafeStop(run_id, by, timeout, raw, answer) => {
-                let stopped = self.safe_stop(&run_id, by, timeout, raw);
+            Command::SafeStop(run_id, by, timeout, expected_instance, raw, answer) => {
+                let stopped = self.safe_stop(&run_id, by, timeout, expected_instance, raw);
                 self.reply(&run_id, stopped, answer);
             }
             Command::Reader(run_id, answer) => _ = answer.send(Ok(self.reader(&run_id))),
@@ -6213,7 +6239,7 @@ impl Registry {
             Command::Abort(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
-            Command::SafeStop(_, _, _, _, answer) => {
+            Command::SafeStop(_, _, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
@@ -6347,6 +6373,7 @@ impl Registry {
                 .map(|message| message.as_str().to_owned()),
             stop_reason: report.and_then(|report| report.stop_reason.clone()),
             replayed: report.is_some_and(RunReport::replayed),
+            run_instance: live.run_instance.clone(),
         }
     }
 
@@ -6498,7 +6525,12 @@ impl Registry {
         let folder = &self.folder(args.run_id);
         let progress = self.progress(
             args.run_id,
-            Progressing::live(args.state.epoch(), Lifecycle::Running, None),
+            Progressing::live(
+                args.state.epoch(),
+                Lifecycle::Running,
+                None,
+                args.run_instance,
+            ),
         );
         let resolved = args.settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
@@ -6992,7 +7024,7 @@ impl Registry {
         let (Command::Finish(run_id, _, raw, _)
         | Command::Abort(run_id, _, _, raw, _)
         | Command::Stop(run_id, _, _, raw, _)
-        | Command::SafeStop(run_id, _, _, raw, _)) = command
+        | Command::SafeStop(run_id, _, _, _, raw, _)) = command
         else {
             return;
         };
@@ -7031,9 +7063,27 @@ impl Registry {
         run_id: &RunId,
         by: StoppedBy,
         timeout: StopTimeout,
+        expected_instance: Option<RunInstance>,
         raw: Option<RawMark>,
     ) -> Reply<Result<SafeStop, RunError>> {
         if let Some(live) = self.live.get(run_id) {
+            if let Some(expected) = &expected_instance {
+                match &live.run_instance {
+                    Some(actual) if actual == expected => {}
+                    Some(_) => {
+                        return Reply::Now(Err(RunError::ContinuityMismatch {
+                            run_id: run_id.clone(),
+                            reason: RunConflictReason::RunReplaced,
+                        }));
+                    }
+                    None => {
+                        return Reply::Now(Err(RunError::ContinuityMismatch {
+                            run_id: run_id.clone(),
+                            reason: RunConflictReason::ContinuityUnproved,
+                        }));
+                    }
+                }
+            }
             let (settings, phase) = if let Some(run) = &live.run {
                 stop_at_safe_point(run, Aborter::by(by).reason());
                 (
@@ -7052,15 +7102,58 @@ impl Registry {
             }));
         }
         if self.ended.contains(run_id) || self.found_ended.contains(run_id) {
-            return self.ended_report(run_id).map(|report| {
-                report.map(|report| SafeStop::Local {
+            let reply = self.ended_report(run_id);
+            let Some(expected) = expected_instance else {
+                return reply.map(|report| {
+                    report.map(|report| SafeStop::Local {
+                        report: LocalReport(report),
+                        settings: None,
+                        phase: None,
+                    })
+                });
+            };
+            let file = self.folder(run_id).join(RUN_FILE);
+            let vfs = self.setup.run_state.vfs.clone();
+            let disk = Arc::clone(&self.disk);
+            let id = run_id.clone();
+            return Reply::later(async move {
+                let recorded = disk
+                    .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+                    .await
+                    .map_err(|error| RunError::Unavailable {
+                        run_id: id.clone(),
+                        folder: PathBuf::new(),
+                        error: error.to_string(),
+                    })?;
+                let actual = recorded.and_then(|row| row.run_instance);
+                match actual {
+                    Some(actual) if actual == expected => {}
+                    Some(_) => {
+                        return Err(RunError::ContinuityMismatch {
+                            run_id: id,
+                            reason: RunConflictReason::RunReplaced,
+                        });
+                    }
+                    None => {
+                        return Err(RunError::ContinuityMismatch {
+                            run_id: id,
+                            reason: RunConflictReason::ContinuityUnproved,
+                        });
+                    }
+                }
+                let report = match reply {
+                    Reply::Now(result) => result?,
+                    Reply::Later(future) => future.await?,
+                };
+                Ok(SafeStop::Local {
                     report: LocalReport(report),
                     settings: None,
                     phase: None,
                 })
             });
         }
-        let take_over = self.take_over(run_id, Aborter::by(by));
+        let mut take_over = self.take_over(run_id, Aborter::by(by));
+        take_over.expected_instance = expected_instance.clone();
         let reached_at = self.setup.reached_at.clone();
         let (answer, answered) = oneshot::channel();
         self.ending_owner.spawn(async move {
@@ -7081,6 +7174,7 @@ impl Registry {
                             StopTimeout::None => Some(None),
                             StopTimeout::Millis(millis) => Some(Some(millis)),
                         },
+                        expected_instance,
                     })
                     .expect("invariant: `run.stop` params encode");
                     match take_over
@@ -7184,6 +7278,7 @@ impl Registry {
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
             work: self.setup.metrics.counted_work().clone(),
+            expected_instance: None,
         }
     }
 
@@ -7736,6 +7831,7 @@ impl Registry {
     fn prepare_started(&mut self, activation: opening::StartedActivation) -> PreparedLive {
         let opening::StartedActivation {
             run_id,
+            run_instance,
             folder,
             state,
             charging,
@@ -7770,11 +7866,13 @@ impl Registry {
             recipe,
             keys,
             extra_limit_scopes: &extra_limit_scopes,
+            run_instance: run_instance.clone(),
         });
         run.shared.charging.hold(charging);
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
         let live = Live {
             id: run_id,
+            run_instance,
             progress: run.shared.progress.clone(),
             run: Some(run),
             let_finish,
@@ -7837,6 +7935,7 @@ impl Registry {
         let kind = recorded.kind;
         let live = Live {
             id: run_id,
+            run_instance: recorded.run_instance,
             progress: run.shared.progress.clone(),
             run: Some(run),
             let_finish,
@@ -7993,6 +8092,7 @@ impl Registry {
             recipe: params.recipe,
             keys: params.keys,
             extra_limit_scopes: &params.extra_limit_scopes,
+            run_instance: params.run_instance,
         });
         (run, let_finish, Arc::clone(&self.disk))
     }
@@ -8009,6 +8109,7 @@ struct NewRunArgs<'a> {
     recipe: Option<crate::settings::RunRecipe>,
     keys: Keys,
     extra_limit_scopes: &'a [LimitScope],
+    run_instance: Option<RunInstance>,
 }
 
 struct RunChargingArgs<'a> {
@@ -8295,6 +8396,7 @@ impl opening::OpeningHost for Decisions {
                         recipe,
                         keys,
                         extra_limit_scopes,
+                        run_instance: recorded.run_instance.clone(),
                     }),
                     answer,
                 })

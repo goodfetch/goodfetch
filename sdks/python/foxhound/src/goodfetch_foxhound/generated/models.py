@@ -35,6 +35,7 @@ from goodfetch_collie_client.generated.models import (
     RecordingReport,
     RedoneReport,
     RunId,
+    RunInstance,
     RunLimit,
     RunProgress,
     RunReport,
@@ -5909,6 +5910,13 @@ class CrawlRunProgress(RunProgress):
     """
     run_id: RunId
     """The Run's ID."""
+    run_instance: RunInstance | None = None
+    """
+    Immutable continuity identity of this Run instance, preserved across
+    valid resumes and regenerated if a discarded Run ID is reused.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sitemaps: list[SitemapReport] | None = None
     """Each sitemap seed's sitemaps."""
     sources: list[SourceReport] | None = None

@@ -38,10 +38,10 @@ use goodfetch_protocol::run::{RESERVED_TAG_PREFIX, Tags};
 use goodfetch_protocol::run::{
     RUN_ABORT, RUN_BUSY, RUN_CONFLICT, RUN_DISCARD, RUN_FINISH, RUN_ID_INVALID, RUN_ID_PATTERN,
     RUN_IN_USE, RUN_LIVE, RUN_NOT_FOUND, RUN_NOT_OWNED, RUN_SET_PROGRESS_MESSAGE, RUN_START,
-    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, RunAbortParams, RunConflictDetails, RunDetails,
-    RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails, RunKind, RunLimit, RunParams,
-    RunProgress, RunReport, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams,
-    RunUsage, StartInput, StartedAs, StopReason,
+    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, RunAbortParams, RunConflictDetails,
+    RunConflictReason, RunDetails, RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails,
+    RunKind, RunLimit, RunParams, RunProgress, RunReport, RunSetProgressMessageParams,
+    RunStartParams, RunStarted, RunStopParams, RunUsage, StartInput, StartedAs, StopReason,
 };
 use goodfetch_protocol::run::{
     RUN_INTERRUPTED, RUN_LIST, RUN_PROGRESS_READ, RUN_REPORT, RunInterruptedDetails, RunList,
@@ -330,6 +330,7 @@ pub fn start_error(error: StartError) -> CallError {
             &RunConflictDetails {
                 run_id,
                 differences,
+                reason: None,
             },
         ),
         StartError::InUse { run_id, folder } => in_use(run_id, &folder),
@@ -946,6 +947,28 @@ pub fn run_error(error: RunError, context: &CallContext) -> CallError {
         RunError::Interrupted(run_id) => interrupted(run_id),
         RunError::Discarding { run_id, folder } => discarding(run_id, &folder),
         RunError::Forwarded(failure) => forwarded(*failure),
+        RunError::ContinuityMismatch { run_id, reason } => {
+            let message = match reason {
+                RunConflictReason::RunReplaced => format!(
+                    "The Run ID `{run_id}` now names a different Run instance; select the Run again before stopping it."
+                ),
+                RunConflictReason::ContinuityUnproved => format!(
+                    "Continuity of the Run `{run_id}` could not be proved; select the Run again before stopping it."
+                ),
+                _ => format!(
+                    "Continuity verification failed for the Run `{run_id}`; select the Run again before stopping it."
+                ),
+            };
+            CallError::new(
+                &RUN_CONFLICT,
+                message,
+                &RunConflictDetails {
+                    run_id,
+                    differences: Vec::new(),
+                    reason: Some(reason),
+                },
+            )
+        }
         RunError::FixedSetting(changed) => changed.into(),
         RunError::Stopped => stopped(),
     }
@@ -1700,10 +1723,11 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
     };
     // The stop is asked before the call's first await, so a call its Client
     // cancels still stops the Run; only the wait ends with it (#1743).
-    let stopping = context.runs().stop_at_safe_point(
+    let stopping = context.runs().stop_at_safe_point_matching(
         params.run_id.clone(),
         StoppedBy::Program,
         forward_timeout,
+        params.expected_instance,
     );
     let report = match given {
         Some(Some(deadline)) => {

@@ -91,7 +91,7 @@ use super::{
     Line, cancelled_by_client, failure_line, handshake, not_in_product, notification_line, record,
     record_cancel, resolve_settled_cancel, success_line,
 };
-use crate::accounts::{Carriage, Principal};
+use crate::accounts::{Carriage, NamedTokenGrant, Principal};
 use crate::call_error::CallError;
 use crate::client::{Client, Outgoing};
 use crate::clock::Clock;
@@ -828,6 +828,7 @@ async fn serve_carried(
         fallback_trace: None,
         single_request: false,
         setup_only: false,
+        named_token: None,
     };
     let ended = session.run(&mut reading).await;
     if let Some(mirror) = &trace_mirror {
@@ -1157,6 +1158,9 @@ struct Session<'owner> {
     /// Whether this Connection authenticated at `hello` with the one-time
     /// setup code alone (ADR 0049): only `daemon.setup` is permitted.
     setup_only: bool,
+    /// Named token grant resolved once at `hello`, if this Connection
+    /// authenticated with a Named token (ADR 0149).
+    named_token: Option<NamedTokenGrant>,
 }
 
 /// A handler request the engine sent, waiting for its reply while its
@@ -1605,7 +1609,11 @@ impl Session<'_> {
             return Flow::Close;
         }
         // A Connection answers one `hello`: the first sets it.
-        let principal = self.access.principal(accepted.behind_gateway);
+        let principal = self
+            .named_token
+            .take()
+            .map(Principal::named_token)
+            .unwrap_or_else(|| self.access.principal(accepted.behind_gateway));
         let _ = self.connection.principal.set(principal);
         let _ = self.connection.surface.set(surface);
         let _ = self.connection.form.set(form);
@@ -1770,6 +1778,10 @@ impl Session<'_> {
         match &self.access {
             Access::Daemon(daemon) => match daemon.authenticates(token, false).await {
                 TokenAcceptance::Program => true,
+                TokenAcceptance::NamedToken(grant) => {
+                    self.named_token = Some(grant);
+                    true
+                }
                 TokenAcceptance::SetupOnly => {
                     self.setup_only = true;
                     true
@@ -1781,6 +1793,10 @@ impl Session<'_> {
             },
             Access::Exposed(daemon, _) => match daemon.authenticates(token, true).await {
                 TokenAcceptance::Program => true,
+                TokenAcceptance::NamedToken(grant) => {
+                    self.named_token = Some(grant);
+                    true
+                }
                 TokenAcceptance::SetupOnly => {
                     self.setup_only = true;
                     true
@@ -1898,6 +1914,8 @@ impl Session<'_> {
                 && !self.connection.answers_as_a_person()
             {
                 Some(person_required(method, self.dispatch.identity.product))
+            } else if let Err(error) = self.connection.check_authority(handler.operation()) {
+                Some(error)
             } else {
                 let handler = handler.clone();
                 if self.in_flight.len() >= MAX_IN_FLIGHT {
@@ -3736,6 +3754,7 @@ async fn serve_http_inner(
         fallback_trace: request.fallback_trace,
         single_request: true,
         setup_only: false,
+        named_token: None,
     };
     let status = session.run_http_single(request.body).await;
     session.cancel_in_flight();
@@ -4148,6 +4167,7 @@ mod tests {
                     fallback_trace: None,
                     single_request: false,
                     setup_only: false,
+                    named_token: None,
                 };
 
                 drop(session);

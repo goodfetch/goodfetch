@@ -127,6 +127,7 @@ details! {
         crate::foxhound::block::BlockedDetails,
         crate::plugin::kinds::PluginHandlerFailedDetails,
     ];
+    crate::accounts::TokenNotAuthorizedDetails => ErrorCode::TOKEN_NOT_AUTHORIZED,
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
     crate::browser_cache::ArtifactUnavailableOfflineDetails => ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
     crate::browser_cache::BrowserNotInstalledDetails => ErrorCode::BROWSER_NOT_INSTALLED,

@@ -2688,6 +2688,13 @@ export type StoppedBy = "person" | "client" | "program" | "browser";
  */
 export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording" | "recipe";
 /**
+ * Why a selected `run.stop` failed continuity verification.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunConflictReason".
+ */
+export type RunConflictReason = "run_replaced" | "continuity_unproved";
+/**
  * What kind of Run it is: a Collie Run its program drives, or a crawl
  * (ADR 0102), which its start's inputs name.
  *
@@ -2715,6 +2722,15 @@ export type RunOwner =
   | {
       groupMember: string;
     };
+/**
+ * Immutable continuity identity of one Run instance, preserved across valid resumes and regenerated if a discarded Run ID is reused.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunInstance".
+ */
+export type RunInstance = string;
 /**
  * Why a Run stopped (ADRs 0029, 0080 and 0102).
  *
@@ -3042,6 +3058,13 @@ export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_
  * via the `definition` "SitePreference".
  */
 export type SitePreference = "robots_txt" | "crawl_delay" | "use_signals";
+/**
+ * Why a Named token was refused authority for an operation.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenRefusalReason".
+ */
+export type TokenRefusalReason = "read_only_scope" | "revoked";
 /**
  * Why `value_invalid` refused a key or a value.
  *
@@ -14353,7 +14376,12 @@ export interface RunConflictDetails {
   /**
    * Each input that differs from the Run's.
    */
-  differences: StartInput[];
+  differences?: StartInput[];
+  /**
+   * Why a selected stop failed continuity verification, when `run_conflict`
+   * came from `run.stop`'s `expected_instance` check.
+   */
+  reason?: RunConflictReason | null;
 }
 /**
  * What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and
@@ -14476,6 +14504,11 @@ export interface RunIndexRow {
    */
   runId: RunId;
   /**
+   * Immutable continuity identity of this Run instance, preserved across
+   * valid resumes and regenerated if a discarded Run ID is reused.
+   */
+  runInstance?: RunInstance | null;
+  /**
    * When it started.
    */
   startedAt: PointInTime;
@@ -14575,6 +14608,12 @@ export interface RunListParams {
    * `goodfetch.recipe` tag names it.
    */
   recipe?: string | null;
+  /**
+   * Exact Run IDs to look up in the authorized Run index, independent of
+   * active text/lifecycle filters; matching `missing` and `erased` rows are
+   * kept.
+   */
+  runIds?: RunId[];
   /**
    * The Schedule that started the Runs, by its ID.
    */
@@ -14728,6 +14767,11 @@ export interface RunProgress {
    * The Run's ID.
    */
   runId: RunId;
+  /**
+   * Immutable continuity identity of this Run instance, preserved across
+   * valid resumes and regenerated if a discarded Run ID is reused.
+   */
+  runInstance?: RunInstance | null;
   /**
    * Why it stopped, once it did.
    */
@@ -15265,6 +15309,14 @@ export interface RunStateFilesystemUnsupportedDetails {
  * via the `definition` "RunStopParams".
  */
 export interface RunStopParams {
+  /**
+   * Continuity token of the selected Run instance. When set, the applying
+   * owner verifies atomically with the stop that the Run still carries this
+   * exact instance identity (surviving valid resumes across epoch changes,
+   * rejecting discard-and-reuse or missing proof without touching any
+   * replacement Run).
+   */
+  expectedInstance?: RunInstance | null;
   /**
    * The Run's ID.
    */
@@ -17131,6 +17183,18 @@ export interface TargetUnsupportedDetails {
    * action follows it), as its opening tag and text start.
    */
   found: string;
+}
+/**
+ * What `token_not_authorized` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenNotAuthorizedDetails".
+ */
+export interface TokenNotAuthorizedDetails {
+  /**
+   * Why the token was refused.
+   */
+  reason: TokenRefusalReason;
 }
 /**
  * What `too_many_calls` names: how many calls in flight the engine serves

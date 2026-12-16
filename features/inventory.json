@@ -4541,6 +4541,17 @@
       ]
     },
     {
+      "id": "error:token_not_authorized",
+      "kind": "error",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:too_many_calls",
       "kind": "error",
       "area": 3,

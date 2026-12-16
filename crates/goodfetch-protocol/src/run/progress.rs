@@ -20,7 +20,9 @@ use crate::catalog::{
 };
 use crate::storage::StorageLevel;
 
-use super::{Lifecycle, ProgressMessage, RunId, RunParams, RunReport, RunWarning, StopReason};
+use super::{
+    Lifecycle, ProgressMessage, RunId, RunInstance, RunParams, RunReport, RunWarning, StopReason,
+};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -31,6 +33,11 @@ pub struct RunProgress {
     /// The Run's ID.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
+    /// Immutable continuity identity of this Run instance, preserved across
+    /// valid resumes and regenerated if a discarded Run ID is reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_instance: Option<RunInstance>,
     /// Its place among the Run's progress values, which only goes up:
     /// `run.progress`'s `after` takes it.
     #[schemars(extend("arrived_in" = "0.1"))]

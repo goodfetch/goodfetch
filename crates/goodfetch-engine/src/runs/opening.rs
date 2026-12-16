@@ -71,6 +71,7 @@ pub(super) struct MayResumeRequest {
 /// Disk-opened state of a new Run ready to go live in the registry.
 pub(super) struct StartedActivation {
     pub(super) run_id: RunId,
+    pub(super) run_instance: Option<goodfetch_protocol::run::RunInstance>,
     pub(super) folder: PathBuf,
     pub(super) state: RunState,
     pub(super) charging: Charging,
@@ -941,6 +942,9 @@ impl Opening {
         let mut instance_id = [0_u8; 16];
         instance_id[..8].copy_from_slice(&self.entropy.next_u64().to_le_bytes());
         instance_id[8..].copy_from_slice(&self.entropy.next_u64().to_le_bytes());
+        let run_instance = Some(goodfetch_protocol::run::RunInstance::from_bytes(
+            instance_id,
+        ));
         row.instance_id = instance_id;
         let state = self
             .disk
@@ -969,6 +973,7 @@ impl Opening {
             .host
             .activate_started(StartedActivation {
                 run_id,
+                run_instance,
                 folder: self.folder.clone(),
                 state,
                 charging,

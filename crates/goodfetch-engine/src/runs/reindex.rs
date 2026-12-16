@@ -184,5 +184,6 @@ fn found_row(
         progress_message: recorded.progress_message.clone(),
         stop_reason: report.and_then(|report| report.stop_reason.clone()),
         replayed: report.is_some_and(RunReport::replayed),
+        run_instance: recorded.run_instance,
     })
 }

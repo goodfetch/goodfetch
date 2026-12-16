@@ -40,7 +40,9 @@ fn trigger(row: &RunIndexRow) -> Option<RunTrigger> {
 
 fn matches(row: &RunIndexRow, params: &RunListParams, text: Option<&str>) -> bool {
     let reserved = |key| row.tags.reserved(key);
-    (params.watch_runs || reserved(ROLE_TAG) != Some(WATCH_ROLE))
+    let by_id = !params.run_ids.is_empty();
+    (!by_id || params.run_ids.iter().any(|wanted| wanted == &row.run_id))
+        && (by_id || params.watch_runs || reserved(ROLE_TAG) != Some(WATCH_ROLE))
         && params
             .tags
             .iter()

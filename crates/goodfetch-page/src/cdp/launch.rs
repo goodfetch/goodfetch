@@ -921,7 +921,11 @@ async fn command_line(
             None => arguments::ProfileMode::Fresh,
         },
         mode,
-        strict_replay,
+        strict_replay: if strict_replay {
+            arguments::StrictReplay::On
+        } else {
+            arguments::StrictReplay::Off
+        },
     });
     for warning in &built.warnings {
         tracing::warn!(%warning, "the Run's browser launches degraded");

@@ -7,7 +7,7 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 use super::shared_memory_of;
 use super::{
     Arguments, Disposition, GlobalPrivacyControl, Launch, LaunchMode, PLAYWRIGHT_SWITCHES,
-    ProfileMode, SwitchKind, Warning, arguments, host_window_user_agent,
+    ProfileMode, StrictReplay, SwitchKind, Warning, arguments, host_window_user_agent,
     host_window_user_agent_for, is_host_window_user_agent,
 };
 
@@ -46,7 +46,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
         mode: LaunchMode::Standard,
-        strict_replay: false,
+        strict_replay: StrictReplay::Off,
     }
 }
 
@@ -290,12 +290,12 @@ fn strict_replay_launch_forces_notfound_host_resolver_and_disables_quic() {
     let resolve = HostMapping::new([("catalog.test", vec!["127.0.0.1".parse().unwrap()])]);
     let ordinary = arguments(&Launch {
         resolve: &resolve,
-        strict_replay: false,
+        strict_replay: StrictReplay::Off,
         ..launch(true, None)
     });
     let strict = arguments(&Launch {
         resolve: &resolve,
-        strict_replay: true,
+        strict_replay: StrictReplay::On,
         ..launch(true, None)
     });
 

@@ -2289,24 +2289,31 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
             }
         });
     }
+    // For `EndedBy::Driver` (e.g., Foxhound crawls), the driver itself watches
+    // `identity.stopping()`, drains in-flight work, and sends `Command::End`,
+    // where `Registry` still lets an actual `essential_write_failed` reason
+    // take precedence over a proactive storage sample.
     if ended_by == EndedBy::Finish {
         let stopped = run.clone();
         run.identity.spawn(async move {
             tokio::select! {
                 () = stopped.owner.cancelled() => {}
                 reason = stopped.identity.stopping() => {
-                    if matches!(
+                    let reason = if matches!(
                         reason,
                         StopReason::Resources {
                             resource: goodfetch_protocol::run::Resource::Storage,
                             ..
                         }
                     ) {
-                        wait_for_handback_or_essential_failure(&stopped).await;
+                        let failed = wait_for_handback_or_essential_failure(&stopped).await;
                         if stopped.owner.token().is_cancelled() {
                             return;
                         }
-                    }
+                        failed.unwrap_or(reason)
+                    } else {
+                        reason
+                    };
                     stopped.shared.end.end(Ending::Stopped(reason)).await;
                 }
             }
@@ -2315,8 +2322,8 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
 }
 
 /// Records the first actual essential write failure on `sender` so a
-/// proactive storage safe-point stop waiting for controlled-Page or
-/// Human-pause handback ends immediately once an essential write fails
+/// proactive storage safe-point stop waiting for controlled-Page handback
+/// ends immediately and records the actual failing essential folder
 /// (ADR 0122).
 fn record_essential_write_failed(sender: &watch::Sender<Option<StopReason>>, reason: StopReason) {
     sender.send_if_modified(|current| {
@@ -2330,41 +2337,36 @@ fn record_essential_write_failed(sender: &watch::Sender<Option<StopReason>>, rea
 }
 
 /// Keeps the handback rule on a proactive `critical` storage stop while a
-/// person holds a controlled Page (`PageHold::Person`) or an active Human
-/// pause, waiting until both release — unless an essential write fails first,
-/// which ends the wait immediately without inferring approval (ADRs 0040,
+/// person holds a controlled Page (`PageHold::Person`), waiting until release
+/// — unless an essential write fails first, which ends the wait immediately
+/// and returns its [`StopReason`] so the actual failure takes precedence.
+/// An unattended Human pause with nobody controlling a Page does not defer
+/// the stop and ends with its Run without inferring approval (ADRs 0040,
 /// 0092, and 0122).
-async fn wait_for_handback_or_essential_failure(run: &LiveRun) {
-    let mut pause_watcher = run.shared.progress.pause_watcher();
+async fn wait_for_handback_or_essential_failure(run: &LiveRun) -> Option<StopReason> {
     let mut person_holds = run.shared.governor.share().person_hold_changes();
     let mut essential_failed = run.shared.essential_write_failed.subscribe();
     loop {
-        if essential_failed.borrow_and_update().is_some() {
-            return;
+        if let Some(failed) = essential_failed.borrow_and_update().clone() {
+            return Some(failed);
         }
-        let paused = pause_watcher.is_paused();
         // Mark the current generation seen BEFORE reading `weight()` so any
         // handback racing with `weight()` cannot be missed.
         let _ = *person_holds.borrow_and_update();
         let held_by_person = run.shared.governor.share().weight().held_by_person;
-        if !paused && !held_by_person {
-            return;
+        if !held_by_person {
+            return None;
         }
         tokio::select! {
-            () = run.owner.cancelled() => return,
+            () = run.owner.cancelled() => return None,
             changed = essential_failed.changed() => {
                 if changed.is_err() {
-                    return;
+                    return essential_failed.borrow().clone();
                 }
             }
-            changed = pause_watcher.changed(), if paused => {
-                if !changed {
-                    return;
-                }
-            }
-            changed = person_holds.changed(), if held_by_person => {
+            changed = person_holds.changed() => {
                 if changed.is_err() {
-                    return;
+                    return None;
                 }
             }
         }
@@ -5471,8 +5473,21 @@ impl Registry {
                 let aborted = self.abort(&run_id, by, forwarded, raw).await;
                 self.reply(&run_id, aborted, answer);
             }
-            Command::End(origin, end) => {
-                if self.live_origin(&origin).is_some() {
+            Command::End(origin, mut end) => {
+                if let Some(live) = self.live_origin(&origin) {
+                    if let End::Stopped(
+                        reason @ StopReason::Resources {
+                            resource: goodfetch_protocol::run::Resource::Storage,
+                            ..
+                        },
+                    ) = &mut end
+                        && let Some(failed) = live
+                            .run
+                            .as_ref()
+                            .and_then(|run| run.shared.essential_write_failed.borrow().clone())
+                    {
+                        *reason = failed;
+                    }
                     let _ = self.end_or_report(&origin.run_id, end).await;
                 }
             }
@@ -5775,13 +5790,9 @@ impl Registry {
                     trace.stop_for_storage(folder.clone(), stopped_at).await;
                     let warning = match trace.stopped_info() {
                         Some(info) => report::no_trace_warning(info),
-                        None => report::no_trace_warning(&run_trace::TraceStopped {
-                            mark: "no_trace".to_owned(),
-                            reason: "storage_critical".to_owned(),
-                            folder: folder.display().to_string(),
-                            stopped_at: String::new(),
-                            files: std::collections::BTreeMap::new(),
-                        }),
+                        None => report::no_trace_warning(
+                            &run_trace::TraceStopped::storage_critical_fallback(&folder),
+                        ),
                     };
                     if let Err(error) = warnings.warn_once(warning).await {
                         tracing::warn!(%error, %run_id, "the Run's `no_trace` warning was not kept");
@@ -6725,15 +6736,15 @@ impl Registry {
         args.keys.secrets.bind_owner(owner.state_owner());
         let mask = args.keys.secrets.mask().clone();
         let warnings = self.warnings(&args.state, mask.clone());
-        let (trace_owner, trace) = self.new_trace(
-            args.kind,
-            args.run_id,
+        let (trace_owner, trace) = self.new_trace(NewTraceArgs {
+            kind: args.kind,
+            run_id: args.run_id,
             folder,
             resolved,
             mask,
-            &owner,
-            &warnings,
-        );
+            run_owner: &owner,
+            warnings: &warnings,
+        });
         let (identity, stop) = self.build_run_identity(
             args.run_id,
             folder,
@@ -6926,31 +6937,18 @@ impl Registry {
 
     /// The Run trace of a Run of `kind` in `folder` and its dedicated task
     /// owner, stopped after concurrent raw ending lines drain (ADR 0099).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper wiring RunTrace parts on live Run construction"
-    )]
-    fn new_trace(
-        &self,
-        kind: RunKind,
-        run_id: &RunId,
-        folder: &Path,
-        resolved: Option<&Resolved>,
-        mask: crate::mask::Mask,
-        run_owner: &Arc<TaskOwner>,
-        warnings: &ReportWarnings,
-    ) -> (Arc<TaskOwner>, run_trace::RunTrace) {
+    fn new_trace(&self, args: NewTraceArgs<'_>) -> (Arc<TaskOwner>, run_trace::RunTrace) {
         // A kind whose contribution names no setting for it logs its
         // Provenance (ADR 0138).
         let logs_provenance = self
-            .driving(kind)
+            .driving(args.kind)
             .provenance_log
-            .is_none_or(|setting| get_or_default(resolved, setting));
+            .is_none_or(|setting| get_or_default(args.resolved, setting));
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let warn_owner = Arc::clone(run_owner);
-        let warn_sink = warnings.clone();
-        let warn_run_id = run_id.clone();
-        let on_stopped: run_trace::OnTraceStopped = Arc::new(move |info| {
+        let warn_owner = Arc::clone(args.run_owner);
+        let warn_sink = args.warnings.clone();
+        let warn_run_id = args.run_id.clone();
+        let on_stopped = run_trace::OnTraceStopped::new(move |info| {
             let warnings = warn_sink.clone();
             let run_id = warn_run_id.clone();
             warn_owner.spawn(async move {
@@ -6960,16 +6958,16 @@ impl Registry {
                 }
             });
         });
-        let trace = run_trace::RunTrace::new_for_run(
-            Arc::clone(&trace_owner),
-            folder,
-            mask,
-            self.setup.metrics.counted_work().clone(),
+        let trace = run_trace::RunTrace::new_for_run(run_trace::RunTraceParts {
+            owner: Arc::clone(&trace_owner),
+            run_folder: args.folder,
+            mask: args.mask,
+            work: self.setup.metrics.counted_work().clone(),
             logs_provenance,
-            self.setup.trace_mirror.clone(),
-            self.setup.engine.clock(),
-            Some(on_stopped),
-        );
+            mirror: self.setup.trace_mirror.clone(),
+            clock: self.setup.engine.clock(),
+            on_stopped: Some(on_stopped),
+        });
         (trace_owner, trace)
     }
 
@@ -8343,6 +8341,16 @@ struct RunChargingArgs<'a> {
     thresholds: Vec<u64>,
 }
 
+struct NewTraceArgs<'a> {
+    kind: RunKind,
+    run_id: &'a RunId,
+    folder: &'a Path,
+    resolved: Option<&'a Resolved>,
+    mask: crate::mask::Mask,
+    run_owner: &'a Arc<TaskOwner>,
+    warnings: &'a ReportWarnings,
+}
+
 /// The registry's loop is gone: the engine stops, and so does the work
 /// beside it.
 struct Gone;
@@ -9453,13 +9461,9 @@ impl Closing {
             self.run.identity.folder().to_owned(),
         );
         let no_trace = trace.stopped_info().cloned().or_else(|| {
-            trace.is_stopped().then(|| run_trace::TraceStopped {
-                mark: "no_trace".to_owned(),
-                reason: "storage_critical".to_owned(),
-                folder: folder.join("trace").display().to_string(),
-                stopped_at: String::new(),
-                files: std::collections::BTreeMap::new(),
-            })
+            trace
+                .is_stopped()
+                .then(|| run_trace::TraceStopped::storage_critical_fallback(&folder.join("trace")))
         });
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();

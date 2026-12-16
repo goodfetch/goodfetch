@@ -1,9 +1,10 @@
 //! Confirming an essential storage stop before offering recovery (#4903; ADR 0122):
 //! - Each essential destination (state, Usage, Politeness, WARC) turning critical
 //!   or failing a write stops affected Runs while unaffected Runs continue.
-//! - A controlled Page (`PageHold::Person`) or active Human pause keeps the
-//!   handback rule on proactive critical storage until release unless an
-//!   essential write fails first, and never infers approval.
+//! - A controlled Page (`PageHold::Person`) keeps the handback rule on proactive
+//!   critical storage until release unless an essential write fails first (which
+//!   takes precedence with its failing folder), while an unattended Human pause
+//!   with nobody on it ends with its Run without inferring approval.
 //! - Contrast a durably recorded stop (`stopped`/`incomplete`,
 //!   `run_stopped_by_storage`, `run.progress` stopped) against a failed final
 //!   write (`resources_exhausted`, `run_interrupted`, `run.progress`
@@ -29,6 +30,7 @@ use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin, RunId};
 use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use super::super::disk_view::DiskView;
 use super::super::events::credit;
@@ -38,7 +40,7 @@ use super::{LEVELS, MB, configure, crashing, noting, opened, samples};
 use crate::Dependencies;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
-use crate::governor::{BrowserUse, GovernedBrowser, PageHold};
+use crate::governor::{BrowserUse, GovernedBrowser, PageHold, System};
 use crate::metrics::StorageHolds;
 use crate::politeness::{
     Ending, KeyState, MemoryTables, PermitRule, PolitenessOptions, SharedRule, Step, Verdict,
@@ -209,7 +211,7 @@ fn essential_stop_contribution() -> Contribution {
                             controls.lock().browsers.insert(run_id_str, browser);
                         }
                         "release_person" => {
-                            if let Some(browser) = controls.lock().browsers.get(&run_id_str) {
+                            if let Some(browser) = controls.lock().browsers.remove(&run_id_str) {
                                 browser.report(BrowserUse {
                                     open_pages: 1,
                                     held: PageHold::None,
@@ -520,45 +522,89 @@ fn each_essential_destination_critical_stops_affected_run_while_unaffected_conti
     );
 }
 
-/// On proactive critical storage, a Run holding a controlled Page
-/// (`PageHold::Person`) or Human pause stops admitting new work immediately
-/// (`is_stopping == true`) but keeps the handback rule until both are released
-/// (never inferring approval) — unless an essential write fails first, which
-/// stops the Run immediately without waiting for handback (#4903).
+/// A lightweight fake `/proc` directory so governor ticks with synthetic
+/// browser PIDs never walk the host OS's `/proc` tree under `BlockingPolicy::Inline`.
+fn fake_proc() -> TempDir {
+    let folder = TempDir::new().unwrap();
+    let cgroup = folder.path().join("cgroup");
+    let files = [
+        (
+            "proc/meminfo",
+            "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n".to_owned(),
+        ),
+        ("proc/self/smaps_rollup", "Pss: 65536 kB\n".to_owned()),
+        (
+            "proc/self/stat",
+            "1 (engine) S 1 1 1 0 -1 0 0 0 0 0 0 0\n".to_owned(),
+        ),
+        ("proc/self/cgroup", "0::/pod.scope\n".to_owned()),
+        (
+            "proc/self/mountinfo",
+            format!(
+                "48 22 0:30 / {} rw - cgroup2 cgroup2 rw\n",
+                cgroup.display()
+            ),
+        ),
+        (
+            "cgroup/pod.scope/memory.max",
+            format!("{}\n", 256_u64 << 20),
+        ),
+    ];
+    for (path, text) in files {
+        let path = folder.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    folder
+}
+
+/// On proactive critical storage:
+/// - (a) A Run holding a controlled Page (`PageHold::Person`) stops admitting
+///   new work immediately (`stopping == true`) and keeps the handback rule
+///   until release.
+/// - (b) An unattended Human pause (no `PageHold::Person`) ends with its Run
+///   cleanly on proactive critical storage without waiting for pause end or
+///   inferring approval (ADRs 0040 and 0122).
+/// - (c) An essential write failure during `PageHold::Person` stops the Run
+///   immediately before handback, and its failing folder takes precedence over
+///   the earlier proactive sample (#4903).
 ///
 /// Covers: `row:RT-03`, `setting:storage.critical_free`
 #[test]
-fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unless_essential_write_fails()
- {
+fn controlled_page_waits_for_handback_while_unattended_pause_and_essential_write_failure_stop() {
     let env = TestEnv::new();
     configure(&env, LEVELS);
+    let proc = fake_proc();
     let view = DiskView::default();
     let _home = view.mount(env.home(), 100 * MB, 50 * MB);
     let handback_dir = run_folder(&env, "handback");
+    let unattended_dir = run_folder(&env, "unattended");
     let fail_first_dir = run_folder(&env, "fail-first");
     let warc_dir = env.folder().join("warc-fail");
     std::fs::create_dir_all(&warc_dir).unwrap();
     let handback_disk = view.mount(&handback_dir, 100 * MB, 50 * MB);
+    let unattended_disk = view.mount(&unattended_dir, 100 * MB, 50 * MB);
     let fail_first_disk = view.mount(&fail_first_dir, 100 * MB, 50 * MB);
     let ctl = view.clone();
     let warc_str = warc_dir.display().to_string();
+    let system = System::linux_files(proc.path().join("proc")).with_filesystems(Arc::new(view));
 
     let (
-        while_both_held_status,
-        while_both_held_progress,
-        after_person_released_progress,
-        after_full_handback_progress,
+        while_person_held_status,
+        while_person_held_progress,
+        after_person_handback_progress,
         handback_report,
+        unattended_progress,
+        unattended_report,
         fail_first_while_held,
         fail_first_after_write_error,
         fail_first_report,
     ) = attached_on(
-        &engine_with(Product::Collie, Some(essential_stop_contribution()))
-            .with_governor(view.system()),
+        &engine_with(Product::Collie, Some(essential_stop_contribution())).with_governor(system),
         &env,
         |mut client| async move {
             opened(&mut client).await;
-            // Sub-case A: Proactive critical storage waits for BOTH PageHold::Person and HumanPause.
+            // Sub-case A: Proactive critical storage waits for `PageHold::Person` handback.
             call(&mut client, 1, "run.start", json!({ "run_id": "handback" })).await;
             call(
                 &mut client,
@@ -567,95 +613,96 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
                 json!({ "run_id": "handback", "action": "hold_person" }),
             )
             .await;
-            call(
-                &mut client,
-                3,
-                "test.hold_page",
-                json!({ "run_id": "handback", "action": "start_pause" }),
-            )
-            .await;
 
-            // Cross critical threshold: admission stops (`stopping: true`), but Run stays live.
             ctl.set_free(handback_disk, MB / 2);
             samples().await;
-            let while_both_held_status = call(
+            let while_person_held_status = call(
                 &mut client,
-                4,
+                3,
                 "test.is_stopping",
                 json!({ "run_id": "handback" }),
             )
             .await;
-            let while_both_held_progress = call(
+            let while_person_held_progress = call(
                 &mut client,
-                5,
+                4,
                 "run.progress",
                 json!({ "run_id": "handback" }),
             )
             .await;
 
-            // Release PageHold::Person while HumanPause is still active: must STILL wait!
+            // Release `PageHold::Person` (explicit handback): Run now stops cleanly.
             call(
                 &mut client,
-                6,
+                5,
                 "test.hold_page",
                 json!({ "run_id": "handback", "action": "release_person" }),
             )
             .await;
             samples().await;
-            let after_person_released_progress = call(
+            let after_person_handback_progress = call(
                 &mut client,
-                7,
-                "run.progress",
-                json!({ "run_id": "handback" }),
-            )
-            .await;
-
-            // Release HumanPause (explicit handback): Run now reaches a safe stop cleanly.
-            call(
-                &mut client,
-                8,
-                "test.hold_page",
-                json!({ "run_id": "handback", "action": "end_pause" }),
-            )
-            .await;
-            samples().await;
-            let after_full_handback_progress = call(
-                &mut client,
-                9,
+                6,
                 "run.progress",
                 json!({ "run_id": "handback" }),
             )
             .await;
             let handback_report = call(
                 &mut client,
-                10,
+                7,
                 "run.report",
                 json!({ "run_id": "handback" }),
             )
             .await;
 
-            // Sub-case B: Proactive critical + PageHold::Person + HumanPause, then an
-            // essential write (WARC) fails BEFORE handback -> stops immediately without
-            // waiting for release or inferring approval.
+            // Sub-case B: Unattended HumanPause (no PageHold::Person) ends with its Run
+            // on proactive critical storage without waiting or inferring approval.
             call(
                 &mut client,
+                8,
+                "run.start",
+                json!({ "run_id": "unattended" }),
+            )
+            .await;
+            call(
+                &mut client,
+                9,
+                "test.hold_page",
+                json!({ "run_id": "unattended", "action": "start_pause" }),
+            )
+            .await;
+            ctl.set_free(unattended_disk, MB / 2);
+            samples().await;
+            let unattended_progress = call(
+                &mut client,
+                10,
+                "run.progress",
+                json!({ "run_id": "unattended" }),
+            )
+            .await;
+            let unattended_report = call(
+                &mut client,
                 11,
+                "run.report",
+                json!({ "run_id": "unattended" }),
+            )
+            .await;
+
+            // Sub-case C: Proactive critical + PageHold::Person, then an essential write
+            // (WARC) fails BEFORE handback -> stops immediately and records the failing
+            // WARC folder rather than the proactive sample folder.
+            call(
+                &mut client,
+                12,
                 "run.start",
                 json!({ "run_id": "fail-first" }),
             )
             .await;
             call(
                 &mut client,
-                12,
-                "test.hold_page",
-                json!({ "run_id": "fail-first", "action": "hold_person" }),
-            )
-            .await;
-            call(
-                &mut client,
                 13,
                 "test.hold_page",
-                json!({ "run_id": "fail-first", "action": "start_pause" }),
+                json!({ "run_id": "fail-first", "action": "hold_person" }),
             )
             .await;
             ctl.set_free(fail_first_disk, MB / 2);
@@ -667,7 +714,6 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
                 json!({ "run_id": "fail-first" }),
             )
             .await;
-            // Essential WARC write fails before handback!
             call(
                 &mut client,
                 15,
@@ -692,11 +738,12 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
             .await;
 
             (
-                while_both_held_status,
-                while_both_held_progress,
-                after_person_released_progress,
-                after_full_handback_progress,
+                while_person_held_status,
+                while_person_held_progress,
+                after_person_handback_progress,
                 handback_report,
+                unattended_progress,
+                unattended_report,
                 fail_first_while_held,
                 fail_first_after_write_error,
                 fail_first_report,
@@ -706,42 +753,27 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
 
     assert_eq!(
         (
-            &while_both_held_status["result"]["live"],
-            &while_both_held_status["result"]["stopping"],
-            &while_both_held_progress["result"]["lifecycle"],
-            &while_both_held_progress["result"]["writer"],
-            while_both_held_progress["result"]["pauses"]
-                .as_array()
-                .map(Vec::len),
+            &while_person_held_status["result"]["live"],
+            &while_person_held_status["result"]["stopping"],
+            &while_person_held_progress["result"]["lifecycle"],
+            &while_person_held_progress["result"]["writer"],
         ),
         (
             &json!(true),
             &json!(true),
             &json!("running"),
-            &json!("live"),
-            Some(1),
+            &json!("live")
         ),
-        "while_both_held: status={while_both_held_status}, progress={while_both_held_progress}"
+        "while_person_held: status={while_person_held_status}, progress={while_person_held_progress}"
     );
     assert_eq!(
         (
-            &after_person_released_progress["result"]["lifecycle"],
-            &after_person_released_progress["result"]["writer"],
-            after_person_released_progress["result"]["pauses"]
-                .as_array()
-                .map(Vec::len),
-        ),
-        (&json!("running"), &json!("live"), Some(1)),
-        "must still wait while HumanPause is active: {after_person_released_progress}"
-    );
-    assert_eq!(
-        (
-            &after_full_handback_progress["result"]["lifecycle"],
-            &after_full_handback_progress["result"]["writer"],
-            &after_full_handback_progress["result"]["last"],
+            &after_person_handback_progress["result"]["lifecycle"],
+            &after_person_handback_progress["result"]["writer"],
+            &after_person_handback_progress["result"]["last"],
             &handback_report["result"]["lifecycle"],
             &handback_report["result"]["completeness"],
-            &handback_report["result"]["stop_reason"]["resource"],
+            &handback_report["result"]["stop_reason"],
         ),
         (
             &json!("stopped"),
@@ -749,9 +781,36 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
             &json!(true),
             &json!("stopped"),
             &json!("incomplete"),
-            &json!("storage"),
+            &json!({
+                "kind": "resources",
+                "resource": "storage",
+                "folder": handback_dir.display().to_string(),
+            }),
         ),
-        "after handback: progress={after_full_handback_progress}, report={handback_report}"
+        "after handback: progress={after_person_handback_progress}, report={handback_report}"
+    );
+    assert_eq!(
+        (
+            &unattended_progress["result"]["lifecycle"],
+            &unattended_progress["result"]["writer"],
+            &unattended_progress["result"]["last"],
+            &unattended_report["result"]["lifecycle"],
+            &unattended_report["result"]["completeness"],
+            &unattended_report["result"]["stop_reason"],
+        ),
+        (
+            &json!("stopped"),
+            &json!("none"),
+            &json!(true),
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({
+                "kind": "resources",
+                "resource": "storage",
+                "folder": unattended_dir.display().to_string(),
+            }),
+        ),
+        "unattended HumanPause must stop cleanly without waiting or inferring approval: progress={unattended_progress}, report={unattended_report}"
     );
     assert_eq!(
         (
@@ -768,7 +827,7 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
             &fail_first_after_write_error["result"]["last"],
             &fail_first_report["result"]["lifecycle"],
             &fail_first_report["result"]["completeness"],
-            &fail_first_report["result"]["stop_reason"]["resource"],
+            &fail_first_report["result"]["stop_reason"],
         ),
         (
             &json!("stopped"),
@@ -776,9 +835,13 @@ fn controlled_page_and_human_pause_wait_for_handback_on_proactive_critical_unles
             &json!(true),
             &json!("stopped"),
             &json!("incomplete"),
-            &json!("storage"),
+            &json!({
+                "kind": "resources",
+                "resource": "storage",
+                "folder": warc_dir.display().to_string(),
+            }),
         ),
-        "essential write failure must stop immediately before handback: progress={fail_first_after_write_error}, report={fail_first_report}"
+        "essential write failure must stop immediately with its failing folder: progress={fail_first_after_write_error}, report={fail_first_report}"
     );
 }
 

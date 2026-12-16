@@ -155,17 +155,12 @@ fn two_low_devices_refresh_progress_preserve_warnings_across_process_and_clear_o
     let env = TestEnv::new();
     configure(&env, LEVELS);
     let view = DiskView::default();
-    // Device 1 holds home, runs, live.folder, and trace (shared device).
+    // Device 1 holds home, runs, and live.folder (shared device).
     let shared_disk = view.mount(env.home(), 100 * MB, 50 * MB);
-    // Device 2 holds `std::env::temp_dir()` (only matched when not under `env.home()`,
-    // since `DiskView` uses longest-prefix matching).
-    let temp_dir = std::env::temp_dir();
-    let temp_disk = view.mount(&temp_dir, 100 * MB, 50 * MB);
     let run_dir = run_folder(&env, "two-low");
-    // Use trace as an independent second device if `env.home()` is somehow outside temp or identical.
+    // Device 2 holds `trace` as an independent second device.
     let trace_dir = run_dir.join("trace");
     let second_disk = view.mount(&trace_dir, 100 * MB, 50 * MB);
-    let _ = temp_disk;
 
     let ctl = view.clone();
     let (progress_updates, paused_needs) = attached_on(
@@ -279,6 +274,99 @@ fn two_low_devices_refresh_progress_preserve_warnings_across_process_and_clear_o
     assert_eq!(
         folders, expected,
         "expected exactly one storage_low warning per affected device across new-process resume: {finished}"
+    );
+}
+
+/// Repeats the two-low-devices progress refresh and cross-process retained
+/// `storage_low` warning check under `run_state.layout = "per_install"` (#4901).
+///
+/// Covers: `row:RT-03`, `setting:storage.low_free`, `setting:run_state.layout`, `event:run.progress`, `operation:run.resume`
+#[test]
+fn two_low_devices_refresh_progress_and_preserve_warnings_in_per_install_layout() {
+    let env = TestEnv::new();
+    configure(
+        &env,
+        &format!("{LEVELS}run_state.layout = \"per_install\"\n"),
+    );
+    let view = DiskView::default();
+    // Device 1 holds home, install DB (`<home>/1`), and run folder (shared device).
+    let shared_disk = view.mount(env.home(), 100 * MB, 50 * MB);
+    let run_dir = run_folder(&env, "two-low-install");
+    // Device 2 holds the Run's trace folder as a separate device.
+    let trace_dir = run_dir.join("trace");
+    let second_disk = view.mount(&trace_dir, 100 * MB, 50 * MB);
+
+    let ctl = view.clone();
+    let progress_updates = per_install_on(&viewed(&view), &env, |mut talk| async move {
+        talk.client()
+            .send(&[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {} }),
+                credit(1, 64),
+            ])
+            .await;
+        talk.ok(2, "run.start", json!({ "run_id": "two-low-install" }))
+            .await;
+
+        ctl.set_free(shared_disk, 1_200_000);
+        ctl.set_free(second_disk, 1_600_000);
+        let p1 = next_storage_within(talk.client(), "per-install initial low").await;
+
+        ctl.set_free(second_disk, 1_100_000);
+        let p2 =
+            next_storage_within(talk.client(), "per-install equal-severity worst change").await;
+
+        ctl.set_free(second_disk, 50 * MB);
+        let p3 = next_storage_within(talk.client(), "per-install worst recovered").await;
+
+        ctl.set_free(second_disk, 1_500_000);
+        samples().await;
+        talk.ok(3, "run.pause", json!({ "run_id": "two-low-install" }))
+            .await;
+        vec![p1, p2, p3]
+    });
+
+    let run_str = run_dir.display().to_string();
+    let trace_str = trace_dir.display().to_string();
+    assert_eq!(
+        progress_updates,
+        vec![
+            json!({ "level": "low", "folder": run_str, "free_bytes": 1_200_000 }),
+            json!({ "level": "low", "folder": trace_str, "free_bytes": 1_100_000 }),
+            json!({ "level": "low", "folder": run_str, "free_bytes": 1_200_000 }),
+        ],
+        "expected per-install progress refresh across two low devices"
+    );
+
+    let ctl2 = view.clone();
+    let (normal, finished) = per_install_on(&viewed(&view), &env, |mut talk| async move {
+        talk.client()
+            .send(&[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {} }),
+                credit(1, 64),
+            ])
+            .await;
+        talk.ok(2, "run.resume", json!({ "run_id": "two-low-install" }))
+            .await;
+        let low_again = next_storage_within(talk.client(), "per-install resumed low").await;
+        assert_eq!(low_again["level"], json!("low"));
+
+        ctl2.set_free(shared_disk, 50 * MB);
+        ctl2.set_free(second_disk, 50 * MB);
+        let normal = next_storage_within(talk.client(), "per-install recovered normal").await;
+        let finished = talk
+            .ok(3, "run.finish", json!({ "run_id": "two-low-install" }))
+            .await;
+        (normal, finished)
+    });
+
+    assert_eq!(normal["level"], json!("normal"));
+    let mut folders = storage_low_folders(&finished);
+    folders.sort();
+    let mut expected = vec![run_str, trace_str];
+    expected.sort();
+    assert_eq!(
+        folders, expected,
+        "expected one storage_low warning per affected device across per-install resume: {finished}"
     );
 }
 

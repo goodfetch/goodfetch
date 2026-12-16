@@ -8,6 +8,9 @@
 //! - Low-space shedding skips periodic Checkpoints on the affected filesystem
 //!   while explicit Checkpoints to an unrelated healthy destination succeed.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{
@@ -15,16 +18,22 @@ use goodfetch_protocol::catalog::{
 };
 use goodfetch_protocol::home::{RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
-use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_test_support::TestEnv;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::super::disk_view::DiskView;
 use super::super::run::{call, run_folder};
-use super::super::{attached_on, engine_with};
+use super::super::{attached_on, attached_with, dependencies, engine_with, hello};
 use super::{LEVELS, MB, configure, opened, samples, viewed};
+use crate::Dependencies;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
+use crate::response_recording::SanitizedExchange;
+use crate::run_trace::WarcOutputConfig;
+use crate::runs::{Driving, EndedBy, Start};
+use crate::settings::Opening;
+use crate::tasks::BlockingPolicy;
 
 const TRY_TRACE: Operation = Operation {
     name: "test.try_trace",
@@ -49,8 +58,31 @@ const REPORT_SNAPSHOT: Operation = Operation {
     ..TRY_TRACE
 };
 
+const WRITE_WARC: Operation = Operation {
+    name: "test.write_warc",
+    description: "Configures and appends one WARC record through the live Run's RunTrace actor.",
+    ..TRY_TRACE
+};
+
+const START_FOXHOUND: Operation = Operation {
+    name: "test.start_foxhound",
+    description: "Starts a Foxhound Run with resolved Foxhound settings (e.g. provenance.log).",
+    ..TRY_TRACE
+};
+
 fn try_trace_ops() -> Contribution {
     Contribution::new("test-storage-trace-loss")
+        .with_driver(
+            RunKind::Collie,
+            Arc::new(|_, _, _| Box::pin(async {})),
+            Driving {
+                provenance_log: Some(
+                    crate::settings::setting("provenance.log")
+                        .expect("invariant: provenance.log setting is registered"),
+                ),
+                ..Driving::default()
+            },
+        )
         .with_handler(Handler::new(
             &TRY_TRACE,
             |params: Value, context: CallContext| async move {
@@ -97,6 +129,90 @@ fn try_trace_ops() -> Contribution {
                 Ok::<Value, CallError>(serde_json::to_value(report).unwrap())
             },
         ))
+        .with_handler(Handler::new(
+            &WRITE_WARC,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let folder = PathBuf::from(params["folder"].as_str().unwrap());
+                let run = context.runs().live(run_id.clone()).await.unwrap();
+                run.trace
+                    .warc_configure(WarcOutputConfig {
+                        folder,
+                        run_id,
+                        software: "Goodfetch test".to_owned(),
+                        gzip: true,
+                        max_file_size: 1 << 20,
+                        now: std::time::SystemTime::UNIX_EPOCH,
+                        id_seed: 7,
+                        committed: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+                let committed = run
+                    .trace
+                    .warc_append(vec![SanitizedExchange {
+                        recorded_at: jiff::Timestamp::UNIX_EPOCH,
+                        method: "GET".to_owned(),
+                        url: "https://example.test/ok".to_owned(),
+                        request_headers: Vec::new(),
+                        request_body: Vec::new(),
+                        status: 200,
+                        response_headers: Vec::new(),
+                        response_body: b"ok".to_vec(),
+                        truncated: false,
+                    }])
+                    .await
+                    .unwrap();
+                Ok::<Value, CallError>(json!({
+                    "files": committed.len(),
+                    "bytes": committed[0].committed_length,
+                }))
+            },
+        ))
+        .with_handler(Handler::new(
+            &START_FOXHOUND,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let settings = params["settings"].as_object().cloned().unwrap_or_default();
+                let (resolved, _) = context
+                    .engine()
+                    .settings()
+                    .open(Opening {
+                        run: Some(Product::Foxhound),
+                        project: None,
+                        recipe: None,
+                        settings,
+                        origin: None,
+                        registered: Map::new(),
+                        acting_for_model: false,
+                        exposed: false,
+                    })
+                    .await
+                    .unwrap();
+                context
+                    .runs()
+                    .start(Start {
+                        run_id: Some(run_id.clone()),
+                        tags: Tags::default(),
+                        kind: RunKind::Collie,
+                        needs: Product::Foxhound,
+                        inputs: BTreeMap::new(),
+                        ended_by: EndedBy::Finish,
+                        initialize: None,
+                        policy_version: None,
+                        weakened: Vec::new(),
+                        binding: None,
+                        clean_up_digest: None,
+                        checkpoint_interval: None,
+                        timeout: None,
+                        settings: Some(resolved),
+                        detached: false,
+                    })
+                    .await
+                    .unwrap();
+                Ok::<Value, CallError>(json!({ "run_id": run_id.to_string() }))
+            },
+        ))
 }
 
 /// Critical trace-only and temporary filesystems isolate from essential Run
@@ -117,7 +233,7 @@ fn critical_trace_only_and_temp_storage_isolate_from_essential_run_work() {
     let trace_disk = view.mount(&trace_dir, 100 * MB, 50 * MB);
     let ctl = view.clone();
 
-    let (snapshot, needs, finished) = attached_on(
+    let (progress, snapshot, needs, finished) = attached_on(
         &engine_with(Product::Collie, Some(try_trace_ops())).with_governor(view.system()),
         &env,
         |mut client| async move {
@@ -135,22 +251,29 @@ fn critical_trace_only_and_temp_storage_isolate_from_essential_run_work() {
             ctl.set_free(temp_disk, MB / 2);
             samples().await;
 
-            let snapshot = call(
+            let progress = call(
                 &mut client,
                 3,
+                "run.progress",
+                json!({ "run_id": "isolated" }),
+            )
+            .await;
+            let snapshot = call(
+                &mut client,
+                4,
                 "test.report_snapshot",
                 json!({ "run_id": "isolated" }),
             )
             .await;
-            let needs = call(&mut client, 4, "needs_you.list", json!({})).await;
+            let needs = call(&mut client, 5, "needs_you.list", json!({})).await;
             let finished = call(
                 &mut client,
-                5,
+                6,
                 "run.finish",
                 json!({ "run_id": "isolated" }),
             )
             .await;
-            (snapshot, needs, finished)
+            (progress, snapshot, needs, finished)
         },
     );
 
@@ -164,6 +287,15 @@ fn critical_trace_only_and_temp_storage_isolate_from_essential_run_work() {
             })
         })
     };
+    assert_eq!(
+        (
+            &progress["result"]["lifecycle"],
+            &progress["result"]["writer"],
+            &progress["result"]["storage"]["level"],
+        ),
+        (&json!("running"), &json!("live"), &json!("critical")),
+        "critical trace/temp must keep Run live while surfacing critical storage: {progress}"
+    );
     assert_eq!(
         snapshot["result"]["lifecycle"],
         json!("running"),
@@ -190,12 +322,27 @@ fn critical_trace_only_and_temp_storage_isolate_from_essential_run_work() {
             .all(|item| item["kind"] != "run_stopped_by_storage"),
         "critical trace/temp storage must never infer run_stopped_by_storage: {needs}"
     );
+    let critical_levels: Vec<&str> = items
+        .iter()
+        .filter(|item| item["kind"] == "storage_level" && item["details"]["level"] == "critical")
+        .filter_map(|item| item["details"]["folder"].as_str())
+        .collect();
+    assert!(
+        critical_levels.contains(&trace_str.as_str()),
+        "expected critical storage_level item for trace folder: {needs}"
+    );
+    assert!(
+        critical_levels.len() >= 2,
+        "expected critical storage_level items for both trace and temp: {needs}"
+    );
 }
 
 /// Failing a diagnostic write on a Run whose essential storage is healthy stops
-/// only diagnostic tracing (`reason: "write_failed"`), shows `no_trace` in the
-/// live report snapshot, keeps the Run running without `run_stopped_by_storage`,
-/// and retains `no_trace` in the final report after a new-process resume.
+/// only diagnostic tracing (`reason: "write_failed"`), works safely under
+/// `BlockingPolicy::Threads` (dedicated `"run trace"` OS thread), keeps WARC
+/// output on the same actor alive, shows `no_trace` in live progress/snapshot,
+/// emits no `run_stopped_by_storage`, and retains `no_trace` across a
+/// new-process resume.
 ///
 /// Covers: `row:RT-03`, `operation:run.resume`
 #[cfg(target_os = "linux")]
@@ -208,10 +355,15 @@ fn failed_diagnostic_write_marks_no_trace_continues_and_persists_across_resume()
     let folder = run_folder(&env, "write-fail");
     let provenance_path = folder.join(RUN_TRACE_PROVENANCE);
     let symlink_target = provenance_path.clone();
+    let warc_dir = env.folder().join("warc-live");
+    let warc_str = warc_dir.display().to_string();
 
-    let (write_reply, snapshot, needs) = attached_on(
+    let (write_reply, warc_reply, progress, snapshot, needs) = attached_with(
         &engine_with(Product::Collie, Some(try_trace_ops())).with_governor(view.system()),
-        &env,
+        || Dependencies {
+            blocking: BlockingPolicy::Threads,
+            ..dependencies(&env)
+        },
         |mut client| async move {
             opened(&mut client).await;
             call(
@@ -239,29 +391,56 @@ fn failed_diagnostic_write_marks_no_trace_continues_and_persists_across_resume()
                 json!({ "run_id": "write-fail", "step": 2, "request": false, "provenance": true }),
             )
             .await;
-
-            let snapshot = call(
+            // Essential WARC output on the same `"run trace"` actor must stay alive.
+            let warc_reply = call(
                 &mut client,
                 4,
+                "test.write_warc",
+                json!({ "run_id": "write-fail", "folder": warc_str }),
+            )
+            .await;
+            let progress = call(
+                &mut client,
+                5,
+                "run.progress",
+                json!({ "run_id": "write-fail" }),
+            )
+            .await;
+            let snapshot = call(
+                &mut client,
+                6,
                 "test.report_snapshot",
                 json!({ "run_id": "write-fail" }),
             )
             .await;
-            let needs = call(&mut client, 5, "needs_you.list", json!({})).await;
+            let needs = call(&mut client, 7, "needs_you.list", json!({})).await;
             call(
                 &mut client,
-                6,
+                8,
                 "run.pause",
                 json!({ "run_id": "write-fail" }),
             )
             .await;
-            (write_reply, snapshot, needs)
+            (write_reply, warc_reply, progress, snapshot, needs)
         },
     );
 
     assert_eq!(write_reply["result"]["provenance_err"], json!(true));
     assert_eq!(write_reply["result"]["stopped"], json!(true));
     assert_eq!(write_reply["result"]["logs_provenance"], json!(false));
+    assert_eq!(warc_reply["result"]["files"], json!(1), "{warc_reply}");
+    assert!(
+        warc_reply["result"]["bytes"].as_u64().unwrap_or(0) > 0,
+        "WARC write must succeed after diagnostic trace failure under BlockingPolicy::Threads: {warc_reply}"
+    );
+    assert_eq!(
+        (
+            &progress["result"]["lifecycle"],
+            &progress["result"]["writer"],
+        ),
+        (&json!("running"), &json!("live")),
+        "diagnostic write failure must keep Run running: {progress}"
+    );
 
     let trace_str = folder.join("trace").display().to_string();
     let has_write_failed = |report: &Value| {
@@ -384,4 +563,82 @@ fn low_space_skips_periodic_checkpoint_while_healthy_destination_checkpoint_succ
         "explicit checkpoint onto unrelated healthy destination must succeed: {explicit}"
     );
     assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+}
+
+/// With `provenance.log = false`, diagnostic provenance writes are skipped
+/// cleanly (no file created, `logs_provenance == false`, no `no_trace`
+/// warning), while `run.progress`, `needs_you.list`, and `run.report` stay
+/// healthy (#4902 AC 3).
+///
+/// Covers: `row:RT-03`, `setting:provenance.log`
+#[test]
+fn disabled_diagnostics_skip_provenance_and_keep_run_healthy() {
+    let env = TestEnv::new();
+    configure(&env, LEVELS);
+    let view = DiskView::default();
+    view.mount(env.home(), 100 * MB, 50 * MB);
+    let folder = run_folder(&env, "prov-off");
+
+    let (trace_reply, progress, needs, finished) = attached_on(
+        &engine_with(Product::Foxhound, Some(try_trace_ops())).with_governor(view.system()),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("foxhound", "0.1")]).await;
+            client.next().await;
+            call(
+                &mut client,
+                1,
+                "test.start_foxhound",
+                json!({ "run_id": "prov-off", "settings": { "provenance": { "log": false } } }),
+            )
+            .await;
+            let trace_reply = call(
+                &mut client,
+                2,
+                "test.try_trace",
+                json!({ "run_id": "prov-off", "step": 1, "request": false, "provenance": true }),
+            )
+            .await;
+            let progress = call(
+                &mut client,
+                3,
+                "run.progress",
+                json!({ "run_id": "prov-off" }),
+            )
+            .await;
+            let needs = call(&mut client, 4, "needs_you.list", json!({})).await;
+            let finished = call(
+                &mut client,
+                5,
+                "run.finish",
+                json!({ "run_id": "prov-off" }),
+            )
+            .await;
+            (trace_reply, progress, needs, finished)
+        },
+    );
+
+    assert_eq!(trace_reply["result"]["provenance_err"], json!(false));
+    assert_eq!(trace_reply["result"]["stopped"], json!(false));
+    assert_eq!(trace_reply["result"]["logs_provenance"], json!(false));
+    assert!(!folder.join(RUN_TRACE_PROVENANCE).exists());
+    assert_eq!(
+        (
+            &progress["result"]["lifecycle"],
+            &progress["result"]["writer"],
+        ),
+        (&json!("running"), &json!("live")),
+        "{progress}"
+    );
+    assert!(
+        needs["result"]["items"].as_array().unwrap().is_empty(),
+        "healthy Run with provenance.log=false must emit no NeedsYou items: {needs}"
+    );
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert!(
+        finished["result"]["warnings"]
+            .as_array()
+            .is_none_or(|warnings| warnings.iter().all(|w| w["code"] != json!("no_trace"))),
+        "disabled provenance.log must not emit no_trace: {finished}"
+    );
 }

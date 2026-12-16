@@ -33,6 +33,7 @@ mod tables;
 mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
+pub use character_references::{decode_attribute_value, decode_text};
 pub use extractor::{Attempts, BuiltIn, Chosen, Extractor, Found, MainText};
 pub use formats::{
     CleanUp, Context, Document, Measured, Serialization, formats, fuzz_formats,

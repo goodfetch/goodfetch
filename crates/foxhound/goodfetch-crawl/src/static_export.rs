@@ -46,7 +46,7 @@ mod rewrite;
 mod switch;
 
 use namespace::{Namespace, ResourceSpec, canonical_url, resolve_url, sha256_hex};
-use rewrite::{HtmlSanitizer, MissingCollector, rewrite_css_text};
+use rewrite::{DocumentKind, HtmlSanitizer, MissingCollector, rewrite_css_text};
 
 /// The handlers of `run.export_static` and `static_export.save_as`.
 pub(crate) fn handlers() -> [Handler; 2] {
@@ -116,6 +116,7 @@ struct BuiltExport {
     bundle_bytes: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum BuildFailure {
     Cancelled,
     Empty,
@@ -529,7 +530,7 @@ impl SnapshotAccumulator {
         body: Vec<u8>,
         truncated: bool,
     ) {
-        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        if !method.eq_ignore_ascii_case("GET") {
             return;
         }
         let Some((canon, _)) = canonical_url(raw_url) else {
@@ -706,7 +707,11 @@ fn build_export(
             is_html: item.is_html,
         })
         .collect();
-    let ns = Namespace::build(&specs, snapshot.redirects, snapshot.excluded);
+    let ns = Arc::new(Namespace::build(
+        &specs,
+        snapshot.redirects,
+        snapshot.excluded,
+    ));
     let sanitizer = HtmlSanitizer::new(work);
     let mut missing_collector = MissingCollector::default();
     let mut exported_files = Vec::with_capacity(selected.len());
@@ -721,13 +726,19 @@ fn build_export(
         };
         let source_sha256 = sha256_hex(&item.raw_body);
         let rewritten_bytes = if item.is_html || item.is_svg {
-            sanitizer.rewrite_html(
+            let doc_kind = if item.is_svg {
+                DocumentKind::Svg
+            } else {
+                DocumentKind::Html
+            };
+            sanitizer.rewrite_document(
                 &item.raw_body,
                 &item.url,
                 &local_path,
                 &ns,
+                doc_kind,
                 &mut missing_collector,
-            )
+            )?
         } else if item.is_css {
             let css_text = String::from_utf8_lossy(&item.raw_body);
             rewrite_css_text(
@@ -791,7 +802,7 @@ fn build_export(
         run_epoch: snapshot.run_epoch,
         snapshot_sequence: snapshot.snapshot_sequence,
         captured_files: snapshot.captured_files,
-        entry_point: ns.entry_point,
+        entry_point: ns.entry_point.clone(),
         manifest_sha256,
         total_bytes,
         files: exported_files,
@@ -932,11 +943,8 @@ mod tests {
         assert_eq!(logo.source_sha256, logo.rewritten_sha256);
 
         // Unpack the `GFSE` bundle into a real `PartialFolder` and verify files.
-        let dir =
-            std::env::temp_dir().join(format!("gf-static-export-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("published");
+        let env = goodfetch_test_support::TestEnv::new();
+        let out = env.folder().join("published");
         let mut cursor = Cursor::new(&built.bundle_bytes);
         unpack_bundle_to_folder(&mut cursor, &out, &|| false).unwrap();
 
@@ -946,6 +954,33 @@ mod tests {
         assert!(!index_html.contains("<script"));
         assert!(index_html.contains("assets/example.test/logo.png"));
         assert!(index_html.contains("data-goodfetch-missing=\"https://example.test/gone.png\""));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_response_after_get_does_not_overwrite_captured_body() {
+        let mut acc = SnapshotAccumulator::default();
+        acc.ingest_exchange(
+            "GET",
+            "https://example.test/",
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            b"<html><body><h1>Full Body</h1></body></html>".to_vec(),
+            false,
+        );
+        acc.ingest_exchange(
+            "HEAD",
+            "https://example.test/",
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            Vec::new(),
+            false,
+        );
+
+        let snapshot = acc.finish(1, 2, 1);
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(
+            snapshot.items[0].raw_body,
+            b"<html><body><h1>Full Body</h1></body></html>"
+        );
     }
 }

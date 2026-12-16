@@ -1,4 +1,5 @@
-//! CSS sanitizer and rewriter (`@import`, `url(...)`, `image-set(...)`) for
+//! CSS Syntax Level 3 escape-aware sanitizer and rewriter (`@import`,
+//! `url(...)`, `image-set(...)`, `-webkit-image-set(...)`, `src(...)`) for
 //! static HTML folder exports (#4867).
 
 use goodfetch_protocol::foxhound::static_export::{StaticMissingReason, StaticResourceKind};
@@ -6,8 +7,9 @@ use goodfetch_protocol::foxhound::static_export::{StaticMissingReason, StaticRes
 use super::super::namespace::{Namespace, relative_link, resolve_url};
 use super::{MissingCollector, is_dangerous_scheme, normalized_scheme};
 
-/// Sanitizes CSS text (external stylesheets, `<style>`, or inline `style`),
-/// rewriting captured `@import`/`url(...)`/`image-set(...)` references to local
+/// Sanitizes CSS text (external stylesheets, `<style>`, inline `style`, or SVG
+/// presentation attributes), rewriting captured `@import`/`url(...)`/
+/// `image-set(...)`/`-webkit-image-set(...)`/`src(...)` references to local
 /// relative paths and stripping uncaptured or active network references.
 pub(in crate::static_export) fn rewrite_css_text(
     css: &str,
@@ -28,30 +30,64 @@ pub(in crate::static_export) fn rewrite_css_text(
             i = end;
             continue;
         }
-        // Preserve string literals outside @import / url().
+        // Preserve string literals outside `@import` / `url()` / `image-set()` / `src()`.
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let end = find_string_end(bytes, i);
             out.push_str(&css[i..end]);
             i = end;
             continue;
         }
-        // Handle `@import` rules.
-        if bytes[i] == b'@' && starts_with_ident_ci(&css[i + 1..], "import") {
-            let next = rewrite_css_import(css, i, base_url, local_path, ns, missing, &mut out);
-            i = next;
+        // Handle `@`-rules (with CSS escape decoding so `@\69mport` is caught).
+        if bytes[i] == b'@' {
+            if let Some((kw, kw_end)) = read_css_ident(css, i + 1) {
+                if kw.eq_ignore_ascii_case("import") {
+                    i = rewrite_css_import(
+                        css, i, kw_end, base_url, local_path, ns, missing, &mut out,
+                    );
+                    continue;
+                }
+                out.push_str(&css[i..kw_end]);
+                i = kw_end;
+                continue;
+            }
+            out.push('@');
+            i += 1;
             continue;
         }
-        // Handle `url(...)` functions (guarding against matching inside an identifier).
-        if !is_ident_before(bytes, i) && starts_with_func_ci(&css[i..], "url") {
-            let next = rewrite_css_url(css, i, base_url, local_path, ns, missing, &mut out);
-            i = next;
-            continue;
-        }
-        // Handle legacy IE `expression(...)` active CSS vector.
-        if !is_ident_before(bytes, i) && starts_with_func_ci(&css[i..], "expression") {
-            let end = find_matching_paren(bytes, i + "expression(".len());
-            out.push_str("none");
-            i = end;
+        // Tokenize identifiers and functions completely (with CSS escape decoding).
+        if let Some((ident, ident_end)) = read_css_ident(css, i) {
+            if bytes.get(ident_end) == Some(&b'(') {
+                let lower = ident.to_ascii_lowercase();
+                let open_end = ident_end + 1;
+                match lower.as_str() {
+                    "url" => {
+                        i = rewrite_css_url(
+                            css, open_end, base_url, local_path, ns, missing, &mut out,
+                        );
+                    }
+                    "image-set" | "-webkit-image-set" => {
+                        i = rewrite_css_image_set(
+                            css, &lower, open_end, base_url, local_path, ns, missing, &mut out,
+                        );
+                    }
+                    "src" => {
+                        i = rewrite_css_src(
+                            css, open_end, base_url, local_path, ns, missing, &mut out,
+                        );
+                    }
+                    "expression" => {
+                        i = find_matching_paren(bytes, open_end);
+                        out.push_str("none");
+                    }
+                    _ => {
+                        out.push_str(&css[i..open_end]);
+                        i = open_end;
+                    }
+                }
+            } else {
+                out.push_str(&css[i..ident_end]);
+                i = ident_end;
+            }
             continue;
         }
         // Copy one UTF-8 char.
@@ -63,9 +99,14 @@ pub(in crate::static_export) fn rewrite_css_text(
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
+)]
 fn rewrite_css_import(
     css: &str,
     start: usize,
+    kw_end: usize,
     base_url: &str,
     local_path: &str,
     ns: &Namespace,
@@ -74,16 +115,21 @@ fn rewrite_css_import(
 ) -> usize {
     let bytes = css.as_bytes();
     let stmt_end = find_import_end(bytes, start);
-    let after_kw = skip_ws_and_comments(bytes, start + "@import".len());
+    let after_kw = skip_ws_and_comments(bytes, kw_end);
     let (raw_url, tail_start) =
         if after_kw < stmt_end && (bytes[after_kw] == b'"' || bytes[after_kw] == b'\'') {
-            let end = find_string_end(bytes, after_kw);
-            let inner = unquote_css_string(&css[after_kw..end]);
-            (Some(inner), end)
-        } else if after_kw < stmt_end && starts_with_func_ci(&css[after_kw..], "url") {
-            let paren_end = find_matching_paren(bytes, after_kw + 4);
-            let inner_raw = &css[after_kw + 4..paren_end.saturating_sub(1)];
-            (Some(unquote_css_string(inner_raw.trim())), paren_end)
+            let end = find_string_end(bytes, after_kw).min(stmt_end);
+            (Some(unescape_css_string(&css[after_kw..end])), end)
+        } else if after_kw < stmt_end
+            && let Some((fn_name, fn_end)) = read_css_ident(css, after_kw)
+            && fn_end < stmt_end
+            && bytes.get(fn_end) == Some(&b'(')
+            && (fn_name.eq_ignore_ascii_case("url") || fn_name.eq_ignore_ascii_case("src"))
+        {
+            let paren_end = find_matching_paren(bytes, fn_end + 1).min(stmt_end);
+            let inner_end = trim_closing_paren(bytes, fn_end + 1, paren_end);
+            let parsed = parse_url_or_src_inner(&css[fn_end + 1..inner_end]);
+            (parsed, paren_end)
         } else {
             (None, stmt_end)
         };
@@ -98,11 +144,17 @@ fn rewrite_css_import(
             StaticResourceKind::Stylesheet,
         );
         if let Some(local_target) = rewritten {
-            let tail = &css[tail_start..stmt_end];
+            let tail = rewrite_css_text(
+                &css[tail_start..stmt_end],
+                base_url,
+                local_path,
+                ns,
+                missing,
+            );
             out.push_str("@import \"");
             out.push_str(&escape_css_string(&local_target));
             out.push('"');
-            out.push_str(tail);
+            out.push_str(&tail);
         } else {
             out.push_str("/* goodfetch-missing-import */");
         }
@@ -114,7 +166,7 @@ fn rewrite_css_import(
 
 fn rewrite_css_url(
     css: &str,
-    start: usize,
+    open_end: usize,
     base_url: &str,
     local_path: &str,
     ns: &Namespace,
@@ -122,16 +174,19 @@ fn rewrite_css_url(
     out: &mut String,
 ) -> usize {
     let bytes = css.as_bytes();
-    let open_end = start + 4; // after `url(`
     let close_end = find_matching_paren(bytes, open_end);
-    let inner_end = if close_end > open_end && bytes[close_end - 1] == b')' {
-        close_end - 1
-    } else {
-        close_end
+    let inner_end = trim_closing_paren(bytes, open_end, close_end);
+    let Some(raw_url) = parse_url_or_src_inner(&css[open_end..inner_end]) else {
+        out.push_str("url(\"data:,\")");
+        return close_end;
     };
-    let raw_url = unquote_css_string(css[open_end..inner_end].trim());
     let kind = infer_css_asset_kind(&raw_url);
     match resolve_css_target(&raw_url, base_url, local_path, ns, missing, kind) {
+        Some(target) if is_safe_unquoted_fragment(&target) => {
+            out.push_str("url(");
+            out.push_str(&target);
+            out.push(')');
+        }
         Some(target) => {
             out.push_str("url(\"");
             out.push_str(&escape_css_string(&target));
@@ -142,6 +197,204 @@ fn rewrite_css_url(
         }
     }
     close_end
+}
+
+fn rewrite_css_src(
+    css: &str,
+    open_end: usize,
+    base_url: &str,
+    local_path: &str,
+    ns: &Namespace,
+    missing: &mut MissingCollector,
+    out: &mut String,
+) -> usize {
+    let bytes = css.as_bytes();
+    let close_end = find_matching_paren(bytes, open_end);
+    let inner_end = trim_closing_paren(bytes, open_end, close_end);
+    let inner = &css[open_end..inner_end];
+    let inner_bytes = inner.as_bytes();
+    let arg_start = skip_ws_and_comments(inner_bytes, 0);
+    // CSS Values 4 `src()` accepts a string (or string-producing function); fail
+    // closed to `src("data:,")` on non-literal arguments like `var(...)`.
+    if arg_start < inner_bytes.len()
+        && (inner_bytes[arg_start] == b'"' || inner_bytes[arg_start] == b'\'')
+    {
+        let str_end = find_string_end(inner_bytes, arg_start);
+        let raw_url = unescape_css_string(&inner[arg_start..str_end]);
+        let kind = infer_css_asset_kind(&raw_url);
+        match resolve_css_target(&raw_url, base_url, local_path, ns, missing, kind) {
+            Some(target) => {
+                out.push_str("src(\"");
+                out.push_str(&escape_css_string(&target));
+                out.push_str("\")");
+            }
+            None => out.push_str("src(\"data:,\")"),
+        }
+    } else {
+        out.push_str("src(\"data:,\")");
+    }
+    close_end
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
+)]
+fn rewrite_css_image_set(
+    css: &str,
+    normalized_name: &str,
+    open_end: usize,
+    base_url: &str,
+    local_path: &str,
+    ns: &Namespace,
+    missing: &mut MissingCollector,
+    out: &mut String,
+) -> usize {
+    let bytes = css.as_bytes();
+    let close_end = find_matching_paren(bytes, open_end);
+    let inner_end = trim_closing_paren(bytes, open_end, close_end);
+    let has_close = inner_end < close_end;
+
+    out.push_str(normalized_name);
+    out.push('(');
+
+    let mut i = open_end;
+    while i < inner_end {
+        if i + 1 < inner_end && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let end = find_comment_end(bytes, i + 2).min(inner_end);
+            out.push_str(&css[i..end]);
+            i = end;
+            continue;
+        }
+        // Top-level bare quoted strings inside `image-set()` are image URLs.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let end = find_string_end(bytes, i).min(inner_end);
+            let raw_url = unescape_css_string(&css[i..end]);
+            match resolve_css_target(
+                &raw_url,
+                base_url,
+                local_path,
+                ns,
+                missing,
+                StaticResourceKind::Image,
+            ) {
+                Some(target) => {
+                    out.push('"');
+                    out.push_str(&escape_css_string(&target));
+                    out.push('"');
+                }
+                None => out.push_str("\"data:,\""),
+            }
+            i = end;
+            continue;
+        }
+        if let Some((ident, ident_end)) = read_css_ident(&css[..inner_end], i) {
+            if ident_end < inner_end && bytes[ident_end] == b'(' {
+                let lower = ident.to_ascii_lowercase();
+                let fn_open_end = ident_end + 1;
+                match lower.as_str() {
+                    "url" => {
+                        i = rewrite_css_url(
+                            &css[..inner_end],
+                            fn_open_end,
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                            out,
+                        );
+                    }
+                    "src" => {
+                        i = rewrite_css_src(
+                            &css[..inner_end],
+                            fn_open_end,
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                            out,
+                        );
+                    }
+                    "image-set" | "-webkit-image-set" => {
+                        i = rewrite_css_image_set(
+                            &css[..inner_end],
+                            &lower,
+                            fn_open_end,
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                            out,
+                        );
+                    }
+                    // Preserve `type("image/png")` MIME descriptors verbatim.
+                    "type" => {
+                        let fn_close = find_matching_paren(bytes, fn_open_end).min(inner_end);
+                        out.push_str("type(");
+                        out.push_str(&css[fn_open_end..fn_close]);
+                        i = fn_close;
+                    }
+                    "expression" => {
+                        i = find_matching_paren(bytes, fn_open_end).min(inner_end);
+                        out.push_str("none");
+                    }
+                    _ => {
+                        let fn_close = find_matching_paren(bytes, fn_open_end).min(inner_end);
+                        let fn_inner_end = trim_closing_paren(bytes, fn_open_end, fn_close);
+                        out.push_str(&css[i..fn_open_end]);
+                        out.push_str(&rewrite_css_text(
+                            &css[fn_open_end..fn_inner_end],
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                        ));
+                        if fn_inner_end < fn_close {
+                            out.push(')');
+                        }
+                        i = fn_close;
+                    }
+                }
+            } else {
+                out.push_str(&css[i..ident_end]);
+                i = ident_end;
+            }
+            continue;
+        }
+        let ch = css[i..inner_end].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if has_close {
+        out.push(')');
+    }
+    close_end
+}
+
+fn parse_url_or_src_inner(inner: &str) -> Option<String> {
+    let bytes = inner.as_bytes();
+    let start = skip_ws_and_comments(bytes, 0);
+    if start >= bytes.len() {
+        return Some(String::new());
+    }
+    if bytes[start] == b'"' || bytes[start] == b'\'' {
+        let end = find_string_end(bytes, start);
+        Some(unescape_css_string(&inner[start..end]))
+    } else {
+        let trimmed = inner[start..].trim_end();
+        if trimmed.is_empty() {
+            return Some(String::new());
+        }
+        Some(unescape_css_unquoted(trimmed))
+    }
+}
+
+fn is_safe_unquoted_fragment(target: &str) -> bool {
+    target.starts_with('#')
+        && !target
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b')' | b'\\'))
 }
 
 fn resolve_css_target(
@@ -222,6 +475,166 @@ fn infer_css_asset_kind(url: &str) -> StaticResourceKind {
     }
 }
 
+/// Decodes one CSS Syntax Level 3 escape sequence starting at `backslash_pos`
+/// (which must point to `b'\\'`). Returns `(decoded_char, next_byte_offset)`.
+fn decode_css_escape(s: &str, backslash_pos: usize) -> (char, usize) {
+    let bytes = s.as_bytes();
+    let mut i = backslash_pos + 1;
+    if i >= bytes.len() {
+        return ('\u{FFFD}', i);
+    }
+    if bytes[i].is_ascii_hexdigit() {
+        let mut val: u32 = 0;
+        let mut digits = 0;
+        while i < bytes.len() && digits < 6 && bytes[i].is_ascii_hexdigit() {
+            let d = match bytes[i] {
+                b'0'..=b'9' => u32::from(bytes[i] - b'0'),
+                b'a'..=b'f' => u32::from(bytes[i] - b'a') + 10,
+                b'A'..=b'F' => u32::from(bytes[i] - b'A') + 10,
+                _ => 0,
+            };
+            val = (val << 4) | d;
+            i += 1;
+            digits += 1;
+        }
+        // Consume a single optional trailing CSS whitespace token.
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else if is_css_whitespace(bytes[i]) {
+                i += 1;
+            }
+        }
+        let ch = if val == 0 || (0xD800..=0xDFFF).contains(&val) || val > 0x10_FFFF {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(val).unwrap_or('\u{FFFD}')
+        };
+        return (ch, i);
+    }
+    let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
+    (ch, i + ch.len_utf8())
+}
+
+fn is_css_newline(byte: u8) -> bool {
+    matches!(byte, b'\n' | b'\r' | 0x0C)
+}
+
+fn is_css_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+fn is_valid_escape_at(bytes: &[u8], pos: usize) -> bool {
+    pos < bytes.len()
+        && bytes[pos] == b'\\'
+        && bytes.get(pos + 1).is_some_and(|&b| !is_css_newline(b))
+}
+
+fn is_ident_start_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    is_ident_start_byte(byte) || byte.is_ascii_digit() || byte == b'-'
+}
+
+/// Checks CSS Syntax Level 3 §4.3.10 whether `bytes[pos..]` starts an ident
+/// sequence, and if so consumes and escape-decodes the entire identifier.
+fn read_css_ident(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let &first = bytes.get(start)?;
+    let starts_ident = if first == b'-' {
+        match bytes.get(start + 1).copied() {
+            Some(b'-') => true,
+            Some(next) if is_ident_start_byte(next) => true,
+            Some(b'\\') => is_valid_escape_at(bytes, start + 1),
+            _ => false,
+        }
+    } else if is_ident_start_byte(first) {
+        true
+    } else if first == b'\\' {
+        is_valid_escape_at(bytes, start)
+    } else {
+        false
+    };
+    if !starts_ident {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let ch = s[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        } else if is_valid_escape_at(bytes, i) {
+            let (ch, next) = decode_css_escape(s, i);
+            out.push(ch);
+            i = next;
+        } else {
+            break;
+        }
+    }
+    Some((out, i))
+}
+
+fn unescape_css_string(quoted: &str) -> String {
+    let trimmed = quoted.trim();
+    let inner = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    unescape_css_body(inner, true)
+}
+
+fn unescape_css_unquoted(raw: &str) -> String {
+    unescape_css_body(raw, false)
+}
+
+fn unescape_css_body(inner: &str, allow_line_continuation: bool) -> String {
+    if !inner.contains('\\') {
+        return inner.to_owned();
+    }
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if allow_line_continuation && i + 1 < bytes.len() && is_css_newline(bytes[i + 1]) {
+                if bytes[i + 1] == b'\r' && i + 2 < bytes.len() && bytes[i + 2] == b'\n' {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
+            let (ch, next) = decode_css_escape(inner, i);
+            out.push(ch);
+            i = next;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn trim_closing_paren(bytes: &[u8], open_end: usize, close_end: usize) -> usize {
+    if close_end > open_end && bytes[close_end - 1] == b')' {
+        close_end - 1
+    } else {
+        close_end
+    }
+}
+
 fn find_comment_end(bytes: &[u8], mut i: usize) -> usize {
     while i + 1 < bytes.len() {
         if bytes[i] == b'*' && bytes[i + 1] == b'/' {
@@ -237,11 +650,19 @@ fn find_string_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                i += 3;
+            } else {
+                i = (i + 2).min(bytes.len());
+            }
             continue;
         }
         if bytes[i] == quote {
             return i + 1;
+        }
+        if is_css_newline(bytes[i]) {
+            // Unescaped newline terminates a CSS bad-string token.
+            return i;
         }
         i += 1;
     }
@@ -273,7 +694,12 @@ fn find_matching_paren(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Scans to the end of an `@import` at-rule statement (`;` inclusive, or
+/// enclosing `{`/`}` exclusive at nesting depth 0), supporting multiline
+/// `@import` rules and media/supports preludes.
 fn find_import_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut paren_depth = 0_usize;
+    let mut bracket_depth = 0_usize;
     while i < bytes.len() {
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             i = find_string_end(bytes, i);
@@ -283,11 +709,18 @@ fn find_import_end(bytes: &[u8], mut i: usize) -> usize {
             i = find_comment_end(bytes, i + 2);
             continue;
         }
-        if bytes[i] == b';' {
-            return i + 1;
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
         }
-        if bytes[i] == b'\n' || bytes[i] == b'}' {
-            return i;
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b';' if paren_depth == 0 && bracket_depth == 0 => return i + 1,
+            b'{' | b'}' if paren_depth == 0 && bracket_depth == 0 => return i,
+            _ => {}
         }
         i += 1;
     }
@@ -296,7 +729,7 @@ fn find_import_end(bytes: &[u8], mut i: usize) -> usize {
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+        if is_css_whitespace(bytes[i]) {
             i += 1;
         } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i = find_comment_end(bytes, i + 2);
@@ -307,41 +740,9 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn is_ident_before(bytes: &[u8], pos: usize) -> bool {
-    pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'-' | b'_'))
-}
-
-fn starts_with_ident_ci(s: &str, keyword: &str) -> bool {
-    if s.len() < keyword.len() || !s.is_char_boundary(keyword.len()) {
-        return false;
-    }
-    if !s[..keyword.len()].eq_ignore_ascii_case(keyword) {
-        return false;
-    }
-    let next = s.as_bytes().get(keyword.len()).copied();
-    !next.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn starts_with_func_ci(s: &str, func: &str) -> bool {
-    let needed = func.len() + 1;
-    s.len() >= needed
-        && s.is_char_boundary(needed)
-        && s[..func.len()].eq_ignore_ascii_case(func)
-        && s.as_bytes()[func.len()] == b'('
-}
-
-fn unquote_css_string(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn escape_css_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\a ")
+        .replace('\r', "\\d ")
 }

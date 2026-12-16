@@ -327,7 +327,7 @@ mod tests {
         );
         assert!(unrelated_review.eligible_for_deletion_comparison);
         assert!(unrelated_review.baseline_eligible);
-        assert!(unrelated_review.withheld_reasons.is_empty());
+        assert_eq!(unrelated_review.withheld_reasons, Vec::<String>::new());
 
         // Unavailable yield evidence withholds deletion while still permitting Baseline.
         let unavail = build_comparison_input(

@@ -926,7 +926,7 @@ fn compare_quality_r1_adversarial_regressions() {
                 )
                 .await;
             let stopped = client
-                .call("run.stop", json!({ "run_id": "resume-live" }), &mut |_| {
+                .call("run.abort", json!({ "run_id": "resume-live" }), &mut |_| {
                     Reply::Silent
                 })
                 .await;
@@ -988,7 +988,7 @@ fn compare_quality_r1_adversarial_regressions() {
                 )
                 .await;
             let _ = client
-                .call("run.stop", json!({ "run_id": "resume-live" }), &mut |_| {
+                .call("run.abort", json!({ "run_id": "resume-live" }), &mut |_| {
                     Reply::Silent
                 })
                 .await;

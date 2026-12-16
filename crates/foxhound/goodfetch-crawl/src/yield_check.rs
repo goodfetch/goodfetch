@@ -176,7 +176,9 @@ impl YieldPolicy {
     #[must_use]
     pub(crate) fn from_resolved(resolved: Option<&Resolved>) -> Option<Self> {
         let resolved = resolved?;
-        let minimum = resolved.get::<Option<u64>>(&CRAWL_YIELD_MIN_DOCUMENTS)?;
+        let minimum = resolved
+            .get::<Option<std::num::NonZeroU64>>(&CRAWL_YIELD_MIN_DOCUMENTS)?
+            .get();
         let output = YieldOutput::parse(resolved.get::<&str>(&CRAWL_YIELD_OUTPUT))
             .unwrap_or(YieldOutput::Records);
         let eligibility = YieldEligibility::parse(resolved.get::<&str>(&CRAWL_YIELD_ELIGIBILITY))
@@ -385,7 +387,7 @@ pub(crate) fn validate(
     })?;
 
     if resolved
-        .get::<Option<u64>>(&CRAWL_YIELD_MIN_DOCUMENTS)
+        .get::<Option<std::num::NonZeroU64>>(&CRAWL_YIELD_MIN_DOCUMENTS)
         .is_none()
     {
         return Ok(());
@@ -591,7 +593,8 @@ pub(crate) fn read_domain_identities(
 }
 
 /// Reads all recorded minimal identity digests in deterministic sorted order
-/// (returns empty when `useful_documents` is absent; used for tests/offline reads).
+/// (returns empty when `useful_documents` is absent; used for tests).
+#[cfg(test)]
 pub(crate) fn read_identities(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     if !has_table(connection, "useful_documents")? {
         return Ok(Vec::new());
@@ -702,6 +705,43 @@ fn record_ending(connection: &Connection, snapshot: &YieldEndingSnapshot) -> rus
     Ok(())
 }
 
+/// Reads qualifying document count and (for Partition members only) bounded
+/// identity digests. Returns an unavailable explanation on missing/unreadable state.
+fn read_yield_evidence(
+    connection: &Connection,
+    run_id: &impl std::fmt::Display,
+) -> Result<(u64, Vec<String>), &'static str> {
+    let qualified = match read_qualified_count_required(connection) {
+        Ok(Some(count)) => count,
+        Ok(None) => {
+            return Err("Yield evidence table `useful_documents` is absent from run state.");
+        }
+        Err(error) => {
+            tracing::warn!(%error, %run_id, "useful_documents could not be read; marking yield evidence unavailable");
+            return Err("Yield evidence could not be read from run state.");
+        }
+    };
+
+    // Only Partition member reports carry bounded identities for cross-Partition
+    // union aggregation; standalone crawl reports omit them (STYLE.md / ADR 0040).
+    let identities = match is_partition_member(connection) {
+        Ok(true) => match read_identities_bounded(connection, MAX_YIELD_REPORT_IDENTITIES) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "useful_documents identities could not be read; marking yield evidence unavailable");
+                return Err("Yield identities could not be read from Partition run state.");
+            }
+        },
+        Ok(false) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(%error, %run_id, "partition membership could not be checked; omitting yield identities");
+            Vec::new()
+        }
+    };
+
+    Ok((qualified, identities))
+}
+
 /// Evaluates the Run's yield check inside `CrawlParts::fill` and attaches
 /// `yield_report` to `report.kind_parts`. Never fails the whole report if
 /// reading yield evidence fails: records `YieldStatus::Unavailable` and
@@ -714,9 +754,9 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |d| d.as_millis());
 
-    let qualified = match read_qualified_count_required(connection) {
-        Ok(Some(count)) => count,
-        Ok(None) => {
+    let (qualified, identities) = match read_yield_evidence(connection, &report.run_id) {
+        Ok(evidence) => evidence,
+        Err(message) => {
             let prior_endings = filter_self_ending(
                 raw_prior_endings,
                 ended_at_ms,
@@ -724,60 +764,8 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
                 None,
                 YieldStatus::Unavailable,
             );
-            mark_unavailable(
-                policy,
-                prior_endings,
-                report,
-                "Yield evidence table `useful_documents` is absent from run state.",
-            );
+            mark_unavailable(policy, prior_endings, report, message);
             return;
-        }
-        Err(error) => {
-            tracing::warn!(%error, run_id = %report.run_id, "useful_documents could not be read; marking yield evidence unavailable");
-            let prior_endings = filter_self_ending(
-                raw_prior_endings,
-                ended_at_ms,
-                report.lifecycle,
-                None,
-                YieldStatus::Unavailable,
-            );
-            mark_unavailable(
-                policy,
-                prior_endings,
-                report,
-                "Yield evidence could not be read from run state.",
-            );
-            return;
-        }
-    };
-
-    // Only Partition member reports carry bounded identities for cross-Partition
-    // union aggregation; standalone crawl reports omit them (STYLE.md / ADR 0040).
-    let identities = match is_partition_member(connection) {
-        Ok(true) => match read_identities_bounded(connection, MAX_YIELD_REPORT_IDENTITIES) {
-            Ok(ids) => ids,
-            Err(error) => {
-                tracing::warn!(%error, run_id = %report.run_id, "useful_documents identities could not be read; marking yield evidence unavailable");
-                let prior_endings = filter_self_ending(
-                    raw_prior_endings,
-                    ended_at_ms,
-                    report.lifecycle,
-                    None,
-                    YieldStatus::Unavailable,
-                );
-                mark_unavailable(
-                    policy,
-                    prior_endings,
-                    report,
-                    "Yield identities could not be read from Partition run state.",
-                );
-                return;
-            }
-        },
-        Ok(false) => Vec::new(),
-        Err(error) => {
-            tracing::warn!(%error, run_id = %report.run_id, "partition membership could not be checked; omitting yield identities");
-            Vec::new()
         }
     };
 

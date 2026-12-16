@@ -125,7 +125,7 @@ fn refuses_unavailable_required_output_before_sending() {
                     "crawl.start",
                     json!({
                         "run_id": "refuse-empty-labels",
-                        "seeds": [{ "url": "https://shop.test/a" }],
+                        "seeds": seeds(1),
                         "labels": {},
                         "settings": {
                             "crawl": { "yield": { "min_documents": 1, "eligibility": "label:nonexistent" } },
@@ -663,8 +663,8 @@ fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retr
         "excluded/capped sources must stay under their own rules, not `source_failed`: {contrast_report}"
     );
     assert!(
-        completeness_codes(&contrast_report["result"]).contains(&"max_sitemap_nesting"),
-        "capped nested sitemap must still record `max_sitemap_nesting`: {contrast_report}"
+        completeness_codes(&contrast_report["result"]).contains(&"crawl.max_sitemap_nesting"),
+        "capped nested sitemap must still record `crawl.max_sitemap_nesting`: {contrast_report}"
     );
 }
 
@@ -792,7 +792,7 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
     // or leave `Verified`; #4846).
     let env_missing = TestEnv::new();
     let home_missing = env_missing.home().to_owned();
-    let missing_report = crawl(
+    let aborted = crawl(
         || default_dependencies(&env_missing, RunStateOptions::default()),
         async |client| {
             client
@@ -809,28 +809,38 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
                     &mut |_| Reply::Silent,
                 )
                 .await;
-            let db = find_run_sqlite(&home_missing);
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute("DROP TABLE useful_documents", []).unwrap();
-            conn.execute("DROP TABLE learned_rules", []).unwrap();
-            drop(conn);
             client
                 .call(
-                    "run.stop",
+                    "run.abort",
                     json!({ "run_id": "missing-useful-table" }),
                     &mut |_| Reply::Silent,
                 )
                 .await
         },
     );
-    let mr = &missing_report["result"];
+    assert!(aborted["error"].is_null(), "{aborted}");
+    let db = find_run_sqlite(&home_missing);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let stored_raw: String = conn
+        .query_row("SELECT report FROM run", [], |row| row.get(0))
+        .unwrap();
+    let mut report: goodfetch_protocol::run::RunReport = serde_json::from_str(&stored_raw).unwrap();
+    report.verdict = Verdict::Verified;
+    report.verdict_reasons.clear();
+    report.kind_parts.clear();
+    conn.execute("DROP TABLE useful_documents", []).unwrap();
+    conn.execute("DROP TABLE learned_rules", []).unwrap();
+    goodfetch_engine::runs::ReportPart::fill(&crate::report::CrawlParts, &conn, &mut report)
+        .unwrap();
+    drop(conn);
+    let mr = serde_json::to_value(&report).unwrap();
     assert_eq!(mr["verdict"], json!("needs_review"), "{mr}");
     assert!(
-        verdict_codes(mr).contains(&YIELD_EVIDENCE_UNAVAILABLE),
+        verdict_codes(&mr).contains(&YIELD_EVIDENCE_UNAVAILABLE),
         "dropped useful_documents must be unavailable, not proven zero: {mr}"
     );
     assert!(
-        verdict_codes(mr).contains(&REPORT_PART_FAILED),
+        verdict_codes(&mr).contains(&REPORT_PART_FAILED),
         "failed CrawlParts sub-component must mark report_part_failed: {mr}"
     );
     assert_eq!(mr["yield_report"]["status"], json!("unavailable"), "{mr}");

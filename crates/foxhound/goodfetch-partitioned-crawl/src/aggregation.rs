@@ -252,17 +252,6 @@ fn merge_allowances(dst: &mut Vec<ModelAllowance>, src: &[ModelAllowance]) {
 }
 
 /// Aggregates Partition [`RunReport`]s into one [`RunReport`] for the
-/// Partitioned crawl `crawl_id` (ADR 0054).
-///
-/// # Panics
-///
-/// Panics if `reports` is empty.
-#[must_use]
-pub(crate) fn aggregate_reports(crawl_id: &RunId, reports: &[RunReport]) -> RunReport {
-    aggregate_reports_with_availability(crawl_id, reports, false)
-}
-
-/// Aggregates Partition [`RunReport`]s into one [`RunReport`] for the
 /// Partitioned crawl `crawl_id`, applying the crawl's minimum useful-document
 /// yield check once globally across the identity union (ADR 0054, spec #4752,
 /// issue #4847).
@@ -434,22 +423,14 @@ fn aggregate_redone(reports: &[RunReport]) -> Option<goodfetch_protocol::run::Re
     (!total.is_empty()).then_some(total)
 }
 
-fn aggregate_yield_report(
-    template: &YieldReport,
-    member_yields: &[Option<YieldReport>],
-    member_unavailable: bool,
-    lifecycle: Lifecycle,
-    completeness: Completeness,
-    verdict: &mut Verdict,
-    verdict_reasons: &mut Vec<AxisReason>,
-) -> YieldReport {
-    let any_unavailable = member_unavailable
-        || member_yields.iter().any(|entry| {
-            entry
-                .as_ref()
-                .is_none_or(|yr| yr.status == YieldStatus::Unavailable)
-        });
+struct MemberYieldEvidence {
+    union_identities: BTreeSet<String>,
+    prior_endings: Vec<YieldEndingSnapshot>,
+    any_truncated: bool,
+    max_member_qualified: u64,
+}
 
+fn collect_member_yield_evidence(member_yields: &[Option<YieldReport>]) -> MemberYieldEvidence {
     let mut union_identities: BTreeSet<String> = BTreeSet::new();
     let mut prior_endings: Vec<YieldEndingSnapshot> = Vec::new();
     let mut any_truncated = false;
@@ -475,6 +456,52 @@ fn aggregate_yield_report(
         }
     }
     prior_endings.sort_by_key(|snap| snap.ended_at);
+    MemberYieldEvidence {
+        union_identities,
+        prior_endings,
+        any_truncated,
+        max_member_qualified,
+    }
+}
+
+fn record_yield_unavailable(
+    verdict: &mut Verdict,
+    verdict_reasons: &mut Vec<AxisReason>,
+    message: &'static str,
+) {
+    if *verdict == Verdict::Verified {
+        *verdict = Verdict::NeedsReview;
+    }
+    verdict_reasons.push(AxisReason {
+        code: YIELD_EVIDENCE_UNAVAILABLE.to_owned(),
+        message: message.to_owned(),
+        count: None,
+        call_id: None,
+    });
+}
+
+fn aggregate_yield_report(
+    template: &YieldReport,
+    member_yields: &[Option<YieldReport>],
+    member_unavailable: bool,
+    lifecycle: Lifecycle,
+    completeness: Completeness,
+    verdict: &mut Verdict,
+    verdict_reasons: &mut Vec<AxisReason>,
+) -> YieldReport {
+    let any_unavailable = member_unavailable
+        || member_yields.iter().any(|entry| {
+            entry
+                .as_ref()
+                .is_none_or(|yr| yr.status == YieldStatus::Unavailable)
+        });
+
+    let MemberYieldEvidence {
+        union_identities,
+        prior_endings,
+        any_truncated,
+        max_member_qualified,
+    } = collect_member_yield_evidence(member_yields);
 
     let union_count = u64::try_from(union_identities.len()).unwrap_or(u64::MAX);
     let bounded_identities = |set: BTreeSet<String>| -> Vec<String> {
@@ -495,28 +522,20 @@ fn aggregate_yield_report(
             bounded_identities(union_identities),
         )
     } else if any_unavailable {
-        if *verdict == Verdict::Verified {
-            *verdict = Verdict::NeedsReview;
-        }
-        verdict_reasons.push(AxisReason {
-            code: YIELD_EVIDENCE_UNAVAILABLE.to_owned(),
-            message: "Yield evidence was unavailable from one or more Partitions, so minimum useful-document coverage could not be verified.".to_owned(),
-            count: None,
-            call_id: None,
-        });
+        record_yield_unavailable(
+            verdict,
+            verdict_reasons,
+            "Yield evidence was unavailable from one or more Partitions, so minimum useful-document coverage could not be verified.",
+        );
         (None, YieldStatus::Unavailable, Vec::new())
     } else {
         let lower_bound = union_count.max(max_member_qualified);
         if any_truncated && lower_bound < template.minimum {
-            if *verdict == Verdict::Verified {
-                *verdict = Verdict::NeedsReview;
-            }
-            verdict_reasons.push(AxisReason {
-                code: YIELD_EVIDENCE_UNAVAILABLE.to_owned(),
-                message: "Partition yield identity lists reached their transfer bound before reaching the declared minimum, so global deduplicated yield could not be verified.".to_owned(),
-                count: None,
-                call_id: None,
-            });
+            record_yield_unavailable(
+                verdict,
+                verdict_reasons,
+                "Partition yield identity lists reached their transfer bound before reaching the declared minimum, so global deduplicated yield could not be verified.",
+            );
             (None, YieldStatus::Unavailable, Vec::new())
         } else if lower_bound >= template.minimum {
             (
@@ -773,9 +792,13 @@ mod tests {
     };
 
     use super::{
-        aggregate_completeness, aggregate_lifecycle, aggregate_reports, aggregate_verdict,
-        running_placeholder, sum_usage,
+        aggregate_completeness, aggregate_lifecycle, aggregate_reports_with_availability,
+        aggregate_verdict, running_placeholder, sum_usage,
     };
+
+    fn aggregate_reports(crawl_id: &RunId, reports: &[RunReport]) -> RunReport {
+        aggregate_reports_with_availability(crawl_id, reports, false)
+    }
 
     fn sample_report(
         id: &str,

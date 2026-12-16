@@ -535,11 +535,11 @@ fn an_area_with_mixed_keyword_and_regular_segments_preserves_class_docstrings() 
         "{module}"
     );
     assert!(
-        module.contains("class RunCrawlSettings(_RunCrawlSettingsKeywords):\n    \"\"\"The `crawl` settings of `run`.\"\"\""),
+        module.contains("class RunCrawlSettings(_RunCrawlSettingsKeywords):\n    \"\"\"The `crawl` settings of `CrawlSettings`.\"\"\""),
         "{module}"
     );
     assert!(
-        module.contains("\n    max_depth: NotRequired[int]\n    \"\"\"`crawl.max_depth`.\"\"\""),
+        module.contains("\n    max_depth: NotRequired[int]\n    \"\"\"What `crawl.max_depth` shapes.\n\n    `crawl.max_depth`.\n    \"\"\""),
         "{module}"
     );
 }

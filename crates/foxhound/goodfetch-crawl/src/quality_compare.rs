@@ -1054,6 +1054,6 @@ mod tests {
     #[test]
     fn cancellation_returns_typed_call_cancelled_error() {
         let err = cancelled_error();
-        assert_eq!(err.code(), Some(CALL_CANCELLED.name));
+        assert_eq!(err.code(), CALL_CANCELLED.name);
     }
 }

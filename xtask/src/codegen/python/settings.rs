@@ -274,6 +274,38 @@ impl Module {
         Ok(())
     }
 
+    /// Emits a functional `TypedDict` definition for `entries` under `name`.
+    fn functional_typed_dict<'a, 'b: 'a>(
+        &mut self,
+        name: &str,
+        entries: impl IntoIterator<Item = (&'a String, &'a Node<'b>)>,
+        scope: &ScopeType,
+        path: &str,
+    ) -> Result<()> {
+        let mut fields = String::new();
+        for (segment, node) in entries {
+            let at = if path.is_empty() {
+                segment.clone()
+            } else {
+                format!("{path}.{segment}")
+            };
+            ensure!(
+                is_identifier(segment),
+                "`{at}` has a segment a `TypedDict` cannot declare"
+            );
+            self.imports.insert(("typing", "NotRequired"));
+            let annotation = match node {
+                Node::Setting(setting) => self
+                    .value_type(setting)
+                    .with_context(|| format!("typing the setting `{}`", setting.name))?,
+                Node::Area(children) => self.area(children, scope, &at)?,
+            };
+            let _ = writeln!(fields, "        \"{segment}\": NotRequired[{annotation}],");
+        }
+        let def = format!("{name} = TypedDict(\n    \"{name}\",\n    {{\n{fields}    }},\n)\n");
+        self.define(name, def)
+    }
+
     /// The class of an area of `scope`'s settings at `path`, or of the
     /// scope's own type when `path` is empty, after the classes it names.
     fn area(
@@ -287,56 +319,18 @@ impl Module {
         let has_regular = level.keys().any(|segment| key(segment));
         if has_keywords && !has_regular {
             // Functional TypedDict form when every segment is a Python keyword (e.g. `yield`).
-            let mut fields = String::new();
-            for (segment, node) in level {
-                let at = if path.is_empty() {
-                    segment.clone()
-                } else {
-                    format!("{path}.{segment}")
-                };
-                ensure!(
-                    is_identifier(segment),
-                    "`{at}` has a segment a `TypedDict` cannot declare"
-                );
-                self.imports.insert(("typing", "NotRequired"));
-                let annotation = match node {
-                    Node::Setting(setting) => self
-                        .value_type(setting)
-                        .with_context(|| format!("typing the setting `{}`", setting.name))?,
-                    Node::Area(children) => self.area(children, scope, &at)?,
-                };
-                let _ = writeln!(fields, "        \"{segment}\": NotRequired[{annotation}],");
-            }
-            let def = format!("{name} = TypedDict(\n    \"{name}\",\n    {{\n{fields}    }},\n)\n");
-            self.define(&name, def)?;
+            self.functional_typed_dict(&name, level.iter(), scope, path)?;
             return Ok(name);
         }
 
         let base = if has_keywords {
             let kw_name = format!("_{name}Keywords");
-            let mut fields = String::new();
-            for (segment, node) in level.iter().filter(|(segment, _)| !key(segment)) {
-                let at = if path.is_empty() {
-                    segment.clone()
-                } else {
-                    format!("{path}.{segment}")
-                };
-                ensure!(
-                    is_identifier(segment),
-                    "`{at}` has a segment a `TypedDict` cannot declare"
-                );
-                self.imports.insert(("typing", "NotRequired"));
-                let annotation = match node {
-                    Node::Setting(setting) => self
-                        .value_type(setting)
-                        .with_context(|| format!("typing the setting `{}`", setting.name))?,
-                    Node::Area(children) => self.area(children, scope, &at)?,
-                };
-                let _ = writeln!(fields, "        \"{segment}\": NotRequired[{annotation}],");
-            }
-            let kw_def =
-                format!("{kw_name} = TypedDict(\n    \"{kw_name}\",\n    {{\n{fields}    }},\n)\n");
-            self.define(&kw_name, kw_def)?;
+            self.functional_typed_dict(
+                &kw_name,
+                level.iter().filter(|(segment, _)| !key(segment)),
+                scope,
+                path,
+            )?;
             kw_name
         } else {
             "TypedDict".to_owned()

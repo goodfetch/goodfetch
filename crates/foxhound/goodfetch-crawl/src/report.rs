@@ -155,6 +155,130 @@ fn note_component_failure(report: &mut RunReport, component: &str, error: &impl 
     });
 }
 
+enum YieldPolicyState {
+    Declared(crate::yield_check::YieldPolicy),
+    NoneDeclared,
+    Unreadable,
+}
+
+fn read_fixed_settings(
+    connection: &Connection,
+    report: &mut RunReport,
+) -> (bool, YieldPolicyState) {
+    let fixed = connection
+        .prepare_cached("SELECT fixed_settings FROM run")
+        .and_then(|mut cached| cached.query_row([], |row| row.get::<_, String>(0)))
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).map_err(
+                |error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                },
+            )
+        });
+    match fixed {
+        Ok(fixed) => {
+            let continuous = fixed
+                .get(CRAWL_CONTINUOUS.name)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let policy = match crate::yield_check::YieldPolicy::from_fixed_settings(&fixed) {
+                Some(policy) => YieldPolicyState::Declared(policy),
+                None => YieldPolicyState::NoneDeclared,
+            };
+            (continuous, policy)
+        }
+        Err(error) => {
+            note_component_failure(report, "fixed_settings", &error);
+            (false, YieldPolicyState::Unreadable)
+        }
+    }
+}
+
+fn fill_frontier_parts(connection: &Connection, continuous: bool, report: &mut RunReport) {
+    match goodfetch_frontier::learned_rules_with_totals(connection, continuous) {
+        Ok(rules) => {
+            report.kind_parts.insert(
+                "learned_rules".to_owned(),
+                serde_json::to_value(rules).expect("invariant: learned rules encode"),
+            );
+        }
+        Err(error) => note_component_failure(report, "learned_rules", &error),
+    }
+    match goodfetch_frontier::sitemap::reports(connection) {
+        Ok(sitemaps) => {
+            if !sitemaps.is_empty() {
+                report.kind_parts.insert(
+                    "sitemaps".to_owned(),
+                    serde_json::to_value(sitemaps).expect("invariant: sitemap counts encode"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "sitemaps", &error),
+    }
+    match goodfetch_frontier::syndication::reports(connection) {
+        Ok(sources) => {
+            if !sources.is_empty() {
+                report.kind_parts.insert(
+                    "sources".to_owned(),
+                    serde_json::to_value(sources).expect("invariant: source counts encode"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "sources", &error),
+    }
+    match goodfetch_frontier::revisit::at_min_floor(connection) {
+        Ok(revisits_at_min) => {
+            if !revisits_at_min.is_empty() {
+                report.kind_parts.insert(
+                    "revisits_at_min".to_owned(),
+                    serde_json::to_value(revisits_at_min)
+                        .expect("invariant: revisits_at_min encodes"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "revisits_at_min", &error),
+    }
+    if continuous {
+        let now_ms = report
+            .ended_at
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        match goodfetch_frontier::revisit::freshness(connection, now_ms) {
+            Ok(freshness) => {
+                report.kind_parts.insert(
+                    "freshness".to_owned(),
+                    serde_json::to_value(freshness).expect("invariant: freshness encodes"),
+                );
+            }
+            Err(error) => note_component_failure(report, "freshness", &error),
+        }
+    }
+}
+
+fn fill_nothing_done(connection: &Connection, report: &mut RunReport) {
+    match connection
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM work_items WHERE attempts > 0)")
+        .and_then(|mut cached| cached.query_row([], |row| row.get::<_, bool>(0)))
+    {
+        Ok(handled) => {
+            if report.nothing_done.is_none() && report.lifecycle == Lifecycle::Finished && !handled
+            {
+                match kept(connection) {
+                    Ok(seeds) => {
+                        report.nothing_done = Some(NothingDone::NoSeedHandled { seeds });
+                    }
+                    Err(error) => note_component_failure(report, "seeds_kept", &error),
+                }
+            }
+        }
+        Err(error) => note_component_failure(report, "work_items_handled", &error),
+    }
+}
+
 impl ReportPart for CrawlParts {
     fn fill(&self, connection: &Connection, report: &mut RunReport) -> rusqlite::Result<()> {
         if !run_row::is_of_kind(connection, RunKind::Crawl)? {
@@ -174,115 +298,16 @@ impl ReportPart for CrawlParts {
             }
             Err(error) => note_component_failure(report, "requests_and_records", &error),
         }
-        let fixed = connection
-            .prepare_cached("SELECT fixed_settings FROM run")
-            .and_then(|mut cached| cached.query_row([], |row| row.get::<_, String>(0)))
-            .and_then(|raw| {
-                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).map_err(
-                    |error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    },
-                )
-            });
-        let (continuous, yield_policy) = match fixed {
-            Ok(fixed) => (
-                fixed
-                    .get(CRAWL_CONTINUOUS.name)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                Some(crate::yield_check::YieldPolicy::from_fixed_settings(&fixed)),
-            ),
-            Err(error) => {
-                note_component_failure(report, "fixed_settings", &error);
-                (false, None)
-            }
-        };
-        match goodfetch_frontier::learned_rules_with_totals(connection, continuous) {
-            Ok(rules) => {
-                report.kind_parts.insert(
-                    "learned_rules".to_owned(),
-                    serde_json::to_value(rules).expect("invariant: learned rules encode"),
-                );
-            }
-            Err(error) => note_component_failure(report, "learned_rules", &error),
-        }
-        match goodfetch_frontier::sitemap::reports(connection) {
-            Ok(sitemaps) => {
-                if !sitemaps.is_empty() {
-                    report.kind_parts.insert(
-                        "sitemaps".to_owned(),
-                        serde_json::to_value(sitemaps).expect("invariant: sitemap counts encode"),
-                    );
-                }
-            }
-            Err(error) => note_component_failure(report, "sitemaps", &error),
-        }
-        match goodfetch_frontier::syndication::reports(connection) {
-            Ok(sources) => {
-                if !sources.is_empty() {
-                    report.kind_parts.insert(
-                        "sources".to_owned(),
-                        serde_json::to_value(sources).expect("invariant: source counts encode"),
-                    );
-                }
-            }
-            Err(error) => note_component_failure(report, "sources", &error),
-        }
-        match goodfetch_frontier::revisit::at_min_floor(connection) {
-            Ok(revisits_at_min) => {
-                if !revisits_at_min.is_empty() {
-                    report.kind_parts.insert(
-                        "revisits_at_min".to_owned(),
-                        serde_json::to_value(revisits_at_min)
-                            .expect("invariant: revisits_at_min encodes"),
-                    );
-                }
-            }
-            Err(error) => note_component_failure(report, "revisits_at_min", &error),
-        }
-        if continuous {
-            let now_ms = report
-                .ended_at
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            match goodfetch_frontier::revisit::freshness(connection, now_ms) {
-                Ok(freshness) => {
-                    report.kind_parts.insert(
-                        "freshness".to_owned(),
-                        serde_json::to_value(freshness).expect("invariant: freshness encodes"),
-                    );
-                }
-                Err(error) => note_component_failure(report, "freshness", &error),
-            }
-        }
+        let (continuous, yield_policy) = read_fixed_settings(connection, report);
+        fill_frontier_parts(connection, continuous, report);
         match yield_policy {
-            Some(Some(policy)) => crate::yield_check::apply_report(connection, &policy, report),
-            Some(None) => {}
-            None => crate::yield_check::apply_without_state(report),
-        }
-        match connection
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM work_items WHERE attempts > 0)")
-            .and_then(|mut cached| cached.query_row([], |row| row.get::<_, bool>(0)))
-        {
-            Ok(handled) => {
-                if report.nothing_done.is_none()
-                    && report.lifecycle == Lifecycle::Finished
-                    && !handled
-                {
-                    match kept(connection) {
-                        Ok(seeds) => {
-                            report.nothing_done = Some(NothingDone::NoSeedHandled { seeds });
-                        }
-                        Err(error) => note_component_failure(report, "seeds_kept", &error),
-                    }
-                }
+            YieldPolicyState::Declared(policy) => {
+                crate::yield_check::apply_report(connection, &policy, report);
             }
-            Err(error) => note_component_failure(report, "work_items_handled", &error),
+            YieldPolicyState::NoneDeclared => {}
+            YieldPolicyState::Unreadable => crate::yield_check::apply_without_state(report),
         }
+        fill_nothing_done(connection, report);
         Ok(())
     }
 

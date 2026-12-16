@@ -87,8 +87,8 @@ use self::registry::{
     UnregisterOutcome, store_error,
 };
 use crate::aggregation::{
-    aggregate_lifecycle, aggregate_reports, aggregate_reports_with_availability,
-    refresh_yield_comparison, running_placeholder, sum_usage,
+    aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
+    running_placeholder, sum_usage,
 };
 use crate::forwarding::PEER_FORWARD_LINKS;
 use crate::handoff::{

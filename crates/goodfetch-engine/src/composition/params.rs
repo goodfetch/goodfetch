@@ -30,7 +30,7 @@ use crate::wire::{Key, KeySeed, text};
 
 mod preamble;
 
-use preamble::{Found, MetaSeed, Noted, parse_simple_meta_only};
+use preamble::{Found, FoundMeta, MetaMode, MetaSeed, Noted, parse_simple_meta_only};
 pub(crate) use preamble::{Preamble, without_position};
 
 /// A request's params as they arrived, held by dispatch while the call
@@ -134,20 +134,52 @@ impl<'a> Params<'a> {
         self.0.work.count(Row::MessageDecodes);
         let mut noted = Noted::default();
         let json_str = if let Some(meta) = parse_simple_meta_only(self.0.json) {
-            noted.found.meta = Some(Ok(meta));
+            noted.found.meta = Some(FoundMeta::Parsed(meta));
             "{}"
         } else {
             self.0.json
         };
         let mut json = serde_json::Deserializer::from_str(json_str);
+        let params = match P::deserialize(Strict::new(&mut json, Outer::params(&mut noted)))
+            .and_then(|params| json.end().map(|()| params))
+        {
+            Ok(params) => params,
+            Err(_) if noted.meta_mode == MetaMode::NeedsRawFallback => {
+                return self.read_raw_meta();
+            }
+            Err(error) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    without_position(&error),
+                ));
+            }
+        };
+        // Only a pass through the params' own members found what dispatch
+        // takes; after any other, as into a type that ignores them,
+        // dispatch reads them itself.
+        if noted.found.whole {
+            self.0.page.set(noted.page());
+            self.0.found.set(Some(noted.found));
+        }
+        Ok(params)
+    }
+
+    /// Cold fallback for [`Self::read`] when single-pass `MetaSeed` hits a
+    /// `serde_json::Error` (such as a lone UTF-16 surrogate, an out-of-range
+    /// float, or a non-string/externally-tagged `form` value inside `_meta`).
+    /// Buffers `_meta` via `&RawValue` so refusal order, error wording, and
+    /// duplicate `_meta` last-member-wins semantics match the baseline
+    /// verbatim without double-counting `E1.decodes`.
+    #[cold]
+    #[inline(never)]
+    fn read_raw_meta<P: DeserializeOwned>(self) -> Result<P, CallError> {
+        let mut noted = Noted::raw_meta();
+        let mut json = serde_json::Deserializer::from_str(self.0.json);
         let params = P::deserialize(Strict::new(&mut json, Outer::params(&mut noted)))
             .and_then(|params| json.end().map(|()| params))
             .map_err(|error| {
                 CallError::protocol(ProtocolFailure::InvalidParams, without_position(&error))
             })?;
-        // Only a pass through the params' own members found what dispatch
-        // takes; after any other, as into a type that ignores them,
-        // dispatch reads them itself.
         if noted.found.whole {
             self.0.page.set(noted.page());
             self.0.found.set(Some(noted.found));
@@ -180,15 +212,34 @@ fn scan_noted(params: &str) -> Noted<'_> {
     if let Some(meta) = parse_simple_meta_only(params) {
         return Noted {
             found: Found {
-                meta: Some(Ok(meta)),
+                meta: Some(FoundMeta::Parsed(meta)),
                 ids: Default::default(),
                 whole: true,
             },
             page: None,
             located: None,
+            meta_mode: MetaMode::Direct,
         };
     }
     let mut noted = Noted::default();
+    let mut json = serde_json::Deserializer::from_str(params);
+    let scanned = Strict::new(&mut json, Outer::params(&mut noted)).deserialize_any(IgnoredAny);
+    if scanned.is_ok() {
+        noted
+    } else if noted.meta_mode == MetaMode::NeedsRawFallback {
+        scan_noted_raw_meta(params)
+    } else {
+        Noted::default()
+    }
+}
+
+/// Cold fallback for [`scan_noted`] when single-pass `MetaSeed` hits a
+/// `serde_json::Error` inside `_meta`, buffering `_meta` via `&RawValue` to
+/// match the baseline verbatim.
+#[cold]
+#[inline(never)]
+fn scan_noted_raw_meta(params: &str) -> Noted<'_> {
+    let mut noted = Noted::raw_meta();
     let mut json = serde_json::Deserializer::from_str(params);
     let scanned = Strict::new(&mut json, Outer::params(&mut noted)).deserialize_any(IgnoredAny);
     if scanned.is_ok() {
@@ -496,8 +547,20 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
                 return Ok(None);
             };
             if params && key == META {
-                noted.found.meta = Some(self.inner.next_value_seed(MetaSeed)?);
-                continue;
+                if noted.meta_mode == MetaMode::Raw {
+                    noted.found.meta = Some(FoundMeta::Raw(self.inner.next_value()?));
+                    continue;
+                }
+                match self.inner.next_value_seed(MetaSeed) {
+                    Ok(meta) => {
+                        noted.found.meta = Some(FoundMeta::from_parsed(meta));
+                        continue;
+                    }
+                    Err(error) => {
+                        noted.meta_mode = MetaMode::NeedsRawFallback;
+                        return Err(error);
+                    }
+                }
             }
             *note = match (params, key.as_ref()) {
                 (true, PAGE_ID) => Some(Note::Page),

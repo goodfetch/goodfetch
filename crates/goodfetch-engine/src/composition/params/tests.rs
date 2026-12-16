@@ -681,6 +681,15 @@ fn scan_noted_reads_all_meta_fields_when_handler_ignores_params() {
 #[case::traceparent_sequence(r#"{"traceparent":[1]}"#)]
 #[case::traceparent_map(r#"{"traceparent":{}}"#)]
 #[case::unknown_form(r#"{"form":"bogus"}"#)]
+#[case::form_integer(r#"{"form":123}"#)]
+#[case::form_negative(r#"{"form":-1}"#)]
+#[case::form_float(r#"{"form":1.5}"#)]
+#[case::form_bool(r#"{"form":true}"#)]
+#[case::form_sequence(r#"{"form":[]}"#)]
+#[case::form_empty_map(r#"{"form":{}}"#)]
+#[case::form_map_wrong_unit_value(r#"{"form":{"tool":1}}"#)]
+#[case::form_map_unknown_variant(r#"{"form":{"bogus":null}}"#)]
+#[case::form_map_trailing_entry(r#"{"form":{"tool":null,"cli":null}}"#)]
 fn meta_refusal_message_matches_serde_json_request_meta(#[case] meta_json: &str) {
     let reference =
         serde_json::from_str::<goodfetch_protocol::jsonrpc::RequestMeta>(meta_json).unwrap_err();
@@ -696,6 +705,11 @@ fn meta_refusal_message_matches_serde_json_request_meta(#[case] meta_json: &str)
         actual.ends_with(&expected_suffix),
         "expected error ending with {expected_suffix:?}, got {actual:?}"
     );
+
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(&json), &unread_work);
+    let unread_actual = unread.preamble().unwrap_err().to_string();
+    assert_eq!(unread_actual, actual);
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -735,17 +749,27 @@ fn error_snapshot(error: &crate::call_error::CallError) -> ErrorSnapshot {
     (error.code().to_owned(), error.to_string())
 }
 
-/// Runs the `Strict` + `MetaSeed` path directly, bypassing `parse_simple_meta_only`,
-/// for exact parity comparisons against the fast path and fallback paths.
+/// Runs the `Strict` + `MetaSeed` (with cold `&RawValue` fallback) path directly,
+/// bypassing `parse_simple_meta_only`, for exact parity comparisons against the
+/// fast path and fallback paths.
 fn read_via_strict_meta_seed<P: serde::de::DeserializeOwned>(json: &str) -> StrictOutcome<P> {
     let mut noted = super::Noted::default();
     let mut de = serde_json::Deserializer::from_str(json);
-    let read = P::deserialize(super::Strict::new(
+    let mut raw_read = P::deserialize(super::Strict::new(
         &mut de,
         super::Outer::params(&mut noted),
     ))
-    .and_then(|value| de.end().map(|()| value))
-    .map_err(|error| {
+    .and_then(|value| de.end().map(|()| value));
+    if raw_read.is_err() && noted.meta_mode == super::MetaMode::NeedsRawFallback {
+        noted = super::Noted::raw_meta();
+        let mut fallback_de = serde_json::Deserializer::from_str(json);
+        raw_read = P::deserialize(super::Strict::new(
+            &mut fallback_de,
+            super::Outer::params(&mut noted),
+        ))
+        .and_then(|value| fallback_de.end().map(|()| value));
+    }
+    let read = raw_read.map_err(|error| {
         let err = crate::call_error::CallError::protocol(
             goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
             super::without_position(&error),
@@ -764,6 +788,19 @@ fn read_via_strict_meta_seed<P: serde::de::DeserializeOwned>(json: &str) -> Stri
         .is_ok();
         if ok {
             scan.found.checked()
+        } else if scan.meta_mode == super::MetaMode::NeedsRawFallback {
+            let mut raw_scan = super::Noted::raw_meta();
+            let mut raw_de = serde_json::Deserializer::from_str(json);
+            let raw_ok = serde::Deserializer::deserialize_any(
+                super::Strict::new(&mut raw_de, super::Outer::params(&mut raw_scan)),
+                serde::de::IgnoredAny,
+            )
+            .is_ok();
+            if raw_ok {
+                raw_scan.found.checked()
+            } else {
+                super::Found::default().checked()
+            }
         } else {
             super::Found::default().checked()
         }
@@ -870,6 +907,8 @@ fn parse_simple_meta_only_happy_paths_match_strict_meta_seed(
 #[case::bad_null_prefix(r#"{"_meta":{"traceparent":nullx}}"#)]
 #[case::bad_bool_prefix(r#"{"_meta":{"raw":true1}}"#)]
 #[case::control_char_in_value("{\"_meta\":{\"traceparent\":\"00-\x01\"}}")]
+#[case::lone_surrogate_value(r#"{"_meta":{"traceparent":"\uD800"}}"#)]
+#[case::externally_tagged_form(r#"{"_meta":{"form":{"tool":null}}}"#)]
 fn parse_simple_meta_only_fallback_cases_preserve_strict_meta_seed_parity(#[case] json: &str) {
     assert!(
         super::preamble::parse_simple_meta_only(json).is_none(),
@@ -931,5 +970,212 @@ fn parse_simple_meta_only_falls_back_above_1024_bytes_with_parity() {
             .map(snapshot)
             .map_err(|err| error_snapshot(&err)),
         strict_preamble
+    );
+}
+
+const META_REFUSAL_PREFIX: &str =
+    "`_meta` is an object of `traceparent` and `tracestate`, each a string, and `raw`, a boolean: ";
+
+fn expected_baseline_meta_refusal(meta_json: &str) -> String {
+    if !meta_json.starts_with('{') {
+        return format!("{META_REFUSAL_PREFIX}it is no object");
+    }
+    let error =
+        serde_json::from_str::<goodfetch_protocol::jsonrpc::RequestMeta>(meta_json).unwrap_err();
+    format!("{META_REFUSAL_PREFIX}{}", super::without_position(&error))
+}
+
+/// Unread, `IgnoredAny`, and `MAX_IN_FLIGHT` paths decode wire frames that
+/// `framing::decode` accepted (including lone UTF-16 surrogates inside
+/// `params`) and MUST refuse invalid `_meta` with the exact baseline
+/// `` `_meta` is an object of ... `` error rather than silently returning
+/// `Ok(Preamble::default())`.
+#[rstest]
+#[case::lone_high_surrogate_value(r#"{"traceparent":"\uD800"}"#)]
+#[case::lone_low_surrogate_value(r#"{"traceparent":"\uDC00"}"#)]
+#[case::lone_surrogate_non_object_string(r#""\uD800""#)]
+#[case::lone_surrogate_inner_key(r#"{"\uD800":1}"#)]
+#[case::out_of_range_float_non_object("1e999")]
+#[case::out_of_range_float_value(r#"{"traceparent":1e999}"#)]
+fn unread_and_ignored_paths_refuse_lone_surrogate_meta_with_baseline_error(
+    #[case] meta_json: &str,
+) {
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"engine.info","params":{{"_meta":{meta_json}}}}}"#
+    );
+    let crate::framing::Incoming::Request { call, .. } =
+        crate::framing::decode(line.into_bytes()).expect("framing keeps RawValue surrogate parity")
+    else {
+        panic!("expected decoded JSON-RPC request");
+    };
+    let expected = expected_baseline_meta_refusal(meta_json);
+
+    // Unread (`MAX_IN_FLIGHT` / `arrived.preamble()`) path.
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(call.params(), &unread_work);
+    let taken_err = unread.params().taken().unwrap_err();
+    assert_eq!(taken_err.code(), "invalid_params");
+    assert_eq!(taken_err.message(), expected);
+    let preamble_err = unread.preamble().unwrap_err();
+    assert_eq!(preamble_err.code(), "invalid_params");
+    assert_eq!(preamble_err.message(), expected);
+
+    // `IgnoredAny` read path.
+    let ignored_work = CountedWork::default();
+    let ignored = Arrived::new(call.params(), &ignored_work);
+    ignored.params().read::<serde::de::IgnoredAny>().unwrap();
+    let ignored_taken_err = ignored.params().taken().unwrap_err();
+    assert_eq!(ignored_taken_err.code(), "invalid_params");
+    assert_eq!(ignored_taken_err.message(), expected);
+    let ignored_preamble_err = ignored.preamble().unwrap_err();
+    assert_eq!(ignored_preamble_err.code(), "invalid_params");
+    assert_eq!(ignored_preamble_err.message(), expected);
+}
+
+/// `Params::read` defers `_meta` failures (including lone UTF-16 surrogates,
+/// out-of-range numbers, and unknown keys before surrogate keys) to `taken()` /
+/// `preamble()` so `Handler::new` preserves refusal order (before guards) and
+/// the exact `` `_meta` is an object of ... `` prefix without double-counting
+/// `E1.decodes`.
+#[rstest]
+#[case::lone_high_surrogate_value(r#"{"traceparent":"\uD800"}"#)]
+#[case::lone_low_surrogate_value(r#"{"traceparent":"\uDC00"}"#)]
+#[case::lone_surrogate_non_object_string(r#""\uD800""#)]
+#[case::lone_surrogate_inner_key(r#"{"\uD800":1}"#)]
+#[case::unknown_field_before_surrogate_key(r#"{"baggage":"x","\uD800":1}"#)]
+#[case::out_of_range_float_non_object("1e999")]
+#[case::out_of_range_float_value(r#"{"traceparent":1e999}"#)]
+fn read_defers_lone_surrogate_meta_refusal_to_taken_and_preamble(#[case] meta_json: &str) {
+    let json = format!(r#"{{"_meta":{meta_json},"run_id":"run-a"}}"#);
+    let expected = expected_baseline_meta_refusal(meta_json);
+
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(&json), &work);
+    let params = arrived.params();
+
+    let named = params.read::<Named>().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+
+    let taken_err = params.taken().unwrap_err();
+    assert_eq!(taken_err.code(), "invalid_params");
+    assert_eq!(taken_err.message(), expected);
+
+    // Second check runs through `scan_noted` and must match verbatim.
+    let preamble_err = arrived.preamble().unwrap_err();
+    assert_eq!(preamble_err.code(), "invalid_params");
+    assert_eq!(preamble_err.message(), expected);
+}
+
+/// When both `_meta` (with a lone surrogate) and a handler param fail, `read`
+/// reports the handler param error while `taken()` / `preamble()` still refuse
+/// `_meta` with the baseline prefix regardless of member order.
+#[rstest]
+#[case::meta_before_bad_param(r#"{"_meta":{"traceparent":"\uD800"},"run_id":7}"#)]
+#[case::bad_param_before_meta(r#"{"run_id":7,"_meta":{"traceparent":"\uD800"}}"#)]
+fn lone_surrogate_meta_with_invalid_handler_param_preserves_both_errors(#[case] json: &str) {
+    let expected_meta = expected_baseline_meta_refusal(r#"{"traceparent":"\uD800"}"#);
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let params = arrived.params();
+
+    let read_err = params.read::<Named>().unwrap_err();
+    assert_eq!(read_err.code(), "invalid_params");
+    assert!(
+        read_err.message().contains("expected a string"),
+        "expected handler type error, got {read_err}"
+    );
+
+    let taken_err = params.taken().unwrap_err();
+    assert_eq!(taken_err.code(), "invalid_params");
+    assert_eq!(taken_err.message(), expected_meta);
+}
+
+/// Duplicate top-level `_meta` keeps last-member-wins even when an earlier
+/// `_meta` contains a lone UTF-16 surrogate, on both `Params::read` and unread
+/// `scan_noted` paths.
+#[rstest]
+#[case::surrogate_value_then_valid(
+    r#"{"_meta":{"traceparent":"\uD800"},"_meta":{"traceparent":"00-ok"},"run_id":"run-a"}"#
+)]
+#[case::surrogate_non_object_then_valid(
+    r#"{"_meta":"\uD800","_meta":{"traceparent":"00-ok"},"run_id":"run-a"}"#
+)]
+#[case::surrogate_key_then_valid(
+    r#"{"_meta":{"\uD800":1},"_meta":{"traceparent":"00-ok"},"run_id":"run-a"}"#
+)]
+fn duplicate_meta_last_member_wins_over_earlier_lone_surrogate(#[case] json: &str) {
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let params = arrived.params();
+
+    let named = params.read::<Named>().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    params.taken().unwrap();
+    let preamble = arrived.preamble().unwrap();
+    assert_eq!(
+        preamble.meta.and_then(|meta| meta.traceparent).as_deref(),
+        Some("00-ok")
+    );
+    assert_eq!(preamble.ids[0].as_deref(), Some("run-a"));
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+
+    // Unread `scan_noted` path must also preserve last-member-wins.
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(json), &unread_work);
+    unread.params().taken().unwrap();
+    let unread_preamble = unread.preamble().unwrap();
+    assert_eq!(
+        unread_preamble
+            .meta
+            .and_then(|meta| meta.traceparent)
+            .as_deref(),
+        Some("00-ok")
+    );
+    assert_eq!(unread_preamble.ids[0].as_deref(), Some("run-a"));
+}
+
+#[test]
+fn duplicate_meta_valid_then_lone_surrogate_refuses_last_member() {
+    let json =
+        r#"{"_meta":{"traceparent":"00-ok"},"_meta":{"traceparent":"\uD800"},"run_id":"run-a"}"#;
+    let expected = expected_baseline_meta_refusal(r#"{"traceparent":"\uD800"}"#);
+
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let named = arrived.params().read::<Named>().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    let err = arrived.params().taken().unwrap_err();
+    assert_eq!(err.code(), "invalid_params");
+    assert_eq!(err.message(), expected);
+
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(json), &unread_work);
+    let unread_err = unread.preamble().unwrap_err();
+    assert_eq!(unread_err.code(), "invalid_params");
+    assert_eq!(unread_err.message(), expected);
+}
+
+#[test]
+fn externally_tagged_form_object_matches_serde_json_request_meta_parity() {
+    let json = r#"{"_meta":{"form":{"tool":null}},"run_id":"run-a"}"#;
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let named = arrived.params().read::<Named>().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    arrived.params().taken().unwrap();
+    let preamble = arrived.preamble().unwrap();
+    assert_eq!(
+        preamble.form,
+        Some(goodfetch_protocol::connection::Form::Tool)
+    );
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(json), &unread_work);
+    let unread_preamble = unread.preamble().unwrap();
+    assert_eq!(
+        unread_preamble.form,
+        Some(goodfetch_protocol::connection::Form::Tool)
     );
 }

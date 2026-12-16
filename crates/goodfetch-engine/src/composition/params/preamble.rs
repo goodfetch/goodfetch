@@ -38,6 +38,18 @@ pub(crate) struct Preamble<'a> {
     pub(crate) ids: trace::Ids<'a>,
 }
 
+/// How `Strict` reads a top-level `_meta` member during a params pass.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MetaMode {
+    /// Single-pass [`MetaSeed`] (hot path).
+    #[default]
+    Direct,
+    /// [`MetaSeed`] returned a `serde_json::Error`; retry with [`Self::Raw`].
+    NeedsRawFallback,
+    /// Cold baseline `&RawValue`-buffering pass.
+    Raw,
+}
+
 /// What a pass through a request's params notes where it is, each the
 /// last of its name: what dispatch takes of them and the page they name.
 #[derive(Default)]
@@ -48,9 +60,19 @@ pub(super) struct Noted<'a> {
     pub(super) page: Option<&'a RawValue>,
     /// The page their locator names, its `page_id`, not read yet.
     pub(super) located: Option<&'a RawValue>,
+    /// How `_meta` is read in this pass and whether a cold raw retry is needed.
+    pub(super) meta_mode: MetaMode,
 }
 
 impl<'a> Noted<'a> {
+    /// A pass configured for the cold baseline `&RawValue`-buffering fallback.
+    pub(super) fn raw_meta() -> Self {
+        Self {
+            meta_mode: MetaMode::Raw,
+            ..Self::default()
+        }
+    }
+
     /// The page they name: their own `page_id` when it is a string, else
     /// their locator's.
     pub(super) fn page(&self) -> Option<&'a RawValue> {
@@ -60,11 +82,30 @@ impl<'a> Noted<'a> {
     }
 }
 
+/// What a pass through a request's params captured for its `_meta` member.
+pub(super) enum FoundMeta<'a> {
+    /// Parsed directly in the single params pass.
+    Parsed(RequestMeta),
+    /// Semantic `_meta` refusal produced in the single params pass.
+    Refused(CallError),
+    /// Buffered raw JSON slice from the cold baseline fallback pass.
+    Raw(&'a RawValue),
+}
+
+impl FoundMeta<'_> {
+    pub(super) fn from_parsed(result: Result<RequestMeta, CallError>) -> Self {
+        match result {
+            Ok(meta) => Self::Parsed(meta),
+            Err(error) => Self::Refused(error),
+        }
+    }
+}
+
 /// The members of a request's params dispatch takes, where they are.
 #[derive(Default)]
 pub(super) struct Found<'a> {
-    /// Their `_meta`, parsed once in the params pass.
-    pub(super) meta: Option<Result<RequestMeta, CallError>>,
+    /// Their `_meta`, parsed once in the params pass or buffered raw on fallback.
+    pub(super) meta: Option<FoundMeta<'a>>,
     /// Their Run ID and Session ID.
     pub(super) ids: trace::Ids<'a>,
     /// Whether the pass that found them went through every member of the
@@ -82,7 +123,13 @@ impl<'a> Found<'a> {
     /// `traceparent`, `tracestate`, `raw` and `form`, or a value of another
     /// type.
     pub(super) fn checked(self) -> Result<Preamble<'a>, CallError> {
-        let (meta, raw, form) = match self.meta.transpose()? {
+        let meta = match self.meta {
+            Some(FoundMeta::Parsed(meta)) => Some(meta),
+            Some(FoundMeta::Refused(error)) => return Err(error),
+            Some(FoundMeta::Raw(raw)) => Some(request_meta(raw)?),
+            None => None,
+        };
+        let (meta, raw, form) = match meta {
             Some(meta) => {
                 let raw = meta.raw;
                 let form = meta.form;
@@ -97,6 +144,19 @@ impl<'a> Found<'a> {
             ids: self.ids,
         })
     }
+}
+
+/// Cold baseline `_meta` parser used only when the single-pass [`MetaSeed`]
+/// hits a `serde_json::Error` (such as a lone UTF-16 surrogate, an
+/// out-of-range float, or a non-string/externally-tagged `form` value).
+#[cold]
+#[inline(never)]
+fn request_meta(meta: &RawValue) -> Result<RequestMeta, CallError> {
+    // serde would read a struct from an array too, which the schema refuses.
+    if !meta.get().starts_with('{') {
+        return Err(refused("it is no object"));
+    }
+    serde_json::from_str(meta.get()).map_err(|error| refused(&without_position(&error)))
 }
 
 /// Fast-path parser for plain, unescaped `_meta`-only params objects such as
@@ -546,9 +606,15 @@ impl<'de> DeserializeSeed<'de> for OptFormSeed {
     }
 }
 
+/// Fast-path visitor for `_meta.form`: handles strings and `null` directly in
+/// one pass, and delegates every other JSON token (numbers, booleans, arrays,
+/// or externally-tagged objects like `{"tool": null}`) via default `Visitor`
+/// error return so `Strict` falls back to the cold baseline `request_meta`
+/// (`serde_json::from_str::<RequestMeta>`) for 100% verbatim acceptance and
+/// error wording.
 struct OptFormVisitor;
 
-impl<'de> Visitor<'de> for OptFormVisitor {
+impl Visitor<'_> for OptFormVisitor {
     type Value = Result<Option<Form>, String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -569,15 +635,6 @@ impl<'de> Visitor<'de> for OptFormVisitor {
     fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
         Ok(Ok(None))
     }
-
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(Err(invalid_type(
-            Unexpected::Bool(value),
-            "variant identifier",
-        )))
-    }
-
-    reject_non_matching_json!("variant identifier");
 }
 
 fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {

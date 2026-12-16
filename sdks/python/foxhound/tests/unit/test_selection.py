@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import anyio
+import anyio.lowlevel
 import pytest
-from goodfetch_collie_client.generated.errors import ProgramError
+from goodfetch_collie_client.generated.errors import CallCancelledError, ProgramError
+from goodfetch_collie_client.selection import SelectionCancel, UnsentReason
 from goodfetch_foxhound.generated.models import (
     CrawlExtraction,
     FormatsRequest,
@@ -13,6 +16,7 @@ from goodfetch_foxhound.selection import (
     AsyncCrawlSelection,
     CrawlSelection,
     SelectedCrawlSpec,
+    StartCrawlSelectionOptions,
 )
 
 
@@ -88,3 +92,58 @@ def test_sync_crawl_selection_parity() -> None:
     assert len(outcomes) == 1
     assert outcomes[0].kind == "started"
     assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_async_crawl_selection_cancel_aborts_in_flight_and_waiting() -> None:
+    """SelectionCancel cancels in-flight and concurrency-waiting crawl starts."""
+    dispatched_event = anyio.Event()
+    started_ids: list[str] = []
+
+    class _BlockingFoxhound:
+        async def start_crawl(self, crawl: object, **kwargs: object) -> str:
+            del crawl
+            run_id = str(kwargs["run_id"])
+            on_dispatch = kwargs.get("on_dispatch")
+            if len(started_ids) == 0:
+                if callable(on_dispatch):
+                    on_dispatch()
+                started_ids.append(run_id)
+                dispatched_event.set()
+                await anyio.sleep_forever()
+            started_ids.append(run_id)
+            return f"crawl:{run_id}"
+
+    selection = AsyncCrawlSelection()
+    spec = SelectedCrawlSpec.create(
+        CrawlExtraction(formats=FormatsRequest(markdown=True)),
+        seeds=[RequestSeed(url="https://example.test/c", label="page")],
+        detached=True,
+    )
+    selection.add(spec)
+    selection.add(spec)
+    review = selection.review()
+    cancel = SelectionCancel()
+    outcomes = []
+
+    async def run_start() -> None:
+        outcomes.extend(
+            await selection.start(
+                review,
+                _BlockingFoxhound(),  # type: ignore[arg-type]
+                StartCrawlSelectionOptions(max_concurrency=1, cancel=cancel),
+            )
+        )
+
+    async def trigger_cancel() -> None:
+        await dispatched_event.wait()
+        cancel.cancel()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_start)
+        group.start_soon(trigger_cancel)
+
+    assert [o.kind for o in outcomes] == ["uncertain", "unsent"]
+    assert isinstance(outcomes[0].error, CallCancelledError)
+    assert outcomes[1].reason == UnsentReason.cancelled()
+    assert len(started_ids) == 1

@@ -251,11 +251,23 @@ class AsyncRunView:
         expected_instance: str | None = None,
         resend: bool = True,
     ) -> RunReport:
-        """Requests an authorized safe-point stop for this Run (`run.stop`).
+        """Stops the Run at its next safe point (`run.stop`, ADR 0081).
+
+        Stops a Run at its next safe point with a Checkpoint, `stopped` and
+        `incomplete` as an abort by its program, resumable by its Run ID, and
+        answers its Run report; an ended Run's report is answered as it is. By
+        default, waiting for the safe point is bounded by `timeout.close` and
+        the safe point then waits up to `timeout.close` for any running Effect
+        bodies to settle; an explicit `timeout` bounds the whole wait (or
+        `null` for no bound). Past the bound, the call fails with
+        `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
 
         Does not take the Run's writer lock. When `expected_instance` is set,
         the applying owner verifies continuity atomically with the stop so
         discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.stop", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._ensure_open("run.stop")
@@ -425,7 +437,24 @@ class RunView:
         expected_instance: str | None = None,
         resend: bool = True,
     ) -> RunReport:
-        """Requests an authorized safe-point stop for this Run (`run.stop`)."""
+        """Stops the Run at its next safe point (`run.stop`, ADR 0081).
+
+        Stops a Run at its next safe point with a Checkpoint, `stopped` and
+        `incomplete` as an abort by its program, resumable by its Run ID, and
+        answers its Run report; an ended Run's report is answered as it is. By
+        default, waiting for the safe point is bounded by `timeout.close` and
+        the safe point then waits up to `timeout.close` for any running Effect
+        bodies to settle; an explicit `timeout` bounds the whole wait (or
+        `null` for no bound). Past the bound, the call fails with
+        `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
+
+        Does not take the Run's writer lock. When `expected_instance` is set,
+        the applying owner verifies continuity atomically with the stop so
+        discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         try:
             return self._loop.call(
                 functools.partial(

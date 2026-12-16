@@ -7,6 +7,7 @@ transport retries on selected starts/stops or leaking inaccessible Run results.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import os
@@ -18,6 +19,8 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypeVar
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
 
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import (
@@ -33,7 +36,14 @@ from goodfetch_collie_client.goodfetch_error import (
 from goodfetch_collie_client.handle import NotGiven, not_given
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     from goodfetch_collie_client.connection_type import AsyncConnection, Connection
     from goodfetch_collie_client.generated.models import (
@@ -47,12 +57,145 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.run import AsyncRun, Run
 
+__all__ = [
+    "AsyncRunSelection",
+    "BaseSelection",
+    "DispatchDecision",
+    "InspectRunOutcome",
+    "PlannedEntry",
+    "PlannedRun",
+    "RunSelection",
+    "SelectedRunSpec",
+    "SelectionCancel",
+    "SelectionReview",
+    "SelectionReviewSnapshot",
+    "StartRunOutcome",
+    "StartSelectionOptions",
+    "StopRunOutcome",
+    "StopRunTarget",
+    "UnsentReason",
+    "async_inspect_runs",
+    "async_stop_runs",
+    "classify_start_error",
+    "dispatch_async_selection",
+    "dispatch_sync_selection",
+    "empty_credentials",
+    "empty_effect_approvals",
+    "inspect_runs",
+    "invalid_selection_params",
+    "new_planned_run_id",
+    "sort_needs_you_items",
+    "stop_runs",
+    "verify_review_header",
+]
+
 _AUTHORIZATION_CODES = frozenset(
     {"token_not_authorized", "unauthorized", "permission_denied"}
 )
 _REFUSAL_CODES = frozenset({"run_conflict", "run_not_found"}) | _AUTHORIZATION_CODES
 
 _TItem = TypeVar("_TItem", bound="NeedsYouItem")
+
+
+def _current_native_token() -> object | None:
+    try:
+        return anyio.lowlevel.current_token().native_token
+    except Exception:
+        return None
+
+
+class SelectionCancel:
+    """Cooperative cancellation handle for multi-Run operations.
+
+    Calling `cancel()` aborts any queued or in-flight calls bound to this
+    handle without discarding outcomes recorded for other entries, and stops
+    remaining unsent entries with zero wire sends.
+    """
+
+    def __init__(self) -> None:
+        """Creates a new uncancelled handle."""
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._scopes: dict[anyio.CancelScope, anyio.lowlevel.EventLoopToken] = {}
+
+    def cancel(self) -> None:
+        """Signals cancellation to every operation sharing this handle."""
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            targets = list(self._scopes.items())
+            self._scopes.clear()
+        current_native = _current_native_token()
+        for scope, token in targets:
+            if current_native is not None and token.native_token is current_native:
+                scope.cancel()
+            else:
+                with contextlib.suppress(RuntimeError, anyio.EndOfStream):
+                    anyio.from_thread.run_sync(scope.cancel, token=token)
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Whether cancellation has been signalled."""
+        with self._lock:
+            return self._cancelled
+
+    def __call__(self) -> bool:
+        """Returns whether cancellation has been signalled."""
+        return self.is_cancelled
+
+    @contextlib.contextmanager
+    def scope(self) -> Iterator[anyio.CancelScope]:
+        """Opens a per-operation `anyio.CancelScope` bound to this handle."""
+        token = anyio.lowlevel.current_token()
+        scope = anyio.CancelScope()
+        with self._lock:
+            if self._cancelled:
+                scope.cancel()
+            else:
+                self._scopes[scope] = token
+        try:
+            with scope:
+                yield scope
+        finally:
+            with self._lock:
+                self._scopes.pop(scope, None)
+
+
+def _resolve_cancel(
+    cancel: SelectionCancel | None,
+    cancelled: Callable[[], bool] | None,
+) -> SelectionCancel | None:
+    if cancel is not None:
+        return cancel
+    if isinstance(cancelled, SelectionCancel):
+        return cancelled
+    return None
+
+
+def _is_cancelled(
+    cancel: SelectionCancel | None,
+    cancelled: Callable[[], bool] | None,
+) -> bool:
+    return (cancel is not None and cancel.is_cancelled) or (
+        cancelled is not None and cancelled()
+    )
+
+
+@contextlib.contextmanager
+def _bind_cancel_scope(
+    cancel: SelectionCancel | None,
+) -> Iterator[anyio.CancelScope]:
+    if cancel is None:
+        with anyio.CancelScope() as scope:
+            yield scope
+        return
+    with cancel.scope() as scope:
+        yield scope
+
+
+def _client_cancelled_error(message: str) -> CallCancelledError:
+    return CallCancelledError(message, details={"by": "client"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +253,7 @@ async def async_inspect_runs(
     run_ids: Sequence[str],
     *,
     include_report: bool = False,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[InspectRunOutcome]:
     """Inspects each Run ID via an authorized `run.list` (`run_ids`) lookup.
@@ -120,36 +264,51 @@ async def async_inspect_runs(
     """
     if not run_ids:
         return []
-    if cancelled is not None and cancelled():
+    handle = _resolve_cancel(cancel, cancelled)
+    if _is_cancelled(handle, cancelled):
         return [
             InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
         ]
 
     from goodfetch_collie_client.generated.models import Lifecycle, RunList
 
-    try:
-        raw = await connection.call("run.list", {"run_ids": list(run_ids)})
-        listed = result_of(RunList, raw)
-        rows_by_id = {row.run_id.root: row for row in listed.runs}
-    except Exception as error:
-        if cancelled is not None and cancelled():
+    rows_by_id: dict[str, RunIndexRow] | None = None
+    list_error: Exception | None = None
+    with _bind_cancel_scope(handle) as list_scope:
+        try:
+            raw = await connection.call("run.list", {"run_ids": list(run_ids)})
+            listed = result_of(RunList, raw)
+            rows_by_id = {row.run_id.root: row for row in listed.runs}
+        except Exception as error:
+            list_error = error
+    if rows_by_id is None:
+        if list_scope.cancelled_caught:
+            err: BaseException = _client_cancelled_error(
+                "run.list was cancelled before completion"
+            )
             return [
-                InspectRunOutcome(kind="cancelled", run_id=run_id, error=error)
+                InspectRunOutcome(kind="cancelled", run_id=run_id, error=err)
                 for run_id in run_ids
             ]
-        if _is_authorization_refusal(error):
+        assert list_error is not None
+        if _is_cancelled(handle, cancelled):
             return [
-                InspectRunOutcome(kind="denied", run_id=run_id, error=error)
+                InspectRunOutcome(kind="cancelled", run_id=run_id, error=list_error)
+                for run_id in run_ids
+            ]
+        if _is_authorization_refusal(list_error):
+            return [
+                InspectRunOutcome(kind="denied", run_id=run_id, error=list_error)
                 for run_id in run_ids
             ]
         return [
-            InspectRunOutcome(kind="failed", run_id=run_id, error=error)
+            InspectRunOutcome(kind="failed", run_id=run_id, error=list_error)
             for run_id in run_ids
         ]
 
     outcomes: list[InspectRunOutcome] = []
     for run_id in run_ids:
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             outcomes.append(InspectRunOutcome(kind="cancelled", run_id=run_id))
             continue
         row = rows_by_id.get(run_id)
@@ -161,30 +320,39 @@ async def async_inspect_runs(
             continue
         view = await connection.open_run(run_id)
         try:
-            report = await view.report()
-            outcomes.append(
-                InspectRunOutcome(
-                    kind="inspected", run_id=run_id, row=row, report=report
-                )
-            )
-        except Exception as report_error:
-            if cancelled is not None and cancelled():
-                outcomes.append(
-                    InspectRunOutcome(
-                        kind="cancelled", run_id=run_id, error=report_error
+            outcome: InspectRunOutcome | None = None
+            with _bind_cancel_scope(handle) as report_scope:
+                try:
+                    report = await view.report()
+                    outcome = InspectRunOutcome(
+                        kind="inspected", run_id=run_id, row=row, report=report
                     )
-                )
-            elif _is_authorization_refusal(report_error):
-                outcomes.append(
-                    InspectRunOutcome(kind="denied", run_id=run_id, error=report_error)
-                )
-            else:
+                except Exception as report_error:
+                    if _is_cancelled(handle, cancelled):
+                        outcome = InspectRunOutcome(
+                            kind="cancelled", run_id=run_id, error=report_error
+                        )
+                    elif _is_authorization_refusal(report_error):
+                        outcome = InspectRunOutcome(
+                            kind="denied", run_id=run_id, error=report_error
+                        )
+                    else:
+                        outcome = InspectRunOutcome(
+                            kind="inspected",
+                            run_id=run_id,
+                            row=row,
+                            error=report_error,
+                        )
+            if outcome is not None:
+                outcomes.append(outcome)
+            elif report_scope.cancelled_caught:
                 outcomes.append(
                     InspectRunOutcome(
-                        kind="inspected",
+                        kind="cancelled",
                         run_id=run_id,
-                        row=row,
-                        error=report_error,
+                        error=_client_cancelled_error(
+                            "run.report was cancelled before completion"
+                        ),
                     )
                 )
         finally:
@@ -197,12 +365,14 @@ def inspect_runs(
     run_ids: Sequence[str],
     *,
     include_report: bool = False,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[InspectRunOutcome]:
     """Sync twin of `async_inspect_runs`."""
     if not run_ids:
         return []
-    if cancelled is not None and cancelled():
+    handle = _resolve_cancel(cancel, cancelled)
+    if _is_cancelled(handle, cancelled):
         return [
             InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
         ]
@@ -214,7 +384,7 @@ def inspect_runs(
         listed = result_of(RunList, raw)
         rows_by_id = {row.run_id.root: row for row in listed.runs}
     except Exception as error:
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             return [
                 InspectRunOutcome(kind="cancelled", run_id=run_id, error=error)
                 for run_id in run_ids
@@ -231,7 +401,7 @@ def inspect_runs(
 
     outcomes: list[InspectRunOutcome] = []
     for run_id in run_ids:
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             outcomes.append(InspectRunOutcome(kind="cancelled", run_id=run_id))
             continue
         row = rows_by_id.get(run_id)
@@ -250,7 +420,7 @@ def inspect_runs(
                 )
             )
         except Exception as report_error:
-            if cancelled is not None and cancelled():
+            if _is_cancelled(handle, cancelled):
                 outcomes.append(
                     InspectRunOutcome(
                         kind="cancelled", run_id=run_id, error=report_error
@@ -278,51 +448,67 @@ async def async_stop_runs(
     connection: AsyncConnection,
     targets: Sequence[str | StopRunTarget],
     *,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[StopRunOutcome]:
     """Stops each selected Run with `resend=False` and optional continuity check.
 
-    When `cancelled()` turns true midway, remaining targets are reported as
+    Cancelling `cancel` (or flipping `cancelled()`) midway aborts any in-flight
+    `run.stop` call (classified as `uncertain`) and reports remaining targets as
     `unsent` without wire sends; zero starts and zero retries are issued.
     """
     if not targets:
         return []
+    handle = _resolve_cancel(cancel, cancelled)
     outcomes: list[StopRunOutcome] = []
     for entry in targets:
         target = _target_of(entry)
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             outcomes.append(StopRunOutcome(kind="unsent", run_id=target.run_id))
             continue
         view = await connection.open_run(target.run_id)
         try:
-            report = await view.stop(
-                timeout=target.timeout,
-                expected_instance=target.expected_instance,
-                resend=False,
-            )
-            outcomes.append(
-                StopRunOutcome(kind="stopped", run_id=target.run_id, report=report)
-            )
-        except Exception as error:
-            if _is_stop_uncertain(error):
-                outcomes.append(
-                    StopRunOutcome(kind="uncertain", run_id=target.run_id, error=error)
-                )
-            elif _is_stop_refusal(error):
+            outcome: StopRunOutcome | None = None
+            with _bind_cancel_scope(handle) as stop_scope:
+                try:
+                    report = await view.stop(
+                        timeout=target.timeout,
+                        expected_instance=target.expected_instance,
+                        resend=False,
+                    )
+                    outcome = StopRunOutcome(
+                        kind="stopped", run_id=target.run_id, report=report
+                    )
+                except Exception as error:
+                    if _is_stop_uncertain(error):
+                        outcome = StopRunOutcome(
+                            kind="uncertain", run_id=target.run_id, error=error
+                        )
+                    elif _is_stop_refusal(error):
+                        outcome = StopRunOutcome(
+                            kind="refused",
+                            run_id=target.run_id,
+                            error=error,
+                            continuity_failed=(
+                                isinstance(error, GoodfetchError)
+                                and error.code == "run_conflict"
+                            ),
+                        )
+                    else:
+                        outcome = StopRunOutcome(
+                            kind="failed", run_id=target.run_id, error=error
+                        )
+            if outcome is not None:
+                outcomes.append(outcome)
+            elif stop_scope.cancelled_caught:
                 outcomes.append(
                     StopRunOutcome(
-                        kind="refused",
+                        kind="uncertain",
                         run_id=target.run_id,
-                        error=error,
-                        continuity_failed=(
-                            isinstance(error, GoodfetchError)
-                            and error.code == "run_conflict"
+                        error=_client_cancelled_error(
+                            "run.stop was cancelled before completion"
                         ),
                     )
-                )
-            else:
-                outcomes.append(
-                    StopRunOutcome(kind="failed", run_id=target.run_id, error=error)
                 )
         finally:
             await view.close()
@@ -333,15 +519,17 @@ def stop_runs(
     connection: Connection,
     targets: Sequence[str | StopRunTarget],
     *,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[StopRunOutcome]:
     """Sync twin of `async_stop_runs`."""
     if not targets:
         return []
+    handle = _resolve_cancel(cancel, cancelled)
     outcomes: list[StopRunOutcome] = []
     for entry in targets:
         target = _target_of(entry)
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             outcomes.append(StopRunOutcome(kind="unsent", run_id=target.run_id))
             continue
         view = connection.open_run(target.run_id)
@@ -817,6 +1005,7 @@ class StartSelectionOptions:
     """Options governing dispatch of a reviewed Run selection."""
 
     max_concurrency: int = 1
+    cancel: SelectionCancel | None = None
     cancelled: Callable[[], bool] | None = None
     dispatch_timeout: timedelta | None = None
     authorize: (
@@ -987,6 +1176,7 @@ async def dispatch_async_selection(
     planned: Sequence[PlannedEntry[_TSpec]],
     *,
     max_concurrency: int,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None,
     authorize: Callable[
         [PlannedEntry[_TSpec]], DispatchDecision | Awaitable[DispatchDecision]
@@ -997,9 +1187,10 @@ async def dispatch_async_selection(
     """Dispatches reviewed selection entries asynchronously with bounded concurrency."""
     if not planned:
         return []
+    handle = _resolve_cancel(cancel, cancelled)
 
     async def start_one(entry: PlannedEntry[_TSpec]) -> StartRunOutcome[_TRun]:
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             return StartRunOutcome(
                 kind="unsent",
                 position=entry.position,
@@ -1008,11 +1199,26 @@ async def dispatch_async_selection(
             )
         if authorize is not None:
             raw_decision = authorize(entry)
-            decision = (
-                await raw_decision
-                if inspect.isawaitable(raw_decision)
-                else raw_decision
-            )
+            if inspect.isawaitable(raw_decision):
+                decision: DispatchDecision | None = None
+                with _bind_cancel_scope(handle) as auth_scope:
+                    decision = await raw_decision
+                if decision is None:
+                    if auth_scope.cancelled_caught:
+                        return StartRunOutcome(
+                            kind="unsent",
+                            position=entry.position,
+                            run_id=entry.run_id,
+                            reason=UnsentReason.cancelled(),
+                        )
+                    return StartRunOutcome(
+                        kind="unsent",
+                        position=entry.position,
+                        run_id=entry.run_id,
+                        reason=UnsentReason.cancelled(),
+                    )
+            else:
+                decision = raw_decision
             if not decision.allowed:
                 return StartRunOutcome(
                     kind="unsent",
@@ -1027,27 +1233,46 @@ async def dispatch_async_selection(
             nonlocal dispatched
             dispatched = True
 
-        try:
-            run = await send(entry, mark_dispatched)
-            return StartRunOutcome(
-                kind="started",
-                position=entry.position,
-                run_id=entry.run_id,
-                run=run,
-            )
-        except Exception as error:
-            kind, reason = classify_start_error(
-                error,
-                dispatched=dispatched,
-                cancelled=cancelled is not None and cancelled(),
-            )
-            return StartRunOutcome(
-                kind=kind,
-                position=entry.position,
-                run_id=entry.run_id,
-                reason=reason,
-                error=error,
-            )
+        outcome: StartRunOutcome[_TRun] | None = None
+        with _bind_cancel_scope(handle) as call_scope:
+            try:
+                run = await send(entry, mark_dispatched)
+                outcome = StartRunOutcome(
+                    kind="started",
+                    position=entry.position,
+                    run_id=entry.run_id,
+                    run=run,
+                )
+            except Exception as error:
+                kind, reason = classify_start_error(
+                    error,
+                    dispatched=dispatched,
+                    cancelled=_is_cancelled(handle, cancelled),
+                )
+                outcome = StartRunOutcome(
+                    kind=kind,
+                    position=entry.position,
+                    run_id=entry.run_id,
+                    reason=reason,
+                    error=error,
+                )
+        if outcome is not None:
+            return outcome
+        cancel_error = _client_cancelled_error(
+            "the start call was cancelled before completion"
+        )
+        kind, reason = classify_start_error(
+            cancel_error,
+            dispatched=dispatched,
+            cancelled=call_scope.cancelled_caught or _is_cancelled(handle, cancelled),
+        )
+        return StartRunOutcome(
+            kind=kind,
+            position=entry.position,
+            run_id=entry.run_id,
+            reason=reason,
+            error=cancel_error,
+        )
 
     limit = max(1, max_concurrency)
     if limit == 1:
@@ -1057,8 +1282,31 @@ async def dispatch_async_selection(
     limiter = anyio.CapacityLimiter(limit)
 
     async def run_slot(index: int, entry: PlannedEntry[_TSpec]) -> None:
-        async with limiter:
+        if _is_cancelled(handle, cancelled):
+            results[index] = StartRunOutcome(
+                kind="unsent",
+                position=entry.position,
+                run_id=entry.run_id,
+                reason=UnsentReason.cancelled(),
+            )
+            return
+        acquired = False
+        with _bind_cancel_scope(handle) as wait_scope:
+            await limiter.acquire()
+            acquired = True
+        if not acquired:
+            if wait_scope.cancelled_caught:
+                results[index] = StartRunOutcome(
+                    kind="unsent",
+                    position=entry.position,
+                    run_id=entry.run_id,
+                    reason=UnsentReason.cancelled(),
+                )
+            return
+        try:
             results[index] = await start_one(entry)
+        finally:
+            limiter.release()
 
     async with anyio.create_task_group() as group:
         for index, entry in enumerate(planned):
@@ -1071,6 +1319,7 @@ def dispatch_sync_selection(
     planned: Sequence[PlannedEntry[_TSpec]],
     *,
     max_concurrency: int,
+    cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None,
     authorize: Callable[[PlannedEntry[_TSpec]], DispatchDecision] | None,
     send: Callable[[PlannedEntry[_TSpec], Callable[[], None]], _TRun],
@@ -1078,9 +1327,10 @@ def dispatch_sync_selection(
     """Dispatches reviewed selection entries synchronously with bounded concurrency."""
     if not planned:
         return []
+    handle = _resolve_cancel(cancel, cancelled)
 
     def start_one(entry: PlannedEntry[_TSpec]) -> StartRunOutcome[_TRun]:
-        if cancelled is not None and cancelled():
+        if _is_cancelled(handle, cancelled):
             return StartRunOutcome(
                 kind="unsent",
                 position=entry.position,
@@ -1115,7 +1365,7 @@ def dispatch_sync_selection(
             kind, reason = classify_start_error(
                 error,
                 dispatched=dispatched,
-                cancelled=cancelled is not None and cancelled(),
+                cancelled=_is_cancelled(handle, cancelled),
             )
             return StartRunOutcome(
                 kind=kind,
@@ -1214,6 +1464,7 @@ class AsyncRunSelection(BaseSelection[SelectedRunSpec]):
         return await dispatch_async_selection(
             review.planned,
             max_concurrency=opts.max_concurrency,
+            cancel=opts.cancel,
             cancelled=opts.cancelled,
             authorize=opts.authorize,
             send=send_one,
@@ -1311,6 +1562,7 @@ class RunSelection(BaseSelection[SelectedRunSpec]):
         return dispatch_sync_selection(
             review.planned,
             max_concurrency=opts.max_concurrency,
+            cancel=opts.cancel,
             cancelled=opts.cancelled,
             authorize=None if opts.authorize is None else sync_authorize,
             send=send_one,

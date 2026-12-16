@@ -561,8 +561,8 @@ impl ApplicationHandler<UserEvent> for Kennel {
                 effects
             }
             UserEvent::Client(Report::LiveRuns(rows)) => self.state.apply(Input::LiveRuns(rows)),
-            UserEvent::Client(Report::ReconciledRuns(rows)) => {
-                self.state.apply(Input::ReconciledRuns(rows))
+            UserEvent::Client(Report::ReconciledRuns { requested, rows }) => {
+                self.state.apply(Input::ReconciledRuns { requested, rows })
             }
             UserEvent::Client(Report::Progress(progress)) => {
                 self.state.apply(Input::Progress(progress))

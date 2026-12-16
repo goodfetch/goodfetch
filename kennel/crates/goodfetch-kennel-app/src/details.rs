@@ -376,7 +376,7 @@ fn apply(details: &mut Details, report: Report) {
         Report::SeedsAdded { run_id, added } => details.apply(Input::SeedsAdded { run_id, added }),
         Report::Answered(call, answer) => details.apply(Input::Answered(call, answer)),
         // The window never asks for the tray's live or reconciled Runs.
-        Report::LiveRuns(_) | Report::ReconciledRuns(_) => {}
+        Report::LiveRuns(_) | Report::ReconciledRuns { .. } => {}
     }
 }
 

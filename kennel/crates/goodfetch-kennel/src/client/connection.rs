@@ -323,7 +323,9 @@ impl Connection {
         let reported = match reads.pending.remove(&id) {
             None => None,
             Some(Pending::LiveRuns) => listed(answer).map(Report::LiveRuns),
-            Some(Pending::ReconcileRuns) => listed(answer).map(Report::ReconciledRuns),
+            Some(Pending::ReconcileRuns(requested)) => {
+                listed(answer).map(|rows| Report::ReconciledRuns { requested, rows })
+            }
             Some(Pending::Listed(generation)) => {
                 listed(answer).map(|rows| Report::Listed { generation, rows })
             }
@@ -525,8 +527,13 @@ impl Connection {
                     run_ids: wanted.reconcile_runs.iter().cloned().collect(),
                     ..RunListParams::default()
                 };
-                self.ask(reads, RUN_LIST.name, &params, Pending::ReconcileRuns)
-                    .await?;
+                self.ask(
+                    reads,
+                    RUN_LIST.name,
+                    &params,
+                    Pending::ReconcileRuns(wanted.reconcile_runs.clone()),
+                )
+                .await?;
             }
         }
         if wanted.listing != reads.listing {
@@ -638,7 +645,7 @@ impl Reads {
 #[derive(Debug)]
 pub(super) enum Pending {
     LiveRuns,
-    ReconcileRuns,
+    ReconcileRuns(BTreeSet<RunId>),
     Listed(Generation),
     ChosenRow {
         generation: Generation,

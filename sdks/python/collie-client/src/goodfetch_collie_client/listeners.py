@@ -629,7 +629,7 @@ class _Published(_Subscribed[_Model]):
                 if self._held == 0:
                     if self._lost > 0:
                         self._lost_events()
-                    elif self._draining_end:
+                    elif self._draining_end and not self._closed:
                         end_error = self._end_error
                         self.close()
                         if end_error is not None:

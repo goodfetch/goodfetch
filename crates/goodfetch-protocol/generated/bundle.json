@@ -31988,7 +31988,7 @@
       "type": "object"
     },
     "RunInstance": {
-      "description": "Immutable continuity identity of one Run instance, preserved across valid resumes and regenerated if a discarded Run ID is reused.",
+      "description": "Continuity identity of one Run instance across resumes.",
       "pattern": "^[0-9a-f]{32}$",
       "type": "string"
     },
@@ -32199,7 +32199,7 @@
         },
         "run_ids": {
           "arrived_in": "0.1",
-          "description": "Exact Run IDs to look up in the authorized Run index, independent of\nactive text/lifecycle filters; matching `missing` and `erased` rows are\nkept.",
+          "description": "Exact Run IDs to look up, keeping `missing` and `erased` rows.",
           "items": {
             "$ref": "#/$defs/RunId"
           },
@@ -33895,7 +33895,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Continuity token of the selected Run instance. When set, the applying\nowner verifies atomically with the stop that the Run still carries this\nexact instance identity (surviving valid resumes across epoch changes,\nrejecting discard-and-reuse or missing proof without touching any\nreplacement Run)."
+          "description": "Required Run instance continuity token verified atomically with the stop."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",

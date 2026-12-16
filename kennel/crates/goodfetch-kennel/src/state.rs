@@ -110,7 +110,12 @@ pub enum Input {
     /// The live Runs' rows of the Run index, as `run.list` answered.
     LiveRuns(Vec<RunIndexRow>),
     /// Unfiltered rows of the Run index for Runs reconciled after a resync.
-    ReconciledRuns(Vec<RunIndexRow>),
+    ReconciledRuns {
+        /// The Run IDs requested for reconciliation in this call.
+        requested: BTreeSet<RunId>,
+        /// The authorized Run index rows returned for those IDs.
+        rows: Vec<RunIndexRow>,
+    },
     /// A Run's progress, as `run.progress` answered.
     Progress(RunProgress),
     /// The menu opened or closed.
@@ -462,7 +467,7 @@ impl State {
                 }
             }
             Input::LiveRuns(rows) => self.apply_live_runs(rows),
-            Input::ReconciledRuns(rows) => self.reconciled(rows),
+            Input::ReconciledRuns { requested, rows } => self.reconciled(&requested, rows),
             Input::Progress(progress) => self.progress(&progress),
             Input::Menu(change @ (MenuChange::Opened(at) | MenuChange::Unreported(at))) => {
                 self.menu = if matches!(change, MenuChange::Unreported(_)) {

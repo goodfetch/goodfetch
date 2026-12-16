@@ -152,9 +152,19 @@ export class RunView implements AsyncDisposable {
   }
 
   /**
-   * Requests an authorized safe-point stop for this Run without taking its
-   * writer handle (`run.stop`, ADR 0081 / ADR 0102). When `expectedInstance`
-   * is provided, the applying owner checks continuity atomically with the stop.
+   * Stops a Run at its next safe point with a Checkpoint, `stopped` and
+   * `incomplete` as an abort by its program, resumable by its Run ID, and
+   * answers its Run report; an ended Run's report is answered as it is. By
+   * default, waiting for the safe point is bounded by `timeout.close` and the
+   * safe point then waits up to `timeout.close` for any running Effect bodies
+   * to settle; an explicit `timeout` bounds the whole wait (or `null` for no
+   * bound). Past the bound, the call fails with `deadline_exceeded` and the
+   * Run still stops. A Run that ended `failed` fails the call as `run.finish`
+   * does.
+   *
+   * Does not take the Run's writer lock (`run.stop`, ADR 0081 / ADR 0102).
+   * When `expectedInstance` is provided, the applying owner checks continuity
+   * atomically with the stop.
    *
    * @experimental
    */

@@ -7025,7 +7025,7 @@ class RunInstance(RootModel[str]):
 
     root: Annotated[str, Field(pattern="^[0-9a-f]{32}$")]
     """
-    Immutable continuity identity of one Run instance, preserved across valid resumes and regenerated if a discarded Run ID is reused.
+    Continuity identity of one Run instance across resumes.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -7383,11 +7383,7 @@ class RunStopParams(BaseModel):
     )
     expected_instance: RunInstance | None = None
     """
-    Continuity token of the selected Run instance. When set, the applying
-    owner verifies atomically with the stop that the Run still carries this
-    exact instance identity (surviving valid resumes across epoch changes,
-    rejecting discard-and-reuse or missing proof without touching any
-    replacement Run).
+    Required Run instance continuity token verified atomically with the stop.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -14815,11 +14811,7 @@ class RunListParams(BaseModel):
     `goodfetch.recipe` tag names it.
     """
     run_ids: list[RunId] | None = None
-    """
-    Exact Run IDs to look up in the authorized Run index, independent of
-    active text/lifecycle filters; matching `missing` and `erased` rows are
-    kept.
-    """
+    """Exact Run IDs to look up, keeping `missing` and `erased` rows."""
     schedule: str | None = None
     """The Schedule that started the Runs, by its ID."""
     sort: RunSortKey | None = None

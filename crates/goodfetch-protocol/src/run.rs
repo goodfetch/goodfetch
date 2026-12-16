@@ -191,6 +191,11 @@ pub struct RunInstanceInvalid;
 
 impl RunInstance {
     /// Parses `text` as a Run instance token.
+    ///
+    /// # Errors
+    ///
+    /// [`RunInstanceInvalid`] when `text` is not 32 lowercase hexadecimal
+    /// digits.
     pub fn parse(text: &str) -> Result<Self, RunInstanceInvalid> {
         let bytes = text.as_bytes();
         let valid = bytes.len() == 32
@@ -246,7 +251,7 @@ impl JsonSchema for RunInstance {
 
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Immutable continuity identity of one Run instance, preserved across valid resumes and regenerated if a discarded Run ID is reused.",
+            "description": "Continuity identity of one Run instance across resumes.",
             "type": "string",
             "pattern": RUN_INSTANCE_PATTERN,
         })
@@ -922,11 +927,7 @@ pub struct RunStopParams {
     )]
     #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.close"))]
     pub timeout: Option<Option<u64>>,
-    /// Continuity token of the selected Run instance. When set, the applying
-    /// owner verifies atomically with the stop that the Run still carries this
-    /// exact instance identity (surviving valid resumes across epoch changes,
-    /// rejecting discard-and-reuse or missing proof without touching any
-    /// replacement Run).
+    /// Required Run instance continuity token verified atomically with the stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub expected_instance: Option<RunInstance>,

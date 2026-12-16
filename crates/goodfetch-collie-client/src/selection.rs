@@ -76,7 +76,14 @@ impl SelectionCancel {
     }
 
     /// Waits until [`Self::cancel`] is called.
-    pub(crate) async fn wait(&self) {
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future loses no state; the handle remains
+    /// reusable and any later call returns immediately once [`Self::cancel`]
+    /// has been invoked.
+    #[doc(hidden)]
+    pub async fn wait(&self) {
         if self.is_cancelled() {
             return;
         }
@@ -87,6 +94,26 @@ impl SelectionCancel {
             return;
         }
         notified.await;
+    }
+
+    /// Races `future` against [`Self::wait`], returning a client-side
+    /// `call_cancelled` [`Error`] if cancellation wins.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future drops `future`; any wire request already
+    /// written follows its own cancellation contract (`Waiting::drop` unqueues
+    /// unsent calls or sends `$/cancel` for dispatched calls).
+    #[doc(hidden)]
+    pub async fn race<T>(
+        &self,
+        future: impl IntoFuture<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        tokio::select! {
+            biased;
+            () = self.wait() => Err(Error::cancelled_by_program()),
+            outcome = future.into_future() => outcome,
+        }
     }
 }
 
@@ -345,14 +372,9 @@ async fn race_cancel<T>(
     cancel: Option<&SelectionCancel>,
     future: impl IntoFuture<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    let future = future.into_future();
-    let Some(cancel) = cancel else {
-        return future.await;
-    };
-    tokio::select! {
-        biased;
-        () = cancel.wait() => Err(Error::cancelled_by_program()),
-        outcome = future => outcome,
+    match cancel {
+        Some(cancel) => cancel.race(future).await,
+        None => future.into_future().await,
     }
 }
 
@@ -399,7 +421,7 @@ pub(crate) fn index_rows_by_id(listed: RunList) -> HashMap<RunId, RunIndexRow> {
 pub(crate) fn inspect_step_before_report(
     run_id: &RunId,
     cancel: Option<&SelectionCancel>,
-    rows_by_id: &mut HashMap<RunId, RunIndexRow>,
+    rows_by_id: &HashMap<RunId, RunIndexRow>,
     include_report: bool,
     outcomes: &mut Vec<InspectRunOutcome>,
 ) -> Option<RunIndexRow> {
@@ -409,7 +431,7 @@ pub(crate) fn inspect_step_before_report(
         });
         return None;
     }
-    let Some(row) = rows_by_id.remove(run_id) else {
+    let Some(row) = rows_by_id.get(run_id).cloned() else {
         outcomes.push(InspectRunOutcome::NotFound {
             run_id: run_id.clone(),
         });
@@ -515,13 +537,13 @@ where
         Err(error) => return inspect_list_failure(run_ids, cancel, &error),
     };
 
-    let mut rows_by_id = index_rows_by_id(listed);
+    let rows_by_id = index_rows_by_id(listed);
     let mut outcomes = Vec::with_capacity(run_ids.len());
     for run_id in run_ids {
         let Some(row) = inspect_step_before_report(
             run_id,
             cancel,
-            &mut rows_by_id,
+            &rows_by_id,
             options.include_report,
             &mut outcomes,
         ) else {
@@ -599,6 +621,13 @@ where
 /// `run.list` lookup (`run_ids`) — preserving `missing` and `erased` rows and
 /// reporting `lifecycle`, `verdict`, and `completeness` separately with zero
 /// Run starts. Empty input sends zero wire calls.
+///
+/// # Cancel safety
+///
+/// Dropping the returned future cancels any in-flight `run.list` or
+/// `run.report` read and discards outcomes already collected for earlier IDs;
+/// no Run state is mutated. Use [`InspectRunsOptions::cancel`] to stop midway
+/// and keep outcomes for completed IDs.
 pub async fn inspect_runs(
     connection: &impl Connection,
     run_ids: &[RunId],
@@ -624,6 +653,13 @@ pub async fn inspect_runs(
 /// Cancelling `options.cancel` midway distinguishes [`StopRunOutcome::Unsent`]
 /// targets from acknowledged [`StopRunOutcome::Stopped`] or in-flight
 /// [`StopRunOutcome::Uncertain`] stops, with zero starts and zero retries.
+///
+/// # Cancel safety
+///
+/// Dropping the returned future aborts the current `run.stop` call (leaving
+/// that Run's stop uncertain if already dispatched), sends no stops for
+/// remaining targets, and discards outcomes collected for earlier targets. Use
+/// [`StopRunsOptions::cancel`] to stop midway while retaining every outcome.
 pub async fn stop_runs<T: Into<StopRunTarget>>(
     connection: &impl Connection,
     targets: impl IntoIterator<Item = T>,
@@ -649,6 +685,13 @@ pub fn sort_needs_you_items(items: &[NeedsYouItem]) -> Vec<NeedsYouItem> {
 impl ClientConnection {
     /// Inspects each Run ID in `run_ids` over this [`ClientConnection`], as
     /// [`inspect_runs`] does.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future cancels any in-flight `run.list` or
+    /// `run.report` read and discards outcomes collected for earlier IDs; no
+    /// Run state is mutated. Use [`InspectRunsOptions::cancel`] to stop midway
+    /// and retain outcomes.
     pub async fn inspect_runs(
         &self,
         run_ids: &[RunId],
@@ -665,6 +708,13 @@ impl ClientConnection {
 
     /// Stops each selected Run in `targets` over this [`ClientConnection`], as
     /// [`stop_runs`] does.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future aborts the current `run.stop` call
+    /// (leaving that stop uncertain if already dispatched), sends nothing for
+    /// remaining targets, and discards outcomes already collected. Use
+    /// [`StopRunsOptions::cancel`] to retain outcomes when stopping midway.
     pub async fn stop_runs<T: Into<StopRunTarget>>(
         &self,
         targets: impl IntoIterator<Item = T>,
@@ -681,6 +731,14 @@ impl ClientConnection {
     ///
     /// `invalid_params` (with zero wire calls) if `review` is stale or does not
     /// belong to `selection`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future cancels queued or in-flight start calls
+    /// (unqueuing unsent calls and sending `$/cancel` for dispatched calls)
+    /// and drops handles for Runs that already started; inspect the planned
+    /// Run IDs from `review` to reconcile. Use [`StartSelectionOptions::cancel`]
+    /// to stop midway while keeping every per-entry outcome.
     pub async fn start_selection(
         &self,
         selection: &RunSelection,
@@ -750,5 +808,41 @@ mod tests {
             });
             assert!(cancel.is_cancelled());
         });
+    }
+
+    #[test]
+    fn duplicate_run_ids_in_inspect_both_resolve_to_row() {
+        use std::collections::HashMap;
+
+        use goodfetch_protocol::run::{Presence, RunId, RunIndexRow};
+        use serde_json::json;
+
+        let run_id = RunId::parse("run-dup").unwrap();
+        let row: RunIndexRow = serde_json::from_value(json!({
+            "run_id": "run-dup",
+            "kind": "collie",
+            "lifecycle": "running",
+            "started_at": "2026-12-01T00:00:00Z",
+            "presence": "present",
+            "needs": "collie",
+        }))
+        .unwrap();
+        assert_eq!(row.presence, Presence::Present);
+        let rows_by_id = HashMap::from([(run_id.clone(), row)]);
+        let mut outcomes = Vec::new();
+        assert!(
+            super::inspect_step_before_report(&run_id, None, &rows_by_id, false, &mut outcomes)
+                .is_none()
+        );
+        assert!(
+            super::inspect_step_before_report(&run_id, None, &rows_by_id, false, &mut outcomes)
+                .is_none()
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, super::InspectRunOutcome::Inspected { .. }))
+        );
     }
 }

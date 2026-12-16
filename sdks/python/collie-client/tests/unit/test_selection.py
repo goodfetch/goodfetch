@@ -36,6 +36,7 @@ from goodfetch_collie_client.selection import (
     DispatchDecision,
     RunSelection,
     SelectedRunSpec,
+    SelectionCancel,
     StartSelectionOptions,
     StopRunTarget,
     UnsentReason,
@@ -948,3 +949,122 @@ def test_sync_run_selection_parity() -> None:
         (p1, "started"),
     ]
     assert len(started_calls) == 2
+
+
+@pytest.mark.anyio
+async def test_async_run_selection_4870_queued_cancel_preserves_started() -> None:
+    """#4870: SelectionCancel unqueues queued starts (0 wire sends) & keeps started."""
+    peer = _ScriptedPeer()
+    conn = await _open_client(peer, max_calls_in_flight=1)
+    adapter = _FakeAsyncConnection(conn)
+
+    sel = AsyncRunSelection()
+    sel.add(SelectedRunSpec.run(label="already-started"))
+    sel.add(SelectedRunSpec.run(label="in-flight"))
+    sel.add(SelectedRunSpec.run(label="queued-behind-cap"))
+    review = sel.review()
+    cancel = SelectionCancel()
+    outcomes = []
+
+    async def run_start() -> None:
+        outcomes.extend(
+            await sel.start(
+                review,
+                adapter,  # type: ignore[arg-type]
+                StartSelectionOptions(max_concurrency=2, cancel=cancel),
+            )
+        )
+
+    async def drive() -> None:
+        # First start completes so we prove its outcome is preserved.
+        first = await peer.next_frame()
+        assert first["method"] == "run.start"
+        first_id = str(cast("dict[str, object]", first["params"])["run_id"])
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": first["id"],
+                "result": _wire_run_started(first_id),
+            }
+        )
+        # Second start takes the single in-flight slot; third is queued in #4870.
+        second = await peer.next_frame()
+        assert second["method"] == "run.start"
+        # Yield a few turns so the third entry enters Channel._wait_queued().
+        for _ in range(10):
+            await anyio.lowlevel.checkpoint()
+        cancel.cancel()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_start)
+        group.start_soon(drive)
+
+    assert len(outcomes) == 3
+    by_kind = {o.kind: [x for x in outcomes if x.kind == o.kind] for o in outcomes}
+    assert len(by_kind.get("started", [])) == 1
+    assert len(by_kind.get("uncertain", [])) == 1
+    assert len(by_kind.get("unsent", [])) == 1
+    assert by_kind["unsent"][0].reason == UnsentReason.cancelled()
+    assert isinstance(by_kind["uncertain"][0].error, CallCancelledError)
+    # Only 2 run.start frames were ever written to the wire; queued 3rd was unqueued.
+    assert [f.get("method") for f in peer.written].count("run.start") == 2
+
+    await peer.aclose()
+    with contextlib.suppress(Exception):
+        await conn.close()
+
+
+@pytest.mark.anyio
+async def test_async_stop_runs_mid_flight_cancel_aborts_and_leaves_rest_unsent() -> (
+    None
+):
+    """SelectionCancel aborts in-flight run.stop (uncertain) & leaves rest unsent."""
+    peer = _ScriptedPeer()
+    conn = await _open_client(peer)
+    adapter = _FakeAsyncConnection(conn)
+    cancel = SelectionCancel()
+    outcomes = []
+
+    async def run_stop() -> None:
+        outcomes.extend(
+            await async_stop_runs(
+                adapter,  # type: ignore[arg-type]
+                [
+                    StopRunTarget(run_id="r-done"),
+                    StopRunTarget(run_id="r-inflight"),
+                    StopRunTarget(run_id="r-remaining"),
+                ],
+                cancel=cancel,
+            )
+        )
+
+    async def drive() -> None:
+        stop1 = await peer.next_frame()
+        assert stop1["method"] == "run.stop"
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": stop1["id"],
+                "result": _wire_report("r-done", "stopped"),
+            }
+        )
+        stop2 = await peer.next_frame()
+        assert stop2["method"] == "run.stop"
+        # Cancel while stop2 is in flight with no reply from engine.
+        cancel.cancel()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(run_stop)
+        group.start_soon(drive)
+
+    assert [(o.run_id, o.kind) for o in outcomes] == [
+        ("r-done", "stopped"),
+        ("r-inflight", "uncertain"),
+        ("r-remaining", "unsent"),
+    ]
+    assert isinstance(outcomes[1].error, CallCancelledError)
+    assert [f.get("method") for f in peer.written].count("run.stop") == 2
+
+    await peer.aclose()
+    with contextlib.suppress(Exception):
+        await conn.close()

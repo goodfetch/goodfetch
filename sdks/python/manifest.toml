@@ -1262,6 +1262,14 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_collie_client.run_view"
 receiver = "AsyncRunView"
+member = "stop"
+entry = "run.stop"
+words = ["stop"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
+receiver = "AsyncRunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
@@ -1281,6 +1289,14 @@ receiver = "RunView"
 member = "report"
 entry = "run.report"
 words = ["report"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
+receiver = "RunView"
+member = "stop"
+entry = "run.stop"
+words = ["stop"]
 form = "round_trip"
 
 [[member]]

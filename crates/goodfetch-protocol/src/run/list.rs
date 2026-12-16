@@ -180,9 +180,7 @@ pub struct RunListParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub tags: Vec<Tag>,
-    /// Exact Run IDs to look up in the authorized Run index, independent of
-    /// active text/lifecycle filters; matching `missing` and `erased` rows are
-    /// kept.
+    /// Exact Run IDs to look up, keeping `missing` and `erased` rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_ids: Vec<RunId>,

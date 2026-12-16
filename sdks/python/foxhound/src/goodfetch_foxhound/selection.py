@@ -12,6 +12,7 @@ from goodfetch_collie_client.selection import (
     BaseSelection,
     DispatchDecision,
     PlannedEntry,
+    SelectionCancel,
     SelectionReviewSnapshot,
     StartRunOutcome,
     dispatch_async_selection,
@@ -157,6 +158,7 @@ class StartCrawlSelectionOptions:
     """Options governing dispatch of a reviewed crawl selection."""
 
     max_concurrency: int = 1
+    cancel: SelectionCancel | None = None
     cancelled: Callable[[], bool] | None = None
     dispatch_timeout: timedelta | None = None
     authorize: (
@@ -227,6 +229,7 @@ class AsyncCrawlSelection(BaseSelection[SelectedCrawlSpec]):
         return await dispatch_async_selection(
             review.planned,
             max_concurrency=opts.max_concurrency,
+            cancel=opts.cancel,
             cancelled=opts.cancelled,
             authorize=opts.authorize,
             send=send_one,
@@ -306,6 +309,7 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
         return dispatch_sync_selection(
             review.planned,
             max_concurrency=opts.max_concurrency,
+            cancel=opts.cancel,
             cancelled=opts.cancelled,
             authorize=None if opts.authorize is None else sync_authorize,
             send=send_one,

@@ -353,6 +353,7 @@ pub type StartRunOutcome = StartOutcome<Run>;
 /// `CrawlSelection`.
 #[doc(hidden)]
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StartFailureKind {
     /// Guaranteed unsent before the wire.
     Unsent(UnsentReason),
@@ -415,6 +416,14 @@ impl RunSelection {
     ///
     /// `invalid_params` (with zero wire calls) if `review` is stale or does not
     /// belong to this selection.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future drops every pending start future (unqueuing
+    /// unsent calls and sending `$/cancel` for dispatched calls) and discards
+    /// already-started [`Run`] handles; inspect the planned Run IDs from
+    /// `review` to reconcile. Use [`StartSelectionOptions::cancel`] to cancel
+    /// cooperatively and retain every per-entry outcome.
     pub async fn start(
         &self,
         review: &SelectionReview,
@@ -439,6 +448,14 @@ impl RunSelection {
     ///
     /// `invalid_params` (with zero wire calls) if `review` is stale or does not
     /// belong to this selection.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future drops every pending start future (unqueuing
+    /// unsent calls and sending `$/cancel` for dispatched calls) and discards
+    /// already-started [`Run`] handles; inspect the planned Run IDs from
+    /// `review` to reconcile. Use [`StartSelectionOptions::cancel`] to cancel
+    /// cooperatively and retain every per-entry outcome.
     pub async fn start_on_client(
         &self,
         review: &SelectionReview,

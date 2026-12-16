@@ -313,7 +313,12 @@ pub enum Report {
     /// The live Runs' rows of the Run index, as `run.list` answered.
     LiveRuns(Vec<RunIndexRow>),
     /// Unfiltered rows of the Run index for Runs reconciled after a resync.
-    ReconciledRuns(Vec<RunIndexRow>),
+    ReconciledRuns {
+        /// The Run IDs requested for reconciliation in this call.
+        requested: BTreeSet<RunId>,
+        /// The authorized Run index rows returned for those IDs.
+        rows: Vec<RunIndexRow>,
+    },
     /// A Run's progress, as `run.progress` answered.
     Progress(RunProgress),
     /// The rows of [`Wanted::listing`], as `run.list` answered.

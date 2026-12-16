@@ -420,3 +420,60 @@ async def test_drains_held_events_when_subscription_ends_mid_drain() -> None:
     assert ending.code == "listener_events_lost"
     assert ending.retryable is False
     assert ending.details == {"event": "session.page", "lost": 2}
+
+
+@pytest.mark.anyio
+async def test_mid_drain_close_and_callback_error_do_not_fire_spurious_ended() -> None:
+    """Explicit close() or callback exception mid-drain suppresses ended(end_error)."""
+    # Case 1: explicit close() while draining an erroring Subscription.
+    engine = _Engine()
+    listeners = _Listeners(engine, listener_queue=3)
+    stuck = anyio.Event()
+    seen: list[str] = []
+
+    async def stalled(opened: _Opened) -> None:
+        seen.append(opened.page_id)
+        await stuck.wait()
+
+    sub = listeners.listen("session-1", stalled)
+    await _settled()
+    engine.publish("session-1", "session-1")
+    await _settled()
+    assert seen == ["page-1"]
+
+    crash = EnginePanickedError("engine went away")
+    engine.answer(1, crash)
+    await _settled()
+
+    sub.close()
+    stuck.set()
+    await _settled()
+
+    assert seen == ["page-1"]
+    assert listeners.endings == []
+    assert listeners.failures == []
+
+    # Case 2: listener callback raises while draining an erroring Subscription.
+    engine2 = _Engine()
+    listeners2 = _Listeners(engine2, listener_queue=3)
+    stuck2 = anyio.Event()
+    boom = RuntimeError("callback boom")
+
+    async def failing(opened: _Opened) -> None:
+        del opened
+        await stuck2.wait()
+        raise boom
+
+    listeners2.listen("session-1", failing)
+    await _settled()
+    engine2.publish("session-1", "session-1")
+    await _settled()
+
+    engine2.answer(1, crash)
+    await _settled()
+
+    stuck2.set()
+    await _settled()
+
+    assert listeners2.failures == [boom]
+    assert listeners2.endings == []

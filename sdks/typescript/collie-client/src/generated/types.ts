@@ -2723,7 +2723,7 @@ export type RunOwner =
       groupMember: string;
     };
 /**
- * Immutable continuity identity of one Run instance, preserved across valid resumes and regenerated if a discarded Run ID is reused.
+ * Continuity identity of one Run instance across resumes.
  *
  * @experimental
  *
@@ -14609,9 +14609,7 @@ export interface RunListParams {
    */
   recipe?: string | null;
   /**
-   * Exact Run IDs to look up in the authorized Run index, independent of
-   * active text/lifecycle filters; matching `missing` and `erased` rows are
-   * kept.
+   * Exact Run IDs to look up, keeping `missing` and `erased` rows.
    */
   runIds?: RunId[];
   /**
@@ -15310,11 +15308,7 @@ export interface RunStateFilesystemUnsupportedDetails {
  */
 export interface RunStopParams {
   /**
-   * Continuity token of the selected Run instance. When set, the applying
-   * owner verifies atomically with the stop that the Run still carries this
-   * exact instance identity (surviving valid resumes across epoch changes,
-   * rejecting discard-and-reuse or missing proof without touching any
-   * replacement Run).
+   * Required Run instance continuity token verified atomically with the stop.
    */
   expectedInstance?: RunInstance | null;
   /**

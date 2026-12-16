@@ -165,13 +165,13 @@ pub fn inspect_runs(
         Err(error) => return inspect_list_failure(run_ids, cancel, &error),
     };
 
-    let mut rows_by_id = index_rows_by_id(listed);
+    let rows_by_id = index_rows_by_id(listed);
     let mut outcomes = Vec::with_capacity(run_ids.len());
     for run_id in run_ids {
         let Some(row) = inspect_step_before_report(
             run_id,
             cancel,
-            &mut rows_by_id,
+            &rows_by_id,
             options.include_report,
             &mut outcomes,
         ) else {
@@ -264,6 +264,12 @@ pub fn stop_runs<T: Into<StopRunTarget>>(
 
 impl ClientConnection {
     /// Blocking twin of [`crate::ClientConnection::inspect_runs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a client error only if the underlying blocking runtime cannot
+    /// execute the call; per-Run inspection failures are returned inside the
+    /// [`InspectRunOutcome`] entries.
     pub fn inspect_runs(
         &self,
         run_ids: &[RunId],
@@ -276,6 +282,12 @@ impl ClientConnection {
     }
 
     /// Blocking twin of [`crate::ClientConnection::stop_runs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a client error only if the underlying blocking runtime cannot
+    /// execute the call; per-Run stop refusals and failures are returned inside
+    /// the [`StopRunOutcome`] entries.
     pub fn stop_runs<T: Into<StopRunTarget>>(
         &self,
         targets: impl IntoIterator<Item = T>,

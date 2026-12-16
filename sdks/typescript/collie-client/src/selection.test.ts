@@ -1,6 +1,6 @@
 // Multi-Run inspection, stopping with continuity & no-resend, and Needs you
 // ordering (#4833 AC1/AC2/AC3/AC4) over an in-memory controlled peer.
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { BaseConnection } from "./connection.ts";
@@ -579,7 +579,7 @@ describe("RunSelection (#4832)", () => {
   });
 
   test("#4870: queued expiry (waited_for=calls_in_flight), queued cancel, and overload classify unsent with 0 wire sends", async () => {
-    // 1. Cap=1 with maxConcurrency=3 and dispatchTimeout=60ms -> queued entry expires with waited_for=calls_in_flight.
+    // 1. Cap=1 with maxConcurrency=2 and dispatchTimeout=80ms -> queued entry expires with waited_for=calls_in_flight.
     const { connection: cappedConn, engine: cappedEngine } = await openPlayed({
       maxCallsInFlight: 1,
     });
@@ -588,16 +588,21 @@ describe("RunSelection (#4832)", () => {
     selExpiry.add({ kind: { kind: "run" } });
     const revExpiry = selExpiry.review();
 
-    const expiryPromise = selExpiry.start(revExpiry, cappedConn, {
-      maxConcurrency: 2,
-      dispatchTimeout: 80,
-    });
-    const firstStart = await cappedEngine.next();
-    expect(firstStart["method"]).toBe("run.start");
-    // Wait long enough for the queued second start to expire while the first holds the single slot.
-    await new Promise((resolve) => setTimeout(resolve, 130));
-    // Now answer the first start (which timed out in flight after dispatchTimeout OR if answered earlier).
-    const expiryOutcomes = await expiryPromise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let expiryOutcomes;
+    try {
+      const expiryPromise = selExpiry.start(revExpiry, cappedConn, {
+        maxConcurrency: 2,
+        dispatchTimeout: 80,
+      });
+      const firstStart = await cappedEngine.next();
+      expect(firstStart["method"]).toBe("run.start");
+      // Advance fake timers deterministically past dispatchTimeout while firstStart holds the single slot.
+      await vi.advanceTimersByTimeAsync(100);
+      expiryOutcomes = await expiryPromise;
+    } finally {
+      vi.useRealTimers();
+    }
     expect(expiryOutcomes[0]?.kind).toBe("uncertain");
     expect(expiryOutcomes[1]).toMatchObject({
       kind: "unsent",

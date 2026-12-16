@@ -208,10 +208,11 @@ impl State {
 
     /// Reconciles Runs that disappeared from live resynchronization against
     /// unfiltered rows of the authorized Run index.
-    pub(super) fn reconciled(&mut self, rows: Vec<RunIndexRow>) {
-        let mut seen = BTreeSet::new();
+    pub(super) fn reconciled(&mut self, requested: &BTreeSet<RunId>, rows: Vec<RunIndexRow>) {
+        for id in requested {
+            self.reconciling.remove(id);
+        }
         for row in rows {
-            seen.insert(row.run_id.clone());
             self.reconciling.remove(&row.run_id);
             self.facts.insert(
                 row.run_id.clone(),
@@ -256,8 +257,6 @@ impl State {
                 }
             }
         }
-        // Clear any pending IDs that the authorized Run index does not know.
-        self.reconciling.retain(|id| seen.contains(id));
     }
 
     pub(super) fn progress(&mut self, progress: &RunProgress) {

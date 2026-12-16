@@ -1429,10 +1429,6 @@ impl Foxhound {
     ) -> StartCrawl {
         StartCrawl::new(self.as_ref(), self.crawl_requests(), crawl, seeds)
     }
-
-    pub(crate) fn start_crawl_from_started(&self, started: target::Started) -> StartCrawl {
-        StartCrawl::from_started(self.as_ref(), self.crawl_requests(), started)
-    }
 }
 
 /// C-SEND-SYNC: a crawl is shared with the futures that serve it, and its

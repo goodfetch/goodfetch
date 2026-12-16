@@ -1876,6 +1876,7 @@ fn assert_zero_egress_in_chromium(
     let ipv6_route_probe: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
     let non_loopback: Vec<_> = net_log
         .sockets()
+        .iter()
         .filter(|sock| !sock.address.ip().is_loopback() && sock.address != ipv6_route_probe)
         .collect();
     assert!(

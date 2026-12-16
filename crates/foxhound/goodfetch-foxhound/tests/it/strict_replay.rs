@@ -1483,8 +1483,13 @@ fn strict_replay_retry_failed_verifies_and_reattaches_recording() {
         &mut |_| None,
     );
     let list = outcomes_after["result"]["outcomes"].as_array().unwrap();
-    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list.len(),
+        2,
+        "expected initial + retried outcomes: {list:?}"
+    );
     assert_eq!(list[0]["error"]["code"], "response_not_recorded");
+    assert_eq!(list[1]["error"]["code"], "response_not_recorded");
     let _ = ok_engine.finish();
 }
 
@@ -1502,6 +1507,7 @@ fn assert_replay_not_allowed(engine: &mut Attached, id: &str, method: &str, para
 #[test]
 fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides() {
     let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Playwright Chrome for Testing installed");
     let warc_path = env.folder().join("live-overrides.warc");
     std::fs::write(
         &warc_path,
@@ -1515,7 +1521,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
     let profile_dir = env.folder().join("live-profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
 
-    let mut engine = attached(&env);
+    let mut engine = crate::fetch_tiers::engine_on(&env, &cache);
     let started = engine.call(
         "start",
         "run.start",

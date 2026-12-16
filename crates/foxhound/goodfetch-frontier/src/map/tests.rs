@@ -15,6 +15,10 @@ use super::{
 use crate::{BOUNDS_TABLES, Bounds, Invariants, RULES_TABLES, SCOPE_TABLES, Scope, VISITED_TABLES};
 
 fn setup_db() -> Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     for tables in [
         &VISITED_TABLES,

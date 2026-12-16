@@ -2132,7 +2132,7 @@ fn selected_runs_review_isolation_revocation_and_detached() {
 
             // Re-review; revoke p1's Effect approval right when p1 becomes eligible.
             let review = selection.review();
-            let (checks_tx, mut checks_rx) = mpsc::unbounded_channel::<usize>();
+            let (checks_tx, mut checks_rx) = mpsc::channel::<usize>(64);
             let outcomes = connection
                 .start_selection(
                     &selection,
@@ -2140,7 +2140,7 @@ fn selected_runs_review_isolation_revocation_and_detached() {
                     StartSelectionOptions::new()
                         .max_concurrency(1)
                         .authorize(move |planned| {
-                            let _ = checks_tx.send(planned.position);
+                            let _ = checks_tx.try_send(planned.position);
                             if planned.position == p0 {
                                 assert_eq!(planned.spec.session_name.as_deref(), Some("session-a"));
                                 assert_eq!(

@@ -100,6 +100,7 @@ async fn deliver(
     let fetch_limit = limit.saturating_add(1);
     let mut last_cursor = params.after;
     loop {
+        context.check_authority()?;
         let live = reader.probe_live().await.map_err(failed)?;
         let run_id_page = params.run_id.clone();
         let caller_page = caller.clone();

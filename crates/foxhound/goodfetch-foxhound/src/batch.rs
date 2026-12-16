@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use goodfetch_collie_client::settings::{RunTimeout, wire_timeout};
 use goodfetch_collie_client::{
-    Answer, Call, ClientConnection, Error, EventStream, Limits, Reply, Run, RunView,
+    Answer, Call, ClientConnection, Error, EventStream, Limits, Reply, Run, RunView, StartDispatch,
 };
 use goodfetch_protocol::catalog::{Product, SettingScope};
 use goodfetch_protocol::foxhound::batch::{
@@ -92,12 +92,6 @@ impl StartBatch {
         self
     }
 
-    /// Tags the Run, in place of any tags given before.
-    pub fn tags(mut self, tags: Tags) -> Self {
-        self.params.tags = tags;
-        self
-    }
-
     /// Sets code-free extraction options in place of the default Markdown-only
     /// read without link following.
     pub fn extraction(mut self, extraction: CrawlExtraction) -> Self {
@@ -105,36 +99,7 @@ impl StartBatch {
         self
     }
 
-    /// Sets the Run's own `limits`, in place of any given before (ADR 0080).
-    pub fn limits(mut self, limits: Limits) -> Self {
-        self.params.limits = limits.into();
-        self
-    }
-
-    /// Bounds how long the Run may last, in place of `timeout.run` (ADR 0080).
-    /// A zero duration fails with `setting_invalid` before anything is sent.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = RunTimeout::After(timeout);
-        self
-    }
-
-    /// Lets the Run last as long as it takes, whatever `timeout.run` says.
-    pub fn no_timeout(mut self) -> Self {
-        self.timeout = RunTimeout::Unbounded;
-        self
-    }
-
-    /// Sets the Run's own settings, in place of any given before (ADR 0083).
-    pub fn settings(mut self, settings: Settings) -> Self {
-        self.settings = settings;
-        self
-    }
-
-    /// Sets the Response recording the batch replays or records (ADR 0105).
-    pub fn recording(mut self, recording: Recording) -> Self {
-        self.params.recording = Some(recording);
-        self
-    }
+    impl_run_builder_methods!();
 }
 
 impl IntoFuture for StartBatch {
@@ -158,6 +123,7 @@ impl IntoFuture for StartBatch {
                 BATCH_START.name,
                 recording,
                 detached,
+                StartDispatch::default(),
                 move |recording, recording_bytes| {
                     params.recording = recording;
                     params.recording_bytes = recording_bytes;

@@ -3,10 +3,6 @@
 //! #4753, #4819, #4820) integration tests against a controlled loopback HTTP
 //! origin with deterministic slow/fast synchronization and request-log oracle.
 #![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests bind a loopback HTTP origin, inspect Run state SQLite, and write settings files"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests bind a loopback HTTP origin and coordinate threads with Condvar/Mutex"
 )]
@@ -69,6 +65,10 @@ impl BatchOrigin {
         let reqs_loop = Arc::clone(&requests);
         let routes_loop = Arc::clone(&routes);
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture runs a synchronous loopback HTTP accept loop on a dedicated thread"
+        )]
         let thread = thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
                 if stop_loop.load(Ordering::Acquire) {
@@ -76,6 +76,10 @@ impl BatchOrigin {
                 }
                 let reqs = Arc::clone(&reqs_loop);
                 let routes = Arc::clone(&routes_loop);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test fixture serves each loopback HTTP connection on a dedicated thread"
+                )]
                 thread::spawn(move || serve_connection(&mut stream, &reqs, &routes));
             }
         });
@@ -673,7 +677,15 @@ fn batch_cursor_survives_epoch_move_and_rejects_foreign_and_rolled_back_history(
     //    must keep cursor valid with ZERO extra origin requests.
     let run_db = HomeLayout::of(env.home()).run_file("batch-alpha");
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let conn = Connection::open(&run_db).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test updates fixture SQLite row outside any Shared path"
+        )]
         conn.execute("UPDATE run SET epoch = epoch + 1", [])
             .unwrap();
     }
@@ -700,8 +712,16 @@ fn batch_cursor_survives_epoch_move_and_rejects_foreign_and_rolled_back_history(
     // 3. Checkpoint rollback replacing delivery #2 under the same `run_id`
     //    invalidates `cursor_2` with `cursor_invalid`.
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let conn = Connection::open(&run_db).unwrap();
         let replaced_digest = vec![0xAAu8; 32];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test updates fixture SQLite row outside any Shared path"
+        )]
         conn.execute(
             "UPDATE batch_deliveries SET chain_digest = ?1 WHERE delivery_seq = 2",
             [replaced_digest],
@@ -924,6 +944,10 @@ fn batch_detach_refused_on_attached_engine_and_cli_batch_subcommands_work() {
 
     // 2. CLI `batch start` / `batch snapshot` / `batch deliver` / `batch retry`.
     let settings_path = env.folder().join("batch-settings.json");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous CLI integration test writes a temporary settings fixture file"
+    )]
     std::fs::write(&settings_path, loopback_settings(&json!({})).to_string()).unwrap();
     let settings_arg = settings_path.to_str().unwrap();
 
@@ -976,4 +1000,399 @@ fn batch_detach_refused_on_attached_engine_and_cli_batch_subcommands_work() {
     assert_eq!(retried.exit, Some(0), "batch retry failed: {retried:?}");
     let retried_json: Value = serde_json::from_str(retried.stdout.trim()).unwrap();
     assert_eq!(retried_json["retried_requests"], json!(0));
+}
+
+struct BatchDaemonAlwaysPick;
+
+impl goodfetch_engine::daemon::Succession for BatchDaemonAlwaysPick {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+/// Named token authorization on batch operations (#4820, ADR 0149):
+/// - a read-only Named token is rejected on `batch.start` with
+///   `token_not_authorized` (`reason: "read_only_scope"`) and creates zero Run state;
+/// - the same read-only token may read deliveries of a Named-token-owned batch
+///   via `batch.deliver`;
+/// - revoking that token mid-wait while `batch.deliver(wait: true)` is parked
+///   causes the wait loop to fail immediately on wakeup with
+///   `token_not_authorized` (`reason: "revoked"`) without leaking the post-revocation
+///   delivery, while an unrevoked full token continues reading cleanly.
+///
+/// Covers: `operation:batch.start`, `operation:batch.deliver`, `error:token_not_authorized`
+#[test]
+fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use goodfetch_engine::accounts::{AccountsStore, TokenScope};
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds};
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::ops::Ops;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, InMemoryConnection, InMemoryDialer, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_test_client::Hello;
+    use jiff::Timestamp;
+    use secrecy::SecretString;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf};
+
+    const DAEMON_TOKEN: &str = "batch-auth-daemon-token";
+    const WRITER_TOKEN: &str = "batch-auth-writer-token";
+    const OBSERVER_TOKEN: &str = "batch-auth-observer-token";
+    const PRODUCT_VERSION: &str = "1.4.0";
+
+    struct LineClient {
+        lines: tokio::io::Lines<BufReader<ReadHalf<InMemoryConnection>>>,
+        writer: WriteHalf<InMemoryConnection>,
+    }
+
+    impl LineClient {
+        async fn connect(dialer: &InMemoryDialer, token: &str) -> Self {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            let hello = Hello::needing(Product::Foxhound)
+                .surface(Surface::Rust)
+                .with(|params| {
+                    params.product_version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
+                    params.token = Some(token.to_owned());
+                })
+                .params();
+            let greeted = client.call("hello", HELLO, hello).await;
+            assert!(greeted.get("result").is_some(), "hello failed: {greeted}");
+            client
+        }
+
+        async fn send_req(&mut self, id: &str, method: &str, params: Value) {
+            let line = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                })
+            );
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn next_json(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("daemon connection remained open");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn call(&mut self, id: &str, method: &str, params: Value) -> Value {
+            self.send_req(id, method, params).await;
+            self.next_json().await
+        }
+    }
+
+    let env = TestEnv::new();
+    let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        RouteAction::Text {
+            status: 200,
+            reason: "OK",
+            body: "User-agent: *\nAllow: /\n".to_owned(),
+        },
+    );
+    routes.insert(
+        "/slow-a".to_owned(),
+        RouteAction::Gated {
+            gate: Arc::clone(&slow_gate),
+            body: "<html><body><main><h1>Slow A</h1></main></body></html>".to_owned(),
+        },
+    );
+    routes.insert(
+        "/fast-b".to_owned(),
+        RouteAction::Html {
+            status: 200,
+            reason: "OK",
+            body: "<html><body><main><h1>Fast B</h1></main></body></html>".to_owned(),
+        },
+    );
+    let origin = BatchOrigin::start(routes);
+
+    let accounts_path = env.home().join("1").join("accounts-store.sqlite");
+    let accounts = AccountsStore::open(&accounts_path, None).unwrap();
+    let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    accounts
+        .add_scoped_named_token(
+            "batch-writer",
+            &SecretString::from(WRITER_TOKEN),
+            TokenScope::Full,
+            now,
+        )
+        .unwrap();
+    accounts
+        .add_scoped_named_token(
+            "batch-observer",
+            &SecretString::from(OBSERVER_TOKEN),
+            TokenScope::ReadOnly,
+            now,
+        )
+        .unwrap();
+    let revocations = accounts.revocations();
+
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition();
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let runtime = goodfetch_test_support::real_time_runtime();
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let (listener, _) = Network::InMemory(network)
+            .listen(Path::new("batch-auth-daemon.sock"))
+            .unwrap();
+        let dependencies = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::system(),
+            entropy: Entropy::from_os().unwrap(),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let daemon_options = DaemonOptions {
+            token: DAEMON_TOKEN.to_owned(),
+            endpoint: DaemonEndpoint::Unix("batch-auth-daemon.sock".into()),
+            pid: 4243,
+            idle_timeout: Duration::from_secs(600),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(BatchDaemonAlwaysPick),
+            drain: Drain {
+                asked: None,
+                grace: Duration::from_secs(30),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            live_view: None,
+            accounts: Some(accounts),
+            http_listener: None,
+        };
+
+        let scenario = async {
+            let mut observer = LineClient::connect(&dialer, OBSERVER_TOKEN).await;
+            let mut writer = LineClient::connect(&dialer, WRITER_TOKEN).await;
+
+            // 1. Read-only Named token is rejected on `batch.start`.
+            let denied = observer
+                .call(
+                    "ro-start",
+                    "batch.start",
+                    json!({
+                        "run_id": "batch-auth-denied",
+                        "inputs": [{ "url": origin.url("/fast-b") }],
+                        "settings": loopback_settings(&json!({})),
+                    }),
+                )
+                .await;
+            assert_eq!(
+                denied["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "{denied}"
+            );
+            assert_eq!(
+                denied["error"]["data"]["reason"],
+                json!("read_only_scope"),
+                "{denied}"
+            );
+            assert_eq!(
+                denied["error"]["data"]["operation"],
+                json!("batch.start"),
+                "{denied}"
+            );
+            assert!(
+                !HomeLayout::of(env.home())
+                    .run_file("batch-auth-denied")
+                    .exists(),
+                "rejected batch.start must create zero Run state"
+            );
+
+            // 2. Full Named token starts the live batch with slow-a + fast-b.
+            let started = writer
+                .call(
+                    "full-start",
+                    "batch.start",
+                    json!({
+                        "run_id": "batch-auth-live",
+                        "inputs": [
+                            { "url": origin.url("/slow-a") },
+                            { "url": origin.url("/fast-b") },
+                        ],
+                        "settings": loopback_settings(&json!({})),
+                    }),
+                )
+                .await;
+            assert!(started.get("error").is_none(), "{started}");
+
+            // 3. Read-only Named token reads fast-b via `batch.deliver` (same TokenHolder class).
+            let mut cursor_after_b: Option<String> = None;
+            let mut seen_fast_b = false;
+            while !seen_fast_b {
+                let mut params = json!({
+                    "run_id": "batch-auth-live",
+                    "limit": 2,
+                    "wait": true,
+                });
+                if let Some(after) = &cursor_after_b {
+                    params["after"] = json!(after);
+                }
+                let page = observer
+                    .call("obs-deliver-1", "batch.deliver", params)
+                    .await;
+                assert!(page.get("error").is_none(), "{page}");
+                let items = page["result"]["items"].as_array().expect("items");
+                if items.iter().any(|item| item["position"] == json!(1)) {
+                    seen_fast_b = true;
+                }
+                if let Some(next) = page["result"]["next"].as_str() {
+                    cursor_after_b = Some(next.to_owned());
+                }
+            }
+            let cursor_after_b = cursor_after_b.expect("cursor recorded after fast-b");
+
+            // 4. Park `observer` inside `batch.deliver(wait: true)` while slow-a is gated.
+            // Pipeline a `batch.snapshot` probe immediately after so its reply proves
+            // `deliver-wait` already passed RPC dispatch authority checks.
+            observer
+                .send_req(
+                    "deliver-wait",
+                    "batch.deliver",
+                    json!({
+                        "run_id": "batch-auth-live",
+                        "after": cursor_after_b,
+                        "limit": 2,
+                        "wait": true,
+                    }),
+                )
+                .await;
+            observer
+                .send_req(
+                    "probe-dispatched",
+                    "batch.snapshot",
+                    json!({
+                        "run_id": "batch-auth-live",
+                        "limit": 1,
+                    }),
+                )
+                .await;
+            let probe = observer.next_json().await;
+            assert_eq!(probe["id"], json!("probe-dispatched"), "{probe}");
+            assert!(probe.get("error").is_none(), "{probe}");
+
+            // Confirm `deliver-wait` is still actively waiting (slow-a gate is closed).
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), observer.next_json())
+                    .await
+                    .is_err(),
+                "deliver-wait must stay parked while slow-a is gated"
+            );
+
+            // 5. Revoke observer mid-wait and release slow-a to wake `reader.changed()`.
+            revocations.mark_revoked("batch-observer");
+            release_gate(&slow_gate);
+
+            let revoked = observer.next_json().await;
+            assert_eq!(revoked["id"], json!("deliver-wait"), "{revoked}");
+            assert_eq!(
+                revoked["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "mid-wait token revocation must fail batch.deliver: {revoked}"
+            );
+            assert_eq!(
+                revoked["error"]["data"]["reason"],
+                json!("revoked"),
+                "{revoked}"
+            );
+            assert_eq!(
+                revoked["error"]["data"]["operation"],
+                json!("batch.deliver"),
+                "{revoked}"
+            );
+
+            // 6. Unrevoked full writer token still receives slow-a and finishes cleanly.
+            let mut delivered_slow_a = false;
+            let mut next_cursor = Some(cursor_after_b);
+            while !delivered_slow_a {
+                let mut params = json!({
+                    "run_id": "batch-auth-live",
+                    "limit": 2,
+                    "wait": true,
+                });
+                if let Some(after) = &next_cursor {
+                    params["after"] = json!(after);
+                }
+                let page = writer.call("writer-deliver", "batch.deliver", params).await;
+                assert!(page.get("error").is_none(), "{page}");
+                if page["result"]["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["position"] == json!(0)))
+                {
+                    delivered_slow_a = true;
+                }
+                if let Some(next) = page["result"]["next"].as_str() {
+                    next_cursor = Some(next.to_owned());
+                }
+                if page["result"]["ended"] == json!(true) {
+                    break;
+                }
+            }
+            assert!(
+                delivered_slow_a,
+                "active writer token must receive slow-a after observer revocation"
+            );
+
+            let finished = writer
+                .call(
+                    "writer-finish",
+                    "run.finish",
+                    json!({ "run_id": "batch-auth-live" }),
+                )
+                .await;
+            assert!(finished.get("error").is_none(), "{finished}");
+
+            drop(observer);
+            drop(writer);
+            let mut admin = LineClient::connect(&dialer, DAEMON_TOKEN).await;
+            let stopped = admin.call("stop-daemon", "daemon.stop", json!({})).await;
+            assert!(stopped.get("error").is_none(), "{stopped}");
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_daemon(listener, dependencies, daemon_options),
+            scenario
+        );
+        served.unwrap();
+    });
 }

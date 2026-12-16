@@ -10,7 +10,7 @@
 mod errors;
 mod state;
 mod store;
-mod types;
+pub(crate) mod types;
 
 pub(crate) use errors::continuation_disabled_error;
 pub(crate) use store::ContinuationStore;
@@ -19,6 +19,4 @@ pub(crate) use types::{
     ContinuationCancelParams, ContinuationPage, ContinuationPolicy, ContinuationReadParams,
     HttpCallerAuth, InitialWaitOutcome, OAuthPrincipal, policy_for_operation,
 };
-#[cfg(test)]
-pub(crate) use types::{CancellationStateKind, ContinuationStatus, OutcomeReference};
 pub use types::{ContinuationClock, ContinuationConfig, ContinuationLimits};

@@ -1,10 +1,6 @@
 //! Unit tests for indexed batch execution, Frontier duplicate-proof
 //! correlation, delivery-order streaming, pinned snapshots, retry without new
 //! positions, and SHA-256 continuity-chain cursors (spec #4753, #4819, #4820).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "unit tests build in-memory SQLite fixtures directly outside Shared paths"
-)]
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -42,6 +38,10 @@ use crate::work_items::{
 };
 
 fn open_batch_db() -> Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().expect("in-memory SQLite opens");
     for tables in [
         &SCOPE_TABLES,

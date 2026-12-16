@@ -56,6 +56,10 @@ fn open_readonly_frontier_db(
     invariants: &Invariants,
     seed_url: &Url,
 ) -> Result<Connection, CallError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "crawl.map evaluates Frontier rules in an ephemeral in-memory SQLite DB with no disk file or WAL"
+    )]
     let conn = Connection::open_in_memory().map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,

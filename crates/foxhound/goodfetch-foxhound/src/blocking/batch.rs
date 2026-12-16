@@ -158,6 +158,9 @@ impl BatchRun {
         }
     }
 
+    // Blocking `BatchRun` Run-lifecycle façade intentionally mirrors async `crate::BatchRun`
+    // with blocking `Call` / `EventIter` return types (ADRs 0095 and 0099).
+    // jscpd:ignore-start
     /// Lets a Run finish and answers its Run report: a Run its program drives
     /// ends at once, `finished` and `complete`; a crawl ends once its work
     /// items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits
@@ -216,6 +219,7 @@ impl BatchRun {
     pub fn progress(&self) -> EventIter<Answer<CrawlRunProgress>> {
         self.run.progress().typed()
     }
+    // jscpd:ignore-end
 }
 
 /// Blocking twin of [`crate::BatchView`].

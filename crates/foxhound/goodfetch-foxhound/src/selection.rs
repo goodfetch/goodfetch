@@ -270,58 +270,6 @@ pub struct CrawlSelection {
 goodfetch_collie_client::__impl_selection_core!(CrawlSelection, SelectedCrawlSpec);
 
 impl CrawlSelection {
-    /// Replaces the isolated Effect approvals for `position` and bumps
-    /// [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn set_effect_approvals(
-        &mut self,
-        position: usize,
-        approvals: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Result<(), Error> {
-        let updated: BTreeSet<String> = approvals.into_iter().map(Into::into).collect();
-        self.core
-            .update_spec("selection.set_effect_approvals", position, |spec| {
-                spec.effect_approvals = updated;
-            })
-    }
-
-    /// Replaces the isolated credentials map for `position` and bumps
-    /// [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn set_credentials(
-        &mut self,
-        position: usize,
-        credentials: BTreeMap<String, String>,
-    ) -> Result<(), Error> {
-        self.core
-            .update_spec("selection.set_credentials", position, |spec| {
-                spec.credentials = credentials;
-            })
-    }
-
-    /// Replaces the isolated Session name for `position` and bumps
-    /// [`Self::revision`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_params` if `position` is out of range.
-    pub fn set_session_name(
-        &mut self,
-        position: usize,
-        session_name: Option<String>,
-    ) -> Result<(), Error> {
-        self.core
-            .update_spec("selection.set_session_name", position, |spec| {
-                spec.session_name = session_name;
-            })
-    }
-
     /// Snapshots all currently selected crawl entries with
     /// `(selection_id, revision)` and their distinct planned [`RunId`]s.
     #[must_use]

@@ -6,6 +6,7 @@
 //! before disclosing any batch metadata, cursor errors, or committed deliveries,
 //! without touching `E1.store_reads` on local Attached engines.
 
+use goodfetch_engine::accounts::Principal;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId};
 
@@ -28,10 +29,16 @@ impl CallerAuthority {
     /// Derives caller authority from the active connection's [`CallContext`].
     #[must_use]
     pub(crate) fn from_context(context: &CallContext) -> Self {
-        let principal = if context.exposed() || context.behind_gateway() {
-            PRINCIPAL_TOKEN_HOLDER
-        } else {
-            PRINCIPAL_OS_USER
+        let principal = match context.principal() {
+            Some(Principal::OsUser) => PRINCIPAL_OS_USER,
+            Some(Principal::TokenHolder | Principal::NamedToken(_)) => PRINCIPAL_TOKEN_HOLDER,
+            None => {
+                if context.exposed() || context.behind_gateway() {
+                    PRINCIPAL_TOKEN_HOLDER
+                } else {
+                    PRINCIPAL_OS_USER
+                }
+            }
         };
         Self {
             principal,

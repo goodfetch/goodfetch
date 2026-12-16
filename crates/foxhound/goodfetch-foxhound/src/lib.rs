@@ -39,6 +39,51 @@
 //! ```
 #![warn(missing_docs)]
 
+/// Shared async Run-builder setters (`tags`, `limits`, `timeout`,
+/// `no_timeout`, `settings`, `recording`) for Foxhound openers whose `params`
+/// carry `tags`, `limits`, and `recording` alongside `settings: Settings` and
+/// `timeout: RunTimeout`.
+macro_rules! impl_run_builder_methods {
+    () => {
+        /// Tags the Run, in place of any tags given before.
+        pub fn tags(mut self, tags: Tags) -> Self {
+            self.params.tags = tags;
+            self
+        }
+
+        /// Sets the Run's own `limits`, in place of any given before (ADR 0080).
+        pub fn limits(mut self, limits: Limits) -> Self {
+            self.params.limits = limits.into();
+            self
+        }
+
+        /// Bounds how long the Run may last, in place of `timeout.run` (ADR 0080).
+        /// A zero duration fails with `setting_invalid` before anything is sent.
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = RunTimeout::After(timeout);
+            self
+        }
+
+        /// Lets the Run last as long as it takes, whatever `timeout.run` says.
+        pub fn no_timeout(mut self) -> Self {
+            self.timeout = RunTimeout::Unbounded;
+            self
+        }
+
+        /// Sets the Run's own settings, in place of any given before (ADR 0083).
+        pub fn settings(mut self, settings: Settings) -> Self {
+            self.settings = settings;
+            self
+        }
+
+        /// Sets the Response recording the Run replays or records (ADR 0105).
+        pub fn recording(mut self, recording: Recording) -> Self {
+            self.params.recording = Some(recording);
+            self
+        }
+    };
+}
+
 mod batch;
 pub mod blocking;
 mod composition;

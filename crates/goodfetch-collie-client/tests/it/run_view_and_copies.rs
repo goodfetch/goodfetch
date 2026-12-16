@@ -405,14 +405,14 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
 
     use crate::connection::{hello, reply, said};
 
-    struct TestDialer(mpsc::UnboundedSender<DuplexStream>);
+    struct TestDialer(mpsc::Sender<DuplexStream>);
 
     impl Dial for TestDialer {
         fn dial(
             &self,
         ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Link>> + Send + '_>> {
             let (client, peer) = tokio::io::duplex(32_768);
-            let sent = self.0.send(peer).map_err(std::io::Error::other);
+            let sent = self.0.try_send(peer).map_err(std::io::Error::other);
             Box::pin(async move {
                 sent?;
                 let (reader, writer) = tokio::io::split(client);
@@ -448,10 +448,10 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
     }
 
     goodfetch_test_support::runtime().block_on(async {
-        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<DuplexStream>();
+        let (dial_tx, mut dial_rx) = mpsc::channel::<DuplexStream>(64);
         let dialer = TestDialer(dial_tx);
 
-        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(String, Value)>();
+        let (seen_tx, mut seen_rx) = mpsc::channel::<(String, Value)>(64);
         let (stop_in_flight_tx, mut stop_in_flight_rx) = mpsc::channel::<()>(4);
         let tasks = TaskTracker::new();
 
@@ -473,7 +473,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 };
                 let method = req["method"].as_str().unwrap().to_owned();
                 let params = req["params"].clone();
-                let _ = seen_tx.send((method.clone(), params.clone()));
+                let _ = seen_tx.try_send((method.clone(), params.clone()));
 
                 let response: Vec<u8> = match method.as_str() {
                     "run.list" => json_reply(
@@ -617,7 +617,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 if let Some(id) = req.get("id").and_then(Value::as_i64) {
                     let method = req["method"].as_str().unwrap().to_owned();
                     let params = req["params"].clone();
-                    let _ = seen_tx.send((method, params));
+                    let _ = seen_tx.try_send((method, params));
                     let resp = json_reply(id, &json!({}));
                     let _ = p2_w.write_all(&resp).await;
                 }

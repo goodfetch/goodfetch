@@ -63,6 +63,110 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "start_batch"
+entry = "batch.start"
+words = ["start", "batch"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "append"
+entry = "batch.append"
+words = ["append"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "deliveries"
+entry = "batch.deliver"
+words = ["deliveries"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "snapshot"
+entry = "batch.snapshot"
+words = ["snapshot"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "retry"
+entry = "batch.retry"
+words = ["retry"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "finish"
+entry = "run.finish"
+words = ["finish"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "stop"
+entry = "run.stop"
+words = ["stop"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchRun"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchView"
+member = "deliveries"
+entry = "batch.deliver"
+words = ["deliveries"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchView"
+member = "snapshot"
+entry = "batch.snapshot"
+words = ["snapshot"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchView"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BatchView"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
 member = "workers"
 entry = "crawl.serve"
@@ -326,6 +430,110 @@ member = "map"
 entry = "crawl.map"
 words = ["map"]
 form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "start_batch"
+entry = "batch.start"
+words = ["start", "batch"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "append"
+entry = "batch.append"
+words = ["append"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "deliveries"
+entry = "batch.deliver"
+words = ["deliveries"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "snapshot"
+entry = "batch.snapshot"
+words = ["snapshot"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "retry"
+entry = "batch.retry"
+words = ["retry"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "finish"
+entry = "run.finish"
+words = ["finish"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "stop"
+entry = "run.stop"
+words = ["stop"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchRun"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchView"
+member = "deliveries"
+entry = "batch.deliver"
+words = ["deliveries"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchView"
+member = "snapshot"
+entry = "batch.snapshot"
+words = ["snapshot"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchView"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BatchView"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "read"
 
 [[member]]
 crate = "goodfetch-foxhound"

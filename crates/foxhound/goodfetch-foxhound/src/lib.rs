@@ -39,6 +39,7 @@
 //! ```
 #![warn(missing_docs)]
 
+mod batch;
 pub mod blocking;
 mod composition;
 mod crawl;
@@ -54,6 +55,10 @@ mod sync;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
+pub use batch::{
+    AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
+    StartBatch,
+};
 pub use composition::{composition, composition_with};
 pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
@@ -74,6 +79,15 @@ pub use goodfetch_collie_client::{
     SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
     TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
     verify_webhook, verify_webhook_with,
+};
+pub use goodfetch_protocol::foxhound::batch::{
+    AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,
+    BATCH_DEFAULT_MAX_BYTES, BATCH_DEFAULT_PAGE_LIMIT, BATCH_MAX_PAGE_LIMIT, BatchAppendParams,
+    BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchDeliveryItem, BatchDeliveryKind,
+    BatchInput, BatchInputReceipt, BatchRetried, BatchRetryParams, BatchSnapshotEntry,
+    BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlRequestId,
+    CursorInvalidDetails, DatasetRecordRef, DatasetSequence, DeliveryCursor, InputPosition,
+    PositionCorrelation,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;

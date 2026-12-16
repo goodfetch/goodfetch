@@ -1,7 +1,7 @@
 # Which of goodfetch-crawl's top-level modules may import which (ADR 0126).
 [modules]
 attempt_outcome = ["batch_ledger", "labels", "lease", "tier_choice", "warc", "work_items"]
-batch = ["batch_ledger", "redeclare", "run_state", "serving", "work_items"]
+batch = ["batch_ledger", "redeclare", "retry", "run_state", "serving", "work_items"]
 batch_ledger = ["invariants", "work_items"]
 code_free = ["enqueue", "push", "serving", "sync", "work_items"]
 completeness = ["report", "work_items"]

@@ -3,23 +3,15 @@
 //! positions (or all batch positions when empty) without creating new
 //! [`InputPosition`] rows.
 
-use goodfetch_engine::run::{
-    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
-    through_owner,
-};
+use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::{Resume, Resumed, RunError};
-use goodfetch_engine::settings::Opening;
+use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::foxhound::batch::{
     BATCH_RETRY, BatchRetried, BatchRetryParams, InputPosition,
 };
-use goodfetch_protocol::run::{
-    Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId,
-};
-use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_RUN};
 use rusqlite::Connection;
 
 use crate::batch_ledger::{
@@ -27,6 +19,7 @@ use crate::batch_ledger::{
     work_item_ids_for_positions,
 };
 use crate::redeclare::Redeclared;
+use crate::retry::{reopen_with_readmit, unwritten};
 use crate::run_state::StateError;
 use crate::serving::{Crawls, LiveCrawl};
 use crate::work_items::{self, Changed};
@@ -143,88 +136,23 @@ async fn reopened(
         project,
         ..
     } = params;
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: None,
-            project,
-            recipe: None,
-            settings: run_layer(&settings, &context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
-    let claim = redeclared.claim(&run_id);
-    let resumed = match context
-        .runs()
-        .resume(Resume {
-            run_id: run_id.clone(),
-            checkpoint: None,
-            checkpoint_interval: checkpoint_interval(settings.resolved()),
-            timeout: settings.resolved().get(&TIMEOUT_RUN),
-            settings: Some(settings.clone()),
-            retry_failed: true,
-            redeclared: claim.is_some(),
-            detached: false,
-            accept_plugin_change: Vec::new(),
-            accepted_by: None,
-        })
-        .await
-    {
-        Ok(resumed) => resumed,
-        Err(error) => {
-            if let Some(claim) = claim {
-                claim.restore();
-            }
-            return Err(run_error(error, &context));
-        }
-    };
-    match resumed {
-        Resumed::New { run, kind, .. } => {
-            let identity = &run.identity;
-            let driver =
-                prepare_resumed_driver(&context, identity.id(), kind, settings.resolved()).await?;
-            let (retried_requests, retried_positions) =
-                readmit_batch(identity, &run.state, target_ids, blocked).await?;
-            if let Some(driver) = driver {
-                if let Some(claim) = claim {
-                    claim.deliver();
-                }
-                identity.spawn(driver(*run.clone(), context.clone(), settings));
-            } else if let Some(claim) = claim {
-                claim.restore();
-            }
-            Ok(BatchRetried {
-                run_id,
-                retried_requests,
-                retried_positions,
-            })
-        }
-        Resumed::Live { .. }
-        | Resumed::Unchanged {
-            lifecycle: Lifecycle::Running,
-            ..
-        } => {
-            if let Some(claim) = claim {
-                claim.restore();
-            }
-            Err(interrupted(&run_id))
-        }
-        Resumed::Unchanged { .. } => {
-            if let Some(claim) = claim {
-                claim.restore();
-            }
-            Ok(BatchRetried {
-                run_id,
-                retried_requests: 0,
-                retried_positions: Vec::new(),
-            })
-        }
-    }
+    let (retried_requests, retried_positions) = reopen_with_readmit(
+        run_id.clone(),
+        settings,
+        project,
+        context,
+        redeclared,
+        |identity, state| async move {
+            readmit_batch(&identity, &state, target_ids, blocked).await
+        },
+    )
+    .await?
+    .unwrap_or_else(|| (0, Vec::new()));
+    Ok(BatchRetried {
+        run_id,
+        retried_requests,
+        retried_positions,
+    })
 }
 
 async fn readmit_batch(
@@ -242,31 +170,4 @@ async fn readmit_batch(
         })
         .await
         .map_err(|error| unwritten(run, &error))
-}
-
-fn unwritten(run: &RunIdentity, error: &dyn std::fmt::Display) -> CallError {
-    CallError::new(
-        &RUN_STATE_UNAVAILABLE,
-        format!(
-            "The state of batch Run `{}` could not take the re-admission: {error}",
-            run.id()
-        ),
-        &RunDetails {
-            run_id: run.id().clone(),
-            path: Some(run.folder().display().to_string()),
-        },
-    )
-}
-
-fn interrupted(run_id: &RunId) -> CallError {
-    CallError::new(
-        &RUN_INTERRUPTED,
-        format!(
-            "Batch Run `{run_id}` is marked running without an active writer; resume it before retrying."
-        ),
-        &RunDetails {
-            run_id: run_id.clone(),
-            path: None,
-        },
-    )
 }

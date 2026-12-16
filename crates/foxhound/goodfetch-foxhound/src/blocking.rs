@@ -12,9 +12,14 @@ use std::sync::Arc;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::ProductConnection;
 use goodfetch_collie_client::{Error, SecretRequest, blocking};
+use goodfetch_protocol::foxhound::batch::BatchInput;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
+pub use batch::{
+    AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
+    StartBatch,
+};
 pub use crawl::{
     AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, KeptResponse, ReadRecords,
     ReadRejectedRecords, StartCrawl,
@@ -37,6 +42,7 @@ pub use view::CrawlRunView;
 use crate::crawl_requests::CrawlRequests;
 use crate::foxhound::{ConnectOptions, ENGINE};
 
+mod batch;
 mod crawl;
 mod export;
 mod hooks;
@@ -190,6 +196,34 @@ impl Foxhound {
             crate::MapSite::new(self.linked.connection(), url.into()),
             self.connection.clone(),
         )
+    }
+
+    /// Starts an indexed batch Run with an immutable input position per input,
+    /// returning outcomes in delivery order or pinned position-ordered
+    /// snapshots.
+    ///
+    /// As [`crate::Foxhound::start_batch`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn start_batch(&self, inputs: impl IntoIterator<Item = BatchInput>) -> StartBatch {
+        StartBatch::new(
+            crate::StartBatch::new(self.linked.connection(), inputs.into_iter().collect()),
+            self.connection.clone(),
+        )
+    }
+
+    /// Opens a read-only view of the indexed batch Run `run_id` names, as
+    /// [`crate::Foxhound::open_batch`] does, with no round trip and no writer
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Foxhound::open_batch`].
+    pub fn open_batch(&self, run_id: &RunId) -> Result<BatchView, Error> {
+        let view = self.connection.open_run(run_id)?;
+        let async_view = self.linked.connection().open_run(run_id)?;
+        let inner = crate::BatchView::new(async_view, self.linked.connection().clone());
+        Ok(BatchView::new(inner, view, self.connection.clone()))
     }
 
     /// Opens a view of the Run `run_id` names, as

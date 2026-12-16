@@ -22,6 +22,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::deploy::DeployTarget;
 
 mod auth;
+mod batch;
 mod crawl_start;
 mod dataset_erase;
 mod erase;
@@ -62,6 +63,7 @@ pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs"
 
 /// The commands Foxhound's executable writes by hand.
 const OWN: &[OwnCommand] = &[
+    batch::COMMAND,
     crawl_start::COMMAND,
     map::COMMAND,
     read::COMMAND,

@@ -117,19 +117,20 @@ fn readmittable(
 /// Reopens the ended crawl `params` names under the Run's event
 /// `RetryFailed`, re-admits its failures and starts its driver again, with
 /// the calling Connection as its server; its Hooks in code are checked as
-/// declared again when `redeclared` holds a start's declarations, read
-/// last, just before the reopen.
-async fn reopened(
-    params: RunRetryFailedParams,
+/// Reopens an ended Run for retry, runs `readmit` against its `RunState` before
+/// launching the resumed driver, and returns `None` if the Run remained ended.
+pub(crate) async fn reopen_with_readmit<T, F, Fut>(
+    run_id: RunId,
+    settings: serde_json::Map<String, serde_json::Value>,
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
     context: CallContext,
     redeclared: &Redeclared,
-) -> Result<RetriedFailed, CallError> {
-    let RunRetryFailedParams {
-        run_id,
-        blocked,
-        settings,
-        project,
-    } = params;
+    readmit_fn: F,
+) -> Result<Option<T>, CallError>
+where
+    F: FnOnce(RunIdentity, RunState) -> Fut,
+    Fut: std::future::Future<Output = Result<T, CallError>>,
+{
     let (settings, _) = context
         .engine()
         .settings()
@@ -179,7 +180,7 @@ async fn reopened(
             // Until delivery the claim restores its declarations on drop.
             let driver =
                 prepare_resumed_driver(&context, identity.id(), kind, settings.resolved()).await?;
-            let readmitted = readmit(identity, &run.state, blocked).await;
+            let result = readmit_fn(identity.clone(), run.state.clone()).await;
             if let Some(driver) = driver {
                 if let Some(claim) = claim {
                     claim.deliver();
@@ -188,7 +189,7 @@ async fn reopened(
             } else if let Some(claim) = claim {
                 claim.restore();
             }
-            readmitted.map(|readmitted| RetriedFailed { readmitted })
+            result.map(Some)
         }
         Resumed::Live { .. }
         | Resumed::Unchanged {
@@ -206,9 +207,35 @@ async fn reopened(
             if let Some(claim) = claim {
                 claim.restore();
             }
-            Ok(RetriedFailed { readmitted: 0 })
+            Ok(None)
         }
     }
+}
+
+/// declared again when `redeclared` holds a start's declarations, read
+/// last, just before the reopen.
+async fn reopened(
+    params: RunRetryFailedParams,
+    context: CallContext,
+    redeclared: &Redeclared,
+) -> Result<RetriedFailed, CallError> {
+    let RunRetryFailedParams {
+        run_id,
+        blocked,
+        settings,
+        project,
+    } = params;
+    let readmitted = reopen_with_readmit(
+        run_id,
+        settings,
+        project,
+        context,
+        redeclared,
+        |identity, state| async move { readmit(&identity, &state, blocked).await },
+    )
+    .await?
+    .unwrap_or(0);
+    Ok(RetriedFailed { readmitted })
 }
 
 /// Re-admits the failures of `run`, reopened and not driven yet, and with
@@ -228,7 +255,7 @@ async fn readmit(run: &RunIdentity, state: &RunState, blocked: bool) -> Result<u
 }
 
 /// `run_state_unavailable` for a re-admission `run`'s state did not take.
-fn unwritten(run: &RunIdentity, error: &dyn std::fmt::Display) -> CallError {
+pub(crate) fn unwritten(run: &RunIdentity, error: &dyn std::fmt::Display) -> CallError {
     CallError::new(
         &RUN_STATE_UNAVAILABLE,
         format!(

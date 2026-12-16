@@ -41,6 +41,8 @@ pub struct CrawlReadParams {
     #[serde(default, skip_serializing_if = "ExtractionFields::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub fields: ExtractionFields,
+    // ADR 0038 forbids `#[serde(flatten)]` alongside `#[serde(deny_unknown_fields)]` on wire params.
+    // jscpd:ignore-start
     /// The Run's ID, as `run.start` takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
@@ -61,6 +63,7 @@ pub struct CrawlReadParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limits: Vec<RunLimit>,
+    // jscpd:ignore-end
     /// How long the Run may last, in milliseconds, at least 1, as
     /// `timeout.run` for this Run (ADR 0080): absent for the setting's value,
     /// `null` for none.

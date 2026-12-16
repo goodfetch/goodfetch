@@ -18,9 +18,11 @@ use goodfetch_collie_client::{
     Query, RawCall, RunView, Schedules, SecretRequest, Start, UsageKind,
 };
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::batch::BatchInput;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
+use crate::batch::{BatchView, StartBatch};
 use crate::crawl_requests::CrawlRequests;
 use crate::map::MapSite;
 use crate::read::ReadUrl;
@@ -504,6 +506,27 @@ impl Foxhound {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn map(&self, url: impl Into<String>) -> MapSite {
         MapSite::new(self.linked.connection(), url.into())
+    }
+
+    /// Starts an indexed batch Run with an immutable input position per input,
+    /// returning outcomes in delivery order or pinned position-ordered
+    /// snapshots.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn start_batch(&self, inputs: impl IntoIterator<Item = BatchInput>) -> StartBatch {
+        StartBatch::new(self.linked.connection(), inputs.into_iter().collect())
+    }
+
+    /// Opens a read-only view of the indexed batch Run `run_id` names with no
+    /// round trip and no writer lock (ADR 0103). Reading through a view never
+    /// starts or resumes execution.
+    ///
+    /// # Errors
+    ///
+    /// `closed` once the connection is closed.
+    pub fn open_batch(&self, run_id: &RunId) -> Result<BatchView, Error> {
+        let view = self.linked.connection().open_run(run_id)?;
+        Ok(BatchView::new(view, self.linked.connection().clone()))
     }
 
     /// Opens a view of the Run `run_id` names, one another program started

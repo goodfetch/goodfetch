@@ -307,6 +307,10 @@ fn seeds_file(source: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+pub(super) fn read_source(source: &str) -> Result<String, String> {
+    read(source)
+}
+
 /// The text of the file `source` names, or of standard input for `-`,
 /// read while clap reads the command line, before any engine starts.
 fn read(source: &str) -> Result<String, String> {

@@ -1027,20 +1027,6 @@ fn storage_low(storage: &RunStorage) -> RunWarning {
     }
 }
 
-fn no_trace_warning(folder: &Path) -> RunWarning {
-    let folder = folder.display().to_string();
-    RunWarning {
-        code: goodfetch_protocol::run::warning::NO_TRACE.to_owned(),
-        message: format!(
-            "The Run trace in `{folder}` stopped at the `critical` storage level (no trace)."
-        ),
-        sessions: Vec::new(),
-        folder: Some(folder),
-        path: None,
-        details: None,
-    }
-}
-
 /// What a live Run resolves its Secret references through, its data key
 /// once unwrapped, and whether a field stored unsealed opens in it.
 struct Keys {
@@ -1414,6 +1400,7 @@ struct ReportSnapshot {
     parts: Vec<Arc<dyn ReportPart>>,
     charging: Option<RunCharging>,
     checkpoint: Option<Checkpoint>,
+    no_trace: Option<run_trace::TraceStopped>,
     masks: Masks,
     clock: Clock,
 }
@@ -3924,6 +3911,7 @@ impl Runs {
             parts,
             charging,
             checkpoint,
+            no_trace,
             masks,
             clock,
         } = answered.await.map_err(|_| RunError::Stopped)??;
@@ -3936,10 +3924,13 @@ impl Runs {
             .read(move |connection| {
                 report::snapshot(
                     connection,
-                    id,
-                    clock.point_in_time(),
-                    checkpoint,
-                    limits,
+                    report::SnapshotParams {
+                        run_id: id,
+                        now: clock.point_in_time(),
+                        checkpoint,
+                        limits,
+                        no_trace,
+                    },
                     &parts,
                     &masks,
                 )
@@ -5707,7 +5698,16 @@ impl Registry {
                 let folder = trace_folder.clone();
                 run.identity.spawn(async move {
                     trace.stop_for_storage(folder.clone(), stopped_at).await;
-                    let warning = no_trace_warning(&folder);
+                    let warning = match trace.stopped_info() {
+                        Some(info) => report::no_trace_warning(info),
+                        None => report::no_trace_warning(&run_trace::TraceStopped {
+                            mark: "no_trace".to_owned(),
+                            reason: "storage_critical".to_owned(),
+                            folder: folder.display().to_string(),
+                            stopped_at: String::new(),
+                            files: std::collections::BTreeMap::new(),
+                        }),
+                    };
                     if let Err(error) = warnings.warn_once(warning).await {
                         tracing::warn!(%error, %run_id, "the Run's `no_trace` warning was not kept");
                     }
@@ -6191,6 +6191,11 @@ impl Registry {
             charging: live
                 .and_then(|live| live.run.as_ref().map(|run| run.shared.charging.clone())),
             checkpoint: live.and_then(|live| live.checkpoint.clone()),
+            no_trace: live.and_then(|live| {
+                live.run
+                    .as_ref()
+                    .and_then(|run| run.shared.trace.stopped_info().cloned())
+            }),
             masks: self.setup.masks.clone(),
             clock: self.setup.engine.clock(),
         }
@@ -6645,11 +6650,16 @@ impl Registry {
         let thresholds = usage_thresholds(args.settings.as_ref());
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
         args.keys.secrets.bind_owner(owner.state_owner());
+        let mask = args.keys.secrets.mask().clone();
+        let warnings = self.warnings(&args.state, mask.clone());
         let (trace_owner, trace) = self.new_trace(
             args.kind,
+            args.run_id,
             folder,
             resolved,
-            args.keys.secrets.mask().clone(),
+            mask,
+            &owner,
+            &warnings,
         );
         let (identity, stop) = self.build_run_identity(
             args.run_id,
@@ -6673,7 +6683,6 @@ impl Registry {
             .upgrade()
             .expect("invariant: the registry runs while a handle sends to it");
         let (let_finish, finish) = watch::channel(false);
-        let warnings = self.warnings(&args.state, args.keys.secrets.mask().clone());
         let keys = self.run_keys(args.keys, &identity, &args.state);
         let politeness =
             self.build_run_politeness(args.kind, &identity, &args.state, &stop, &warnings);
@@ -6817,12 +6826,19 @@ impl Registry {
 
     /// The Run trace of a Run of `kind` in `folder` and its dedicated task
     /// owner, stopped after concurrent raw ending lines drain (ADR 0099).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper wiring RunTrace parts on live Run construction"
+    )]
     fn new_trace(
         &self,
         kind: RunKind,
+        run_id: &RunId,
         folder: &Path,
         resolved: Option<&Resolved>,
         mask: crate::mask::Mask,
+        run_owner: &Arc<TaskOwner>,
+        warnings: &ReportWarnings,
     ) -> (Arc<TaskOwner>, run_trace::RunTrace) {
         // A kind whose contribution names no setting for it logs its
         // Provenance (ADR 0138).
@@ -6831,13 +6847,28 @@ impl Registry {
             .provenance_log
             .is_none_or(|setting| get_or_default(resolved, setting));
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let trace = run_trace::RunTrace::new_with_mirror(
+        let warn_owner = Arc::clone(run_owner);
+        let warn_sink = warnings.clone();
+        let warn_run_id = run_id.clone();
+        let on_stopped: run_trace::OnTraceStopped = Arc::new(move |info| {
+            let warnings = warn_sink.clone();
+            let run_id = warn_run_id.clone();
+            warn_owner.spawn(async move {
+                let warning = report::no_trace_warning(&info);
+                if let Err(error) = warnings.warn_once(warning).await {
+                    tracing::warn!(%error, %run_id, "the Run's `no_trace` warning was not kept");
+                }
+            });
+        });
+        let trace = run_trace::RunTrace::new_for_run(
             Arc::clone(&trace_owner),
             folder,
             mask,
             self.setup.metrics.counted_work().clone(),
             logs_provenance,
             self.setup.trace_mirror.clone(),
+            self.setup.engine.clock(),
+            Some(on_stopped),
         );
         (trace_owner, trace)
     }
@@ -9275,7 +9306,7 @@ impl Closing {
         Box::pin(self.record_and_finish()).await
     }
 
-    async fn build_end_facts(&mut self, no_trace_folder: Option<String>) -> EndFacts {
+    async fn build_end_facts(&mut self, no_trace: Option<run_trace::TraceStopped>) -> EndFacts {
         // Each declared Effect's body still running is cut short now, its
         // judgement in the report (ADR 0106).
         self.run
@@ -9306,7 +9337,7 @@ impl Closing {
             limits,
             error,
             finished,
-            no_trace_folder,
+            no_trace,
             cache_mode: replay_cache_mode(&self.run.identity),
         }
     }
@@ -9321,9 +9352,15 @@ impl Closing {
             self.run.identity.id().clone(),
             self.run.identity.folder().to_owned(),
         );
-        let no_trace = trace
-            .is_stopped()
-            .then(|| folder.join("trace").display().to_string());
+        let no_trace = trace.stopped_info().cloned().or_else(|| {
+            trace.is_stopped().then(|| run_trace::TraceStopped {
+                mark: "no_trace".to_owned(),
+                reason: "storage_critical".to_owned(),
+                folder: folder.join("trace").display().to_string(),
+                stopped_at: String::new(),
+                files: std::collections::BTreeMap::new(),
+            })
+        });
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
         let rolled_back = state.rolled_back();

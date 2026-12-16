@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use goodfetch_protocol::home::{
     RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
+    RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_test_support::TestEnv;
@@ -422,38 +423,103 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
     assert!(!written.contains("after_stop"), "{written}");
 }
 
-/// A file the writer cannot write is closed: the entry that failed reports
-/// it, and the next entry opens the file again and is on file. That open is
-/// the entry's work, on `E5.file_opens`, beside the Run's first one.
+/// A failed diagnostic write discards the failed buffered handle, stops
+/// diagnostic tracing with ADR 0031's `"no_trace"` mark (`reason: "write_failed"`),
+/// preserves only flushed line counts in `trace/stopped.json`, writes a
+/// best-effort stop marker to other open diagnostic logs, never reopens the
+/// file or formats subsequent entries (`E5.file_opens == 0`, `E5.spawns == 0`),
+/// and leaves essential WARC output unaffected (#4902; ADRs 0031 and 0122).
+///
+/// Covers: `row:RT-03`, `row:E5`
 #[cfg(target_os = "linux")]
 #[test]
-fn a_file_that_failed_a_write_is_opened_again_by_the_next_entry() {
+fn a_failed_diagnostic_write_stops_trace_with_no_trace_mark_and_never_reopens() {
     let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let work = CountedWork::default();
     let trace = trace(&owner, &env, Redaction::On, &work);
     let runtime = goodfetch_test_support::runtime();
-    let path = env.folder().join(RUN_TRACE_PROVENANCE);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink("/dev/full", &path).unwrap();
 
+    let provenance_path = env.folder().join(RUN_TRACE_PROVENANCE);
+    std::fs::create_dir_all(provenance_path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &provenance_path).unwrap();
+
+    // Write one healthy request-log entry first so it is open and flushed.
+    runtime
+        .block_on(RequestLog::new(&trace).record(&PAGE_REQUEST_FAILED, &json!({ "step": 1 })))
+        .unwrap();
+
+    // Now fail a diagnostic write to `provenance.jsonl` (`/dev/full`).
     let failed = runtime
         .block_on(trace.provenance(json!({ "action": "step", "step": 1 })))
         .is_err();
-    std::fs::remove_file(&path).unwrap();
-    runtime
-        .block_on(trace.provenance(json!({ "action": "step", "step": 2 })))
-        .unwrap();
-
-    assert_eq!(
-        (
-            failed,
-            std::fs::read_to_string(&path).unwrap(),
-            work.read(Row::RunTraceRunFileOpens),
-            work.read(Row::RunTraceFileOpens),
-        ),
-        (true, "{\"action\":\"step\",\"step\":2}\n".to_owned(), 2, 1)
+    assert!(failed, "write to /dev/full must fail");
+    assert!(
+        trace.is_stopped(),
+        "diagnostic write failure must stop trace"
     );
+    assert!(
+        !trace.logs_provenance(),
+        "logs_provenance must become false once diagnostic trace stops"
+    );
+    assert!(!trace.accepts_provenance());
+
+    let info = trace
+        .stopped_info()
+        .expect("stopped_info must be populated after diagnostic write failure");
+    assert_eq!(info.mark, "no_trace");
+    assert_eq!(info.reason, "write_failed");
+    assert_eq!(info.files.get(RUN_TRACE_REQUESTS), Some(&1));
+    assert!(
+        !info.files.contains_key(RUN_TRACE_PROVENANCE),
+        "failed flushed provenance line must not be counted: {:?}",
+        info.files
+    );
+
+    let stopped_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.folder().join(RUN_TRACE_STOPPED)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stopped_json["mark"], json!("no_trace"));
+    assert_eq!(stopped_json["reason"], json!("write_failed"));
+    assert_eq!(stopped_json["files"][RUN_TRACE_REQUESTS], json!(1));
+    assert!(stopped_json["files"].get(RUN_TRACE_PROVENANCE).is_none());
+
+    let request_lines: Vec<serde_json::Value> =
+        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(
+        request_lines.len(),
+        2,
+        "1 entry + 1 stop mark: {request_lines:?}"
+    );
+    assert_eq!(request_lines[1]["event"], json!("run_trace.stopped"));
+    assert_eq!(request_lines[1]["mark"], json!("no_trace"));
+    assert_eq!(request_lines[1]["reason"], json!("write_failed"));
+
+    // Even after removing `/dev/full`, later diagnostic entries never reopen or format.
+    std::fs::remove_file(&provenance_path).unwrap();
+    runtime
+        .block_on(trace.provenance_with(|| panic!("must not format provenance after stop")))
+        .unwrap();
+    assert!(!provenance_path.exists());
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+
+    // Essential WARC output on the same actor remains unaffected.
+    let warc_dir = env.folder().join("warc");
+    let run_id = goodfetch_protocol::run::RunId::parse("warc-after-trace-loss").unwrap();
+    runtime
+        .block_on(trace.warc_configure(test_warc_config(&warc_dir, &run_id, Vec::new())))
+        .unwrap();
+    let committed = runtime
+        .block_on(trace.warc_append(vec![test_warc_exchange("/after-trace-loss")]))
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert!(committed[0].committed_length > 0);
 }
 
 fn test_warc_exchange(path: &str) -> crate::response_recording::SanitizedExchange {

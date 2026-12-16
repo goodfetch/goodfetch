@@ -328,7 +328,7 @@ impl TakeOver {
             limits: Vec::new(),
             error: None,
             finished: Vec::new(),
-            no_trace_folder: None,
+            no_trace: None,
             cache_mode,
         };
         let parts = self.parts.clone();

@@ -46,6 +46,7 @@ use crate::tasks::BlockingPolicy;
 
 mod critical_destination;
 mod pressure_warnings;
+mod trace_loss;
 
 const MB: u64 = 1_000_000;
 

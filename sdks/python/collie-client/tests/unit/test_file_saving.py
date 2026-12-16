@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import tracemalloc
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
@@ -27,21 +30,45 @@ from anyio.abc import ByteStream
 from goodfetch_collie_client._file_saving import (
     CHUNKS_AHEAD,
     FileSaving,
+    is_unsupported_dir_sync_errno,
     iter_decoded_base64_chunks,
     save_file,
+    sync_folder,
     write_file_whole,
 )
-from goodfetch_collie_client.connection import ClientConnection
+from goodfetch_collie_client.connection import (
+    ATTACHED_ELSEWHERE,
+    ClientConnection,
+    Reached,
+)
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
     EngineOutputInvalidError,
     FileWriteFailedError,
     PathNotWritableError,
 )
-from goodfetch_collie_client.generated.models import Product
+from goodfetch_collie_client.generated.models import (
+    Checkpoint as WireCheckpoint,
+)
+from goodfetch_collie_client.generated.models import (
+    Product,
+    RunId,
+    WriteDurability,
+    WriteSide,
+)
+from goodfetch_collie_client.generated.models import (
+    RunTrace as WireRunTrace,
+)
+from goodfetch_collie_client.portal import PrivateLoop
+from goodfetch_collie_client.run_copies import (
+    AsyncCheckpoint,
+    AsyncRunTrace,
+    Checkpoint,
+    RunTrace,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Generator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 
 pytestmark = pytest.mark.anyio
 
@@ -327,14 +354,23 @@ class PlayedEngine(ByteStream):
         await self._to_client_send.send(payload)
 
 
-async def connected(engine: PlayedEngine) -> ClientConnection:
+LOCAL_DAEMON = Reached("daemon", "/tmp/goodfetch-home", "/tmp/goodfetch.sock")
+REMOTE_DAEMON = Reached("remote", None, "https://daemon.example/rpc")
+
+
+async def connected(
+    engine: PlayedEngine, *, reached: Reached = ATTACHED_ELSEWHERE
+) -> ClientConnection:
     """A Connection to `engine`, past its hello."""
     connection: ClientConnection | None = None
 
     async def open_it() -> None:
         nonlocal connection
         connection = await ClientConnection.open(
-            engine, needs=Product.collie, error_classes=ERROR_CLASSES
+            engine,
+            needs=Product.collie,
+            error_classes=ERROR_CLASSES,
+            reached=reached,
         )
 
     async with anyio.create_task_group() as group:
@@ -663,3 +699,463 @@ def test_iter_decoded_base64_chunks_matches_b64decode_across_edge_cases() -> Non
         assert b"".join(iter_decoded_base64_chunks(encoded, slice_chars=12)) == raw
         wrapped = "\n".join(encoded[i : i + 7] for i in range(0, len(encoded), 7))
         assert b"".join(iter_decoded_base64_chunks(wrapped, slice_chars=8)) == raw
+
+
+async def test_omits_path_for_local_and_remote_daemons_via_checkpoint_and_trace(
+    tmp_path: Path,
+) -> None:
+    """Local and remote Daemons receive no `path` and stream credited chunks."""
+    for reached in (LOCAL_DAEMON, REMOTE_DAEMON):
+        engine = PlayedEngine()
+        connection = await connected(engine, reached=reached)
+        cp_path = tmp_path / reached.kind / "cp.sqlite"
+        trace_path = tmp_path / reached.kind / "trace.zip"
+
+        checkpoint = AsyncCheckpoint(
+            connection,
+            WireCheckpoint(
+                run_id=RunId("run-1"),
+                location="/engine/cp.sqlite",
+                size=8,
+                digest="0" * 64,
+                run_epoch=1,
+                journal_position=2,
+                time=datetime(2026, 12, 15, tzinfo=UTC),
+            ),
+        )
+        cp_call: dict[str, object] = {}
+
+        async def save_cp(
+            cp: AsyncCheckpoint = checkpoint, target: Path = cp_path
+        ) -> None:
+            saved = await cp.save_as(target)
+            assert saved.written is False
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(save_cp)
+            cp_call = await engine.next()
+            credit = await engine.next()
+            assert credit["params"] == {"id": cp_call["id"], "credits": CHUNKS_AHEAD}
+            await engine.play(chunk(cp_call["id"], 0, b"cp-bytes"))
+            assert (await engine.next())["params"] == {
+                "id": cp_call["id"],
+                "credits": 1,
+            }
+            await engine.play(
+                {
+                    "id": cp_call["id"],
+                    "result": {
+                        "size": 8,
+                        "digest": "0" * 64,
+                        "run_epoch": 1,
+                        "written": False,
+                    },
+                }
+            )
+
+        assert cp_call["method"] == "checkpoint.save_as"
+        assert cp_call["params"] == {
+            "run_id": "run-1",
+            "location": "/engine/cp.sqlite",
+        }
+        assert cp_path.read_bytes() == b"cp-bytes"
+
+        trace = AsyncRunTrace(
+            connection,
+            WireRunTrace(
+                run_id=RunId("run-1"),
+                location="/engine/trace.zip",
+                size=11,
+                digest="1" * 64,
+            ),
+        )
+        trace_call: dict[str, object] = {}
+
+        async def save_trace(
+            tr: AsyncRunTrace = trace, target: Path = trace_path
+        ) -> None:
+            saved = await tr.save_as(target)
+            assert saved.written is False
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(save_trace)
+            trace_call = await engine.next()
+            credit = await engine.next()
+            assert credit["params"] == {
+                "id": trace_call["id"],
+                "credits": CHUNKS_AHEAD,
+            }
+            await engine.play(chunk(trace_call["id"], 0, b"trace-bytes"))
+            assert (await engine.next())["params"] == {
+                "id": trace_call["id"],
+                "credits": 1,
+            }
+            await engine.play(
+                {
+                    "id": trace_call["id"],
+                    "result": {
+                        "size": 11,
+                        "digest": "1" * 64,
+                        "written": False,
+                    },
+                }
+            )
+
+        assert trace_call["method"] == "trace.save_as"
+        assert trace_call["params"] == {
+            "run_id": "run-1",
+            "location": "/engine/trace.zip",
+        }
+        assert trace_path.read_bytes() == b"trace-bytes"
+        assert names_in(tmp_path / reached.kind) == ["cp.sqlite", "trace.zip"]
+        await connection.close()
+
+
+@pytest.mark.skipif(
+    RUNS_AS_ROOT or sys.platform == "win32", reason="permissions bind a user, not root"
+)
+async def test_post_install_dir_open_eacces_reports_replaced_durability_uncertain(
+    tmp_path: Path,
+) -> None:
+    """Post-install dir-open EACCES reports file_write_failed with replaced=True."""
+    write_only = tmp_path / "write-only"
+    write_only.mkdir()
+    target = write_only / "checkpoint.sqlite"
+    target.write_bytes(b"prior-bytes")
+    write_only.chmod(0o300)
+
+    try:
+        engine = PlayedEngine()
+        connection = await connected(engine, reached=LOCAL_DAEMON)
+        checkpoint = AsyncCheckpoint(
+            connection,
+            WireCheckpoint(
+                run_id=RunId("run-1"),
+                location="/engine/cp.sqlite",
+                size=9,
+                digest="0" * 64,
+                run_epoch=1,
+                journal_position=2,
+                time=datetime(2026, 12, 15, tzinfo=UTC),
+            ),
+        )
+        error: BaseException | None = None
+
+        async def save() -> None:
+            nonlocal error
+            error = await failure(checkpoint.save_as(target))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(save)
+            call = await engine.next()
+            await engine.next()
+            await engine.play(chunk(call["id"], 0, b"new-bytes"))
+            await engine.next()
+            await engine.play(
+                {
+                    "id": call["id"],
+                    "result": {
+                        "size": 9,
+                        "digest": "0" * 64,
+                        "run_epoch": 1,
+                        "written": False,
+                    },
+                }
+            )
+
+        assert isinstance(error, FileWriteFailedError)
+        assert not isinstance(error, PathNotWritableError)
+        assert (error.code, error.retryable) == ("file_write_failed", False)
+        assert error.details == {
+            "reason": "permission_denied",
+            "os_code": "EACCES",
+            "path": str(target),
+            "side": "program",
+            "replaced": True,
+            "durability": "uncertain",
+        }
+        typed = error.typed_details
+        assert typed is not None
+        assert typed.reason == "permission_denied"
+        assert typed.os_code == "EACCES"
+        assert typed.path == str(target)
+        assert typed.side == WriteSide.program
+        assert typed.replaced is True
+        assert typed.durability == WriteDurability.uncertain
+        assert isinstance(error.__cause__, PermissionError)
+        assert "holds what it held before" not in str(error)
+        assert "nothing was written there" not in str(error)
+        assert error.fix is not None
+        assert "save_as" in error.fix
+        # Independent reader sees newly installed bytes; zero partial files remain.
+        assert target.read_bytes() == b"new-bytes"
+        write_only.chmod(0o700)
+        assert names_in(write_only) == ["checkpoint.sqlite"]
+        await connection.close()
+    finally:
+        write_only.chmod(0o700)
+
+
+@pytest.mark.skipif(
+    RUNS_AS_ROOT or sys.platform == "win32", reason="permissions bind a user, not root"
+)
+async def test_intervening_writer_untouched_after_post_install_sync_failure_and_abort(
+    tmp_path: Path,
+) -> None:
+    """Writer B's replacement is never rolled back or unlinked by Writer A."""
+    write_only = tmp_path / "intervening"
+    write_only.mkdir()
+    target = write_only / "data.bin"
+    target.write_bytes(b"prior")
+    write_only.chmod(0o300)
+
+    try:
+        saving = await FileSaving.create(target, call="save_as")
+        await saving.write(b"writer-A")
+        error = await failure(saving.finish())
+        assert isinstance(error, FileWriteFailedError)
+        assert error.details.get("replaced") is True
+        assert error.details.get("durability") == "uncertain"
+
+        target.write_bytes(b"writer-B")
+        await saving.abort()
+        assert target.read_bytes() == b"writer-B"
+    finally:
+        write_only.chmod(0o700)
+
+
+async def test_pre_install_rename_failure_and_cancel_before_finish_preserve_prior(
+    tmp_path: Path,
+) -> None:
+    """Rename failure and pre-finish cancel keep prior state and clean partials."""
+    dir_target = tmp_path / "becomes-dir"
+    saving_dir = await FileSaving.create(dir_target, call="save_as")
+    await saving_dir.write(b"payload")
+    dir_target.mkdir()
+    rename_err = await failure(saving_dir.finish())
+    assert isinstance(rename_err, PathNotWritableError)
+    assert names_in(tmp_path) == ["becomes-dir"]
+
+    # Cancelled before finish starts: prior bytes preserved, partial removed.
+    target = tmp_path / "cancel-before-finish.bin"
+    target.write_bytes(b"keep-me")
+    saving_cancel = await FileSaving.create(target, call="save_as")
+    await saving_cancel.write(b"discard-me")
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await saving_cancel.finish()
+    assert target.read_bytes() == b"keep-me"
+    assert names_in(tmp_path) == ["becomes-dir", "cancel-before-finish.bin"]
+
+
+def test_sync_checkpoint_and_run_trace_over_daemon(tmp_path: Path) -> None:
+    """Sync Checkpoint/RunTrace stream credited chunks and report sync EACCES."""
+    loop = PrivateLoop()
+    try:
+        engine = PlayedEngine()
+
+        async def open_and_serve() -> tuple[
+            ClientConnection, AsyncCheckpoint, AsyncRunTrace
+        ]:
+            conn = await connected(engine, reached=LOCAL_DAEMON)
+            cp = AsyncCheckpoint(
+                conn,
+                WireCheckpoint(
+                    run_id=RunId("run-sync"),
+                    location="/engine/cp.sqlite",
+                    size=9,
+                    digest="0" * 64,
+                    run_epoch=1,
+                    journal_position=2,
+                    time=datetime(2026, 12, 15, tzinfo=UTC),
+                ),
+            )
+            tr = AsyncRunTrace(
+                conn,
+                WireRunTrace(
+                    run_id=RunId("run-sync"),
+                    location="/engine/trace.zip",
+                    size=10,
+                    digest="1" * 64,
+                ),
+            )
+            return conn, cp, tr
+
+        conn, async_cp, async_tr = loop.call(open_and_serve)
+        sync_cp = Checkpoint(loop, async_cp)
+        sync_tr = RunTrace(loop, async_tr)
+
+        cp_path = tmp_path / "sync-cp.sqlite"
+        tr_path = tmp_path / "sync-trace.zip"
+
+        async def drive_cp() -> None:
+            call = await engine.next()
+            assert "path" not in cast("dict[str, object]", call["params"])
+            await engine.next()
+            await engine.play(chunk(call["id"], 0, b"sync-data"))
+            await engine.next()
+            await engine.play(
+                {
+                    "id": call["id"],
+                    "result": {
+                        "size": 9,
+                        "digest": "0" * 64,
+                        "run_epoch": 1,
+                        "written": False,
+                    },
+                }
+            )
+
+        driver_errors: list[BaseException] = []
+
+        def run_driver(coro_fn: Callable[[], Awaitable[None]]) -> threading.Thread:
+            def target() -> None:
+                try:
+                    loop.call(coro_fn)
+                except BaseException as exc:
+                    driver_errors.append(exc)
+
+            thread = threading.Thread(target=target)
+            thread.start()
+            return thread
+
+        thread_cp = run_driver(drive_cp)
+        saved_cp = sync_cp.save_as(cp_path)
+        thread_cp.join()
+        assert not driver_errors
+        assert saved_cp.written is False
+        assert cp_path.read_bytes() == b"sync-data"
+
+        if not RUNS_AS_ROOT and sys.platform != "win32":
+            write_only = tmp_path / "sync-write-only"
+            write_only.mkdir()
+            tr_target = write_only / "trace.zip"
+            tr_target.write_bytes(b"old-trace")
+            write_only.chmod(0o300)
+            try:
+
+                async def drive_tr() -> None:
+                    call = await engine.next()
+                    assert "path" not in cast("dict[str, object]", call["params"])
+                    await engine.next()
+                    await engine.play(chunk(call["id"], 0, b"new-trace!"))
+                    await engine.next()
+                    await engine.play(
+                        {
+                            "id": call["id"],
+                            "result": {
+                                "size": 10,
+                                "digest": "1" * 64,
+                                "written": False,
+                            },
+                        }
+                    )
+
+                thread_tr = run_driver(drive_tr)
+                with pytest.raises(FileWriteFailedError) as exc_info:
+                    sync_tr.save_as(tr_target)
+                thread_tr.join()
+                assert not driver_errors
+                assert exc_info.value.details["replaced"] is True
+                assert exc_info.value.details["durability"] == "uncertain"
+                assert tr_target.read_bytes() == b"new-trace!"
+            finally:
+                write_only.chmod(0o700)
+        else:
+            del tr_path
+
+        loop.call(conn.close)
+    finally:
+        loop.stop()
+
+
+def test_unsupported_dir_sync_errno_filter_and_real_os_controls(tmp_path: Path) -> None:
+    """Only documented unsupported fsync errnos are ignored; open errors propagate."""
+    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"):
+        code = getattr(errno, name, None)
+        if isinstance(code, int):
+            assert is_unsupported_dir_sync_errno(code) is True
+    for name in (
+        "EIO",
+        "ENOSPC",
+        "EDQUOT",
+        "EROFS",
+        "EACCES",
+        "EPERM",
+        "EBADF",
+        "ENOENT",
+    ):
+        code = getattr(errno, name, None)
+        if isinstance(code, int):
+            assert is_unsupported_dir_sync_errno(code) is False
+    assert is_unsupported_dir_sync_errno(None) is False
+
+    if sys.platform != "win32":
+        # Real OS control: fsync on /dev/null raises EINVAL, ignored as unsupported.
+        sync_folder(Path("/dev/null"))
+        # Real OS control: os.open on missing directory propagates FileNotFoundError.
+        with pytest.raises(FileNotFoundError):
+            sync_folder(tmp_path / "missing-dir")
+
+
+async def test_bounded_wire_messages_across_three_credited_daemon_saves_and_control(
+    tmp_path: Path,
+) -> None:
+    """Three Daemon saves emit bounded messages; disabled control emits no credits."""
+    engine = PlayedEngine()
+    connection = await connected(engine, reached=LOCAL_DAEMON)
+
+    for idx in range(3):
+        target = tmp_path / f"credited-{idx}.bin"
+
+        async def save(i: int = idx, path: Path = target) -> None:
+            await save_file(
+                connection,
+                "checkpoint.save_as",
+                {"run_id": "run-e1", "location": f"/engine/cp-{i}.sqlite"},
+                path,
+                call="save_as",
+            )
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(save)
+            call = await engine.next()
+            assert "path" not in cast("dict[str, object]", call["params"])
+            assert (await engine.next())["params"] == {
+                "id": call["id"],
+                "credits": CHUNKS_AHEAD,
+            }
+            for chunk_idx in range(2):
+                await engine.play(
+                    chunk(call["id"], chunk_idx * 4, f"p{idx}-{chunk_idx}".encode())
+                )
+                assert (await engine.next())["params"] == {
+                    "id": call["id"],
+                    "credits": 1,
+                }
+            await engine.play(
+                {
+                    "id": call["id"],
+                    "result": {
+                        "size": 8,
+                        "digest": "0" * 64,
+                        "run_epoch": 1,
+                        "written": False,
+                    },
+                }
+            )
+        assert target.read_text() == f"p{idx}-0p{idx}-1"
+
+    # Disabled control: 3 non-save RPCs emit zero $/credit notifications.
+    for _ in range(3):
+
+        async def info() -> None:
+            await connection.raw("engine.info", {})
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(info)
+            call = await engine.next()
+            assert call["method"] == "engine.info"
+            await engine.play({"id": call["id"], "result": {"product": "collie"}})
+
+    await connection.close()

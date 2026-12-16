@@ -7,9 +7,12 @@ cancellation or a deadline removes the temporary file, so the path holds
 the whole file or what it held before. A failure the path causes is told
 from one of the storage by the OS's error, raised as `path_not_writable`
 or `file_write_failed` with side `program`, the `OSError` chained as the
-cause. Where the engine runs on the program's machine, the engine writes
-the path itself under the same rule; otherwise it streams the bytes, under
-credits, and this writes them. TypeScript's `file-saving.ts` is its twin.
+cause. Once the rename replaces the path, a folder-sync failure raises
+nonretryable `file_write_failed` with side `program`, `replaced: True`,
+and `durability: "uncertain"` without rolling back the installed file. An
+Attached engine writes the path itself under the same rule; a Daemon
+(local or remote) streams the bytes, under credits, and this writes them.
+TypeScript's `file-saving.ts` is its twin.
 """
 
 from __future__ import annotations
@@ -282,6 +285,42 @@ def _error_of(failure: _Failure, path: str, call: str) -> GoodfetchError:
     )
 
 
+def _replaced_error_of(failure: _Failure, path: str, call: str) -> FileWriteFailedError:
+    """Error for a folder-sync failure after rename already replaced `path` (ADR 0116).
+
+    Always raises nonretryable `file_write_failed` with `side: "program"`,
+    `replaced: True`, and `durability: "uncertain"`, bypassing `_PATH_REASONS`
+    even on `EACCES`.
+    """
+    return FileWriteFailedError(
+        f"The file replaced `{path}`, but synchronizing its folder failed "
+        f"({failure.message}); survival of a power cut is not confirmed, and "
+        "a later writer may have changed that path since.",
+        fix=f"Inspect `{path}` or issue an explicit new `{call}` call.",
+        details={
+            "reason": failure.reason,
+            "os_code": failure.os_code,
+            "path": path,
+            "side": "program",
+            "replaced": True,
+            "durability": "uncertain",
+        },
+    )
+
+
+_UNSUPPORTED_DIR_SYNC_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS")
+    if isinstance(code := getattr(errno, name, None), int)
+)
+"""POSIX errnos indicating directory `fsync(2)` is unsupported on this filesystem."""
+
+
+def is_unsupported_dir_sync_errno(errnum: int | None) -> bool:
+    """Whether `errnum` reports that directory `fsync(2)` is unsupported."""
+    return errnum is not None and errnum in _UNSUPPORTED_DIR_SYNC_ERRNOS
+
+
 def _raise(failure: _Failure, path: str, call: str) -> NoReturn:
     raise _error_of(failure, path, call) from failure.cause
 
@@ -302,19 +341,21 @@ def _set_hidden(path: Path, *, hidden: bool) -> None:
         raise ctypes.WinError()
 
 
-def _sync_folder(folder: Path) -> None:
-    """Syncs `folder`, so the rename survives a crash, where a folder can be synced."""
+def sync_folder(folder: Path) -> None:
+    """Syncs `folder`, so the rename survives a crash, where a folder can be synced.
+
+    Propagates directory-open failures and real `fsync` errors; ignores only
+    documented unsupported-`fsync` errnos (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`,
+    `ENOSYS`) on POSIX and is a documented no-op on Windows (ADR 0116).
+    """
     if sys.platform == "win32":
         return
-    try:
-        descriptor = os.open(folder, os.O_RDONLY)
-    except OSError:
-        # The file is in place; a folder that cannot be opened only weakens durability.
-        return
+    descriptor = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(descriptor)
-    except OSError:
-        return
+    except OSError as error:
+        if not is_unsupported_dir_sync_errno(error.errno):
+            raise
     finally:
         os.close(descriptor)
 
@@ -343,6 +384,7 @@ class FileSaving:
         self._file = file
         self._call = call
         self._closed = False
+        self._installed = False
 
     @classmethod
     async def create(cls, path: str | os.PathLike[str], *, call: str) -> FileSaving:
@@ -462,13 +504,16 @@ class FileSaving:
         """Syncs the file, then renames it over the path and syncs its folder.
 
         Raises:
-            FileWriteFailedError: As `write`; the path holds what it held before.
-            PathNotWritableError: As `write`.
+            FileWriteFailedError: Before replacement, leaving the path as it
+                was; or after replacement with `replaced=True` and
+                `durability="uncertain"` when folder synchronization fails.
+            PathNotWritableError: Before replacement, as `write`.
         """
         try:
             await anyio.to_thread.run_sync(self._finish)
         except BaseException:
-            await self.abort()
+            if not self._installed:
+                await self.abort()
             raise
 
     def _finish(self) -> None:
@@ -485,14 +530,24 @@ class FileSaving:
             self._partial.replace(self._target)
         except OSError as error:
             _raise(_failure_of(error, doing), self._given, self._call)
-        _sync_folder(self._target.parent)
+        self._installed = True
+        try:
+            sync_folder(self._target.parent)
+        except OSError as error:
+            raise _replaced_error_of(
+                _failure_of(error, "sync the folder"), self._given, self._call
+            ) from error
 
     async def abort(self) -> None:
-        """Removes the temporary file, leaving the path as it was; idempotent."""
+        """Removes the temporary file before replacement; no-op once installed."""
+        if self._installed:
+            return
         with anyio.CancelScope(shield=True):
             await anyio.to_thread.run_sync(self._abort)
 
     def _abort(self) -> None:
+        if self._installed:
+            return
         if not self._closed:
             self._closed = True
             try:
@@ -600,13 +655,15 @@ async def save_file(
 ) -> object:
     """Makes `method`, a save call such as `download.save_as`, leaving a file at `path`.
 
-    The file lands whole or not at all (ADR 0116), whoever writes it. Where
-    the engine runs on the program's machine, the call carries the path,
-    made absolute against the working directory, and the engine may write
-    it; otherwise, or when the engine answers it did not, the engine streams
-    the bytes in `$/chunk` notifications, `CHUNKS_AHEAD` credits ahead, and
-    this decodes and writes them through a bounded buffer. A failure or a
-    cancellation leaves the path as it was.
+    The file lands whole or not at all (ADR 0116), whoever writes it. For an
+    Attached engine, the call carries the path, made absolute against the
+    working directory, and the engine may write it; a Daemon (local or
+    remote), or an engine that answers `written: False`, streams the bytes in
+    `$/chunk` notifications, `CHUNKS_AHEAD` credits ahead, and this decodes
+    and writes them through a bounded buffer. A failure or a cancellation
+    before replacement leaves the path as it was; if folder synchronization
+    fails after replacement, raises nonretryable `file_write_failed` with
+    `replaced=True` and `durability="uncertain"`.
 
     Returns:
         The call's result, as the engine sent it, which carries `written`.
@@ -618,7 +675,7 @@ async def save_file(
     """
     given = os.fspath(path)
     _assert_save_path(given, call)
-    local = connection.engine.kind != "remote"
+    local = connection.engine.kind == "attached"
     sent_params: dict[str, object] = dict(params)
     if local:
         sent_params["path"] = str(await anyio.Path(given).absolute())

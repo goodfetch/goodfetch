@@ -4,13 +4,21 @@
 /// The commands only Foxhound carries.
 pub const COMMANDS: &[&str] = &[
     "auth",
+    "batch.deliver",
+    "batch.retry",
+    "batch.snapshot",
+    "batch.start",
     "crawl-request.kept-responses",
+    "crawl.map",
+    "crawl.read",
     "crawl.start",
     "dataset.erase",
     "dataset.list",
     "dataset.page",
     "dataset.query",
     "dataset.search",
+    "map",
+    "read",
     "record.search",
     "run.add-seed",
     "run.add-seeds",
@@ -38,6 +46,7 @@ pub const ERROR_CODES: &[&str] = &[
     "browser_required",
     "client_gone",
     "crawl_not_importable",
+    "cursor_invalid",
     "dataset_duplicate",
     "dataset_key_invalid",
     "dataset_unknown",
@@ -108,6 +117,13 @@ pub const METRICS: &[&str] = &[
 
 /// The operations only Foxhound carries.
 pub const OPERATIONS: &[&str] = &[
+    "batch.append",
+    "batch.deliver",
+    "batch.retry",
+    "batch.snapshot",
+    "batch.start",
+    "crawl.map",
+    "crawl.read",
     "crawl.run_handler",
     "crawl.run_hook",
     "crawl.serve",

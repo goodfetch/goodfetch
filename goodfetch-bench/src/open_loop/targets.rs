@@ -445,6 +445,7 @@ async fn setup_mcp_sut(
         version: "0.0.0".to_owned(),
         profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
         resources: ResourceStore::default(),
+        continuation: None,
     };
     let server = McpServer::new(options, link);
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);

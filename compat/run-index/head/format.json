@@ -383,6 +383,18 @@
             "$ref": "#/$defs/RunId",
             "description": "The Run's ID."
           },
+          "run_instance": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunInstance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
+          },
           "started_at": {
             "$ref": "#/$defs/PointInTime",
             "description": "When it started."
@@ -426,6 +438,11 @@
           "replayed"
         ],
         "type": "object"
+      },
+      "RunInstance": {
+        "description": "Continuity identity of one Run instance across resumes.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
       },
       "RunKind": {
         "description": "What kind of Run it is: a Collie Run its program drives, or a crawl\n(ADR 0102), which its start's inputs name.",

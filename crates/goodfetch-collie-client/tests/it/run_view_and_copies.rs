@@ -386,3 +386,416 @@ fn run_view_and_copies_on_a_daemon() {
         },
     );
 }
+
+/// Covers: `error:token_not_authorized`
+#[test]
+fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() {
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::transport::{Dial, ExposedDaemon, Link};
+    use goodfetch_collie_client::{
+        InspectRunOutcome, InspectRunsOptions, SelectionCancel, StopRunOutcome, StopRunTarget,
+        StopRunsOptions,
+    };
+    use goodfetch_protocol::run::{Completeness, Presence, RunInstance, RunUsage, Verdict};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+    use tokio::sync::mpsc;
+    use tokio_util::task::TaskTracker;
+
+    use crate::connection::{hello, reply, said};
+
+    struct TestDialer(mpsc::Sender<DuplexStream>);
+
+    impl Dial for TestDialer {
+        fn dial(
+            &self,
+        ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Link>> + Send + '_>> {
+            let (client, peer) = tokio::io::duplex(32_768);
+            let sent = self.0.try_send(peer).map_err(std::io::Error::other);
+            Box::pin(async move {
+                sent?;
+                let (reader, writer) = tokio::io::split(client);
+                Ok(Link::new(reader, writer))
+            })
+        }
+    }
+
+    fn json_reply(id: i64, result: &Value) -> Vec<u8> {
+        let mut bytes =
+            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn json_error(id: i64, code: &str, group: &str, message: &str) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": message,
+                "data": {
+                    "code": code,
+                    "group": group,
+                    "retryable": false
+                }
+            }
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (dial_tx, mut dial_rx) = mpsc::channel::<DuplexStream>(64);
+        let dialer = TestDialer(dial_tx);
+
+        let (seen_tx, mut seen_rx) = mpsc::channel::<(String, Value)>(64);
+        let (stop_in_flight_tx, mut stop_in_flight_rx) = mpsc::channel::<()>(4);
+        let tasks = TaskTracker::new();
+
+        let peer = tasks.spawn(async move {
+            let p1 = dial_rx.recv().await.expect("first link dialed");
+            let (p1_r, mut p1_w) = tokio::io::split(p1);
+            let mut lines1 = BufReader::new(p1_r).lines();
+
+            // 1. Greet link 1.
+            let hello_line = lines1.next_line().await.unwrap().unwrap();
+            let hello_resp = reply(&hello_line, &said());
+            p1_w.write_all(&hello_resp).await.unwrap();
+
+            // Drive link 1 until we drop the link on `run-drop-reply`.
+            while let Some(line) = lines1.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+                let _ = seen_tx.try_send((method.clone(), params.clone()));
+
+                let response: Vec<u8> = match method.as_str() {
+                    "run.list" => json_reply(
+                        id,
+                        &json!({
+                            "runs": [
+                                {
+                                    "run_id": "run-active",
+                                    "location": "runs/run-active",
+                                    "kind": "collie",
+                                    "needs": "collie",
+                                    "tags": [],
+                                    "lifecycle": "running",
+                                    "verdict": null,
+                                    "completeness": null,
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": null,
+                                    "owner": null,
+                                    "presence": "present",
+                                    "progress_message": null,
+                                    "stop_reason": null,
+                                    "replayed": false,
+                                    "run_instance": "0123456789abcdef0123456789abcdef"
+                                },
+                                {
+                                    "run_id": "run-finished",
+                                    "location": "runs/run-finished",
+                                    "kind": "collie",
+                                    "needs": "collie",
+                                    "tags": [],
+                                    "lifecycle": "finished",
+                                    "verdict": "verified",
+                                    "completeness": "complete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:01:00Z",
+                                    "owner": null,
+                                    "presence": "present",
+                                    "progress_message": null,
+                                    "stop_reason": null,
+                                    "replayed": false,
+                                    "run_instance": "fedcba9876543210fedcba9876543210"
+                                },
+                                {
+                                    "run_id": "run-erased",
+                                    "location": "runs/run-erased",
+                                    "kind": "collie",
+                                    "needs": "collie",
+                                    "tags": [],
+                                    "lifecycle": "stopped",
+                                    "verdict": "needs_review",
+                                    "completeness": "incomplete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:02:00Z",
+                                    "owner": null,
+                                    "presence": "erased",
+                                    "progress_message": null,
+                                    "stop_reason": null,
+                                    "replayed": false
+                                }
+                            ]
+                        }),
+                    ),
+                    "run.report" => {
+                        let run_id = params["run_id"].as_str().unwrap();
+                        if run_id == "run-erased" {
+                            json_error(
+                                id,
+                                "token_not_authorized",
+                                "refused",
+                                "token lacks permission",
+                            )
+                        } else {
+                            json_reply(
+                                id,
+                                &json!({
+                                    "run_id": run_id,
+                                    "lifecycle": "finished",
+                                    "verdict": "verified",
+                                    "completeness": "complete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:01:00Z",
+                                    "usage": serde_json::to_value(RunUsage::default()).unwrap()
+                                }),
+                            )
+                        }
+                    }
+                    "run.stop" => {
+                        let run_id = params["run_id"].as_str().unwrap();
+                        if run_id == "run-drop-reply" {
+                            // Drop link 1 without answering so reconnect happens!
+                            drop(p1_w);
+                            drop(lines1);
+                            break;
+                        }
+                        if run_id == "run-cancel-in-flight" {
+                            let _ = stop_in_flight_tx.send(()).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                        if run_id == "run-conflict" {
+                            json_error(id, "run_conflict", "program", "run instance replaced")
+                        } else if run_id == "run-denied" {
+                            json_error(
+                                id,
+                                "token_not_authorized",
+                                "refused",
+                                "read-only token cannot stop",
+                            )
+                        } else {
+                            json_reply(
+                                id,
+                                &json!({
+                                    "run_id": run_id,
+                                    "lifecycle": "stopped",
+                                    "verdict": "needs_review",
+                                    "completeness": "incomplete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:03:00Z",
+                                    "usage": serde_json::to_value(RunUsage::default()).unwrap()
+                                }),
+                            )
+                        }
+                    }
+                    _ => json_reply(id, &json!({})),
+                };
+                p1_w.write_all(&response).await.unwrap();
+            }
+
+            // Link 2: greet after reconnect and record anything sent.
+            let Some(p2) = dial_rx.recv().await else {
+                return;
+            };
+            let (p2_r, mut p2_w) = tokio::io::split(p2);
+            let mut lines2 = BufReader::new(p2_r).lines();
+            if let Ok(Some(hello2)) = lines2.next_line().await {
+                let resp = reply(&hello2, &said());
+                let _ = p2_w.write_all(&resp).await;
+            }
+            while let Ok(Some(line)) = lines2.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                if let Some(id) = req.get("id").and_then(Value::as_i64) {
+                    let method = req["method"].as_str().unwrap().to_owned();
+                    let params = req["params"].clone();
+                    let _ = seen_tx.try_send((method, params));
+                    let resp = json_reply(id, &json!({}));
+                    let _ = p2_w.write_all(&resp).await;
+                }
+            }
+        });
+
+        let endpoint = Endpoint::Exposed(ExposedDaemon {
+            host: "127.0.0.1".to_owned(),
+            port: 7878,
+            authority: "127.0.0.1:7878".to_owned(),
+            tls: false,
+            ca_file: None,
+        });
+        let network = Network::in_memory(dialer);
+        let (connection, _said) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &network,
+            &endpoint,
+            hello(),
+        )
+        .await
+        .expect("connect over in-memory dialer");
+
+        // 1. Empty inspect_runs and stop_runs send 0 wire calls.
+        assert!(
+            connection
+                .inspect_runs(&[], InspectRunsOptions::new())
+                .await
+                .is_empty()
+        );
+        assert!(
+            connection
+                .stop_runs(Vec::<StopRunTarget>::new(), StopRunsOptions::new())
+                .await
+                .is_empty()
+        );
+        assert!(seen_rx.try_recv().is_err());
+
+        // 2. Mixed inspect_runs with include_report=true.
+        let r_active = RunId::parse("run-active").unwrap();
+        let r_finished = RunId::parse("run-finished").unwrap();
+        let r_erased = RunId::parse("run-erased").unwrap();
+        let r_missing = RunId::parse("run-unknown").unwrap();
+        let inspected = connection
+            .inspect_runs(
+                &[
+                    r_active.clone(),
+                    r_finished.clone(),
+                    r_erased.clone(),
+                    r_missing.clone(),
+                ],
+                InspectRunsOptions::new().include_report(true),
+            )
+            .await;
+        assert_eq!(inspected.len(), 4);
+        assert!(matches!(
+            &inspected[0],
+            InspectRunOutcome::Inspected { row, report: None, .. }
+            if row.lifecycle == Lifecycle::Running && row.presence == Presence::Present
+        ));
+        assert!(matches!(
+            &inspected[1],
+            InspectRunOutcome::Inspected { row, report: Some(report), .. }
+            if row.lifecycle == Lifecycle::Finished
+                && row.verdict == Some(Verdict::Verified)
+                && row.completeness == Some(Completeness::Complete)
+                && report.run_id == r_finished
+        ));
+        assert!(matches!(
+            &inspected[2],
+            InspectRunOutcome::Denied { error, .. }
+            if error.code() == ErrorCode::TOKEN_NOT_AUTHORIZED
+        ));
+        assert!(matches!(&inspected[3], InspectRunOutcome::NotFound { .. }));
+
+        // 3. stop_runs with continuity token, continuity mismatch, and authorization refusal.
+        let inst = RunInstance::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let stopped = connection
+            .stop_runs(
+                vec![
+                    StopRunTarget::new(r_active.clone()).expected_instance(inst.clone()),
+                    StopRunTarget::new(RunId::parse("run-conflict").unwrap())
+                        .expected_instance(inst),
+                    StopRunTarget::new(RunId::parse("run-denied").unwrap()),
+                ],
+                StopRunsOptions::new(),
+            )
+            .await;
+        assert!(matches!(&stopped[0], StopRunOutcome::Stopped { .. }));
+        assert!(matches!(
+            &stopped[1],
+            StopRunOutcome::Refused {
+                continuity_failed: true,
+                error,
+                ..
+            } if error.code() == ErrorCode::RUN_CONFLICT
+        ));
+        assert!(matches!(
+            &stopped[2],
+            StopRunOutcome::Refused {
+                continuity_failed: false,
+                error,
+                ..
+            } if error.code() == ErrorCode::TOKEN_NOT_AUTHORIZED
+        ));
+
+        // 4. Midway cancellation distinguishes Stopped vs Uncertain (in-flight) vs Unsent.
+        let cancel = SelectionCancel::new();
+        let cancel_trigger = cancel.clone();
+        let canceller = tasks.spawn(async move {
+            let _ = stop_in_flight_rx.recv().await;
+            cancel_trigger.cancel();
+        });
+        let cancelled_outcomes = connection
+            .stop_runs(
+                vec![
+                    StopRunTarget::new(RunId::parse("run-ok-before-cancel").unwrap()),
+                    StopRunTarget::new(RunId::parse("run-cancel-in-flight").unwrap()),
+                    StopRunTarget::new(RunId::parse("run-unsent-after-cancel").unwrap()),
+                ],
+                StopRunsOptions::new().cancel(cancel),
+            )
+            .await;
+        canceller.await.unwrap();
+        assert!(matches!(
+            &cancelled_outcomes[0],
+            StopRunOutcome::Stopped { .. }
+        ));
+        assert!(matches!(
+            &cancelled_outcomes[1],
+            StopRunOutcome::Uncertain { error, .. }
+            if error.code() == ErrorCode::CALL_CANCELLED
+        ));
+        assert!(matches!(
+            &cancelled_outcomes[2],
+            StopRunOutcome::Unsent { .. }
+        ));
+
+        // 5. Dropped stop reply triggers reconnect, but resend=false prevents wire replay!
+        let drop_outcomes = connection
+            .stop_runs(
+                vec![StopRunTarget::new(RunId::parse("run-drop-reply").unwrap())],
+                StopRunsOptions::new(),
+            )
+            .await;
+        assert!(matches!(
+            &drop_outcomes[0],
+            StopRunOutcome::Uncertain { error, .. }
+            if error.code() == ErrorCode::CONNECTION_LOST
+        ));
+        // Let reconnect settle and verify `run-drop-reply` was sent strictly ONCE.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        {
+            let mut methods = Vec::new();
+            while let Ok(entry) = seen_rx.try_recv() {
+                methods.push(entry);
+            }
+            let drop_sends = methods
+                .iter()
+                .filter(|(m, p)| m == "run.stop" && p["run_id"] == "run-drop-reply")
+                .count();
+            assert_eq!(drop_sends, 1, "no automatic transport resend on stop_runs");
+            let unsent_sends = methods
+                .iter()
+                .filter(|(m, p)| m == "run.stop" && p["run_id"] == "run-unsent-after-cancel")
+                .count();
+            assert_eq!(unsent_sends, 0, "unsent target must not be sent");
+            let start_sends = methods
+                .iter()
+                .filter(|(m, _)| m.rsplit('.').next() == Some("start"))
+                .count();
+            assert_eq!(start_sends, 0, "inspect/stop must issue zero starts");
+        }
+
+        connection.close().await.unwrap();
+        peer.abort();
+        tasks.close();
+        tasks.wait().await;
+    });
+}

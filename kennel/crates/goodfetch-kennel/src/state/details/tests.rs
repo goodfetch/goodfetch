@@ -1459,3 +1459,121 @@ mod kennel_settings {
         assert_eq!(view.kennel_settings, None);
     }
 }
+
+fn axes_row(
+    lifecycle: &str,
+    verdict: &str,
+    completeness: &str,
+    presence: &str,
+    tags: &[&str],
+) -> RunIndexRow {
+    serde_json::from_value(json!({
+        "run_id": "crawl-a",
+        "location": "runs/crawl-a",
+        "kind": "crawl",
+        "needs": "foxhound",
+        "tags": tags,
+        "lifecycle": lifecycle,
+        "verdict": verdict,
+        "completeness": completeness,
+        "started_at": "2026-11-03T09:00:00Z",
+        "ended_at": "2026-11-03T09:30:00Z",
+        "presence": presence,
+        "progress_message": null,
+        "replayed": false,
+    }))
+    .unwrap()
+}
+
+fn axes_fields(lifecycle: &str, verdict: &str, completeness: &str, presence: &str) -> Vec<Field> {
+    vec![
+        Field {
+            label: "Lifecycle".to_owned(),
+            value: lifecycle.to_owned(),
+        },
+        Field {
+            label: "Verdict".to_owned(),
+            value: verdict.to_owned(),
+        },
+        Field {
+            label: "Completeness".to_owned(),
+            value: completeness.to_owned(),
+        },
+        Field {
+            label: "Presence".to_owned(),
+            value: presence.to_owned(),
+        },
+    ]
+}
+
+#[test]
+fn resync_under_active_filter_consults_unfiltered_run_index_and_preserves_missing_erased_and_axes()
+{
+    let mut details = listed(table());
+    details.apply(Input::Filter(Filter {
+        text: String::new(),
+        lifecycle: Some(Lifecycle::Running),
+    }));
+    details.apply(Input::Chose(Some(run_id("crawl-a"))));
+    let before_resync = details
+        .wanted()
+        .chosen_lookup
+        .expect("chosen Run has a filter-independent lookup");
+    assert_eq!(before_resync.run_id, run_id("crawl-a"));
+
+    // Live resync omits crawl-a and filtered run.list (lifecycle=running) omits it too.
+    details.apply(resync(&["crawl-b"]));
+    let after_resync_listing = listing(&details);
+    assert_eq!(
+        after_resync_listing.params.lifecycle,
+        Some(Lifecycle::Running)
+    );
+    let after_resync_lookup = details
+        .wanted()
+        .chosen_lookup
+        .expect("resync refreshes chosen_lookup independently of active filter");
+    assert_eq!(after_resync_lookup.run_id, run_id("crawl-a"));
+    assert!(after_resync_lookup.generation > before_resync.generation);
+
+    // Filtered listing returns only crawl-b; disappearance must NOT invent a terminal outcome.
+    details.apply(Input::Listed {
+        generation: after_resync_listing.generation,
+        rows: vec![row("crawl-b", "running", &[])],
+    });
+    let pending = details.view().chosen.expect("chosen panel stays open");
+    assert_eq!(pending.progress, Some(Vec::new()));
+
+    // Unfiltered lookup returns a `missing` row with separate Lifecycle, Verdict, Completeness.
+    let missing_row = axes_row(
+        "stopped",
+        "rejected",
+        "incomplete",
+        "missing",
+        &["goodfetch.recipe:shop"],
+    );
+    details.apply(Input::ChosenRow {
+        generation: after_resync_lookup.generation,
+        run_id: run_id("crawl-a"),
+        row: Some(missing_row),
+    });
+    let missing_panel = details.view().chosen.expect("chosen panel for missing row");
+    assert_eq!(
+        missing_panel.progress,
+        Some(axes_fields("Stopped", "rejected", "incomplete", "missing"))
+    );
+
+    // Another resync returns an `erased` row; preserve it with separate axes too.
+    details.apply(resync(&["crawl-b"]));
+    let erased_lookup = details.wanted().chosen_lookup.expect("erased lookup");
+    let erased_row = axes_row("finished", "verified", "unverified", "erased", &[]);
+    details.apply(Input::ChosenRow {
+        generation: erased_lookup.generation,
+        run_id: run_id("crawl-a"),
+        row: Some(erased_row),
+    });
+    let erased_panel = details.view().chosen.expect("chosen panel for erased row");
+    assert_eq!(
+        erased_panel.progress,
+        Some(axes_fields("Finished", "verified", "unverified", "erased"))
+    );
+}

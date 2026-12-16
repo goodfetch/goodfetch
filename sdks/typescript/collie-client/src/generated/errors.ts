@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TokenNotAuthorizedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -775,6 +775,118 @@ export class ConnectionOverloadedError extends RefusedError<"connection_overload
 }
 
 /**
+ * Call continuation was refused before execution because the active concurrent continuation Limit or retained byte Limit has been reached.
+ */
+export class ContinuationCapacityExceededError extends UnavailableError<"continuation_capacity_exceeded"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationCapacityExceededDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationCapacityExceededError", code: "continuation_capacity_exceeded", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<ContinuationCapacityExceededDetails>(fields.details, ["limit", "max"]);
+  }
+}
+
+/**
+ * The continued call passed its fixed retention expiry and its retained state was evicted; it is never restarted automatically.
+ */
+export class ContinuationExpiredError extends UnavailableError<"continuation_expired"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationExpiredDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ContinuationExpiredDetails" }, types: collieWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationExpiredError", code: "continuation_expired", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<ContinuationExpiredDetails>(fields.details, ["expiresAt"], ContinuationExpiredError.detailsWire);
+  }
+}
+
+/**
+ * No continued call matching the handle is visible to this caller and profile. Do not replay an Effect automatically; inspect an authorized outcome reference if one is available.
+ */
+export class ContinuationNotFoundError extends ProgramError<"continuation_not_found"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationNotFoundDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ContinuationNotFoundDetails" }, types: collieWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationNotFoundError", code: "continuation_not_found", group: "program", retryable: false });
+    this.typedDetails = detailsOf<ContinuationNotFoundDetails>(fields.details, ["uncertainEffect"], ContinuationNotFoundError.detailsWire);
+  }
+}
+
+/**
+ * The owning engine Connection or supervisor ended before confirming the call's outcome. The server never replays or silently restarts the call.
+ */
+export class ContinuationOwnerLostError extends UnavailableError<"continuation_owner_lost"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationOwnerLostDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ContinuationOwnerLostDetails" }, types: collieWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationOwnerLostError", code: "continuation_owner_lost", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<ContinuationOwnerLostDetails>(fields.details, ["uncertainEffect"], ContinuationOwnerLostError.detailsWire);
+  }
+}
+
+/**
+ * The waiting `continuation_read` request was cancelled without cancelling the underlying call or extending its fixed expiry.
+ */
+export class ContinuationReadCancelledError extends UnavailableError<"continuation_read_cancelled"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationReadCancelledDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ContinuationReadCancelledDetails" }, types: collieWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationReadCancelledError", code: "continuation_read_cancelled", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<ContinuationReadCancelledDetails>(fields.details, ["continuationId", "expiresAt"], ContinuationReadCancelledError.detailsWire);
+  }
+}
+
+/**
+ * Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport.
+ */
+export class ContinuationUnsupportedError extends ProgramError<"continuation_unsupported"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ContinuationUnsupportedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ContinuationUnsupportedError", code: "continuation_unsupported", group: "program", retryable: false });
+    this.typedDetails = detailsOf<ContinuationUnsupportedDetails>(fields.details, ["reason"]);
+  }
+}
+
+/**
  * The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.
  */
 export class DaemonDrainingError extends UnavailableError<"daemon_draining"> {
@@ -1113,7 +1225,7 @@ export class ExtractorUnavailableError extends UnavailableError<"extractor_unava
 }
 
 /**
- * The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.
+ * The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: "uncertain"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.
  */
 export class FileWriteFailedError extends UnavailableError<"file_write_failed"> {
   /**
@@ -2501,7 +2613,7 @@ export class RunConflictError extends ProgramError<"run_conflict"> {
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RunConflictError", code: "run_conflict", group: "program", retryable: false });
-    this.typedDetails = detailsOf<RunConflictDetails>(fields.details, ["differences"]);
+    this.typedDetails = detailsOf<RunConflictDetails>(fields.details, []);
   }
 }
 
@@ -3218,6 +3330,22 @@ export class TargetUnsupportedError extends PageError<"target_unsupported"> {
 }
 
 /**
+ * The Connection's Named token is revoked or its scope does not allow this operation (for example, a read-only token cannot start or stop a Run). Reconnect with an authorized token.
+ */
+export class TokenNotAuthorizedError extends RefusedError<"token_not_authorized"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<TokenNotAuthorizedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "TokenNotAuthorizedError", code: "token_not_authorized", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<TokenNotAuthorizedDetails>(fields.details, ["reason"]);
+  }
+}
+
+/**
  * The Connection already has as many calls in flight as the engine serves on one, which `max` gives, so the engine refused this call at once and did nothing for it; the calls in flight go on, and the engine still reads their `$/cancel`, their `$/credit` and the replies to its own requests. Make the call again once an earlier call ended, cancel the calls no longer needed, or open another Connection.
  */
 export class TooManyCallsError extends RefusedError<"too_many_calls"> {
@@ -3330,6 +3458,12 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   connection_forked: ConnectionForkedError,
   connection_lost: ConnectionLostError,
   connection_overloaded: ConnectionOverloadedError,
+  continuation_capacity_exceeded: ContinuationCapacityExceededError,
+  continuation_expired: ContinuationExpiredError,
+  continuation_not_found: ContinuationNotFoundError,
+  continuation_owner_lost: ContinuationOwnerLostError,
+  continuation_read_cancelled: ContinuationReadCancelledError,
+  continuation_unsupported: ContinuationUnsupportedError,
   daemon_draining: DaemonDrainingError,
   daemon_stop_unconfirmed: DaemonStopUnconfirmedError,
   daemon_unreachable: DaemonUnreachableError,
@@ -3489,6 +3623,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   skill_install_refused: SkillInstallRefusedError,
   target_not_unique: TargetNotUniqueError,
   target_unsupported: TargetUnsupportedError,
+  token_not_authorized: TokenNotAuthorizedError,
   too_many_calls: TooManyCallsError,
   too_many_redirects: TooManyRedirectsError,
   upgrade_source_unsupported: UpgradeSourceUnsupportedError,
@@ -3536,6 +3671,12 @@ export type CollieErrorCode =
   | "connection_forked"
   | "connection_lost"
   | "connection_overloaded"
+  | "continuation_capacity_exceeded"
+  | "continuation_expired"
+  | "continuation_not_found"
+  | "continuation_owner_lost"
+  | "continuation_read_cancelled"
+  | "continuation_unsupported"
   | "daemon_draining"
   | "daemon_stop_unconfirmed"
   | "daemon_unreachable"
@@ -3697,6 +3838,7 @@ export type CollieErrorCode =
   | "skill_install_refused"
   | "target_not_unique"
   | "target_unsupported"
+  | "token_not_authorized"
   | "too_many_calls"
   | "too_many_redirects"
   | "upgrade_source_unsupported"
@@ -3745,6 +3887,12 @@ export type CollieError =
   | ConnectionForkedError
   | ConnectionLostError
   | ConnectionOverloadedError
+  | ContinuationCapacityExceededError
+  | ContinuationExpiredError
+  | ContinuationNotFoundError
+  | ContinuationOwnerLostError
+  | ContinuationReadCancelledError
+  | ContinuationUnsupportedError
   | DaemonDrainingError
   | DaemonStopUnconfirmedError
   | DaemonUnreachableError
@@ -3906,6 +4054,7 @@ export type CollieError =
   | SkillInstallRefusedError
   | TargetNotUniqueError
   | TargetUnsupportedError
+  | TokenNotAuthorizedError
   | TooManyCallsError
   | TooManyRedirectsError
   | UpgradeSourceUnsupportedError

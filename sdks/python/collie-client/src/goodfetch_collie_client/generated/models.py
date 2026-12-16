@@ -1527,6 +1527,78 @@ class ConsoleLocation(BaseModel):
     """The script's URL; empty for a script the page evaluated."""
 
 
+class ContinuationCapacityLimit(StrEnum):
+    """Which continuation capacity Limit refused admission."""
+
+    max_concurrent_calls = "max_concurrent_calls"
+    """`mcp.continuation.max_concurrent_calls` was reached."""
+    max_retained_bytes = "max_retained_bytes"
+    """`mcp.continuation.max_retained_bytes` would be exceeded."""
+
+
+class ContinuationExpiredDetails(BaseModel):
+    """Typed details for [`CONTINUATION_EXPIRED`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expires_at: str
+    """Fixed RFC 3339 UTC timestamp at which retention expired."""
+
+
+class ContinuationNotFoundDetails(BaseModel):
+    """Typed details for [`CONTINUATION_NOT_FOUND`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    uncertain_effect: bool
+    """Whether an underlying Effect's completion state may be uncertain."""
+
+
+class ContinuationOwnerLostDetails(BaseModel):
+    """Typed details for [`CONTINUATION_OWNER_LOST`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    uncertain_effect: bool
+    """Whether an underlying Effect's completion state is uncertain."""
+
+
+class ContinuationReadCancelledDetails(BaseModel):
+    """Typed details for [`CONTINUATION_READ_CANCELLED`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    continuation_id: str
+    """The opaque continuation handle whose read wait stopped."""
+    expires_at: str
+    """Fixed RFC 3339 UTC retention expiry (unchanged by the cancelled read)."""
+
+
+class ContinuationUnsupportedReason(StrEnum):
+    """Why a continuation request was refused before execution."""
+
+    disabled = "disabled"
+    """`mcp.continuation.enabled` is false."""
+    operation_not_eligible = "operation_not_eligible"
+    """The operation is not opted in to MCP call continuation."""
+    use_run_id = "use_run_id"
+    """A usable `Run ID` (or Recipe / Preset retrieval) already covers this operation."""
+    transport_not_isolated = "transport_not_isolated"
+    """The active transport and authentication mode cannot separate independent callers."""
+    unbounded_execution = "unbounded_execution"
+    """The call has no finite execution bound."""
+    insufficient_retention_window = "insufficient_retention_window"
+    """Configured `mcp.continuation.retention_ms` leaves no retrieval margin after the latest completion."""
+    invalid_bound = "invalid_bound"
+    """A requested wait, read, or timeout bound was invalid or exceeded configured Limits."""
+    unconfigured_limits = "unconfigured_limits"
+    """One or more required `mcp.continuation.*` Limit settings are unset or zero."""
+
+
 class CookieSameSite(StrEnum):
     """
     A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).
@@ -6980,6 +7052,18 @@ class RouteRequest(BaseModel):
     """Its URL."""
 
 
+class RunConflictReason(StrEnum):
+    """Why a selected `run.stop` failed continuity verification."""
+
+    run_replaced = "run_replaced"
+    """
+    The Run ID now names a different Run instance (for example, after discard
+    and ID reuse).
+    """
+    continuity_unproved = "continuity_unproved"
+    """The Run lacks stored continuity proof matching the requested instance."""
+
+
 class RunDetails(BaseModel):
     """
     What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and
@@ -7006,6 +7090,17 @@ class RunIdInvalidDetails(BaseModel):
     )
     pattern: str
     """The pattern a Run ID matches."""
+
+
+class RunInstance(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: Annotated[str, Field(pattern="^[0-9a-f]{32}$")]
+    """
+    Continuity identity of one Run instance across resumes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunInterruptedDetails(BaseModel):
@@ -7358,6 +7453,12 @@ class RunStopParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    expected_instance: RunInstance | None = None
+    """
+    Required Run instance continuity token verified atomically with the stop.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The Run's ID."""
     timeout: Annotated[int | None, Field(ge=0)] = None
@@ -7471,10 +7572,17 @@ class RunWarning(BaseModel):
     )
     code: str
     """Its code."""
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the warning, such as a file write failure's `reason`,
+    `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+    """
     folder: str | None = None
     """The folder it concerns."""
     message: str
     """What it says, for people."""
+    path: str | None = None
+    """The file path it concerns, such as a Saved file whose publication failed (ADR 0116)."""
     sessions: list[str] | None = None
     """The Sessions it concerns."""
 
@@ -9639,6 +9747,15 @@ class TimeRange(BaseModel):
     """
 
 
+class TokenRefusalReason(StrEnum):
+    """Why a Named token was refused authority for an operation."""
+
+    read_only_scope = "read_only_scope"
+    """The token's scope is read-only and the operation mutates state."""
+    revoked = "revoked"
+    """The token has been revoked."""
+
+
 class TooManyCallsDetails(BaseModel):
     """
     What `too_many_calls` names: how many calls in flight the engine serves
@@ -10499,6 +10616,19 @@ class World(StrEnum):
     """
 
 
+class WriteDurability(StrEnum):
+    """
+    Whether an installed replacement's power-cut survival was confirmed
+    (ADR 0116).
+    """
+
+    uncertain = "uncertain"
+    """
+    The file replaced the destination, but synchronizing its parent folder
+    failed, so survival of a power cut is not confirmed.
+    """
+
+
 class WriteSide(StrEnum):
     """Whose storage a write failed on (ADR 0116)."""
 
@@ -11275,6 +11405,28 @@ class Contacts(BaseModel):
     """Its social profiles, from links to the extractor's list of networks."""
 
 
+class ContinuationCapacityExceededDetails(BaseModel):
+    """Typed details for [`CONTINUATION_CAPACITY_EXCEEDED`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    limit: ContinuationCapacityLimit
+    """Which configured continuation Limit was reached."""
+    max: Annotated[int, Field(ge=0)]
+    """The configured maximum value of that Limit."""
+
+
+class ContinuationUnsupportedDetails(BaseModel):
+    """Typed details for [`CONTINUATION_UNSUPPORTED`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: ContinuationUnsupportedReason
+    """Structured reason why continuation was refused before execution."""
+
+
 class Cookie(BaseModel):
     """
     One cookie of a Session, carrying Playwright's fields with an RFC 3339
@@ -11820,6 +11972,11 @@ class FileWriteFailedDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    durability: WriteDurability | None = None
+    """
+    Whether the installed replacement's survival of a power cut is
+    uncertain (ADR 0116).
+    """
     os_code: str | None = None
     """The OS's own name for the error, such as `ENOSPC`, or none."""
     path: str | None = None
@@ -11831,6 +11988,11 @@ class FileWriteFailedDetails(BaseModel):
     """
     Why, as Rust's `io::ErrorKind` name in `snake_case`, such as
     `storage_full` or `read_only_filesystem`, or `other`.
+    """
+    replaced: bool | None = None
+    """
+    Whether the new file had already replaced the destination path before
+    synchronization failed (ADR 0116).
     """
     side: WriteSide
     """Whose storage failed."""
@@ -14280,6 +14442,40 @@ class Recording(BaseModel):
     """
 
 
+class RecordingReportWriteFailureParams(BaseModel):
+    """
+    What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+    records a program-side Response recording write failure as a
+    [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+    the file in Daemon mode.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    The Error code raised by the program-side write (`file_write_failed`
+    or `path_not_writable`).
+    """
+    details: dict[str, Any] | None = None
+    """
+    Structured details of the file write failure (`reason`, `os_code`,
+    `path`, `side`, `replaced`, `durability`, or `fix`).
+    """
+    message: str
+    """
+    What failed, for people, naming the path and whether the destination
+    was left unchanged or replaced with uncertain durability.
+    """
+    path: str | None = None
+    """The destination path the program tried to write."""
+    run_id: RunId
+    """The Run whose Response recording write failed."""
+
+
 class RecordingSaveAsParams(BaseModel):
     """
     What `recording.save_as` takes (ADRs 0105 and 0116).
@@ -14303,6 +14499,20 @@ class RecordingSaveAsParams(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+
+
+class RecordingWriteFailureReported(BaseModel):
+    """
+    What `recording.report_write_failure` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    run_id: RunId
+    """The Run whose report now carries the warning."""
 
 
 class RefetchDomainRemoved(BaseModel):
@@ -14678,8 +14888,13 @@ class RunConflictDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
-    differences: list[StartInput]
+    differences: list[StartInput] | None = []
     """Each input that differs from the Run's."""
+    reason: RunConflictReason | None = None
+    """
+    Why a selected stop failed continuity verification, when `run_conflict`
+    came from `run.stop`'s `expected_instance` check.
+    """
 
 
 class RunDiscarded(BaseModel):
@@ -14767,6 +14982,8 @@ class RunListParams(BaseModel):
     The Recipe the Runs ran, by its name, as their reserved
     `goodfetch.recipe` tag names it.
     """
+    run_ids: list[RunId] | None = None
+    """Exact Run IDs to look up, keeping `missing` and `erased` rows."""
     schedule: str | None = None
     """The Schedule that started the Runs, by its ID."""
     sort: RunSortKey | None = None
@@ -15549,6 +15766,16 @@ class SystemInfo(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class TokenNotAuthorizedDetails(BaseModel):
+    """What `token_not_authorized` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: TokenRefusalReason
+    """Why the token was refused."""
 
 
 class TransformProvenance(BaseModel):
@@ -16926,6 +17153,13 @@ class RunIndexRow(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+    run_instance: RunInstance | None = None
+    """
+    Immutable continuity identity of this Run instance, preserved across
+    valid resumes and regenerated if a discarded Run ID is reused.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
@@ -17007,6 +17241,13 @@ class RunProgress(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+    run_instance: RunInstance | None = None
+    """
+    Immutable continuity identity of this Run instance, preserved across
+    valid resumes and regenerated if a discarded Run ID is reused.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     stop_reason: StopReason | None = None
     """
     Why it stopped, once it did.

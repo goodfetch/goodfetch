@@ -258,6 +258,86 @@ fn runtimes_shell_script_exports_multiline_toml(#[case] use_xtask: bool) {
     assert_eq!(unknown.status.code(), Some(2));
 }
 
+#[rstest]
+#[case::via_xtask(true)]
+#[case::via_python_fallback(false)]
+fn runtimes_shell_script_emits_lf_only_and_passes_shellcheck(#[case] use_xtask: bool) {
+    let workspace = Workspace::from_fixture("runtimes");
+    let crlf_toml = workspace.read_text(FILE).replace('\n', "\r\n");
+    workspace.write(FILE, crlf_toml.as_bytes());
+    let script_path = repo_root().join("ci/host/runtimes.sh");
+    let script_src = std::fs::read(&script_path).unwrap();
+    let script_text = std::str::from_utf8(&script_src).unwrap();
+    assert!(
+        script_text.contains("sys.stdout.reconfigure(newline=\"\\n\")"),
+        "ci/host/runtimes.sh Python fallback must force LF stdout on Windows"
+    );
+    workspace.write("ci/host/runtimes.sh", &script_src);
+
+    let run = |args: &[&str]| {
+        let mut command = workspace.command("bash");
+        command
+            .arg(workspace.path().join("ci/host/runtimes.sh"))
+            .args(args)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env_remove("CARGO_TARGET_DIR");
+        if use_xtask {
+            command.env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"));
+        } else {
+            command.env_remove("GOODFETCH_XTASK_BIN");
+        }
+        command.output().unwrap()
+    };
+
+    let assert_lf = |args: &[&str], expected: &str| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.stdout.contains(&b'\r'),
+            "args={args:?} emitted CR byte in {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    };
+    assert_lf(&["ids", "pre-merge"], "node-26\ncpython-3.14\n");
+    assert_lf(&["version", "cpython-3.11"], "3.11.14\n");
+    assert_lf(
+        &["outputs", "pre-merge"],
+        "node-26=26.13.0\ncpython-3.14=3.14.2\n",
+    );
+
+    let syntax = workspace
+        .command("bash")
+        .arg("-n")
+        .arg(&script_path)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "bash -n failed:\n{}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    if let Ok(checked) = workspace
+        .command("shellcheck")
+        .arg(&script_path)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .output()
+    {
+        assert!(
+            checked.status.success(),
+            "shellcheck failed:\n{}\n{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_job_that_installs_no_set_fails() {
     let workspace = Workspace::from_fixture("runtimes");

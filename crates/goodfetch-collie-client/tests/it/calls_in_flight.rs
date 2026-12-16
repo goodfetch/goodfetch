@@ -2054,3 +2054,459 @@ fn listener_queue_default_and_overflow_under_capped_connection() {
         )
     );
 }
+
+/// Multi-Run selection review, stale-review rejection, empty fast-path,
+/// per-entry isolation, pre-dispatch Effect-approval revocation, and
+/// `detached` eligibility on `recipe.start` (#4832 AC1, AC3, AC4).
+#[test]
+fn selected_runs_review_isolation_revocation_and_detached() {
+    use goodfetch_collie_client::{
+        DispatchDecision, RunSelection, SelectedRunSpec, StartRunOutcome, StartSelectionOptions,
+        UnsentReason,
+    };
+    use goodfetch_protocol::run::Tags;
+
+    let runtime = goodfetch_test_support::runtime();
+    let (wire_methods, wire_run_ids, wire_detached) = runtime.block_on(async {
+        let (network, incoming) = scripted();
+        let client = async move {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                hello(),
+            )
+            .await
+            .unwrap();
+
+            // Empty selection -> 0 wire calls.
+            let empty = RunSelection::new();
+            let empty_review = empty.review();
+            assert!(empty_review.is_empty());
+            let empty_outcomes = connection
+                .start_selection(&empty, &empty_review, StartSelectionOptions::new())
+                .await
+                .unwrap();
+            assert!(empty_outcomes.is_empty());
+
+            // 3 entries: 2 selected with isolated Sessions/credentials/approvals, 1 deselected.
+            let mut selection = RunSelection::new();
+            let p0 = selection.add(
+                SelectedRunSpec::run()
+                    .label("acct-a")
+                    .tags(Tags::parse(["acct-a"]).unwrap())
+                    .session_name("session-a")
+                    .credential("token_ref", "cred-a")
+                    .approve_effect("submit"),
+            );
+            let p1 = selection.add(
+                SelectedRunSpec::recipe("checkout")
+                    .detached(true)
+                    .label("acct-b")
+                    .tags(Tags::parse(["acct-b"]).unwrap())
+                    .session_name("session-b")
+                    .credential("token_ref", "cred-b")
+                    .approve_effect("submit"),
+            );
+            let p2 = selection.add(SelectedRunSpec::run().label("acct-c"));
+            selection.deselect(p2).unwrap();
+
+            let stale_review = selection.review();
+            assert_eq!(stale_review.len(), 2);
+            assert_ne!(
+                stale_review.planned()[0].run_id,
+                stale_review.planned()[1].run_id
+            );
+            assert_eq!(stale_review.planned()[0].run_id.as_str().len(), 26);
+            assert_eq!(stale_review.planned()[1].run_id.as_str().len(), 26);
+
+            // Any mutation invalidates stale review unsent (0 wire calls).
+            selection
+                .set_effect_approvals(p0, ["submit", "notify"])
+                .unwrap();
+            let stale_err = connection
+                .start_selection(&selection, &stale_review, StartSelectionOptions::new())
+                .await
+                .unwrap_err();
+            assert_eq!(stale_err.code().as_str(), "invalid_params");
+
+            // Re-review; revoke p1's Effect approval right when p1 becomes eligible.
+            let review = selection.review();
+            let (checks_tx, mut checks_rx) = mpsc::channel::<usize>(64);
+            let outcomes = connection
+                .start_selection(
+                    &selection,
+                    &review,
+                    StartSelectionOptions::new()
+                        .max_concurrency(1)
+                        .authorize(move |planned| {
+                            let _ = checks_tx.try_send(planned.position);
+                            if planned.position == p0 {
+                                assert_eq!(planned.spec.session_name.as_deref(), Some("session-a"));
+                                assert_eq!(
+                                    planned
+                                        .spec
+                                        .credentials
+                                        .get("token_ref")
+                                        .map(String::as_str),
+                                    Some("cred-a")
+                                );
+                                DispatchDecision::allow()
+                            } else {
+                                assert_eq!(planned.position, p1);
+                                assert_eq!(planned.spec.session_name.as_deref(), Some("session-b"));
+                                assert_eq!(
+                                    planned
+                                        .spec
+                                        .credentials
+                                        .get("token_ref")
+                                        .map(String::as_str),
+                                    Some("cred-b")
+                                );
+                                DispatchDecision::effect_approval_revoked("submit", "revoked")
+                            }
+                        }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(checks_rx.try_recv().ok(), Some(p0));
+            assert_eq!(checks_rx.try_recv().ok(), Some(p1));
+            assert!(checks_rx.try_recv().is_err());
+            assert_eq!(outcomes.len(), 2);
+            match &outcomes[0] {
+                StartRunOutcome::Started {
+                    position,
+                    run_id,
+                    run,
+                } => {
+                    assert_eq!(*position, p0);
+                    assert_eq!(run_id, &review.planned()[0].run_id);
+                    assert_eq!(run.id(), run_id);
+                }
+                other => panic!("expected Started for p0, got {other:?}"),
+            }
+            match &outcomes[1] {
+                StartRunOutcome::Unsent {
+                    position,
+                    run_id,
+                    reason,
+                    error,
+                } => {
+                    assert_eq!(*position, p1);
+                    assert_eq!(run_id, &review.planned()[1].run_id);
+                    assert_eq!(
+                        reason,
+                        &UnsentReason::EffectApprovalRevoked {
+                            effect: "submit".to_owned(),
+                            reason: "revoked".to_owned(),
+                        }
+                    );
+                    assert!(error.is_none());
+                }
+                other => panic!("expected Unsent for p1, got {other:?}"),
+            }
+
+            // Now allow p1 alone (detached recipe.start) and verify closing/dropping sends no run.abort.
+            selection.deselect(p0).unwrap();
+            let detached_review = selection.review();
+            assert_eq!(detached_review.len(), 1);
+            let detached_outcomes = connection
+                .start_selection(&selection, &detached_review, StartSelectionOptions::new())
+                .await
+                .unwrap();
+            match &detached_outcomes[0] {
+                StartRunOutcome::Started { run, .. } => {
+                    run.close().await.unwrap();
+                }
+                other => panic!("expected Started for detached recipe, got {other:?}"),
+            }
+            drop(outcomes);
+            drop(detached_outcomes);
+            connection.close().await.unwrap();
+        };
+
+        let peer = async move {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&hello_line, &said()))
+                .await
+                .unwrap();
+            let mut methods = Vec::new();
+            let mut run_ids = Vec::new();
+            let mut detached_flags = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap_or_default().to_owned();
+                if method == "run.start" || method == "recipe.start" {
+                    let run_id = req["params"]["run_id"].as_str().unwrap().to_owned();
+                    run_ids.push(run_id.clone());
+                    detached_flags.push(req["params"]["detached"].as_bool());
+                    methods.push(method);
+                    writer
+                        .write_all(&reply(
+                            &line,
+                            &json!({
+                                "run_id": run_id,
+                                "started_as": "new",
+                                "lifecycle": "running",
+                                "needs": "collie",
+                            }),
+                        ))
+                        .await
+                        .unwrap();
+                } else {
+                    methods.push(method);
+                    if req.get("id").is_some() {
+                        let _ = writer.write_all(&reply(&line, &json!({}))).await;
+                    }
+                }
+            }
+            let _ = writer.shutdown().await;
+            (methods, run_ids, detached_flags)
+        };
+        tokio::join!(client, peer).1
+    });
+
+    assert_eq!(wire_run_ids.len(), 2);
+    assert_eq!(wire_detached, vec![None, Some(true)]);
+    assert_eq!(
+        wire_methods
+            .iter()
+            .filter(|method| method.as_str() == "run.abort")
+            .count(),
+        1,
+        "only the non-detached Run sends run.abort; detached recipe.start sends none: {wire_methods:?}"
+    );
+}
+
+/// Multi-Run selection exercises `#4870` negotiated cap, engine refusal,
+/// queued cancellation, queued deadline expiry (`waited_for = calls_in_flight`),
+/// and client overload (`connection_overloaded`) with zero wire sends for
+/// unsent entries (#4832 AC2, AC4).
+#[test]
+fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
+    use goodfetch_collie_client::{
+        RunSelection, SelectedRunSpec, SelectionCancel, StartRunOutcome, StartSelectionOptions,
+        UnsentReason,
+    };
+
+    let runtime = goodfetch_test_support::runtime();
+    let wire_starts = runtime.block_on(async {
+        let (network, incoming) = scripted();
+        let (hold_ready_tx, hold_ready_rx) = tokio::sync::oneshot::channel();
+        let (release_hold_tx, release_hold_rx) = tokio::sync::oneshot::channel();
+
+        let client = async move {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                hello_with(json!({ "connection": { "max_pending_calls": 2 } })),
+            )
+            .await
+            .unwrap();
+
+            // 1. Engine refusal (`run_in_use`) on position 0 + success on position 1.
+            let mut refusal_sel = RunSelection::new();
+            refusal_sel.add(SelectedRunSpec::run().label("refused"));
+            refusal_sel.add(SelectedRunSpec::run().label("ok"));
+            let refusal_review = refusal_sel.review();
+            let refusal_outcomes = connection
+                .start_selection(&refusal_sel, &refusal_review, StartSelectionOptions::new())
+                .await
+                .unwrap();
+            assert!(matches!(
+                &refusal_outcomes[0],
+                StartRunOutcome::Refused { error, .. } if error.code() == ErrorCode::RUN_IN_USE
+            ));
+            assert!(matches!(
+                &refusal_outcomes[1],
+                StartRunOutcome::Started { .. }
+            ));
+            drop(refusal_outcomes);
+
+            // 2. Hold the single in-flight slot (`max_calls_in_flight = 1`), then
+            //    verify queued expiry (`waited_for = calls_in_flight`) and queued
+            //    cancellation both stay `Unsent` with 0 wire sends!
+            let hold = connection.call::<Value>(ENGINE_INFO.name, &json!({}));
+            let hold_fut = hold.into_future();
+            tokio::pin!(hold_fut);
+
+            let mut queued_sel = RunSelection::new();
+            queued_sel.add(SelectedRunSpec::run().label("will-expire"));
+            let queued_review = queued_sel.review();
+
+            let mut cancel_sel = RunSelection::new();
+            cancel_sel.add(SelectedRunSpec::run().label("will-cancel"));
+            let cancel_review = cancel_sel.review();
+            let cancel = SelectionCancel::new();
+
+            let mut overload_sel = RunSelection::new();
+            overload_sel.add(SelectedRunSpec::run().label("queued-1"));
+            overload_sel.add(SelectedRunSpec::run().label("queued-2"));
+            overload_sel.add(SelectedRunSpec::run().label("overloaded-3"));
+            let overload_review = overload_sel.review();
+            let overload_cancel = SelectionCancel::new();
+
+            let ((), (expired, cancelled, overloaded)) = tokio::join!(
+                async {
+                    let _ = hold_fut.await;
+                },
+                async {
+                    hold_ready_rx.await.unwrap();
+
+                    // Queued expiry behind `max_calls_in_flight = 1`.
+                    let expired = connection
+                        .start_selection(
+                            &queued_sel,
+                            &queued_review,
+                            StartSelectionOptions::new()
+                                .dispatch_timeout(Duration::from_millis(50)),
+                        )
+                        .await
+                        .unwrap();
+
+                    // Queued cancellation behind `max_calls_in_flight = 1`.
+                    let cancel_handle = cancel.clone();
+                    let cancelled_fut = connection.start_selection(
+                        &cancel_sel,
+                        &cancel_review,
+                        StartSelectionOptions::new().cancel(cancel),
+                    );
+                    let cancelled = tokio::join!(cancelled_fut, async {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        cancel_handle.cancel();
+                    })
+                    .0
+                    .unwrap();
+
+                    // Overload (`max_pending_calls = 2`: hold + queued-1 + queued-2 fill
+                    // the pending bound; overloaded-3 hits `connection_overloaded` unsent!).
+                    let overload_cancel_handle = overload_cancel.clone();
+                    let overloaded = tokio::join!(
+                        connection.start_selection(
+                            &overload_sel,
+                            &overload_review,
+                            StartSelectionOptions::new()
+                                .max_concurrency(3)
+                                .cancel(overload_cancel),
+                        ),
+                        async {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            overload_cancel_handle.cancel();
+                        }
+                    )
+                    .0
+                    .unwrap();
+
+                    let _ = release_hold_tx.send(());
+                    (expired, cancelled, overloaded)
+                }
+            );
+
+            assert!(matches!(
+                &expired[0],
+                StartRunOutcome::Unsent {
+                    reason: UnsentReason::QueueExpired { waited_for },
+                    ..
+                } if waited_for == "calls_in_flight"
+            ));
+            assert!(matches!(
+                &cancelled[0],
+                StartRunOutcome::Unsent {
+                    reason: UnsentReason::Cancelled,
+                    ..
+                }
+            ));
+            assert!(
+                overloaded.iter().any(|outcome| matches!(
+                    outcome,
+                    StartRunOutcome::Unsent {
+                        reason: UnsentReason::Overloaded,
+                        ..
+                    }
+                )),
+                "expected at least one Overloaded outcome, got {overloaded:?}"
+            );
+
+            connection.close().await.unwrap();
+        };
+
+        let peer = async move {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&hello_line, &capped(1)))
+                .await
+                .unwrap();
+            let mut starts_seen = 0_usize;
+            let mut hold_tx = Some(hold_ready_tx);
+            let mut release_rx = Some(release_hold_rx);
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                match req["method"].as_str().unwrap_or_default() {
+                    "run.start" => {
+                        starts_seen += 1;
+                        let run_id = req["params"]["run_id"].as_str().unwrap();
+                        if starts_seen == 1 {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "error": {
+                                    "code": -32000,
+                                    "message": "run is in use",
+                                    "data": {
+                                        "code": "run_in_use",
+                                        "retryable": true,
+                                        "run_id": run_id,
+                                    }
+                                }
+                            });
+                            writer
+                                .write_all(format!("{err}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        } else {
+                            writer
+                                .write_all(&reply(
+                                    &line,
+                                    &json!({
+                                        "run_id": run_id,
+                                        "started_as": "new",
+                                        "lifecycle": "running",
+                                        "needs": "collie",
+                                    }),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    "engine.info" => {
+                        if let Some(tx) = hold_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.take() {
+                            let _ = rx.await;
+                        }
+                        writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+                    }
+                    _ => {
+                        if req.get("id").is_some() {
+                            let _ = writer.write_all(&reply(&line, &json!({}))).await;
+                        }
+                    }
+                }
+            }
+            let _ = writer.shutdown().await;
+            starts_seen
+        };
+
+        tokio::join!(client, peer).1
+    });
+
+    assert_eq!(
+        wire_starts, 2,
+        "only the first 2 starts (1 refused + 1 ok) should ever hit the wire; queued expiry, cancellation, and overload send 0 starts"
+    );
+}

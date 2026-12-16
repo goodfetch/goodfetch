@@ -204,6 +204,8 @@ impl SessionRecoveryReportPart {
                 ),
                 sessions,
                 folder: None,
+                path: None,
+                details: None,
             });
         }
         report.needs_review(AxisReason {

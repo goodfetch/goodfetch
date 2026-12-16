@@ -125,6 +125,12 @@ impl Error {
         self.text(key)
     }
 
+    /// The error's raw wire-named details map.
+    #[must_use]
+    pub(crate) fn raw_details(&self) -> &Map<String, Value> {
+        &self.0.data
+    }
+
     /// Clones this error's identity, message and wire details without its
     /// in-process `source`, for propagating a cancellation error out of a
     /// custom error wrapper in `run.effect` (ADR 0106).
@@ -512,6 +518,21 @@ impl Error {
     #[must_use]
     pub fn timed_out() -> Self {
         Self::of(&DEADLINE_EXCEEDED, "the call timed out".to_owned())
+    }
+
+    /// The program cancelled an in-flight multi-Run call before its reply
+    /// arrived: `call_cancelled` (`by: program`).
+    pub(crate) fn cancelled_by_program() -> Self {
+        Self::of_runtime(
+            &CALL_CANCELLED,
+            "the call was cancelled by the program before its reply arrived",
+            "Reconcile the Run's state through an authorized read before acting again.",
+        )
+        .with_details(&CallCancelledDetails {
+            by: CancelledBy::Program,
+            closed: None,
+            person: None,
+        })
     }
 
     /// The call's deadline `limit` ran out after `elapsed_ms` while it waited

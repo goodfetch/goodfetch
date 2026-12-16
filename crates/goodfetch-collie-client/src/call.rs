@@ -176,6 +176,15 @@ impl<T, P> Call<T, P> {
         self
     }
 
+    /// Suppresses automatic transport replay on reconnect (ADR 0081): used by
+    /// selected starts and selected stops so a dropped link preserves explicit
+    /// uncertainty instead of replaying the request.
+    #[doc(hidden)]
+    pub fn no_resend(mut self) -> Self {
+        self.request.set_no_resend();
+        self
+    }
+
     /// Sends the call's timeout as the operation's own `timeout` member,
     /// that of `setting`, rather than keeping a timer of the client's (ADR
     /// 0080); until the call is sent, it bounds its wait for a place among
@@ -426,6 +435,7 @@ struct Request<P> {
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
+    resend: bool,
 }
 
 impl<P> Request<P> {
@@ -437,7 +447,12 @@ impl<P> Request<P> {
             params,
             note: None,
             settled: None,
+            resend: true,
         }
+    }
+
+    fn set_no_resend(&mut self) {
+        self.resend = false;
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut P)) {
@@ -530,6 +545,7 @@ impl<P: Serialize> Request<P> {
             notified: None,
             on_sent,
             streams_itself: false,
+            resend: self.resend,
         };
         let mut waiting = Waiting {
             call: self.sender.call_noted(call, engine_cancels),
@@ -568,6 +584,7 @@ impl<P: Serialize> Request<P> {
                         OutgoingParams::Shared(shared),
                         timeout,
                         engine_cancels,
+                        self.resend,
                         error,
                     )
                     .await?

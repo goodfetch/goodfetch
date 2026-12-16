@@ -30,6 +30,8 @@ use serde_json::{Map, Value, json};
 use crate::daemon::{StopsTheDaemon, runtime_file};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
+const GROUP_KEY_ENV: &str = "GF_J018_RUN_STATE_KEY";
+const GROUP_KEY_VALUE: &str = "j018-shared-group-run-state-key-0123456789abcdef";
 
 /// Product pages each Run extracts (split across pre-removal and post-handoff).
 const TOTAL_PAGES: u32 = 4;
@@ -51,6 +53,7 @@ fn resolving(proving_ground: &ProvingGround) -> Value {
 fn cli_json(env: &TestEnv, browsers: &str, args: &[&str], definition: &str) -> Value {
     let checked = run_cli(env, COLLIE)
         .env(BROWSERS_PATH_VARIABLE, browsers)
+        .env(GROUP_KEY_ENV, GROUP_KEY_VALUE)
         .args(args)
         .arg("--json")
         .json(definition)
@@ -62,7 +65,9 @@ fn cli_json(env: &TestEnv, browsers: &str, args: &[&str], definition: &str) -> V
 fn configure_member_home(env: &TestEnv, is_lead: bool) {
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
-    env.user_configuration("daemon.idle_timeout = 60000\n");
+    env.user_configuration(&format!(
+        "daemon.idle_timeout = 60000\nrun_state.key_reference = \"env:{GROUP_KEY_ENV}\"\n"
+    ));
     if is_lead {
         std::fs::write(
             layout.operator_policy(),

@@ -980,6 +980,14 @@
         "name": "auth"
       },
       {
+        "commands": [],
+        "name": "map"
+      },
+      {
+        "commands": [],
+        "name": "read"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -1479,6 +1487,14 @@
           {
             "commands": [],
             "name": "start"
+          },
+          {
+            "commands": [],
+            "name": "read"
+          },
+          {
+            "commands": [],
+            "name": "map"
           }
         ],
         "name": "crawl"
@@ -1491,6 +1507,27 @@
           }
         ],
         "name": "crawl-request"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "start"
+          },
+          {
+            "commands": [],
+            "name": "deliver"
+          },
+          {
+            "commands": [],
+            "name": "snapshot"
+          },
+          {
+            "commands": [],
+            "name": "retry"
+          }
+        ],
+        "name": "batch"
       },
       {
         "commands": [

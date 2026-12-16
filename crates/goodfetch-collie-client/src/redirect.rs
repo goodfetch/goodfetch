@@ -59,6 +59,10 @@ impl RedirectSlot {
 
     /// Follows a `run_moved` redirect once when a redirector is attached, or
     /// returns `original`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
+    )]
     pub(crate) async fn follow_once(
         &self,
         advertise_url: &str,
@@ -66,6 +70,7 @@ impl RedirectSlot {
         params: OutgoingParams,
         timeout: Option<Deadline>,
         engine_cancels: bool,
+        resend: bool,
         original: Error,
     ) -> Result<Value, Error> {
         let Some(redirector) = self.0.get() else {
@@ -78,6 +83,7 @@ impl RedirectSlot {
                 params,
                 timeout,
                 engine_cancels,
+                resend,
                 original,
             )
             .await
@@ -311,6 +317,7 @@ impl Redirector {
             notified: None,
             on_sent: None,
             streams_itself: false,
+            resend: false,
         });
         let greeted = match expiry {
             Some(expiry) => {
@@ -331,6 +338,10 @@ impl Redirector {
     }
 
     /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
+    )]
     async fn follow_once(
         &self,
         advertise_url: &str,
@@ -338,6 +349,7 @@ impl Redirector {
         params: OutgoingParams,
         timeout: Option<Deadline>,
         engine_cancels: bool,
+        resend: bool,
         original: Error,
     ) -> Result<Value, Error> {
         let guard = self.open_channel(advertise_url, timeout, original).await?;
@@ -355,6 +367,7 @@ impl Redirector {
                     notified: None,
                     on_sent: None,
                     streams_itself: false,
+                    resend,
                 },
                 engine_cancels,
             ),
@@ -387,6 +400,7 @@ impl Redirector {
             notified: Some(notified),
             on_sent: None,
             streams_itself: true,
+            resend: true,
         });
         Ok(RedirectedStream {
             sender: guard.into_inner(),

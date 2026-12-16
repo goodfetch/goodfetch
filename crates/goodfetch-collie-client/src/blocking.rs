@@ -29,6 +29,7 @@ pub use key_value_store::{KeyValueStore, KeyValueStoreView};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
+pub use selection::{BlockingStartRunOutcome, inspect_runs, start_selection, stop_runs};
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 
@@ -39,6 +40,7 @@ mod locator;
 mod run_copies;
 mod run_view;
 mod schedules;
+mod selection;
 mod start;
 /// The blocking twins of the handles, which `xtask codegen` writes.
 #[path = "generated/blocking.rs"]
@@ -407,6 +409,15 @@ impl<T, P> Call<T, P> {
     pub fn no_timeout(self) -> Self {
         Self {
             call: self.call.no_timeout(),
+            ..self
+        }
+    }
+
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(self) -> Self {
+        Self {
+            call: self.call.no_resend(),
             ..self
         }
     }
@@ -862,9 +873,11 @@ impl Run {
     /// any other engine writes nothing on its own machine and sends the file
     /// in `$/chunk` notifications of at most 64 KiB, one per credit granted
     /// with `$/credit`, for the SDK to write. A Run that recorded no responses
-    /// raises `recording_invalid`. A path that cannot be written raises
-    /// `path_not_writable`, and full or failing storage `file_write_failed`,
-    /// leaving the path as it was.
+    /// raises `recording_invalid`. Before replacement, a path that cannot be
+    /// written raises `path_not_writable` and full or failing storage
+    /// `file_write_failed`, leaving the path as it was; if folder
+    /// synchronization fails after replacement, raises `file_write_failed`
+    /// with `replaced: true` and `durability: "uncertain"`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn save_recording(

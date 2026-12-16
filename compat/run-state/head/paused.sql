@@ -8,6 +8,35 @@ CREATE TABLE attempt_errors (
             details TEXT,
             PRIMARY KEY (work_item, attempt)
         ) STRICT;
+CREATE TABLE batch_deliveries (
+            delivery_seq INTEGER PRIMARY KEY,
+            position INTEGER NOT NULL,
+            crawl_request_id TEXT,
+            outcome_position INTEGER,
+            kind TEXT NOT NULL,
+            attempt_superseded INTEGER NOT NULL DEFAULT 0,
+            correlation_json TEXT NOT NULL,
+            record_refs_json TEXT NOT NULL,
+            chain_digest BLOB NOT NULL
+        );
+CREATE TABLE batch_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_principal TEXT NOT NULL,
+            owner_account_id TEXT,
+            detached INTEGER NOT NULL DEFAULT 0,
+            default_label TEXT NOT NULL DEFAULT 'page'
+        );
+CREATE TABLE batch_positions (
+            position INTEGER PRIMARY KEY,
+            input_url TEXT NOT NULL,
+            correlation_json TEXT NOT NULL,
+            crawl_request_id TEXT,
+            duplicate_of_request_id TEXT,
+            duplicate_proof_identity TEXT,
+            refusal_reason TEXT,
+            invalid_reason TEXT,
+            latest_delivery_seq INTEGER
+        );
 CREATE TABLE bounds (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             max_depth INTEGER,
@@ -402,7 +431,7 @@ CREATE TABLE run (
         instance_id BLOB,
         live_epoch INTEGER NOT NULL DEFAULT 1
     ) STRICT;
-INSERT INTO "run" VALUES('paused','collie','collie','os_user',1,'{}','stopped','{"kind":"pause"}','needs_review','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z',NULL,'[]',16,'{"kind":"browser_host","browser_host":"laptop"}','6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b','2026-01-05T08:00:51.361Z','{}','{}',0,'Waiting for the next page','{"reason":"nothing_pending"}','{"attempts":1,"batch_writes":2}','{"run_id":"paused","lifecycle":"stopped","stop_reason":{"kind":"pause"},"verdict":"needs_review","verdict_reasons":[{"code":"uncertain_effects","message":"1 Effect(s) left uncertain: a person says whether each happened.","count":1}],"completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: paused."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":4096,"proxy_bytes_by_kind":[{"kind":"datacenter","bytes":4096}],"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"warnings":[{"code":"clean_up_rules_fallback","message":"The Run''s Clean-up rules are not the version asked for: the Run''s recorded Clean-up rules, 6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b, is not on this machine, and no source the Run names fetches it: the Run holds to the embedded part, sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca, instead."},{"code":"storage_low","message":"The run folder''s filesystem met the `low` storage level.","sessions":["laptop"],"folder":"runs/paused"}],"clean_up_rules":{"version":"6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b","published_at":"2026-01-05T08:00:51.361Z","switches":[{"from_version":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","to_version":"6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b","published_at":"2026-01-05T08:00:51.361Z","switched_at":"2026-01-05T09:00:51.361Z"}]},"nothing_done":{"reason":"nothing_pending"},"uncertain_effects":[{"entry":"1","key":"label","request":null,"reason":"interrupted","first_command":"Input.dispatchMouseEvent","since":"2026-01-05T09:00:01Z"}],"redone":{"attempts":1,"batch_writes":2}}','synced',X'F3153FFDBD61F76751FEA8EA99BC6FC5',1);
+INSERT INTO "run" VALUES('paused','collie','collie','os_user',1,'{}','stopped','{"kind":"pause"}','needs_review','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z',NULL,'[]',17,'{"kind":"browser_host","browser_host":"laptop"}','6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b','2026-01-05T08:00:51.361Z','{}','{}',0,'Waiting for the next page','{"reason":"nothing_pending"}','{"attempts":1,"batch_writes":2}','{"run_id":"paused","lifecycle":"stopped","stop_reason":{"kind":"pause"},"verdict":"needs_review","verdict_reasons":[{"code":"uncertain_effects","message":"1 Effect(s) left uncertain: a person says whether each happened.","count":1}],"completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: paused."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":4096,"proxy_bytes_by_kind":[{"kind":"datacenter","bytes":4096}],"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"warnings":[{"code":"clean_up_rules_fallback","message":"The Run''s Clean-up rules are not the version asked for: the Run''s recorded Clean-up rules, 6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b, is not on this machine, and no source the Run names fetches it: the Run holds to the embedded part, sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca, instead."},{"code":"storage_low","message":"The run folder''s filesystem met the `low` storage level.","sessions":["laptop"],"folder":"runs/paused"},{"code":"file_write_failed","message":"The Response recording replaced `recording.warc`, but synchronizing its folder failed.","path":"recording.warc","details":{"durability":"uncertain","os_code":"EACCES","path":"recording.warc","reason":"permission_denied","replaced":true,"side":"program"}}],"clean_up_rules":{"version":"6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b","published_at":"2026-01-05T08:00:51.361Z","switches":[{"from_version":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","to_version":"6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b","published_at":"2026-01-05T08:00:51.361Z","switched_at":"2026-01-05T09:00:51.361Z"}]},"nothing_done":{"reason":"nothing_pending"},"uncertain_effects":[{"entry":"1","key":"label","request":null,"reason":"interrupted","first_command":"Input.dispatchMouseEvent","since":"2026-01-05T09:00:01Z"}],"redone":{"attempts":1,"batch_writes":2}}','synced',X'F3153FFDBD61F76751FEA8EA99BC6FC5',1);
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 INSERT INTO "run_files" VALUES(1,'download','books.csv','a5413d351b5da27721fae2446832bdbb181cf8c62f5131ba4101d4f47bcb8f56',22);
@@ -563,10 +592,13 @@ CREATE TABLE warnings (
         code TEXT NOT NULL,
         message TEXT NOT NULL,
         sessions TEXT NOT NULL,
-        folder TEXT
+        folder TEXT,
+        path TEXT,
+        details TEXT
     ) STRICT;
-INSERT INTO "warnings" VALUES(1,'clean_up_rules_fallback','The Run''s Clean-up rules are not the version asked for: the Run''s recorded Clean-up rules, 6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b, is not on this machine, and no source the Run names fetches it: the Run holds to the embedded part, sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca, instead.','[]',NULL);
-INSERT INTO "warnings" VALUES(2,'storage_low','The run folder''s filesystem met the `low` storage level.','["laptop"]','runs/paused');
+INSERT INTO "warnings" VALUES(1,'clean_up_rules_fallback','The Run''s Clean-up rules are not the version asked for: the Run''s recorded Clean-up rules, 6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b, is not on this machine, and no source the Run names fetches it: the Run holds to the embedded part, sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca, instead.','[]',NULL,NULL,NULL);
+INSERT INTO "warnings" VALUES(2,'storage_low','The run folder''s filesystem met the `low` storage level.','["laptop"]','runs/paused',NULL,NULL);
+INSERT INTO "warnings" VALUES(3,'file_write_failed','The Response recording replaced `recording.warc`, but synchronizing its folder failed.','[]',NULL,'recording.warc','{"durability":"uncertain","os_code":"EACCES","path":"recording.warc","reason":"permission_denied","replaced":true,"side":"program"}');
 CREATE TABLE work_item_positions (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             reserved INTEGER NOT NULL
@@ -591,6 +623,14 @@ CREATE TABLE work_items (
             forefront INTEGER,
             initial_interval_ms INTEGER
         ) STRICT;
+CREATE INDEX idx_batch_deliveries_position
+            ON batch_deliveries (position, delivery_seq DESC);
+CREATE INDEX idx_batch_positions_crawl_request
+            ON batch_positions (crawl_request_id)
+            WHERE crawl_request_id IS NOT NULL;
+CREATE INDEX idx_batch_positions_duplicate_of
+            ON batch_positions (duplicate_of_request_id)
+            WHERE duplicate_of_request_id IS NOT NULL;
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pending_sink_notifications
          ON notification_deliveries (state, attempt, sink_notification_id)

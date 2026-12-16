@@ -22,6 +22,7 @@ use crate::connection::{ClientConnection, Core};
 use crate::error::Error;
 use crate::generated::handles::Run;
 use crate::limits::Limits;
+use crate::run::{DispatchFlag, StartDispatch, impl_start_dispatch_methods};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
 
 /// What a handler-less start runs.
@@ -50,6 +51,7 @@ pub struct HandlerlessStart {
     timeout: RunTimeout,
     detached: bool,
     group_member: Option<String>,
+    dispatch: StartDispatch,
 }
 
 impl HandlerlessStart {
@@ -75,6 +77,7 @@ impl HandlerlessStart {
             timeout: RunTimeout::Setting,
             detached: false,
             group_member: None,
+            dispatch: StartDispatch::default(),
         }
     }
 
@@ -140,6 +143,8 @@ impl HandlerlessStart {
         self.group_member = Some(member.into());
         self
     }
+
+    impl_start_dispatch_methods!();
 }
 
 impl IntoFuture for HandlerlessStart {
@@ -155,12 +160,14 @@ impl IntoFuture for HandlerlessStart {
             .within(SettingScope::Run)
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
         let detached = self.detached;
+        let dispatch = self.dispatch;
         match self.target {
             Target::Recipe(recipe) => Box::pin(crate::run::start_recorded(
                 self.core,
                 RECIPE_START.name,
                 self.recording,
                 detached,
+                dispatch,
                 checked,
                 move |(settings, timeout), recording, recording_bytes, project| RecipeStartParams {
                     recipe,
@@ -181,6 +188,7 @@ impl IntoFuture for HandlerlessStart {
                 CATALOG_RUN_START.name,
                 self.recording,
                 detached,
+                dispatch,
                 checked,
                 move |(settings, timeout), recording, recording_bytes, project| {
                     CatalogRunStartParams {

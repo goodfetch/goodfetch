@@ -244,6 +244,53 @@ class AsyncRunView:
         )
         return result_of(RunReport, raw)
 
+    async def stop(
+        self,
+        *,
+        timeout: int | None = None,
+        expected_instance: str | None = None,
+        resend: bool = True,
+    ) -> RunReport:
+        """Stops the Run at its next safe point (`run.stop`, ADR 0081).
+
+        Stops a Run at its next safe point with a Checkpoint, `stopped` and
+        `incomplete` as an abort by its program, resumable by its Run ID, and
+        answers its Run report; an ended Run's report is answered as it is. By
+        default, waiting for the safe point is bounded by `timeout.close` and
+        the safe point then waits up to `timeout.close` for any running Effect
+        bodies to settle; an explicit `timeout` bounds the whole wait (or
+        `null` for no bound). Past the bound, the call fails with
+        `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
+
+        Does not take the Run's writer lock. When `expected_instance` is set,
+        the applying owner verifies continuity atomically with the stop so
+        discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.stop", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._ensure_open("run.stop")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunInstance,
+            RunReport,
+            RunStopParams,
+        )
+
+        params = RunStopParams(run_id=RunId(self._id))
+        if timeout is not None:
+            params.timeout = timeout
+        if expected_instance is not None:
+            params.expected_instance = RunInstance(expected_instance)
+        raw = await self._connection.call(
+            "run.stop",
+            params,
+            timeout_setting="timeout.close" if timeout is not None else None,
+            resend=resend,
+        )
+        return result_of(RunReport, raw)
+
     async def trace(self) -> AsyncRunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
 
@@ -283,9 +330,11 @@ class AsyncRunView:
         any other engine writes nothing on its own machine and sends the file in
         `$/chunk` notifications of at most 64 KiB, one per credit granted with
         `$/credit`, for the SDK to write. A Run that recorded no responses
-        raises `recording_invalid`. A path that cannot be written raises
-        `path_not_writable`, and full or failing storage `file_write_failed`,
-        leaving the path as it was.
+        raises `recording_invalid`. Before replacement, a path that cannot be
+        written raises `path_not_writable` and full or failing storage
+        `file_write_failed`, leaving the path as it was; if folder
+        synchronization fails after replacement, raises `file_write_failed`
+        with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -383,6 +432,43 @@ class RunView:
         except LoopStopped:
             raise closed_error("run.report") from None
 
+    def stop(
+        self,
+        *,
+        timeout: int | None = None,
+        expected_instance: str | None = None,
+        resend: bool = True,
+    ) -> RunReport:
+        """Stops the Run at its next safe point (`run.stop`, ADR 0081).
+
+        Stops a Run at its next safe point with a Checkpoint, `stopped` and
+        `incomplete` as an abort by its program, resumable by its Run ID, and
+        answers its Run report; an ended Run's report is answered as it is. By
+        default, waiting for the safe point is bounded by `timeout.close` and
+        the safe point then waits up to `timeout.close` for any running Effect
+        bodies to settle; an explicit `timeout` bounds the whole wait (or
+        `null` for no bound). Past the bound, the call fails with
+        `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
+
+        Does not take the Run's writer lock. When `expected_instance` is set,
+        the applying owner verifies continuity atomically with the stop so
+        discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        try:
+            return self._loop.call(
+                functools.partial(
+                    self._view.stop,
+                    timeout=timeout,
+                    expected_instance=expected_instance,
+                    resend=resend,
+                )
+            )
+        except LoopStopped:
+            raise closed_error("run.stop") from None
+
     def trace(self) -> RunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
 
@@ -412,9 +498,11 @@ class RunView:
         any other engine writes nothing on its own machine and sends the file in
         `$/chunk` notifications of at most 64 KiB, one per credit granted with
         `$/credit`, for the SDK to write. A Run that recorded no responses
-        raises `recording_invalid`. A path that cannot be written raises
-        `path_not_writable`, and full or failing storage `file_write_failed`,
-        leaving the path as it was.
+        raises `recording_invalid`. Before replacement, a path that cannot be
+        written raises `path_not_writable` and full or failing storage
+        `file_write_failed`, leaving the path as it was; if folder
+        synchronization fails after replacement, raises `file_write_failed`
+        with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

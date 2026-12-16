@@ -101,9 +101,11 @@ export class Checkpoint {
    * other engine writes nothing on its own machine and sends the file in
    * `$/chunk` notifications of at most 64 KiB, one per credit granted with
    * `$/credit`, for the SDK to write. Answers the file's size, its SHA-256
-   * digest and its run epoch. A path that cannot be written raises
-   * `path_not_writable`, and full or failing storage `file_write_failed`,
-   * leaving the path as it was.
+   * digest and its run epoch. Before replacement, a path that cannot be written
+   * raises `path_not_writable` and full or failing storage `file_write_failed`,
+   * leaving the path as it was; if folder synchronization fails after
+   * replacement, raises `file_write_failed` with `replaced: true` and
+   * `durability: "uncertain"`.
    *
    * @experimental
    */
@@ -182,8 +184,11 @@ export class RunTrace {
    * other engine writes nothing on its own machine and sends the file in
    * `$/chunk` notifications of at most 64 KiB, one per credit granted with
    * `$/credit`, for the SDK to write. Answers the file's size and its SHA-256
-   * digest. A path that cannot be written raises `path_not_writable`, and full
-   * or failing storage `file_write_failed`, leaving the path as it was.
+   * digest. Before replacement, a path that cannot be written raises
+   * `path_not_writable` and full or failing storage `file_write_failed`,
+   * leaving the path as it was; if folder synchronization fails after
+   * replacement, raises `file_write_failed` with `replaced: true` and
+   * `durability: "uncertain"`.
    *
    * @experimental
    */

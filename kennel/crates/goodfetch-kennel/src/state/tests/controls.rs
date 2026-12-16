@@ -241,7 +241,7 @@ fn stop_abort_and_retry_failed_ask_first_naming_the_run_and_the_consequence(
 }
 
 #[rstest]
-#[case::stop(Control::Stop, Call::Stop(RunStopParams { run_id: run_id("crawl-7"), timeout: None }))]
+#[case::stop(Control::Stop, Call::Stop(RunStopParams { run_id: run_id("crawl-7"), timeout: None, expected_instance: None }))]
 #[case::abort(Control::Abort, Call::Abort(RunAbortParams { run_id: run_id("crawl-7"), forwarded: false }))]
 #[case::retry_failed(
     Control::RetryFailed,
@@ -276,7 +276,8 @@ fn with_the_stop_confirmation_off_stop_asks_nothing_and_abort_still_asks() {
         stop,
         [Effect::Call(Call::Stop(RunStopParams {
             run_id: run_id("a-run"),
-            timeout: None
+            timeout: None,
+            expected_instance: None,
         }))]
     );
     assert_eq!(confirmation(abort).confirm, "Abort");

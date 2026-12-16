@@ -3,11 +3,53 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
 export interface FoxhoundOperationTypes {
+  /**
+   * Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+   *
+   * @experimental
+   */
+  "batch.append": { params: BatchAppendParams; result: BatchAppended };
+  /**
+   * Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
+   *
+   * @experimental
+   */
+  "batch.deliver": { params: BatchDeliverParams; result: BatchDeliveriesPage };
+  /**
+   * Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
+   *
+   * @experimental
+   */
+  "batch.retry": { params: BatchRetryParams; result: BatchRetried };
+  /**
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
+   *
+   * @experimental
+   */
+  "batch.snapshot": { params: BatchSnapshotParams; result: BatchSnapshotPage };
+  /**
+   * Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  "batch.start": { params: BatchStartParams; result: BatchStarted };
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  "crawl.map": { params: CrawlMapParams; result: CrawlMapResult };
+  /**
+   * Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.
+   *
+   * @experimental
+   */
+  "crawl.read": { params: CrawlReadParams; result: CrawlReadResult };
   /**
    * Runs one Label's handler as the crawl wired it on one saved document or Response recording, in a Run of its own with one attempt, no Frontier, no Hooks, no commit and no fetch (ADR 0105). Applies ADR 0093's status rules and Label tier rules, serves `crawl_request.handle` to the calling Connection, and returns how the attempt ended together with every Record, enqueue, seed, Key-value store write, Effect and Usage the attempt staged, kept even when it ended early.
    *
@@ -99,7 +141,7 @@ export interface FoxhoundOperationTypes {
    */
   "dataset.search": { params: DatasetSearchParams; result: DatasetSearchPage };
   /**
-   * Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   * Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
    *
    * @experimental
    */
@@ -129,7 +171,7 @@ export interface FoxhoundOperationTypes {
    */
   "run.add_seeds": { params: RunAddSeedsParams; result: RunSeedsAdded };
   /**
-   * Writes an Export of one Dataset of a crawl's Run: the Records it committed when the call is made, in number order, in the format named, as its `format` value says: a table (`csv`, `xlsx`, `html_table`, `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one column per field seen in any of its Records, in first-seen order, and one row per Record. Every text Export is UTF-8 with no BOM unless `export.csv.bom` puts one on CSV, characters written as themselves (a character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each value as it was committed: a table cell holds a string as its text, a number, `true` or `false` as JSON writes it, nothing for `null` or a field its Record lacks, and an object or array as its JSON text, or, in CSV under `export.csv.nested: flatten`, an object's fields in dotted columns. A Record whose page was read past a Wall carries its Wall marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall` field in every format but the feeds, where it is a category of the scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true` writes only those Records, `false` only the others. `compression` `gzip` or `zstd` compresses the whole file. Its `settings` and `project` are the run layer and the project configuration its `export.*` settings resolve under; a value the format cannot take fails with `setting_invalid`. Answers the Export, with its Record count, its last Record's number, its size, its SHA-256 and the run epoch of the Run's state it was written from, only once its file is whole in the Run's folder, where `export.save_as` and `export.stream` read it. Records committed after the call starts are not in it. A write the engine's storage refuses fails with `file_write_failed`, side `engine`, leaving no unfinished file, as does a call while that storage is at the `critical` level, before any byte is written. A Dataset the crawl does not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's limits, with `sheet_capacity_exceeded`.
+   * Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
    *
    * @experimental
    */
@@ -147,13 +189,13 @@ export interface FoxhoundOperationTypes {
    */
   "run.outcomes": { params: RunOutcomesParams; result: CrawlRequestOutcomes };
   /**
-   * Reads the committed Records of one Dataset of a crawl's Run in number order, from the first, or after the number `after`, which resumes a reader from the last Record it handled. Each Record goes in a `$/record` notification with its number, its value, its request's ID and URL and when it was committed, one per credit granted with `$/credit`. While the Run is live it follows the Run, sending each Record once it commits; once the Run has ended, or has no live writer, and every Record is sent, it answers how many it sent and the last one's number. With `through`, such as the number `dataset.page` answers as the last committed, it reads no Record numbered past it and answers once it sent every Record through it, a live Run's included. Records are read from the Run's committed state on a connection of their own, so a reader that grants no credit never slows the crawl. With `wall` set to `true` it reads only the Records whose page was read past a Wall, which their Provenance marks, and with `false` only the others (ADR 0052). A Dataset the crawl does not declare fails with `dataset_unknown`.
+   * Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.
    *
    * @experimental
    */
   "run.records": { params: RunRecordsParams; result: RecordsRead };
   /**
-   * Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after `after`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says `ended` once the Run has ended, or has no live writer, and no entry follows. With `through`, such as the `rejected` count `dataset.list` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says `ended` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with `dataset_unknown`.
+   * Reads a crawl Dataset's rejected Records in commit order from the start or after `after`, with rejection reason, paths, Hook, and request metadata. Follows a live Run unless bounded by `through`, never slows the Run, and fails with `dataset_unknown`.
    *
    * @experimental
    */
@@ -165,7 +207,7 @@ export interface FoxhoundOperationTypes {
    */
   "run.report_so_far": { params: RunParams; result: RunReportSoFar };
   /**
-   * Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is `failed`, and with `blocked` also `blocked`: exactly those `run.failed_requests` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to `running` under `settings`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with `run_interrupted`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with `label_unknown`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to `running`. It is not sent again after a lost Connection, which fails it with `connection_lost`: `run.failed_requests` then lists the requests still to retry.
+   * Re-admits every crawl request whose latest outcome is `failed` (and `blocked` when `blocked: true`) in the same Run, preserving ID, Label, Payload, and depth with fresh retries; skips are never re-admitted. Reopens an ended Run under `settings`. Fails with `run_interrupted` or `label_unknown`.
    *
    * @experimental
    */
@@ -205,6 +247,13 @@ const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecate
 
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {
+  "batch.append": EXPERIMENTAL,
+  "batch.deliver": EXPERIMENTAL,
+  "batch.retry": EXPERIMENTAL,
+  "batch.snapshot": EXPERIMENTAL,
+  "batch.start": EXPERIMENTAL,
+  "crawl.map": EXPERIMENTAL,
+  "crawl.read": EXPERIMENTAL,
   "crawl.run_handler": EXPERIMENTAL,
   "crawl.run_hook": EXPERIMENTAL,
   "crawl.serve": EXPERIMENTAL,
@@ -241,6 +290,13 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
 export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationTypes, string>> = {
+  "batch.append": "batch.append",
+  "batch.deliver": "batch.deliver",
+  "batch.retry": "batch.retry",
+  "batch.snapshot": "batch.snapshot",
+  "batch.start": "batch.start",
+  "crawl.map": "crawl.map",
+  "crawl.read": "crawl.read",
   "crawl.run_handler": "crawl.runHandler",
   "crawl.run_hook": "crawl.runHook",
   "crawl.serve": "crawl.serve",
@@ -277,6 +333,13 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
 
 /** The class of each of Foxhound's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
 export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTypes, "read" | "idempotent_write" | "effect">> = {
+  "batch.append": "effect",
+  "batch.deliver": "read",
+  "batch.retry": "effect",
+  "batch.snapshot": "read",
+  "batch.start": "effect",
+  "crawl.map": "read",
+  "crawl.read": "effect",
   "crawl.run_handler": "idempotent_write",
   "crawl.run_hook": "idempotent_write",
   "crawl.serve": "idempotent_write",
@@ -317,6 +380,80 @@ export class FoxhoundOperations {
 
   constructor(caller: Caller<FoxhoundOperationTypes>) {
     this.#caller = caller;
+  }
+
+  /**
+   * Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+   *
+   * @experimental
+   */
+  batchAppend(params: BatchAppendParams, options: CallOptions = {}): Promise<BatchAppended> {
+    warnExperimental("batch.append");
+    return this.#caller.call("batch.append", params, options);
+  }
+
+  /**
+   * Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
+   *
+   * @experimental
+   */
+  batchDeliver(params: BatchDeliverParams, options: CallOptions = {}): Promise<BatchDeliveriesPage> {
+    warnExperimental("batch.deliver");
+    return this.#caller.call("batch.deliver", params, options);
+  }
+
+  /**
+   * Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
+   *
+   * @experimental
+   */
+  batchRetry(params: BatchRetryParams): Promise<BatchRetried> {
+    warnExperimental("batch.retry");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("batch.retry", params, {});
+  }
+
+  /**
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
+   *
+   * @experimental
+   */
+  batchSnapshot(params: BatchSnapshotParams, options: CallOptions = {}): Promise<BatchSnapshotPage> {
+    warnExperimental("batch.snapshot");
+    return this.#caller.call("batch.snapshot", params, options);
+  }
+
+  /**
+   * Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  batchStart(params: BatchStartParams, options: CallOptions = {}): Promise<BatchStarted> {
+    warnExperimental("batch.start");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("batch.start", params, options);
+  }
+
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  crawlMap(params: CrawlMapParams, options: CallOptions = {}): Promise<CrawlMapResult> {
+    warnExperimental("crawl.map");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("crawl.map", params, options);
+  }
+
+  /**
+   * Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.
+   *
+   * @experimental
+   */
+  crawlRead(params: CrawlReadParams, options: CallOptions = {}): Promise<CrawlReadResult> {
+    warnExperimental("crawl.read");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("crawl.read", params, options);
   }
 
   /**
@@ -473,7 +610,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   * Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
    *
    * @experimental
    */
@@ -523,7 +660,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Writes an Export of one Dataset of a crawl's Run: the Records it committed when the call is made, in number order, in the format named, as its `format` value says: a table (`csv`, `xlsx`, `html_table`, `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one column per field seen in any of its Records, in first-seen order, and one row per Record. Every text Export is UTF-8 with no BOM unless `export.csv.bom` puts one on CSV, characters written as themselves (a character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each value as it was committed: a table cell holds a string as its text, a number, `true` or `false` as JSON writes it, nothing for `null` or a field its Record lacks, and an object or array as its JSON text, or, in CSV under `export.csv.nested: flatten`, an object's fields in dotted columns. A Record whose page was read past a Wall carries its Wall marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall` field in every format but the feeds, where it is a category of the scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true` writes only those Records, `false` only the others. `compression` `gzip` or `zstd` compresses the whole file. Its `settings` and `project` are the run layer and the project configuration its `export.*` settings resolve under; a value the format cannot take fails with `setting_invalid`. Answers the Export, with its Record count, its last Record's number, its size, its SHA-256 and the run epoch of the Run's state it was written from, only once its file is whole in the Run's folder, where `export.save_as` and `export.stream` read it. Records committed after the call starts are not in it. A write the engine's storage refuses fails with `file_write_failed`, side `engine`, leaving no unfinished file, as does a call while that storage is at the `critical` level, before any byte is written. A Dataset the crawl does not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's limits, with `sheet_capacity_exceeded`.
+   * Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
    *
    * @experimental
    */
@@ -554,7 +691,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Reads the committed Records of one Dataset of a crawl's Run in number order, from the first, or after the number `after`, which resumes a reader from the last Record it handled. Each Record goes in a `$/record` notification with its number, its value, its request's ID and URL and when it was committed, one per credit granted with `$/credit`. While the Run is live it follows the Run, sending each Record once it commits; once the Run has ended, or has no live writer, and every Record is sent, it answers how many it sent and the last one's number. With `through`, such as the number `dataset.page` answers as the last committed, it reads no Record numbered past it and answers once it sent every Record through it, a live Run's included. Records are read from the Run's committed state on a connection of their own, so a reader that grants no credit never slows the crawl. With `wall` set to `true` it reads only the Records whose page was read past a Wall, which their Provenance marks, and with `false` only the others (ADR 0052). A Dataset the crawl does not declare fails with `dataset_unknown`.
+   * Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.
    *
    * @experimental
    */
@@ -564,7 +701,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after `after`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says `ended` once the Run has ended, or has no live writer, and no entry follows. With `through`, such as the `rejected` count `dataset.list` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says `ended` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with `dataset_unknown`.
+   * Reads a crawl Dataset's rejected Records in commit order from the start or after `after`, with rejection reason, paths, Hook, and request metadata. Follows a live Run unless bounded by `through`, never slows the Run, and fails with `dataset_unknown`.
    *
    * @experimental
    */
@@ -584,7 +721,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is `failed`, and with `blocked` also `blocked`: exactly those `run.failed_requests` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to `running` under `settings`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with `run_interrupted`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with `label_unknown`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to `running`. It is not sent again after a lost Connection, which fails it with `connection_lost`: `run.failed_requests` then lists the requests still to retry.
+   * Re-admits every crawl request whose latest outcome is `failed` (and `blocked` when `blocked: true`) in the same Run, preserving ID, Label, Payload, and depth with fresh retries; skips are never re-admitted. Reopens an ended Run under `settings`. Fails with `run_interrupted` or `label_unknown`.
    *
    * @experimental
    */

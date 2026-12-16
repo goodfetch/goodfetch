@@ -39,6 +39,52 @@
 //! ```
 #![warn(missing_docs)]
 
+/// Shared async Run-builder setters (`tags`, `limits`, `timeout`,
+/// `no_timeout`, `settings`, `recording`) for Foxhound openers whose `params`
+/// carry `tags`, `limits`, and `recording` alongside `settings: Settings` and
+/// `timeout: RunTimeout`.
+macro_rules! impl_run_builder_methods {
+    () => {
+        /// Tags the Run, in place of any tags given before.
+        pub fn tags(mut self, tags: Tags) -> Self {
+            self.params.tags = tags;
+            self
+        }
+
+        /// Sets the Run's own `limits`, in place of any given before (ADR 0080).
+        pub fn limits(mut self, limits: Limits) -> Self {
+            self.params.limits = limits.into();
+            self
+        }
+
+        /// Bounds how long the Run may last, in place of `timeout.run` (ADR 0080).
+        /// A zero duration fails with `setting_invalid` before anything is sent.
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = RunTimeout::After(timeout);
+            self
+        }
+
+        /// Lets the Run last as long as it takes, whatever `timeout.run` says.
+        pub fn no_timeout(mut self) -> Self {
+            self.timeout = RunTimeout::Unbounded;
+            self
+        }
+
+        /// Sets the Run's own settings, in place of any given before (ADR 0083).
+        pub fn settings(mut self, settings: Settings) -> Self {
+            self.settings = settings;
+            self
+        }
+
+        /// Sets the Response recording the Run replays or records (ADR 0105).
+        pub fn recording(mut self, recording: Recording) -> Self {
+            self.params.recording = Some(recording);
+            self
+        }
+    };
+}
+
+mod batch;
 pub mod blocking;
 mod composition;
 mod crawl;
@@ -46,12 +92,19 @@ mod crawl_requests;
 #[cfg(feature = "executable")]
 pub mod executable;
 mod foxhound;
+mod map;
+mod read;
 mod sample;
+mod selection;
 pub mod settings;
 mod sync;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
+pub use batch::{
+    AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
+    StartBatch,
+};
 pub use composition::{composition, composition_with};
 pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
@@ -65,13 +118,25 @@ pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
-    Effect, EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
-    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator,
-    LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page, Query, RawCall,
-    Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
-    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
-    TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
-    verify_webhook, verify_webhook_with,
+    DispatchDecision, Effect, EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange,
+    FieldValues, HandlerlessStart, Identities, InspectRunOutcome, InspectRunsOptions,
+    KeyValueStore, KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorQuery,
+    LocatorRegex, Money, MoneyError, Page, PlannedRun, Query, RawCall, Response, RoleOptions, Run,
+    RunSelection, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError,
+    SecretPlaceholder, SecretRequest, SelectedRunKind, SelectedRunSpec, SelectionCancel,
+    SelectionReview, Session, Start, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
+    StopRunTarget, StopRunsOptions, StoredBytes, TextInput, TextMatch, TextOptions, UnsentReason,
+    UsageKind, VerifyWebhookOptions, events, inspect_runs, logging, new_planned_run_id, schemars,
+    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
+};
+pub use goodfetch_protocol::foxhound::batch::{
+    AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,
+    BATCH_DEFAULT_MAX_BYTES, BATCH_DEFAULT_PAGE_LIMIT, BATCH_MAX_PAGE_LIMIT, BatchAppendParams,
+    BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchDeliveryItem, BatchDeliveryKind,
+    BatchInput, BatchInputReceipt, BatchRetried, BatchRetryParams, BatchSnapshotEntry,
+    BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlRequestId,
+    CursorInvalidDetails, DatasetRecordRef, DatasetSequence, DeliveryCursor, InputPosition,
+    PositionCorrelation,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;
@@ -89,6 +154,11 @@ pub use goodfetch_protocol::foxhound::frontier::{
     NotAddedReason, PathBudget,
 };
 pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;
+pub use goodfetch_protocol::foxhound::map::{
+    AdmissionDecision, CandidateSourceOccurrence, CrawlMapParams, CrawlMapResult, MapCandidate,
+    MapLimits, MapOmission, MapOmissionKind, MapPriority, MapPriorityRule, MapSourceKind,
+    MapSourceOutcome, MapSourceStatus, MapSources, MapStatus,
+};
 /// Foxhound's Notification events, each a value of [`NotificationEvent`]
 /// (ADR 0095).
 pub use goodfetch_protocol::foxhound::notifications as notification_event;
@@ -98,6 +168,7 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 };
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+pub use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
     CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar, SinkReport,
@@ -117,7 +188,7 @@ pub use goodfetch_protocol::page::read::{
     UnreadField, UnreadReason, ValueField,
 };
 pub use goodfetch_protocol::run::{
-    CatalogTarget, Recording, RecordingMode, RunId, RunReport, StartedAs, Tags,
+    CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs, Tags,
 };
 pub use goodfetch_protocol::schedule::{
     CronTrigger, EveryTrigger, PreviewOccurrence, RecipeTarget, RunTarget,
@@ -128,6 +199,12 @@ pub use goodfetch_protocol::schedule::{
 };
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
+};
+pub use map::MapSite;
+pub use read::ReadUrl;
+pub use selection::{
+    CrawlSelection, CrawlSelectionReview, PlannedCrawl, SelectedCrawlSpec, StartCrawlOutcome,
+    StartCrawlSelectionOptions,
 };
 
 #[cfg(doctest)]

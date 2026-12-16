@@ -542,3 +542,67 @@ fn an_action_the_engine_answers_shows_nothing_more() {
 
     assert_eq!(lines(&state), before);
 }
+
+#[test]
+fn needs_you_orders_by_parsed_instant_across_offsets_then_id() {
+    let mut state = reached();
+    // Same instant in +02:00 and Z, plus a later instant that sorts earlier lexically.
+    state.apply(listed(&storage_level(
+        "storage:b-later",
+        "2026-11-03T09:30:00.600Z",
+    )));
+    state.apply(listed(&storage_level(
+        "storage:z-earliest",
+        "2026-11-03T11:30:00.500+02:00",
+    )));
+    state.apply(listed(&storage_level(
+        "storage:a-tie",
+        "2026-11-03T09:30:00.500Z",
+    )));
+
+    let ids: Vec<String> = choices(&state)
+        .into_iter()
+        .filter_map(|(_, choice)| match choice {
+            Choice::NeedsYou {
+                item,
+                action: Action::Dismiss,
+            } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        ["storage:a-tie", "storage:z-earliest", "storage:b-later"]
+    );
+}
+
+#[test]
+fn a_raise_confirmed_after_its_item_was_removed_raises_nothing_and_dismiss_starts_nothing() {
+    let mut state = reached();
+    state.apply(listed(&limit_stopped(None, None, 500)));
+    let confirmation = asked(state.choose(raise()));
+
+    // Limit retired or raised elsewhere -> item removed before confirmation completes.
+    state.apply(Input::Events(vec![DaemonEvent::NeedsYou(
+        serde_json::from_value(json!({
+            "change": "removed",
+            "id": LIMIT_ITEM,
+            "reason": "resolved",
+        }))
+        .unwrap(),
+    )]));
+    assert_eq!(state.confirmed(confirmation), []);
+
+    // Re-list and verify Dismiss only calls needs_you.dismiss (no permission grant, no Run start).
+    state.apply(listed(&limit_stopped(None, None, 500)));
+    let dismissed_effects = state.choose(Choice::NeedsYou {
+        item: LIMIT_ITEM.to_owned(),
+        action: Action::Dismiss,
+    });
+    assert_eq!(
+        dismissed_effects,
+        [Effect::Call(Call::Dismiss(NeedsYouDismissParams {
+            item: LIMIT_ITEM.to_owned(),
+        }))]
+    );
+}

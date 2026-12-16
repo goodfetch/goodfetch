@@ -26,6 +26,9 @@ xtask() {
 
 case "$part" in
   build)
+    # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation so
+    # peak RSS stays inside 16 GiB hosted runners.
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
     selection=$(xtask affected --base HEAD^1 --head HEAD)
     targets=$(output_value bench-targets "$selection")
     xtask perf build --base HEAD^1 --bench-targets "$targets"

@@ -696,6 +696,24 @@ impl SitePreferences {
         )
     }
 
+    /// Evaluates robots.txt rules in `copy` for `request` to `url` without
+    /// fetching additional signal files or mutating Run state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when `site_preferences.respect_robots_txt` is on and
+    /// `copy` disallows `url`, is unreachable, or requests a Crawl-delay above
+    /// `site_preferences.max_crawl_delay`.
+    pub fn judge_fetched(
+        &self,
+        request: Request,
+        url: &Url,
+        copy: &Fetched,
+    ) -> Result<Allowed, Refusal> {
+        let applying = applying(copy, self.operator.as_ref(), url);
+        self.by_robots_txt(request, url, &applying)
+    }
+
     /// What robots.txt's rules, as `applying` holds them, say of `request`
     /// to `url`.
     fn by_robots_txt(

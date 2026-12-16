@@ -61,7 +61,8 @@ use admission::add;
 use admission::admit_sitemap_seed;
 pub(crate) use admission::{
     Adding, Decided, Positions, SitemapHintPolicy, TrapJudgement, admit, admit_discovered_feeds,
-    admit_keyed, admit_seeds, read_sitemap, read_syndication, read_syndication_unchanged,
+    admit_keyed, admit_seeds, admit_with_proof, read_sitemap, read_syndication,
+    read_syndication_unchanged,
 };
 pub(crate) use handoff::{
     InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
@@ -1868,6 +1869,81 @@ pub(crate) fn readmit(
         reopen_item_outcome(connection, id, changed)?;
     }
     Ok(ids.into_iter().map(|(_, id)| id).collect())
+}
+
+/// Returns the subset of `ids` whose current status is re-admittable under
+/// `blocked`, ordered by `position ASC`.
+pub(crate) fn filter_readmittable_ids(
+    connection: &Connection,
+    ids: &[String],
+    blocked: bool,
+) -> rusqlite::Result<Vec<String>> {
+    if ids.is_empty() || !work_items_table_exists(connection)? {
+        return Ok(Vec::new());
+    }
+    let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");
+    connection
+        .prepare_cached(
+            "SELECT id FROM work_items
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND status IN (SELECT value FROM json_each(?2))
+             ORDER BY position ASC",
+        )?
+        .query_map((ids_json, statuses_json(blocked)), |row| row.get(0))?
+        .collect()
+}
+
+/// The distinct non-empty Labels of the work items in `ids` that [`readmit_ids`]
+/// would re-admit under `blocked`, in order.
+pub(crate) fn readmitted_labels_for_ids(
+    connection: &Connection,
+    ids: &[String],
+    blocked: bool,
+) -> rusqlite::Result<Vec<String>> {
+    if ids.is_empty() || !work_items_table_exists(connection)? {
+        return Ok(Vec::new());
+    }
+    let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");
+    connection
+        .prepare_cached(
+            "SELECT DISTINCT label FROM work_items
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND status IN (SELECT value FROM json_each(?2))
+               AND label <> ''
+             ORDER BY label",
+        )?
+        .query_map((ids_json, statuses_json(blocked)), |row| row.get(0))?
+        .collect()
+}
+
+/// Re-admits the work items in `ids` whose status [`readmitted`] names,
+/// answering the re-admitted IDs in `position` order (used by `batch.retry`).
+pub(crate) fn readmit_ids(
+    connection: &Connection,
+    ids: &[String],
+    blocked: bool,
+    changed: &mut Changed,
+) -> rusqlite::Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");
+    let mut reopened = connection
+        .prepare_cached(
+            "UPDATE work_items SET status = 'pending', error_code = NULL, retried_from = attempts
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND status IN (SELECT value FROM json_each(?2))
+             RETURNING id, position",
+        )?
+        .query_map((ids_json, statuses_json(blocked)), |row| {
+            Ok((row.get::<_, i64>(1)?, row.get(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    reopened.sort();
+    for (_, id) in &reopened {
+        reopen_item_outcome(connection, id, changed)?;
+    }
+    Ok(reopened.into_iter().map(|(_, id)| id).collect())
 }
 
 /// Returns every leased work item to pending without counting its attempt:

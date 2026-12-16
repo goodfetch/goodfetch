@@ -229,10 +229,20 @@ export function subscribePublished<Payload>(
   let held = 0;
   /** The events it lost since its queue was full. */
   let lost = 0;
+  /** Whether the listener has been explicitly closed or finished draining. */
+  let closed = false;
+  /** Whether the Subscription or arming call ended while held events still drain. */
+  let drainingEnd = false;
+  /** Error to report once held events finish draining (superseded by `lost > 0`). */
+  let endError: { readonly error: unknown } | undefined;
+
   // First, so that the Subscription is in flight before the engine arms the listener.
   const leave = shared.join({
     takes: (event) => event.event === listening.event && mine(event.data),
     take: (event) => {
+      if (closed || drainingEnd) {
+        return;
+      }
       if (lost > 0 || held >= bound) {
         lost += 1;
         return;
@@ -240,15 +250,29 @@ export function subscribePublished<Payload>(
       held += 1;
       delivery.take(event, () => {
         held -= 1;
-        if (held === 0 && lost > 0) {
-          lostEvents();
+        if (held === 0) {
+          if (lost > 0) {
+            lostEvents();
+          } else if (drainingEnd) {
+            finishDrain();
+          }
         }
       });
     },
     ended: (failure) => {
-      close();
-      if (failure !== undefined) {
-        listening.ended(failure.error);
+      if (closed || drainingEnd) {
+        return;
+      }
+      drainingEnd = true;
+      endError = failure;
+      leave();
+      cancel.abort();
+      if (held === 0) {
+        if (lost > 0) {
+          lostEvents();
+        } else {
+          finishDrain();
+        }
       }
     },
   });
@@ -257,15 +281,24 @@ export function subscribePublished<Payload>(
     // what the listener already took still reaches it.
     leave,
     (error: unknown) => {
-      if (!cancel.signal.aborted) {
-        close();
-        listening.ended(error);
+      if (!closed && !drainingEnd && !cancel.signal.aborted) {
+        drainingEnd = true;
+        endError = { error };
+        leave();
+        if (held === 0) {
+          if (lost > 0) {
+            lostEvents();
+          } else {
+            finishDrain();
+          }
+        }
       }
     },
   );
 
   function close(): void {
-    if (!cancel.signal.aborted) {
+    if (!closed) {
+      closed = true;
       cancel.abort();
       // First, so that the events it settles grant nothing on a Subscription it cancels.
       leave();
@@ -273,9 +306,20 @@ export function subscribePublished<Payload>(
     }
   }
 
+  function finishDrain(): void {
+    if (closed) {
+      return;
+    }
+    const failure = endError;
+    close();
+    if (failure !== undefined) {
+      listening.ended(failure.error);
+    }
+  }
+
   /** The listener got what it held while its queue was full: it is removed, and hears what it lost. */
   function lostEvents(): void {
-    if (cancel.signal.aborted) {
+    if (closed) {
       return;
     }
     close();

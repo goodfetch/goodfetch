@@ -12,34 +12,84 @@ use std::sync::Arc;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::ProductConnection;
 use goodfetch_collie_client::{Error, SecretRequest, blocking};
+use goodfetch_protocol::foxhound::batch::BatchInput;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
+pub use batch::{
+    AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
+    StartBatch,
+};
 pub use crawl::{
     AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, KeptResponse, ReadRecords,
     ReadRejectedRecords, StartCrawl,
 };
 pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
-    Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect, EventIter, Exchange,
-    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall,
-    Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
+    BlockingStartRunOutcome, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
+    EventIter, Exchange, HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator,
+    Page, Query, RawCall, Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session,
+    Start, events, inspect_runs, start_selection, stop_runs,
 };
 pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,
 };
+pub use map::MapSite;
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
+pub use read::ReadUrl;
 pub use seeds::{AddSeed, AddSeeds};
+pub use selection::{BlockingStartCrawlOutcome, start_crawl_selection};
 pub use view::CrawlRunView;
 
 use crate::crawl_requests::CrawlRequests;
 use crate::foxhound::{ConnectOptions, ENGINE};
 
+/// Forwards Run-scoped builder methods (`limits`, `timeout`, `no_timeout`,
+/// `settings`, `recording`) from a blocking builder wrapper to its async
+/// `self.inner` twin.
+macro_rules! forward_run_builder_methods {
+    () => {
+        /// Sets the Run's own `limits`.
+        pub fn limits(mut self, limits: Limits) -> Self {
+            self.inner = self.inner.limits(limits);
+            self
+        }
+
+        /// Bounds how long the Run may last (`timeout.run`).
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.inner = self.inner.timeout(timeout);
+            self
+        }
+
+        /// Lets the Run last as long as it takes, whatever `timeout.run` says.
+        pub fn no_timeout(mut self) -> Self {
+            self.inner = self.inner.no_timeout();
+            self
+        }
+
+        /// Sets the Run's own settings.
+        pub fn settings(mut self, settings: Settings) -> Self {
+            self.inner = self.inner.settings(settings);
+            self
+        }
+
+        /// Sets the Response recording the Run replays or records (ADR 0105).
+        pub fn recording(mut self, recording: Recording) -> Self {
+            self.inner = self.inner.recording(recording);
+            self
+        }
+    };
+}
+
+mod batch;
 mod crawl;
 mod export;
 mod hooks;
+mod map;
 mod outcomes;
+mod read;
 mod seeds;
+mod selection;
 mod view;
 
 /// A connection to Foxhound whose calls block: `foxhound.start().send()`
@@ -158,6 +208,64 @@ impl Foxhound {
         self.connection.start_catalog_run(target)
     }
 
+    /// Reads one URL directly as a single-seed code-free crawl without
+    /// following links, committing its Record to the Run's `pages` Dataset
+    /// and answering its metadata, requested formats, extracted fields and
+    /// outcome in one round trip. Refuses `dataset.records: false`, reserved
+    /// `#`-prefixed top-level fields and invalid XPath expressions before
+    /// visiting the URL.
+    ///
+    /// As [`crate::Foxhound::read`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn read(&self, url: impl Into<String>) -> ReadUrl {
+        ReadUrl::new(
+            crate::ReadUrl::new(self.linked.connection(), url.into()),
+            self.connection.clone(),
+        )
+    }
+
+    /// Maps allowed sitemaps and seed HTML without visiting candidates,
+    /// returning classified candidates, source statuses, and bounded omissions.
+    ///
+    /// As [`crate::Foxhound::map`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn map(&self, url: impl Into<String>) -> MapSite {
+        MapSite::new(
+            crate::MapSite::new(self.linked.connection(), url.into()),
+            self.connection.clone(),
+        )
+    }
+
+    /// Starts an indexed batch Run with an immutable input position per input,
+    /// returning outcomes in delivery order or pinned position-ordered
+    /// snapshots.
+    ///
+    /// As [`crate::Foxhound::start_batch`], which `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn start_batch(&self, inputs: impl IntoIterator<Item = BatchInput>) -> StartBatch {
+        StartBatch::new(
+            crate::StartBatch::new(self.linked.connection(), inputs.into_iter().collect()),
+            self.connection.clone(),
+        )
+    }
+
+    /// Opens a read-only view of the indexed batch Run `run_id` names, as
+    /// [`crate::Foxhound::open_batch`] does, with no round trip and no writer
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Foxhound::open_batch`].
+    pub fn open_batch(&self, run_id: &RunId) -> Result<BatchView, Error> {
+        let view = self.connection.open_run(run_id)?;
+        let async_view = self.linked.connection().open_run(run_id)?;
+        let inner = crate::BatchView::new(async_view, self.linked.connection().clone());
+        Ok(BatchView::new(inner, view, self.connection.clone()))
+    }
+
     /// Opens a view of the Run `run_id` names, as
     /// [`crate::Foxhound::open_run`] does, with no round trip, so nothing
     /// blocks.
@@ -231,6 +339,10 @@ impl Foxhound {
     /// As [`crate::Foxhound::close`].
     pub fn close(&self) -> Result<(), Error> {
         self.linked.close_blocking()
+    }
+
+    pub(crate) fn async_foxhound(&self) -> crate::Foxhound {
+        crate::Foxhound::from_parts(self.linked.clone(), Arc::clone(&self.crawl_requests))
     }
 }
 

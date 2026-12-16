@@ -14,7 +14,7 @@ use std::future::IntoFuture as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
+use goodfetch_collie_client::{Answer, BoxError, DispatchFlag, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
@@ -901,6 +901,33 @@ impl StartCrawl {
         }
     }
 
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(self) -> Self {
+        Self {
+            start: self.start.no_resend(),
+            ..self
+        }
+    }
+
+    /// Bounds the client wait for this start RPC call (#4870).
+    #[doc(hidden)]
+    pub fn dispatch_timeout(self, timeout: Duration) -> Self {
+        Self {
+            start: self.start.dispatch_timeout(timeout),
+            ..self
+        }
+    }
+
+    /// Sets `flag` once the start request has been written to the connection.
+    #[doc(hidden)]
+    pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
+        Self {
+            start: self.start.on_dispatch(flag),
+            ..self
+        }
+    }
+
     /// Starts the crawl's Run and blocks the calling thread until it is
     /// started.
     ///
@@ -1062,6 +1089,17 @@ pub struct CrawlRun {
 }
 
 impl CrawlRun {
+    pub(super) fn from_async(
+        inner: crate::CrawlRun,
+        connection: blocking::ClientConnection,
+    ) -> Self {
+        Self {
+            run: Run::from(inner.run().clone()),
+            inner,
+            connection,
+        }
+    }
+
     /// The Run's ID.
     pub fn id(&self) -> &RunId {
         self.inner.id()
@@ -1260,23 +1298,10 @@ impl CrawlRun {
         self.run.progress().typed()
     }
 
-    /// Reads the committed Records of one Dataset of a crawl's Run in
-    /// number order, from the first, or after the number `after`, which
-    /// resumes a reader from the last Record it handled. Each Record goes
-    /// in a `$/record` notification with its number, its value, its
-    /// request's ID and URL and when it was committed, one per credit
-    /// granted with `$/credit`. While the Run is live it follows the Run,
-    /// sending each Record once it commits; once the Run has ended, or has
-    /// no live writer, and every Record is sent, it answers how many it
-    /// sent and the last one's number. With `through`, such as the number
-    /// `dataset.page` answers as the last committed, it reads no Record
-    /// numbered past it and answers once it sent every Record through it, a
-    /// live Run's included. Records are read from the Run's committed state
-    /// on a connection of their own, so a reader that grants no credit
-    /// never slows the crawl. With `wall` set to `true` it reads only the
-    /// Records whose page was read past a Wall, which their Provenance
-    /// marks, and with `false` only the others (ADR 0052). A Dataset the
-    /// crawl does not declare fails with `dataset_unknown`.
+    /// Streams committed Records of a crawl Dataset in number order from the
+    /// start or after `after` via `$/record` notifications paced by `$/credit`.
+    /// Follows a live Run unless bounded by `through`, supports `wall`
+    /// filtering, never slows the crawl, and fails with `dataset_unknown`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -1303,19 +1328,10 @@ impl CrawlRun {
         )
     }
 
-    /// Reads one Dataset's rejection table from a crawl's committed state:
-    /// each Record rejected rather than committed, numbered from 1 in
-    /// commit order, with the Record as JSON, the reason, each issue's
-    /// path, the Hook when one rejected it, and the request's ID and URL.
-    /// It starts at the first entry, or after `after`, the number a reader
-    /// last handled. While the Run is live and nothing follows, it waits
-    /// for the next commit; a page says `ended` once the Run has ended, or
-    /// has no live writer, and no entry follows. With `through`, such as
-    /// the `rejected` count `dataset.list` answers, it reads no entry
-    /// numbered past it and never waits, a live Run's included: a page says
-    /// `ended` once it reaches that number or has read every committed
-    /// entry. A reader never slows the Run. A
-    /// Dataset the crawl does not declare fails with `dataset_unknown`.
+    /// Reads a crawl Dataset's rejected Records in commit order from the start
+    /// or after `after`, with rejection reason, paths, Hook, and request
+    /// metadata. Follows a live Run unless bounded by `through`, never slows
+    /// the Run, and fails with `dataset_unknown`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -1350,36 +1366,11 @@ impl CrawlRun {
         )
     }
 
-    /// Writes an Export of one Dataset of a crawl's Run: the Records it
-    /// committed when the call is made, in number order, in the format named,
-    /// as its `format` value says: a table (`csv`, `xlsx`, `html_table`,
-    /// `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one
-    /// column per field seen in any of its Records, in first-seen order, and
-    /// one row per Record. Every text Export is UTF-8 with no BOM unless
-    /// `export.csv.bom` puts one on CSV, characters written as themselves (a
-    /// character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each
-    /// value as it was committed: a table cell holds a string as its text, a
-    /// number, `true` or `false` as JSON writes it, nothing for `null` or a
-    /// field its Record lacks, and an object or array as its JSON text, or, in
-    /// CSV under `export.csv.nested: flatten`, an object's fields in dotted
-    /// columns. A Record whose page was read past a Wall carries its Wall
-    /// marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall`
-    /// field in every format but the feeds, where it is a category of the
-    /// scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true`
-    /// writes only those Records, `false` only the others. `compression`
-    /// `gzip` or `zstd` compresses the whole file. Its `settings` and
-    /// `project` are the run layer and the project configuration its
-    /// `export.*` settings resolve under; a value the format cannot take fails
-    /// with `setting_invalid`. Answers the Export, with its Record count, its
-    /// last Record's number, its size, its SHA-256 and the run epoch of the
-    /// Run's state it was written from, only once its file is whole in the
-    /// Run's folder, where `export.save_as` and `export.stream` read it.
-    /// Records committed after the call starts are not in it. A write the
-    /// engine's storage refuses fails with `file_write_failed`, side `engine`,
-    /// leaving no unfinished file, as does a call while that storage is at the
-    /// `critical` level, before any byte is written. A Dataset the crawl does
-    /// not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's
-    /// limits, with `sheet_capacity_exceeded`.
+    /// Writes a Dataset Export of committed Records in number order to the
+    /// Run's folder (`export.save_as` / `export.stream` read it). Supports
+    /// table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
+    /// `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
+    /// `file_write_failed`, or `sheet_capacity_exceeded`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///

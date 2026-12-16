@@ -209,6 +209,7 @@ fn the_kennel_pauses_stops_and_aborts_runs_another_connection_started() {
         Call::Stop(RunStopParams {
             run_id: run_id(runs[1]),
             timeout: None,
+            expected_instance: None,
         }),
         Call::Abort(RunAbortParams {
             run_id: run_id(runs[2]),

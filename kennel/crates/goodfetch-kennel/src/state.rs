@@ -109,6 +109,13 @@ pub enum Input {
     Events(Vec<DaemonEvent>),
     /// The live Runs' rows of the Run index, as `run.list` answered.
     LiveRuns(Vec<RunIndexRow>),
+    /// Unfiltered rows of the Run index for Runs reconciled after a resync.
+    ReconciledRuns {
+        /// The Run IDs requested for reconciliation in this call.
+        requested: BTreeSet<RunId>,
+        /// The authorized Run index rows returned for those IDs.
+        rows: Vec<RunIndexRow>,
+    },
     /// A Run's progress, as `run.progress` answered.
     Progress(RunProgress),
     /// The menu opened or closed.
@@ -406,6 +413,9 @@ pub struct State {
     failed: Option<Failed>,
     /// Bumped each time the live Runs' rows are to be read again.
     live_runs: Generation,
+    /// Runs that disappeared from a live resync and need an unfiltered Run
+    /// index lookup before inferring any terminal outcome.
+    reconciling: BTreeSet<RunId>,
     menu: Menu,
     /// Whether the details window's process runs.
     details_open: bool,
@@ -437,6 +447,7 @@ impl State {
             needs_you: BTreeMap::new(),
             failed: None,
             live_runs: Generation::default(),
+            reconciling: BTreeSet::new(),
             menu: Menu::Closed,
             details_open: false,
             drawn: None,
@@ -455,27 +466,8 @@ impl State {
                     self.event(event);
                 }
             }
-            Input::LiveRuns(rows) => {
-                let mut facts: BTreeMap<RunId, Facts> = rows
-                    .into_iter()
-                    .map(|row| {
-                        let facts = Facts {
-                            kind: row.kind,
-                            recipe: row.tags.reserved(RECIPE_TAG).map(str::to_owned),
-                            message: row.progress_message,
-                        };
-                        (row.run_id, facts)
-                    })
-                    .collect();
-                // A Run still listed that no longer runs keeps what its
-                // last row said: its name and whether it can resume.
-                for (id, kept) in std::mem::take(&mut self.facts) {
-                    if self.runs.contains_key(&id) {
-                        facts.entry(id).or_insert(kept);
-                    }
-                }
-                self.facts = facts;
-            }
+            Input::LiveRuns(rows) => self.apply_live_runs(rows),
+            Input::ReconciledRuns { requested, rows } => self.reconciled(&requested, rows),
             Input::Progress(progress) => self.progress(&progress),
             Input::Menu(change @ (MenuChange::Opened(at) | MenuChange::Unreported(at))) => {
                 self.menu = if matches!(change, MenuChange::Unreported(_)) {
@@ -551,6 +543,28 @@ impl State {
             }
         }
         effects
+    }
+
+    fn apply_live_runs(&mut self, rows: Vec<RunIndexRow>) {
+        let mut facts: BTreeMap<RunId, Facts> = rows
+            .into_iter()
+            .map(|row| {
+                let facts = Facts {
+                    kind: row.kind,
+                    recipe: row.tags.reserved(RECIPE_TAG).map(str::to_owned),
+                    message: row.progress_message,
+                };
+                (row.run_id, facts)
+            })
+            .collect();
+        // A Run still listed that no longer runs keeps what its
+        // last row said: its name and whether it can resume.
+        for (id, kept) in std::mem::take(&mut self.facts) {
+            if self.runs.contains_key(&id) {
+                facts.entry(id).or_insert(kept);
+            }
+        }
+        self.facts = facts;
     }
 
     /// Tells the person their icon is hidden: the details window with its
@@ -681,6 +695,11 @@ impl State {
         }
         Wanted {
             live_runs: self.live_runs,
+            reconcile_runs: if matches!(self.daemon, Daemon::Reached(..)) {
+                self.reconciling.clone()
+            } else {
+                BTreeSet::new()
+            },
             progress,
             ..Wanted::default()
         }
@@ -876,6 +895,7 @@ impl State {
         // each Connection's subscription, after which the live Runs' rows
         // are read; the Runs that need a look are the Kennel's own record.
         self.runs.retain(|_, run| run.phase.needs_a_look());
+        self.reconciling.clear();
         self.needs_you.clear();
         let reached = matches!(self.daemon, Daemon::Reached(..));
         // A start that ended well waits for the Client's next report; a

@@ -496,23 +496,10 @@ class AsyncCrawlRun(AsyncRun):
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `async for` (ADR 0103).
 
-        Reads the committed Records of one Dataset of a crawl's Run in number
-        order, from the first, or after the number `after`, which resumes a
-        reader from the last Record it handled. Each Record goes in a
-        `$/record` notification with its number, its value, its request's ID
-        and URL and when it was committed, one per credit granted with
-        `$/credit`. While the Run is live it follows the Run, sending each
-        Record once it commits; once the Run has ended, or has no live writer,
-        and every Record is sent, it answers how many it sent and the last
-        one's number. With `through`, such as the number `dataset.page`
-        answers as the last committed, it reads no Record numbered past it
-        and answers once it sent every Record through it, a live Run's
-        included. Records are read from the Run's committed state on a
-        connection of their own, so a reader that grants no credit never
-        slows the crawl. With `wall` set to `true` it reads only the Records
-        whose page was read past a Wall, which their Provenance marks, and
-        with `false` only the others (ADR 0052). A Dataset the crawl does not
-        declare fails with `dataset_unknown`.
+        Streams committed Records of a crawl Dataset in number order from the
+        start or after `after` via `$/record` notifications paced by `$/credit`.
+        Follows a live Run unless bounded by `through`, supports `wall`
+        filtering, never slows the crawl, and fails with `dataset_unknown`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a
@@ -545,19 +532,10 @@ class AsyncCrawlRun(AsyncRun):
     ) -> AsyncSequence[RejectedRecord]:
         """The rejected Records of `dataset`, read with `async for` (ADRs 0103, 0104).
 
-        Reads one Dataset's rejection table from a crawl's committed state:
-        each Record rejected rather than committed, numbered from 1 in commit
-        order, with the Record as JSON, the reason, each issue's path, the
-        Hook when one rejected it, and the request's ID and URL. It starts at
-        the first entry, or after `after`, the number a reader last handled.
-        While the Run is live and nothing follows, it waits for the next
-        commit; a page says `ended` once the Run has ended, or has no live
-        writer, and no entry follows. With `through`, such as the `rejected`
-        count `dataset.list` answers, it reads no entry numbered past it and
-        never waits, a live Run's included: a page says `ended` once it
-        reaches that number or has read every committed entry. A reader never
-        slows the Run. A Dataset the crawl does not declare fails with
-        `dataset_unknown`.
+        Reads a crawl Dataset's rejected Records in commit order from the start
+        or after `after`, with rejection reason, paths, Hook, and request
+        metadata. Follows a live Run unless bounded by `through`, never slows
+        the Run, and fails with `dataset_unknown`.
 
         Each entry's `data` is the Record's JSON as it was pushed, never
         parsed. The read goes page after page: its first page is asked when
@@ -587,36 +565,11 @@ class AsyncCrawlRun(AsyncRun):
     ) -> AsyncExport:
         """Exports `dataset`'s committed Records into an `AsyncExport` (ADR 0103).
 
-        Writes an Export of one Dataset of a crawl's Run: the Records it
-        committed when the call is made, in number order, in the format named,
-        as its `format` value says: a table (`csv`, `xlsx`, `html_table`,
-        `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one
-        column per field seen in any of its Records, in first-seen order, and
-        one row per Record. Every text Export is UTF-8 with no BOM unless
-        `export.csv.bom` puts one on CSV, characters written as themselves (a
-        character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each
-        value as it was committed: a table cell holds a string as its text, a
-        number, `true` or `false` as JSON writes it, nothing for `null` or a
-        field its Record lacks, and an object or array as its JSON text, or, in
-        CSV under `export.csv.nested: flatten`, an object's fields in dotted
-        columns. A Record whose page was read past a Wall carries its Wall
-        marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall`
-        field in every format but the feeds, where it is a category of the
-        scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true`
-        writes only those Records, `false` only the others. `compression`
-        `gzip` or `zstd` compresses the whole file. Its `settings` and
-        `project` are the run layer and the project configuration its
-        `export.*` settings resolve under; a value the format cannot take fails
-        with `setting_invalid`. Answers the Export, with its Record count, its
-        last Record's number, its size, its SHA-256 and the run epoch of the
-        Run's state it was written from, only once its file is whole in the
-        Run's folder, where `export.save_as` and `export.stream` read it.
-        Records committed after the call starts are not in it. A write the
-        engine's storage refuses fails with `file_write_failed`, side `engine`,
-        leaving no unfinished file, as does a call while that storage is at the
-        `critical` level, before any byte is written. A Dataset the crawl does
-        not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's
-        limits, with `sheet_capacity_exceeded`.
+        Writes a Dataset Export of committed Records in number order to the
+        Run's folder (`export.save_as` / `export.stream` read it). Supports
+        table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
+        `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
+        `file_write_failed`, or `sheet_capacity_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -747,24 +700,11 @@ class AsyncCrawlRun(AsyncRun):
     ) -> int:
         """Re-admits the requests `failed_requests` lists and answers how many.
 
-        Re-admits, in the same Run and its Datasets, every request of a crawl whose
-        latest outcome is `failed`, and with `blocked` also `blocked`: exactly those
-        `run.failed_requests` lists with the same option. Each keeps its ID, Label,
-        Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A
-        skip is a decision and is never re-admitted. It answers how many it
-        re-admitted, 0 when there was nothing to retry. On a crawl this engine runs,
-        the requests join its work at once, unless the crawl is already ending its
-        Run: the call then waits for that end and re-admits them as on an ended Run.
-        On an ended Run with requests to retry, the Run returns to `running` under
-        `settings`, as a resume does, its Verdict and Completeness given anew when it
-        ends, and the calling Connection serves its handlers. A Run with no writer
-        that has not ended fails with `run_interrupted`: resume it first. A request
-        to retry whose Label the crawl no longer declares, which a resume may drop,
-        fails the call with `label_unknown`, naming that Label and those declared,
-        and nothing is re-admitted: on an ended Run, against the Labels its latest
-        start declared, before the Run returns to `running`. It is not sent again
-        after a lost Connection, which fails it with `connection_lost`:
-        `run.failed_requests` then lists the requests still to retry.
+        Re-admits every crawl request whose latest outcome is `failed` (and
+        `blocked` when `blocked: true`) in the same Run, preserving ID, Label,
+        Payload, and depth with fresh retries; skips are never re-admitted.
+        Reopens an ended Run under `settings`. Fails with `run_interrupted` or
+        `label_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -919,7 +859,10 @@ class AsyncCrawlRun(AsyncRun):
         return report
 
     async def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+        expected_instance: str | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run with a Checkpoint and answers its report, a crawl's.
 
@@ -937,7 +880,9 @@ class AsyncCrawlRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(self._host.id, timeout)
+        params = _stop_params(
+            self._host.id, timeout, expected_instance=expected_instance
+        )
         answer = await self._host.call(
             "run.stop", params, timeout_setting="timeout.close"
         )
@@ -1626,23 +1571,10 @@ class CrawlRun(Run):
     ) -> Sequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `for`, as the async Run's.
 
-        Reads the committed Records of one Dataset of a crawl's Run in number
-        order, from the first, or after the number `after`, which resumes a
-        reader from the last Record it handled. Each Record goes in a
-        `$/record` notification with its number, its value, its request's ID
-        and URL and when it was committed, one per credit granted with
-        `$/credit`. While the Run is live it follows the Run, sending each
-        Record once it commits; once the Run has ended, or has no live writer,
-        and every Record is sent, it answers how many it sent and the last
-        one's number. With `through`, such as the number `dataset.page`
-        answers as the last committed, it reads no Record numbered past it
-        and answers once it sent every Record through it, a live Run's
-        included. Records are read from the Run's committed state on a
-        connection of their own, so a reader that grants no credit never
-        slows the crawl. With `wall` set to `true` it reads only the Records
-        whose page was read past a Wall, which their Provenance marks, and
-        with `false` only the others (ADR 0052). A Dataset the crawl does not
-        declare fails with `dataset_unknown`.
+        Streams committed Records of a crawl Dataset in number order from the
+        start or after `after` via `$/record` notifications paced by `$/credit`.
+        Follows a live Run unless bounded by `through`, supports `wall`
+        filtering, never slows the crawl, and fails with `dataset_unknown`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a
@@ -1671,19 +1603,10 @@ class CrawlRun(Run):
     ) -> Sequence[RejectedRecord]:
         """The rejected Records of `dataset`, read with `for`, as the async Run's.
 
-        Reads one Dataset's rejection table from a crawl's committed state:
-        each Record rejected rather than committed, numbered from 1 in commit
-        order, with the Record as JSON, the reason, each issue's path, the
-        Hook when one rejected it, and the request's ID and URL. It starts at
-        the first entry, or after `after`, the number a reader last handled.
-        While the Run is live and nothing follows, it waits for the next
-        commit; a page says `ended` once the Run has ended, or has no live
-        writer, and no entry follows. With `through`, such as the `rejected`
-        count `dataset.list` answers, it reads no entry numbered past it and
-        never waits, a live Run's included: a page says `ended` once it
-        reaches that number or has read every committed entry. A reader never
-        slows the Run. A Dataset the crawl does not declare fails with
-        `dataset_unknown`.
+        Reads a crawl Dataset's rejected Records in commit order from the start
+        or after `after`, with rejection reason, paths, Hook, and request
+        metadata. Follows a live Run unless bounded by `through`, never slows
+        the Run, and fails with `dataset_unknown`.
 
         Each entry's `data` is the Record's JSON as it was pushed, never
         parsed. The read goes page after page, each next page once the
@@ -1720,36 +1643,11 @@ class CrawlRun(Run):
     ) -> Export:
         """Exports `dataset`'s committed Records into an `Export`, as the async Run's.
 
-        Writes an Export of one Dataset of a crawl's Run: the Records it
-        committed when the call is made, in number order, in the format named,
-        as its `format` value says: a table (`csv`, `xlsx`, `html_table`,
-        `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one
-        column per field seen in any of its Records, in first-seen order, and
-        one row per Record. Every text Export is UTF-8 with no BOM unless
-        `export.csv.bom` puts one on CSV, characters written as themselves (a
-        character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each
-        value as it was committed: a table cell holds a string as its text, a
-        number, `true` or `false` as JSON writes it, nothing for `null` or a
-        field its Record lacks, and an object or array as its JSON text, or, in
-        CSV under `export.csv.nested: flatten`, an object's fields in dotted
-        columns. A Record whose page was read past a Wall carries its Wall
-        marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall`
-        field in every format but the feeds, where it is a category of the
-        scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true`
-        writes only those Records, `false` only the others. `compression`
-        `gzip` or `zstd` compresses the whole file. Its `settings` and
-        `project` are the run layer and the project configuration its
-        `export.*` settings resolve under; a value the format cannot take fails
-        with `setting_invalid`. Answers the Export, with its Record count, its
-        last Record's number, its size, its SHA-256 and the run epoch of the
-        Run's state it was written from, only once its file is whole in the
-        Run's folder, where `export.save_as` and `export.stream` read it.
-        Records committed after the call starts are not in it. A write the
-        engine's storage refuses fails with `file_write_failed`, side `engine`,
-        leaving no unfinished file, as does a call while that storage is at the
-        `critical` level, before any byte is written. A Dataset the crawl does
-        not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's
-        limits, with `sheet_capacity_exceeded`.
+        Writes a Dataset Export of committed Records in number order to the
+        Run's folder (`export.save_as` / `export.stream` read it). Supports
+        table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
+        `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
+        `file_write_failed`, or `sheet_capacity_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -1839,24 +1737,11 @@ class CrawlRun(Run):
     ) -> int:
         """Re-admits the requests `failed_requests` lists and answers how many.
 
-        Re-admits, in the same Run and its Datasets, every request of a crawl whose
-        latest outcome is `failed`, and with `blocked` also `blocked`: exactly those
-        `run.failed_requests` lists with the same option. Each keeps its ID, Label,
-        Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A
-        skip is a decision and is never re-admitted. It answers how many it
-        re-admitted, 0 when there was nothing to retry. On a crawl this engine runs,
-        the requests join its work at once, unless the crawl is already ending its
-        Run: the call then waits for that end and re-admits them as on an ended Run.
-        On an ended Run with requests to retry, the Run returns to `running` under
-        `settings`, as a resume does, its Verdict and Completeness given anew when it
-        ends, and the calling Connection serves its handlers. A Run with no writer
-        that has not ended fails with `run_interrupted`: resume it first. A request
-        to retry whose Label the crawl no longer declares, which a resume may drop,
-        fails the call with `label_unknown`, naming that Label and those declared,
-        and nothing is re-admitted: on an ended Run, against the Labels its latest
-        start declared, before the Run returns to `running`. It is not sent again
-        after a lost Connection, which fails it with `connection_lost`:
-        `run.failed_requests` then lists the requests still to retry.
+        Re-admits every crawl request whose latest outcome is `failed` (and
+        `blocked` when `blocked: true`) in the same Run, preserving ID, Label,
+        Payload, and depth with fresh retries; skips are never re-admitted.
+        Reopens an ended Run under `settings`. Fails with `run_interrupted` or
+        `label_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -1902,7 +1787,10 @@ class CrawlRun(Run):
         return result_of(CrawlRunReport, answer)
 
     def stop(
-        self, *, timeout: timedelta | NotGiven | None = not_given
+        self,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+        expected_instance: str | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run and answers its report, as the async Run's.
 
@@ -1920,7 +1808,9 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(self._host.id, timeout)
+        params = _stop_params(
+            self._host.id, timeout, expected_instance=expected_instance
+        )
         answer = self._host.call("run.stop", params, timeout_setting="timeout.close")
         return result_of(CrawlRunReport, answer)
 
@@ -2413,6 +2303,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun:
         """Starts `crawl` from `seeds`: `AsyncFoxhound.start_crawl`.
 
@@ -2439,6 +2332,9 @@ class CrawlRuns:
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_threaded(
@@ -2456,6 +2352,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CrawlRun:
         """Starts the sync `crawl` from `seeds` on `loop`: `Foxhound.start_crawl`.
 
@@ -2491,6 +2390,9 @@ class CrawlRuns:
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         return threaded[0]
 
@@ -2509,6 +2411,9 @@ class CrawlRuns:
         recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun:
         """Sends `crawl.start`, and `opened` builds the Run it answers.
 
@@ -2570,13 +2475,23 @@ class CrawlRuns:
         if detached:
             fields["detached"] = True
         params = CrawlStartParams.model_construct(None, **fields)
-        operations = AsyncFoxhoundOperations(self._connection)
         starting = anyio.Event()
         self._starting.add(starting)
         started_seeds: list[Enqueued] = []
 
         async def start_crawl() -> RunStarted:
-            crawl_started = await operations.crawl_start(params)
+            from goodfetch_foxhound.generated.models import CrawlStarted
+
+            crawl_started = result_of(
+                CrawlStarted,
+                await self._connection.call(
+                    "crawl.start",
+                    params,
+                    resend=resend,
+                    dispatch_timeout=dispatch_timeout,
+                    on_dispatch=on_dispatch,
+                ),
+            )
             if crawl_started.seeds:
                 started_seeds.extend(crawl_started.seeds)
             return RunStarted(
@@ -2880,11 +2795,20 @@ def _finish_params(
     return params
 
 
-def _stop_params(run_id: RunId, timeout: timedelta | NotGiven | None) -> RunStopParams:
+def _stop_params(
+    run_id: RunId,
+    timeout: timedelta | NotGiven | None,
+    *,
+    expected_instance: str | NotGiven | None = not_given,
+) -> RunStopParams:
     """`run.stop`'s params, its `timeout` off the wire when not given."""
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
         params.timeout = timeout_of(timeout, "timeout.close")
+    if isinstance(expected_instance, str):
+        from goodfetch_collie_client.generated.models import RunInstance
+
+        params.expected_instance = RunInstance(expected_instance)
     return params
 
 

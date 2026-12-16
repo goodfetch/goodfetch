@@ -272,6 +272,7 @@ fn index_row(run_id: &str, owner: &str) -> RunIndexRow {
         progress_message: None,
         stop_reason: None,
         replayed: false,
+        run_instance: None,
     }
 }
 

@@ -65,6 +65,14 @@ profile = "browser"
 issuer = "example"
 audience = "example"
 
+[settings.mcp.continuation]
+enabled = true
+retention_ms = 30000
+max_concurrent_calls = 4
+max_retained_bytes = 4
+max_read_bytes = 4
+max_wait_ms = 30000
+
 [settings.daemon]
 idle_timeout = 30000
 address = "example"

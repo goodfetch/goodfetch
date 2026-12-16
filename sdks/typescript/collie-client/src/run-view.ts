@@ -23,6 +23,21 @@ import { Sequence } from "./sequence.ts";
 
 let ensureOpen: (view: RunView, operation: string) => void;
 
+export interface RunViewStopOptions {
+  /** How long the engine waits for the Run to stop at its next safe point, in milliseconds. */
+  readonly timeout?: number | null | undefined;
+  /**
+   * Continuity token (`runInstance`) of the selected Run instance. When set,
+   * the applying owner verifies continuity atomically with the stop so
+   * discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+   */
+  readonly expectedInstance?: string | undefined;
+  /** Cancels the stop request on the client side. */
+  readonly signal?: AbortSignal | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects. */
+  readonly resend?: boolean | undefined;
+}
+
 /** A Run named by its Run ID, opened as a view: its close never stops it. */
 export class RunView implements AsyncDisposable {
   static {
@@ -137,6 +152,45 @@ export class RunView implements AsyncDisposable {
   }
 
   /**
+   * Stops a Run at its next safe point with a Checkpoint, `stopped` and
+   * `incomplete` as an abort by its program, resumable by its Run ID, and
+   * answers its Run report; an ended Run's report is answered as it is. By
+   * default, waiting for the safe point is bounded by `timeout.close` and the
+   * safe point then waits up to `timeout.close` for any running Effect bodies
+   * to settle; an explicit `timeout` bounds the whole wait (or `null` for no
+   * bound). Past the bound, the call fails with `deadline_exceeded` and the
+   * Run still stops. A Run that ended `failed` fails the call as `run.finish`
+   * does.
+   *
+   * Does not take the Run's writer lock (`run.stop`, ADR 0081 / ADR 0102).
+   * When `expectedInstance` is provided, the applying owner checks continuity
+   * atomically with the stop.
+   *
+   * @experimental
+   */
+  async stop(options: RunViewStopOptions = {}): Promise<RunReport> {
+    warnEntry(collieOperations, "run.stop");
+    this.#ensureOpen("run.stop");
+    return this.#host.calls.call(
+      "run.stop",
+      {
+        runId: this.#id,
+        ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+        ...(options.expectedInstance === undefined
+          ? {}
+          : { expectedInstance: options.expectedInstance }),
+      },
+      {
+        signal: options.signal,
+        resend: options.resend,
+        ...(options.timeout === undefined
+          ? {}
+          : { deadline: { key: "timeout.close", value: options.timeout } }),
+      },
+    );
+  }
+
+  /**
    * Reads a Run's trace copy as recorded so far, or null when the Run keeps
    * no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with
    * its size and SHA-256 digest; a write the engine cannot make fails with
@@ -168,9 +222,11 @@ export class RunView implements AsyncDisposable {
    * engine writes nothing on its own machine and sends the file in `$/chunk`
    * notifications of at most 64 KiB, one per credit granted with `$/credit`,
    * for the SDK to write. A Run that recorded no responses raises
-   * `recording_invalid`. A path that cannot be written raises
-   * `path_not_writable`, and full or failing storage `file_write_failed`,
-   * leaving the path as it was.
+   * `recording_invalid`. Before replacement, a path that cannot be written
+   * raises `path_not_writable` and full or failing storage `file_write_failed`,
+   * leaving the path as it was; if folder synchronization fails after
+   * replacement, raises `file_write_failed` with `replaced: true` and
+   * `durability: "uncertain"`.
    *
    * @experimental
    */

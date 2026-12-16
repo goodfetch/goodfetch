@@ -338,6 +338,45 @@ impl Bounds {
         Ok(None)
     }
 
+    /// Read-only bound check against live `connection` and optional unwritten
+    /// `holding` counts (never mutates `holding` or SQLite; spec #4753, #4822).
+    pub(crate) fn past_readonly(
+        &self,
+        connection: &Connection,
+        depth: u64,
+        budget: Option<&CompiledBudget>,
+        mut holding: Option<&mut Holding<'_>>,
+    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        if self.max_depth.is_some_and(|max| depth > max) {
+            return Ok(Some(NotAddedReason::MaxDepth));
+        }
+        if let Some(max) = self.max_requests {
+            let db_admitted = admitted(connection)?;
+            let held_admitted = match holding.as_deref_mut() {
+                Some(holding) => holding
+                    .counts(false, || counts(connection))?
+                    .map_or(0, Counts::admitted),
+                None => 0,
+            };
+            if db_admitted.max(held_admitted) >= max {
+                return Ok(Some(NotAddedReason::MaxRequests));
+            }
+        }
+        if let Some(budget) = budget {
+            let db_path = path_admitted(connection, &budget.storage_key)?;
+            let held_path = match holding {
+                Some(holding) => holding
+                    .counts(false, || counts(connection))?
+                    .map_or(0, |counts| counts.path_admitted(&budget.storage_key)),
+                None => 0,
+            };
+            if db_path.max(held_path) >= budget.max_requests {
+                return Ok(Some(NotAddedReason::PathBudget));
+            }
+        }
+        Ok(None)
+    }
+
     /// Which cap on its shape `url` is past, if any.
     pub(crate) fn shape_refuses(&self, url: &Url) -> Option<NotAddedReason> {
         let length = url[..Position::AfterQuery].chars().count();

@@ -250,6 +250,10 @@ interface Waiting {
   readonly again: (() => Resent) | undefined;
   /** The exact encoded request first dispatched on the wire, preserved across permitted resends. */
   dispatched: Uint8Array | undefined;
+  /** Invoked once the request has been written to the wire. */
+  readonly onDispatch: (() => void) | undefined;
+  /** In-flight timeout timer when `deadline.rewriteTimeoutParam === false`. */
+  inFlightTimer: ReturnType<typeof setTimeout> | undefined;
   /** Its timeout, which fails it while the Client holds it back; `undefined` for none. */
   readonly deadline: HeldDeadline | undefined;
 }
@@ -273,6 +277,8 @@ interface HeldDeadline {
   readonly limit: ErrorLimit & { readonly value: number };
   /** Whether the program gave it as the call's own `timeout`, which the call is sent with. */
   readonly own: boolean;
+  /** Whether leaving the queue rewrites `params.timeout` with the remaining milliseconds. */
+  readonly rewriteTimeoutParam: boolean;
   readonly startedAt: number;
 }
 
@@ -288,6 +294,7 @@ function heldDeadline(
     return undefined;
   }
   const startedAt = Date.now();
+  const rewriteTimeoutParam = deadline.rewriteTimeoutParam !== false;
   if (deadline.value !== undefined) {
     if (!isPositiveWholeMillis(deadline.value)) {
       return undefined;
@@ -298,13 +305,13 @@ function heldDeadline(
       layer: "run",
       origin: "argument",
     } as const;
-    return { limit, own: true, startedAt };
+    return { limit, own: true, rewriteTimeoutParam, startedAt };
   }
   const setting = settings.get(deadline.key);
   const value = setting?.value;
   return setting === undefined || !isPositiveWholeMillis(value)
     ? undefined
-    : { limit: { ...setting, value }, own: false, startedAt };
+    : { limit: { ...setting, value }, own: false, rewriteTimeoutParam, startedAt };
 }
 
 /**
@@ -354,6 +361,10 @@ export interface ChannelCallOptions {
    * again.
    */
   readonly deadline?: CallDeadline | undefined;
+  /** When `false`, suppresses automatic transport resend on reconnect (ADR 0081). */
+  readonly resend?: boolean | undefined;
+  /** Invoked once the request has been written to the wire. */
+  readonly onDispatch?: (() => void) | undefined;
 }
 
 /** A call the Client holds back while the engine's cap of calls is in flight. */
@@ -581,6 +592,8 @@ export class Channel {
         notified: options.notified,
         again,
         dispatched: undefined,
+        onDispatch: options.onDispatch,
+        inFlightTimer: undefined,
         deadline,
       });
     });
@@ -590,6 +603,8 @@ export class Channel {
         const waiting = this.#waiting.get(id);
         if (waiting !== undefined) {
           this.#waiting.delete(id);
+          clearTimeout(waiting.inFlightTimer);
+          waiting.inFlightTimer = undefined;
           // A queued call leaves the queue unsent; a sent one is cancelled.
           if (this.#unqueue(id) === undefined) {
             this.#send({ method: CANCEL, params: { id } });
@@ -604,7 +619,9 @@ export class Channel {
       this.#dispatch(id, request);
     } else {
       const timed =
-        deadline?.own === true && isRecord(params) ? { method, params, deadline } : undefined;
+        deadline?.own === true && deadline.rewriteTimeoutParam && isRecord(params)
+          ? { method, params, deadline }
+          : undefined;
       this.#enqueue(id, method, { request, timer: undefined, notes: [], timed, deadline });
     }
     if (signal === undefined) {
@@ -622,9 +639,9 @@ export class Channel {
     id: MessageId,
     method: string,
     request: Uint8Array,
-    { notified, resume }: ChannelOpenOptions,
+    { notified, resume, resend }: ChannelOpenOptions,
   ): (() => Resent) | undefined {
-    if (this.#relinking?.resends(method) !== true) {
+    if (resend === false || this.#relinking?.resends(method) !== true) {
       return undefined;
     }
     if (resume !== undefined) {
@@ -656,6 +673,8 @@ export class Channel {
         notified: undefined,
         again: undefined,
         dispatched: undefined,
+        onDispatch: undefined,
+        inFlightTimer: undefined,
         deadline: undefined,
       });
     });
@@ -686,6 +705,35 @@ export class Channel {
     const waiting = this.#waiting.get(id);
     if (waiting !== undefined) {
       waiting.dispatched = request;
+      waiting.onDispatch?.();
+      const { deadline } = waiting;
+      if (deadline !== undefined && deadline.own && !deadline.rewriteTimeoutParam) {
+        const left = Math.max(0, deadline.startedAt + deadline.limit.value - Date.now());
+        waiting.inFlightTimer = setTimeout(
+          () => {
+            const current = this.#waiting.get(id);
+            if (current === undefined) {
+              return;
+            }
+            this.#waiting.delete(id);
+            current.inFlightTimer = undefined;
+            this.#send({ method: CANCEL, params: { id } });
+            const exceeded = new DeadlineExceededError(
+              `the call waited ${deadline.limit.value} ms after dispatch without an answer`,
+              {
+                code: "deadline_exceeded",
+                group: "deadline_exceeded",
+                retryable: true,
+                fix: "Inspect the Run through authorized reads before trying again.",
+                limit: deadline.limit,
+                details: { elapsed: Math.max(0, Date.now() - deadline.startedAt) },
+              },
+            );
+            current.reject(this.#inCall(exceeded, current.method));
+          },
+          Math.min(left, LONGEST_TIMER),
+        );
+      }
     }
     this.#inFlight.add(id);
     this.#write(request);
@@ -845,6 +893,8 @@ export class Channel {
    */
   cancelAll(error: GoodfetchError): void {
     for (const [id, waiting] of this.#waiting) {
+      clearTimeout(waiting.inFlightTimer);
+      waiting.inFlightTimer = undefined;
       if (this.#unqueue(id) === undefined) {
         this.#send({ method: CANCEL, params: { id } });
       }
@@ -1074,6 +1124,8 @@ export class Channel {
         continue;
       }
       const again = waiting.again?.();
+      clearTimeout(waiting.inFlightTimer);
+      waiting.inFlightTimer = undefined;
       if (again === undefined) {
         this.#waiting.delete(id);
         const lost = waiting.notified === undefined ? lostCall() : lostStream();
@@ -1180,6 +1232,8 @@ export class Channel {
   #end(failure: GoodfetchError): void {
     this.#failure = failure;
     for (const [id, waiting] of this.#waiting) {
+      clearTimeout(waiting.inFlightTimer);
+      waiting.inFlightTimer = undefined;
       this.#unqueue(id);
       waiting.reject(this.#inCall(failure, waiting.method));
     }
@@ -1257,6 +1311,10 @@ export class Channel {
         }
         const waiting = this.#waiting.get(message.id);
         this.#waiting.delete(message.id);
+        if (waiting !== undefined) {
+          clearTimeout(waiting.inFlightTimer);
+          waiting.inFlightTimer = undefined;
+        }
         if (message.kind === "result") {
           waiting?.resolve(message.result);
         } else {

@@ -109,6 +109,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "order",
         "product",
         "recipe",
+        "run_ids",
         "schedule",
         "sort",
         "started",
@@ -162,5 +163,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "run.report"
     }
   ],
-  "tools_list_bytes": 19239
+  "tools_list_bytes": 15877
 }

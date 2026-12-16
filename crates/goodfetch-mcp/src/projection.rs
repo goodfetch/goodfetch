@@ -223,7 +223,7 @@ fn check_value_for_inline_image_base64(value: &Value, path: &str) -> Result<(), 
 /// Extracts base64 screenshot `(data, mime_type)` and strips raw base64 fields
 /// in place, leaving a compact JSON summary (`bytes`, `mime_type`,
 /// `omitted_base64: true`, and any existing `resource_uri`).
-fn extract_and_strip_screenshot(value: &mut Value) -> Option<(String, String)> {
+pub(crate) fn extract_and_strip_screenshot(value: &mut Value) -> Option<(String, String)> {
     let object = value.as_object_mut()?;
     if is_failed_capture(object) {
         strip_failed_capture_fields(object);

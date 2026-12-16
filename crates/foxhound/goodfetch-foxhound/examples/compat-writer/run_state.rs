@@ -433,11 +433,47 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  VALUES ('links', 'stale', 1)",
                 [],
             )?;
+            seed_batch_compat_rows(connection)?;
             Ok(())
         })
         .await
         .expect("the Effect journal's entries are kept");
     Ok(json!({ "journaled": true }))
+}
+
+/// Inserts deterministic sample rows into `batch_meta`, `batch_positions`, and
+/// `batch_deliveries` so `compat/run-state` covers every batch ledger column
+/// (ADRs 0066 and 0103, spec #4753).
+fn seed_batch_compat_rows(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO batch_meta \
+         (id, owner_principal, owner_account_id, detached, default_label) \
+         VALUES (1, 'os_user', 'acct_compat', 0, 'page')",
+        [],
+    )?;
+    connection.execute(
+        r#"INSERT OR REPLACE INTO batch_positions
+           (position, input_url, correlation_json, crawl_request_id, duplicate_of_request_id,
+            duplicate_proof_identity, refusal_reason, invalid_reason, latest_delivery_seq)
+           VALUES
+           (0, 'https://shop.test/', '{"kind":"admitted","crawl_request_id":"1"}', '1', NULL, NULL, NULL, NULL, 1),
+           (1, 'https://SHOP.test:443/', '{"kind":"duplicate_of","original_crawl_request_id":"1","original_position":0,"proof":{"matched_identity":"https://shop.test/"}}', NULL, '1', 'https://shop.test/', NULL, NULL, 2),
+           (2, 'https://shop.test/more/more/more/', '{"kind":"refused","reason":"max_segment_repeats"}', NULL, NULL, NULL, 'max_segment_repeats', NULL, 3),
+           (3, 'not-a-url', '{"kind":"invalid_input","reason":"invalid URL"}', NULL, NULL, NULL, NULL, 'invalid URL', 4)"#,
+        [],
+    )?;
+    connection.execute(
+        r#"INSERT OR REPLACE INTO batch_deliveries
+           (delivery_seq, position, crawl_request_id, outcome_position, kind,
+            attempt_superseded, correlation_json, record_refs_json, chain_digest)
+           VALUES
+           (1, 0, '1', 1, 'outcome', 0, '{"kind":"admitted","crawl_request_id":"1"}', '[{"dataset":"pages","sequence":1}]', X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'),
+           (2, 1, '1', 1, 'outcome', 0, '{"kind":"duplicate_of","original_crawl_request_id":"1","original_position":0,"proof":{"matched_identity":"https://shop.test/"}}', '[{"dataset":"pages","sequence":1}]', X'2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40'),
+           (3, 2, NULL, NULL, 'refused', 0, '{"kind":"refused","reason":"max_segment_repeats"}', '[]', X'4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60'),
+           (4, 3, NULL, NULL, 'invalid_input', 0, '{"kind":"invalid_input","reason":"invalid URL"}', '[]', X'6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80')"#,
+        [],
+    )?;
+    Ok(())
 }
 
 /// Hands the Frontier of a live crawl the pages of its `list.test/items`
@@ -1009,9 +1045,35 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             message: "The run folder's filesystem met the `low` storage level.".to_owned(),
             sessions: vec!["laptop".to_owned()],
             folder: Some("runs/paused".to_owned()),
+            path: None,
+            details: None,
         };
         let warnings = &run.warnings;
         warnings.warn(warning).await.expect("the warning is kept");
+        let file_warning = RunWarning {
+            code: "file_write_failed".to_owned(),
+            message: "The Response recording replaced `recording.warc`, but synchronizing its folder failed.".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+            path: Some("recording.warc".to_owned()),
+            details: Some(
+                serde_json::json!({
+                    "reason": "permission_denied",
+                    "os_code": "EACCES",
+                    "path": "recording.warc",
+                    "side": "program",
+                    "replaced": true,
+                    "durability": "uncertain",
+                })
+                .as_object()
+                .cloned()
+                .expect("object"),
+            ),
+        };
+        warnings
+            .warn(file_warning)
+            .await
+            .expect("the file warning is kept");
         warnings
             .nothing_done(NothingDone::NothingPending)
             .await

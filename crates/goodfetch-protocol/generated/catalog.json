@@ -511,6 +511,84 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Call continuation was refused before execution because the active concurrent continuation Limit or retained byte Limit has been reached.",
+      "details": {
+        "$ref": "#/$defs/ContinuationCapacityExceededDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "continuation_capacity_exceeded",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The continued call passed its fixed retention expiry and its retained state was evicted; it is never restarted automatically.",
+      "details": {
+        "$ref": "#/$defs/ContinuationExpiredDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "continuation_expired",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No continued call matching the handle is visible to this caller and profile. Do not replay an Effect automatically; inspect an authorized outcome reference if one is available.",
+      "details": {
+        "$ref": "#/$defs/ContinuationNotFoundDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "continuation_not_found",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The owning engine Connection or supervisor ended before confirming the call's outcome. The server never replays or silently restarts the call.",
+      "details": {
+        "$ref": "#/$defs/ContinuationOwnerLostDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "continuation_owner_lost",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The waiting `continuation_read` request was cancelled without cancelling the underlying call or extending its fixed expiry.",
+      "details": {
+        "$ref": "#/$defs/ContinuationReadCancelledDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "continuation_read_cancelled",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport.",
+      "details": {
+        "$ref": "#/$defs/ContinuationUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "continuation_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.",
       "details": {
         "$ref": "#/$defs/CrawlNotImportableDetails"
@@ -519,6 +597,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "crawl_not_importable",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
+      "details": {
+        "$ref": "#/$defs/CursorInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "cursor_invalid",
       "product": "foxhound",
       "retryable": false
     },
@@ -880,7 +971,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
+      "description": "The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: \"uncertain\"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.",
       "details": {
         "$ref": "#/$defs/FileWriteFailedDetails"
       },
@@ -2926,6 +3017,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Connection's Named token is revoked or its scope does not allow this operation (for example, a read-only token cannot start or stop a Run). Reconnect with an authorized token.",
+      "details": {
+        "$ref": "#/$defs/TokenNotAuthorizedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "token_not_authorized",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Connection already has as many calls in flight as the engine serves on one, which `max` gives, so the engine refused this call at once and did nothing for it; the calls in flight go on, and the engine still reads their `$/cancel`, their `$/credit` and the replies to its own requests. Make the call again once an earlier call ended, cancel the calls no longer needed, or open another Connection.",
       "details": {
         "$ref": "#/$defs/TooManyCallsDetails"
@@ -3520,7 +3624,7 @@
     },
     {
       "code": 14,
-      "description": "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
+      "description": "The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: \"uncertain\"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.",
       "name": "file_write_failed",
       "product": "collie"
     },
@@ -4371,6 +4475,101 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.append",
+      "params": {
+        "$ref": "#/$defs/BatchAppendParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/BatchAppended"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.deliver",
+      "params": {
+        "$ref": "#/$defs/BatchDeliverParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchDeliveriesPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.retry",
+      "params": {
+        "$ref": "#/$defs/BatchRetryParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchRetried"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.snapshot",
+      "params": {
+        "$ref": "#/$defs/BatchSnapshotParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchSnapshotPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.",
+      "events": [],
+      "kind": "opener",
+      "name": "batch.start",
+      "params": {
+        "$ref": "#/$defs/BatchStartParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchStarted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
@@ -4585,7 +4784,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "description": "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "checkpoint.save_as",
@@ -4710,6 +4909,44 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/LogLevelSet"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.map",
+      "params": {
+        "$ref": "#/$defs/CrawlMapParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlMapResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.read",
+      "params": {
+        "$ref": "#/$defs/CrawlReadParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlReadResult"
       },
       "stability": "experimental"
     },
@@ -5136,7 +5373,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "download.save_as",
@@ -5238,7 +5475,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "description": "Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "export.save_as",
@@ -7221,10 +7458,29 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "recording.report_write_failure",
+      "params": {
+        "$ref": "#/$defs/RecordingReportWriteFailureParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RecordingWriteFailureReported"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "description": "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "recording.save_as",
@@ -7492,7 +7748,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Writes an Export of one Dataset of a crawl's Run: the Records it committed when the call is made, in number order, in the format named, as its `format` value says: a table (`csv`, `xlsx`, `html_table`, `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one column per field seen in any of its Records, in first-seen order, and one row per Record. Every text Export is UTF-8 with no BOM unless `export.csv.bom` puts one on CSV, characters written as themselves (a character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each value as it was committed: a table cell holds a string as its text, a number, `true` or `false` as JSON writes it, nothing for `null` or a field its Record lacks, and an object or array as its JSON text, or, in CSV under `export.csv.nested: flatten`, an object's fields in dotted columns. A Record whose page was read past a Wall carries its Wall marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall` field in every format but the feeds, where it is a category of the scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true` writes only those Records, `false` only the others. `compression` `gzip` or `zstd` compresses the whole file. Its `settings` and `project` are the run layer and the project configuration its `export.*` settings resolve under; a value the format cannot take fails with `setting_invalid`. Answers the Export, with its Record count, its last Record's number, its size, its SHA-256 and the run epoch of the Run's state it was written from, only once its file is whole in the Run's folder, where `export.save_as` and `export.stream` read it. Records committed after the call starts are not in it. A write the engine's storage refuses fails with `file_write_failed`, side `engine`, leaving no unfinished file, as does a call while that storage is at the `critical` level, before any byte is written. A Dataset the crawl does not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's limits, with `sheet_capacity_exceeded`.",
+      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
       "events": [],
       "kind": "round_trip",
       "name": "run.export",
@@ -7689,7 +7945,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Reads the committed Records of one Dataset of a crawl's Run in number order, from the first, or after the number `after`, which resumes a reader from the last Record it handled. Each Record goes in a `$/record` notification with its number, its value, its request's ID and URL and when it was committed, one per credit granted with `$/credit`. While the Run is live it follows the Run, sending each Record once it commits; once the Run has ended, or has no live writer, and every Record is sent, it answers how many it sent and the last one's number. With `through`, such as the number `dataset.page` answers as the last committed, it reads no Record numbered past it and answers once it sent every Record through it, a live Run's included. Records are read from the Run's committed state on a connection of their own, so a reader that grants no credit never slows the crawl. With `wall` set to `true` it reads only the Records whose page was read past a Wall, which their Provenance marks, and with `false` only the others (ADR 0052). A Dataset the crawl does not declare fails with `dataset_unknown`.",
+      "description": "Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.",
       "events": [],
       "kind": "sequence",
       "name": "run.records",
@@ -7708,7 +7964,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after `after`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says `ended` once the Run has ended, or has no live writer, and no entry follows. With `through`, such as the `rejected` count `dataset.list` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says `ended` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with `dataset_unknown`.",
+      "description": "Reads a crawl Dataset's rejected Records in commit order from the start or after `after`, with rejection reason, paths, Hook, and request metadata. Follows a live Run unless bounded by `through`, never slows the Run, and fails with `dataset_unknown`.",
       "events": [],
       "kind": "round_trip",
       "name": "run.rejected_records",
@@ -7784,7 +8040,7 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
-      "description": "Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is `failed`, and with `blocked` also `blocked`: exactly those `run.failed_requests` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to `running` under `settings`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with `run_interrupted`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with `label_unknown`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to `running`. It is not sent again after a lost Connection, which fails it with `connection_lost`: `run.failed_requests` then lists the requests still to retry.",
+      "description": "Re-admits every crawl request whose latest outcome is `failed` (and `blocked` when `blocked: true`) in the same Run, preserving ID, Label, Payload, and depth with fresh retries; skips are never re-admitted. Reopens an ended Run under `settings`. Fails with `run_interrupted` or `label_unknown`.",
       "events": [],
       "kind": "round_trip",
       "name": "run.retry_failed",
@@ -8386,7 +8642,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "description": "Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "trace.save_as",
@@ -15665,6 +15921,139 @@
           "file",
           "none"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Whether the MCP server accepts explicit opt-in call continuation for eligible bounded non-Run operations. Off by default with zero added tools, background work, or retained state.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.enabled",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Maximum number of tracked continued MCP calls retained concurrently in memory. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.max_concurrent_calls",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Maximum bytes returned by a single `continuation_read` page. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.max_read_bytes",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Maximum retained progress and result bytes held across active continued MCP calls. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.max_retained_bytes",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Maximum bounded wait duration, in milliseconds, permitted on an initial continued tool call or a `continuation_read` / `continuation_cancel` call. Unset by default; must be explicitly configured before continuation calls are admitted.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.max_wait_ms",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Total retention window, in milliseconds from admission to fixed expiry, for a continued MCP call. Unset by default; must be explicitly configured to exceed the call's finite execution bound so output remains readable after completion.",
+      "fixed_for_run": false,
+      "name": "mcp.continuation.retention_ms",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -23542,7 +23931,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
       "name": "crawl",
       "product": "foxhound",
       "type": "mcp_profile"

@@ -29,7 +29,29 @@ export {
   type RunTraceSaveOptions,
   type RunTraceStreamOptions,
 } from "./run-copies.ts";
-export { RunView } from "./run-view.ts";
+export { RunView, type RunViewStopOptions } from "./run-view.ts";
+export {
+  RunSelection,
+  inspectRuns,
+  newPlannedRunId,
+  sortNeedsYouItems,
+  stopRuns,
+  type DispatchDecision,
+  type InspectRunOutcome,
+  type InspectRunsOptions,
+  type IsolatedRunSpec,
+  type IsolatedSelectionFields,
+  type PlannedRun,
+  type SelectedRunKind,
+  type SelectedRunSpec,
+  type SelectionReview,
+  type StartRunOutcome,
+  type StartSelectionOptions,
+  type StopRunOutcome,
+  type StopRunTarget,
+  type StopRunsOptions,
+  type UnsentReason,
+} from "./selection.ts";
 export {
   Locator,
   Page,
@@ -123,6 +145,7 @@ export type {
   ModelCompleteParams,
   ModelCompleteResult,
   Navigated,
+  NeedsYouItem,
   NotificationData,
   NotificationEvent,
   NotificationPayload,
@@ -146,6 +169,7 @@ export type {
   RecordingSaved,
   Reported,
   ResponseRedirect,
+  RunIndexRow,
   RunOrigin,
   RunProgress,
   RunReport,

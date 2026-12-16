@@ -1004,3 +1004,127 @@ fn page_pause_and_input_commands_reach_the_cli(#[case] command: &[&str]) {
         checked.output
     );
 }
+
+/// CLI `collie run report` renders both a Run's own error and a separate
+/// `RunWarning` naming the path and distinguishing unchanged pre-replacement
+/// output from post-install `replaced: true, durability: "uncertain"` (#4923).
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous CLI test setup outside any async worker"
+)]
+fn cli_run_report_distinguishes_unchanged_and_installed_uncertain_warnings() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let env = TestEnv::new();
+    let dir_target = env.folder().join("cli-pre-dir");
+    std::fs::create_dir(&dir_target).unwrap();
+
+    // 1. Pre-replacement recording failure on Attached `run start` -> `run report --json` & human.
+    let pre_start = cli(&env, COLLIE)
+        .args([
+            "run",
+            "start",
+            "--run-id",
+            "cli-pre-4923",
+            "--recording",
+            &json!({ "mode": "record", "path": dir_target.display().to_string() }).to_string(),
+        ])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+    // `run start --attached` stops the Run on exit; inspect its persisted report via `run report`.
+    let _ = pre_start;
+
+    let pre_json = cli(&env, COLLIE)
+        .args(["run", "report", "cli-pre-4923", "--json"])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+    let pre_doc: Value = serde_json::from_str(&pre_json.stdout).expect(&pre_json.stdout);
+    let pre_warnings = pre_doc["warnings"].as_array().expect(&pre_json.stdout);
+    assert!(
+        pre_warnings.iter().any(|w| {
+            w["code"] == "path_not_writable"
+                && w["path"] == dir_target.display().to_string()
+                && w["details"]["reason"] == "is_a_directory"
+                && w["details"].get("replaced").is_none()
+        }),
+        "expected pre-replacement RunWarning in CLI --json report: {pre_doc}"
+    );
+
+    let pre_human = cli(&env, COLLIE)
+        .args(["run", "report", "cli-pre-4923"])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+    assert!(
+        pre_human.stdout.contains("path_not_writable")
+            && pre_human.stdout.contains(&dir_target.display().to_string())
+            && !pre_human.stdout.contains("\"replaced\":true"),
+        "expected pre-replacement warning in human CLI report: {}",
+        pre_human.stdout
+    );
+
+    // 2. Post-install dir-open EACCES (`0o300`) -> `run report --json` & human show replaced=true, durability=uncertain.
+    if std::fs::metadata(env.folder()).unwrap().uid() == 0 {
+        return;
+    }
+    let write_only = env.folder().join("cli-post-dir");
+    std::fs::create_dir(&write_only).unwrap();
+    let post_warc = write_only.join("post.warc");
+    std::fs::write(&post_warc, b"prior").unwrap();
+    std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let _restore = Restore(write_only.clone());
+
+    let _ = cli(&env, COLLIE)
+        .args([
+            "run",
+            "start",
+            "--run-id",
+            "cli-post-4923",
+            "--recording",
+            &json!({ "mode": "record", "path": post_warc.display().to_string() }).to_string(),
+        ])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+
+    let post_json = cli(&env, COLLIE)
+        .args(["run", "report", "cli-post-4923", "--json"])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+    let post_doc: Value = serde_json::from_str(&post_json.stdout).expect(&post_json.stdout);
+    let post_warnings = post_doc["warnings"].as_array().expect(&post_json.stdout);
+    assert!(
+        post_warnings.iter().any(|w| {
+            w["code"] == "file_write_failed"
+                && w["path"] == post_warc.display().to_string()
+                && w["details"]["replaced"] == true
+                && w["details"]["durability"] == "uncertain"
+                && w["details"]["os_code"] == "EACCES"
+        }),
+        "expected post-install replaced=true RunWarning in CLI --json report: {post_doc}"
+    );
+    let post_human = cli(&env, COLLIE)
+        .args(["run", "report", "cli-post-4923"])
+        .mode(Mode::Attached)
+        .run()
+        .unwrap();
+    assert!(
+        post_human.stdout.contains("file_write_failed")
+            && post_human.stdout.contains("\"replaced\":true")
+            && post_human.stdout.contains("\"durability\":\"uncertain\""),
+        "expected post-install durability distinction in human CLI report: {}",
+        post_human.stdout
+    );
+}

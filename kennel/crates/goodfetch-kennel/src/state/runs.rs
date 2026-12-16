@@ -11,7 +11,9 @@ use std::time::Instant;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::progress::RequestProgress;
 use goodfetch_protocol::needs_you::{NeedsYouChange, NeedsYouItem, RUN_STOPPED_BY_LIMIT};
-use goodfetch_protocol::run::{Lifecycle, RunAxes, RunId, RunKind, RunProgress, StopReason};
+use goodfetch_protocol::run::{
+    Lifecycle, Presence, RECIPE_TAG, RunAxes, RunId, RunIndexRow, RunKind, RunProgress, StopReason,
+};
 
 use super::controls::control_label;
 use super::notices::{self, Ended, Kind};
@@ -90,13 +92,17 @@ impl State {
         match event {
             DaemonEvent::Resync(resync) => {
                 let live: BTreeSet<&RunId> = resync.runs.iter().map(|axes| &axes.run_id).collect();
-                // A Run held as running that the resync leaves out ended.
+                // Absence from `resync.runs` cannot prove a terminal outcome on its own:
+                // mark the Run pending reconciliation against the authorized Run index
+                // (`run.list { run_ids }`) and progress without emitting a terminal notice.
                 for (id, run) in &mut self.runs {
                     if run.phase == Phase::Running && !live.contains(id) {
                         run.phase = Phase::Stopping;
+                        self.reconciling.insert(id.clone());
                     }
                 }
                 for axes in resync.runs {
+                    self.reconciling.remove(&axes.run_id);
                     self.axes(axes, true);
                 }
                 self.needs_you = resync
@@ -200,7 +206,61 @@ impl State {
                 .is_some_and(|run| run.phase == Phase::StoppedByLimit && !run.replayed)
     }
 
+    /// Reconciles Runs that disappeared from live resynchronization against
+    /// unfiltered rows of the authorized Run index.
+    pub(super) fn reconciled(&mut self, requested: &BTreeSet<RunId>, rows: Vec<RunIndexRow>) {
+        for id in requested {
+            self.reconciling.remove(id);
+        }
+        for row in rows {
+            self.reconciling.remove(&row.run_id);
+            self.facts.insert(
+                row.run_id.clone(),
+                Facts {
+                    kind: row.kind,
+                    recipe: row.tags.reserved(RECIPE_TAG).map(str::to_owned),
+                    message: row.progress_message,
+                },
+            );
+            let Some(run) = self.runs.get_mut(&row.run_id) else {
+                continue;
+            };
+            if run.phase != Phase::Stopping {
+                continue;
+            }
+            match (row.presence, row.lifecycle, &row.stop_reason) {
+                (Presence::Present, Lifecycle::Running, _) => {
+                    run.phase = Phase::Running;
+                    run.replayed = false;
+                }
+                (_, Lifecycle::Failed, _) => {
+                    run.phase = Phase::Failed;
+                    run.replayed = true;
+                    run.seen = None;
+                }
+                (_, Lifecycle::Stopped, Some(StopReason::Limit(_))) => {
+                    run.phase = Phase::StoppedByLimit;
+                    run.replayed = true;
+                    run.seen = None;
+                }
+                (_, Lifecycle::Stopped, Some(StopReason::Pause)) => {
+                    run.phase = Phase::Paused;
+                    run.replayed = true;
+                    run.seen = None;
+                }
+                (_, Lifecycle::Stopped | Lifecycle::Finished, _) => {
+                    self.runs.remove(&row.run_id);
+                }
+                (Presence::Missing | Presence::Erased, Lifecycle::Running, _) => {
+                    // Preserve absence of terminal proof when the Run folder is
+                    // missing or erased while the index still shows Running.
+                }
+            }
+        }
+    }
+
     pub(super) fn progress(&mut self, progress: &RunProgress) {
+        self.reconciling.remove(&progress.run_id);
         let Some(run) = self.runs.get_mut(&progress.run_id) else {
             return;
         };

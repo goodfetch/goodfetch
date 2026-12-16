@@ -163,7 +163,7 @@ class AsyncRun(AsyncHandle):
         warn_experimental("run.set_progress_message")
         return result_of(models.RunProgress, await self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=models.ProgressMessage(message))))
 
-    async def stop(self, *, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
+    async def stop(self, *, expected_instance: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Left out, `timeout` takes the Run's `timeout.close`, by default `timedelta(seconds=30)`.
@@ -172,6 +172,8 @@ class AsyncRun(AsyncHandle):
         """
         warn_experimental("run.stop")
         params = models.RunStopParams(run_id=self._host.id)
+        if not isinstance(expected_instance, NotGiven):
+            params.expected_instance = None if expected_instance is None else models.RunInstance(expected_instance)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, await self._host.call("run.stop", params, timeout_setting="timeout.close"))
@@ -1493,7 +1495,7 @@ class Run(Handle):
         warn_experimental("run.set_progress_message")
         return result_of(models.RunProgress, self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=models.ProgressMessage(message))))
 
-    def stop(self, *, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
+    def stop(self, *, expected_instance: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Left out, `timeout` takes the Run's `timeout.close`, by default `timedelta(seconds=30)`.
@@ -1502,6 +1504,8 @@ class Run(Handle):
         """
         warn_experimental("run.stop")
         params = models.RunStopParams(run_id=self._host.id)
+        if not isinstance(expected_instance, NotGiven):
+            params.expected_instance = None if expected_instance is None else models.RunInstance(expected_instance)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, self._host.call("run.stop", params, timeout_setting="timeout.close"))

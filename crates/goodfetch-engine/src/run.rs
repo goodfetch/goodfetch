@@ -38,10 +38,10 @@ use goodfetch_protocol::run::{RESERVED_TAG_PREFIX, Tags};
 use goodfetch_protocol::run::{
     RUN_ABORT, RUN_BUSY, RUN_CONFLICT, RUN_DISCARD, RUN_FINISH, RUN_ID_INVALID, RUN_ID_PATTERN,
     RUN_IN_USE, RUN_LIVE, RUN_NOT_FOUND, RUN_NOT_OWNED, RUN_SET_PROGRESS_MESSAGE, RUN_START,
-    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, RunAbortParams, RunConflictDetails, RunDetails,
-    RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails, RunKind, RunLimit, RunParams,
-    RunProgress, RunReport, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams,
-    RunUsage, StartInput, StartedAs, StopReason,
+    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, RunAbortParams, RunConflictDetails,
+    RunConflictReason, RunDetails, RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails,
+    RunKind, RunLimit, RunParams, RunProgress, RunReport, RunSetProgressMessageParams,
+    RunStartParams, RunStarted, RunStopParams, RunUsage, StartInput, StartedAs, StopReason,
 };
 use goodfetch_protocol::run::{
     RUN_INTERRUPTED, RUN_LIST, RUN_PROGRESS_READ, RUN_REPORT, RunInterruptedDetails, RunList,
@@ -330,6 +330,7 @@ pub fn start_error(error: StartError) -> CallError {
             &RunConflictDetails {
                 run_id,
                 differences,
+                reason: None,
             },
         ),
         StartError::InUse { run_id, folder } => in_use(run_id, &folder),
@@ -946,9 +947,33 @@ pub fn run_error(error: RunError, context: &CallContext) -> CallError {
         RunError::Interrupted(run_id) => interrupted(run_id),
         RunError::Discarding { run_id, folder } => discarding(run_id, &folder),
         RunError::Forwarded(failure) => forwarded(*failure),
+        RunError::ContinuityMismatch { run_id, reason } => continuity_mismatch(run_id, reason),
         RunError::FixedSetting(changed) => changed.into(),
         RunError::Stopped => stopped(),
     }
+}
+
+fn continuity_mismatch(run_id: RunId, reason: RunConflictReason) -> CallError {
+    let message = match reason {
+        RunConflictReason::RunReplaced => format!(
+            "The Run ID `{run_id}` now names a different Run instance; select the Run again before stopping it."
+        ),
+        RunConflictReason::ContinuityUnproved => format!(
+            "Continuity of the Run `{run_id}` could not be proved; select the Run again before stopping it."
+        ),
+        _ => format!(
+            "Continuity verification failed for the Run `{run_id}`; select the Run again before stopping it."
+        ),
+    };
+    CallError::new(
+        &RUN_CONFLICT,
+        message,
+        &RunConflictDetails {
+            run_id,
+            differences: Vec::new(),
+            reason: Some(reason),
+        },
+    )
 }
 
 /// Refusal for a run-file or install-store format mismatch.
@@ -979,12 +1004,12 @@ fn file_write_failed(
     CallError::new(
         &FILE_WRITE_FAILED,
         message,
-        &FileWriteFailedDetails {
-            reason: reason.to_owned(),
-            os_code: os_code.map(str::to_owned),
-            path: Some(folder.display().to_string()),
-            side: WriteSide::Engine,
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason,
+            os_code.map(str::to_owned),
+            Some(folder.display().to_string()),
+            WriteSide::Engine,
+        ),
     )
 }
 
@@ -1700,10 +1725,11 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
     };
     // The stop is asked before the call's first await, so a call its Client
     // cancels still stops the Run; only the wait ends with it (#1743).
-    let stopping = context.runs().stop_at_safe_point(
+    let stopping = context.runs().stop_at_safe_point_matching(
         params.run_id.clone(),
         StoppedBy::Program,
         forward_timeout,
+        params.expected_instance,
     );
     let report = match given {
         Some(Some(deadline)) => {
@@ -2180,11 +2206,24 @@ async fn abort(params: RunAbortParams, context: CallContext) -> Result<RunReport
     } else {
         Aborter::by(StoppedBy::Client)
     };
-    context
+    let report = context
         .runs()
         .abort(params.run_id, by, forwarded)
         .await
-        .map_err(|error| run_error(error, &context))
+        .map_err(|error| run_error(error, &context))?;
+    // On a clean abort (`Stopped`) whose end-of-run file publication failed
+    // (ADR 0116), raise the file error so `run.close()` matches `run.finish()`,
+    // `run.stop()`, and Daemon `close()`, without turning an already-ended
+    // (`Finished` or `Failed`) Run's report into an error on `run.abort`.
+    if report.lifecycle == goodfetch_protocol::run::Lifecycle::Stopped
+        && report.error.as_ref().is_some_and(|error| {
+            error.code == goodfetch_protocol::checkpoint::PATH_NOT_WRITABLE.name
+                || error.code == goodfetch_protocol::checkpoint::FILE_WRITE_FAILED.name
+        })
+    {
+        return ending(report);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

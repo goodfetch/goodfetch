@@ -156,7 +156,39 @@ impl Primitives for RunsStopped {
     }
 
     fn changes(&self, context: &SourceContext) -> Changes {
-        Changes::of(context.storage())
+        let storage = context.storage();
+        let ledger_changes = context.ledger.subscribe_changes();
+        let run_index_writes = context.run_index.subscribe_writes();
+        Changes(
+            futures_util::stream::unfold(
+                (storage, ledger_changes, run_index_writes),
+                |(mut storage, mut ledger_changes, mut run_index_writes)| async move {
+                    tokio::select! {
+                        changed = storage.changed() => {
+                            changed.ok()?;
+                            Some(((), (storage, ledger_changes, run_index_writes)))
+                        }
+                        changed = ledger_changes.recv() => {
+                            match changed {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    Some(((), (storage, ledger_changes, run_index_writes)))
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                            }
+                        }
+                        changed = run_index_writes.recv() => {
+                            match changed {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    Some(((), (storage, ledger_changes, run_index_writes)))
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                            }
+                        }
+                    }
+                },
+            )
+            .boxed(),
+        )
     }
 }
 
@@ -187,7 +219,7 @@ fn still_stopped(
         let mut holding = None;
         for stored in limits.iter().filter(|stored| names(stored, reached)) {
             let set_since = timestamp(&stored.set_at)
-                .is_some_and(|set_at| SystemTime::from(set_at) > stopped_at);
+                .is_some_and(|set_at| SystemTime::from(set_at) >= stopped_at);
             if !set_since || ledger.left(stored, now)? == 0 {
                 holding = Some(stored);
                 break;

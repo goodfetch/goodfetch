@@ -312,6 +312,13 @@ pub enum Report {
     Events(Batch),
     /// The live Runs' rows of the Run index, as `run.list` answered.
     LiveRuns(Vec<RunIndexRow>),
+    /// Unfiltered rows of the Run index for Runs reconciled after a resync.
+    ReconciledRuns {
+        /// The Run IDs requested for reconciliation in this call.
+        requested: BTreeSet<RunId>,
+        /// The authorized Run index rows returned for those IDs.
+        rows: Vec<RunIndexRow>,
+    },
     /// A Run's progress, as `run.progress` answered.
     Progress(RunProgress),
     /// The rows of [`Wanted::listing`], as `run.list` answered.
@@ -320,6 +327,16 @@ pub enum Report {
         generation: Generation,
         /// The rows, in the listing's order.
         rows: Vec<RunIndexRow>,
+    },
+    /// The unfiltered Run index row of [`Wanted::chosen_lookup`], preserving
+    /// `missing` and `erased` rows independent of the active filter.
+    ChosenRow {
+        /// The lookup's generation, which the answer is of.
+        generation: Generation,
+        /// The Run looked up.
+        run_id: RunId,
+        /// Its row in the authorized Run index, if present.
+        row: Option<RunIndexRow>,
     },
     /// The answer to the read of [`Wanted::report`]: the Run's report, or
     /// the Error code the read failed with.
@@ -372,11 +389,17 @@ pub enum Report {
 pub struct Wanted {
     /// The live Runs' rows are read again each time this changes.
     pub live_runs: Generation,
+    /// Runs that disappeared from live resynchronization and need an
+    /// unfiltered `run.list { run_ids }` lookup before inferring an outcome.
+    pub reconcile_runs: BTreeSet<RunId>,
     /// The Runs whose progress is read and followed.
     pub progress: BTreeSet<RunId>,
     /// The Run index's rows of a filter, read again each time this
     /// changes.
     pub listing: Option<Listing>,
+    /// Filter-independent lookup of the chosen Run's row in the authorized
+    /// Run index (`run.list { run_ids }`), read again each time this changes.
+    pub chosen_lookup: Option<ChosenLookup>,
     /// The Run whose report is read while it is wanted: at once for a Run
     /// that ended, at its end for a live one.
     pub report: Option<RunId>,
@@ -428,6 +451,15 @@ pub struct Listing {
     pub generation: Generation,
     /// The filter and order.
     pub params: RunListParams,
+}
+
+/// A filter-independent read of the chosen Run's row in the Run index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenLookup {
+    /// Changed each time the chosen Run's row is to be read again.
+    pub generation: Generation,
+    /// The Run to look up.
+    pub run_id: RunId,
 }
 
 /// A read of a Run's Usage.

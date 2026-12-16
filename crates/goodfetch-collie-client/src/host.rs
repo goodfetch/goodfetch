@@ -19,8 +19,7 @@ use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionParams};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::{BodyHandle, Locator, PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
-    Checkpoint as WireCheckpoint, Lifecycle, RECORDING_SAVE_AS, RUN_ABORT, RecordingSaveAsParams,
-    RecordingSaved, RunAbortParams, RunId, RunReport,
+    Checkpoint as WireCheckpoint, Lifecycle, RUN_ABORT, RunAbortParams, RunId, RunReport,
 };
 use goodfetch_protocol::run_trace::RunTrace as WireRunTrace;
 use serde::de::DeserializeOwned;
@@ -816,28 +815,16 @@ impl HeldRun {
 
     /// Streams and atomically writes the Daemon Run's recorded WARC when
     /// `record_path` is armed, clearing it so no later end call re-runs it.
-    /// On a failed Run (`outcome` is `Err`), attempts the write and logs any
-    /// write error while keeping the Run's own error (ADR 0105).
+    /// On a write failure, records a `RunWarning` on the ended Run best-effort
+    /// (ADR 0116). On a failed Run (`outcome` is `Err`), attempts the write and
+    /// logs any write error while keeping the Run's own error (ADR 0105).
     async fn save_recording_on_end(&self, outcome: Result<Value, Error>) -> Result<Value, Error> {
         let Some(path) = self.take_record_path() else {
             return outcome;
         };
-        let filename = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        let saved = self
-            .connection
-            .save_file::<RecordingSaved>(
-                RECORDING_SAVE_AS.name,
-                &RecordingSaveAsParams {
-                    run_id: self.run_id.clone(),
-                    path: None,
-                    filename,
-                },
-                &path,
-                "save_recording",
-            )
-            .await;
+        let saved =
+            crate::run_copies::save_recording_and_report(&self.connection, &self.run_id, &path)
+                .await;
         match outcome {
             Ok(reply) => {
                 saved?;
@@ -886,21 +873,8 @@ impl HeldRun {
                 Err(error) => Err(error),
             };
             if let Some(path) = record_path {
-                let filename = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
-                let saved = connection
-                    .save_file::<RecordingSaved>(
-                        RECORDING_SAVE_AS.name,
-                        &RecordingSaveAsParams {
-                            run_id: run_id.clone(),
-                            path: None,
-                            filename,
-                        },
-                        &path,
-                        "save_recording",
-                    )
-                    .await;
+                let saved =
+                    crate::run_copies::save_recording_and_report(&connection, &run_id, &path).await;
                 return match result {
                     Ok(()) => {
                         saved?;

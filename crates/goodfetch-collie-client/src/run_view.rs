@@ -16,8 +16,8 @@ use goodfetch_protocol::key_value_store::{
     ValueInvalidDetails, ValueInvalidReason,
 };
 use goodfetch_protocol::run::{
-    RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RecordingSaveAsParams, RecordingSaved, RunId,
-    RunParams, RunProgress, RunProgressParams, RunReport,
+    RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RecordingSaveAsParams,
+    RecordingSaved, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStopParams,
 };
 use goodfetch_protocol::run_trace::{RUN_TRACE, RunTraceResult};
 use goodfetch_protocol::schema_validator::{SCHEMA_VALIDATOR_FAILED, SchemaValidatorFailedDetails};
@@ -157,6 +157,35 @@ impl RunView {
         )
     }
 
+    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and
+    /// `incomplete` as an abort by its program, resumable by its Run ID, and
+    /// answers its Run report; an ended Run's report is answered as it is. By
+    /// default, waiting for the safe point is bounded by `timeout.close` and
+    /// the safe point then waits up to `timeout.close` for any running Effect
+    /// bodies to settle; an explicit `timeout` bounds the whole wait (or
+    /// `null` for no bound). Past the bound, the call fails with
+    /// `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+    /// fails the call as `run.finish` does.
+    ///
+    /// Takes no writer role on the view; call `.expected_instance(...)` to
+    /// verify Run instance continuity atomically at the applying owner
+    /// (ADR 0081).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn stop(&self) -> Call<Answer<RunReport>, RunStopParams> {
+        warn_operation(RUN_STOP.name);
+        self.core
+            .view_call(
+                RUN_STOP.name,
+                RunStopParams {
+                    run_id: self.run_id.clone(),
+                    timeout: None,
+                    expected_instance: None,
+                },
+            )
+            .wire_timeout("timeout.close")
+    }
+
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps
     /// no trace (ADRs 0102 and 0116). Returns only once the copy is whole,
     /// with its size and SHA-256 digest; a write the engine cannot make fails
@@ -200,9 +229,11 @@ impl RunView {
     /// any other engine writes nothing on its own machine and sends the file
     /// in `$/chunk` notifications of at most 64 KiB, one per credit granted
     /// with `$/credit`, for the SDK to write. A Run that recorded no responses
-    /// raises `recording_invalid`. A path that cannot be written raises
-    /// `path_not_writable`, and full or failing storage `file_write_failed`,
-    /// leaving the path as it was.
+    /// raises `recording_invalid`. Before replacement, a path that cannot be
+    /// written raises `path_not_writable` and full or failing storage
+    /// `file_write_failed`, leaving the path as it was; if folder
+    /// synchronization fails after replacement, raises `file_write_failed`
+    /// with `replaced: true` and `durability: "uncertain"`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn save_recording(&self, path: impl AsRef<Path>) -> SaveFile<RecordingSaved> {

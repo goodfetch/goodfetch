@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{
-    Lifecycle, MAX_TAG_CHARACTERS, RunId, RunKind, RunReport, StartInput, Tags,
+    Lifecycle, MAX_TAG_CHARACTERS, RunId, RunInstance, RunKind, RunReport, StartInput, Tags,
 };
 use goodfetch_protocol::settings::{SettingsLayer, WeakenedSetting};
 use rusqlite::{Connection, OptionalExtension as _};
@@ -440,6 +440,9 @@ pub(super) struct Recorded {
     /// The digests of the settings it runs with past those fixed for its
     /// life, as [`ChangeableSettings::kept`] wrote them.
     pub(super) setting_digests: String,
+    /// Immutable continuity identity of this Run instance, if recorded in its
+    /// run file (`run.instance_id`).
+    pub(super) run_instance: Option<RunInstance>,
 }
 
 /// What the Run's state at `file` records of the Run, or `None` when there
@@ -451,7 +454,7 @@ pub(super) fn read_recorded(file: &Path, vfs: Option<&str>) -> rusqlite::Result<
     let found = connection
         .prepare_cached(
             "SELECT run_id, kind, needs, lifecycle, started_at, policy_version, weakened, inputs, \
-             progress_message, setting_digests FROM run",
+             progress_message, setting_digests, instance_id FROM run",
         )?
         .query_row([], |row| {
             Ok((
@@ -464,7 +467,11 @@ pub(super) fn read_recorded(file: &Path, vfs: Option<&str>) -> rusqlite::Result<
                 row.get::<_, StoredTime>(4)?.0,
                 row.get::<_, Option<String>>(5)?,
                 (row.get::<_, String>(6)?, row.get::<_, String>(7)?),
-                (row.get::<_, Option<String>>(8)?, row.get::<_, String>(9)?),
+                (
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                ),
             ))
         })
         .optional()?;
@@ -474,11 +481,15 @@ pub(super) fn read_recorded(file: &Path, vfs: Option<&str>) -> rusqlite::Result<
         started_at,
         policy_version,
         (weakened, inputs),
-        (progress_message, setting_digests),
+        (progress_message, setting_digests, instance_id),
     )) = found
     else {
         return Ok(None);
     };
+    let run_instance = instance_id
+        .as_deref()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(RunInstance::from_bytes);
     let mut statement = connection.prepare_cached("SELECT tag FROM tags ORDER BY position")?;
     let tags: Vec<String> = statement
         .query_map([], |row| row.get(0))?
@@ -498,6 +509,7 @@ pub(super) fn read_recorded(file: &Path, vfs: Option<&str>) -> rusqlite::Result<
         report: report(&connection)?,
         progress_message,
         setting_digests,
+        run_instance,
     }))
 }
 

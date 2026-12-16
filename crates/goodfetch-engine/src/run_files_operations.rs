@@ -24,7 +24,9 @@ use goodfetch_protocol::download::{
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    RECORDING_SAVE_AS, RecordingSaveAsParams, RecordingSaved, RunId, RunParams,
+    RECORDING_REPORT_WRITE_FAILURE, RECORDING_SAVE_AS, RecordingReportWriteFailureParams,
+    RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, RunId, RunParams,
+    RunWarning,
 };
 use goodfetch_protocol::run_trace::{
     RUN_TRACE, RunTraceResult, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
@@ -44,10 +46,14 @@ use crate::runs::RunError;
 
 /// The handlers of the calls on a Run's kept files, Checkpoints, trace copies
 /// and Response recordings.
-pub(crate) fn handlers() -> [Handler; 7] {
+pub(crate) fn handlers() -> [Handler; 8] {
     [
         Handler::new(&DOWNLOAD_SAVE_AS, save_as).streaming(),
         Handler::new(&RECORDING_SAVE_AS, recording_save_as).streaming(),
+        Handler::new(
+            &RECORDING_REPORT_WRITE_FAILURE,
+            recording_report_write_failure,
+        ),
         Handler::new(&CHECKPOINT_SAVE_AS, checkpoint_save_as).streaming(),
         Handler::new(&CHECKPOINT_STREAM, checkpoint_stream).streaming(),
         Handler::new(&RUN_TRACE, run_trace),
@@ -70,12 +76,12 @@ pub fn keep_error(run_id: &RunId, folder: &Path, error: KeepError) -> CallError 
             format!(
                 "The Run `{run_id}` could not keep a file ({message}); free space where the engine keeps its Runs, or ask the Daemon's operator."
             ),
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(folder.display().to_string()),
-                side: WriteSide::Engine,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(folder.display().to_string()),
+                WriteSide::Engine,
+            ),
         ),
         KeepError::State(error) => CallError::new(
             &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
@@ -243,6 +249,52 @@ async fn recording_save_as(
         size,
         digest,
         written,
+    })
+}
+
+async fn recording_report_write_failure(
+    params: RecordingReportWriteFailureParams,
+    context: CallContext,
+) -> Result<RecordingWriteFailureReported, CallError> {
+    if params.code != FILE_WRITE_FAILED.name && params.code != PATH_NOT_WRITABLE.name {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "`recording.report_write_failure` accepts only `{}` or `{}`, got `{}`",
+                FILE_WRITE_FAILED.name, PATH_NOT_WRITABLE.name, params.code
+            ),
+        ));
+    }
+    let path = params.path.or_else(|| {
+        params
+            .details
+            .as_ref()
+            .and_then(|details| details.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+    let warning = RunWarning {
+        code: params.code,
+        message: params.message,
+        sessions: Vec::new(),
+        folder: None,
+        path,
+        details: params.details.filter(|details| !details.is_empty()),
+    };
+    if let Ok(live) = context.runs().live(params.run_id.clone()).await {
+        live.warnings
+            .warn(warning)
+            .await
+            .map_err(|error| unwritten(&live.identity, &error, &context))?;
+    } else {
+        context
+            .runs()
+            .append_ended_warning(params.run_id.clone(), warning, context.engine().masks())
+            .await
+            .map_err(|error| run_error(error, &context))?;
+    }
+    Ok(RecordingWriteFailureReported {
+        run_id: params.run_id,
     })
 }
 
@@ -649,12 +701,12 @@ fn save_error(error: SaveError, path: &str, folder: &Path) -> CallError {
             format!(
                 "The file could not be written at `{path}` ({message}); the path holds what it held before. Free space there, then call `saveAs` again: the engine still keeps the file."
             ),
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(path.to_owned()),
-                side: WriteSide::Program,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(path.to_owned()),
+                WriteSide::Program,
+            ),
         ),
         SaveError::Source {
             reason,
@@ -665,12 +717,28 @@ fn save_error(error: SaveError, path: &str, folder: &Path) -> CallError {
             format!(
                 "The kept file could not be read where the engine keeps it ({message}); check the storage where the engine keeps its Runs, or ask the Daemon's operator, then call `saveAs` again."
             ),
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(folder.display().to_string()),
-                side: WriteSide::Engine,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(folder.display().to_string()),
+                WriteSide::Engine,
+            ),
+        ),
+        SaveError::ReplacedDurabilityUncertain {
+            reason,
+            os_code,
+            message,
+        } => CallError::new(
+            &FILE_WRITE_FAILED,
+            format!(
+                "The file replaced `{path}`, but synchronizing its folder failed ({message}); survival of a power cut is not confirmed, and a later writer may have changed that path since. Inspect `{path}` or issue an explicit new `saveAs` call."
+            ),
+            &FileWriteFailedDetails::after_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(path.to_owned()),
+                WriteSide::Program,
+            ),
         ),
         SaveError::Cancelled => CallError::new(
             &CALL_CANCELLED,

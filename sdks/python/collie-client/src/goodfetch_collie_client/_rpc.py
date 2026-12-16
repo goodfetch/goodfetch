@@ -92,6 +92,7 @@ from goodfetch_collie_client.goodfetch_error import (
     BaseGoodfetchError,
     GoodfetchError,
     in_call,
+    mark_engine_reply,
 )
 
 if TYPE_CHECKING:
@@ -221,6 +222,8 @@ class CallDeadline:
     """What sets it: the setting a typed call's `timeout` sets, or a raw call's."""
     value: int | None = None
     """How long, in milliseconds, or `None` to resolve `key` from `hello.timeouts`."""
+    rewrite_timeout_param: bool = True
+    """When False, bounds wait without rewriting `params.timeout`."""
 
 
 @dataclass(frozen=True)
@@ -235,6 +238,8 @@ class _HeldDeadline:
     """Whether the program passed it as the call's own `timeout`."""
     started_at: float
     """When this wait started, on anyio's clock."""
+    rewrite_timeout_param: bool = True
+    """Whether leaving the queue rewrites `params.timeout` with time left."""
 
 
 @dataclass(frozen=True)
@@ -270,7 +275,11 @@ def _held_deadline(
             origin=RunOrigin.argument,
         )
         return _HeldDeadline(
-            limit=limit, value=deadline.value, own=True, started_at=started_at
+            limit=limit,
+            value=deadline.value,
+            own=True,
+            started_at=started_at,
+            rewrite_timeout_param=deadline.rewrite_timeout_param,
         )
     setting = settings.get(deadline.key)
     if setting is None:
@@ -542,6 +551,10 @@ class _Waiter:
     """Whether its `$/cancel` was written."""
     deadline: _HeldDeadline | None = None
     """Its active queued deadline, updated on reconnect hold for resolved defaults."""
+    resend: bool = True
+    """When False, suppresses automatic transport resend on reconnect (ADR 0081)."""
+    on_dispatch: Callable[[], None] | None = None
+    """Invoked once the request has been written to the wire."""
 
     @property
     def answered(self) -> bool:
@@ -618,7 +631,13 @@ class Channel:
         return self._relinking is not None
 
     async def call(
-        self, method: str, params: object, *, deadline: CallDeadline | None = None
+        self,
+        method: str,
+        params: object,
+        *,
+        deadline: CallDeadline | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends `method` with `params` and returns the engine's result.
 
@@ -634,7 +653,14 @@ class Channel:
                 answered `attempt_ended`, whose class is outside `Exception`
                 (ADR 0093).
         """
-        return await self.stream(method, params, None, deadline=deadline)
+        return await self.stream(
+            method,
+            params,
+            None,
+            deadline=deadline,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
 
     async def stream(
         self,
@@ -645,6 +671,8 @@ class Channel:
         sent: Callable[[int], None] | None = None,
         deadline: CallDeadline | None = None,
         resume: Resumable | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends `method` as `call` does; `notified` hears each notification naming it.
 
@@ -681,6 +709,8 @@ class Channel:
             streams=notified is not None,
             resume=resume,
             deadline=held_deadline,
+            resend=resend,
+            on_dispatch=on_dispatch,
         )
         self._waiting[message_id] = waiter
         if notified is not None:
@@ -704,6 +734,7 @@ class Channel:
                     _Timed(method, dict(members), held_deadline)
                     if held_deadline is not None
                     and held_deadline.own
+                    and held_deadline.rewrite_timeout_param
                     and members is not None
                     else None
                 )
@@ -810,10 +841,46 @@ class Channel:
             if not told and sent is not None:
                 told = True
                 sent(message_id)
-            await self._wait_until(
-                waiter,
-                lambda: waiter.outcome is not None or message_id in self._queued,
-            )
+            deadline = waiter.deadline
+            if (
+                deadline is not None
+                and deadline.own
+                and not deadline.rewrite_timeout_param
+            ):
+                with anyio.CancelScope(
+                    deadline=deadline.started_at + deadline.value / 1000
+                ):
+                    await self._wait_until(
+                        waiter,
+                        lambda: (
+                            waiter.outcome is not None or message_id in self._queued
+                        ),
+                    )
+                if waiter.outcome is None and message_id not in self._queued:
+                    elapsed = max(
+                        0, round((anyio.current_time() - deadline.started_at) * 1000)
+                    )
+                    raise in_call(
+                        DeadlineExceededError(
+                            f"the call waited {deadline.value} ms after dispatch"
+                            " without an answer",
+                            code="deadline_exceeded",
+                            group="deadline_exceeded",
+                            retryable=True,
+                            fix=(
+                                "Inspect the Run through authorized reads before"
+                                " trying again."
+                            ),
+                            limit=deadline.limit,
+                            details={"elapsed": elapsed},
+                        ),
+                        waiter.method,
+                    )
+            else:
+                await self._wait_until(
+                    waiter,
+                    lambda: waiter.outcome is not None or message_id in self._queued,
+                )
 
     def _enqueue(self, message_id: int, queued: _Queued) -> None:
         """Holds the call back, after every call held before it."""
@@ -1179,6 +1246,8 @@ class Channel:
 
     def _again_of(self, message_id: int, waiter: _Waiter, now: float) -> _Queued | None:
         """What the call is sent again with on the new link, if it may be."""
+        if not waiter.resend:
+            return None
         relinking = self._relinking
         if relinking is None or not relinking.resends(waiter.method):
             return None
@@ -1483,6 +1552,8 @@ class Channel:
         `$/cancel` once it is.
         """
         waiter.written = await self._send_locked(request)
+        if waiter.written and waiter.on_dispatch is not None:
+            waiter.on_dispatch()
         if waiter.interrupted:
             self._owe_cancel(message_id, waiter)
 
@@ -1605,20 +1676,21 @@ def error_of_reply(
         # Input may have reached the site, so the engine can clear the catalog flag.
         if retryable is False:
             failure.retryable = False
-        return failure
+        return mark_engine_reply(failure)
     wire = error.get("code")
     group: ErrorGroup = "internal"
     if isinstance(wire, int) and not isinstance(wire, bool):
         group = ERROR_GROUP_OF_WIRE_CLASS.get(
             wire, ERROR_GROUP_OF_PROTOCOL_FAILURE.get(wire, "internal")
         )
-    return ERROR_GROUP_CLASSES[group](
+    fallback = ERROR_GROUP_CLASSES[group](
         text,
         code=code if isinstance(code, str) else "internal",
         group=group,
         retryable=retryable is True,
         **fields,
     )
+    return mark_engine_reply(fallback)
 
 
 def reply_of_error(error: BaseException) -> dict[str, object]:

@@ -233,4 +233,55 @@ mod tests {
             .expect_err("real durability error must propagate");
         assert_eq!(error.kind(), kind);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_folder_propagates_directory_open_access_denial() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let folder = tempfile::tempdir().unwrap();
+        if std::fs::metadata(folder.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let write_only = folder.path().join("write-only");
+        std::fs::create_dir(&write_only).unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        let mut partial = PartialSave::create(&write_only, OsStr::new("report.csv")).unwrap();
+        partial.write(b"installed").unwrap();
+        partial.install(|error, _| error).unwrap();
+
+        let error = sync_folder(&write_only)
+            .expect_err("directory open EACCES must propagate after install");
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.raw_os_error().and_then(crate::os_code),
+            Some("EACCES")
+        );
+        assert_eq!(
+            std::fs::read(write_only.join("report.csv")).unwrap(),
+            b"installed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_folder_accepts_unsupported_special_file_as_platform_control() {
+        sync_folder(Path::new("/dev/null"))
+            .expect("/dev/null fsync returns EINVAL and must be treated as unsupported");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_code_maps_sync_and_descriptor_error_numbers() {
+        assert_eq!(crate::os_code(9), Some("EBADF"));
+        assert_eq!(crate::os_code(23), Some("ENFILE"));
+        assert_eq!(crate::os_code(24), Some("EMFILE"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::os_code(36), Some("ENAMETOOLONG"));
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(crate::os_code(63), Some("ENAMETOOLONG"));
+    }
 }

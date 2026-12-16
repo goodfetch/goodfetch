@@ -90,9 +90,9 @@ use goodfetch_protocol::run::{
     MAX_PROGRESS_MESSAGE_CHARACTERS, NothingDone, Presence, ProgressMessage, RUN_IN_USE,
     RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
     RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL,
-    RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunId, RunIndexRow, RunKind, RunListParams,
-    RunOwner, RunProgress, RunReport, RunStarted, RunStorage, RunUsage, RunWarning, RunWriter,
-    StartInput, StartedAs, StopReason, Tags,
+    RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunConflictReason, RunId, RunIndexRow,
+    RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
+    RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
@@ -959,6 +959,8 @@ async fn warn_over_charged(run: &LiveRun) {
         message,
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = run.shared.warnings.warn_once(warning).await {
         tracing::warn!(%error, run_id = %run.identity.id(), "the Run's possible over-charge could not be handed over");
@@ -974,6 +976,8 @@ fn storage_low(storage: &RunStorage) -> RunWarning {
         ),
         sessions: Vec::new(),
         folder: Some(storage.folder.clone()),
+        path: None,
+        details: None,
     }
 }
 
@@ -986,6 +990,8 @@ fn no_trace_warning(folder: &Path) -> RunWarning {
         ),
         sessions: Vec::new(),
         folder: Some(folder),
+        path: None,
+        details: None,
     }
 }
 
@@ -1262,6 +1268,16 @@ pub enum RunError {
     /// this failure (ADR 0102).
     #[error("the Run's owner answered `{}`", .0.data.code)]
     Forwarded(Box<ErrorObject>),
+    /// A selected `run.stop` failed atomic continuity verification at the
+    /// applying owner (ADR 0081): the Run was replaced or lacks continuity
+    /// proof.
+    #[error("the Run `{run_id}` no longer matches the selected Run instance")]
+    ContinuityMismatch {
+        /// The Run ID.
+        run_id: RunId,
+        /// Why continuity failed.
+        reason: RunConflictReason,
+    },
     /// The resume's settings change a key fixed for the Run's life (ADRs
     /// 0102 and 0120).
     #[error("{0}")]
@@ -1675,6 +1691,7 @@ enum Command {
         RunId,
         StoppedBy,
         StopTimeout,
+        Option<RunInstance>,
         Option<RawMark>,
         oneshot::Sender<Result<SafeStop, RunError>>,
     ),
@@ -1713,6 +1730,7 @@ struct NewResumedRun {
     recipe: Option<crate::settings::RunRecipe>,
     keys: Keys,
     extra_limit_scopes: Vec<LimitScope>,
+    run_instance: Option<RunInstance>,
 }
 
 /// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
@@ -2006,6 +2024,8 @@ pub struct Runs {
     collie_recipes: Arc<crate::sync::AtomicU64>,
     /// The SQLite VFS run files open through (for read-only pre-resume probes).
     vfs: Option<String>,
+    /// The per-user Politeness file/store shared across Runs and read-only operations.
+    politeness: Arc<SharedPoliteness>,
     /// Becomes `true` once the registry finishes its startup writes
     /// (`write_managed`) and dead-run Slice reclaim.
     startup_done: watch::Receiver<bool>,
@@ -2186,6 +2206,24 @@ pub async fn usage(charging: &RunCharging, state: &RunState) -> Result<RunUsage,
 /// loss; the first reason asked stays.
 fn stop_at_safe_point(run: &LiveRun, reason: StopReason) {
     run.shared.stop.at_safe_point(reason);
+}
+
+fn verify_expected_instance(
+    run_id: &RunId,
+    actual: Option<&RunInstance>,
+    expected: &RunInstance,
+) -> Result<(), RunError> {
+    match actual {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err(RunError::ContinuityMismatch {
+            run_id: run_id.clone(),
+            reason: RunConflictReason::RunReplaced,
+        }),
+        None => Err(RunError::ContinuityMismatch {
+            run_id: run_id.clone(),
+            reason: RunConflictReason::ContinuityUnproved,
+        }),
+    }
 }
 
 /// Starts the tasks that ask `run` to stop at its next safe point: once
@@ -2383,6 +2421,20 @@ impl Runs {
             daemon: matches!(setup.reached_at, Some(RunOwner::Daemon(_)))
                 .then(|| setup.version.line().to_string()),
         };
+        let mut politeness_options = setup.politeness.clone();
+        if politeness_options.metrics.is_none() {
+            politeness_options.metrics = Some(setup.metrics.clone());
+        }
+        let politeness = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+            path: setup.engine.home().politeness_file(),
+            options: politeness_options,
+            tables: setup.politeness_tables.clone(),
+            holder_gone,
+            engine: format!("{:016x}", setup.entropy.next_u64()),
+            clock: setup.engine.clock(),
+            secrets: setup.secrets.clone(),
+            owner: owner.part("Politeness store"),
+        }));
         let runs = Self {
             commands,
             engine: setup.engine.clone(),
@@ -2401,22 +2453,9 @@ impl Runs {
             live,
             collie_recipes: Arc::clone(&collie_recipes),
             vfs: setup.run_state.vfs.clone(),
+            politeness: Arc::clone(&politeness),
             startup_done,
         };
-        let mut politeness_options = setup.politeness.clone();
-        if politeness_options.metrics.is_none() {
-            politeness_options.metrics = Some(setup.metrics.clone());
-        }
-        let politeness = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
-            path: setup.engine.home().politeness_file(),
-            options: politeness_options,
-            tables: setup.politeness_tables.clone(),
-            holder_gone,
-            engine: format!("{:016x}", setup.entropy.next_u64()),
-            clock: setup.engine.clock(),
-            secrets: setup.secrets.clone(),
-            owner: owner.part("Politeness store"),
-        }));
         let for_one_run = owner.child_for(OwnerKind::Run);
         let registry = Registry {
             setup,
@@ -2470,6 +2509,12 @@ impl Runs {
     /// Run exists records in (ADR 0050).
     pub fn counted_work(&self) -> goodfetch_counted_work::CountedWork {
         self.metrics.counted_work().clone()
+    }
+
+    /// The engine's shared Politeness file/store handle, reused by read-only
+    /// operations (such as `crawl.map`) that share cached `robots.txt` state.
+    pub fn shared_politeness(&self) -> &Arc<SharedPoliteness> {
+        &self.politeness
     }
 
     /// Lets each area that registered an [`ExplainPart`] annotate a live Run's
@@ -3221,11 +3266,24 @@ impl Runs {
         by: StoppedBy,
         timeout: StopTimeout,
     ) -> Stopping {
+        self.stop_at_safe_point_matching(run_id, by, timeout, None)
+    }
+
+    /// As [`Self::stop_at_safe_point`], additionally enforcing an atomic
+    /// `expected_instance` continuity check at the applying owner (ADR 0081).
+    pub fn stop_at_safe_point_matching(
+        &self,
+        run_id: RunId,
+        by: StoppedBy,
+        timeout: StopTimeout,
+        expected_instance: Option<RunInstance>,
+    ) -> Stopping {
         let (answer, answered) = oneshot::channel();
         self.send_now(Command::SafeStop(
             run_id,
             by,
             timeout,
+            expected_instance,
             trace::raw_mark(),
             answer,
         ));
@@ -4134,6 +4192,36 @@ impl Runs {
         result
     }
 
+    /// Appends `warning` to an ended Run's persisted `warnings` table and
+    /// stored `report` JSON idempotently (ADRs 0105, 0116, and 0148).
+    ///
+    /// Masks `warning`'s `message`, `path`, and `details` against `masks` at
+    /// `Scope::Kept` before persisting. Returns `Ok(false)` without writing
+    /// when `masks` were interrupted by an earlier panic (ADR 0148).
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::update_ended`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the warning committed.
+    pub async fn append_ended_warning(
+        &self,
+        run_id: RunId,
+        warning: RunWarning,
+        masks: &Masks,
+    ) -> Result<bool, RunError> {
+        if masks.is_interrupted() {
+            return Ok(false);
+        }
+        let masks = masks.clone();
+        self.update_ended(run_id, move |connection| {
+            report::append_ended_warning(connection, &warning, &masks)
+        })
+        .await
+    }
+
     /// Like [`Runs::update_ended`], but first checks `current` on a fresh
     /// read-only connection under the writer lock. A false answer skips
     /// both the new epoch and `work`, returning `None`.
@@ -4769,6 +4857,7 @@ impl Ended {
 /// once it ends, so the end is the last to hold its writer.
 struct Live {
     id: RunId,
+    run_instance: Option<RunInstance>,
     run: Option<LiveRun>,
     /// Lets it finish, once `run.finish` does, for its end to read: set
     /// only here (ADR 0145).
@@ -5323,8 +5412,8 @@ impl Registry {
                 self.resume(request, client, answer);
             }
             Command::Machine(answer) => self.machine(answer),
-            Command::SafeStop(run_id, by, timeout, raw, answer) => {
-                let stopped = self.safe_stop(&run_id, by, timeout, raw);
+            Command::SafeStop(run_id, by, timeout, expected_instance, raw, answer) => {
+                let stopped = self.safe_stop(&run_id, by, timeout, expected_instance, raw);
                 self.reply(&run_id, stopped, answer);
             }
             Command::Reader(run_id, answer) => _ = answer.send(Ok(self.reader(&run_id))),
@@ -5823,6 +5912,8 @@ impl Registry {
             message: "The engine stopped the Run as it stopped on a bug in a part every Run shares; a start with its Run ID resumes it.".to_owned(),
             sessions: Vec::new(),
             folder: None,
+            path: None,
+            details: None,
         };
         if let Err(error) = run.shared.warnings.warn_once_if_masks_live(warning).await {
             tracing::warn!(%error, %run_id, "the Run's `engine_panicked` warning was not kept");
@@ -6213,7 +6304,7 @@ impl Registry {
             Command::Abort(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
-            Command::SafeStop(_, _, _, _, answer) => {
+            Command::SafeStop(_, _, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
@@ -6351,6 +6442,7 @@ impl Registry {
                 .map(|message| message.as_str().to_owned()),
             stop_reason: report.and_then(|report| report.stop_reason.clone()),
             replayed: report.is_some_and(RunReport::replayed),
+            run_instance: live.run_instance.clone(),
         }
     }
 
@@ -6502,7 +6594,12 @@ impl Registry {
         let folder = &self.folder(args.run_id);
         let progress = self.progress(
             args.run_id,
-            Progressing::live(args.state.epoch(), Lifecycle::Running, None),
+            Progressing::live(
+                args.state.epoch(),
+                Lifecycle::Running,
+                None,
+                args.run_instance,
+            ),
         );
         let resolved = args.settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
@@ -6545,7 +6642,7 @@ impl Registry {
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
             identity.clone(),
-            self.setup.governor.storage(),
+            self.setup.governor.clone(),
             args.state.clone(),
             self.setup.masks.clone(),
         );
@@ -6996,7 +7093,7 @@ impl Registry {
         let (Command::Finish(run_id, _, raw, _)
         | Command::Abort(run_id, _, _, raw, _)
         | Command::Stop(run_id, _, _, raw, _)
-        | Command::SafeStop(run_id, _, _, raw, _)) = command
+        | Command::SafeStop(run_id, _, _, _, raw, _)) = command
         else {
             return;
         };
@@ -7026,6 +7123,48 @@ impl Registry {
         }
     }
 
+    fn safe_stop_ended(
+        &mut self,
+        run_id: &RunId,
+        expected_instance: Option<RunInstance>,
+    ) -> Reply<Result<SafeStop, RunError>> {
+        let reply = self.ended_report(run_id);
+        let Some(expected) = expected_instance else {
+            return reply.map(|report| {
+                report.map(|report| SafeStop::Local {
+                    report: LocalReport(report),
+                    settings: None,
+                    phase: None,
+                })
+            });
+        };
+        let file = self.folder(run_id).join(RUN_FILE);
+        let vfs = self.setup.run_state.vfs.clone();
+        let disk = Arc::clone(&self.disk);
+        let id = run_id.clone();
+        Reply::later(async move {
+            let recorded = disk
+                .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+                .await
+                .map_err(|error| RunError::Unavailable {
+                    run_id: id.clone(),
+                    folder: PathBuf::new(),
+                    error: error.to_string(),
+                })?;
+            let actual = recorded.and_then(|row| row.run_instance);
+            verify_expected_instance(&id, actual.as_ref(), &expected)?;
+            let report = match reply {
+                Reply::Now(result) => result?,
+                Reply::Later(future) => future.await?,
+            };
+            Ok(SafeStop::Local {
+                report: LocalReport(report),
+                settings: None,
+                phase: None,
+            })
+        })
+    }
+
     /// Asks a live Run of this engine's to stop at its next safe point as an
     /// abort by `by`, answers the report of an ended one, forwards `run.stop`
     /// to the owner of one another engine writes (#1656), and takes over one
@@ -7035,9 +7174,16 @@ impl Registry {
         run_id: &RunId,
         by: StoppedBy,
         timeout: StopTimeout,
+        expected_instance: Option<RunInstance>,
         raw: Option<RawMark>,
     ) -> Reply<Result<SafeStop, RunError>> {
         if let Some(live) = self.live.get(run_id) {
+            if let Some(expected) = &expected_instance
+                && let Err(error) =
+                    verify_expected_instance(run_id, live.run_instance.as_ref(), expected)
+            {
+                return Reply::Now(Err(error));
+            }
             let (settings, phase) = if let Some(run) = &live.run {
                 stop_at_safe_point(run, Aborter::by(by).reason());
                 (
@@ -7056,15 +7202,10 @@ impl Registry {
             }));
         }
         if self.ended.contains(run_id) || self.found_ended.contains(run_id) {
-            return self.ended_report(run_id).map(|report| {
-                report.map(|report| SafeStop::Local {
-                    report: LocalReport(report),
-                    settings: None,
-                    phase: None,
-                })
-            });
+            return self.safe_stop_ended(run_id, expected_instance);
         }
-        let take_over = self.take_over(run_id, Aborter::by(by));
+        let mut take_over = self.take_over(run_id, Aborter::by(by));
+        take_over.expected_instance.clone_from(&expected_instance);
         let reached_at = self.setup.reached_at.clone();
         let (answer, answered) = oneshot::channel();
         self.ending_owner.spawn(async move {
@@ -7085,6 +7226,7 @@ impl Registry {
                             StopTimeout::None => Some(None),
                             StopTimeout::Millis(millis) => Some(Some(millis)),
                         },
+                        expected_instance,
                     })
                     .expect("invariant: `run.stop` params encode");
                     match take_over
@@ -7188,6 +7330,7 @@ impl Registry {
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
             work: self.setup.metrics.counted_work().clone(),
+            expected_instance: None,
         }
     }
 
@@ -7740,6 +7883,7 @@ impl Registry {
     fn prepare_started(&mut self, activation: opening::StartedActivation) -> PreparedLive {
         let opening::StartedActivation {
             run_id,
+            run_instance,
             folder,
             state,
             charging,
@@ -7774,11 +7918,13 @@ impl Registry {
             recipe,
             keys,
             extra_limit_scopes: &extra_limit_scopes,
+            run_instance: run_instance.clone(),
         });
         run.shared.charging.hold(charging);
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
         let live = Live {
             id: run_id,
+            run_instance,
             progress: run.shared.progress.clone(),
             run: Some(run),
             let_finish,
@@ -7841,6 +7987,7 @@ impl Registry {
         let kind = recorded.kind;
         let live = Live {
             id: run_id,
+            run_instance: recorded.run_instance,
             progress: run.shared.progress.clone(),
             run: Some(run),
             let_finish,
@@ -7997,6 +8144,7 @@ impl Registry {
             recipe: params.recipe,
             keys: params.keys,
             extra_limit_scopes: &params.extra_limit_scopes,
+            run_instance: params.run_instance,
         });
         (run, let_finish, Arc::clone(&self.disk))
     }
@@ -8013,6 +8161,7 @@ struct NewRunArgs<'a> {
     recipe: Option<crate::settings::RunRecipe>,
     keys: Keys,
     extra_limit_scopes: &'a [LimitScope],
+    run_instance: Option<RunInstance>,
 }
 
 struct RunChargingArgs<'a> {
@@ -8299,6 +8448,7 @@ impl opening::OpeningHost for Decisions {
                         recipe,
                         keys,
                         extra_limit_scopes,
+                        run_instance: recorded.run_instance.clone(),
                     }),
                     answer,
                 })
@@ -8422,6 +8572,8 @@ async fn periodic_checkpoints(
                     message: format!("A periodic Checkpoint could not be written ({message})."),
                     sessions: Vec::new(),
                     folder: Some(folder.display().to_string()),
+                    path: None,
+                    details: None,
                 };
                 if let Err(error) = run.shared.warnings.warn(warning).await {
                     tracing::warn!(%error, run_id = %run.identity.id(), "the warning of a failed periodic Checkpoint was not kept");
@@ -8608,7 +8760,7 @@ impl Taking {
                     "the filesystem of `{}` is at the critical storage level",
                     path.display()
                 ),
-                folder: self.folder.clone(),
+                folder: crate::durable::parent_folder(path).to_path_buf(),
                 reason: "storage_full",
                 os_code: None,
             });
@@ -9591,6 +9743,8 @@ fn watch_politeness_store_degraded(
                                 message: "The Politeness store was unreachable, and the Run took a degraded share.".to_owned(),
                                 sessions: Vec::new(),
                                 folder: None,
+                                path: None,
+                                details: None,
                             })
                             .await;
                     }
@@ -9602,6 +9756,8 @@ fn watch_politeness_store_degraded(
                                 message: "The Politeness store outage exceeded politeness.degraded_max; admission to shared keys stopped until reconnection.".to_owned(),
                                 sessions: Vec::new(),
                                 folder: None,
+                                path: None,
+                                details: None,
                             })
                             .await;
                     }

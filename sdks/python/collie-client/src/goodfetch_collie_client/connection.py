@@ -44,6 +44,7 @@ from goodfetch_collie_client._rpc import (
 )
 from goodfetch_collie_client._shared_subscription import SharedSubscription
 from goodfetch_collie_client._trace_context import carry, current, untraced
+from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.connection import (
     PRODUCT_VERSION,
     PROTOCOL_VERSION,
@@ -498,7 +499,14 @@ class ClientConnection:
         return self._info
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call and returns its result as the engine sent it.
 
@@ -506,19 +514,37 @@ class ClientConnection:
         as `timeout.navigation`, which bounds its queued wait (either from
         its explicit `timeout` or from `hello`'s resolved `timeouts`).
         Run-lifetime openers (`run.start`, `recipe.start`, `catalog_run.start`,
-        `crawl.start`) never treat `timeout` as a queued call-wait deadline.
+        `crawl.start`) never treat `timeout` as a queued call-wait deadline;
+        pass `dispatch_timeout` to bound their client-side wait without
+        rewriting `timeout.run`.
         The engine's answers are not validated beyond `hello`'s protocol
         version (STYLE.md), nor are the params, which the engine checks. It
         carries its caller's Trace context (ADR 0132).
         """
         self.ensure_owner(operation)
         wire = carry(_wire(params), current())
-        deadline = (
-            None
-            if timeout_setting is None or operation in _RUN_LIFETIME_OPENERS
-            else _deadline_of(timeout_setting, wire, allow_setting=True)
+        if dispatch_timeout is not None:
+            ms = timeout_of(dispatch_timeout, "timeout.run")
+            deadline: CallDeadline | None = (
+                None
+                if ms is None
+                else CallDeadline(
+                    key="timeout.run", value=ms, rewrite_timeout_param=False
+                )
+            )
+        else:
+            deadline = (
+                None
+                if timeout_setting is None or operation in _RUN_LIFETIME_OPENERS
+                else _deadline_of(timeout_setting, wire, allow_setting=True)
+            )
+        return await self._call_with_redirect(
+            operation,
+            wire,
+            deadline=deadline,
+            resend=resend,
+            on_dispatch=on_dispatch,
         )
-        return await self._call_with_redirect(operation, wire, deadline=deadline)
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call `operation` (ADR 0099), unless the Connection is closed.
@@ -551,10 +577,18 @@ class ClientConnection:
         wire: Mapping[str, object],
         *,
         deadline: CallDeadline | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends `operation` and follows a `run_moved` redirect once (ADR 0055)."""
         try:
-            return await self._channel.call(operation, wire, deadline=deadline)
+            return await self._channel.call(
+                operation,
+                wire,
+                deadline=deadline,
+                resend=resend,
+                on_dispatch=on_dispatch,
+            )
         except GoodfetchError as error:
             advertise_url = _run_moved_advertise_url(error)
             if advertise_url is None or self._hello_params is None:
@@ -846,6 +880,9 @@ class ClientConnection:
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -910,10 +947,17 @@ class ClientConnection:
             fields["accept_plugin_change"] = accepted
         await self._follow_log_level()
         self.ensure_open("run.start")
-        from goodfetch_collie_client.generated.models import RunStartParams
+        from goodfetch_collie_client.generated.models import RunStarted, RunStartParams
 
-        started = await self._operations.run_start(
-            RunStartParams.model_construct(None, **fields)
+        started = result_of(
+            RunStarted,
+            await self.call(
+                "run.start",
+                RunStartParams.model_construct(None, **fields),
+                resend=resend,
+                dispatch_timeout=dispatch_timeout,
+                on_dispatch=on_dispatch,
+            ),
         )
         record_path = (
             prepared_recording.path
@@ -934,6 +978,9 @@ class ClientConnection:
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -975,10 +1022,20 @@ class ClientConnection:
         )
         await self._follow_log_level()
         self.ensure_open("recipe.start")
-        from goodfetch_collie_client.generated.models import RecipeStartParams
+        from goodfetch_collie_client.generated.models import (
+            RecipeStartParams,
+            RunStarted,
+        )
 
-        started = await self._operations.recipe_start(
-            RecipeStartParams.model_construct(None, recipe=recipe, **fields)
+        started = result_of(
+            RunStarted,
+            await self.call(
+                "recipe.start",
+                RecipeStartParams.model_construct(None, recipe=recipe, **fields),
+                resend=resend,
+                dispatch_timeout=dispatch_timeout,
+                on_dispatch=on_dispatch,
+            ),
         )
         record_path = (
             prepared_recording.path
@@ -999,6 +1056,9 @@ class ClientConnection:
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -1036,12 +1096,22 @@ class ClientConnection:
         )
         await self._follow_log_level()
         self.ensure_open("catalog_run.start")
-        from goodfetch_collie_client.generated.models import CatalogRunStartParams
+        from goodfetch_collie_client.generated.models import (
+            CatalogRunStartParams,
+            RunStarted,
+        )
 
-        started = await self._operations.catalog_run_start(
-            CatalogRunStartParams.model_construct(
-                None, target=target_on_wire(target), **fields
-            )
+        started = result_of(
+            RunStarted,
+            await self.call(
+                "catalog_run.start",
+                CatalogRunStartParams.model_construct(
+                    None, target=target_on_wire(target), **fields
+                ),
+                resend=resend,
+                dispatch_timeout=dispatch_timeout,
+                on_dispatch=on_dispatch,
+            ),
         )
         record_path = (
             prepared_recording.path

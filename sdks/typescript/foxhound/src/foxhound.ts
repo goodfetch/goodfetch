@@ -24,6 +24,7 @@ import {
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  startCallOptions,
   timeoutOf,
   toWire,
   type ClientConnection,
@@ -31,16 +32,20 @@ import {
   type Transport,
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
+import { BatchView, startBatchRun, type BatchRun, type StartBatchOptions } from "./batch.ts";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
 import { attachWorkers, CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
   foxhoundOperations,
+  type BatchInput,
   type CrawlDeclaration,
   type CrawlExtraction,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
+  type CrawlMapResult,
+  type CrawlReadResult,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
   type CrawlRunHandlerParams,
@@ -60,6 +65,8 @@ import {
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
+import { mapSite, type MapOptions } from "./map.ts";
+import { readUrl, type ReadOptions } from "./read.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
 /**
@@ -134,6 +141,12 @@ export interface StartCrawlOptions {
   readonly settings?: CrawlSettings | undefined;
   /** Cancels the wait for `crawl.start` to answer. */
   readonly signal?: AbortSignal | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects (ADR 0081). */
+  readonly resend?: boolean | undefined;
+  /** Optional client-side wait/dispatch timeout in milliseconds for `crawl.start`. */
+  readonly dispatchTimeout?: number | undefined;
+  /** Invoked once `crawl.start` has been written to the wire. */
+  readonly onDispatch?: (() => void) | undefined;
   /** The Response recording the crawl replays or records (ADR 0105). */
   readonly recording?: Recording | undefined;
   /**
@@ -271,6 +284,52 @@ export class Foxhound extends BaseConnection<
   }
 
   /**
+   * Reads one URL directly as a single-seed code-free crawl without following
+   * links, committing its Record to the Run's `pages` Dataset and answering
+   * its metadata, requested formats, extracted fields and outcome in one round
+   * trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level
+   * fields and invalid XPath expressions before visiting the URL.
+   *
+   * @experimental
+   */
+  read(url: string, options: ReadOptions = {}): Promise<CrawlReadResult> {
+    return readUrl(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning
+   * classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  map(url: string, options: MapOptions = {}): Promise<CrawlMapResult> {
+    return mapSite(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Starts an indexed batch Run with an immutable input position per input,
+   * returning outcomes in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  startBatch(inputs: readonly BatchInput[], options: StartBatchOptions = {}): Promise<BatchRun> {
+    return startBatchRun(this.#connection, this.#crawlHost, inputs, options);
+  }
+
+  /**
+   * Opens a read-only view of the indexed batch Run `runId` names, with no
+   * round trip and no writer lock (ADR 0103). Reads committed deliveries and
+   * pinned snapshots without starting or resuming execution. Fails with
+   * `closed` once the Connection is closed.
+   */
+  openBatch(runId: string): Promise<BatchView> {
+    return this.#connection.openRunWith(
+      "openBatch",
+      (host) => new BatchView(host, runId, this.#crawlHost),
+    );
+  }
+
+  /**
    * Opens a read-only view of the crawl Run `runId` names, one another
    * program started, with no round trip (ADRs 0102 and 0103). The view takes
    * no writer lock and never resumes the Run; closing it frees only the view.
@@ -375,7 +434,7 @@ export class Foxhound extends BaseConnection<
     const detached = options.detached === true;
     const prepared = await this.#connection.prepareRecording(options.recording);
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
-    const { signal } = options;
+    const callOptions = startCallOptions(options);
     // The start carries the project file `connect()` read (ADR 0083).
     const project = this.#connection.project();
     const params: CrawlStartParams = {
@@ -400,11 +459,7 @@ export class Foxhound extends BaseConnection<
       "crawl.start",
       () => {
         warnDeprecatedSettings(params.settings);
-        return this.#crawlHost.calls.call(
-          "crawl.start",
-          params,
-          signal === undefined ? {} : { signal },
-        );
+        return this.#crawlHost.calls.call("crawl.start", params, callOptions);
       },
       (host, started) => {
         const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached, recordPath);

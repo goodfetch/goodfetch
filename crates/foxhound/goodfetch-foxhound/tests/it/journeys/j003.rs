@@ -30,7 +30,8 @@ use goodfetch_protocol::page::functions::ListEnded;
 use goodfetch_protocol::page::waits::Count;
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_test_support::{
-    DAEMON_DEADLINE, Daemon, JourneyRun, ProvingGround, cli as command_line, real_time_runtime,
+    DAEMON_DEADLINE, Daemon, JourneyRun, ProvingGround, browser_cache_in_home, cli as command_line,
+    real_time_runtime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -227,6 +228,7 @@ async fn handle_item(
 fn cli() {
     let mut run = JourneyRun::start("J-003", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-003's cli variant starts");
+    browser_cache_in_home(run.env()).expect("Playwright's Chrome for Testing is installed");
 
     let runtime = real_time_runtime();
     let (artifacts_tx, mut artifacts_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -402,6 +404,7 @@ fn sdk_rust() {
         ResultDocument::journey,
     )
     .expect("J-003's sdk-rust variant starts");
+    browser_cache_in_home(run.env()).expect("Playwright's Chrome for Testing is installed");
     run.surface_package("goodfetch-foxhound", env!("CARGO_PKG_VERSION"));
 
     let runtime = real_time_runtime();

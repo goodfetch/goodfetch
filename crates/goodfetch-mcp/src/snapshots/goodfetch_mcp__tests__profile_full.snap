@@ -1222,6 +1222,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "order",
         "product",
         "recipe",
+        "run_ids",
         "schedule",
         "sort",
         "started",
@@ -1372,6 +1373,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.",
       "input_schema_keys": [
+        "expected_instance",
         "run_id",
         "timeout"
       ],
@@ -1601,5 +1603,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 196381
+  "tools_list_bytes": 194278
 }

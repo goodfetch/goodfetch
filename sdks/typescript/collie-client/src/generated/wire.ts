@@ -56,6 +56,10 @@ export type CollieWireType =
   | "ConformanceResult"
   | "ConsoleLocation"
   | "ConsoleMessage"
+  | "ContinuationExpiredDetails"
+  | "ContinuationNotFoundDetails"
+  | "ContinuationOwnerLostDetails"
+  | "ContinuationReadCancelledDetails"
   | "Cookie"
   | "CpuReading"
   | "DaemonSetupResult"
@@ -248,7 +252,9 @@ export type CollieWireType =
   | "RecordProvenance"
   | "RecordRead"
   | "RecordingReport"
+  | "RecordingReportWriteFailureParams"
   | "RecordingSaveAsParams"
+  | "RecordingWriteFailureReported"
   | "RedoneReport"
   | "RequestFailure"
   | "RequestSeed"
@@ -422,6 +428,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ConformanceResult": f("engine_version"),
     "ConsoleLocation": f("column_number", "line_number"),
     "ConsoleMessage": f(["location", t("ConsoleLocation")], "page_id"),
+    "ContinuationExpiredDetails": f("expires_at"),
+    "ContinuationNotFoundDetails": f("uncertain_effect"),
+    "ContinuationOwnerLostDetails": f("uncertain_effect"),
+    "ContinuationReadCancelledDetails": f("continuation_id", "expires_at"),
     "Cookie": f(["expires", "time"], "http_only", "same_site"),
     "CpuReading": f("tokio_busy"),
     "DaemonSetupResult": f(["completed_at", "time"]),
@@ -614,7 +624,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RecordProvenance": f(["certificate_exception", t("CertificateExceptionMark")], "clean_up_rules", ["origin", t("ResponseOrigin")], ["payment", t("PaymentMark")], "request_id", "robots_txt", ["tier", t("TierProvenance")], "unread_fields", ["value_transforms", i(t("TransformProvenance"))]),
     "RecordRead": f(["record", t("DatasetRecord")]),
     "RecordingReport": f(["recorded_from", "time"], ["recorded_to", "time"], "responses_used", "written_by"),
+    "RecordingReportWriteFailureParams": f("run_id"),
     "RecordingSaveAsParams": f("run_id"),
+    "RecordingWriteFailureReported": f("run_id"),
     "RedoneReport": f("batch_writes"),
     "RequestFailure": f("error_text"),
     "RequestSeed": f("secret_headers"),
@@ -639,16 +651,16 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunCheckpointing": f("run_epoch", "run_id"),
     "RunDiscarded": f("run_id"),
     "RunFinishParams": f("run_id"),
-    "RunIndexRow": f(["ended_at", "time"], ["owner", t("RunOwner")], "progress_message", "run_id", ["started_at", "time"], ["stop_reason", t("StopReason")]),
+    "RunIndexRow": f(["ended_at", "time"], ["owner", t("RunOwner")], "progress_message", "run_id", "run_instance", ["started_at", "time"], ["stop_reason", t("StopReason")]),
     "RunKeyMismatchDetails": f("wrapped_by"),
     "RunLimit": f("usage_kind"),
     "RunList": f(["runs", i(t("RunIndexRow"))]),
-    "RunListParams": f(["ended", t("TimeRange")], ["started", t("TimeRange")], "watch_runs"),
+    "RunListParams": f(["ended", t("TimeRange")], "run_ids", ["started", t("TimeRange")], "watch_runs"),
     "RunMigrateParams": f("run_id"),
     "RunMigrating": f("run_id"),
     "RunOwner": f(["attached", t("PrivateEndpoint")], "group_member"),
     "RunParams": f("run_id"),
-    "RunProgress": f(["at", "time"], ["checkpoint_at", "time"], ["pauses", i(t("HumanPause"))], "run_id", ["stop_reason", t("StopReason")], ["storage", t("RunStorage")]),
+    "RunProgress": f(["at", "time"], ["checkpoint_at", "time"], ["pauses", i(t("HumanPause"))], "run_id", "run_instance", ["stop_reason", t("StopReason")], ["storage", t("RunStorage")]),
     "RunProgressParams": f("run_id"),
     "RunReport": f("cache_mode", ["checkpoint", t("Checkpoint")], ["clean_up_rules", t("CleanUpRulesReport")], ["completeness_reasons", i(t("AxisReason"))], ["ended_at", "time"], ["nothing_done", t("NothingDone")], ["plan", t("PlanReport")], ["plugins", i(t("PluginRun"))], "policy_version", ["recording", t("RecordingReport")], ["redone", t("RedoneReport")], "run_id", ["settings", i(t("ExplainedSetting"))], ["started_at", "time"], ["stop_reason", t("StopReason")], ["uncertain_effects", i(t("UncertainEffect"))], ["usage", t("RunUsage")], ["verdict_reasons", i(t("AxisReason"))]),
     "RunResumeParams": f("group_member", "run_id"),
@@ -657,7 +669,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStarted": f("run_id", "started_as"),
     "RunStartedAs": f("started_as"),
     "RunStatePosition": f("journal_position", "run_epoch"),
-    "RunStopParams": f("run_id"),
+    "RunStopParams": f("expected_instance", "run_id"),
     "RunStopping": f(["cause", t("StopReason")], "run_id"),
     "RunStorage": f("free_bytes"),
     "RunTrace": f("run_id"),
@@ -829,6 +841,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.wait_for_response": t("WaitForExchangeParams"),
     "page.wait_for_url": t("WaitForUrlParams"),
     "recipe.start": t("RecipeStartParams"),
+    "recording.report_write_failure": t("RecordingReportWriteFailureParams"),
     "recording.save_as": t("RecordingSaveAsParams"),
     "response.body": t("ResponseBodyParams"),
     "route.abort": t("RouteAbortParams"),
@@ -917,6 +930,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "plugin.list": t("PluginListResult"),
     "plugin.search": t("PluginSearchResult"),
     "recipe.start": t("RunStarted"),
+    "recording.report_write_failure": t("RecordingWriteFailureReported"),
     "response.body": t("BodyHandle"),
     "route.fetch": t("RouteFetched"),
     "run.abort": t("RunReport"),

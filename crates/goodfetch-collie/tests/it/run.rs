@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::run::RunInstance;
 use goodfetch_test_client::HomeLayout;
 #[cfg(unix)]
 use goodfetch_test_support::MESSAGE_DEADLINE;
@@ -240,12 +241,19 @@ fn a_progress_message_on_collies_executable_is_carried_on_progress_and_kept() {
             |row| row.get(0),
         )
         .unwrap();
-    let in_state: Option<String> = Connection::open(layout.run_file("noted"))
-        .unwrap()
-        .query_row("SELECT progress_message FROM run", [], |row| row.get(0))
-        .unwrap();
+    let (in_state, instance_bytes): (Option<String>, Vec<u8>) =
+        Connection::open(layout.run_file("noted"))
+            .unwrap()
+            .query_row("SELECT progress_message, instance_id FROM run", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+    let run_instance = RunInstance::from_bytes(
+        <[u8; 16]>::try_from(instance_bytes.as_slice()).expect("16-byte instance_id"),
+    );
     let expected = json!({
         "run_id": "noted",
+        "run_instance": run_instance,
         "lifecycle": "running",
         "writer": "live",
         "epoch": 1,

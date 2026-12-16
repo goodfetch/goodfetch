@@ -12,6 +12,7 @@
 // program's handlers. It is for the Product packages, never for programs,
 // which hold their Product's Connection type. Its generated members of a
 // deprecated or Experimental entry warn through `markers`' functions.
+export { startCallOptions } from "./client-connection.ts";
 export type {
   ClientConnection,
   PreparedRecording,
@@ -94,3 +95,16 @@ export {
   type VerifyStandardWebhookSignatureOptions,
 } from "./webhook.ts";
 export { engineEnvironment, isolated, startProductTestEngine } from "./test-engine.ts";
+export {
+  BaseSelection,
+  classifyStartError,
+  cloneCredentials,
+  cloneEffectApprovals,
+  dispatchSelectionEntry,
+  invalidSelectionParams,
+  runSelectionWithConcurrency,
+  verifyReviewHeader,
+  type IsolatedSelectionFields,
+  type StartEntryOutcome,
+  type StartFailureClassification,
+} from "./selection.ts";

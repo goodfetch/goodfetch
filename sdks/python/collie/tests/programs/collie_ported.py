@@ -29,12 +29,12 @@ Json: TypeAlias = "dict[str, Json] | list[Json] | str | int | float | bool | Non
 
 
 def untimed(value: Json) -> Json:
-    """`value` without the times a Run started and ended, which no two runs share."""
+    """`value` without the timestamps and Run instance token no two runs share."""
     if isinstance(value, dict):
         return {
             key: untimed(item)
             for key, item in value.items()
-            if key not in {"started_at", "ended_at"}
+            if key not in {"started_at", "ended_at", "run_instance"}
         }
     if isinstance(value, list):
         return [untimed(item) for item in value]

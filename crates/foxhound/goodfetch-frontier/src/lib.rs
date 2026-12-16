@@ -29,6 +29,7 @@ mod identity;
 mod invariants;
 pub mod lastmod_trust;
 mod learn;
+pub mod map;
 #[cfg(test)]
 mod metamorphic;
 pub mod payload;
@@ -55,7 +56,8 @@ use goodfetch_protocol::foxhound::settings::{POLITENESS_WEAKENED, PRESSING_HARDE
 use rusqlite::Connection;
 
 pub use admit::{
-    Candidate, Entering, Keyed, Link, admit, admit_in, admit_keyed, key_candidate, key_link,
+    AdmittedWithProof, Candidate, DuplicateProof, Entering, Keyed, Link, admit, admit_in,
+    admit_keyed, admit_keyed_with_proof, key_candidate, key_link,
 };
 pub use behind::Lesson;
 pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};

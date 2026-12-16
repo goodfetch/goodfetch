@@ -261,6 +261,40 @@
       ],
       "type": "object"
     },
+    "AdmissionDecision": {
+      "description": "Read-only admission verdict for one mapped candidate.",
+      "oneOf": [
+        {
+          "const": "eligible",
+          "description": "Candidate would be admitted under current Scope, policy, learned rules, and Bounds.",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "Candidate is refused by Scope, policy, robots.txt, learned rules, or Bounds.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Candidate eligibility could not be verified (e.g. robots.txt unreachable).",
+          "type": "string"
+        }
+      ]
+    },
+    "AdmissionIdentityProof": {
+      "description": "Frontier admission-identity evidence proving why one input position\ncorrelates with an earlier crawl request (never URL-only joins).",
+      "properties": {
+        "matched_identity": {
+          "arrived_in": "0.1",
+          "description": "Canonical Frontier identity key matched during admission.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "matched_identity"
+      ],
+      "type": "object"
+    },
     "AllowanceSource": {
       "description": "What set the Memory allowance: the tightest of them (ADR 0040).",
       "oneOf": [
@@ -1527,6 +1561,843 @@
       ],
       "type": "object"
     },
+    "BatchAppendParams": {
+      "additionalProperties": false,
+      "description": "What `batch.append` takes (SDK only).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "inputs": {
+          "arrived_in": "0.1",
+          "description": "Non-empty list of inputs to append while intake is open.",
+          "items": {
+            "$ref": "#/$defs/BatchInput"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Live batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "BatchAppended": {
+      "description": "What `batch.append` answers.",
+      "properties": {
+        "accepted_positions": {
+          "arrived_in": "0.1",
+          "description": "Number of newly assigned positions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first_position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "First [`InputPosition`] assigned to the appended inputs."
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Per-input receipts for the appended inputs.",
+          "items": {
+            "$ref": "#/$defs/BatchInputReceipt"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "first_position",
+        "accepted_positions",
+        "positions"
+      ],
+      "type": "object"
+    },
+    "BatchDeliverParams": {
+      "additionalProperties": false,
+      "description": "What `batch.deliver` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Delivery cursor to resume after."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum items on this page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum serialized bytes on this page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "wait": {
+          "arrived_in": "0.1",
+          "description": "Wait for the next delivery while live.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveriesPage": {
+      "description": "One page of committed deliveries answered by `batch.deliver`.",
+      "properties": {
+        "ended": {
+          "arrived_in": "0.1",
+          "description": "True when the batch has ended and no further committed deliveries remain.",
+          "type": "boolean"
+        },
+        "items": {
+          "arrived_in": "0.1",
+          "description": "Committed delivery items in strict ascending `delivery_seq` order.",
+          "items": {
+            "$ref": "#/$defs/BatchDeliveryItem"
+          },
+          "type": "array"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Cursor to pass as `after` on the next call."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "items",
+        "ended"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveryItem": {
+      "description": "One committed delivery event returned by `batch.deliver`.",
+      "properties": {
+        "attempt_superseded": {
+          "arrived_in": "0.1",
+          "description": "True when this delivery supersedes an earlier delivery for the same\nposition (for example after an explicit `batch.retry`).",
+          "type": "boolean"
+        },
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "cursor": {
+          "$ref": "#/$defs/DeliveryCursor",
+          "arrived_in": "0.1",
+          "description": "Opaque continuity cursor at this delivery."
+        },
+        "delivery_seq": {
+          "arrived_in": "0.1",
+          "description": "Monotonic 1-based delivery sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/BatchDeliveryKind",
+          "arrived_in": "0.1",
+          "description": "Delivery event classification."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Committed crawl request outcome when `kind` is `outcome`."
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable input position this delivery answers."
+        },
+        "record_refs": {
+          "arrived_in": "0.1",
+          "description": "Committed Dataset Record references produced by this attempt (0, 1, or N).",
+          "items": {
+            "$ref": "#/$defs/DatasetRecordRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "delivery_seq",
+        "cursor",
+        "position",
+        "input_url",
+        "kind",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveryKind": {
+      "description": "Classification of one committed delivery event.",
+      "oneOf": [
+        {
+          "const": "outcome",
+          "description": "The position's crawl request (or proven original) reached a terminal outcome.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The input was refused at admission without an authorized original crawl request.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_input",
+          "description": "The input was rejected locally as invalid.",
+          "type": "string"
+        }
+      ]
+    },
+    "BatchInput": {
+      "additionalProperties": false,
+      "description": "One input in a batch envelope or append call. Even invalid URLs, refused\ninputs, and duplicates receive an immutable [`InputPosition`].",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional request body."
+        },
+        "forefront": {
+          "arrived_in": "0.1",
+          "description": "Place this request ahead of pending requests for its domain.",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers.",
+          "type": "object"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "Optional Frontier identity key overriding URL-derived deduplication.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Optional Label; defaults to `page` in code-free batches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "$ref": "#/$defs/HttpMethod",
+          "arrived_in": "0.1",
+          "description": "HTTP method; defaults to `GET`."
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Optional Payload checked against the Label's schema."
+        },
+        "priority": {
+          "arrived_in": "0.1",
+          "description": "Request priority within its domain.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "BatchInputReceipt": {
+      "description": "Per-input admission receipt returned by `batch.start` and `batch.append`.",
+      "properties": {
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable zero-based input position."
+        }
+      },
+      "required": [
+        "position",
+        "input_url",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchRetried": {
+      "description": "What `batch.retry` answers.",
+      "properties": {
+        "retried_positions": {
+          "arrived_in": "0.1",
+          "description": "Input positions whose underlying crawl request was re-admitted (no new\ninput positions are created).",
+          "items": {
+            "$ref": "#/$defs/InputPosition"
+          },
+          "type": "array"
+        },
+        "retried_requests": {
+          "arrived_in": "0.1",
+          "description": "Number of crawl requests re-admitted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "retried_requests",
+        "retried_positions"
+      ],
+      "type": "object"
+    },
+    "BatchRetryParams": {
+      "additionalProperties": false,
+      "description": "What `batch.retry` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "blocked": {
+          "arrived_in": "0.1",
+          "description": "Also retry blocked requests.",
+          "type": "boolean"
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Input positions to retry; omitted retries all failed requests.",
+          "items": {
+            "$ref": "#/$defs/InputPosition"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project settings when reopening an ended batch."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run-layer settings when reopening an ended batch.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotEntry": {
+      "description": "Latest outcome of one [`InputPosition`] as of a pinned snapshot's upper bound.",
+      "properties": {
+        "attempt_superseded": {
+          "arrived_in": "0.1",
+          "description": "True when the latest delivery as of `through_delivery` superseded an earlier one.",
+          "type": "boolean"
+        },
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "delivery_seq": {
+          "arrived_in": "0.1",
+          "description": "Latest delivery sequence `<= through_delivery`; absent while pending.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BatchDeliveryKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Delivery classification; absent while pending."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Latest committed crawl request outcome as of `through_delivery`."
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable zero-based input position."
+        },
+        "record_refs": {
+          "arrived_in": "0.1",
+          "description": "Committed Dataset Record references for the latest delivery.",
+          "items": {
+            "$ref": "#/$defs/DatasetRecordRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "position",
+        "input_url",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotPage": {
+      "description": "One page of a pinned, position-ordered batch snapshot.",
+      "properties": {
+        "complete": {
+          "arrived_in": "0.1",
+          "description": "True when every position in this pinned view has a committed delivery.",
+          "type": "boolean"
+        },
+        "entries": {
+          "arrived_in": "0.1",
+          "description": "Snapshot entries in strict ascending [`InputPosition`] order.",
+          "items": {
+            "$ref": "#/$defs/BatchSnapshotEntry"
+          },
+          "type": "array"
+        },
+        "next_after_position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Pass as `after_position` alongside `through_delivery`/`through_digest`/`total_positions`\nto fetch the next page; absent on the final page."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "through_delivery": {
+          "arrived_in": "0.1",
+          "description": "Pinned delivery upper bound for this view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "through_digest": {
+          "arrived_in": "0.1",
+          "description": "Hex continuity digest at `through_delivery` (`None` when `through_delivery == 0`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_positions": {
+          "arrived_in": "0.1",
+          "description": "Total positions visible in this pinned view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "through_delivery",
+        "total_positions",
+        "entries",
+        "complete"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `batch.snapshot` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after_position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Return entries after this position."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum entries on this page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum serialized bytes on this page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "through_delivery": {
+          "arrived_in": "0.1",
+          "description": "Pinned delivery upper bound from page 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "through_digest": {
+          "arrived_in": "0.1",
+          "description": "Continuity digest at `through_delivery`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "through_positions": {
+          "arrived_in": "0.1",
+          "description": "Pinned position count from page 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchStartParams": {
+      "additionalProperties": false,
+      "description": "What `batch.start` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "checkpoint": {
+          "arrived_in": "0.1",
+          "description": "Checkpoint path to resume from (requires `run_id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "datasets": {
+          "arrived_in": "0.1",
+          "description": "Declared Datasets for handler-served batches (SDK only; omitted on MCP).",
+          "items": {
+            "$ref": "#/$defs/DatasetDeclaration"
+          },
+          "type": "array"
+        },
+        "detached": {
+          "arrived_in": "0.1",
+          "description": "Detach autonomous batch on an eligible Daemon.",
+          "type": "boolean"
+        },
+        "extraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlExtraction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Code-free extraction settings (defaults to Markdown, no link following)."
+        },
+        "hooks": {
+          "arrived_in": "0.1",
+          "description": "Hooks in code for SDK batches (SDK only; omitted on MCP).",
+          "items": {
+            "$ref": "#/$defs/CrawlHookDeclaration"
+          },
+          "type": "array"
+        },
+        "inputs": {
+          "arrived_in": "0.1",
+          "description": "Inputs to start the batch with.",
+          "items": {
+            "$ref": "#/$defs/BatchInput"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "Declared Labels for handler-served batches (SDK only; omitted on MCP).",
+          "type": "object"
+        },
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "Run Limits.",
+          "items": {
+            "$ref": "#/$defs/RunLimit"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project configuration layer."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Response recording configuration."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64 replay recording bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "Optional Run ID.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run-layer settings.",
+          "type": "object"
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "Opaque Run tags."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "Run lifetime timeout in milliseconds (`null` for unbounded).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "BatchStarted": {
+      "description": "What `batch.start` answers.",
+      "properties": {
+        "accepted_positions": {
+          "arrived_in": "0.1",
+          "description": "Number of inputs assigned immutable positions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "initial_upper_bound": {
+          "arrived_in": "0.1",
+          "description": "Highest committed delivery sequence staged at start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Per-input admission receipts in ascending [`InputPosition`] order.",
+          "items": {
+            "$ref": "#/$defs/BatchInputReceipt"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Writer epoch of the started Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID of the started batch."
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch",
+        "accepted_positions",
+        "initial_upper_bound",
+        "positions"
+      ],
+      "type": "object"
+    },
     "BlockCause": {
       "description": "Why a site refused a page (ADR 0035), on the wire as written.",
       "oneOf": [
@@ -2372,6 +3243,34 @@
         }
       ],
       "open": true
+    },
+    "CandidateSourceOccurrence": {
+      "description": "One occurrence of a candidate in a discovery source, preserving duplicate origins.",
+      "properties": {
+        "document_order": {
+          "arrived_in": "0.1",
+          "description": "Zero-based position within that source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MapSourceKind",
+          "arrived_in": "0.1",
+          "description": "Kind of discovery source."
+        },
+        "source_url": {
+          "arrived_in": "0.1",
+          "description": "URL of the source where the candidate appeared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "source_url",
+        "document_order"
+      ],
+      "type": "object"
     },
     "CapabilityUnavailableDetails": {
       "description": "What `capability_unavailable` details.",
@@ -4386,6 +5285,212 @@
       ],
       "type": "object"
     },
+    "ContinuationCapacityExceededDetails": {
+      "description": "Typed details for [`CONTINUATION_CAPACITY_EXCEEDED`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete remediation step for the caller or operator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "$ref": "#/$defs/ContinuationCapacityLimit",
+          "arrived_in": "0.1",
+          "description": "Which configured continuation Limit was reached."
+        },
+        "max": {
+          "arrived_in": "0.1",
+          "description": "The configured maximum value of that Limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "limit",
+        "max"
+      ],
+      "type": "object"
+    },
+    "ContinuationCapacityLimit": {
+      "description": "Which continuation capacity Limit refused admission.",
+      "oneOf": [
+        {
+          "const": "max_concurrent_calls",
+          "description": "`mcp.continuation.max_concurrent_calls` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "max_retained_bytes",
+          "description": "`mcp.continuation.max_retained_bytes` would be exceeded.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContinuationExpiredDetails": {
+      "description": "Typed details for [`CONTINUATION_EXPIRED`].",
+      "properties": {
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "Fixed RFC 3339 UTC timestamp at which retention expired.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete remediation step for the caller.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "ContinuationNotFoundDetails": {
+      "description": "Typed details for [`CONTINUATION_NOT_FOUND`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete guidance for checking authorized outcome references without replay.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uncertain_effect": {
+          "arrived_in": "0.1",
+          "description": "Whether an underlying Effect's completion state may be uncertain.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "uncertain_effect"
+      ],
+      "type": "object"
+    },
+    "ContinuationOwnerLostDetails": {
+      "description": "Typed details for [`CONTINUATION_OWNER_LOST`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete remediation step for the caller.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uncertain_effect": {
+          "arrived_in": "0.1",
+          "description": "Whether an underlying Effect's completion state is uncertain.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "uncertain_effect"
+      ],
+      "type": "object"
+    },
+    "ContinuationReadCancelledDetails": {
+      "description": "Typed details for [`CONTINUATION_READ_CANCELLED`].",
+      "properties": {
+        "continuation_id": {
+          "arrived_in": "0.1",
+          "description": "The opaque continuation handle whose read wait stopped.",
+          "type": "string"
+        },
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "Fixed RFC 3339 UTC retention expiry (unchanged by the cancelled read).",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete remediation step for the caller.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "continuation_id",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "ContinuationUnsupportedDetails": {
+      "description": "Typed details for [`CONTINUATION_UNSUPPORTED`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete remediation step for the caller or operator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/ContinuationUnsupportedReason",
+          "arrived_in": "0.1",
+          "description": "Structured reason why continuation was refused before execution."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ContinuationUnsupportedReason": {
+      "description": "Why a continuation request was refused before execution.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "`mcp.continuation.enabled` is false.",
+          "type": "string"
+        },
+        {
+          "const": "operation_not_eligible",
+          "description": "The operation is not opted in to MCP call continuation.",
+          "type": "string"
+        },
+        {
+          "const": "use_run_id",
+          "description": "A usable `Run ID` (or Recipe / Preset retrieval) already covers this operation.",
+          "type": "string"
+        },
+        {
+          "const": "transport_not_isolated",
+          "description": "The active transport and authentication mode cannot separate independent callers.",
+          "type": "string"
+        },
+        {
+          "const": "unbounded_execution",
+          "description": "The call has no finite execution bound.",
+          "type": "string"
+        },
+        {
+          "const": "insufficient_retention_window",
+          "description": "Configured `mcp.continuation.retention_ms` leaves no retrieval margin after the latest completion.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_bound",
+          "description": "A requested wait, read, or timeout bound was invalid or exceeded configured Limits.",
+          "type": "string"
+        },
+        {
+          "const": "unconfigured_limits",
+          "description": "One or more required `mcp.continuation.*` Limit settings are unset or zero.",
+          "type": "string"
+        }
+      ]
+    },
     "Cookie": {
       "additionalProperties": false,
       "description": "One cookie of a Session, carrying Playwright's fields with an RFC 3339\nUTC expiry (`null` for a session cookie; ADR 0092).",
@@ -5095,6 +6200,172 @@
       ],
       "open": true
     },
+    "CrawlMapParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.map` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "Pagination cursor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Max candidates per page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "map_limits": {
+          "$ref": "#/$defs/MapLimits",
+          "arrived_in": "0.1",
+          "description": "Map limits."
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max response bytes per page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MapPriority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional presentation priority rules."
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project settings."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run settings.",
+          "type": "object"
+        },
+        "sources": {
+          "$ref": "#/$defs/MapSources",
+          "arrived_in": "0.1",
+          "description": "Discovery sources."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "Timeout in ms (`null` for none).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Seed URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlMapResult": {
+      "description": "What `crawl.map` answers.",
+      "properties": {
+        "candidates": {
+          "arrived_in": "0.1",
+          "description": "Candidates on this page, preserving origin, decision, reason, order, and optional score.",
+          "items": {
+            "$ref": "#/$defs/MapCandidate"
+          },
+          "type": "array"
+        },
+        "final_seed_url": {
+          "arrived_in": "0.1",
+          "description": "Final seed URL after policy-permitted redirects, when fetched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits_applied": {
+          "$ref": "#/$defs/MapLimits",
+          "arrived_in": "0.1",
+          "description": "Effective limits applied to this discovery map."
+        },
+        "next": {
+          "arrived_in": "0.1",
+          "description": "Cursor for the next page; absent on the final page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Bounded omission summaries.",
+          "items": {
+            "$ref": "#/$defs/MapOmission"
+          },
+          "type": "array"
+        },
+        "seed_url": {
+          "arrived_in": "0.1",
+          "description": "Seed URL submitted to `crawl.map`.",
+          "type": "string"
+        },
+        "sources_read": {
+          "arrived_in": "0.1",
+          "description": "Status of every discovery source considered.",
+          "items": {
+            "$ref": "#/$defs/MapSourceStatus"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/MapStatus",
+          "arrived_in": "0.1",
+          "description": "Overall discovery status (`complete`, `empty`, `unavailable`, `partial`, or `truncated`)."
+        }
+      },
+      "required": [
+        "status",
+        "seed_url",
+        "candidates",
+        "sources_read",
+        "limits_applied"
+      ],
+      "type": "object"
+    },
     "CrawlNotImportableDetails": {
       "description": "What `crawl_not_importable` details (ADR 0024).",
       "properties": {
@@ -5115,6 +6386,269 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "CrawlReadParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.read` takes: one URL, optional formats and named fields, and\nRun-level settings and Limits.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PageField"
+          },
+          "arrived_in": "0.1",
+          "description": "Named fields read from the page beside its formats, each a CSS selector\nor XPath expression with its Value transform. Top-level names starting\nwith `#` are reserved for the engine and refused before any visit.",
+          "type": "object"
+        },
+        "formats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FormatsRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The formats to read from the page, as `page.formats` takes them. When\nomitted and `fields` is empty, defaults to Markdown (`markdown: true`)."
+        },
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "The Run's own Limits, as `run.start` takes them (ADRs 0041 and 0080).",
+          "items": {
+            "$ref": "#/$defs/RunLimit"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Response recording the read replays or records (ADR 0105)."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID, as `run.start` takes it.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+          "type": "object"
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "The Run's opaque tags."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's value,\n`null` for none.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlReadResult": {
+      "description": "What `crawl.read` answers: the Run's ID, the source and final URLs, the\nresponse status and read time, the document title kept separate from raw\nMarkdown bytes, each requested format once, any extracted fields, the\nseed's admission answer and the crawl request's outcome.",
+      "properties": {
+        "base_url": {
+          "arrived_in": "0.1",
+          "description": "The document's base URL, as `page.formats` reports it; absent when no\ndocument was committed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contacts": {
+          "$ref": "#/$defs/Contacts",
+          "arrived_in": "0.1",
+          "description": "The page's contacts, when requested."
+        },
+        "fetched_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "When the engine read the page, in UTC (RFC 3339); absent when no\ndocument was committed."
+        },
+        "fields": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The named fields evaluated on the page, null where absent.",
+          "type": "object"
+        },
+        "final_url": {
+          "arrived_in": "0.1",
+          "description": "The document's URL after policy-permitted redirects; absent when no\ndocument was committed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "html": {
+          "arrived_in": "0.1",
+          "description": "The page's HTML, when requested.",
+          "type": "string"
+        },
+        "images": {
+          "arrived_in": "0.1",
+          "description": "The page's images, when requested.",
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": "array"
+        },
+        "links": {
+          "arrived_in": "0.1",
+          "description": "The page's links, when requested; none are visited by `crawl.read`.",
+          "items": {
+            "$ref": "#/$defs/Link"
+          },
+          "type": "array"
+        },
+        "main_content": {
+          "$ref": "#/$defs/MainContent",
+          "arrived_in": "0.1",
+          "description": "Whether the document has main content, when a main-content format was\nrequested."
+        },
+        "markdown": {
+          "arrived_in": "0.1",
+          "description": "The page's Markdown, unmodified, when requested.",
+          "type": "string"
+        },
+        "media": {
+          "arrived_in": "0.1",
+          "description": "The page's media sources, when requested.",
+          "items": {
+            "$ref": "#/$defs/Media"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata",
+          "arrived_in": "0.1",
+          "description": "The page's metadata, when requested."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "How the single crawl request ended; absent when the seed was not\nadmitted."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID, whose `pages` Dataset holds the committed Record when one\nwas kept."
+        },
+        "seed": {
+          "$ref": "#/$defs/Enqueued",
+          "arrived_in": "0.1",
+          "description": "The Frontier's answer to the seed URL."
+        },
+        "source_url": {
+          "arrived_in": "0.1",
+          "description": "The URL submitted to `crawl.read`.",
+          "type": "string"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The HTTP status of the document's response; `null` when unavailable.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tables": {
+          "arrived_in": "0.1",
+          "description": "The page's tables, when requested.",
+          "items": {
+            "$ref": "#/$defs/Table"
+          },
+          "type": "array"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The page's main-content text, when requested.",
+          "type": "string"
+        },
+        "title": {
+          "arrived_in": "0.1",
+          "description": "The document's title, kept separate from raw `markdown` bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "source_url",
+        "seed"
+      ],
       "type": "object"
     },
     "CrawlRequest": {
@@ -5567,6 +7101,10 @@
         }
       },
       "type": "object"
+    },
+    "CrawlRequestId": {
+      "description": "Frontier work-item identifier, distinct from [`InputPosition`]: multiple\nduplicate input positions may correlate to one proven crawl request ID.",
+      "type": "string"
     },
     "CrawlRequestKeptResponseParams": {
       "additionalProperties": false,
@@ -6581,6 +8119,18 @@
           "arrived_in": "0.1",
           "description": "The Run's ID."
         },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
+        },
         "sitemaps": {
           "arrived_in": "0.1",
           "description": "Each sitemap seed's sitemaps.",
@@ -7240,6 +8790,26 @@
       },
       "required": [
         "cron"
+      ],
+      "type": "object"
+    },
+    "CursorInvalidDetails": {
+      "description": "Details carried by `cursor_invalid`.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the cursor was rejected.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose delivery history rejected the cursor."
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
       ],
       "type": "object"
     },
@@ -7951,6 +9521,26 @@
       ],
       "type": "object"
     },
+    "DatasetRecordRef": {
+      "description": "Reference to one committed Record kept in a Dataset (never embeds deleted\npayloads in continuity evidence).",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Dataset name holding the committed Record.",
+          "type": "string"
+        },
+        "sequence": {
+          "$ref": "#/$defs/DatasetSequence",
+          "arrived_in": "0.1",
+          "description": "Sequence number of the committed Record within `dataset`."
+        }
+      },
+      "required": [
+        "dataset",
+        "sequence"
+      ],
+      "type": "object"
+    },
     "DatasetRecords": {
       "description": "What a succeeded request's commit did with its Records in one Dataset\n(ADR 0103).",
       "properties": {
@@ -8078,6 +9668,12 @@
         "text"
       ],
       "type": "object"
+    },
+    "DatasetSequence": {
+      "description": "Per-Dataset committed Record sequence number (0, 1, or many per position).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "DatasetSummary": {
       "description": "One Dataset a crawl declares, with what its crawl kept of it.",
@@ -8400,6 +9996,10 @@
         "name"
       ],
       "type": "object"
+    },
+    "DeliveryCursor": {
+      "description": "Opaque delivery-order continuity cursor bound to a Run's committed delivery\nsequence and history chain digest (invariant across clean writer-epoch moves,\ninvalidated by Checkpoint rollback replacing committed history).",
+      "type": "string"
     },
     "DetachUnsupportedDetails": {
       "description": "What `detach_unsupported`'s details hold.",
@@ -11163,6 +12763,18 @@
     "FileWriteFailedDetails": {
       "description": "What `file_write_failed` details.",
       "properties": {
+        "durability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WriteDurability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Whether the installed replacement's survival of a power cut is\nuncertain (ADR 0116)."
+        },
         "os_code": {
           "arrived_in": "0.1",
           "description": "The OS's own name for the error, such as `ENOSPC`, or none.",
@@ -11183,6 +12795,11 @@
           "arrived_in": "0.1",
           "description": "Why, as Rust's `io::ErrorKind` name in `snake_case`, such as\n`storage_full` or `read_only_filesystem`, or `other`.",
           "type": "string"
+        },
+        "replaced": {
+          "arrived_in": "0.1",
+          "description": "Whether the new file had already replaced the destination path before\nsynchronization failed (ADR 0116).",
+          "type": "boolean"
         },
         "side": {
           "$ref": "#/$defs/WriteSide",
@@ -13433,6 +15050,12 @@
         "content_base64"
       ],
       "type": "object"
+    },
+    "InputPosition": {
+      "description": "Zero-based immutable slot assigned to each accepted input in a batch.\nExplicit retries update a position's latest outcome without creating a new\nposition.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "InstalledPluginApprovals": {
       "description": "The Operator policy approval state recorded for an installed Plugin.",
@@ -15984,6 +17607,407 @@
         "platforms"
       ],
       "type": "object"
+    },
+    "MapCandidate": {
+      "description": "One discovered candidate classified without visiting it.",
+      "properties": {
+        "canonical_url": {
+          "arrived_in": "0.1",
+          "description": "Canonical Frontier URL key when parsed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "$ref": "#/$defs/AdmissionDecision",
+          "arrived_in": "0.1",
+          "description": "Read-only admission decision."
+        },
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Additional refusal or uncertainty detail (such as `robots_txt` or `robots_txt_unreachable`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "arrived_in": "0.1",
+          "description": "Stable zero-based presentation index preserved across pages.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priority_score": {
+          "arrived_in": "0.1",
+          "description": "Deterministic presentation priority score; present only when `priority` was supplied.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotAddedReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Frontier refusal reason when denied by Scope, policy, rules, or Bounds."
+        },
+        "sources": {
+          "arrived_in": "0.1",
+          "description": "Every discovery source occurrence of this candidate, preserving duplicate origins.",
+          "items": {
+            "$ref": "#/$defs/CandidateSourceOccurrence"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Resolved URL (or raw URL if unparsable).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "decision",
+        "sources",
+        "order"
+      ],
+      "type": "object"
+    },
+    "MapLimits": {
+      "additionalProperties": false,
+      "description": "Independent discovery bounds for `crawl.map`.",
+      "properties": {
+        "max_candidates": {
+          "arrived_in": "0.1",
+          "description": "Max distinct candidates kept.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max total uncompressed sitemap bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_depth": {
+          "arrived_in": "0.1",
+          "description": "Max sitemap nesting depth.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sitemap_requests": {
+          "arrived_in": "0.1",
+          "description": "Max sitemap HTTP requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MapOmission": {
+      "description": "Bounded summary of omitted sources or candidates for one reason.",
+      "properties": {
+        "count": {
+          "arrived_in": "0.1",
+          "description": "Total number of omitted items for this reason.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MapOmissionKind",
+          "arrived_in": "0.1",
+          "description": "Reason for omission."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Applied limit value when a limit triggered the omission.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sample_urls": {
+          "arrived_in": "0.1",
+          "description": "Bounded sample of omitted URLs (at most 5).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "count"
+      ],
+      "type": "object"
+    },
+    "MapOmissionKind": {
+      "description": "Why sources or candidates were omitted from the map.",
+      "oneOf": [
+        {
+          "const": "max_sitemap_depth",
+          "description": "Nested sitemap exceeded `max_sitemap_depth`.",
+          "type": "string"
+        },
+        {
+          "const": "max_sitemap_requests",
+          "description": "Sitemap fetch skipped because `max_sitemap_requests` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "max_sitemap_bytes",
+          "description": "Sitemap skipped or stopped because `max_sitemap_bytes` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "max_candidates",
+          "description": "Additional candidates omitted because `max_candidates` was reached.",
+          "type": "string"
+        },
+        {
+          "const": "policy_excluded",
+          "description": "Source excluded by Scope, domain policy, or robots.txt.",
+          "type": "string"
+        },
+        {
+          "const": "source_failed",
+          "description": "Source fetch failed.",
+          "type": "string"
+        },
+        {
+          "const": "source_malformed",
+          "description": "Source body was malformed or unreadable.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapPriority": {
+      "additionalProperties": false,
+      "description": "Optional deterministic presentation-priority configuration.",
+      "properties": {
+        "rules": {
+          "arrived_in": "0.1",
+          "description": "Priority rules evaluated in order.",
+          "items": {
+            "$ref": "#/$defs/MapPriorityRule"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "MapPriorityRule": {
+      "additionalProperties": false,
+      "description": "One deterministic presentation-priority rule.",
+      "properties": {
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "URL glob pattern.",
+          "type": "string"
+        },
+        "priority": {
+          "arrived_in": "0.1",
+          "description": "Priority score added when matched.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pattern",
+        "priority"
+      ],
+      "type": "object"
+    },
+    "MapSourceKind": {
+      "description": "Kind of discovery source that produced a candidate or was read.",
+      "oneOf": [
+        {
+          "const": "seed",
+          "description": "The submitted seed URL itself.",
+          "type": "string"
+        },
+        {
+          "const": "seed_html",
+          "description": "Links extracted from the fetched seed HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "sitemap",
+          "description": "Entries or nested sitemaps from an XML/gzip sitemap.",
+          "type": "string"
+        },
+        {
+          "const": "robots_txt",
+          "description": "Sitemap directives from an origin's `robots.txt`.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapSourceOutcome": {
+      "description": "Outcome of reading one discovery source.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "Source was read and yielded entries or links.",
+          "type": "string"
+        },
+        {
+          "const": "valid_empty",
+          "description": "Source was valid and readable but contained zero entries or links.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Fetching the source failed.",
+          "type": "string"
+        },
+        {
+          "const": "malformed",
+          "description": "Source body was malformed or exceeded sitemap parse limits.",
+          "type": "string"
+        },
+        {
+          "const": "policy_excluded",
+          "description": "Source was excluded by Scope, domain policy, or robots.txt.",
+          "type": "string"
+        },
+        {
+          "const": "limit_omitted",
+          "description": "Source was omitted because a map limit was exhausted.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapSourceStatus": {
+      "description": "Per-source discovery report entry.",
+      "properties": {
+        "bytes_read": {
+          "arrived_in": "0.1",
+          "description": "Uncompressed bytes read from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "candidates_found": {
+          "arrived_in": "0.1",
+          "description": "Candidates discovered from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Nesting depth (0 for seed/root sources, 1+ for nested sitemaps).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Optional detail explaining failure, malformation, exclusion, or omission.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/MapSourceKind",
+          "arrived_in": "0.1",
+          "description": "Kind of discovery source."
+        },
+        "outcome": {
+          "$ref": "#/$defs/MapSourceOutcome",
+          "arrived_in": "0.1",
+          "description": "Outcome for this source."
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Source URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "url",
+        "depth",
+        "outcome",
+        "candidates_found",
+        "bytes_read"
+      ],
+      "type": "object"
+    },
+    "MapSources": {
+      "description": "Which discovery sources `crawl.map` reads.",
+      "oneOf": [
+        {
+          "const": "sitemaps_and_seed",
+          "description": "Allowed sitemaps plus seed HTTP HTML.",
+          "type": "string"
+        },
+        {
+          "const": "sitemaps_only",
+          "description": "Allowed sitemaps only.",
+          "type": "string"
+        }
+      ]
+    },
+    "MapStatus": {
+      "description": "Overall discovery outcome of `crawl.map`.",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Every allowed discovery source was read within limits and yielded candidates.",
+          "type": "string"
+        },
+        {
+          "const": "empty",
+          "description": "Every allowed discovery source was read cleanly within limits with zero candidates.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No discovery source could be read (unreachable, failed, or refused).",
+          "type": "string"
+        },
+        {
+          "const": "partial",
+          "description": "Some sources succeeded while one or more failed, were malformed, or were policy-excluded.",
+          "type": "string"
+        },
+        {
+          "const": "truncated",
+          "description": "Discovery stopped early because one or more map limits were exhausted.",
+          "type": "string"
+        }
+      ]
     },
     "MarkdownContent": {
       "description": "How much of the page a Markdown format holds.",
@@ -22765,6 +24789,105 @@
       "minimum": 0,
       "type": "integer"
     },
+    "PositionCorrelation": {
+      "description": "How an accepted [`InputPosition`] correlated with Frontier admission.",
+      "oneOf": [
+        {
+          "description": "Admitted as its own Frontier crawl request.",
+          "properties": {
+            "crawl_request_id": {
+              "$ref": "#/$defs/CrawlRequestId",
+              "arrived_in": "0.1",
+              "description": "The admitted Frontier work-item ID."
+            },
+            "kind": {
+              "const": "admitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "crawl_request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Proven duplicate of an already admitted Frontier work item within the\ncaller's authority.",
+          "properties": {
+            "kind": {
+              "const": "duplicate_of",
+              "type": "string"
+            },
+            "original_crawl_request_id": {
+              "$ref": "#/$defs/CrawlRequestId",
+              "arrived_in": "0.1",
+              "description": "The original Frontier work-item ID."
+            },
+            "original_position": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputPosition"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "The original input's position when it belongs to this batch."
+            },
+            "proof": {
+              "$ref": "#/$defs/AdmissionIdentityProof",
+              "arrived_in": "0.1",
+              "description": "Frontier admission-identity proof for the duplicate correlation."
+            }
+          },
+          "required": [
+            "kind",
+            "original_crawl_request_id",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused by Frontier scope, policy, bounds, or duplicate without an\nauthorized/available original.",
+          "properties": {
+            "kind": {
+              "const": "refused",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why the Frontier did not admit the input."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Rejected locally as an invalid input (for example malformed URL or\ninvalid per-input label/payload).",
+          "properties": {
+            "kind": {
+              "const": "invalid_input",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the input was invalid.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Presence": {
       "description": "Whether the state a Run index row points at is there (ADRs 0031 and\n0036).",
       "oneOf": [
@@ -24271,6 +26394,53 @@
       ],
       "type": "object"
     },
+    "RecordingReportWriteFailureParams": {
+      "description": "What `recording.report_write_failure` takes (ADRs 0105 and 0116):\nrecords a program-side Response recording write failure as a\n[`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote\nthe file in Daemon mode.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The Error code raised by the program-side write (`file_write_failed`\nor `path_not_writable`).",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Structured details of the file write failure (`reason`, `os_code`,\n`path`, `side`, `replaced`, `durability`, or `fix`).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "What failed, for people, naming the path and whether the destination\nwas left unchanged or replaced with uncertain durability.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The destination path the program tried to write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Response recording write failed."
+        }
+      },
+      "required": [
+        "run_id",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
     "RecordingSaveAsParams": {
       "additionalProperties": false,
       "description": "What `recording.save_as` takes (ADRs 0105 and 0116).",
@@ -24331,6 +26501,20 @@
         "size",
         "digest",
         "written"
+      ],
+      "type": "object"
+    },
+    "RecordingWriteFailureReported": {
+      "description": "What `recording.report_write_failure` answers.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose report now carries the warning."
+        }
+      },
+      "required": [
+        "run_id"
       ],
       "type": "object"
     },
@@ -26166,11 +28350,24 @@
       "properties": {
         "differences": {
           "arrived_in": "0.1",
+          "default": [],
           "description": "Each input that differs from the Run's.",
           "items": {
             "$ref": "#/$defs/StartInput"
           },
           "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunConflictReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why a selected stop failed continuity verification, when `run_conflict`\ncame from `run.stop`'s `expected_instance` check."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -26179,10 +28376,24 @@
         }
       },
       "required": [
-        "run_id",
-        "differences"
+        "run_id"
       ],
       "type": "object"
+    },
+    "RunConflictReason": {
+      "description": "Why a selected `run.stop` failed continuity verification.",
+      "oneOf": [
+        {
+          "const": "run_replaced",
+          "description": "The Run ID now names a different Run instance (for example, after discard\nand ID reuse).",
+          "type": "string"
+        },
+        {
+          "const": "continuity_unproved",
+          "description": "The Run lacks stored continuity proof matching the requested instance.",
+          "type": "string"
+        }
+      ]
     },
     "RunDetails": {
       "description": "What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and\n`run_state_unavailable` detail.",
@@ -26524,6 +28735,18 @@
           "$ref": "#/$defs/RunId",
           "description": "The Run's ID."
         },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
+        },
         "started_at": {
           "$ref": "#/$defs/PointInTime",
           "description": "When it started."
@@ -26567,6 +28790,11 @@
         "replayed"
       ],
       "type": "object"
+    },
+    "RunInstance": {
+      "description": "Continuity identity of one Run instance across resumes.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
     },
     "RunInterruptedDetails": {
       "description": "What `run_interrupted`'s details hold.",
@@ -26772,6 +29000,14 @@
             "string",
             "null"
           ]
+        },
+        "run_ids": {
+          "arrived_in": "0.1",
+          "description": "Exact Run IDs to look up, keeping `missing` and `erased` rows.",
+          "items": {
+            "$ref": "#/$defs/RunId"
+          },
+          "type": "array"
         },
         "schedule": {
           "arrived_in": "0.1",
@@ -27120,6 +29356,18 @@
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
           "description": "The Run's ID."
+        },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
         },
         "stop_reason": {
           "anyOf": [
@@ -28287,6 +30535,18 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "expected_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Required Run instance continuity token verified atomically with the stop."
+        },
         "run_id": {
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
@@ -28625,6 +30885,15 @@
           "description": "Its code.",
           "type": "string"
         },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Structured details of the warning, such as a file write failure's `reason`,\n`os_code`, `side`, `replaced`, and `durability` (ADR 0116).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "folder": {
           "arrived_in": "0.1",
           "description": "The folder it concerns.",
@@ -28637,6 +30906,14 @@
           "arrived_in": "0.1",
           "description": "What it says, for people.",
           "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The file path it concerns, such as a Saved file whose publication failed (ADR 0116).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "sessions": {
           "arrived_in": "0.1",
@@ -34468,6 +36745,41 @@
       },
       "type": "object"
     },
+    "TokenNotAuthorizedDetails": {
+      "description": "What `token_not_authorized` details.",
+      "properties": {
+        "operation": {
+          "arrived_in": "0.1",
+          "description": "The operation that was refused.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/TokenRefusalReason",
+          "arrived_in": "0.1",
+          "description": "Why the token was refused."
+        }
+      },
+      "required": [
+        "reason",
+        "operation"
+      ],
+      "type": "object"
+    },
+    "TokenRefusalReason": {
+      "description": "Why a Named token was refused authority for an operation.",
+      "oneOf": [
+        {
+          "const": "read_only_scope",
+          "description": "The token's scope is read-only and the operation mutates state.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "The token has been revoked.",
+          "type": "string"
+        }
+      ]
+    },
     "TooManyCallsDetails": {
       "description": "What `too_many_calls` names: how many calls in flight the engine serves\non one Connection.",
       "properties": {
@@ -36231,6 +38543,16 @@
         }
       ]
     },
+    "WriteDurability": {
+      "description": "Whether an installed replacement's power-cut survival was confirmed\n(ADR 0116).",
+      "oneOf": [
+        {
+          "const": "uncertain",
+          "description": "The file replaced the destination, but synchronizing its parent folder\nfailed, so survival of a power cut is not confirmed.",
+          "type": "string"
+        }
+      ]
+    },
     "WriteMode": {
       "description": "How a Sink writes the Records it receives (ADR 0026), keyed on its own\n`key` or else each Dataset's (ADR 0103).",
       "oneOf": [
@@ -36791,6 +39113,84 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "Call continuation was refused before execution because the active concurrent continuation Limit or retained byte Limit has been reached.",
+        "details": {
+          "$ref": "#/$defs/ContinuationCapacityExceededDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "continuation_capacity_exceeded",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The continued call passed its fixed retention expiry and its retained state was evicted; it is never restarted automatically.",
+        "details": {
+          "$ref": "#/$defs/ContinuationExpiredDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "continuation_expired",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "No continued call matching the handle is visible to this caller and profile. Do not replay an Effect automatically; inspect an authorized outcome reference if one is available.",
+        "details": {
+          "$ref": "#/$defs/ContinuationNotFoundDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "continuation_not_found",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The owning engine Connection or supervisor ended before confirming the call's outcome. The server never replays or silently restarts the call.",
+        "details": {
+          "$ref": "#/$defs/ContinuationOwnerLostDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "continuation_owner_lost",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The waiting `continuation_read` request was cancelled without cancelling the underlying call or extending its fixed expiry.",
+        "details": {
+          "$ref": "#/$defs/ContinuationReadCancelledDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "continuation_read_cancelled",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport.",
+        "details": {
+          "$ref": "#/$defs/ContinuationUnsupportedDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "continuation_unsupported",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.",
         "details": {
           "$ref": "#/$defs/CrawlNotImportableDetails"
@@ -36799,6 +39199,19 @@
         "group": "program",
         "json_rpc_class": -32001,
         "name": "crawl_not_importable",
+        "product": "foxhound",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
+        "details": {
+          "$ref": "#/$defs/CursorInvalidDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "cursor_invalid",
         "product": "foxhound",
         "retryable": false
       },
@@ -37160,7 +39573,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
+        "description": "The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: \"uncertain\"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.",
         "details": {
           "$ref": "#/$defs/FileWriteFailedDetails"
         },
@@ -39206,6 +41619,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The Connection's Named token is revoked or its scope does not allow this operation (for example, a read-only token cannot start or stop a Run). Reconnect with an authorized token.",
+        "details": {
+          "$ref": "#/$defs/TokenNotAuthorizedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "token_not_authorized",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The Connection already has as many calls in flight as the engine serves on one, which `max` gives, so the engine refused this call at once and did nothing for it; the calls in flight go on, and the engine still reads their `$/cancel`, their `$/credit` and the replies to its own requests. Make the call again once an earlier call ended, cancel the calls no longer needed, or open another Connection.",
         "details": {
           "$ref": "#/$defs/TooManyCallsDetails"
@@ -39800,7 +42226,7 @@
       },
       {
         "code": 14,
-        "description": "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
+        "description": "The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: \"uncertain\"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.",
         "name": "file_write_failed",
         "product": "collie"
       },
@@ -40651,6 +43077,101 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "batch.append",
+        "params": {
+          "$ref": "#/$defs/BatchAppendParams"
+        },
+        "product": "foxhound",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/BatchAppended"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "batch.deliver",
+        "params": {
+          "$ref": "#/$defs/BatchDeliverParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/BatchDeliveriesPage"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "batch.retry",
+        "params": {
+          "$ref": "#/$defs/BatchRetryParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/BatchRetried"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "batch.snapshot",
+        "params": {
+          "$ref": "#/$defs/BatchSnapshotParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/BatchSnapshotPage"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.",
+        "events": [],
+        "kind": "opener",
+        "name": "batch.start",
+        "params": {
+          "$ref": "#/$defs/BatchStartParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/BatchStarted"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "idempotent_write",
         "deprecated": null,
@@ -40865,7 +43386,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+        "description": "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
         "events": [],
         "kind": "round_trip",
         "name": "checkpoint.save_as",
@@ -40990,6 +43511,44 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/LogLevelSet"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "crawl.map",
+        "params": {
+          "$ref": "#/$defs/CrawlMapParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/CrawlMapResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "crawl.read",
+        "params": {
+          "$ref": "#/$defs/CrawlReadParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/CrawlReadResult"
         },
         "stability": "experimental"
       },
@@ -41416,7 +43975,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+        "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
         "events": [],
         "kind": "round_trip",
         "name": "download.save_as",
@@ -41518,7 +44077,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+        "description": "Saves an Export's file, which the engine keeps in its Run's folder, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 and the run epoch the Export was written under. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
         "events": [],
         "kind": "round_trip",
         "name": "export.save_as",
@@ -43501,10 +46060,29 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "recording.report_write_failure",
+        "params": {
+          "$ref": "#/$defs/RecordingReportWriteFailureParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/RecordingWriteFailureReported"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+        "description": "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
         "events": [],
         "kind": "round_trip",
         "name": "recording.save_as",
@@ -43772,7 +46350,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Writes an Export of one Dataset of a crawl's Run: the Records it committed when the call is made, in number order, in the format named, as its `format` value says: a table (`csv`, `xlsx`, `html_table`, `markdown`, and typed, `parquet`, `avro` and `arrow_ipc`) has one column per field seen in any of its Records, in first-seen order, and one row per Record. Every text Export is UTF-8 with no BOM unless `export.csv.bom` puts one on CSV, characters written as themselves (a character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each value as it was committed: a table cell holds a string as its text, a number, `true` or `false` as JSON writes it, nothing for `null` or a field its Record lacks, and an object or array as its JSON text, or, in CSV under `export.csv.nested: flatten`, an object's fields in dotted columns. A Record whose page was read past a Wall carries its Wall marker, `{kind, vendor?}` as its Provenance holds it, as a `#wall` field in every format but the feeds, where it is a category of the scheme `urn:goodfetch:wall` naming its kind; `wall` set to `true` writes only those Records, `false` only the others. `compression` `gzip` or `zstd` compresses the whole file. Its `settings` and `project` are the run layer and the project configuration its `export.*` settings resolve under; a value the format cannot take fails with `setting_invalid`. Answers the Export, with its Record count, its last Record's number, its size, its SHA-256 and the run epoch of the Run's state it was written from, only once its file is whole in the Run's folder, where `export.save_as` and `export.stream` read it. Records committed after the call starts are not in it. A write the engine's storage refuses fails with `file_write_failed`, side `engine`, leaving no unfinished file, as does a call while that storage is at the `critical` level, before any byte is written. A Dataset the crawl does not declare fails with `dataset_unknown`; an `xlsx` sheet past Excel's limits, with `sheet_capacity_exceeded`.",
+        "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
         "events": [],
         "kind": "round_trip",
         "name": "run.export",
@@ -43969,7 +46547,7 @@
         "cancellable": true,
         "class": "read",
         "deprecated": null,
-        "description": "Reads the committed Records of one Dataset of a crawl's Run in number order, from the first, or after the number `after`, which resumes a reader from the last Record it handled. Each Record goes in a `$/record` notification with its number, its value, its request's ID and URL and when it was committed, one per credit granted with `$/credit`. While the Run is live it follows the Run, sending each Record once it commits; once the Run has ended, or has no live writer, and every Record is sent, it answers how many it sent and the last one's number. With `through`, such as the number `dataset.page` answers as the last committed, it reads no Record numbered past it and answers once it sent every Record through it, a live Run's included. Records are read from the Run's committed state on a connection of their own, so a reader that grants no credit never slows the crawl. With `wall` set to `true` it reads only the Records whose page was read past a Wall, which their Provenance marks, and with `false` only the others (ADR 0052). A Dataset the crawl does not declare fails with `dataset_unknown`.",
+        "description": "Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.",
         "events": [],
         "kind": "sequence",
         "name": "run.records",
@@ -43988,7 +46566,7 @@
         "cancellable": true,
         "class": "read",
         "deprecated": null,
-        "description": "Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after `after`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says `ended` once the Run has ended, or has no live writer, and no entry follows. With `through`, such as the `rejected` count `dataset.list` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says `ended` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with `dataset_unknown`.",
+        "description": "Reads a crawl Dataset's rejected Records in commit order from the start or after `after`, with rejection reason, paths, Hook, and request metadata. Follows a live Run unless bounded by `through`, never slows the Run, and fails with `dataset_unknown`.",
         "events": [],
         "kind": "round_trip",
         "name": "run.rejected_records",
@@ -44064,7 +46642,7 @@
         "cancellable": false,
         "class": "effect",
         "deprecated": null,
-        "description": "Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is `failed`, and with `blocked` also `blocked`: exactly those `run.failed_requests` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to `running` under `settings`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with `run_interrupted`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with `label_unknown`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to `running`. It is not sent again after a lost Connection, which fails it with `connection_lost`: `run.failed_requests` then lists the requests still to retry.",
+        "description": "Re-admits every crawl request whose latest outcome is `failed` (and `blocked` when `blocked: true`) in the same Run, preserving ID, Label, Payload, and depth with fresh retries; skips are never re-admitted. Reopens an ended Run under `settings`. Fails with `run_interrupted` or `label_unknown`.",
         "events": [],
         "kind": "round_trip",
         "name": "run.retry_failed",
@@ -44666,7 +47244,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+        "description": "Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
         "events": [],
         "kind": "round_trip",
         "name": "trace.save_as",
@@ -51945,6 +54523,139 @@
             "file",
             "none"
           ]
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": false,
+        "default": false,
+        "deprecated": null,
+        "description": "Whether the MCP server accepts explicit opt-in call continuation for eligible bounded non-Run operations. Off by default with zero added tools, background work, or retained state.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.enabled",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "boolean"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Maximum number of tracked continued MCP calls retained concurrently in memory. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.max_concurrent_calls",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Maximum bytes returned by a single `continuation_read` page. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.max_read_bytes",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Maximum retained progress and result bytes held across active continued MCP calls. Unset by default; must be explicitly configured to a positive Limit before continuation calls are admitted.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.max_retained_bytes",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Maximum bounded wait duration, in milliseconds, permitted on an initial continued tool call or a `continuation_read` / `continuation_cancel` call. Unset by default; must be explicitly configured before continuation calls are admitted.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.max_wait_ms",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Total retention window, in milliseconds from admission to fixed expiry, for a continued MCP call. Unset by default; must be explicitly configured to exceed the call's finite execution bound so output remains readable after completion.",
+        "fixed_for_run": false,
+        "name": "mcp.continuation.retention_ms",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
         },
         "weakening": null,
         "weakens": false
@@ -59822,7 +62533,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+        "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
         "name": "crawl",
         "product": "foxhound",
         "type": "mcp_profile"

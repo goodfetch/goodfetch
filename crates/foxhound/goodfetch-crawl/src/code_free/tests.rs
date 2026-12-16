@@ -1296,3 +1296,85 @@ fn continuous_code_free_crawl_with_records_off_and_learning_off_preserves_revisi
     assert_eq!(work.read(Row::PageTreeCopies), 0);
     assert_eq!(work.read(Row::PageReadabilityRuns), 3);
 }
+
+/// A generated top-level user field starting with `#` is refused before any
+/// visit, while embedded `#` (`a#b`) and nested row fields starting with `#`
+/// remain allowed, and invalid or non-node XPath expressions are refused
+/// before dispatch (#4816).
+#[test]
+fn reserved_hash_top_level_field_and_invalid_xpath_are_refused_before_visit() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    let hash_top = extraction(json!({
+        "formats": { "markdown": true },
+        "fields": {
+            "#secret": { "locator": { "kind": "css", "selector": "h1" } }
+        }
+    }));
+    let err = dataset(&hash_top, &work).unwrap_err();
+    assert_eq!(err.code(), "invalid_params");
+    assert!(err.message().contains("#secret"), "{}", err.message());
+
+    let embedded_and_nested = extraction(json!({
+        "formats": { "markdown": true },
+        "fields": {
+            "a#b": { "locator": { "kind": "css", "selector": "h1" } },
+            "items": {
+                "rows": { "kind": "css", "selector": "li" },
+                "fields": {
+                    "#nested": { "locator": { "kind": "css", "selector": "span" } }
+                }
+            }
+        }
+    }));
+    dataset(&embedded_and_nested, &work).expect("embedded and nested `#` fields stay allowed");
+
+    let bad_xpath = extraction(json!({
+        "formats": { "markdown": true },
+        "fields": {
+            "broken": { "locator": { "kind": "xpath", "selector": "//div[" } }
+        }
+    }));
+    assert_eq!(
+        dataset(&bad_xpath, &work).unwrap_err().code(),
+        "invalid_params"
+    );
+
+    let non_node_xpath = extraction(json!({
+        "formats": { "markdown": true },
+        "fields": {
+            "count": { "locator": { "kind": "xpath", "selector": "count(//a)" } }
+        }
+    }));
+    assert_eq!(
+        dataset(&non_node_xpath, &work).unwrap_err().code(),
+        "invalid_params"
+    );
+
+    let mut declared_params: CrawlStartParams = serde_json::from_value(json!({
+        "seeds": [{ "url": "http://site.test/", "label": "article" }],
+        "declaration": {
+            "datasets": [{ "name": "articles", "key": ["url"] }],
+            "labels": [{
+                "name": "article",
+                "extract": [{
+                    "dataset": "articles",
+                    "fields": {
+                        "#reserved": { "locator": { "kind": "css", "selector": "h1" } }
+                    }
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    let refused = |error: &SettingsError| {
+        CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+    };
+    let declared_err =
+        declared::merge(&mut declared_params, Product::Foxhound, &work, &refused).unwrap_err();
+    assert_eq!(declared_err.code(), "invalid_params");
+    assert!(
+        declared_err.message().contains("#reserved"),
+        "{}",
+        declared_err.message()
+    );
+}

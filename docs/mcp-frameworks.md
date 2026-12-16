@@ -208,3 +208,42 @@ Each MCP server Connection to the engine follows the same admission and deadline
 - **Local admission bounds vs. engine refusal:** local Connection bounds are enforced synchronously before queueing and stay separate from the engine cap: `connection.max_pending_calls` (default `10,000`) and `connection.max_queued_write_bytes` (default `64 MiB`, admitting one larger message when no bytes wait). Excess calls fail unsent as `isError: true` with Error code `connection_overloaded` (`bound`: `pending_calls` or `queued_write_bytes`). A `too_many_calls` refusal from the engine is returned directly and never retried automatically.
 - **Queued deadlines and Run lifetimes:** an explicit positive `timeout` on a call-wait tool counts from entry into the queue: if it expires before dispatch, the tool fails unsent with `deadline_exceeded` and `waited_for: "calls_in_flight"`; if dispatched while still eligible, the elapsed wait is subtracted down to a `1 ms` floor. When `timeout` is omitted, a matching resolved setting from `hello.timeouts` bounds the queue wait independently while letting the engine apply its own full setting on receipt. Passing `timeout: null` leaves the call unbounded, `0` or invalid values pass through for `setting_invalid`, and Run-lifetime openers (`run_start`, `crawl_start`) preserve their `timeout` argument unchanged rather than expiring in the queue.
 - **Cancellation and link loss:** cancelling a queued tool withdraws it unsent with no `$/cancel`. Cancelling an in-flight tool sends `$/cancel` only when the catalog marks the operation cancellable and keeps its place occupied until the engine answers or the Connection ends, isolating sibling tool calls. An `engine_panicked` error releases the call's place for queued work, and Connection loss fails in-flight and queued calls with `connection_lost` without replaying prohibited operations such as `run_start`.
+
+## Call continuation (opt-in)
+
+When `mcp.continuation.enabled = true` and all five `mcp.continuation.*` Limit Settings (`retention_ms`, `max_concurrent_calls`, `max_retained_bytes`, `max_read_bytes`, `max_wait_ms`) are configured, the server advertises `capabilities.experimental["goodfetch/continuation"]` (naming `continuation_read`, `continuation_cancel`, `eligible_tools`, and configured Limits) and accepts an explicit `continuation` object on eligible bounded non-Run Page tools. Operations that already return a `Run ID` (such as `run_start`, `recipe_start`, `catalog_run_start`, and `crawl_start`) keep their existing `Run ID` and Recipe/Preset retrieval paths.
+
+### Stdio continuation example
+
+```json
+// 1. Start a delayed bounded Page call with explicit opt-in wait_ms:
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"page_goto","arguments":{"page_id":"p1","url":"https://example.test/slow","timeout":20000,"continuation":{"wait_ms":500}}}}
+
+// 2. Repeat continuation_read with the same cursor safely (idempotent, never replays the Effect):
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"continuation_read","arguments":{"continuation_id":"<64-hex-handle>","cursor":0,"wait_ms":5000}}}
+
+// 3. Explicitly cancel the underlying invocation (separate from cancelling a waiting read):
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"continuation_cancel","arguments":{"continuation_id":"<64-hex-handle>","wait_ms":2000}}}
+```
+
+### Streamable HTTP continuation example
+
+Over stateful Streamable HTTP (`Mcp-Session-Id`) or stateless `2026-07-28` HTTP with an OAuth 2.1 bearer token carrying a non-empty `sub` claim, every `continuation_read` and `continuation_cancel` POST re-verifies caller identity, token expiry/revocation, profile, and handle ownership before returning retained items (stateless `2026-07-28` HTTP with a shared launch token or a `sub`-less OAuth token refuses continuation before execution with `continuation_unsupported`):
+
+```bash
+# Start a continued call on a stateful HTTP session (or OAuth 2.1 stateless POST):
+curl -sS -X POST "$MCP_URL" \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H "Mcp-Session-Id: $MCP_SESSION_ID" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"page_goto","arguments":{"page_id":"p1","url":"https://example.test/slow","timeout":20000,"continuation":{"wait_ms":500}}}}'
+
+# Read progress or terminal output idempotently until status != "running":
+curl -sS -X POST "$MCP_URL" \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H "Mcp-Session-Id: $MCP_SESSION_ID" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"continuation_read","arguments":{"continuation_id":"'"$CONT_ID"'","cursor":0,"wait_ms":5000}}}'
+```

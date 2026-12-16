@@ -482,7 +482,9 @@ async fn recording_redacts_credentials_masks_secrets_and_replays_both_halves_and
     let secret = "gf-secret-token-9876543210";
     run_mask.join("api_key", &SecretString::from(secret), Reach::Value);
 
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -619,7 +621,9 @@ fn assert_recorded_warc_redacted_and_replays(
 #[tokio::test]
 async fn recording_to_directory_returns_path_not_writable_and_leaves_existing_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -652,7 +656,9 @@ async fn recording_to_directory_returns_path_not_writable_and_leaves_existing_un
 #[tokio::test(start_paused = true)]
 async fn failed_run_keeps_its_own_error_and_records_write_failure_as_warning() {
     let dir = tempfile::tempdir().unwrap();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -723,8 +729,22 @@ async fn failed_run_keeps_its_own_error_and_records_write_failure_as_warning() {
         report.warnings[0].code,
         goodfetch_protocol::checkpoint::PATH_NOT_WRITABLE.name
     );
+    assert_eq!(
+        report.warnings[0].path.as_deref(),
+        Some(dir.path().to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        report.warnings[0]
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("is_a_directory")
+    );
 
-    // On a clean Run (no prior error), the write failure becomes `report.error`.
+    // On a clean Run (no prior error), the write failure becomes `report.error`
+    // AND is retained as a `RunWarning` naming the path and structured details
+    // (ADR 0116).
     let clean_id = goodfetch_protocol::run::RunId::parse("run-clean-write-fail").unwrap();
     let clean_recorder = super::Recorder::new(
         dir.path().display().to_string(),
@@ -750,7 +770,23 @@ async fn failed_run_keeps_its_own_error_and_records_write_failure_as_warning() {
         report.error.as_ref().map(|e| e.code.as_str()),
         Some(goodfetch_protocol::checkpoint::PATH_NOT_WRITABLE.name)
     );
-    assert_eq!(report.warnings, []);
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(
+        report.warnings[0].code,
+        goodfetch_protocol::checkpoint::PATH_NOT_WRITABLE.name
+    );
+    assert_eq!(
+        report.warnings[0].path.as_deref(),
+        Some(dir.path().to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        report.warnings[0]
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("is_a_directory")
+    );
 }
 
 #[test]
@@ -941,4 +977,177 @@ fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_or
         .lookup("GET", &ordered)
         .expect("retry after consuming cut entry should receive second complete record");
     assert_eq!(second_served.body.as_ref(), b"complete");
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn post_install_dir_open_eacces_preserves_run_error_and_records_replaced_warning() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+        return;
+    }
+    let write_only = dir.path().join("write-only");
+    std::fs::create_dir(&write_only).unwrap();
+    let failed_target = write_only.join("failed-run.warc");
+    let clean_target = write_only.join("clean-run.warc");
+    std::fs::write(&failed_target, b"prior-failed-warc").unwrap();
+    std::fs::write(&clean_target, b"prior-clean-warc").unwrap();
+    std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let _restore = Restore(write_only.clone());
+
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
+    for statement in super::TABLES.statements {
+        connection.execute_batch(statement).unwrap();
+    }
+    let now: SystemTime = "2026-01-05T09:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .into();
+
+    // 1. Failed Run: keeps Run's own error AND retains RunWarning with replaced=true, durability=uncertain.
+    let failed_id = goodfetch_protocol::run::RunId::parse("run-failed-post-install").unwrap();
+    let recordings = super::Recordings::default();
+    recordings.attach_recorder(
+        failed_id.clone(),
+        super::Recorder::new(
+            failed_target.display().to_string(),
+            failed_id.clone(),
+            "Collie 0.1.0".to_owned(),
+            Masks::new(),
+            crate::clock::Clock::paused(now),
+            11,
+            super::RecorderPolicy {
+                stage_for_attempt: true,
+                write_on_end: true,
+            },
+        ),
+    );
+    let mut report = goodfetch_protocol::run::RunReport {
+        run_id: failed_id,
+        lifecycle: goodfetch_protocol::run::Lifecycle::Failed,
+        stop_reason: None,
+        verdict: goodfetch_protocol::run::Verdict::NeedsReview,
+        verdict_reasons: Vec::new(),
+        completeness: goodfetch_protocol::run::Completeness::Incomplete,
+        completeness_reasons: Vec::new(),
+        started_at: now,
+        ended_at: now,
+        usage: goodfetch_protocol::run::RunUsage::default(),
+        weakened: Vec::new(),
+        plan: None,
+        policy_version: None,
+        settings: None,
+        plugins: None,
+        warnings: Vec::new(),
+        recording: None,
+        clean_up_rules: None,
+        cache_mode: None,
+        checkpoint: None,
+        nothing_done: None,
+        redone: None,
+        uncertain_effects: None,
+        error: Some(goodfetch_protocol::run::EndingError {
+            code: "limit_reached".to_owned(),
+            message: "the Run reached its limit".to_owned(),
+            details: serde_json::Map::new(),
+        }),
+        kind_parts: serde_json::Map::new(),
+    };
+    recordings
+        .apply_to_report(&connection, &mut report)
+        .unwrap();
+    assert_eq!(
+        report.error.as_ref().map(|e| e.code.as_str()),
+        Some("limit_reached")
+    );
+    assert_eq!(report.warnings.len(), 1);
+    let warning = &report.warnings[0];
+    assert_eq!(
+        warning.code,
+        goodfetch_protocol::checkpoint::FILE_WRITE_FAILED.name
+    );
+    assert_eq!(
+        warning.path.as_deref(),
+        Some(failed_target.to_string_lossy().as_ref())
+    );
+    let details = warning.details.as_ref().expect("warning details");
+    assert_eq!(details.get("replaced"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        details.get("durability"),
+        Some(&serde_json::json!("uncertain"))
+    );
+    assert_eq!(details.get("side"), Some(&serde_json::json!("program")));
+    assert_eq!(
+        details.get("reason"),
+        Some(&serde_json::json!("permission_denied"))
+    );
+    assert_eq!(details.get("os_code"), Some(&serde_json::json!("EACCES")));
+    assert!(
+        std::fs::read(&failed_target)
+            .unwrap()
+            .starts_with(b"WARC/1.1\r\n")
+    );
+
+    // 2. Clean Run: sets report.error AND retains RunWarning with replaced=true, durability=uncertain.
+    let clean_id = goodfetch_protocol::run::RunId::parse("run-clean-post-install").unwrap();
+    recordings.attach_recorder(
+        clean_id.clone(),
+        super::Recorder::new(
+            clean_target.display().to_string(),
+            clean_id.clone(),
+            "Collie 0.1.0".to_owned(),
+            Masks::new(),
+            crate::clock::Clock::paused(now),
+            12,
+            super::RecorderPolicy {
+                stage_for_attempt: true,
+                write_on_end: true,
+            },
+        ),
+    );
+    report.run_id = clean_id;
+    report.lifecycle = goodfetch_protocol::run::Lifecycle::Finished;
+    report.error = None;
+    report.warnings.clear();
+    recordings
+        .apply_to_report(&connection, &mut report)
+        .unwrap();
+    let err = report.error.as_ref().expect("report.error on clean Run");
+    assert_eq!(
+        err.code,
+        goodfetch_protocol::checkpoint::FILE_WRITE_FAILED.name
+    );
+    assert_eq!(err.details.get("replaced"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        err.details.get("durability"),
+        Some(&serde_json::json!("uncertain"))
+    );
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(
+        report.warnings[0].path.as_deref(),
+        Some(clean_target.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        report.warnings[0]
+            .details
+            .as_ref()
+            .and_then(|d| d.get("replaced")),
+        Some(&serde_json::json!(true))
+    );
+    assert!(
+        std::fs::read(&clean_target)
+            .unwrap()
+            .starts_with(b"WARC/1.1\r\n")
+    );
 }

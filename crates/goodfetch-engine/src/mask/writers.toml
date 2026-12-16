@@ -13,6 +13,10 @@
 # gone module, so a new writer module cannot skip the `Mask` unseen.
 
 [[writer]]
+path = "crates/foxhound/goodfetch-crawl/src/batch_ledger/schema.rs"
+how = "holds no value: defines the SQLite DDL for `batch_meta` (owner principal/account ID, detached flag, default Label), `batch_positions` (input positions, input URLs, admission/duplicate/refusal/validation correlation metadata, request IDs, latest delivery sequence), and `batch_deliveries` (delivery sequence, outcome positions, delivery kinds, dataset/number record references, and SHA-256 chain digests), never storing resolved Secret values, Record payloads, or handler failure text"
+
+[[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/code_free.rs"
 how = "holds no value: a code-free crawl's extraction, the formats it asks for and which links it follows, or its declaration (its seeds, Labels, Datasets and the settings a Recipe may set), as the program gave them"
 

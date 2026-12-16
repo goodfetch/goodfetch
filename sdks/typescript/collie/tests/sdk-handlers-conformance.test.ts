@@ -22,6 +22,7 @@ import {
   failure,
   goodfetchFailure,
   recordingLogger,
+  type ScriptedDaemon,
   scriptedEngineEnv,
   startScriptedDaemon,
   test,
@@ -204,30 +205,43 @@ describe("SDK handlers conformance on the Scripted engine", { tags: ["hermetic"]
       tags: ["client_case/sdk-handlers-registration-dispatch-and-detach", "daemon", ...COVERS_TAGS],
     },
     async ({ testEnv, processes, clientCase }) => {
-      const answered = await play(
-        async (extractors, logger) => {
-          const refusedDaemon = await startScriptedDaemon(
-            testEnv,
-            processes,
-            "run/sdk-handlers-hello-refused-from-a-daemon.json",
-            "socket",
-          );
-          try {
-            return await Collie.connect({ env: testEnv.env, engine: "daemon", extractors, logger });
-          } finally {
-            await refusedDaemon.exit;
-          }
-        },
-        async (handlers, logger) => {
-          await startScriptedDaemon(
-            testEnv,
-            processes,
-            "run/sdk-handlers-from-a-daemon.json",
-            "socket",
-          );
-          return Collie.connect({ env: testEnv.env, engine: "daemon", ...handlers, logger });
-        },
-      );
+      let mainDaemon: ScriptedDaemon | undefined;
+      let answered: Played;
+      try {
+        answered = await play(
+          async (extractors, logger) => {
+            const refusedDaemon = await startScriptedDaemon(
+              testEnv,
+              processes,
+              "run/sdk-handlers-hello-refused-from-a-daemon.json",
+              "socket",
+            );
+            try {
+              return await Collie.connect({
+                env: testEnv.env,
+                engine: "daemon",
+                extractors,
+                logger,
+              });
+            } finally {
+              await refusedDaemon.exit;
+            }
+          },
+          async (handlers, logger) => {
+            mainDaemon = await startScriptedDaemon(
+              testEnv,
+              processes,
+              "run/sdk-handlers-from-a-daemon.json",
+              "socket",
+            );
+            return Collie.connect({ env: testEnv.env, engine: "daemon", ...handlers, logger });
+          },
+        );
+      } catch (error) {
+        await mainDaemon?.kill();
+        throw error;
+      }
+      await mainDaemon?.exit;
 
       await checkPlayed(clientCase, answered);
     },

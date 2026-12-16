@@ -8,6 +8,10 @@ export interface CallOptions {
   readonly signal?: AbortSignal | undefined;
   /** The call's own timeout, which also bounds its wait in the Client's queue. */
   readonly deadline?: CallDeadline | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects (ADR 0081). */
+  readonly resend?: boolean | undefined;
+  /** Invoked once the request has been written to the wire (never called if rejected or expired in queue). */
+  readonly onDispatch?: (() => void) | undefined;
 }
 
 /**
@@ -28,6 +32,12 @@ export interface CallDeadline {
    * `null` or absent).
    */
   readonly value: number | null | undefined;
+  /**
+   * When `false`, bounds client-side queue and reply wait without rewriting
+   * `params.timeout` (used by `dispatchTimeout` on start calls so `timeout.run`
+   * stays untouched). Defaults to `true`.
+   */
+  readonly rewriteTimeoutParam?: boolean | undefined;
 }
 
 /** The params and result of one operation. */

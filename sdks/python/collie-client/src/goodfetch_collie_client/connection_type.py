@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from goodfetch_collie_client.handle import NotGiven, not_given
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from datetime import timedelta
     from typing import Self
 
@@ -64,6 +64,9 @@ class AsyncConnection(ABC):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -108,6 +111,9 @@ class AsyncConnection(ABC):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -137,6 +143,9 @@ class AsyncConnection(ABC):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -261,6 +270,9 @@ class Connection(ABC):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -305,6 +317,9 @@ class Connection(ABC):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -334,6 +349,9 @@ class Connection(ABC):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 

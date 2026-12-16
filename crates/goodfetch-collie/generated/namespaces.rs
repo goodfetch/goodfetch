@@ -158,6 +158,12 @@
         product: Product::Foxhound,
     },
     Namespace {
+        name: "batch",
+        spelled: "batch",
+        about: "Calls the catalog's `batch` operations",
+        product: Product::Foxhound,
+    },
+    Namespace {
         name: "dataset",
         spelled: "dataset",
         about: "Calls the catalog's `dataset` operations",

@@ -207,6 +207,7 @@ where
             version: "0.1.0".to_owned(),
             profile,
             resources,
+            continuation: None,
         },
         link,
     );
@@ -2365,6 +2366,7 @@ fn streamable_http_refuses_missing_wrong_query_token_and_foreign_host_or_origin(
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: crate::resources::ResourceStore::default(),
+            continuation: None,
         };
         let bound = transports::BoundHttpServer::bind(
             transports::HttpServerConfig {
@@ -2538,6 +2540,7 @@ fn streamable_http_two_concurrent_sessions_keep_independent_limits_and_cancellat
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: crate::resources::ResourceStore::default(),
+            continuation: None,
         };
         let bound = transports::BoundHttpServer::bind(
             transports::HttpServerConfig {
@@ -3045,6 +3048,7 @@ fn remote_mcp_tls_and_oauth_enforces_metadata_audience_issuer_exp_and_no_passthr
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: crate::resources::ResourceStore::default(),
+            continuation: None,
         };
         let cancellation = CancellationToken::new();
         let bound = transports::BoundHttpServer::bind(
@@ -3686,6 +3690,7 @@ fn streamable_http_upstream_tls_honors_trusted_proxy_headers_and_refuses_untrust
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: crate::resources::ResourceStore::default(),
+            continuation: None,
         };
 
         // 1. Server trusting loopback (127.0.0.1/32) as its upstream TLS-terminating proxy.
@@ -4565,6 +4570,7 @@ async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: crate::resources::ResourceStore::default(),
+            continuation: None,
         },
         link,
     )

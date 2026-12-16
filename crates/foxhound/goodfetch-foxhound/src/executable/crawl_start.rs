@@ -199,7 +199,7 @@ fn args(command: Command, operation: &Operation) -> Command {
 }
 
 /// The formats `page.formats` takes, by name: the fields of its request.
-fn format_names() -> Vec<String> {
+pub(super) fn format_names() -> Vec<String> {
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     let schema = Value::from(generator.subschema_for::<FormatsRequest>());
     let definitions = Value::Object(generator.take_definitions(true));
@@ -247,7 +247,7 @@ fn choices(schema: &Value, definitions: &Value) -> Vec<String> {
 /// Reads `--field`'s `name=locator`: a CSS selector, or one after `css:`,
 /// or an `XPath` expression after `xpath:`, as one named field of the
 /// catalog's JSON form, given by the `text` Value transform.
-fn field(text: &str) -> Result<(String, Value), String> {
+pub(super) fn field(text: &str) -> Result<(String, Value), String> {
     let (name, locator) = text
         .split_once('=')
         .ok_or_else(|| "expected `name=locator`, such as `title=h1`".to_owned())?;
@@ -270,7 +270,7 @@ fn field(text: &str) -> Result<(String, Value), String> {
 
 /// Reads one JSON object from the file `source` names, or from standard
 /// input for `-`.
-fn json_object(source: &str, expected: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn json_object(source: &str, expected: &str) -> Result<Map<String, Value>, String> {
     match serde_json::from_str(&read(source)?) {
         Ok(Value::Object(object)) => Ok(object),
         _ => Err(expected.to_owned()),
@@ -285,7 +285,7 @@ fn declaration(source: &str) -> Result<Map<String, Value>, String> {
 
 /// Reads `--fields`' JSON object of named fields from the file `source`
 /// names, or from standard input for `-`.
-fn fields(source: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn fields(source: &str) -> Result<Map<String, Value>, String> {
     json_object(
         source,
         "expected a JSON object of named fields, each with its `locator`",
@@ -305,6 +305,10 @@ fn seeds_file(source: &str) -> Result<Vec<Value>, String> {
             _ => url_seed(line),
         })
         .collect())
+}
+
+pub(super) fn read_source(source: &str) -> Result<String, String> {
+    read(source)
 }
 
 /// The text of the file `source` names, or of standard input for `-`,
@@ -330,7 +334,7 @@ fn read(source: &str) -> Result<String, String> {
 /// Reads `--recording`: a JSON object as the catalog's `Recording` value, or
 /// any other non-empty text as the path of a Response recording WARC file to
 /// replay (ADR 0105).
-fn recording(source: &str) -> Result<Value, String> {
+pub(super) fn recording(source: &str) -> Result<Value, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err("`--recording` needs a WARC path or a Recording JSON object".to_owned());
@@ -680,6 +684,48 @@ fn ended(report: Value, require_verified: bool, json: bool, human: &Human) -> Ex
         );
     }
     ExitCode::from(exit_codes::of_report(&report, require_verified))
+}
+
+/// Appends the shared code-free extraction (`--format`, `--field`, `--fields`)
+/// and `--recording` flags used by `read` and `batch start`.
+pub(super) fn add_extraction_and_recording_args(
+    command: Command,
+    format_help: &'static str,
+    field_help: &'static str,
+) -> Command {
+    command
+        .arg(
+            Arg::new(FORMAT)
+                .long(FORMAT)
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .value_parser(PossibleValuesParser::new(
+                    format_names().into_iter().map(PossibleValue::new),
+                ))
+                .help(format_help),
+        )
+        .arg(
+            Arg::new(FIELD)
+                .long(FIELD)
+                .value_name("NAME=LOCATOR")
+                .action(ArgAction::Append)
+                .value_parser(field)
+                .help(field_help),
+        )
+        .arg(
+            Arg::new(FIELDS)
+                .long(FIELDS)
+                .value_name("FILE|-")
+                .value_parser(fields)
+                .help("Reads named fields as one JSON object by name from FILE or `-`; `--field` overrides matching keys"),
+        )
+        .arg(
+            Arg::new(RECORDING)
+                .long(RECORDING)
+                .value_name("PATH")
+                .value_parser(recording)
+                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
+        )
 }
 
 /// The call of `operation`, a Run's read or its stop, with `params`.

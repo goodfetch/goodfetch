@@ -65,6 +65,7 @@ mod run_view;
 mod schedules;
 mod schema;
 mod secrets;
+mod selection;
 pub mod settings;
 mod sync;
 #[cfg(feature = "test-util")]
@@ -102,7 +103,7 @@ pub use listener_queue::ListenerQueue;
 pub use locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 pub use raw_call::RawCall;
 pub use response::{Exchange, Response};
-pub use run::Start;
+pub use run::{DispatchFlag, Start, StartDispatch};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::{KeyValueStoreView, RunView};
 pub use schedules::{CreatedSchedule, Schedules};
@@ -111,5 +112,12 @@ pub use schema::{Schema, SchemaError, to_json};
 /// so that a program's derive is the SDK's version (ADR 0082).
 pub use schemars;
 pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
+pub use selection::{
+    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
+    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore, SelectionReview,
+    StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
+    StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error, inspect_runs,
+    new_planned_run_id, sort_needs_you_items, stop_runs, verify_review_header,
+};
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

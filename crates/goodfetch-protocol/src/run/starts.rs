@@ -293,7 +293,7 @@ pub struct RecordingSaved {
 /// `recording.save_as`.
 pub const RECORDING_SAVE_AS: Operation = Operation {
     name: "recording.save_as",
-    description: "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+    description: "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,
@@ -301,6 +301,60 @@ pub const RECORDING_SAVE_AS: Operation = Operation {
     result: schema_of::<RecordingSaved>,
     events: &[],
     cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+/// records a program-side Response recording write failure as a
+/// [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+/// the file in Daemon mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingReportWriteFailureParams {
+    /// The Run whose Response recording write failed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Error code raised by the program-side write (`file_write_failed`
+    /// or `path_not_writable`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub code: String,
+    /// What failed, for people, naming the path and whether the destination
+    /// was left unchanged or replaced with uncertain durability.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: String,
+    /// The destination path the program tried to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub path: Option<String>,
+    /// Structured details of the file write failure (`reason`, `os_code`,
+    /// `path`, `side`, `replaced`, `durability`, or `fix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub details: Option<Map<String, Value>>,
+}
+
+/// What `recording.report_write_failure` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingWriteFailureReported {
+    /// The Run whose report now carries the warning.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+}
+
+/// `recording.report_write_failure`.
+pub const RECORDING_REPORT_WRITE_FAILURE: Operation = Operation {
+    name: "recording.report_write_failure",
+    description: "Records a program-side Response recording write failure as a `RunWarning` on the Run's persisted report (ADRs 0105 and 0116). Called only by SDKs on the failure path after ending a Daemon Run whose recording could not be published.",
+    class: OperationClass::IdempotentWrite,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::SdkOnly,
+    params: schema_of::<RecordingReportWriteFailureParams>,
+    result: schema_of::<RecordingWriteFailureReported>,
+    events: &[],
+    cancellable: false,
     input: None,
     bound: None,
     stability: Stability::Experimental,

@@ -221,6 +221,14 @@ const SPELLING: Spelling = {
     output: "output",
   }],
   mcp: ["mcp", {
+    continuation: ["continuation", {
+      enabled: "enabled",
+      maxConcurrentCalls: "max_concurrent_calls",
+      maxReadBytes: "max_read_bytes",
+      maxRetainedBytes: "max_retained_bytes",
+      maxWaitMs: "max_wait_ms",
+      retentionMs: "retention_ms",
+    }],
     oauth: ["oauth", {
       audience: "audience",
       issuer: "issuer",

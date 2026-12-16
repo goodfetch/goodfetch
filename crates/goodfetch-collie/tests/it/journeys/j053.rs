@@ -238,6 +238,7 @@ fn sdk_rust() {
     // Shared visible login Run kept open across Steps 1 and 2.
     let mut login_run = None;
     let mut login_session = None;
+    let mut login_page = None;
 
     run.step(
         "Open a visible Session bound to a Secret placeholder for the seeded login password, fill the login form without exposing the secret value, and finish the person's step via the CLI (`needs-you` / `page.pause_answer`)",
@@ -356,6 +357,7 @@ fn sdk_rust() {
                     .map(|c| c.value)
                     .expect("session cookie present after login");
 
+                login_page = Some(page);
                 login_session = Some(sess);
                 login_run = Some(started);
             });
@@ -372,6 +374,7 @@ fn sdk_rust() {
         "Save the logged-in Session as a named Saved identity (`session.save_identity`) and verify the file on disk is encrypted (no clear-text cookie or password canary)",
         |run| {
             runtime.block_on(async {
+                let login_page = login_page.take().expect("login page active");
                 let sess = login_session.take().expect("login Session active");
                 let saved_name = sess
                     .save_identity("j053-account")
@@ -380,6 +383,7 @@ fn sdk_rust() {
                 assert_eq!(saved_name, "j053-account");
                 let started = login_run.take().expect("login Run active");
                 let _ = started.finish().await.expect("login Run finishes");
+                drop(login_page);
             });
 
             // Failure points 4 & 5: Saved identity SQLite & home files hold zero clear-text cookie or password canary.

@@ -20,6 +20,11 @@ pub const CLIENT_GONE: ErrorCode = ErrorCode::from_static("client_gone");
 /// A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.
 pub const CRAWL_NOT_IMPORTABLE: ErrorCode = ErrorCode::from_static("crawl_not_importable");
 
+/// `cursor_invalid`, in the `program` group, not retryable.
+///
+/// The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).
+pub const CURSOR_INVALID: ErrorCode = ErrorCode::from_static("cursor_invalid");
+
 /// `dataset_duplicate`, in the `program` group, not retryable.
 ///
 /// The crawl declares a second Dataset of a name it already declares, so it was not started. The details name the Dataset. Give each Dataset its own name.
@@ -214,6 +219,7 @@ pub const ALL: &[ErrorCode] = &[
     BROWSER_REQUIRED,
     CLIENT_GONE,
     CRAWL_NOT_IMPORTABLE,
+    CURSOR_INVALID,
     DATASET_DUPLICATE,
     DATASET_KEY_INVALID,
     DATASET_UNKNOWN,

@@ -156,9 +156,9 @@ export class Run extends Handle {
    *
    * @experimental
    */
-  async stop(options: { readonly timeout?: types.RunStopParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.RunReport> {
+  async stop(options: { readonly expectedInstance?: types.RunStopParams["expectedInstance"] | undefined; readonly timeout?: types.RunStopParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.RunReport> {
     warnExperimental("run.stop");
-    return this.#host.call("run.stop", defined({ runId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.close") }), { signal: options.signal, deadline: { key: "timeout.close", value: options.timeout } });
+    return this.#host.call("run.stop", defined({ runId: this.#host.id, expectedInstance: options.expectedInstance, timeout: timeoutOf(options.timeout, "timeout.close") }), { signal: options.signal, deadline: { key: "timeout.close", value: options.timeout } });
   }
 
   /**

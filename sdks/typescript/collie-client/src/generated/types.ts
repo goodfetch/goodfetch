@@ -946,6 +946,28 @@ export type OverloadedBound = "pending_calls" | "queued_write_bytes";
  */
 export type SocialNetwork = "x" | "linkedin" | "facebook" | "instagram" | "youtube" | "tiktok" | "github" | "mastodon";
 /**
+ * Which continuation capacity Limit refused admission.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationCapacityLimit".
+ */
+export type ContinuationCapacityLimit = "max_concurrent_calls" | "max_retained_bytes";
+/**
+ * Why a continuation request was refused before execution.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationUnsupportedReason".
+ */
+export type ContinuationUnsupportedReason =
+  | "disabled"
+  | "operation_not_eligible"
+  | "use_run_id"
+  | "transport_not_isolated"
+  | "unbounded_execution"
+  | "insufficient_retention_window"
+  | "invalid_bound"
+  | "unconfigured_limits";
+/**
  * Where a Daemon or an Attached engine's private endpoint listens (ADR
  * 0024): a `0600` Unix socket on macOS and Linux, loopback TCP on
  * Windows.
@@ -1443,6 +1465,14 @@ export type FieldTransform =
        */
       timeZone?: string | null;
     };
+/**
+ * Whether an installed replacement's power-cut survival was confirmed
+ * (ADR 0116).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WriteDurability".
+ */
+export type WriteDurability = "uncertain";
 /**
  * Whose storage a write failed on (ADR 0116).
  *
@@ -2688,6 +2718,13 @@ export type StoppedBy = "person" | "client" | "program" | "browser";
  */
 export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording" | "recipe";
 /**
+ * Why a selected `run.stop` failed continuity verification.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunConflictReason".
+ */
+export type RunConflictReason = "run_replaced" | "continuity_unproved";
+/**
  * What kind of Run it is: a Collie Run its program drives, or a crawl
  * (ADR 0102), which its start's inputs name.
  *
@@ -2715,6 +2752,15 @@ export type RunOwner =
   | {
       groupMember: string;
     };
+/**
+ * Continuity identity of one Run instance across resumes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunInstance".
+ */
+export type RunInstance = string;
 /**
  * Why a Run stopped (ADRs 0029, 0080 and 0102).
  *
@@ -3042,6 +3088,13 @@ export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_
  * via the `definition` "SitePreference".
  */
 export type SitePreference = "robots_txt" | "crawl_delay" | "use_signals";
+/**
+ * Why a Named token was refused authority for an operation.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenRefusalReason".
+ */
+export type TokenRefusalReason = "read_only_scope" | "revoked";
 /**
  * Why `value_invalid` refused a key or a value.
  *
@@ -5482,6 +5535,86 @@ export interface SocialProfile {
   value: string;
 }
 /**
+ * Typed details for [`CONTINUATION_CAPACITY_EXCEEDED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationCapacityExceededDetails".
+ */
+export interface ContinuationCapacityExceededDetails {
+  /**
+   * Which configured continuation Limit was reached.
+   */
+  limit: ContinuationCapacityLimit;
+  /**
+   * The configured maximum value of that Limit.
+   */
+  max: number;
+}
+/**
+ * Typed details for [`CONTINUATION_EXPIRED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationExpiredDetails".
+ */
+export interface ContinuationExpiredDetails {
+  /**
+   * Fixed RFC 3339 UTC timestamp at which retention expired.
+   */
+  expiresAt: string;
+}
+/**
+ * Typed details for [`CONTINUATION_NOT_FOUND`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationNotFoundDetails".
+ */
+export interface ContinuationNotFoundDetails {
+  /**
+   * Whether an underlying Effect's completion state may be uncertain.
+   */
+  uncertainEffect: boolean;
+}
+/**
+ * Typed details for [`CONTINUATION_OWNER_LOST`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationOwnerLostDetails".
+ */
+export interface ContinuationOwnerLostDetails {
+  /**
+   * Whether an underlying Effect's completion state is uncertain.
+   */
+  uncertainEffect: boolean;
+}
+/**
+ * Typed details for [`CONTINUATION_READ_CANCELLED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationReadCancelledDetails".
+ */
+export interface ContinuationReadCancelledDetails {
+  /**
+   * The opaque continuation handle whose read wait stopped.
+   */
+  continuationId: string;
+  /**
+   * Fixed RFC 3339 UTC retention expiry (unchanged by the cancelled read).
+   */
+  expiresAt: string;
+}
+/**
+ * Typed details for [`CONTINUATION_UNSUPPORTED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationUnsupportedDetails".
+ */
+export interface ContinuationUnsupportedDetails {
+  /**
+   * Structured reason why continuation was refused before execution.
+   */
+  reason: ContinuationUnsupportedReason;
+}
+/**
  * One cookie of a Session, carrying Playwright's fields with an RFC 3339
  * UTC expiry (`null` for a session cookie; ADR 0092).
  *
@@ -7197,6 +7330,11 @@ export interface FieldMatch {
  */
 export interface FileWriteFailedDetails {
   /**
+   * Whether the installed replacement's survival of a power cut is
+   * uncertain (ADR 0116).
+   */
+  durability?: WriteDurability | null;
+  /**
    * The OS's own name for the error, such as `ENOSPC`, or none.
    */
   osCode?: string | null;
@@ -7210,6 +7348,11 @@ export interface FileWriteFailedDetails {
    * `storage_full` or `read_only_filesystem`, or `other`.
    */
   reason: string;
+  /**
+   * Whether the new file had already replaced the destination path before
+   * synchronization failed (ADR 0116).
+   */
+  replaced?: boolean;
   /**
    * Whose storage failed.
    */
@@ -13680,6 +13823,44 @@ export interface RecordingReport {
   writtenBy?: string | null;
 }
 /**
+ * What `recording.report_write_failure` takes (ADRs 0105 and 0116):
+ * records a program-side Response recording write failure as a
+ * [`RunWarning`](super::RunWarning) on the Run's report when the SDK wrote
+ * the file in Daemon mode.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecordingReportWriteFailureParams".
+ */
+export interface RecordingReportWriteFailureParams {
+  /**
+   * The Error code raised by the program-side write (`file_write_failed`
+   * or `path_not_writable`).
+   */
+  code: string;
+  /**
+   * Structured details of the file write failure (`reason`, `os_code`,
+   * `path`, `side`, `replaced`, `durability`, or `fix`).
+   */
+  details?: {
+    [k: string]: unknown;
+  } | null;
+  /**
+   * What failed, for people, naming the path and whether the destination
+   * was left unchanged or replaced with uncertain durability.
+   */
+  message: string;
+  /**
+   * The destination path the program tried to write.
+   */
+  path?: string | null;
+  /**
+   * The Run whose Response recording write failed.
+   */
+  runId: RunId;
+}
+/**
  * What `recording.save_as` takes (ADRs 0105 and 0116).
  *
  * @experimental
@@ -13727,6 +13908,20 @@ export interface RecordingSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * What `recording.report_write_failure` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecordingWriteFailureReported".
+ */
+export interface RecordingWriteFailureReported {
+  /**
+   * The Run whose report now carries the warning.
+   */
+  runId: RunId;
 }
 /**
  * How much work a resumed Run redid after its prior run epoch stopped on a
@@ -14353,7 +14548,12 @@ export interface RunConflictDetails {
   /**
    * Each input that differs from the Run's.
    */
-  differences: StartInput[];
+  differences?: StartInput[];
+  /**
+   * Why a selected stop failed continuity verification, when `run_conflict`
+   * came from `run.stop`'s `expected_instance` check.
+   */
+  reason?: RunConflictReason | null;
 }
 /**
  * What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and
@@ -14476,6 +14676,11 @@ export interface RunIndexRow {
    */
   runId: RunId;
   /**
+   * Immutable continuity identity of this Run instance, preserved across
+   * valid resumes and regenerated if a discarded Run ID is reused.
+   */
+  runInstance?: RunInstance | null;
+  /**
    * When it started.
    */
   startedAt: PointInTime;
@@ -14575,6 +14780,10 @@ export interface RunListParams {
    * `goodfetch.recipe` tag names it.
    */
   recipe?: string | null;
+  /**
+   * Exact Run IDs to look up, keeping `missing` and `erased` rows.
+   */
+  runIds?: RunId[];
   /**
    * The Schedule that started the Runs, by its ID.
    */
@@ -14729,6 +14938,11 @@ export interface RunProgress {
    */
   runId: RunId;
   /**
+   * Immutable continuity identity of this Run instance, preserved across
+   * valid resumes and regenerated if a discarded Run ID is reused.
+   */
+  runInstance?: RunInstance | null;
+  /**
    * Why it stopped, once it did.
    */
   stopReason?: StopReason | null;
@@ -14786,6 +15000,13 @@ export interface RunWarning {
    */
   code: string;
   /**
+   * Structured details of the warning, such as a file write failure's `reason`,
+   * `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+   */
+  details?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * The folder it concerns.
    */
   folder?: string | null;
@@ -14793,6 +15014,10 @@ export interface RunWarning {
    * What it says, for people.
    */
   message: string;
+  /**
+   * The file path it concerns, such as a Saved file whose publication failed (ADR 0116).
+   */
+  path?: string | null;
   /**
    * The Sessions it concerns.
    */
@@ -15265,6 +15490,10 @@ export interface RunStateFilesystemUnsupportedDetails {
  * via the `definition` "RunStopParams".
  */
 export interface RunStopParams {
+  /**
+   * Required Run instance continuity token verified atomically with the stop.
+   */
+  expectedInstance?: RunInstance | null;
   /**
    * The Run's ID.
    */
@@ -17131,6 +17360,18 @@ export interface TargetUnsupportedDetails {
    * action follows it), as its opening tag and text start.
    */
   found: string;
+}
+/**
+ * What `token_not_authorized` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenNotAuthorizedDetails".
+ */
+export interface TokenNotAuthorizedDetails {
+  /**
+   * Why the token was refused.
+   */
+  reason: TokenRefusalReason;
 }
 /**
  * What `too_many_calls` names: how many calls in flight the engine serves

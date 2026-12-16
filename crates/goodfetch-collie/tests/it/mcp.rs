@@ -1413,7 +1413,10 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                         "product": "collie",
                         "product_version": env!("CARGO_PKG_VERSION"),
                         "engine_instance": "01scriptedcancelprogress000",
-                        "max_calls_in_flight": 16,
+                        // Two in-flight slots: one for `events.subscribe` (id 2) and one for
+                        // tool calls, so a follow-up tool call queues until the engine answers
+                        // the cancelled `run.finish` (id 3) and the MCP actor reads that reply.
+                        "max_calls_in_flight": 2,
                         "timeouts": []
                     }
                 }
@@ -1506,6 +1509,22 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                             "retryable": false,
                             "fix": "Retry the operation if you still need its result."
                         }
+                    }
+                }
+            },
+            {
+                "expect": {
+                    "method": "run.progress",
+                    "params": {
+                        "run_id": "run-cancel-progress"
+                    }
+                }
+            },
+            {
+                "reply": {
+                    "result": {
+                        "run_id": "run-cancel-progress",
+                        "lifecycle": "cancelled"
                     }
                 }
             }
@@ -1678,14 +1697,59 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         }),
     );
 
-    // Drain any final response or close cleanly.
+    // Synchronize deterministically before closing MCP stdin: because `hello`
+    // advertised `max_calls_in_flight: 2` (1 for `events.subscribe`, 1 for
+    // `run.finish`), the MCP engine actor retains the cancelled call's slot
+    // until it sends `$/cancel`, the Scripted engine writes the `-32002`
+    // reply, and the actor reads that reply off the socket. Only then can this
+    // follow-up `run_progress` call dispatch and return, guaranteeing the
+    // socket has no unread reply bytes (no EPIPE/ECONNRESET race) on teardown.
+    write_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_progress",
+                "arguments": { "run_id": "run-cancel-progress" }
+            }
+        }),
+    );
+    let mut after_cancel = None;
+    for _ in 0..8 {
+        let msg = read_msg(&line_rx, &mut scripted_stderr_pipe, &mut mcp_stderr_pipe);
+        if msg.get("id") == Some(&json!(3)) {
+            after_cancel = Some(msg);
+            break;
+        }
+    }
+    let after_cancel = after_cancel.expect("MCP server must answer follow-up call after cancel");
+    assert!(
+        after_cancel.get("result").is_some(),
+        "follow-up call after cancel must succeed: {after_cancel}"
+    );
+    assert_ne!(
+        after_cancel["result"].get("isError"),
+        Some(&Value::Bool(true)),
+        "follow-up call after cancel must not be an MCP tool error: {after_cancel}"
+    );
+
+    // Close MCP stdin cleanly once all scripted steps have been read by MCP.
     drop(stdin);
     let _ = mcp_proc.child().wait();
     let scripted_status = scripted_proc.child().wait().unwrap();
-    assert!(
-        scripted_status.success(),
-        "scripted engine must observe $/cancel and exit 0: {scripted_status}"
-    );
+    if !scripted_status.success() {
+        use std::io::Read as _;
+        let mut s_err = String::new();
+        let mut m_err = String::new();
+        let _ = scripted_stderr_pipe.read_to_string(&mut s_err);
+        let _ = mcp_stderr_pipe.read_to_string(&mut m_err);
+        let rec = std::fs::read_to_string(&record_path).unwrap_or_default();
+        panic!(
+            "scripted engine must observe $/cancel and exit 0: {scripted_status}\nscripted stderr:\n{s_err}\nmcp stderr:\n{m_err}\nrecord:\n{rec}"
+        );
+    }
     let recorded = std::fs::read_to_string(&record_path).unwrap();
     assert!(
         recorded.contains("\"$/cancel\""),
@@ -2057,4 +2121,751 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
         1,
         "Proving ground must record /markdown/none/navigation-only exactly once: {case_targets:?}"
     );
+}
+
+const CONTINUATION_RECEIVER_HOST: &str = "continuation.test";
+
+fn continuation_test_user_config() -> String {
+    format!(
+        "egress.private_ranges = [{CONTINUATION_RECEIVER_HOST:?}]\n\
+         network.resolve = {{ {CONTINUATION_RECEIVER_HOST:?} = [\"127.0.0.1\"] }}\n\
+         mcp.continuation.enabled = true\n\
+         mcp.continuation.retention_ms = 60000\n\
+         mcp.continuation.max_concurrent_calls = 4\n\
+         mcp.continuation.max_retained_bytes = 262144\n\
+         mcp.continuation.max_read_bytes = 65536\n\
+         mcp.continuation.max_wait_ms = 10000\n"
+    )
+}
+
+/// Deterministic loopback HTTP receiver for real-engine MCP call continuation
+/// tests: counts requests to `/slow` with an atomic counter and holds the
+/// response behind a `CancellationToken` gate (zero sleeps).
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test spawns a local loopback delayed HTTP receiver with atomic hit counter"
+)]
+struct DelayedHttpReceiver {
+    url: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    arrived: std::sync::Arc<tokio::sync::Notify>,
+    release: tokio_util::sync::CancellationToken,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test spawns a local loopback delayed HTTP receiver with atomic hit counter"
+)]
+impl DelayedHttpReceiver {
+    async fn start() -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed continuation receiver");
+        let port = listener.local_addr().expect("local_addr").port();
+        let url = format!("http://{CONTINUATION_RECEIVER_HOST}:{port}/slow");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let arrived = Arc::new(Notify::new());
+        let release = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+
+        let accept_hits = Arc::clone(&hits);
+        let accept_arrived = Arc::clone(&arrived);
+        let accept_release = release.clone();
+        let accept_shutdown = shutdown.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = accept_shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let conn_hits = Arc::clone(&accept_hits);
+                let conn_arrived = Arc::clone(&accept_arrived);
+                let conn_release = accept_release.clone();
+                let conn_shutdown = accept_shutdown.clone();
+
+                tokio::spawn(async move {
+                    let mut req_bytes = Vec::with_capacity(1024);
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let read_res = tokio::select! {
+                            () = conn_shutdown.cancelled() => return,
+                            res = stream.read(&mut buf) => res,
+                        };
+                        match read_res {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&buf[..n]);
+                                if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_bytes.len() >= 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let req = String::from_utf8_lossy(&req_bytes);
+                    let mut first_line = req.lines().next().unwrap_or_default().split_whitespace();
+                    let method = first_line.next().unwrap_or_default();
+                    let path = first_line.next().unwrap_or_default();
+
+                    if method == "GET" && path == "/slow" {
+                        conn_hits.fetch_add(1, Ordering::SeqCst);
+                        conn_arrived.notify_waiters();
+                        tokio::select! {
+                            () = conn_release.cancelled() => {}
+                            () = conn_shutdown.cancelled() => return,
+                        }
+                        let body = "<!doctype html><html><head><title>Continuation Target</title></head><body><h1>Reached Once</h1></body></html>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    } else {
+                        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        Self {
+            url,
+            hits,
+            arrived,
+            release,
+            shutdown,
+        }
+    }
+
+    async fn wait_for_hit(&self) {
+        use std::sync::atomic::Ordering;
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let notified = self.arrived.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.hits.load(Ordering::SeqCst) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("delayed HTTP receiver must observe page_goto within 20s");
+    }
+
+    fn hit_count(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.release.cancel();
+    }
+
+    fn stop(&self) {
+        self.release.cancel();
+        self.shutdown.cancel();
+    }
+}
+
+/// Real-engine stdio MCP call continuation test (spec #4770, issue 4834):
+/// verifies `experimental["goodfetch/continuation"]` discovery, `run_start`
+/// `use_run_id` refusal, delayed `page_goto` partial + cursor repeat + terminal
+/// completion with receiver hit count == 1, and clean `StrictStdout` under
+/// `trace` logging.
+///
+/// Covers: `setting:mcp.continuation.enabled`, `error:continuation_unsupported`
+#[test]
+fn mcp_stdio_continuation_delayed_page_goto_and_strict_stdout_under_trace() {
+    use goodfetch_test_support::browser_cache_in_home;
+
+    let env = TestEnv::new();
+    env.fail_on_processes_from_home();
+    browser_cache_in_home(&env).unwrap();
+    env.user_configuration(&continuation_test_user_config());
+    env.log_level("trace");
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let receiver = rt.block_on(DelayedHttpReceiver::start());
+
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .current_dir(env.folder())
+        .env_clear()
+        .envs(env.env_os())
+        .args(["mcp", "--attached"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = StrictStdout::of(&process)
+        .unwrap()
+        .within(Duration::from_secs(30));
+    let mut stdin = process.child().stdin.take().unwrap();
+
+    let send = |stdin: &mut std::process::ChildStdin, value: &Value| {
+        let mut bytes = serde_json::to_vec(value).unwrap();
+        bytes.push(b'\n');
+        stdin.write_all(&bytes).unwrap();
+        stdin.flush().unwrap();
+    };
+    let read_reply = |stdout: &mut StrictStdout, expected_id: u64, label: &str| -> Value {
+        loop {
+            let msg = stdout
+                .try_next()
+                .unwrap_or_else(|err| panic!("{label}: strict stdout violated: {err}"))
+                .unwrap_or_else(|| panic!("{label}: unexpected EOF on stdout"));
+            if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return msg;
+            }
+        }
+    };
+
+    // 1. initialize: confirm experimental["goodfetch/continuation"] discovery.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "continuation-stdio-it", "version": "1.0.0" }
+            }
+        }),
+    );
+    let init = read_reply(&mut stdout, 1, "initialize");
+    let discovery = &init["result"]["capabilities"]["experimental"]["goodfetch/continuation"];
+    assert_eq!(discovery["read_tool"], "continuation_read");
+    assert_eq!(discovery["cancel_tool"], "continuation_cancel");
+    assert!(
+        discovery["eligible_tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t == "page_goto")),
+        "eligible_tools must advertise page_goto: {discovery}"
+    );
+    assert_eq!(discovery["limits"]["retention_ms"], 60_000);
+    assert_eq!(discovery["limits"]["max_concurrent_calls"], 4);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    // 2. Passing `continuation` on `run_start` is refused before execution (`use_run_id`).
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_start",
+                "arguments": { "continuation": { "wait_ms": 0 } }
+            }
+        }),
+    );
+    let refused = read_reply(&mut stdout, 2, "run_start with continuation");
+    assert_eq!(refused["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        refused["result"]["structuredContent"]["code"],
+        "continuation_unsupported"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["reason"],
+        "use_run_id"
+    );
+
+    // 3. Ordinary `run_start` -> `run_new_session` -> `session_new_page`.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let run_reply = read_reply(&mut stdout, 3, "run_start");
+    assert_ne!(run_reply["result"]["isError"], Value::Bool(true));
+    let run_id = run_reply["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "run_new_session",
+                "arguments": { "run_id": run_id }
+            }
+        }),
+    );
+    let session_reply = read_reply(&mut stdout, 4, "run_new_session");
+    assert_ne!(session_reply["result"]["isError"], Value::Bool(true));
+    let session_id = session_reply["result"]["structuredContent"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "session_new_page",
+                "arguments": { "session_id": session_id }
+            }
+        }),
+    );
+    let page_reply = read_reply(&mut stdout, 5, "session_new_page");
+    assert_ne!(page_reply["result"]["isError"], Value::Bool(true));
+    let page_id = page_reply["result"]["structuredContent"]["page_id"]
+        .as_str()
+        .expect("page_id")
+        .to_owned();
+
+    // 4. Start delayed `page_goto` with `continuation: { wait_ms: 0 }` -> partial `running` page.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "page_goto",
+                "arguments": {
+                    "page_id": page_id,
+                    "url": receiver.url,
+                    "timeout": 20_000,
+                    "continuation": { "wait_ms": 0 }
+                }
+            }
+        }),
+    );
+    let initial = read_reply(&mut stdout, 6, "delayed page_goto");
+    assert_ne!(initial["result"]["isError"], Value::Bool(true), "{initial}");
+    let initial_page = &initial["result"]["structuredContent"];
+    assert_eq!(initial_page["status"], "running");
+    assert_eq!(initial_page["operation"], "page.goto");
+    assert_eq!(initial_page["has_more"], Value::Bool(true));
+    let continuation_id = initial_page["continuation_id"]
+        .as_str()
+        .expect("continuation_id")
+        .to_owned();
+    assert_eq!(continuation_id.len(), 64);
+    let expires_at = initial_page["expires_at"]
+        .as_str()
+        .expect("expires_at")
+        .to_owned();
+
+    // Wait deterministically until Chromium hits our receiver, then verify running read.
+    rt.block_on(receiver.wait_for_hit());
+    assert_eq!(receiver.hit_count(), 1);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "continuation_read",
+                "arguments": {
+                    "continuation_id": continuation_id,
+                    "cursor": 0,
+                    "wait_ms": 0
+                }
+            }
+        }),
+    );
+    let mid_read = read_reply(&mut stdout, 7, "continuation_read while running");
+    assert_ne!(mid_read["result"]["isError"], Value::Bool(true));
+    assert_eq!(mid_read["result"]["structuredContent"]["status"], "running");
+    assert_eq!(
+        mid_read["result"]["structuredContent"]["expires_at"],
+        expires_at
+    );
+
+    // 5. Release the HTTP gate and read until terminal completion.
+    receiver.release();
+    let mut next_id = 8u64;
+    let mut cursor = 0u64;
+    let (terminal_cursor, completed_page) = loop {
+        assert!(
+            next_id < 20,
+            "continuation_read did not reach completed status within bounded reads"
+        );
+        send(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "continuation_read",
+                    "arguments": {
+                        "continuation_id": continuation_id,
+                        "cursor": cursor,
+                        "wait_ms": 10_000
+                    }
+                }
+            }),
+        );
+        let reply = read_reply(&mut stdout, next_id, "continuation_read wait");
+        next_id += 1;
+        assert_ne!(reply["result"]["isError"], Value::Bool(true), "{reply}");
+        let page = reply["result"]["structuredContent"].clone();
+        assert_eq!(page["expires_at"], expires_at);
+        if page["status"] == "completed" {
+            break (cursor, page);
+        }
+        assert_eq!(page["status"], "running", "unexpected status: {page}");
+        cursor = page["next_cursor"].as_u64().expect("next_cursor");
+    };
+    assert_eq!(completed_page["has_more"], Value::Bool(false));
+    assert_eq!(completed_page["cancellation"]["state"], "none");
+    assert_eq!(completed_page["result"]["response"]["url"], receiver.url);
+    assert_eq!(completed_page["result"]["response"]["status"], 200);
+
+    // 6. Repeat `continuation_read` with the exact same cursor (idempotent, zero replay).
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "tools/call",
+            "params": {
+                "name": "continuation_read",
+                "arguments": {
+                    "continuation_id": continuation_id,
+                    "cursor": terminal_cursor,
+                    "wait_ms": 0
+                }
+            }
+        }),
+    );
+    let repeated = read_reply(&mut stdout, next_id, "continuation_read repeat");
+    next_id += 1;
+    assert_ne!(repeated["result"]["isError"], Value::Bool(true));
+    assert_eq!(repeated["result"]["structuredContent"], completed_page);
+    assert_eq!(
+        receiver.hit_count(),
+        1,
+        "repeating continuation_read must never replay page_goto"
+    );
+
+    // 7. Clean teardown and strict stdout / trace-stderr check.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "tools/call",
+            "params": {
+                "name": "run_finish",
+                "arguments": { "run_id": run_id }
+            }
+        }),
+    );
+    let finished = read_reply(&mut stdout, next_id, "run_finish");
+    assert_ne!(finished["result"]["isError"], Value::Bool(true));
+
+    drop(stdin);
+    assert_eq!(
+        stdout.try_next().expect("clean EOF on stdout"),
+        None,
+        "no trailing non-JSON-RPC output on stdout"
+    );
+    let stderr = stdout.stderr_to_end();
+    assert!(
+        !stderr.is_empty(),
+        "trace logs must go to stderr, never stdout"
+    );
+    let status = process.child().wait().unwrap();
+    assert!(status.success(), "mcp server exited cleanly: {status}");
+    receiver.stop();
+}
+
+/// Real-engine Streamable HTTP MCP call continuation test (spec #4770, issue
+/// 4834): connects 2 concurrent `rmcp` sessions; Session A runs a delayed
+/// `page_goto` and repeats `continuation_read` with receiver hit count == 1,
+/// while Session B attempting `continuation_read` and `continuation_cancel` on
+/// Session A's handle receives `continuation_not_found`.
+///
+/// Covers: `setting:mcp.continuation.enabled`, `error:continuation_not_found`
+#[test]
+fn mcp_http_continuation_two_session_isolation_and_single_invocation() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+
+    use goodfetch_test_support::browser_cache_in_home;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let env = TestEnv::new();
+    env.fail_on_processes_from_home();
+    browser_cache_in_home(&env).unwrap();
+    env.user_configuration(&continuation_test_user_config());
+
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .current_dir(env.folder())
+        .env_clear()
+        .envs(env.env_os())
+        .args(["mcp", "--http", "127.0.0.1:0", "--attached"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let process = env.spawn(&mut command).unwrap();
+    let stdout = process.child().stdout.take().unwrap();
+    let stderr = process.child().stderr.take().unwrap();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).unwrap();
+    assert!(read > 0, "mcp --http must print startup record on stdout");
+    let record: Value = serde_json::from_str(line.trim()).expect("valid JSON startup record");
+    let url = record["address"].as_str().expect("address").to_owned();
+    let token = record["token"].as_str().expect("token").to_owned();
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let receiver = DelayedHttpReceiver::start().await;
+
+        let obj = |value: Value| -> Map<String, Value> {
+            match value {
+                Value::Object(map) => map,
+                other => panic!("expected JSON object arguments, got {other}"),
+            }
+        };
+
+        let client_a = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                reqwest_client(&[]),
+                StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .auth_header(token.clone()),
+            ))
+            .await
+            .expect("client A initialized");
+
+        let client_b = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                reqwest_client(&[]),
+                StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+            ))
+            .await
+            .expect("client B initialized");
+
+        // Session A sets up run -> session -> page.
+        let run = client_a
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("run_start");
+        assert_ne!(run.is_error, Some(true), "{run:?}");
+        let run_id = run.structured_content.unwrap()["run_id"]
+            .as_str()
+            .expect("run_id")
+            .to_owned();
+
+        let session = client_a
+            .call_tool(
+                CallToolRequestParams::new("run_new_session")
+                    .with_arguments(obj(json!({ "run_id": run_id }))),
+            )
+            .await
+            .expect("run_new_session");
+        assert_ne!(session.is_error, Some(true), "{session:?}");
+        let session_id = session.structured_content.unwrap()["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+
+        let page = client_a
+            .call_tool(
+                CallToolRequestParams::new("session_new_page")
+                    .with_arguments(obj(json!({ "session_id": session_id }))),
+            )
+            .await
+            .expect("session_new_page");
+        assert_ne!(page.is_error, Some(true), "{page:?}");
+        let page_id = page.structured_content.unwrap()["page_id"]
+            .as_str()
+            .expect("page_id")
+            .to_owned();
+
+        // Session A starts delayed `page_goto` with continuation.
+        let started = client_a
+            .call_tool(
+                CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
+                    "page_id": page_id,
+                    "url": receiver.url,
+                    "timeout": 20_000,
+                    "continuation": { "wait_ms": 0 }
+                }))),
+            )
+            .await
+            .expect("delayed page_goto over HTTP");
+        assert_ne!(started.is_error, Some(true), "{started:?}");
+        let initial_page = started
+            .structured_content
+            .expect("initial ContinuationPage");
+        assert_eq!(initial_page["status"], "running");
+        let continuation_id = initial_page["continuation_id"]
+            .as_str()
+            .expect("continuation_id")
+            .to_owned();
+        let expires_at = initial_page["expires_at"]
+            .as_str()
+            .expect("expires_at")
+            .to_owned();
+
+        // Wait deterministically until Chromium hits our loopback receiver.
+        receiver.wait_for_hit().await;
+        assert_eq!(receiver.hit_count(), 1);
+
+        // Session B must NOT be able to read or cancel Session A's handle.
+        let cross_read = client_b
+            .call_tool(
+                CallToolRequestParams::new("continuation_read").with_arguments(obj(json!({
+                    "continuation_id": continuation_id,
+                    "cursor": 0,
+                    "wait_ms": 0
+                }))),
+            )
+            .await
+            .expect("session B continuation_read");
+        assert_eq!(cross_read.is_error, Some(true), "{cross_read:?}");
+        assert_eq!(
+            cross_read.structured_content.as_ref().unwrap()["code"],
+            "continuation_not_found"
+        );
+
+        let cross_cancel = client_b
+            .call_tool(
+                CallToolRequestParams::new("continuation_cancel").with_arguments(obj(json!({
+                    "continuation_id": continuation_id,
+                    "wait_ms": 0
+                }))),
+            )
+            .await
+            .expect("session B continuation_cancel");
+        assert_eq!(cross_cancel.is_error, Some(true), "{cross_cancel:?}");
+        assert_eq!(
+            cross_cancel.structured_content.as_ref().unwrap()["code"],
+            "continuation_not_found"
+        );
+
+        // Release HTTP gate and verify Session A completes unaffected.
+        receiver.release();
+        let mut cursor = 0u64;
+        let mut reads = 0u32;
+        let (terminal_cursor, completed_page) = loop {
+            assert!(
+                reads < 12,
+                "session A continuation_read did not reach completed status"
+            );
+            reads += 1;
+            let res = client_a
+                .call_tool(
+                    CallToolRequestParams::new("continuation_read").with_arguments(obj(json!({
+                        "continuation_id": continuation_id,
+                        "cursor": cursor,
+                        "wait_ms": 10_000
+                    }))),
+                )
+                .await
+                .expect("session A continuation_read");
+            assert_ne!(res.is_error, Some(true), "{res:?}");
+            let page = res.structured_content.expect("ContinuationPage");
+            assert_eq!(page["expires_at"], expires_at);
+            if page["status"] == "completed" {
+                break (cursor, page);
+            }
+            assert_eq!(page["status"], "running", "unexpected status: {page}");
+            cursor = page["next_cursor"].as_u64().expect("next_cursor");
+        };
+        assert_eq!(completed_page["has_more"], Value::Bool(false));
+        assert_eq!(completed_page["cancellation"]["state"], "none");
+        assert_eq!(completed_page["result"]["response"]["url"], receiver.url);
+        assert_eq!(completed_page["result"]["response"]["status"], 200);
+
+        // Session A repeats the same cursor -> identical page, still 1 receiver hit.
+        let repeated = client_a
+            .call_tool(
+                CallToolRequestParams::new("continuation_read").with_arguments(obj(json!({
+                    "continuation_id": continuation_id,
+                    "cursor": terminal_cursor,
+                    "wait_ms": 0
+                }))),
+            )
+            .await
+            .expect("session A continuation_read repeat");
+        assert_ne!(repeated.is_error, Some(true), "{repeated:?}");
+        assert_eq!(repeated.structured_content.unwrap(), completed_page);
+        assert_eq!(
+            receiver.hit_count(),
+            1,
+            "repeating continuation_read over HTTP must never replay page_goto"
+        );
+
+        let finished = client_a
+            .call_tool(
+                CallToolRequestParams::new("run_finish")
+                    .with_arguments(obj(json!({ "run_id": run_id }))),
+            )
+            .await
+            .expect("session A run_finish");
+        assert_ne!(finished.is_error, Some(true), "{finished:?}");
+
+        let _ = client_a.cancel().await;
+        let _ = client_b.cancel().await;
+        receiver.stop();
+    });
+
+    let _ = process.child().kill();
+    let _ = process.child().wait();
+    let _ = stderr_thread.join();
 }

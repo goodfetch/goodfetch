@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 
+use super::nullable::{collapse_nullable_any_of, collapse_nullable_ref_any_of};
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
 
@@ -44,7 +45,7 @@ const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["oneOf", "anyOf", "allOf", "prefixIt
 
 /// Outer keywords that do not interact semantically with a single `oneOf`
 /// branch when unwrapping `oneOf: [single]` into its parent schema object.
-const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
+pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
     "$defs",
     "$schema",
     "title",
@@ -154,7 +155,7 @@ fn base_input_schema(operation: &Operation) -> Map<String, Value> {
 /// Rejects non-local references, invalid percent escapes or UTF-8, empty or
 /// multi-segment pointers, and malformed `~` escapes. Unescapes `~1` -> `/`
 /// and `~0` -> `~` in a single pass so `~01` decodes to `~1`.
-fn decode_defs_ref(reference: &str) -> Option<String> {
+pub(super) fn decode_defs_ref(reference: &str) -> Option<String> {
     let fragment = reference.strip_prefix('#')?;
     let pointer = percent_decode_utf8(fragment)?;
     let token = pointer.strip_prefix("/$defs/")?;
@@ -281,7 +282,7 @@ fn visit_child_subschemas_mut(
     }
 }
 
-fn walk_subschemas(
+pub(super) fn walk_subschemas(
     map: &Map<String, Value>,
     include_defs: bool,
     f: &mut impl FnMut(&Map<String, Value>),
@@ -292,7 +293,7 @@ fn walk_subschemas(
     });
 }
 
-fn walk_subschemas_mut(
+pub(super) fn walk_subschemas_mut(
     map: &mut Map<String, Value>,
     include_defs: bool,
     f: &mut impl FnMut(&mut Map<String, Value>),
@@ -469,6 +470,8 @@ fn compact_schema(schema: &mut Map<String, Value>) {
     normalize_schema_map(schema, SchemaScope::Root);
     prune_unreachable_defs(schema);
     inline_leaf_defs(schema);
+    walk_subschemas_mut(schema, true, &mut collapse_nullable_any_of);
+    collapse_nullable_ref_any_of(schema);
     prune_unreachable_defs(schema);
 }
 
@@ -483,13 +486,19 @@ fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
     {
         map.remove("format");
     }
+    map.remove("title");
+    map.remove("default");
     if matches!(scope, SchemaScope::Root | SchemaScope::Def) {
         map.remove("description");
+    } else if let Some(Value::String(desc)) = map.get_mut("description")
+        && desc.contains('\n')
+    {
+        *desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
     }
 
     let child_scope = match scope {
-        SchemaScope::Root | SchemaScope::RootProperty => SchemaScope::RootProperty,
-        SchemaScope::Def => SchemaScope::Def,
+        SchemaScope::Root => SchemaScope::RootProperty,
+        SchemaScope::RootProperty | SchemaScope::Def => SchemaScope::Def,
     };
 
     rewrite_bare_true_subschemas(map);
@@ -529,6 +538,8 @@ fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
             *branches = merged;
         }
     }
+
+    collapse_nullable_any_of(map);
 }
 
 /// Rewrites bare `true` boolean subschemas to `{}` in Draft 2020-12 subschema
@@ -819,11 +830,33 @@ fn inline_leaf_defs(schema: &mut Map<String, Value>) {
 }
 
 fn is_leaf_def(def: &Map<String, Value>) -> bool {
+    def.iter().all(|(k, v)| match k.as_str() {
+        "items" => v.as_object().is_some_and(is_strict_leaf_def),
+        "additionalProperties" => v.is_boolean() || v.as_object().is_some_and(is_strict_leaf_def),
+        other => LEAF_DEF_ALLOWED_KEYWORDS.contains(&other),
+    })
+}
+
+fn is_strict_leaf_def(def: &Map<String, Value>) -> bool {
     def.keys()
         .all(|k| LEAF_DEF_ALLOWED_KEYWORDS.contains(&k.as_str()))
 }
 
 fn ref_site_is_conflict_free(site: &Map<String, Value>, def_obj: &Map<String, Value>) -> bool {
+    if def_obj.contains_key("additionalProperties")
+        && (site.contains_key("properties")
+            || site.contains_key("patternProperties")
+            || site.contains_key("unevaluatedProperties"))
+    {
+        return false;
+    }
+    if def_obj.contains_key("items")
+        && (site.contains_key("prefixItems")
+            || site.contains_key("contains")
+            || site.contains_key("unevaluatedItems"))
+    {
+        return false;
+    }
     def_obj.keys().all(|k| k == "$ref" || !site.contains_key(k))
 }
 

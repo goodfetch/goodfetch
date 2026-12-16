@@ -12,7 +12,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind};
+use crate::catalog::{
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, ValueKind,
+};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -106,6 +108,51 @@ pub struct StoredNamedToken {
     /// When it was made, as RFC 3339.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub created: String,
+    /// Its authority scope (`"full"` or `"read_only"`).
+    #[serde(default = "default_token_scope")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub scope: String,
+    /// When it was revoked, as RFC 3339; none while active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub revoked: Option<String>,
+}
+
+fn default_token_scope() -> String {
+    "full".to_owned()
+}
+
+/// Refusal of an operation whose Connection's Named token lacks authority or has
+/// been revoked (ADR 0149).
+pub const TOKEN_NOT_AUTHORIZED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "token_not_authorized",
+    description: "The Connection's Named token is revoked or its scope does not allow this operation (for example, a read-only token cannot start or stop a Run). Reconnect with an authorized token.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Why a Named token was refused authority for an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TokenRefusalReason {
+    /// The token's scope is read-only and the operation mutates state.
+    ReadOnlyScope,
+    /// The token has been revoked.
+    Revoked,
+}
+
+/// What `token_not_authorized` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenNotAuthorizedDetails {
+    /// Why the token was refused.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: TokenRefusalReason,
+    /// The operation that was refused.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub operation: String,
 }
 
 /// Every entry this module defines.
@@ -114,7 +161,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[TOKEN_NOT_AUTHORIZED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[ACCOUNTS_ENABLED],

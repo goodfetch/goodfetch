@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 
 use crate::site::{HandlerContext, Site, call_handling, path_of};
 
+mod batch;
+mod direct_read;
+mod map;
+
 fn seeds(site: &Site) -> Value {
     json!([
         { "url": site.page("/a"), "label": "page" },

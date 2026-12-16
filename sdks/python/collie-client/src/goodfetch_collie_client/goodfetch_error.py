@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar
+from weakref import WeakSet
 
 from goodfetch_collie_client.point_in_time import point_in_time
 
@@ -147,6 +148,20 @@ class GoodfetchError(BaseGoodfetchError, Exception):
 
 
 _Error = TypeVar("_Error", bound=BaseGoodfetchError)
+
+
+_ENGINE_REPLY_ERRORS: WeakSet[BaseGoodfetchError] = WeakSet()
+
+
+def mark_engine_reply(error: _Error) -> _Error:
+    """Marks `error` as originating from an engine JSON-RPC error reply."""
+    _ENGINE_REPLY_ERRORS.add(error)
+    return error
+
+
+def is_engine_reply_error(error: BaseException) -> bool:
+    """Whether `error` originated from an engine JSON-RPC error reply."""
+    return isinstance(error, BaseGoodfetchError) and error in _ENGINE_REPLY_ERRORS
 
 
 def runtime_message(

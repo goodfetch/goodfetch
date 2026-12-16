@@ -44,6 +44,8 @@ use crate::metrics::{METER, Metrics};
 use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::tasks::BlockingPolicy;
 
+mod critical_destination;
+
 const MB: u64 = 1_000_000;
 
 /// Writes `settings` as the test home's user configuration, in the folder

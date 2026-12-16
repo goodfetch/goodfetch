@@ -970,6 +970,7 @@ impl Core {
             notified: Some(notified),
             on_sent: None,
             streams_itself: true,
+            resend: true,
         });
         let result = loop {
             tokio::select! {
@@ -1003,6 +1004,7 @@ impl Core {
                     notified: Some(notified),
                     on_sent: None,
                     streams_itself: true,
+                    resend: true,
                 });
                 let redir_result = loop {
                     tokio::select! {
@@ -1135,6 +1137,7 @@ impl Core {
             notified: None,
             on_sent: None,
             streams_itself: false,
+            resend: true,
         });
     }
 }
@@ -1297,7 +1300,9 @@ impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
                     "a save's params are an object",
                 )));
             };
-            fields.insert("path".to_owned(), to_value(&path)?);
+            if !core.is_daemon() {
+                fields.insert("path".to_owned(), to_value(&path)?);
+            }
             trace_context::carry(&mut params, trace_context);
             let saving = Saving {
                 given,

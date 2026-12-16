@@ -11,6 +11,8 @@ import { fromWire, pointInTime, type WirePath, type WireTypes } from "./wire.ts"
  * holds, since `instanceof` fails across two copies (ADR 0079).
  */
 const GOODFETCH_ERROR: unique symbol = Symbol.for("goodfetch.error");
+/** Marks a `GoodfetchError` decoded from an engine JSON-RPC error reply (versus a local/transport failure). */
+const ENGINE_REPLY_ERROR: unique symbol = Symbol.for("goodfetch.engineReply");
 
 /**
  * The setting that decided an error's outcome: its key, value, the layer
@@ -124,6 +126,17 @@ Object.defineProperty(GoodfetchError.prototype, GOODFETCH_ERROR, { value: true }
  */
 export function isGoodfetchError(value: unknown): value is GoodfetchError {
   return typeof value === "object" && value !== null && GOODFETCH_ERROR in value;
+}
+
+/** Marks `error` as originating from an engine JSON-RPC error reply. */
+export function markEngineReply<Failure extends GoodfetchError>(error: Failure): Failure {
+  Object.defineProperty(error, ENGINE_REPLY_ERROR, { value: true });
+  return error;
+}
+
+/** Whether `value` is a `GoodfetchError` returned by the engine rather than raised locally. */
+export function isEngineReplyError(value: unknown): boolean {
+  return isGoodfetchError(value) && ENGINE_REPLY_ERROR in value;
 }
 
 /**

@@ -76,6 +76,8 @@ async fn warn_version_unread((run, warnings): (&RunIdentity, &ReportWarnings), u
         message: unread.to_string(),
         sessions: Vec::new(),
         folder: None,
+        path: None,
+        details: None,
     };
     if let Err(error) = warnings.warn(warning).await {
         tracing::warn!(%error, run_id = %run.id(), "the warning that the installed browser's version was not read was not kept");

@@ -90,6 +90,7 @@ fn stopped() -> RunIndexRow {
             resets_at: Some(point_in_time::from_rfc3339("2026-10-25T00:00:00Z").unwrap()),
         }))),
         replayed: false,
+        run_instance: None,
     }
 }
 
@@ -210,4 +211,61 @@ fn a_run_a_limit_stopped_is_listed_while_that_limit_still_holds_it(
         .map(|(kind, run)| (kind.as_str(), run.as_deref()))
         .collect();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn runs_stopped_changes_wakes_immediately_on_limit_raise_without_storage_sample() {
+    use futures_util::StreamExt as _;
+
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("run-index.sqlite");
+    let version = ProductVersion::parse("1.0.0").unwrap();
+    let file = IndexFile::of(index.clone(), &version);
+    file.write(&file.open().unwrap(), &stopped()).unwrap();
+    let ledger = Ledger::at(folder.path().join("usage.sqlite"), None);
+    used_up(&ledger, &daily("install", 1, LimitSetter::Client));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let stopped_at: Timestamp = STOPPED_AT.parse().unwrap();
+        let (_storage_tx, storage_rx) = watch::channel(Arc::new(StorageSample::default()));
+        let context = SourceContext {
+            clock: Clock::paused(SystemTime::from(stopped_at) + Duration::from_mins(10)),
+            storage: storage_rx,
+            run_index: RunIndex::of(index, &version, None, Arc::new(owner.child())),
+            settings: Settings::new(
+                SettingsFiles::of(&Home::new(folder.path().to_owned()), &version),
+                Product::Collie,
+                owner.child(),
+            ),
+            ledger: ledger.clone(),
+            known_certificates: KnownCertificates::of(
+                &Home::new(folder.path().to_owned()),
+                None,
+                Arc::new(owner.child()),
+            ),
+            owner: Arc::new(owner.child()),
+        };
+
+        let source = runs_stopped();
+        assert_eq!(source.0.items(&context).await.unwrap().len(), 1);
+        let mut changes = source.0.changes(&context).0;
+
+        // Raising the Limit must wake `RunsStopped::changes` immediately without any storage tick.
+        ledger
+            .raise(
+                &daily("install", 5, LimitSetter::Person),
+                stopped_at + Duration::from_mins(10),
+            )
+            .unwrap();
+        let woke = tokio::time::timeout(Duration::from_secs(1), changes.next())
+            .await
+            .expect("RunsStopped::changes woke immediately on ledger.raise");
+        assert!(woke.is_some());
+        assert!(
+            source.0.items(&context).await.unwrap().is_empty(),
+            "obsolete run_stopped_by_limit item disappears immediately after Limit raise"
+        );
+        owner.stop().await;
+    });
 }

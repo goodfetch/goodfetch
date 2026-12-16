@@ -71,6 +71,15 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound._internal import FoxhoundInternals, register_foxhound
+from goodfetch_foxhound.batch import (
+    AsyncBatchRun,
+    AsyncBatchView,
+    BatchRun,
+    BatchView,
+)
+from goodfetch_foxhound.batch import (
+    async_start_batch as _async_start_batch,
+)
 from goodfetch_foxhound.crawl_run import CrawlRuns
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
@@ -92,6 +101,8 @@ from goodfetch_foxhound.generated.operations import (
 from goodfetch_foxhound.generated.settings import (
     DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
 )
+from goodfetch_foxhound.map import async_map as _async_map
+from goodfetch_foxhound.read import async_read as _async_read
 
 if TYPE_CHECKING:
     import os
@@ -103,6 +114,8 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
         Form,
+        FormatsRequest,
+        PageField,
         Recording,
         SettingsExplanation,
     )
@@ -120,6 +133,13 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
     from goodfetch_foxhound.generated.models import (
+        BatchInput,
+        CrawlExtraction,
+        CrawlMapResult,
+        CrawlReadResult,
+        MapLimits,
+        MapPriority,
+        MapSources,
         RequestSeed,
         SitemapSeed,
         SyndicationSeed,
@@ -289,6 +309,9 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -327,6 +350,9 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             accept_plugin_change=accept_plugin_change,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_recipe(
@@ -341,6 +367,9 @@ class AsyncFoxhound(AsyncConnection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe`.
 
@@ -363,6 +392,9 @@ class AsyncFoxhound(AsyncConnection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     async def start_catalog_run(
@@ -377,6 +409,9 @@ class AsyncFoxhound(AsyncConnection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run`.
 
@@ -402,6 +437,9 @@ class AsyncFoxhound(AsyncConnection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
 
     @overload
@@ -418,6 +456,9 @@ class AsyncFoxhound(AsyncConnection):
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun: ...
     @overload
     async def start_crawl(
@@ -433,6 +474,9 @@ class AsyncFoxhound(AsyncConnection):
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun: ...
     async def start_crawl(
         self,
@@ -448,6 +492,9 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> AsyncCrawlRun:
         """Starts `crawl` from `seeds`, at least one, and serves its handlers.
 
@@ -489,6 +536,11 @@ class AsyncFoxhound(AsyncConnection):
             recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
+            resend: When False, suppresses automatic transport resend on
+                reconnect (ADR 0081).
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                `crawl.start`.
+            on_dispatch: Invoked once `crawl.start` is written to the wire.
 
         Each work item goes to the handler of its Label, as a task beside
         this Connection's (ADR 0093). A seed is a `seed` request, or a
@@ -530,6 +582,79 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
+
+    async def read(
+        self,
+        url: str,
+        *,
+        formats: FormatsRequest | None = None,
+        fields: Mapping[str, PageField] | None = None,
+        run_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+    ) -> CrawlReadResult:
+        """Reads one URL directly (`crawl.read`, spec #4753, #4816).
+
+        Reads one URL directly as a single-seed code-free crawl without
+        following links, committing its Record to the Run's `pages` Dataset
+        and answering its metadata, requested formats, extracted fields and
+        outcome in one round trip. Refuses `dataset.records: false`, reserved
+        `#`-prefixed top-level fields and invalid XPath expressions before
+        visiting the URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_read(
+            self._connection,
+            url,
+            formats=formats,
+            fields=fields,
+            run_id=run_id,
+            tags=tags,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+        )
+
+    async def map(
+        self,
+        url: str,
+        *,
+        sources: MapSources | None = None,
+        map_limits: MapLimits | None = None,
+        priority: MapPriority | None = None,
+        after: str | None = None,
+        limit: int | None = None,
+        max_bytes: int | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+    ) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates.
+
+        Maps allowed sitemaps and seed HTML without visiting candidates,
+        returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_map(
+            self._connection,
+            url,
+            sources=sources,
+            map_limits=map_limits,
+            priority=priority,
+            after=after,
+            limit=limit,
+            max_bytes=max_bytes,
+            timeout=timeout,
+            settings=settings,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -548,6 +673,55 @@ class AsyncFoxhound(AsyncConnection):
         self._connection.ensure_owner("open_crawl_run")
         self._connection.ensure_open("open_crawl_run")
         return AsyncCrawlRunView(self._connection, run_id)
+
+    async def start_batch(
+        self,
+        inputs: Iterable[BatchInput | str],
+        *,
+        run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
+        tags: Iterable[str] | None = None,
+        extraction: CrawlExtraction | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+        detached: bool = False,
+    ) -> AsyncBatchRun:
+        """Starts an indexed batch Run (`batch.start`, spec #4753, #4819, #4820).
+
+        Starts an indexed batch Run with an immutable input position per input,
+        returning outcomes in delivery order or pinned position-ordered
+        snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_start_batch(
+            self._connection,
+            inputs,
+            run_id=run_id,
+            checkpoint=checkpoint,
+            tags=tags,
+            extraction=extraction,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+            detached=detached,
+        )
+
+    async def open_batch(self, run_id: str) -> AsyncBatchView:
+        """Opens a read-only view of an indexed batch Run by its ID.
+
+        Takes no round trip and no writer lock; reads committed deliveries and
+        pinned snapshots without starting or resuming execution (ADR 0103).
+
+        Raises:
+            ClosedError: The Connection is closed.
+        """
+        self._connection.ensure_owner("open_batch")
+        self._connection.ensure_open("open_batch")
+        return AsyncBatchView(self._connection, run_id)
 
     async def call(
         self,
@@ -746,6 +920,9 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -787,6 +964,9 @@ class Foxhound(Connection):
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)
@@ -806,6 +986,9 @@ class Foxhound(Connection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `Collie.start_recipe`.
 
@@ -829,6 +1012,9 @@ class Foxhound(Connection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)
@@ -848,6 +1034,9 @@ class Foxhound(Connection):
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
         group_member: str | None = None,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `Collie.start_catalog_run`.
 
@@ -874,6 +1063,9 @@ class Foxhound(Connection):
             timeout=timeout,
             detached=detached,
             group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             run = self._loop.call(starting)
@@ -895,6 +1087,9 @@ class Foxhound(Connection):
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CrawlRun: ...
     @overload
     def start_crawl(
@@ -910,6 +1105,9 @@ class Foxhound(Connection):
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CrawlRun: ...
     def start_crawl(
         self,
@@ -925,6 +1123,9 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
+        resend: bool = True,
+        dispatch_timeout: timedelta | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CrawlRun:
         """Starts `crawl` from `seeds`, at least one, and serves its handlers.
 
@@ -966,6 +1167,11 @@ class Foxhound(Connection):
             recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
+            resend: When False, suppresses automatic transport resend on
+                reconnect (ADR 0081).
+            dispatch_timeout: Optional client-side wait/dispatch timeout for
+                `crawl.start`.
+            on_dispatch: Invoked once `crawl.start` is written to the wire.
 
         As `AsyncFoxhound.start_crawl`, except that each work item's handler,
         a plain function, runs on the Connection's thread pool, so a handler
@@ -995,11 +1201,94 @@ class Foxhound(Connection):
             recording=recording,
             detached=detached,
             workers=workers,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
         )
         try:
             return self._loop.call(starting)
         except LoopStopped:
             raise closed_error("crawl.start") from None
+
+    def read(
+        self,
+        url: str,
+        *,
+        formats: FormatsRequest | None = None,
+        fields: Mapping[str, PageField] | None = None,
+        run_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+    ) -> CrawlReadResult:
+        """Reads one URL directly (`crawl.read`, spec #4753, #4816).
+
+        Reads one URL directly as a single-seed code-free crawl without
+        following links, committing its Record to the Run's `pages` Dataset
+        and answering its metadata, requested formats, extracted fields and
+        outcome in one round trip. Refuses `dataset.records: false`, reserved
+        `#`-prefixed top-level fields and invalid XPath expressions before
+        visiting the URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        reading = functools.partial(
+            _async_read,
+            self._connection,
+            url,
+            formats=formats,
+            fields=None if fields is None else dict(fields),
+            run_id=run_id,
+            tags=None if tags is None else list(tags),
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+        )
+        try:
+            return self._loop.call(reading)
+        except LoopStopped:
+            raise closed_error("crawl.read") from None
+
+    def map(
+        self,
+        url: str,
+        *,
+        sources: MapSources | None = None,
+        map_limits: MapLimits | None = None,
+        priority: MapPriority | None = None,
+        after: str | None = None,
+        limit: int | None = None,
+        max_bytes: int | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+    ) -> CrawlMapResult:
+        """Maps allowed sitemaps and seed HTML without visiting candidates.
+
+        Maps allowed sitemaps and seed HTML without visiting candidates,
+        returning classified candidates, source statuses, and bounded omissions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        mapping = functools.partial(
+            _async_map,
+            self._connection,
+            url,
+            sources=sources,
+            map_limits=map_limits,
+            priority=priority,
+            after=after,
+            limit=limit,
+            max_bytes=max_bytes,
+            timeout=timeout,
+            settings=settings,
+        )
+        try:
+            return self._loop.call(mapping)
+        except LoopStopped:
+            raise closed_error("crawl.map") from None
 
     def open_run(self, run_id: str) -> RunView:
         """Opens a view of a Run by its ID, as `Collie.open_run`."""
@@ -1026,6 +1315,65 @@ class Foxhound(Connection):
         except LoopStopped:
             raise closed_error("open_crawl_run") from None
         return CrawlRunView(self._loop, view)
+
+    def start_batch(
+        self,
+        inputs: Iterable[BatchInput | str],
+        *,
+        run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
+        tags: Iterable[str] | None = None,
+        extraction: CrawlExtraction | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+        detached: bool = False,
+    ) -> BatchRun:
+        """Starts an indexed batch Run (`batch.start`, spec #4753, #4819, #4820).
+
+        Starts an indexed batch Run with an immutable input position per input,
+        returning outcomes in delivery order or pinned position-ordered
+        snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        starting = functools.partial(
+            _async_start_batch,
+            self._connection,
+            list(inputs),
+            run_id=run_id,
+            checkpoint=checkpoint,
+            tags=None if tags is None else list(tags),
+            extraction=extraction,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+            detached=detached,
+        )
+        try:
+            run = self._loop.call(starting)
+        except LoopStopped:
+            raise closed_error("batch.start") from None
+        return BatchRun(self._loop, run)
+
+    def open_batch(self, run_id: str) -> BatchView:
+        """Opens a read-only view of an indexed batch Run by its ID.
+
+        Takes no round trip and no writer lock; reads committed deliveries and
+        pinned snapshots without starting or resuming execution (ADR 0103).
+        """
+
+        async def opening() -> AsyncBatchView:
+            self._connection.ensure_open("open_batch")
+            return AsyncBatchView(self._connection, run_id)
+
+        try:
+            view = self._loop.call(opening)
+        except LoopStopped:
+            raise closed_error("open_batch") from None
+        return BatchView(self._loop, view)
 
     def call(
         self,

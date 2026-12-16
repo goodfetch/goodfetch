@@ -800,3 +800,404 @@ fn a_stop_and_pause_of_a_locked_run_whose_owner_is_unreachable_answer_run_busy()
         "stop={stopped}, pause={paused}"
     );
 }
+
+/// Local `run.stop` with `expected_instance` rejects discard-and-reuse with
+/// non-retryable `run_conflict` (`reason: "run_replaced"`) without touching
+/// the replacement Run, while accepting the replacement's own instance (#4833 AC3).
+#[test]
+fn local_stop_with_expected_instance_rejects_discard_and_reuse_leaving_replacement_untouched() {
+    let env = TestEnv::new();
+    let run_id = "reuse-local";
+    let (mismatch, still_running, matched) =
+        attached_on(&engine(Product::Collie), &env, |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            let started1 = call(&mut client, 1, "run.start", json!({ "run_id": run_id })).await;
+            assert!(started1.get("result").is_some(), "{started1}");
+            let list1 = call(&mut client, 2, "run.list", json!({ "run_ids": [run_id] })).await;
+            let instance1 = list1["result"]["runs"][0]["run_instance"]
+                .as_str()
+                .expect("run.list returns run_instance")
+                .to_owned();
+
+            let stopped1 = call(
+                &mut client,
+                3,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance1 }),
+            )
+            .await;
+            assert!(stopped1.get("result").is_some(), "{stopped1}");
+            let discarded = call(&mut client, 4, "run.discard", json!({ "run_id": run_id })).await;
+            assert!(discarded.get("result").is_some(), "{discarded}");
+
+            // Start a brand-new replacement Run reusing the exact same Run ID.
+            let started2 = call(&mut client, 5, "run.start", json!({ "run_id": run_id })).await;
+            assert!(started2.get("result").is_some(), "{started2}");
+            let list2 = call(&mut client, 6, "run.list", json!({ "run_ids": [run_id] })).await;
+            let instance2 = list2["result"]["runs"][0]["run_instance"]
+                .as_str()
+                .expect("replacement Run carries new run_instance")
+                .to_owned();
+            assert_ne!(
+                instance1, instance2,
+                "discard+reuse must mint a new RunInstance"
+            );
+
+            // Stale selection stop against instance1 must fail without stopping instance2.
+            let mismatch = call(
+                &mut client,
+                7,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance1 }),
+            )
+            .await;
+            let still_running =
+                call(&mut client, 8, "run.progress", json!({ "run_id": run_id })).await;
+            let matched = call(
+                &mut client,
+                9,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance2 }),
+            )
+            .await;
+            (mismatch, still_running, matched)
+        });
+
+    assert_eq!(
+        (
+            mismatch["error"]["data"]["code"].clone(),
+            mismatch["error"]["data"]["retryable"].clone(),
+            mismatch["error"]["data"]["reason"].clone(),
+            still_running["result"]["lifecycle"].clone(),
+            matched["result"]["lifecycle"].clone(),
+        ),
+        (
+            json!("run_conflict"),
+            json!(false),
+            json!("run_replaced"),
+            json!("running"),
+            json!("stopped"),
+        ),
+        "mismatch={mismatch}, progress={still_running}, matched={matched}"
+    );
+}
+
+/// Forwarded `run.stop` forwards `expected_instance` verbatim to the owning
+/// Daemon, which verifies continuity atomically and rejects a stale instance
+/// after discard-and-reuse without touching the replacement Run (#4833 AC3).
+#[test]
+fn forwarded_stop_with_expected_instance_rejects_discard_and_reuse_at_owner() {
+    let env = TestEnv::new();
+    let run_id = "reuse-forwarded";
+    let sock_path = env.folder().join("owner-reuse.sock");
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mismatch, still_running, matched) = runtime.block_on(async {
+        let (owner_listener, owner_endpoint) = Network::Os.listen(&sock_path).unwrap();
+        let _serving_lock = publish_daemon(&env, &owner_endpoint);
+        let mut daemon_options: DaemonOptions = options(true, &no_handover());
+        daemon_options.endpoint = owner_endpoint.clone();
+        daemon_options.pid = std::process::id();
+
+        let owner_engine = engine(Product::Collie);
+        let owner_deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&env)
+        };
+        let owner_serving = owner_engine.run_daemon(owner_listener, owner_deps, daemon_options);
+
+        let forwarder_engine = engine(Product::Collie);
+        let forwarder_deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&env)
+        };
+        let (forwarder_network, forwarder_dialer) = transport::in_memory();
+        let forwarder_serving =
+            forwarder_engine.run_attached(Network::InMemory(forwarder_network), forwarder_deps);
+
+        let scenario = async {
+            let (reader, writer) = transport::connect_daemon(&owner_endpoint)
+                .await
+                .unwrap()
+                .split();
+            let mut owner_client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            owner_client.send(&[daemon_hello()]).await;
+            let hello_reply = owner_client.next().await.unwrap();
+            assert!(hello_reply.get("result").is_some(), "{hello_reply}");
+
+            // Start instance 1 on owner, record run_instance, stop + discard, start instance 2.
+            let s1 = call(
+                &mut owner_client,
+                1,
+                "run.start",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            assert!(s1.get("result").is_some(), "{s1}");
+            let p1 = call(
+                &mut owner_client,
+                2,
+                "run.progress",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            let instance1 = p1["result"]["run_instance"].as_str().unwrap().to_owned();
+            let st1 = call(
+                &mut owner_client,
+                3,
+                "run.stop",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            assert!(st1.get("result").is_some(), "{st1}");
+            let d1 = call(
+                &mut owner_client,
+                4,
+                "run.discard",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            assert!(d1.get("result").is_some(), "{d1}");
+            let s2 = call(
+                &mut owner_client,
+                5,
+                "run.start",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            assert!(s2.get("result").is_some(), "{s2}");
+            let p2 = call(
+                &mut owner_client,
+                6,
+                "run.progress",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            let instance2 = p2["result"]["run_instance"].as_str().unwrap().to_owned();
+            assert_ne!(instance1, instance2);
+
+            // Connect to the forwarding engine and send a stale forwarded stop for instance1.
+            let (fwd_reader, fwd_writer) = forwarder_dialer.connect().await.unwrap().split();
+            let mut forwarder = Client {
+                lines: BufReader::new(fwd_reader).lines(),
+                writer: fwd_writer,
+            };
+            forwarder.send(&[hello("collie", "0.1")]).await;
+            assert!(forwarder.next().await.unwrap().get("result").is_some());
+
+            let mismatch = call(
+                &mut forwarder,
+                10,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance1 }),
+            )
+            .await;
+            let still_running = call(
+                &mut owner_client,
+                7,
+                "run.progress",
+                json!({ "run_id": run_id }),
+            )
+            .await;
+            let matched = call(
+                &mut forwarder,
+                11,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance2 }),
+            )
+            .await;
+            (mismatch, still_running, matched)
+        };
+
+        tokio::select! {
+            served = owner_serving => panic!("owner ended early: {served:?}"),
+            served = forwarder_serving => panic!("forwarder ended early: {served:?}"),
+            outcome = scenario => outcome,
+        }
+    });
+
+    assert_eq!(
+        (
+            mismatch["error"]["data"]["code"].clone(),
+            mismatch["error"]["data"]["reason"].clone(),
+            still_running["result"]["lifecycle"].clone(),
+            matched["result"]["lifecycle"].clone(),
+        ),
+        (
+            json!("run_conflict"),
+            json!("run_replaced"),
+            json!("running"),
+            json!("stopped"),
+        ),
+        "mismatch={mismatch}, progress={still_running}, matched={matched}"
+    );
+}
+
+/// Valid resume increments `epoch` while keeping `run_instance` unchanged, so
+/// stopping with the original `expected_instance` succeeds (#4833 AC3).
+#[test]
+fn stop_with_expected_instance_survives_valid_resume_across_epoch_change() {
+    let env = TestEnv::new();
+    let run_id = "resume-continuity";
+    let (epoch1, epoch2, instance1, instance2, stopped) =
+        attached_on(&engine(Product::Collie), &env, |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            assert!(
+                call(&mut client, 1, "run.start", json!({ "run_id": run_id }))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            let p1 = call(&mut client, 2, "run.progress", json!({ "run_id": run_id })).await;
+            let epoch1 = p1["result"]["epoch"].as_u64().unwrap();
+            let instance1 = p1["result"]["run_instance"].as_str().unwrap().to_owned();
+
+            // Pause then resume the Run (epoch advances 1 -> 2, run_instance unchanged).
+            assert!(
+                call(&mut client, 3, "run.pause", json!({ "run_id": run_id }))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            assert!(
+                call(&mut client, 4, "run.start", json!({ "run_id": run_id }))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            let p2 = call(&mut client, 5, "run.progress", json!({ "run_id": run_id })).await;
+            let epoch2 = p2["result"]["epoch"].as_u64().unwrap();
+            let instance2 = p2["result"]["run_instance"].as_str().unwrap().to_owned();
+
+            let stopped = call(
+                &mut client,
+                6,
+                "run.stop",
+                json!({ "run_id": run_id, "expected_instance": instance1 }),
+            )
+            .await;
+            (epoch1, epoch2, instance1, instance2, stopped)
+        });
+
+    assert_eq!(epoch1, 1);
+    assert_eq!(epoch2, 2);
+    assert_eq!(instance1, instance2);
+    assert_eq!(
+        stopped["result"]["lifecycle"],
+        json!("stopped"),
+        "{stopped}"
+    );
+}
+
+/// A `run.stop` whose timeout expires after the owner accepted the stop still
+/// finishes stopping the Run, which a subsequent `run.report` observes (#4833 AC3).
+#[test]
+fn stop_timeout_after_receipt_still_completes_stop_at_owner() {
+    let env = TestEnv::new();
+    let run_id = "timeout-after-receipt";
+    let release = Arc::new(tokio::sync::Notify::new());
+    let received_stop = Arc::new(tokio::sync::Notify::new());
+    let release_driver = Arc::clone(&release);
+    let notify_stop = Arc::clone(&received_stop);
+
+    let contribution = Contribution::new("test-delayed-stop").with_handler(Handler::new(
+        &DRIVE,
+        move |params: Value, context: CallContext| {
+            let release_driver = Arc::clone(&release_driver);
+            let notify_stop = Arc::clone(&notify_stop);
+            async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let started = context
+                    .runs()
+                    .start(Start {
+                        run_id: Some(run_id),
+                        tags: Tags::default(),
+                        kind: RunKind::Collie,
+                        needs: Product::Collie,
+                        inputs: BTreeMap::new(),
+                        ended_by: EndedBy::Driver,
+                        initialize: None,
+                        policy_version: None,
+                        weakened: Vec::new(),
+                        binding: None,
+                        clean_up_digest: None,
+                        checkpoint_interval: None,
+                        timeout: None,
+                        settings: None,
+                        detached: false,
+                    })
+                    .await
+                    .map_err(crate::run::start_error)?;
+                let Started::New(run) = started else {
+                    panic!("the Run began before");
+                };
+                let driver = run.clone();
+                let identity = run.identity.clone();
+                run.identity.spawn(async move {
+                    let stopping = async {
+                        let reason = identity.stopping().await;
+                        notify_stop.notify_one();
+                        release_driver.notified().await;
+                        driver.end.end(Ending::Stopped(reason)).await;
+                    };
+                    tokio::select! {
+                        () = identity.owner().cancelled() => {}
+                        () = stopping => {}
+                    }
+                });
+                Ok::<Value, CallError>(json!({ "run_id": run.identity.id() }))
+            }
+        },
+    ));
+
+    let (timed_out, report) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            assert!(
+                call(
+                    &mut client,
+                    1,
+                    "test.drive_forwarded",
+                    json!({ "run_id": run_id })
+                )
+                .await
+                .get("result")
+                .is_some()
+            );
+            let timed_out = call(
+                &mut client,
+                2,
+                "run.stop",
+                json!({ "run_id": run_id, "timeout": 1 }),
+            )
+            .await;
+            // Owner already received the stop; once its safe point completes, report shows Stopped.
+            received_stop.notified().await;
+            release.notify_one();
+            let report = call(&mut client, 3, "run.report", json!({ "run_id": run_id })).await;
+            (timed_out, report)
+        },
+    );
+
+    assert_eq!(
+        (
+            timed_out["error"]["data"]["code"].clone(),
+            report["result"]["lifecycle"].clone(),
+        ),
+        (json!(DEADLINE_EXCEEDED.name), json!("stopped")),
+        "timed_out={timed_out}, report={report}"
+    );
+}

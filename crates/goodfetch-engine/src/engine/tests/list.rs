@@ -47,6 +47,7 @@ fn running(run_id: &str, started: &str) -> RunIndexRow {
         progress_message: None,
         stop_reason: None,
         replayed: false,
+        run_instance: None,
     }
 }
 
@@ -190,6 +191,8 @@ fn listed(params: Value) -> Vec<String> {
 #[case::ended_from(json!({ "ended": { "from": "2026-10-03T10:00:00Z" } }), &["f-erased", "e-missing", "d-crawl"])]
 #[case::text_in_a_tag_or_recipe_ignoring_case(json!({ "text": "SHOP" }), &["b-target", "a-live"])]
 #[case::text_in_a_run_id(json!({ "text": "crawl" }), &["d-crawl"])]
+#[case::run_ids_preserves_missing_erased_and_watch_rows(json!({ "run_ids": ["e-missing", "f-erased", "c-watch"] }), &["f-erased", "e-missing", "c-watch"])]
+#[case::run_ids_ignores_absent_ids(json!({ "run_ids": ["a-live", "unknown-id"] }), &["a-live"])]
 fn run_list_filters_the_run_index_in_the_engine(#[case] params: Value, #[case] expected: &[&str]) {
     assert_eq!(listed(params), expected);
 }

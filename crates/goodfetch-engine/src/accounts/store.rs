@@ -14,8 +14,10 @@
 //! callers run them under their owner's blocking policy.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::{RevocationSet, TokenScope};
 use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -52,7 +54,9 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS named_tokens (
         name TEXT NOT NULL PRIMARY KEY,
         sha256 TEXT NOT NULL UNIQUE,
-        created TEXT NOT NULL
+        created TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'full',
+        revoked TEXT
     ) STRICT",
 ];
 
@@ -68,8 +72,11 @@ const ADD_RECOVERY_CODE: &str =
 const USE_RECOVERY_CODE: &str =
     "UPDATE recovery_codes SET used = ?2 WHERE sha256 = ?1 AND used IS NULL";
 const ADD_NAMED_TOKEN: &str =
-    "INSERT INTO named_tokens (name, sha256, created) VALUES (?1, ?2, ?3)";
-const NAMED_TOKEN: &str = "SELECT name FROM named_tokens WHERE sha256 = ?1";
+    "INSERT INTO named_tokens (name, sha256, created, scope) VALUES (?1, ?2, ?3, ?4)";
+const NAMED_TOKEN: &str = "SELECT name, scope, revoked FROM named_tokens WHERE sha256 = ?1";
+const REVOKE_NAMED_TOKEN: &str =
+    "UPDATE named_tokens SET revoked = ?2 WHERE name = ?1 AND revoked IS NULL";
+const REVOKED_NAMED_TOKENS: &str = "SELECT name FROM named_tokens WHERE revoked IS NOT NULL";
 const ROLLBACK: &str = "ROLLBACK";
 
 /// Every statement the store runs but the `BEGIN` and `COMMIT` of its
@@ -84,6 +91,8 @@ const STATEMENTS: &[&str] = &[
     USE_RECOVERY_CODE,
     ADD_NAMED_TOKEN,
     NAMED_TOKEN,
+    REVOKE_NAMED_TOKEN,
+    REVOKED_NAMED_TOKENS,
     ROLLBACK,
 ];
 
@@ -123,11 +132,23 @@ impl<'a> From<&'a SecretString> for NamedTokenLookup<'a> {
     }
 }
 
+/// Metadata of a Named token returned by [`AccountsStore::named_token_record`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedTokenRecord {
+    /// Its unique name.
+    pub name: String,
+    /// Its authority scope.
+    pub scope: TokenScope,
+    /// Whether it has been revoked.
+    pub revoked: bool,
+}
+
 /// The Accounts store, open.
 #[derive(Debug)]
 pub struct AccountsStore {
     path: PathBuf,
     connection: Mutex<Connection>,
+    revocations: Arc<RevocationSet>,
 }
 
 impl AccountsStore {
@@ -206,6 +227,9 @@ impl AccountsStore {
                 },
                 other => failed(&other),
             })?;
+        // Ensure older pre-release Accounts store files gain `scope` and
+        // `revoked` columns before preparing statements.
+        ensure_named_token_columns(&connection).map_err(|error| failed(&error))?;
         // A forgotten recovery code's or Named token's page is zeroed, so
         // the file keeps no hash its Account no longer holds.
         connection
@@ -214,9 +238,20 @@ impl AccountsStore {
         // `BEGIN` and `COMMIT` are the two beside `STATEMENTS`.
         connection.set_prepared_statement_cache_capacity(STATEMENTS.len() + 2);
         sqlite_store::prepare_immediate(&connection, STATEMENTS).map_err(|error| failed(&error))?;
+        let revoked_names: Vec<String> = {
+            let mut stmt = connection
+                .prepare_cached(REVOKED_NAMED_TOKENS)
+                .map_err(|error| failed(&error))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| failed(&error))?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|error| failed(&error))?
+        };
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
+            revocations: Arc::new(RevocationSet::from_revoked(revoked_names)),
         })
     }
 
@@ -340,7 +375,7 @@ impl AccountsStore {
     }
 
     /// Adds the Named token `name`, whose value is `value`, kept as its
-    /// hash, at `now`.
+    /// hash, at `now` with [`TokenScope::Full`].
     ///
     /// # Errors
     ///
@@ -352,17 +387,68 @@ impl AccountsStore {
         value: &SecretString,
         now: Timestamp,
     ) -> Result<(), AccountsStoreError> {
+        self.add_scoped_named_token(name, value, TokenScope::Full, now)
+    }
+
+    /// Adds the Named token `name`, whose value is `value`, kept as its hash,
+    /// with `scope`, at `now`.
+    ///
+    /// # Errors
+    ///
+    /// `Sqlite` when it cannot be written, as when it holds a token of that
+    /// name already.
+    pub fn add_scoped_named_token(
+        &self,
+        name: &str,
+        value: &SecretString,
+        scope: TokenScope,
+        now: Timestamp,
+    ) -> Result<(), AccountsStoreError> {
         self.on(|connection| {
             connection.prepare_cached(ADD_NAMED_TOKEN)?.execute((
                 name,
                 hash(value),
                 now.to_string(),
+                scope.as_str(),
             ))?;
             Ok(())
         })
     }
 
-    /// The name of its Named token matching `key`, if it holds one.
+    /// Revokes the Named token `name` at `now` and marks it revoked in memory
+    /// so already-open Connections fail subsequent calls immediately without
+    /// querying SQLite (`E1.store_reads = 0`). Returns whether an active token
+    /// was revoked.
+    ///
+    /// # Errors
+    ///
+    /// `Sqlite` when it cannot be written.
+    pub fn revoke_named_token(
+        &self,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<bool, AccountsStoreError> {
+        let updated = self.on(|connection| {
+            connection
+                .prepare_cached(REVOKE_NAMED_TOKEN)?
+                .execute((name, now.to_string()))
+        })?;
+        if updated == 1 {
+            self.revocations.mark_revoked(name);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// The shared in-memory revocation registry for Connections authenticated
+    /// against this store.
+    pub fn revocations(&self) -> Arc<RevocationSet> {
+        Arc::clone(&self.revocations)
+    }
+
+    /// The name of its active (non-revoked) Named token matching `key`, if it
+    /// holds one.
     ///
     /// # Errors
     ///
@@ -371,6 +457,22 @@ impl AccountsStore {
         &self,
         key: impl Into<NamedTokenLookup<'a>>,
     ) -> Result<Option<String>, AccountsStoreError> {
+        Ok(self
+            .named_token_record(key)?
+            .filter(|record| !record.revoked)
+            .map(|record| record.name))
+    }
+
+    /// The Named token record (name, scope, and revocation state) matching
+    /// `key`, if the store holds one.
+    ///
+    /// # Errors
+    ///
+    /// `Sqlite` when it cannot be read or holds an unrecognized scope.
+    pub fn named_token_record<'a>(
+        &self,
+        key: impl Into<NamedTokenLookup<'a>>,
+    ) -> Result<Option<NamedTokenRecord>, AccountsStoreError> {
         let hashed;
         let sha256 = match key.into() {
             NamedTokenLookup::Secret(value) => {
@@ -379,12 +481,26 @@ impl AccountsStore {
             }
             NamedTokenLookup::Sha256(sha256) => sha256,
         };
-        self.on(|connection| {
+        let found: Option<(String, String, Option<String>)> = self.on(|connection| {
             connection
                 .prepare_cached(NAMED_TOKEN)?
-                .query_row([sha256], |row| row.get(0))
+                .query_row([sha256], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .optional()
-        })
+        })?;
+        let Some((name, scope_text, revoked)) = found else {
+            return Ok(None);
+        };
+        let scope = TokenScope::parse(&scope_text).ok_or_else(|| {
+            sqlite_error(
+                &self.path,
+                &format!("unknown Named token scope `{scope_text}`"),
+            )
+        })?;
+        Ok(Some(NamedTokenRecord {
+            name,
+            scope,
+            revoked: revoked.is_some(),
+        }))
     }
 
     /// Runs `work` on its connection, held for the length of the call.
@@ -400,6 +516,29 @@ impl AccountsStore {
     fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()
     }
+}
+
+/// Ensures older pre-release `accounts-store.sqlite` files carry the `scope`
+/// and `revoked` columns on `named_tokens`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-time DDL schema migration runs once when opening the accounts store"
+)]
+fn ensure_named_token_columns(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(named_tokens)")?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|name| name == "scope") {
+        connection.execute(
+            "ALTER TABLE named_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|name| name == "revoked") {
+        connection.execute("ALTER TABLE named_tokens ADD COLUMN revoked TEXT", [])?;
+    }
+    Ok(())
 }
 
 /// What the store keeps of a recovery code or a Named token: its SHA-256,

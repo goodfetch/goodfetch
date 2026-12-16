@@ -61,7 +61,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounts::AccountsStore;
+use crate::accounts::{AccountsStore, NamedTokenGrant, NamedTokenLookup};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::composition::{
@@ -469,6 +469,27 @@ impl Shared {
                 && setup.accepts_setup_code_at_hello(token)
             {
                 return TokenAcceptance::SetupOnly;
+            }
+        }
+        if let Some(accounts) = &self.accounts {
+            let accounts = Arc::clone(accounts);
+            let candidate = secrecy::SecretString::from(token.to_owned());
+            let found = self
+                .blocking
+                .blocking(move || accounts.named_token_record(NamedTokenLookup::Secret(&candidate)))
+                .await;
+            if let Ok(Some(record)) = found
+                && !record.revoked
+            {
+                return TokenAcceptance::NamedToken(NamedTokenGrant {
+                    name: Arc::from(record.name),
+                    scope: record.scope,
+                    revocations: self
+                        .accounts
+                        .as_ref()
+                        .expect("invariant: checked Some above")
+                        .revocations(),
+                });
             }
         }
         TokenAcceptance::Rejected

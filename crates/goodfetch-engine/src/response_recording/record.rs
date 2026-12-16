@@ -681,15 +681,36 @@ fn save_error_to_ending(path: &str, error: SaveError) -> EndingError {
             os_code,
             message,
         } => {
-            let details = to_map(&FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(path.to_owned()),
-                side: WriteSide::Program,
-            });
+            let details = to_map(&FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(path.to_owned()),
+                WriteSide::Program,
+            ));
             EndingError {
                 code: FILE_WRITE_FAILED.name.to_owned(),
-                message: format!("Could not write the Response recording `{path}`: {message}"),
+                message: format!(
+                    "Could not write the Response recording `{path}` ({message}); the path holds what it held before."
+                ),
+                details,
+            }
+        }
+        SaveError::ReplacedDurabilityUncertain {
+            reason,
+            os_code,
+            message,
+        } => {
+            let details = to_map(&FileWriteFailedDetails::after_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(path.to_owned()),
+                WriteSide::Program,
+            ));
+            EndingError {
+                code: FILE_WRITE_FAILED.name.to_owned(),
+                message: format!(
+                    "The Response recording replaced `{path}`, but synchronizing its folder failed ({message}); survival of a power cut is not confirmed, and a later writer may have changed that path since."
+                ),
                 details,
             }
         }

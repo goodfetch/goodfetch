@@ -110,6 +110,26 @@ kind = "operation"
 prefix = "run.retry_failed"
 
 [[area]]
+number = 6
+kind = "command"
+prefix = "read"
+
+[[area]]
+number = 6
+kind = "command"
+prefix = "map"
+
+[[area]]
+number = 6
+kind = "command"
+prefix = "batch."
+
+[[area]]
+number = 6
+kind = "operation"
+prefix = "batch."
+
+[[area]]
 number = 9
 kind = "operation"
 prefix = "page.aria_snapshot"
@@ -255,6 +275,11 @@ prefix = "browser_required"
 [[area]]
 number = 6
 kind = "error"
+prefix = "cursor_invalid"
+
+[[area]]
+number = 6
+kind = "error"
 prefix = "effect_staging_refused"
 
 [[area]]
@@ -320,6 +345,11 @@ prefix = "connection_overloaded"
 [[area]]
 number = 11
 kind = "error"
+prefix = "continuation_"
+
+[[area]]
+number = 11
+kind = "error"
 prefix = "crawl_not_importable"
 
 [[area]]
@@ -371,3 +401,8 @@ prefix = "connection_lost"
 number = 12
 kind = "error"
 prefix = "policy_conflict"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "token_not_authorized"

@@ -26,6 +26,7 @@ use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::tls::ServingCertificate;
 use goodfetch_engine::transport::{self, InMemoryDialer, Network};
 use goodfetch_engine::{Dependencies, Engine};
+use goodfetch_mcp::continuation::{ContinuationClock, ContinuationConfig, ContinuationLimits};
 use goodfetch_mcp::engine::{
     EngineConnector, EngineLink, EngineLinkConfig, EngineLinkError, SharedEngineConnector,
 };
@@ -43,7 +44,11 @@ use goodfetch_protocol::audit::{Actor, Listener, RefusalReason, TLS_TERMINATED_U
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{DaemonToken, TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
-use goodfetch_protocol::mcp::{OAUTH_AUDIENCE, OAUTH_ISSUER, PROFILE};
+use goodfetch_protocol::mcp::{
+    CONTINUATION_ENABLED, CONTINUATION_MAX_CONCURRENT_CALLS, CONTINUATION_MAX_READ_BYTES,
+    CONTINUATION_MAX_RETAINED_BYTES, CONTINUATION_MAX_WAIT_MS, CONTINUATION_RETENTION_MS,
+    OAUTH_AUDIENCE, OAUTH_ISSUER, PROFILE,
+};
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
 use serde::Serialize;
@@ -287,10 +292,49 @@ fn build_resources(product: Product, version: &str, skills: Skills) -> ResourceS
     ResourceStore::from_embedded(product, version, embedded_docs(product), skill_files)
 }
 
+fn build_continuation_config(
+    settings: Option<&goodfetch_engine::settings::Resolved>,
+    clock: goodfetch_engine::clock::Clock,
+) -> Option<ContinuationConfig> {
+    let enabled: bool = get_or_default(settings, &CONTINUATION_ENABLED);
+    if !enabled {
+        return None;
+    }
+    let duration_ms = |setting| {
+        settings
+            .and_then(|s| s.get::<Option<Duration>>(setting))
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    };
+    let limits = ContinuationLimits {
+        retention_ms: duration_ms(&CONTINUATION_RETENTION_MS),
+        max_concurrent_calls: settings
+            .and_then(|s| s.get::<Option<u64>>(&CONTINUATION_MAX_CONCURRENT_CALLS)),
+        max_retained_bytes: settings
+            .and_then(|s| s.get::<Option<u64>>(&CONTINUATION_MAX_RETAINED_BYTES)),
+        max_read_bytes: settings.and_then(|s| s.get::<Option<u64>>(&CONTINUATION_MAX_READ_BYTES)),
+        max_wait_ms: duration_ms(&CONTINUATION_MAX_WAIT_MS),
+    };
+    let cont_clock = ContinuationClock::new(move || {
+        u64::try_from(
+            clock
+                .wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+    });
+    Some(ContinuationConfig {
+        limits,
+        clock: cont_clock,
+    })
+}
+
 fn build_server_options(
     arguments: &Arguments,
     engine: &Engine,
     settings: Option<&goodfetch_engine::settings::Resolved>,
+    clock: goodfetch_engine::clock::Clock,
     skills: Skills,
 ) -> Result<ServerOptions, (&'static str, String, u8)> {
     let product = engine.identity().product;
@@ -302,11 +346,19 @@ fn build_server_options(
         profile = profile.with_code_mode(product, profile_name);
         resources.insert_code_mode_declarations(code_mode_declarations(product, profile_name));
     }
+    let continuation = build_continuation_config(settings, clock);
+    if continuation
+        .as_ref()
+        .is_some_and(|cfg| cfg.limits.is_configured())
+    {
+        profile = profile.with_continuation();
+    }
     Ok(ServerOptions {
         product,
         version,
         profile,
         resources,
+        continuation,
     })
 }
 
@@ -520,13 +572,14 @@ pub(super) fn run(
     let choice = arguments.engine.choice();
     let product = engine.identity().product;
     let product_version = engine.identity().product_version.clone();
-    let server_options = match build_server_options(arguments, engine, settings, skills) {
-        Ok(options) => options,
-        Err((code, message, exit)) => {
-            tracing::error!(code, "{message}");
-            return ExitCode::from(exit);
-        }
-    };
+    let server_options =
+        match build_server_options(arguments, engine, settings, dependencies.clock, skills) {
+            Ok(options) => options,
+            Err((code, message, exit)) => {
+                tracing::error!(code, "{message}");
+                return ExitCode::from(exit);
+            }
+        };
 
     let daemon = match choice {
         Choice::Attached => None,

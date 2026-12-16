@@ -55,14 +55,17 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_fetch_tier::{ChainHop, Gating, HopAnswer, HopChecks};
 use goodfetch_frontier::Hop;
+use goodfetch_protocol::foxhound::batch::{BatchInput, InputPosition};
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, SeedAttempt};
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::run::RunId;
 use goodfetch_session_pool::{PoolKey, PoolSettings};
 use tokio::sync::{mpsc, oneshot};
 
 use super::admission::{Enqueue, LinksBatch};
 use super::{DrawnSession, StateError};
+use crate::batch_ledger::{BatchAdmitResult, CallerAuthority};
 use crate::labels;
 use crate::partition::DomainHandoffSnapshot;
 use crate::work_items::AttemptKey;
@@ -269,6 +272,23 @@ pub(crate) enum Ask {
         blocked: bool,
         answer: Written<Option<Result<u64, CallError>>>,
     },
+    /// Appends inputs to an open live batch Run, linearized through
+    /// `Intake::admitting`. `None` once intake closed.
+    BatchAppend {
+        run_id: RunId,
+        inputs: Vec<BatchInput>,
+        caller: CallerAuthority,
+        answer: Written<Option<Result<BatchAdmitResult, CallError>>>,
+    },
+    /// Re-admits failed (and optionally blocked) work items for specific batch
+    /// positions while live, linearized through `Intake::admitting`.
+    BatchRetry {
+        run_id: RunId,
+        positions: Vec<InputPosition>,
+        blocked: bool,
+        caller: CallerAuthority,
+        answer: Written<Option<BatchRetryOutcome>>,
+    },
     /// A redirect hop's question.
     Hop {
         hop: ChainHop,
@@ -276,6 +296,9 @@ pub(crate) enum Ask {
         answer: Answering<Hop>,
     },
 }
+
+/// Outcome of a live `batch.retry` job: `(retried_requests, retried_positions)`.
+pub(crate) type BatchRetryOutcome = Result<(u64, Vec<InputPosition>), CallError>;
 
 /// The other tasks' side of the mailbox: what a live crawl's calls, and
 /// its pages' redirect chains, ask its Run state through.
@@ -457,6 +480,50 @@ impl Asking {
     ) -> Result<Option<Result<u64, CallError>>, StateError> {
         self.written(|answer| Ask::Readmit { blocked, answer })
             .await
+    }
+
+    /// Appends `inputs` to a live batch Run while intake is open; `None` once
+    /// the crawl closed its intake.
+    ///
+    /// # Errors
+    ///
+    /// As [`Asking::seed`]'s.
+    pub(crate) async fn batch_append(
+        &self,
+        run_id: RunId,
+        inputs: Vec<BatchInput>,
+        caller: CallerAuthority,
+    ) -> Result<Option<Result<BatchAdmitResult, CallError>>, StateError> {
+        self.written(|answer| Ask::BatchAppend {
+            run_id,
+            inputs,
+            caller,
+            answer,
+        })
+        .await
+    }
+
+    /// Re-admits failed (and with `blocked`, blocked) batch positions on a live
+    /// batch Run; `None` once the crawl closed its intake.
+    ///
+    /// # Errors
+    ///
+    /// As [`Asking::seed`]'s.
+    pub(crate) async fn batch_retry(
+        &self,
+        run_id: RunId,
+        positions: Vec<InputPosition>,
+        blocked: bool,
+        caller: CallerAuthority,
+    ) -> Result<Option<Result<(u64, Vec<InputPosition>), CallError>>, StateError> {
+        self.written(|answer| Ask::BatchRetry {
+            run_id,
+            positions,
+            blocked,
+            caller,
+            answer,
+        })
+        .await
     }
 
     /// Asks the loop for a Session whose client is its browser, drawn as

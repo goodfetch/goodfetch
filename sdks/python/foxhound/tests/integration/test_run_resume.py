@@ -440,6 +440,7 @@ async def test_start_refusals_and_resume_validation(
                 settings=scoped_settings,
             )
         assert seed_conflict.value.typed_details is not None
+        assert seed_conflict.value.typed_details.differences is not None
         assert StartInput.seeds in seed_conflict.value.typed_details.differences
 
         plan_id = "py-plan-conflict"
@@ -448,6 +449,7 @@ async def test_start_refusals_and_resume_validation(
         with pytest.raises(RunConflictError) as plan_conflict:
             await fh.start(run_id=plan_id, plan="b.plan.json")
         assert plan_conflict.value.typed_details is not None
+        assert plan_conflict.value.typed_details.differences is not None
         assert StartInput.plan in plan_conflict.value.typed_details.differences
 
         missing_label = AsyncCrawl()

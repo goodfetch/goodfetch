@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use super::write_queue::{Frame, Unwritten};
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
-use crate::sync::Mutex;
+use crate::sync::{AtomicUsize, Mutex, Ordering};
 
 /// Configurable local admission bounds for an [`super::EngineLink`] (ADR 0038,
 /// #4908).
@@ -397,7 +397,15 @@ pub(super) struct SubmittedCall {
 /// Events delivered from callers to the engine actor via [`Admission`].
 pub(super) enum ActorEvent {
     Submit(Box<SubmittedCall>),
-    Cancel { id: i64 },
+    Cancel {
+        id: i64,
+    },
+    /// Requests cancellation of a supervised call without discarding its reply
+    /// channel so the engine's actual terminal outcome (normal response vs.
+    /// confirmed `call_cancelled`) resolves any cancel-vs-delivery race.
+    RequestCancel {
+        id: i64,
+    },
     Close,
 }
 
@@ -417,6 +425,7 @@ pub(super) struct Admission {
     bounds: ValidatedBounds,
     unwritten: Unwritten,
     wake: mpsc::Sender<()>,
+    shared_across_callers: AtomicUsize,
     state: Mutex<AdmissionState>,
 }
 
@@ -442,6 +451,7 @@ impl Admission {
             bounds,
             unwritten,
             wake,
+            shared_across_callers: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState {
                 next_id: first_id,
                 pending_calls: 0,
@@ -449,6 +459,18 @@ impl Admission {
                 inbox: VecDeque::new(),
             }),
         })
+    }
+
+    /// Marks this connection as shared across multiple independent callers
+    /// (for example a stateless HTTP `EngineLink`), preventing untargeted
+    /// notifications from being broadcast across callers.
+    pub(super) fn mark_shared_across_callers(&self) {
+        self.shared_across_callers.store(1, Ordering::Release);
+    }
+
+    /// Returns `true` if this connection is shared across independent callers.
+    pub(super) fn is_shared_across_callers(&self) -> bool {
+        self.shared_across_callers.load(Ordering::Acquire) != 0
     }
 
     /// Allocates a unique JSON-RPC request ID from the shared sequence (used by
@@ -551,6 +573,44 @@ impl Admission {
         }
         // Drop any removed call (and its Permit/Frame) strictly outside the mutex.
         drop(removed_unsent);
+        if should_wake {
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    /// Requests cancellation of a supervised call `id` while preserving its
+    /// reply channel so either the engine's normal response or confirmed
+    /// `call_cancelled` wins atomically. If `id` has not yet been pulled by
+    /// the actor, withdraws it unsent and answers its reply channel with
+    /// `call_cancelled` directly.
+    pub(super) fn request_cancel(&self, id: i64) {
+        let mut removed_unsent: Option<Box<SubmittedCall>> = None;
+        let mut should_wake = false;
+        {
+            let mut state = self.state.lock();
+            if let Some(pos) = state
+                .inbox
+                .iter()
+                .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
+            {
+                if let Some(ActorEvent::Submit(call)) = state.inbox.remove(pos) {
+                    removed_unsent = Some(call);
+                }
+            } else if !state.closed {
+                state.inbox.push_back(ActorEvent::RequestCancel { id });
+                should_wake = true;
+            }
+        }
+        if let Some(call) = removed_unsent {
+            let reply = call.reply;
+            drop(call.frame);
+            drop(call.permit);
+            drop(call.progress);
+            let _ = reply.send(Err(cancelled_call_error(
+                CancelledBy::Client,
+                "The continued call was cancelled before dispatch.",
+            )));
+        }
         if should_wake {
             let _ = self.wake.try_send(());
         }

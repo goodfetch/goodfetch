@@ -361,6 +361,27 @@ pub struct Entering<'a> {
     pub depth: u32,
 }
 
+/// Proven Frontier duplicate-admission evidence returned by
+/// [`admit_keyed_with_proof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateProof {
+    /// The already-admitted Frontier crawl request ID matched by identity.
+    pub original_crawl_request_id: String,
+    /// The canonical or learned Frontier identity key that matched.
+    pub matched_identity: String,
+}
+
+/// Admission answer paired with optional [`DuplicateProof`] when the Frontier
+/// proved the candidate matches an already-admitted crawl request's identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedWithProof {
+    /// The admission answer (`Added` or `NotAdded`).
+    pub enqueued: Enqueued,
+    /// Present only when `enqueued` is `NotAdded { reason: Duplicate, .. }`
+    /// and the Frontier proved the original crawl request ID and identity key.
+    pub duplicate_proof: Option<DuplicateProof>,
+}
+
 /// Admits the candidate given as `given` and keyed as `keyed` under the
 /// Run's `invariants`, entering as `entering` says, into the run file
 /// `connection` holds, against what `admitting` adds to it, through `add`,
@@ -380,20 +401,93 @@ pub fn admit_keyed(
     admitting: &mut Admitting,
     add: impl FnOnce(&Url) -> rusqlite::Result<String>,
 ) -> rusqlite::Result<Enqueued> {
+    admit_keyed_inner(
+        connection,
+        invariants,
+        KeyedCandidate {
+            given,
+            keyed,
+            entering,
+            capture_proof: false,
+        },
+        admitting,
+        add,
+    )
+    .map(|outcome| outcome.enqueued)
+}
+
+/// Same as [`admit_keyed`], additionally returning the proven
+/// [`DuplicateProof`] (`original_crawl_request_id`, `matched_identity`) when
+/// the Frontier matches the candidate against an already-admitted identity.
+///
+/// # Errors
+///
+/// When the run file cannot be read or written, or what `add` fails with.
+pub fn admit_keyed_with_proof(
+    connection: &Connection,
+    invariants: &Invariants,
+    (given, keyed): (&str, &Keyed),
+    entering: Entering<'_>,
+    admitting: &mut Admitting,
+    add: impl FnOnce(&Url) -> rusqlite::Result<String>,
+) -> rusqlite::Result<AdmittedWithProof> {
+    admit_keyed_inner(
+        connection,
+        invariants,
+        KeyedCandidate {
+            given,
+            keyed,
+            entering,
+            capture_proof: true,
+        },
+        admitting,
+        add,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct KeyedCandidate<'a> {
+    given: &'a str,
+    keyed: &'a Keyed,
+    entering: Entering<'a>,
+    capture_proof: bool,
+}
+
+fn admit_keyed_inner(
+    connection: &Connection,
+    invariants: &Invariants,
+    candidate: KeyedCandidate<'_>,
+    admitting: &mut Admitting,
+    add: impl FnOnce(&Url) -> rusqlite::Result<String>,
+) -> rusqlite::Result<AdmittedWithProof> {
+    let KeyedCandidate {
+        given,
+        keyed,
+        entering,
+        capture_proof,
+    } = candidate;
     match &keyed.0 {
         Ok(measured) => admit_measured(
-            connection, invariants, given, measured, entering, admitting, add,
-        ),
-        Err(Unkeyed::Unparsed(reason)) => Ok(Enqueued::NotAdded {
-            reason: reason.clone(),
-            url: given.to_owned(),
-        }),
-        Err(Unkeyed::Narrowed(url)) => Ok(not_added(
+            connection,
+            invariants,
+            given,
+            measured,
+            entering,
             admitting,
-            (given, url),
-            NotAddedReason::OutOfScope,
-            None,
-        )),
+            capture_proof,
+            add,
+        ),
+        Err(Unkeyed::Unparsed(reason)) => Ok(AdmittedWithProof {
+            enqueued: Enqueued::NotAdded {
+                reason: reason.clone(),
+                url: given.to_owned(),
+            },
+            duplicate_proof: None,
+        }),
+        Err(Unkeyed::Narrowed(url)) => Ok(AdmittedWithProof {
+            enqueued: not_added(admitting, (given, url), NotAddedReason::OutOfScope, None),
+            duplicate_proof: None,
+        }),
         Err(Unkeyed::Policed { url, asked }) => {
             let reason = match asked {
                 Some(asked)
@@ -403,7 +497,10 @@ pub fn admit_keyed(
                 }
                 _ => NotAddedReason::DomainPolicy,
             };
-            Ok(not_added(admitting, (given, url), reason, None))
+            Ok(AdmittedWithProof {
+                enqueued: not_added(admitting, (given, url), reason, None),
+                duplicate_proof: None,
+            })
         }
     }
 }
@@ -462,6 +559,87 @@ fn record_merged(
 
 /// Admits the candidate given as `given`, keyed as `measured`, as
 /// [`admit_keyed`] does.
+impl AdmittedWithProof {
+    const fn without_proof(enqueued: Enqueued) -> Self {
+        Self {
+            enqueued,
+            duplicate_proof: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeenContext<'a> {
+    answered: (&'a str, &'a Url),
+    fixed_plain: &'a str,
+    capture_proof: bool,
+}
+
+enum DuplicateHit {
+    Visited(String),
+    Merged {
+        rules: Vec<i64>,
+        crawl_request: String,
+    },
+}
+
+fn finish_duplicate(
+    connection: &Connection,
+    invariants: &Invariants,
+    ctx: SeenContext<'_>,
+    identities: crate::identity::Identities<'_>,
+    hit: DuplicateHit,
+    admitting: &mut Admitting,
+) -> rusqlite::Result<AdmittedWithProof> {
+    match hit {
+        DuplicateHit::Visited(visitor) => {
+            let enqueued = not_added(
+                admitting,
+                ctx.answered,
+                NotAddedReason::Duplicate,
+                Some(&visitor),
+            );
+            let duplicate_proof = ctx.capture_proof.then(|| DuplicateProof {
+                original_crawl_request_id: visitor,
+                matched_identity: identities.into_plain(),
+            });
+            Ok(AdmittedWithProof {
+                enqueued,
+                duplicate_proof,
+            })
+        }
+        DuplicateHit::Merged {
+            rules,
+            crawl_request,
+        } => {
+            let enqueued = record_merged(
+                connection,
+                admitting,
+                MergedRecord {
+                    rules: &rules,
+                    given: ctx.answered.0,
+                    url: ctx.answered.1,
+                    identity: Some(ctx.fixed_plain),
+                    merged_kept: invariants.merged_kept(),
+                    crawl_request: Some(&crawl_request),
+                },
+            )?;
+            let duplicate_proof = ctx.capture_proof.then(|| DuplicateProof {
+                original_crawl_request_id: crawl_request,
+                matched_identity: identities.into_learned_or_plain(),
+            });
+            Ok(AdmittedWithProof {
+                enqueued,
+                duplicate_proof,
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal admission helper threading the capture_proof flag without allocating a wrapper struct on the hot non-batch path"
+)]
 fn admit_measured(
     connection: &Connection,
     invariants: &Invariants,
@@ -469,8 +647,9 @@ fn admit_measured(
     measured: &Measured,
     entering: Entering<'_>,
     admitting: &mut Admitting,
+    capture_proof: bool,
     add: impl FnOnce(&Url) -> rusqlite::Result<String>,
-) -> rusqlite::Result<Enqueued> {
+) -> rusqlite::Result<AdmittedWithProof> {
     let Measured {
         url,
         asked,
@@ -482,47 +661,54 @@ fn admit_measured(
     if let Some(asked) = asked
         && !invariants.reached(connection, url, asked, admitting.earlier())?
     {
-        let reason = NotAddedReason::OutOfScope;
-        return Ok(not_added(admitting, answered, reason, None));
+        return Ok(AdmittedWithProof::without_proof(not_added(
+            admitting,
+            answered,
+            NotAddedReason::OutOfScope,
+            None,
+        )));
     }
     // Held from the keying through the visit, so no reader's chain takes
     // the identity between them (#2168).
     let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
     let identities = invariants.key_identities(connection, fixed, admitting, holding.as_mut())?;
-    match seen(
+    let hit = match seen(
         connection,
         &identities,
         admitting.staged_visits(),
         holding.as_ref(),
     )? {
-        Seen::New => {}
-        Seen::Visited(visitor) => {
-            let reason = NotAddedReason::Duplicate;
-            return Ok(not_added(admitting, answered, reason, Some(&visitor)));
-        }
+        Seen::New => None,
+        Seen::Visited(visitor) => Some(DuplicateHit::Visited(visitor)),
         Seen::Merged {
             rules,
             crawl_request,
-        } => {
-            return record_merged(
-                connection,
-                admitting,
-                MergedRecord {
-                    rules: &rules,
-                    given,
-                    url,
-                    identity: Some(fixed.plain()),
-                    merged_kept: invariants.merged_kept(),
-                    crawl_request: Some(&crawl_request),
-                },
-            );
-        }
+        } => Some(DuplicateHit::Merged {
+            rules,
+            crawl_request,
+        }),
+    };
+    if let Some(hit) = hit {
+        return finish_duplicate(
+            connection,
+            invariants,
+            SeenContext {
+                answered,
+                fixed_plain: fixed.plain(),
+                capture_proof,
+            },
+            identities,
+            hit,
+            admitting,
+        );
     }
     if let Some(reason) =
         invariants.rule_refuses(connection, fixed, url.as_str(), holding.as_ref())?
     {
         admitting.leaves();
-        return Ok(not_added(admitting, answered, reason, None));
+        return Ok(AdmittedWithProof::without_proof(not_added(
+            admitting, answered, reason, None,
+        )));
     }
     let budget = match invariants.check_bounds(
         connection,
@@ -537,7 +723,9 @@ fn admit_measured(
         Ok(budget) => budget,
         Err(reason) => {
             admitting.leaves();
-            return Ok(not_added(admitting, answered, reason, None));
+            return Ok(AdmittedWithProof::without_proof(not_added(
+                admitting, answered, reason, None,
+            )));
         }
     };
     let id = add(url)?;
@@ -555,10 +743,10 @@ fn admit_measured(
     if asked.is_none() {
         invariants.widen(connection, url, admitting, holding.as_mut())?;
     }
-    Ok(Enqueued::Added {
+    Ok(AdmittedWithProof::without_proof(Enqueued::Added {
         id,
         url: url.as_str().to_owned(),
-    })
+    }))
 }
 
 /// What a candidate gives the admission: its URL as given and as parsed,

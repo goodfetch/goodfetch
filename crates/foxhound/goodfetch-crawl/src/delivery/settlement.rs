@@ -381,6 +381,8 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
                 message: "At least one sitemap file carried the same <lastmod> date on 90 % or more of its entries (at least 10 entries), so its dates were ignored as generated at build time.".to_owned(),
                 sessions: Vec::new(),
                 folder: None,
+                path: None,
+                details: None,
             })
             .await;
     }

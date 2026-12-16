@@ -225,6 +225,33 @@ const UPSERT_MEMBER_PROGRESS: &str = "INSERT INTO member_progress (member, last_
     VALUES (?1, ?2)
     ON CONFLICT (member) DO UPDATE SET last_sequence = excluded.last_sequence";
 
+/// Table created lazily on the Audit log on its first idempotent settings-edit
+/// recovery append to deduplicate recovered entries atomically with the entry
+/// write (spec #4878, issue #4941). Generic [`AuditLog::record`] and
+/// [`AuditLog::record_together`] never touch this table (E2).
+const IDEMPOTENT_ENTRIES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS idempotent_entries (
+    key TEXT NOT NULL PRIMARY KEY,
+    sequence INTEGER NOT NULL
+) STRICT";
+
+const SELECT_IDEMPOTENT_ENTRY: &str = "SELECT sequence FROM idempotent_entries WHERE key = ?1";
+
+const INSERT_IDEMPOTENT_ENTRY: &str =
+    "INSERT INTO idempotent_entries (key, sequence) VALUES (?1, ?2)";
+
+const SELECT_LATEST_HEAD: &str =
+    "SELECT sequence, hash FROM entries ORDER BY sequence DESC LIMIT 1";
+
+/// Outcome of an idempotent Audit log append keyed by a durable recovery key
+/// (spec #4878, issue #4941).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdempotentAppendOutcome {
+    /// Appended as a new chained entry.
+    Recorded(AuditEntry),
+    /// Already appended earlier; the head file was verified/repaired with no duplicate.
+    AlreadyRecorded { sequence: u64 },
+}
+
 /// Outcome of appending one Group member's Audit log entry at the Lead Daemon
 /// (ADR 0055, issue 671).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +312,7 @@ struct Held {
     tail: Option<Tail>,
     opened: bool,
     member_progress_ready: bool,
+    idempotent_entries_ready: bool,
 }
 
 /// Where the chain ends: the sequence the next entry takes, the hash a
@@ -513,6 +541,51 @@ impl AuditLog {
             .await
     }
 
+    /// Appends one chained entry atomically keyed by `key` so recovery retries
+    /// never duplicate an entry already committed before a head-file failure or
+    /// crash (spec #4878, issue #4941). Generic [`AuditLog::record`] never
+    /// touches the idempotency table (E2).
+    ///
+    /// # Errors
+    ///
+    /// When the store or head file cannot be written, the store is of another
+    /// major, or the writer is not running.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the entry appended; retrying with the same
+    /// `key` observes [`IdempotentAppendOutcome::AlreadyRecorded`].
+    pub(crate) async fn record_idempotent(
+        &self,
+        key: String,
+        origin: Origin,
+        kind: String,
+        details: Value,
+        now: Timestamp,
+    ) -> Result<IdempotentAppendOutcome, AuditError> {
+        let group_member = self.group_member();
+        let appended_tx = self.appended_tx.clone();
+        self.write(move |store, held| {
+            let outcome = store.commit_idempotent_entry(
+                held,
+                &key,
+                origin,
+                kind,
+                details,
+                now,
+                group_member.as_deref(),
+            )?;
+            if let IdempotentAppendOutcome::Recorded(ref entry) = outcome
+                && appended_tx.receiver_count() > 0
+                && !is_local_maintenance_kind(&entry.kind)
+            {
+                let _ = appended_tx.send(entry.clone());
+            }
+            Ok(outcome)
+        })
+        .await
+    }
+
     /// Starts its pruning, a task of `owner` until `owner` stops: a pass
     /// now, as the engine starts, then one a day on `clock`, each pruning
     /// what the `audit.retention` it is retained under sets then, at the
@@ -522,10 +595,11 @@ impl AuditLog {
     pub fn start_pruning(&self, clock: Clock, owner: &TaskOwner) {
         let log = self.clone();
         let token = owner.token().clone();
+        let recovery_owner = Arc::new(owner.child());
         owner.spawn(async move {
             tokio::select! {
                 () = token.cancelled() => {}
-                () = log.prune_daily(clock) => {}
+                () = log.prune_daily(clock, recovery_owner) => {}
             }
         });
     }
@@ -536,7 +610,10 @@ impl AuditLog {
     /// # Cancel safety
     ///
     /// Dropping the future may leave the log pruned.
-    async fn prune_daily(&self, clock: Clock) {
+    async fn prune_daily(&self, clock: Clock, recovery_owner: Arc<TaskOwner>) {
+        if let Some(settings) = &self.store.retained_under {
+            crate::settings_editor::recover_pending(settings, self, &recovery_owner).await;
+        }
         loop {
             if let Some((retention, layer)) = self.store.retention().await
                 && let Err(error) = self.prune(retention, Some(layer), clock.timestamp()).await
@@ -780,6 +857,110 @@ impl Store {
             entry,
             highest_member_sequence: peer.member_sequence,
         })
+    }
+
+    /// Appends one chained entry atomically keyed by `key` in
+    /// `idempotent_entries` so retries after head-file failure or crash never
+    /// duplicate the entry, while repairing the head file when already present
+    /// (spec #4878, issue #4941).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors commit_member_entry on the single Audit writer"
+    )]
+    fn commit_idempotent_entry(
+        &self,
+        held: &mut Held,
+        key: &str,
+        origin: Origin,
+        kind: String,
+        details: Value,
+        now: Timestamp,
+        group_member: Option<&str>,
+    ) -> Result<IdempotentAppendOutcome, AuditError> {
+        let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        let cached = held.tail;
+        let ensure_table = !held.idempotent_entries_ready;
+        let connection = self.connection(&mut held.connection, &mut held.opened)?;
+        let mut already: Option<(u64, Option<Head>)> = None;
+        let committed = self.immediate(connection, |transaction| {
+            if ensure_table {
+                transaction
+                    .prepare_cached(IDEMPOTENT_ENTRIES_SCHEMA)
+                    .and_then(|mut statement| statement.execute([]))
+                    .map_err(|error| failed(&error))?;
+            }
+            let existing: Option<u64> = transaction
+                .prepare_cached(SELECT_IDEMPOTENT_ENTRY)
+                .and_then(|mut statement| {
+                    statement
+                        .query_row([key], |row| row.get::<_, i64>(0))
+                        .optional()
+                })
+                .map_err(|error| failed(&error))?
+                .and_then(|value| u64::try_from(value).ok());
+            if let Some(sequence) = existing {
+                let latest_head: Option<Head> = transaction
+                    .prepare_cached(SELECT_LATEST_HEAD)
+                    .and_then(|mut statement| {
+                        statement
+                            .query_row([], |row| {
+                                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()
+                    })
+                    .map_err(|error| failed(&error))?
+                    .and_then(|(seq, hash)| {
+                        u64::try_from(seq)
+                            .ok()
+                            .map(|sequence| Head { sequence, hash })
+                    });
+                already = Some((sequence, latest_head));
+                return Ok(None);
+            }
+            let mut tail = self.after_last(transaction, cached)?;
+            let entry = AuditEntry {
+                sequence: tail.next,
+                time: SystemTime::from(now),
+                kind,
+                actor: origin.actor,
+                surface: origin.surface,
+                layer: origin.layer,
+                run_id: origin.run_id,
+                details,
+                chained: true,
+                group_member: group_member.map(str::to_owned),
+            };
+            let (canonical, hash) = self.append(transaction, &tail.previous, &entry)?;
+            tail.previous =
+                decode(&hash).ok_or_else(|| failed(&"an entry's hash is no SHA-256"))?;
+            tail.next += 1;
+            transaction
+                .prepare_cached(INSERT_IDEMPOTENT_ENTRY)
+                .and_then(|mut statement| statement.execute((key, stored(entry.sequence))))
+                .map_err(|error| failed(&error))?;
+            Ok(Some((
+                Stored {
+                    entry,
+                    canonical,
+                    hash,
+                },
+                tail,
+            )))
+        })?;
+        held.idempotent_entries_ready = true;
+        let Some((stored_entry, tail)) = committed else {
+            let (sequence, latest_head) = already.unwrap_or((0, None));
+            if let Some(head) = latest_head {
+                self.write_head(&head)?;
+            }
+            return Ok(IdempotentAppendOutcome::AlreadyRecorded { sequence });
+        };
+        held.tail = Some(tail);
+        let entry = self
+            .appended(vec![stored_entry])?
+            .pop()
+            .ok_or_else(|| failed(&"the idempotent append answered no entry"))?;
+        Ok(IdempotentAppendOutcome::Recorded(entry))
     }
 
     /// Prunes as [`AuditLog::prune`] says, on the writer's connection,

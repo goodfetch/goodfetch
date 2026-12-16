@@ -405,4 +405,9 @@ prefix = "policy_conflict"
 [[area]]
 number = 12
 kind = "error"
+prefix = "settings_audit_unconfirmed"
+
+[[area]]
+number = 12
+kind = "error"
 prefix = "token_not_authorized"

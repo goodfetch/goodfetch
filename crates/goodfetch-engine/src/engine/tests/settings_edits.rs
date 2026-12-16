@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 
 use super::consent_walls::{audit_entries, unrecordable};
 use super::run::call;
-use super::{Client, attached_on, engine_with, per_major};
-use crate::settings_editor::LOCK_FILE;
+use super::{Client, attached_on, cancel, engine_with, per_major};
+use crate::home::Home;
+use crate::settings_editor::{JOURNAL_FILE, LOCK_FILE};
 
 const POLICY: &str =
     "# Kept by the platform team.\nversion = \"0.1\"\n\n[cap.timeout]\nrun = 900000\n";
@@ -420,10 +421,11 @@ fn a_policy_write_with_no_changes_writes_the_file_its_digest_names() {
 }
 
 /// A user-level value the Audit log cannot record is written all the same,
-/// and the write answers `internal_error` saying the entry is missing
-/// rather than succeeding unrecorded.
+/// and the write answers typed `settings_audit_unconfirmed` (`applied: true`)
+/// rather than claiming confirmation; once storage recovers, restarting twice
+/// recovers exactly one original Audit entry without rewriting the file (#4941).
 ///
-/// Covers: `operation:config.user_write`
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`
 #[test]
 fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
     let env = TestEnv::new();
@@ -447,13 +449,345 @@ fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
 
     assert_eq!(
         (
-            &written["error"]["code"],
+            &written["error"]["data"]["code"],
+            &written["error"]["data"]["applied"],
+            &written["error"]["data"]["layer"],
+            &written["error"]["data"]["diff"],
             std::fs::read_to_string(file(&env, USER_CONFIGURATION_FILE))
                 .unwrap()
                 .contains("navigation = 45000"),
         ),
-        (&json!(-32603), true),
+        (
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &json!("user_configuration"),
+            &json!([{ "key": "timeout.navigation", "before": null, "after": 45_000 }]),
+            true,
+        ),
         "{written}"
+    );
+
+    // Restore Audit storage, restart twice, and verify exactly one original
+    // Audit entry is recovered without duplicating or touching the file.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let exported_first = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+    let exported_second = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+
+    let first_entries = exported_first["result"]["entries"].as_array().unwrap();
+    let second_entries = exported_second["result"]["entries"].as_array().unwrap();
+    assert_eq!(first_entries.len(), 1, "{exported_first}");
+    assert_eq!(second_entries.len(), 1, "{exported_second}");
+    assert_eq!(
+        first_entries[0]["kind"],
+        json!("user_configuration_written")
+    );
+    assert_eq!(first_entries[0]["surface"], json!("kennel"));
+    assert_eq!(
+        first_entries[0]["details"],
+        json!({ "diff": [{ "key": "timeout.navigation", "before": null, "after": 45_000 }] })
+    );
+    assert_eq!(first_entries[0]["hash"], second_entries[0]["hash"]);
+}
+
+/// If recoverable Audit attribution proof cannot be saved before replacement,
+/// both `config.user_write` and `config.policy_write` refuse BEFORE touching
+/// the settings file with `file_write_failed` (`replaced: false`) (#4941).
+///
+/// Covers: `operation:config.policy_write`, `operation:config.user_write`, `error:file_write_failed`
+#[test]
+fn settings_edit_refuses_before_replacement_when_recovery_proof_is_unavailable() {
+    let env = TestEnv::new();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+    // Obstruct the durable recovery journal path with a directory.
+    std::fs::create_dir_all(file(&env, JOURNAL_FILE)).unwrap();
+
+    let (policy_failed, user_failed) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let policy_failed = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            let user_failed = call(
+                &mut client,
+                3,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 45_000 }] }),
+            )
+            .await;
+            (policy_failed, user_failed)
+        },
+    );
+
+    assert_eq!(
+        policy_failed["error"]["data"]["code"],
+        json!("file_write_failed"),
+        "{policy_failed}"
+    );
+    assert!(
+        !policy_failed["error"]["data"]["replaced"]
+            .as_bool()
+            .unwrap_or(false),
+        "{policy_failed}"
+    );
+    assert_eq!(
+        user_failed["error"]["data"]["code"],
+        json!("file_write_failed"),
+        "{user_failed}"
+    );
+    assert!(
+        !user_failed["error"]["data"]["replaced"]
+            .as_bool()
+            .unwrap_or(false),
+        "{user_failed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(file(&env, OPERATOR_POLICY_FILE)).unwrap(),
+        POLICY
+    );
+    assert!(!file(&env, USER_CONFIGURATION_FILE).exists());
+    assert_eq!(audit_entries(&env), Vec::<Value>::new());
+}
+
+/// A settings edit cancelled before replacement answers `call_cancelled` and
+/// leaves the settings file and Audit log untouched (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:call_cancelled`
+#[test]
+fn a_cancelled_settings_edit_before_replacement_writes_nothing() {
+    let env = TestEnv::new();
+
+    let reply = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            client
+                .send(&[
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "config.user_write",
+                        "params": { "changes": [{ "key": "timeout.navigation", "value": 45_000 }] },
+                    }),
+                    cancel(1),
+                ])
+                .await;
+            client.next().await.unwrap()
+        },
+    );
+
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{reply}"
+    );
+    assert!(!file(&env, USER_CONFIGURATION_FILE).exists());
+    assert_eq!(audit_entries(&env), Vec::<Value>::new());
+}
+
+/// Failure after SQLite append before acknowledgement (head-file write failure)
+/// reports `settings_audit_unconfirmed`, and once the head file is writable
+/// again, restarting twice recovers/repairs the head file with exactly one
+/// Audit entry and an intact chain (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`, `operation:audit.verify`
+#[test]
+fn failure_after_audit_append_before_ack_recovers_single_entry_without_duplication() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    // Allow audit-log.sqlite to commit, but obstruct audit-log-head.json so
+    // confirmation fails after append before acknowledgement.
+    std::fs::create_dir_all(Home::new(home.clone()).audit_log_head()).unwrap();
+
+    let written = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 33_000 }] }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(
+        written["error"]["data"]["code"],
+        json!("settings_audit_unconfirmed"),
+        "{written}"
+    );
+    assert_eq!(written["error"]["data"]["applied"], json!(true));
+    assert_eq!(audit_entries(&env).len(), 1);
+
+    // Clear the head-file obstruction and restart twice.
+    std::fs::remove_dir_all(Home::new(home).audit_log_head()).unwrap();
+    let (verified_one, exported_one) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let verified = call(&mut client, 1, "audit.verify", json!({})).await;
+            let exported = call(&mut client, 2, "audit.export", json!({})).await;
+            (verified, exported)
+        },
+    );
+    let verified_two = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.verify", json!({})).await
+        },
+    );
+
+    assert_eq!(
+        verified_one["result"],
+        json!({ "intact": true, "entries": 1 })
+    );
+    assert_eq!(
+        verified_two["result"],
+        json!({ "intact": true, "entries": 1 })
+    );
+    assert_eq!(
+        exported_one["result"]["entries"].as_array().unwrap().len(),
+        1
+    );
+}
+
+/// Recovering an unconfirmed edit after another writer interleaves preserves
+/// the later writer's file change, attributes each entry to its original
+/// surface and actor, and redacts sensitive `session.source` `cookie_header`
+/// values in diffs, recovery journal, and Audit export (#4941).
+///
+/// Covers: `operation:config.user_write`, `error:settings_audit_unconfirmed`, `operation:audit.export`
+#[test]
+fn interleaved_writer_and_restart_preserve_original_attribution_and_redact_sensitive_diff() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    let secret_cookie = "session=super-secret-cookie-value-4941";
+
+    // Writer A (surface: kennel) sets a sensitive cookie_header while Audit is down.
+    let first = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            unrecordable(&home);
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "session.source",
+                        "value": {
+                            "kind": "cookie_header",
+                            "header": secret_cookie,
+                            "domain": "example.com",
+                        },
+                    }],
+                }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(
+        first["error"]["data"]["code"],
+        json!("settings_audit_unconfirmed"),
+        "{first}"
+    );
+    assert!(
+        !first.to_string().contains(secret_cookie),
+        "unconfirmed error must redact raw cookie_header: {first}"
+    );
+    let journal_text = std::fs::read_to_string(file(&env, JOURNAL_FILE)).unwrap();
+    assert!(
+        !journal_text.contains(secret_cookie),
+        "recovery journal must never persist raw cookie_header: {journal_text}"
+    );
+
+    // Restore Audit storage, then Writer B (surface: cli) edits another key.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let second = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "cli", "collie").await;
+            call(
+                &mut client,
+                1,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.run", "value": 90_000 }] }),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(second["error"], Value::Null, "{second}");
+    assert_eq!(second["result"]["confirmation"], json!("confirmed"));
+
+    // Restart again and inspect the file + Audit export.
+    let exported = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            call(&mut client, 1, "audit.export", json!({})).await
+        },
+    );
+
+    let file_text = std::fs::read_to_string(file(&env, USER_CONFIGURATION_FILE)).unwrap();
+    assert!(
+        file_text.contains("run = 90000"),
+        "later writer edit must not be overwritten: {file_text}"
+    );
+    assert!(
+        file_text.contains("cookie_header"),
+        "earlier writer edit must remain effective: {file_text}"
+    );
+    assert!(
+        !exported.to_string().contains(secret_cookie),
+        "Audit export must never disclose raw cookie_header: {exported}"
+    );
+    let entries = exported["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{exported}");
+    assert_eq!(entries[0]["surface"], json!("kennel"));
+    assert_eq!(
+        entries[0]["details"]["diff"][0]["after"]["header"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(entries[1]["surface"], json!("cli"));
+    assert_eq!(
+        entries[1]["details"]["diff"][0]["key"],
+        json!("timeout.run")
     );
 }
 

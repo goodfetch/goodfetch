@@ -6082,8 +6082,6 @@ class PolicyTable(StrEnum):
     """
     A table of the Operator policy: what it sets, what it sets and locks, and
     its caps.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     settings = "settings"
@@ -8784,11 +8782,7 @@ class SetLogLevelParams(BaseModel):
 
 
 class SettingDiff(BaseModel):
-    """
-    One key's values before and after a write.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
+    """One key's values before and after a write."""
 
     model_config = ConfigDict(
         extra="allow",
@@ -8803,8 +8797,6 @@ class SettingDiff(BaseModel):
     """
     The Operator policy's table, for a change to it; none for user
     configuration.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -8822,6 +8814,17 @@ class SettingPreset(BaseModel):
     """The key that names the preset, such as `run_state.durability`."""
     value: Any
     """Its value, the preset's name, such as `full`."""
+
+
+class SettingsEditConfirmation(StrEnum):
+    """
+    Confirmation state of a settings edit and its Audit log entry.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    confirmed = "confirmed"
+    """The settings file was replaced and its Audit log entry is confirmed."""
 
 
 class SettingsLayer(StrEnum):
@@ -10037,7 +10040,8 @@ class UserChange(BaseModel):
 
 class UserConfigurationWritten(BaseModel):
     """
-    What `config.user_write` answers.
+    What `config.user_write` answers once the change and its Audit log entry
+    are confirmed.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -10045,8 +10049,10 @@ class UserConfigurationWritten(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    confirmation: SettingsEditConfirmation | None = SettingsEditConfirmation.confirmed
+    """Confirmation state of the write and its Audit log record (`confirmed`)."""
     diff: list[SettingDiff]
-    """Each key the write changed, with its values before and after."""
+    """Each key the write changed, with its protected values before and after."""
 
 
 class UserWriteParams(BaseModel):
@@ -14355,7 +14361,8 @@ class PolicyWriteParams(BaseModel):
 
 class PolicyWritten(BaseModel):
     """
-    What `config.policy_write` answers.
+    What `config.policy_write` answers once the change and its Audit log entry
+    are confirmed.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -14363,10 +14370,12 @@ class PolicyWritten(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    confirmation: SettingsEditConfirmation | None = SettingsEditConfirmation.confirmed
+    """Confirmation state of the write and its Audit log record (`confirmed`)."""
     diff: list[SettingDiff]
     """
-    Each key the write changed, with its values before and after, as the
-    Audit log records them.
+    Each key the write changed, with its protected values before and after,
+    as the Audit log records them.
     """
     digest: str
     """The file's digest after the write, the version new Runs name."""
@@ -15538,6 +15547,22 @@ class SettingUnknownDetails(BaseModel):
     """The key or variable as written."""
     layer: SettingsLayer | None = None
     """The layer that held it; `None` for a variable of the environment."""
+
+
+class SettingsAuditUnconfirmedDetails(BaseModel):
+    """What `settings_audit_unconfirmed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    applied: bool
+    """Always `true`: the settings file was replaced and the change took effect."""
+    diff: list[SettingDiff] | None = None
+    """Each key the write changed, with protected values before and after."""
+    digest: str | None = None
+    """The Operator policy's digest after replacement, when the Operator policy changed."""
+    layer: SettingsLayer
+    """Which machine settings layer was updated."""
 
 
 class SettingsFile(BaseModel):

@@ -13,28 +13,148 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use data_encoding::HEXLOWER;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::{ProtocolVersion, SharedTypeValue};
 use goodfetch_protocol::connection::{ProductVersion, Surface};
 use goodfetch_protocol::formats::{Format, OPERATOR_POLICY, USER_CONFIGURATION};
 use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_protocol::settings::edit::SettingDiff;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditError, AuditLog, Origin};
 use crate::composition::CallContext;
 use crate::durable;
 use crate::settings::{
     HostDefaults, Layers, MachineLayers, Policy, Settings, SettingsError, Values, arrived_in,
-    operator_policy, resolve, set,
+    operator_policy, policy_version, resolve, set,
 };
 use crate::tasks::TaskOwner;
 
 /// The lock file beside the Operator policy, which each edit of the
 /// machine's settings files holds from its first read to its rename.
 pub(crate) const LOCK_FILE: &str = "operator-policy.lock";
+
+/// The durable settings-edit Audit recovery journal beside
+/// [`LOCK_FILE`] (spec #4878, issues #4941 and #4942).
+pub(crate) const JOURNAL_FILE: &str = "settings-audit-journal.json";
+
+/// Maximum confirmed Operator policy publications retained in the journal
+/// ring for stale retry verification (#4942).
+const MAX_CONFIRMED_POLICIES: usize = 64;
+
+/// Durable pre-publish recovery journal stored beside [`LOCK_FILE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AuditJournal {
+    /// Unique identifier for this journal instance so idempotency keys never
+    /// collide across majors or recreated folders.
+    #[serde(default)]
+    journal_id: String,
+    /// Monotonic intent counter.
+    #[serde(default)]
+    next_id: u64,
+    /// Settings edits awaiting Audit log confirmation.
+    #[serde(default)]
+    pending: Vec<PendingIntent>,
+    /// Confirmed Operator policy publications (bounded ring, newest last).
+    #[serde(default)]
+    confirmed_policies: Vec<ConfirmedPolicyPublication>,
+}
+
+/// Lifecycle state of a pending recovery intent in [`AuditJournal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IntentState {
+    /// Persisted before `durable::replace`; reconciled against the target file
+    /// on recovery to tell whether replacement actually happened before a crash.
+    Prepared,
+    /// Confirmed replaced on disk; must be recorded into the Audit log once
+    /// without rewriting the settings file.
+    Published,
+}
+
+/// One pending settings-edit Audit record preserved across crashes, restarts,
+/// and Audit storage outages (#4941).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingIntent {
+    id: u64,
+    idempotency_key: String,
+    layer: SettingsLayer,
+    existed_before: bool,
+    digest_before: String,
+    digest_after: String,
+    state: IntentState,
+    person: String,
+    surface: Surface,
+    time: String,
+    kind: String,
+    details: Value,
+    #[serde(default)]
+    diff: Vec<SettingDiff>,
+}
+
+/// A confirmed Operator policy publication recorded once its Audit log entry
+/// is confirmed (#4942).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConfirmedPolicyPublication {
+    pub(crate) digest_before: String,
+    pub(crate) digest_after: String,
+    pub(crate) person: String,
+    pub(crate) surface: Surface,
+}
+
+/// Why an edit failed on [`SettingsEditor::edit_tracked`]: separates
+/// cancellation, pre-replacement publication failures, and post-replacement
+/// unconfirmed Audit states (#4941).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TrackedRefused {
+    /// A setting's refusal, such as an unknown key or an Operator policy's
+    /// lock.
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    /// The call was cancelled before file replacement; nothing was written.
+    #[error("the settings edit was cancelled before replacement")]
+    Cancelled,
+    /// The recovery intent or settings file could not be read or published
+    /// before replacement; nothing took effect.
+    #[error("the settings file at `{path}` cannot be read or written: {error}")]
+    PublishFailed {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
+    /// The settings file was replaced and is effective, but its Audit log
+    /// entry could not be confirmed before answering.
+    #[error("the settings change was applied, but the Audit log cannot confirm it: {error}")]
+    AuditUnconfirmed {
+        layer: SettingsLayer,
+        digest: Option<String>,
+        diff: Vec<SettingDiff>,
+        error: String,
+    },
+}
+
+/// What a tracked edit made of the files it read.
+pub(crate) enum TrackedChange<T> {
+    /// Nothing: the files are left as they are and nothing is recorded.
+    Kept(T),
+    /// The drafted file replaces its own, and the Audit log records `kind`
+    /// with `details`, from `layer`, carrying protected `diff` for typed
+    /// unconfirmed reporting.
+    Made {
+        answer: T,
+        layer: SettingsLayer,
+        kind: &'static SharedTypeValue,
+        details: Value,
+        diff: Vec<SettingDiff>,
+    },
+}
 
 /// Why an edit failed: each but `Unrecorded` wrote nothing.
 #[derive(Debug, thiserror::Error)]
@@ -65,14 +185,6 @@ pub(crate) enum Change<T> {
     },
 }
 
-/// The change an edit made, which the Audit log records: from `layer`,
-/// `kind` with `details`.
-struct Made {
-    layer: SettingsLayer,
-    kind: &'static SharedTypeValue,
-    details: Value,
-}
-
 /// One call's editor of the machine's settings files: the engine's files,
 /// the Product version it writes them as, the owner whose blocking policy
 /// its reads and writes run on, and the person, surface and time the Audit
@@ -88,6 +200,7 @@ pub(crate) struct SettingsEditor {
     person: String,
     surface: Surface,
     now: jiff::Timestamp,
+    cancellation: CancellationToken,
 }
 
 impl SettingsEditor {
@@ -106,6 +219,7 @@ impl SettingsEditor {
             person: context.person(),
             surface: context.surface(),
             now: engine.now(),
+            cancellation: context.child_cancellation(),
         }
     }
 
@@ -125,14 +239,9 @@ impl SettingsEditor {
         }
     }
 
-    /// Edits the machine's settings files under their lock: `change` reads
-    /// them and drafts its keys on the [`Draft`] it is given; when it
-    /// answers [`Change::Made`], each drafted file is read back, resolved
-    /// when the editor resolves and replaced; the lock released, the change
-    /// is recorded, so the lock is never held while the Audit log's writer
-    /// is awaited (two edits at once may then record in another order than
-    /// they wrote). The reads and writes run on the engine's blocking
-    /// policy.
+    /// Edits the machine's settings files under their lock, persisting
+    /// recoverable Audit attribution evidence before replacement and
+    /// recovering any prior pending intents (#4941).
     ///
     /// # Errors
     ///
@@ -142,7 +251,8 @@ impl SettingsEditor {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future may leave the change made, and recorded or not.
+    /// Dropping the future after replacement leaves a durable pending intent
+    /// recovered once on restart or the next edit.
     pub(crate) async fn edit<T, E>(
         self,
         change: impl FnOnce(&mut Draft<'_>) -> Result<Change<T>, E> + Send + 'static,
@@ -151,27 +261,97 @@ impl SettingsEditor {
         T: Send + 'static,
         E: From<Refused> + Send + 'static,
     {
+        recover_pending(&self.settings, &self.audit, &self.owner).await;
         let owner = Arc::clone(&self.owner);
         let (editor, written) = owner
             .blocking(move || {
-                let written = self.written(change);
+                let written = self.written_untracked(change);
                 (self, written)
             })
             .await;
-        let (answer, made) = written?;
-        if let Some(made) = made {
-            editor.record(made).await?;
+        let (answer, intent) = written?;
+        if let Some(intent) = intent {
+            editor
+                .record_intent(intent, false)
+                .await
+                .map_err(|err| match err {
+                    RecordIntentError::Audit(audit_err) => Refused::Unrecorded(audit_err),
+                    RecordIntentError::Cancelled => Refused::Unrecorded(AuditError::Writer {
+                        path: editor.audit.path().to_path_buf(),
+                        message: "cancelled before Audit confirmation".to_owned(),
+                    }),
+                })?;
         }
         Ok(answer)
     }
 
-    /// Takes the lock, drafts `change`, writes what it made and releases
-    /// the lock, answering the answer and what the Audit log records.
-    /// Blocking.
-    fn written<T, E: From<Refused>>(
+    /// Edits the machine's settings files with typed outcome separation for
+    /// cancellation, pre-replacement publication failure, applied-but-unconfirmed
+    /// Audit recording, and full confirmation (#4941).
+    ///
+    /// # Errors
+    ///
+    /// `change`'s own, or [`TrackedRefused`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancellation before replacement leaves the settings file untouched;
+    /// cancellation or drop after replacement leaves a durable pending intent
+    /// recovered once on restart or the next edit.
+    pub(crate) async fn edit_tracked<T, E>(
+        self,
+        change: impl FnOnce(&mut Draft<'_>) -> Result<TrackedChange<T>, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<TrackedRefused> + Send + 'static,
+    {
+        if self.cancellation.is_cancelled() {
+            return Err(TrackedRefused::Cancelled.into());
+        }
+        recover_pending(&self.settings, &self.audit, &self.owner).await;
+        if self.cancellation.is_cancelled() {
+            return Err(TrackedRefused::Cancelled.into());
+        }
+        let owner = Arc::clone(&self.owner);
+        let (editor, written) = owner
+            .blocking(move || {
+                let written = self.written_tracked(change);
+                (self, written)
+            })
+            .await;
+        let (answer, intent) = written?;
+        if let Some(intent) = intent {
+            let layer = intent.layer;
+            let digest =
+                (layer == SettingsLayer::OperatorPolicy).then(|| intent.digest_after.clone());
+            let diff = intent.diff.clone();
+            if let Err(err) = editor.record_intent(intent, true).await {
+                let message = match err {
+                    RecordIntentError::Audit(audit_err) => audit_err.to_string(),
+                    RecordIntentError::Cancelled => {
+                        "cancelled after replacement before Audit confirmation".to_owned()
+                    }
+                };
+                return Err(TrackedRefused::AuditUnconfirmed {
+                    layer,
+                    digest,
+                    diff,
+                    error: message,
+                }
+                .into());
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Takes the lock, drafts `change`, persists a pre-publish recovery intent,
+    /// replaces the settings file, marks the intent published, and releases the
+    /// lock. Blocking.
+    fn written_untracked<T, E: From<Refused>>(
         &self,
         change: impl FnOnce(&mut Draft<'_>) -> Result<Change<T>, E>,
-    ) -> Result<(T, Option<Made>), E> {
+    ) -> Result<(T, Option<PendingIntent>), E> {
         let _lock = self.lock().map_err(Refused::File)?;
         let mut draft = Draft {
             editor: self,
@@ -187,61 +367,431 @@ impl SettingsEditor {
                 kind,
                 details,
             } => {
-                draft.drafted(layer)?.changed = true;
-                let wrote = draft.write();
-                // The engine's own write is seen at once by what reads its
-                // snapshot of the machine's settings, the Resource governor
-                // and the Audit log, the files it wrote before any failure
-                // included (ADR 0140).
-                self.settings.refresh_blocking();
-                self.settings.notify_written();
-                wrote?;
-                Ok((
-                    answer,
-                    Some(Made {
-                        layer,
-                        kind,
-                        details,
-                    }),
-                ))
+                let intent = self
+                    .publish_draft(&mut draft, layer, kind, details, Vec::new(), false)
+                    .map_err(|tracked| match tracked {
+                        TrackedRefused::Settings(err) => Refused::Settings(err),
+                        TrackedRefused::PublishFailed { error, .. } => Refused::File(error),
+                        TrackedRefused::Cancelled => Refused::File(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "settings edit cancelled before replacement",
+                        )),
+                        TrackedRefused::AuditUnconfirmed { error, .. } => {
+                            Refused::File(io::Error::other(error))
+                        }
+                    })?;
+                Ok((answer, Some(intent)))
             }
         }
     }
 
-    /// The lock beside the Operator policy, held until it drops. Blocking.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ADR 0140: a file opened on no counted row yet; the Shared paths audit moves it onto its counted function"
-    )]
-    fn lock(&self) -> io::Result<File> {
-        let folder = folder_of(self.settings.files().operator_policy());
-        durable::create_folder(folder)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(folder.join(LOCK_FILE))?;
-        file.lock()?;
-        Ok(file)
+    /// Tracked counterpart to [`Self::written_untracked`]. Blocking.
+    fn written_tracked<T, E: From<TrackedRefused>>(
+        &self,
+        change: impl FnOnce(&mut Draft<'_>) -> Result<TrackedChange<T>, E>,
+    ) -> Result<(T, Option<PendingIntent>), E> {
+        let lock_path = folder_of(self.settings.files().operator_policy()).join(LOCK_FILE);
+        let _lock = self.lock().map_err(|error| TrackedRefused::PublishFailed {
+            path: lock_path,
+            error,
+        })?;
+        if self.cancellation.is_cancelled() {
+            return Err(TrackedRefused::Cancelled.into());
+        }
+        let mut draft = Draft {
+            editor: self,
+            machine: None,
+            operator_policy: None,
+            user_configuration: None,
+        };
+        match change(&mut draft)? {
+            TrackedChange::Kept(answer) => Ok((answer, None)),
+            TrackedChange::Made {
+                answer,
+                layer,
+                kind,
+                details,
+                diff,
+            } => {
+                let intent = self.publish_draft(&mut draft, layer, kind, details, diff, true)?;
+                Ok((answer, Some(intent)))
+            }
+        }
     }
 
-    /// Records the change `made`; its failure comes after the change it
-    /// records, which is made.
-    async fn record(&self, made: Made) -> Result<(), Refused> {
+    /// Validates the drafted changes, checks cancellation, persists a
+    /// `Prepared` intent before replacement, replaces the settings file, marks
+    /// the intent `Published`, and refreshes the engine's settings snapshot.
+    /// Caller must hold [`LOCK_FILE`]. Blocking.
+    fn publish_draft(
+        &self,
+        draft: &mut Draft<'_>,
+        layer: SettingsLayer,
+        kind: &'static SharedTypeValue,
+        details: Value,
+        diff: Vec<SettingDiff>,
+        check_cancel: bool,
+    ) -> Result<PendingIntent, TrackedRefused> {
+        let target_path = target_path_for(&self.settings, layer).to_path_buf();
+        let (existed_before, digest_before, digest_after) = {
+            let drafted = draft.drafted(layer).map_err(|refused| match refused {
+                Refused::Settings(err) => TrackedRefused::Settings(err),
+                Refused::File(error) => TrackedRefused::PublishFailed {
+                    path: target_path.clone(),
+                    error,
+                },
+                Refused::Unrecorded(err) => TrackedRefused::PublishFailed {
+                    path: target_path.clone(),
+                    error: io::Error::other(err.to_string()),
+                },
+            })?;
+            drafted.changed = true;
+            (
+                drafted.found.is_some(),
+                policy_version(drafted.found.as_deref().unwrap_or_default()),
+                policy_version(&drafted.text),
+            )
+        };
+        draft.validate().map_err(|refused| match refused {
+            Refused::Settings(err) => TrackedRefused::Settings(err),
+            Refused::File(error) => TrackedRefused::PublishFailed {
+                path: target_path.clone(),
+                error,
+            },
+            Refused::Unrecorded(err) => TrackedRefused::PublishFailed {
+                path: target_path.clone(),
+                error: io::Error::other(err.to_string()),
+            },
+        })?;
+        if check_cancel && self.cancellation.is_cancelled() {
+            return Err(TrackedRefused::Cancelled);
+        }
+        let journal_path = journal_path_for(&self.settings);
+        let mut journal =
+            read_journal(&journal_path).map_err(|error| TrackedRefused::PublishFailed {
+                path: journal_path.clone(),
+                error,
+            })?;
+        reconcile_prepared(&mut journal, &self.settings);
+        ensure_journal_id(&mut journal, &journal_path, self.now);
+        journal.next_id += 1;
+        let id = journal.next_id;
+        let intent = PendingIntent {
+            id,
+            idempotency_key: format!("settings-edit:{}:{id}", journal.journal_id),
+            layer,
+            existed_before,
+            digest_before,
+            digest_after,
+            state: IntentState::Prepared,
+            person: self.person.clone(),
+            surface: self.surface,
+            time: self.now.to_string(),
+            kind: kind.name.to_owned(),
+            details,
+            diff,
+        };
+        journal.pending.push(intent.clone());
+        // Persist recoverable attribution proof BEFORE replacing the settings
+        // file: if proof cannot be stored, refuse before replacement (#4941).
+        write_journal(&journal_path, &journal).map_err(|error| TrackedRefused::PublishFailed {
+            path: journal_path.clone(),
+            error,
+        })?;
+
+        let replaced = draft.replace_files();
+        if let Err((failed_path, error)) = replaced {
+            journal.pending.retain(|entry| entry.id != id);
+            let _ = write_journal(&journal_path, &journal);
+            self.settings.refresh_blocking();
+            self.settings.notify_written();
+            return Err(TrackedRefused::PublishFailed {
+                path: failed_path,
+                error,
+            });
+        }
+
+        // The settings file replacement succeeded. Mark the intent `Published`
+        // before releasing the lock so even an immediate later edit or external
+        // overwrite cannot lose this original attribution (#4941).
+        if let Some(entry) = journal.pending.iter_mut().find(|entry| entry.id == id) {
+            entry.state = IntentState::Published;
+        }
+        let _ = write_journal(&journal_path, &journal);
+
+        // The engine's own write is seen at once by what reads its snapshot of
+        // the machine's settings, the Resource governor and the Audit log
+        // (ADR 0140).
+        self.settings.refresh_blocking();
+        self.settings.notify_written();
+
+        let mut published = intent;
+        published.state = IntentState::Published;
+        Ok(published)
+    }
+
+    /// The lock beside the Operator policy, held until it drops. Blocking.
+    fn lock(&self) -> io::Result<File> {
+        lock_settings(&self.settings)
+    }
+
+    /// Records `intent` idempotently into the Audit log and clears it from the
+    /// recovery journal once confirmed.
+    async fn record_intent(
+        &self,
+        intent: PendingIntent,
+        honor_cancel: bool,
+    ) -> Result<(), RecordIntentError> {
+        if honor_cancel && self.cancellation.is_cancelled() {
+            return Err(RecordIntentError::Cancelled);
+        }
         let origin = Origin {
             actor: Actor::Person {
-                name: self.person.clone(),
+                name: intent.person.clone(),
             },
-            surface: Some(self.surface),
-            layer: Some(made.layer),
+            surface: Some(intent.surface),
+            layer: Some(intent.layer),
             run_id: None,
         };
-        self.audit
-            .record(&origin, made.kind, made.details, self.now)
-            .await
-            .map(drop)
-            .map_err(Refused::Unrecorded)
+        let time = intent.time.parse::<jiff::Timestamp>().unwrap_or(self.now);
+        let record_fut = self.audit.record_idempotent(
+            intent.idempotency_key.clone(),
+            origin,
+            intent.kind.clone(),
+            intent.details.clone(),
+            time,
+        );
+        let outcome = if honor_cancel {
+            tokio::select! {
+                biased;
+                res = record_fut => res.map_err(RecordIntentError::Audit),
+                () = self.cancellation.cancelled() => Err(RecordIntentError::Cancelled),
+            }
+        } else {
+            record_fut.await.map_err(RecordIntentError::Audit)
+        };
+        outcome?;
+        clear_confirmed_intent(&self.settings, &self.owner, intent).await;
+        Ok(())
     }
+}
+
+enum RecordIntentError {
+    Audit(AuditError),
+    Cancelled,
+}
+
+/// Recovers any pending settings-edit Audit intents left behind by an earlier
+/// crash, cancellation after replacement, or Audit storage outage (#4941).
+/// Fast-paths with zero locks and zero SQLite calls when no pending intents
+/// exist on disk.
+pub(crate) async fn recover_pending(settings: &Settings, audit: &AuditLog, owner: &Arc<TaskOwner>) {
+    let journal_path = journal_path_for(settings);
+    let settings_for_load = settings.clone();
+    let pending: Vec<PendingIntent> = owner
+        .blocking(move || {
+            // Fast path: atomic rename guarantees a complete file if present.
+            if !has_pending_intents_fast(&journal_path) {
+                return Vec::new();
+            }
+            let Ok(_lock) = lock_settings(&settings_for_load) else {
+                return Vec::new();
+            };
+            let Ok(mut journal) = read_journal(&journal_path) else {
+                return Vec::new();
+            };
+            if reconcile_prepared(&mut journal, &settings_for_load) {
+                let _ = write_journal(&journal_path, &journal);
+            }
+            journal
+                .pending
+                .into_iter()
+                .filter(|entry| entry.state == IntentState::Published)
+                .collect()
+        })
+        .await;
+
+    for intent in pending {
+        let origin = Origin {
+            actor: Actor::Person {
+                name: intent.person.clone(),
+            },
+            surface: Some(intent.surface),
+            layer: Some(intent.layer),
+            run_id: None,
+        };
+        let Ok(time) = intent.time.parse::<jiff::Timestamp>() else {
+            continue;
+        };
+        match audit
+            .record_idempotent(
+                intent.idempotency_key.clone(),
+                origin,
+                intent.kind.clone(),
+                intent.details.clone(),
+                time,
+            )
+            .await
+        {
+            Ok(_) => {
+                clear_confirmed_intent(settings, owner, intent).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    intent_id = intent.id,
+                    "pending settings-edit Audit recovery failed; it will retry on next restart or edit"
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Removes a confirmed `intent` from the durable journal under lock and records
+/// confirmed Operator policy publication evidence for `#4942`.
+async fn clear_confirmed_intent(
+    settings: &Settings,
+    owner: &Arc<TaskOwner>,
+    intent: PendingIntent,
+) {
+    let settings_clone = settings.clone();
+    owner
+        .blocking(move || {
+            let Ok(_lock) = lock_settings(&settings_clone) else {
+                return;
+            };
+            let journal_path = journal_path_for(&settings_clone);
+            let Ok(mut journal) = read_journal(&journal_path) else {
+                return;
+            };
+            let before_len = journal.pending.len();
+            journal.pending.retain(|entry| entry.id != intent.id);
+            if intent.layer == SettingsLayer::OperatorPolicy {
+                let publication = ConfirmedPolicyPublication {
+                    digest_before: intent.digest_before,
+                    digest_after: intent.digest_after,
+                    person: intent.person,
+                    surface: intent.surface,
+                };
+                if !journal.confirmed_policies.contains(&publication) {
+                    journal.confirmed_policies.push(publication);
+                    if journal.confirmed_policies.len() > MAX_CONFIRMED_POLICIES {
+                        let excess = journal.confirmed_policies.len() - MAX_CONFIRMED_POLICIES;
+                        journal.confirmed_policies.drain(..excess);
+                    }
+                }
+            }
+            if journal.pending.len() != before_len || intent.layer == SettingsLayer::OperatorPolicy
+            {
+                let _ = write_journal(&journal_path, &journal);
+            }
+        })
+        .await;
+}
+
+/// Lock-free fast-path check for whether `journal_path` exists and holds any
+/// pending intents.
+fn has_pending_intents_fast(journal_path: &Path) -> bool {
+    match read(journal_path) {
+        Ok(Some(text)) => serde_json::from_str::<AuditJournal>(&text)
+            .is_ok_and(|journal| !journal.pending.is_empty()),
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Reconciles any `Prepared` intents left by a crash between intent write and
+/// `mark_published`: if the target file on disk already matches `digest_after`
+/// (and changed from `digest_before` or was newly created), promotes the intent
+/// to `Published`; otherwise discards it because replacement never happened.
+/// Returns `true` when `journal` was modified.
+fn reconcile_prepared(journal: &mut AuditJournal, settings: &Settings) -> bool {
+    let mut changed = false;
+    let mut keep = Vec::with_capacity(journal.pending.len());
+    for mut intent in journal.pending.drain(..) {
+        if intent.state == IntentState::Prepared {
+            let path = target_path_for(settings, intent.layer);
+            match read(path) {
+                Ok(on_disk) => {
+                    let on_disk_digest = policy_version(on_disk.as_deref().unwrap_or_default());
+                    let replaced = on_disk_digest == intent.digest_after
+                        && (intent.digest_before != intent.digest_after
+                            || (!intent.existed_before && on_disk.is_some()));
+                    changed = true;
+                    if replaced {
+                        intent.state = IntentState::Published;
+                        keep.push(intent);
+                    }
+                }
+                Err(_) => {
+                    // Cannot inspect target file right now; keep Prepared intent.
+                    keep.push(intent);
+                }
+            }
+        } else {
+            keep.push(intent);
+        }
+    }
+    journal.pending = keep;
+    changed
+}
+
+fn ensure_journal_id(journal: &mut AuditJournal, journal_path: &Path, now: jiff::Timestamp) {
+    if journal.journal_id.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(journal_path.to_string_lossy().as_bytes());
+        hasher.update(now.as_nanosecond().to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        journal.journal_id = HEXLOWER.encode(&digest[..8]);
+    }
+}
+
+fn journal_path_for(settings: &Settings) -> PathBuf {
+    folder_of(settings.files().operator_policy()).join(JOURNAL_FILE)
+}
+
+fn target_path_for(settings: &Settings, layer: SettingsLayer) -> &Path {
+    match layer {
+        SettingsLayer::OperatorPolicy => settings.files().operator_policy(),
+        _ => settings.files().user_configuration(),
+    }
+}
+
+fn read_journal(path: &Path) -> io::Result<AuditJournal> {
+    match read(path)? {
+        None => Ok(AuditJournal::default()),
+        Some(text) => serde_json::from_str(&text).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("settings Audit recovery journal is invalid: {error}"),
+            )
+        }),
+    }
+}
+
+fn write_journal(path: &Path, journal: &AuditJournal) -> io::Result<()> {
+    let bytes = serde_json::to_vec(journal)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    durable::create_folder(folder_of(path))?;
+    durable::replace(path, &bytes)
+}
+
+/// The lock beside the Operator policy, held until it drops. Blocking.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0140: a file opened on no counted row yet; the Shared paths audit moves it onto its counted function"
+)]
+fn lock_settings(settings: &Settings) -> io::Result<File> {
+    let folder = folder_of(settings.files().operator_policy());
+    durable::create_folder(folder)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join(LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// The machine's settings files as one edit reads and changes them, under
@@ -379,10 +929,9 @@ impl Draft<'_> {
         Ok(slot.as_mut().expect("invariant: read just above"))
     }
 
-    /// Reads each changed file back, resolves the machine's layers so
-    /// changed when the editor resolves, then replaces each changed file.
-    /// Blocking.
-    fn write(&mut self) -> Result<(), Refused> {
+    /// Reads each changed file back and resolves the machine's layers so
+    /// changed when the editor resolves. Blocking.
+    fn validate(&mut self) -> Result<(), Refused> {
         let changed =
             |drafted: &Option<Drafted>| drafted.as_ref().is_some_and(|drafted| drafted.changed);
         let policy = changed(&self.operator_policy)
@@ -423,14 +972,22 @@ impl Draft<'_> {
             };
             resolve(&layers, product, product)?;
         }
+        Ok(())
+    }
+
+    /// Replaces each changed file atomically via [`durable::replace`].
+    /// Blocking.
+    fn replace_files(&self) -> Result<(), (PathBuf, io::Error)> {
         let files = self.editor.settings.files();
         for (drafted, path) in [
             (&self.operator_policy, files.operator_policy()),
             (&self.user_configuration, files.user_configuration()),
         ] {
             if let Some(drafted) = drafted.as_ref().filter(|drafted| drafted.changed) {
-                durable::create_folder(folder_of(path))?;
-                durable::replace(path, drafted.text.as_bytes())?;
+                durable::create_folder(folder_of(path))
+                    .map_err(|error| (path.to_path_buf(), error))?;
+                durable::replace(path, drafted.text.as_bytes())
+                    .map_err(|error| (path.to_path_buf(), error))?;
             }
         }
         Ok(())

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use goodfetch_protocol::connection::{
-    CANCEL, CancelParams, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
+    CANCEL, CancelParams, CancelledBy, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
 };
 use goodfetch_protocol::events::{
     CREDIT, CreditParams, EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams,
@@ -26,8 +26,8 @@ use tokio_util::task::TaskTracker;
 use tokio_util::time::{DelayQueue, delay_queue};
 
 use super::admission::{
-    ActiveDeadline, ActorEvent, Admission, InFlightCap, Permit, connection_closed_error,
-    deadline_exceeded_error, now,
+    ActiveDeadline, ActorEvent, Admission, InFlightCap, Permit, cancelled_call_error,
+    connection_closed_error, deadline_exceeded_error, now,
 };
 use super::write_queue::{self, Frame, WriteQueue};
 use super::{
@@ -62,6 +62,7 @@ struct ActiveCall {
     sequence: Option<SequenceState>,
     seq: u64,
     cancellable: bool,
+    cancel_sent: bool,
     permit: Permit,
 }
 
@@ -259,6 +260,9 @@ impl Actor {
                 ActorEvent::Cancel { id } => {
                     self.handle_cancel(id, writes);
                 }
+                ActorEvent::RequestCancel { id } => {
+                    self.handle_request_cancel(id, writes);
+                }
                 ActorEvent::Close => return false,
             }
         }
@@ -277,7 +281,7 @@ impl Actor {
         if let Some(active) = self.active.remove(&id) {
             // Send $/cancel only if the catalog marks the operation cancellable;
             // retain the in_flight slot until the engine replies or link ends.
-            if active.cancellable {
+            if active.cancellable && !active.cancel_sent {
                 let cancel_params = serde_json::to_value(CancelParams {
                     id: RequestId::Number(id),
                 })
@@ -287,6 +291,36 @@ impl Actor {
                 }
             }
             drop(active);
+        }
+    }
+
+    fn handle_request_cancel(&mut self, id: i64, writes: &WriteQueue) {
+        if let Some(mut queued) = self.queued.remove(&id) {
+            if let Some(key) = queued.delay_key.take() {
+                let _ = self.deadlines.try_remove(&key);
+            }
+            let reply = queued.reply;
+            drop(queued.frame);
+            drop(queued.permit);
+            drop(queued.progress);
+            let _ = reply.send(Err(cancelled_call_error(
+                CancelledBy::Client,
+                "The continued call was cancelled before dispatch.",
+            )));
+            return;
+        }
+        if let Some(active) = self.active.get_mut(&id)
+            && active.cancellable
+            && !active.cancel_sent
+        {
+            active.cancel_sent = true;
+            let cancel_params = serde_json::to_value(CancelParams {
+                id: RequestId::Number(id),
+            })
+            .expect("invariant: CancelParams serializes");
+            if let Ok(line) = encode_notification(CANCEL, cancel_params) {
+                let _ = writes.send_control(line);
+            }
         }
     }
 
@@ -427,6 +461,7 @@ impl Actor {
                 sequence: sequence_state,
                 seq: 0,
                 cancellable: queued.cancellable,
+                cancel_sent: false,
                 permit: queued.permit,
             },
         );
@@ -599,7 +634,7 @@ impl Actor {
                 && event.level == LogLevel::Warn
             {
                 let msg = format!("warning: {}", event.message);
-                self.broadcast_progress(None, None, &msg);
+                self.broadcast_progress(None, None, None, &msg);
             }
         } else if notification.method == RUN_PROGRESS.name {
             self.dispatch_event(RUN_PROGRESS.name, &params);
@@ -609,7 +644,23 @@ impl Actor {
                 .and_then(Value::as_str)
                 .map_or_else(|| params.to_string(), str::to_owned);
             let run_id = params.get("run_id").and_then(Value::as_str);
-            self.broadcast_progress(run_id, None, &format!("warning: {text}"));
+            let call_id = params
+                .get("call_id")
+                .or_else(|| params.get("id"))
+                .and_then(Value::as_i64);
+            self.broadcast_progress(run_id, call_id, None, &format!("warning: {text}"));
+        } else if notification.method == "$/progress" || notification.method == "progress" {
+            let text = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("progress");
+            let run_id = params.get("run_id").and_then(Value::as_str);
+            let call_id = params
+                .get("call_id")
+                .or_else(|| params.get("id"))
+                .and_then(Value::as_i64);
+            let position = params.get("position").and_then(Value::as_u64);
+            self.broadcast_progress(run_id, call_id, position, text);
         }
     }
 
@@ -624,10 +675,10 @@ impl Actor {
                         self.config.product,
                         self.config.live_view_base_url.as_deref(),
                     );
-                    self.broadcast_progress(Some(&run_id), Some(progress.position), &message);
+                    self.broadcast_progress(Some(&run_id), None, Some(progress.position), &message);
                 }
                 let summary = format_run_progress(&progress);
-                self.broadcast_progress(Some(&run_id), Some(progress.position), &summary);
+                self.broadcast_progress(Some(&run_id), None, Some(progress.position), &summary);
             }
         } else if event_name == NEEDS_YOU_CHANGED.name {
             let run_id = data.get("run_id").and_then(Value::as_str);
@@ -640,41 +691,66 @@ impl Actor {
             let message = format!(
                 "Waiting for a person ({kind}): open {link} or run `{executable} needs-you answer`."
             );
-            self.broadcast_progress(run_id, None, &message);
+            self.broadcast_progress(run_id, None, None, &message);
         } else if event_name == "warning" {
             let run_id = data.get("run_id").and_then(Value::as_str);
+            let call_id = data
+                .get("call_id")
+                .or_else(|| data.get("id"))
+                .and_then(Value::as_i64);
             let text = data
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| data.to_string(), str::to_owned);
-            self.broadcast_progress(run_id, None, &format!("warning: {text}"));
+            self.broadcast_progress(run_id, call_id, None, &format!("warning: {text}"));
         }
     }
 
-    fn broadcast_progress(&mut self, run_id: Option<&str>, position: Option<u64>, message: &str) {
-        for active in self.active.values_mut() {
-            let matches_run = match (run_id, active.run_id.as_deref()) {
-                (Some(ev_run), Some(call_run)) => ev_run == call_run,
-                _ => true,
-            };
-            if !matches_run {
-                continue;
+    fn broadcast_progress(
+        &mut self,
+        run_id: Option<&str>,
+        call_id: Option<i64>,
+        position: Option<u64>,
+        message: &str,
+    ) {
+        if let Some(target_id) = call_id {
+            if let Some(active) = self.active.get_mut(&target_id) {
+                deliver_progress(active, position, message);
             }
-            if let Some(sink) = &active.progress {
-                active.seq += 1;
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "MCP progress is an f64 counter; sequence counts stay well within 53-bit precision"
-                )]
-                let progress_value =
-                    position.map_or(active.seq as f64, |p| p.max(active.seq) as f64);
-                let _ = sink.try_send(ProgressUpdate {
-                    progress: progress_value,
-                    total: None,
-                    message: message.to_owned(),
-                });
-            }
+            return;
         }
+        if let Some(ev_run) = run_id {
+            for active in self.active.values_mut() {
+                if active.run_id.as_deref() == Some(ev_run) {
+                    deliver_progress(active, position, message);
+                }
+            }
+            return;
+        }
+        // Untargeted notifications (such as `$/log` warnings) are never
+        // broadcast across callers or concurrent invocations.
+        if !self.admission.is_shared_across_callers()
+            && self.active.len() == 1
+            && let Some(active) = self.active.values_mut().next()
+        {
+            deliver_progress(active, position, message);
+        }
+    }
+}
+
+fn deliver_progress(active: &mut ActiveCall, position: Option<u64>, message: &str) {
+    if let Some(sink) = &active.progress {
+        active.seq += 1;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "MCP progress is an f64 counter; sequence counts stay well within 53-bit precision"
+        )]
+        let progress_value = position.map_or(active.seq as f64, |p| p.max(active.seq) as f64);
+        let _ = sink.try_send(ProgressUpdate {
+            progress: progress_value,
+            total: None,
+            message: message.to_owned(),
+        });
     }
 }
 

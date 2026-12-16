@@ -69,6 +69,7 @@ fn main() {
                 version: "0.1.0".to_owned(),
                 profile,
                 resources: ResourceStore::default(),
+                continuation: None,
             },
             engine,
         );

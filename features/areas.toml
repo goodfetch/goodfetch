@@ -320,6 +320,11 @@ prefix = "connection_overloaded"
 [[area]]
 number = 11
 kind = "error"
+prefix = "continuation_"
+
+[[area]]
+number = 11
+kind = "error"
 prefix = "crawl_not_importable"
 
 [[area]]

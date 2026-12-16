@@ -10,7 +10,7 @@ use super::super::dag::{
     FatalGateError, HaltKind, NonRustScope, RawExecutionResult, RecordStatus, StepAction,
     StepExecutionRequest,
 };
-use super::super::steps::Form;
+use super::super::steps::{Form, Step};
 use super::ProcessStepExecutor;
 use super::args::ChunkedPaths;
 use super::evidence::append_non_junit_failure;
@@ -54,7 +54,7 @@ impl ProcessStepExecutor {
         // only (passing the head's order seed without `--shuffled-all` widening
         // to untouched packages). Full `Action::Run`, `Form::All` (`T3`),
         // `Batch`, `Changed`, and `Release` keep full-workspace `--shuffled-all`.
-        if step_name != "t2-suite"
+        if !Step::is_t2_suite_name(step_name)
             || self.form != Form::T2
             || self.layer == "release"
             || request.action != StepAction::Part
@@ -210,7 +210,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         metadata_dir: &Path,
     ) -> Result<i32, FatalGateError> {
-        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let nextest_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
         let rel_dir = metadata_dir
             .strip_prefix(&self.root)
             .unwrap_or(metadata_dir)
@@ -393,7 +393,7 @@ impl ProcessStepExecutor {
                 paths.quarantine_file,
                 paths.t2_metadata_dir,
             )?)
-        } else if matches!(step_name, "t2-suite" | "pre-merge")
+        } else if Step::from_name(step_name).is_some_and(Step::is_suite_step)
             && (!rust_crates.is_empty() || request.action == StepAction::Run)
         {
             Some(self.prepare_nextest_metadata(step_name, paths.t2_metadata_dir)?)
@@ -417,7 +417,7 @@ impl ProcessStepExecutor {
         &self,
         step_name: &str,
     ) -> Result<(i32, Vec<&'static str>), FatalGateError> {
-        if step_name != "t2-suite"
+        if !Step::is_t2_suite_name(step_name)
             || self.form != Form::T2
             || self.layer == "release"
             || self.interrupted()

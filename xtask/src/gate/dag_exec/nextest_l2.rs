@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::super::dag::{FatalGateError, HaltKind};
 use super::super::journal::{AttemptSideFragments, JournalRunner};
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     L2Plan, SubblockSession, materialize_filter_invocations, subblock_suite_for,
 };
@@ -53,7 +54,7 @@ impl ProcessStepExecutor {
             return;
         }
         let suite = subblock_suite_for(step_name, self.form, self.layer_enum());
-        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let nextest_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
         let test_records_dir = self.root.join("target/test-records");
         let records_opt = (step_name == "pre-merge" && test_records_dir.is_dir())
             .then_some(test_records_dir.as_path());
@@ -85,7 +86,7 @@ impl ProcessStepExecutor {
         paths: &ChunkedPaths<'_>,
     ) -> Option<Vec<(String, L2Plan)>> {
         let suite = subblock_suite_for(step_name, self.form, self.layer_enum());
-        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let nextest_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
         let guard = self.subblock.lock().ok()?;
         let session = guard.as_ref()?;
         let crates_with_journal: BTreeSet<&str> = rust_crates

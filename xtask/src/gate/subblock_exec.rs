@@ -32,7 +32,7 @@ use super::journal::{
 };
 use super::plan::Layer;
 use super::runs::{self, Key};
-use super::steps::Form;
+use super::steps::{Form, Step};
 use super::subblock_cache::{
     LookupOutcome, MaterializeTarget, MaterializedSubblock, RecordInput, RustdocStatus,
     SideFragments, SubblockCachePolicy, SubblockRunMode, SubblockStore,
@@ -448,12 +448,12 @@ impl SubblockSession {
             layer: self.layer,
             nextest_profile: nextest_profile.map(str::to_owned),
             cargo_profile: Some(self.cargo_profile().to_owned()),
-            vitest_t2_tags_filter: (step == "t2-suite" || suite == SubblockSuite::T2)
+            vitest_t2_tags_filter: (Step::is_t2_suite_name(step) || suite == SubblockSuite::T2)
                 .then(|| self.vitest_t2_tags_filter.clone())
                 .flatten(),
-            pytest_t2_attached: !(step == "t2-suite" || suite == SubblockSuite::T2)
+            pytest_t2_attached: !(Step::is_t2_suite_name(step) || suite == SubblockSuite::T2)
                 || self.pytest_t2_attached,
-            mcp_conformance_t2: !(step == "t2-suite" || suite == SubblockSuite::T2)
+            mcp_conformance_t2: !(Step::is_t2_suite_name(step) || suite == SubblockSuite::T2)
                 || self.mcp_conformance_t2,
             docs_samples_expected_products,
             docs_axe_separate: is_website_playwright.then(|| "1".to_owned()),
@@ -1146,7 +1146,7 @@ impl SubblockSession {
         };
         let mut extra_args = Vec::new();
         let mut combined_env: Vec<(&str, &str)> = extra_env.to_vec();
-        if step == "t2-suite" {
+        if Step::is_t2_suite_name(step) {
             let (t2_args, t2_env) = inventory::t2_listing_exclusions(
                 runner,
                 self.vitest_t2_tags_filter.as_deref(),
@@ -1907,7 +1907,7 @@ impl SubblockSession {
         filter_root: &Path,
         retried_subblocks: &BTreeSet<String>,
     ) -> Result<Option<NextestChunkRetryPlan>> {
-        if step != "t2-suite" || chunk_crates.is_empty() || !xml_path.is_file() {
+        if !Step::is_t2_suite_name(step) || chunk_crates.is_empty() || !xml_path.is_file() {
             return Ok(None);
         }
         let Some(known) = self.read_known_failures() else {
@@ -2015,7 +2015,7 @@ impl SubblockSession {
         filter_root: &Path,
         retried_subblocks: &BTreeSet<String>,
     ) -> Result<Option<NonRustRetryPlan>> {
-        if step != "t2-suite" || !xml_path.is_file() {
+        if !Step::is_t2_suite_name(step) || !xml_path.is_file() {
             return Ok(None);
         }
         let Some(known) = self.read_known_failures() else {
@@ -2137,7 +2137,7 @@ impl SubblockSession {
         filter_dir: &Path,
         already_retried: bool,
     ) -> Result<Option<IsolatedRetryPlan>> {
-        if spec.step != "t2-suite" || already_retried {
+        if !Step::is_t2_suite_name(&spec.step) || already_retried {
             return Ok(None);
         }
         let Some(known) = self.read_known_failures() else {
@@ -2193,7 +2193,7 @@ impl SubblockSession {
         log_text: &str,
         retried_subblocks: &BTreeSet<String>,
     ) -> Result<Option<Vec<(String, IsolatedRetryPlan)>>> {
-        if step != "t2-suite"
+        if !Step::is_t2_suite_name(step)
             || crates.is_empty()
             || log_text.contains("could not compile")
             || log_text.contains("error: could not compile")
@@ -2429,10 +2429,10 @@ pub(super) fn subblock_suite_for(step: &str, form: Form, layer: Layer) -> Subblo
     if matches!(layer, Layer::Release) {
         return SubblockSuite::Release;
     }
-    match step {
-        "quick" => SubblockSuite::Quick,
-        "t2-suite" => SubblockSuite::T2,
-        "pre-merge" => SubblockSuite::PreMerge,
+    match Step::from_name(step) {
+        Some(Step::Quick) => SubblockSuite::Quick,
+        Some(Step::T2Suite) => SubblockSuite::T2,
+        Some(Step::PreMerge) => SubblockSuite::PreMerge,
         _ => match form {
             Form::Quick => SubblockSuite::Quick,
             Form::T2 => SubblockSuite::T2,

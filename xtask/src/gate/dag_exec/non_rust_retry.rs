@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::super::dag::{FatalGateError, RawExecutionResult, StepExecutionRequest};
 use super::super::journal::JournalRunner;
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     IsolatedRetryPlan, materialize_filter_invocations, stage_single_runner_evidence_with_status,
     subblock_suite_for,
@@ -25,7 +26,8 @@ impl NonRustSubExecutor {
         io: NonRustUnitIo<'_>,
         current_rc: i32,
     ) -> Result<Option<(i32, bool)>, FatalGateError> {
-        if self.step_name != "t2-suite" || current_rc == 0 || self.parent.interrupted() {
+        if !Step::is_t2_suite_name(&self.step_name) || current_rc == 0 || self.parent.interrupted()
+        {
             return Ok(Some((current_rc, false)));
         }
         let Some(retry_plan) = self.inspect_non_rust_journal_retry(
@@ -148,7 +150,7 @@ impl NonRustSubExecutor {
         io: NonRustUnitIo<'_>,
         elapsed: u64,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
-        if self.step_name != "t2-suite"
+        if !Step::is_t2_suite_name(&self.step_name)
             || !self
                 .parent
                 .require_evidence_manifest(&self.step_name, ev_dir)
@@ -420,7 +422,7 @@ impl NonRustSubExecutor {
         io: NonRustUnitIo<'_>,
         elapsed: u64,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
-        if self.step_name != "t2-suite" || raw_status == 0 {
+        if !Step::is_t2_suite_name(&self.step_name) || raw_status == 0 {
             return Ok(None);
         }
         let (Some(runner), Some(ev_dir_str), Some(xml_path)) =

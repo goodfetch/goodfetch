@@ -48,7 +48,7 @@ use super::dag::{
     parse_listing, schedule_dag_with_pool,
 };
 use super::plan::Layer;
-use super::steps::{Form, Kind, Stage};
+use super::steps::{Form, Kind, Stage, Step};
 use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{SessionParams, SubblockSession};
 use crate::environment::Environment;
@@ -228,17 +228,17 @@ impl StepExecutor for ProcessStepExecutor {
     ) -> Result<RawExecutionResult, FatalGateError> {
         let node = &request.node;
         let step = node.name.as_str();
-        if matches!(step, "pre-merge" | "t2-suite") && node.kind == Kind::Step {
+        if Step::from_name(step).is_some_and(Step::is_suite_step) && node.kind == Kind::Step {
             return self.execute_suite(request);
         }
-        if step == "docs-site-axe" && node.kind == Kind::Step {
+        if step == Step::DocsSiteAxe.name() && node.kind == Kind::Step {
             return self.execute_docs_site_axe(request);
         }
         if node.kind == Kind::Step && self.has_subblock_session() {
-            match step {
-                "quick" => return self.execute_quick_with_l1(request),
-                "smoke-journeys" => return self.execute_smoke_journeys_with_l1(request),
-                "stress" => return self.execute_stress_with_l1(request),
+            match Step::from_name(step) {
+                Some(Step::Quick) => return self.execute_quick_with_l1(request),
+                Some(Step::SmokeJourneys) => return self.execute_smoke_journeys_with_l1(request),
+                Some(Step::Stress) => return self.execute_stress_with_l1(request),
                 _ => {}
             }
         }

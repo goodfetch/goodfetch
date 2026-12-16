@@ -1220,10 +1220,7 @@ fn resolve_part_members(
     node: &DagNode,
     plan: &KeyValues,
 ) -> Result<(StepAction, Vec<String>, Option<String>), FatalGateError> {
-    if !matches!(
-        node.name.as_str(),
-        "pre-merge" | "t2-suite" | "stress" | "quick"
-    ) {
+    if !Step::from_name(&node.name).is_some_and(Step::per_member) {
         return Err(FatalGateError {
             exit_code: 1,
             message: format!(

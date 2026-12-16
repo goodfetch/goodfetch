@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::super::dag::{FatalGateError, HaltKind, RecordStatus, StepAction, StepExecutionRequest};
 use super::super::journal::JournalRunner;
 use super::super::nextest_plan;
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     ENV_RESUME_FILTER_FILE, IsolatedRetryPlan, materialize_filter_invocations,
     stage_single_runner_evidence_with_status, subblock_suite_for,
@@ -366,7 +367,7 @@ impl ProcessStepExecutor {
             refs_file,
             l1_state,
         );
-        if step_name == "t2-suite"
+        if Step::is_t2_suite_name(step_name)
             && chunk_status != 0
             && !chunk_compile_error
             && !chunk_manifest_missing
@@ -421,7 +422,7 @@ impl ProcessStepExecutor {
         paths: &ChunkedPaths<'_>,
         state: &mut ChunkedSuiteState,
     ) -> Result<Option<(i32, bool)>, FatalGateError> {
-        if step_name != "t2-suite" || current.0 == 0 || current.1 || self.interrupted() {
+        if !Step::is_t2_suite_name(step_name) || current.0 == 0 || current.1 || self.interrupted() {
             return Ok(Some(current));
         }
         let target = self.root.join("target");
@@ -874,7 +875,7 @@ impl ProcessStepExecutor {
         } else {
             RecordStatus::Fail
         };
-        if step_name == "t2-suite" && !chunk_compile_error && !chunk_manifest_missing {
+        if Step::is_t2_suite_name(step_name) && !chunk_compile_error && !chunk_manifest_missing {
             let outcome = self.evaluate_t2_ratchet(
                 step_name,
                 chunk_status,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::super::dag::{StepAction, StepExecutionRequest};
 use super::super::plan::StepScopeKind;
-use super::super::steps::Form;
+use super::super::steps::{Form, Step};
 use super::super::subblock_exec::is_unowned_sentinel;
 use super::super::subblock_key::StressTier;
 use crate::runners::Runner;
@@ -218,7 +218,7 @@ pub(super) fn build_rust_chunk_env(
                 .to_string(),
         ));
     }
-    let required_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+    let required_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
     append_prebuilt_nextest_env(
         paths.t2_metadata_dir,
         expected_head,

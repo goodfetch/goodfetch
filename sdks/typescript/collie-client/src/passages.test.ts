@@ -56,7 +56,15 @@ async function openPage() {
 
   const startRun = connection.start();
   const runReq = await engine.next();
-  engine.send({ id: runReq["id"], result: { run_id: "run-passages" } });
+  engine.send({
+    id: runReq["id"],
+    result: {
+      run_id: "run-passages",
+      started_as: "new",
+      lifecycle: "running",
+      needs: "collie",
+    },
+  });
   const run = await startRun;
 
   const newSession = run.newSession();
@@ -70,6 +78,27 @@ async function openPage() {
   const page = await newPage;
 
   return { engine, connection, page };
+}
+
+async function closePage(
+  engine: ReturnType<typeof playedEngine>,
+  connection: ClientConnection,
+): Promise<void> {
+  const closing = connection.close();
+  const abortReq = await engine.next();
+  engine.send({
+    id: abortReq["id"],
+    result: {
+      run_id: "run-passages",
+      lifecycle: "stopped",
+      verdict: "verified",
+      completeness: "complete",
+      started_at: "2026-01-01T00:00:00Z",
+      ended_at: "2026-01-01T00:00:00Z",
+      usage: {},
+    },
+  });
+  await closing;
 }
 
 describe("Page.formats passages, resolve, selection, refusal, and cancellation", () => {
@@ -212,8 +241,7 @@ describe("Page.formats passages, resolve, selection, refusal, and cancellation",
       expect(resolved?.sourceSha256).toBe(SAMPLE_DIGEST);
       expect(resolved?.headingPath).toEqual(["Notes"]);
     } finally {
-      engine.end();
-      await connection.close().catch(() => {});
+      await closePage(engine, connection);
     }
   });
 
@@ -249,8 +277,7 @@ describe("Page.formats passages, resolve, selection, refusal, and cancellation",
       expect(err.retryable).toBe(false);
       expect(err.details?.reason).toBe("source_changed");
     } finally {
-      engine.end();
-      await connection.close().catch(() => {});
+      await closePage(engine, connection);
     }
   });
 
@@ -275,8 +302,7 @@ describe("Page.formats passages, resolve, selection, refusal, and cancellation",
         params: { id: call["id"] },
       });
     } finally {
-      engine.end();
-      await connection.close().catch(() => {});
+      await closePage(engine, connection);
     }
   });
 });

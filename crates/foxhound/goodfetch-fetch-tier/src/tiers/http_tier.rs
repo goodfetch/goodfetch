@@ -582,6 +582,51 @@ fn wrap_warc_if_all(
     }
 }
 
+/// The Run's base site transport and optional proxy registries selected during
+/// [`HttpTier::build`].
+struct RunSiteTransport {
+    site_transport: Arc<dyn Transport>,
+    proxies: Option<SessionProxies>,
+    run_proxy: Option<Arc<Proxied>>,
+}
+
+fn select_run_site_transport(
+    transport_override: Option<&Arc<dyn Transport>>,
+    run: &Arc<BrowserRun>,
+    settings: &Resolved,
+    config: &TransportConfig,
+    presents: Option<&TransportIdentity>,
+    reqwest: Reqwest,
+) -> RunSiteTransport {
+    match transport_override {
+        Some(transport) => RunSiteTransport {
+            site_transport: Arc::clone(transport),
+            proxies: None,
+            run_proxy: None,
+        },
+        None if proxied(settings).is_some() => {
+            let proxies = SessionProxies::new(
+                run,
+                settings,
+                config.clone(),
+                presents.cloned(),
+                Arc::new(reqwest),
+            );
+            let run_proxy = proxies.of_run();
+            RunSiteTransport {
+                site_transport: Arc::clone(&run_proxy) as Arc<dyn Transport>,
+                proxies: Some(proxies),
+                run_proxy: Some(run_proxy),
+            }
+        }
+        None => RunSiteTransport {
+            site_transport: Arc::new(reqwest),
+            proxies: None,
+            run_proxy: None,
+        },
+    }
+}
+
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
 const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
@@ -638,26 +683,18 @@ impl HttpTier {
             .with_resend_trace(resend_trace.clone());
         let addresses = reqwest.address_check();
         let bridge_upstream = reqwest.bridge_upstream();
-        let (site_transport, proxies, run_proxy): (Arc<dyn Transport>, _, _) =
-            match transport_override {
-                Some(transport) => (Arc::clone(transport), None, None),
-                None if proxied(settings).is_some() => {
-                    let proxies = SessionProxies::new(
-                        run,
-                        settings,
-                        config.clone(),
-                        presents.clone(),
-                        Arc::new(reqwest),
-                    );
-                    let run_proxy = proxies.of_run();
-                    (
-                        Arc::clone(&run_proxy) as Arc<dyn Transport>,
-                        Some(proxies),
-                        Some(run_proxy),
-                    )
-                }
-                None => (Arc::new(reqwest), None, None),
-            };
+        let RunSiteTransport {
+            site_transport,
+            proxies,
+            run_proxy,
+        } = select_run_site_transport(
+            transport_override,
+            run,
+            settings,
+            &config,
+            presents.as_ref(),
+            reqwest,
+        );
         let bounds = FetchBounds::of(settings);
         let backend = configured_backend(
             transport_override.is_some(),

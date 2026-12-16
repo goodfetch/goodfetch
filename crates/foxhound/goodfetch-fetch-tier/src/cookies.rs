@@ -22,7 +22,6 @@ use crate::sync::Mutex;
 use cookie_store::{Cookie, RawCookie};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::page::SessionId;
 use url::Url;
 

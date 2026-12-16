@@ -285,7 +285,10 @@ class AsyncCrawlRunView(AsyncRunView):
         max_pages: int | None = None,
         max_bytes: int | None = None,
     ) -> AsyncStaticExport:
-        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+        """Exports a crawl Run's captures to a static HTML folder.
+
+        Export a crawl Run's captures to a sanitized offline static HTML folder
+        with hashes and missing report.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -543,7 +546,10 @@ class CrawlRunView(RunView):
         max_pages: int | None = None,
         max_bytes: int | None = None,
     ) -> StaticExport:
-        """Exports a crawl Run's captures to a static HTML folder (`run.export_static`).
+        """Exports a crawl Run's captures to a static HTML folder.
+
+        Export a crawl Run's captures to a sanitized offline static HTML folder
+        with hashes and missing report.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

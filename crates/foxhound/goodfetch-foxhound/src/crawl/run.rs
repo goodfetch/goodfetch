@@ -477,8 +477,7 @@ impl CrawlRun {
     }
 
     /// Export a crawl Run's captures to a sanitized offline static HTML folder
-    /// with hashes and missing report (`run.export_static`, ADRs 0003, 0095,
-    /// 0103 and 0116; spec #4758).
+    /// with hashes and missing report.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///

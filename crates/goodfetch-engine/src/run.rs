@@ -1572,7 +1572,9 @@ pub async fn validate_strict_replay_for_context(
             checkpoint,
             plugin_store: &plugin_store,
             sandbox_probe: context.engine().sandbox_probe(),
-            sdk_handlers: sdk_handlers.as_ref(),
+            sdk_handlers: sdk_handlers
+                .as_ref()
+                .map(crate::plugin_kinds::SdkHandlers::declared),
             owner: context.engine().owner(),
         },
     )

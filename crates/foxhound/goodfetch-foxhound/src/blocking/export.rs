@@ -251,8 +251,17 @@ impl StaticExport {
         self.inner.written()
     }
 
-    /// Publishes a staged static HTML Export folder whole or not at all, as
-    /// [`crate::StaticExport::save_as`], which `send()` sends.
+    /// Publishes a staged static HTML Export folder whole or not at all
+    /// (ADR 0116). An Attached engine stages a complete sibling folder and
+    /// switches `path` directly; any other engine streams a framed bundle in
+    /// `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK
+    /// to stage and switch. Before replacement, bad paths raise
+    /// `path_not_writable` and storage failures `file_write_failed` with prior
+    /// output intact; a parent-folder sync failure after switch raises
+    /// `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+    ///
+    /// Blocking wrapper around [`crate::StaticExport::save_as`], which `send()`
+    /// sends.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///

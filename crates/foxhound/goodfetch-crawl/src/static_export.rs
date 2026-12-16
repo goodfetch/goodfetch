@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::response_limits::{Decoding, Limits};
+use goodfetch_engine::response_limits::Decoding;
 use goodfetch_engine::run::{run_error, state_unavailable, through_owner};
 use goodfetch_engine::run_files::export_file;
 use goodfetch_engine::run_files_operations::{keep_error, send_kept};
@@ -615,27 +615,7 @@ fn decode_body_if_encoded(
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 ) -> (Vec<(String, String)>, Vec<u8>) {
-    if body.is_empty() {
-        return (headers, body);
-    }
-    let has_encoding = headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-encoding") && !value.trim().is_empty()
-    });
-    if !has_encoding {
-        return (headers, body);
-    }
-    let mut decoding = Decoding::new(
-        "",
-        headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, value)| value.as_str()),
-        Limits::default(),
-    );
-    if decoding.push(&body).is_err() {
-        return (headers, body);
-    }
-    let Ok(decoded) = decoding.finish() else {
+    let Some(decoded) = Decoding::decode_body_from_headers(&headers, &body) else {
         return (headers, body);
     };
     let stripped = headers

@@ -10,6 +10,10 @@
 //! external SVG `<use>`/`<image>`, `<form action>`, `<video poster>`, and
 //! nested `<iframe srcdoc>`). Missing items remain visibly marked without
 //! triggering any network request.
+//!
+//! Size: one concern, streaming HTML/SVG/CSS/`srcdoc` sanitization and
+//! local-link rewriting over one shared `lol_html` handler graph and
+//! `MissingCollector`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

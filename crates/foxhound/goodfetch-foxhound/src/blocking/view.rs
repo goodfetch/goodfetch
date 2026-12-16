@@ -177,8 +177,9 @@ impl CrawlRunView {
     }
 
     /// Export a crawl Run's captures to a sanitized offline static HTML folder
-    /// with hashes and missing report, as
-    /// [`crate::CrawlRunView::export_static`].
+    /// with hashes and missing report.
+    ///
+    /// Blocking wrapper around [`crate::CrawlRunView::export_static`].
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn export_static(&self) -> ExportStatic {

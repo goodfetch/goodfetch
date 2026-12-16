@@ -493,7 +493,7 @@ export class CrawlRun extends Run {
 
   /**
    * Export a crawl Run's captures to a sanitized offline static HTML folder
-   * with hashes and missing report (`run.export_static`).
+   * with hashes and missing report.
    *
    * @experimental
    */

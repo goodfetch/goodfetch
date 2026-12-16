@@ -8,8 +8,12 @@
 //! Checkpoint, unapproved remote transfer, or unconfined/network-capable Plugin
 //! before starting any work, and produces a deterministic restrictions
 //! fingerprint pinned alongside `archive_sha256` in `StartInput::Recording`.
+//!
+//! Size: one concern, pre-start and pre-resume zero-egress validation plus the
+//! matching restrictions fingerprint, so every refused outbound setting and
+//! service stays in lockstep with the fingerprinted snapshot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use goodfetch_protocol::audit::AUDIT_OTLP;
@@ -26,11 +30,6 @@ use goodfetch_protocol::checkpoint::{
 use goodfetch_protocol::egress::{
     EGRESS_ALLOWED_DOMAINS, EGRESS_BLOCKED_DOMAINS, EGRESS_PRIVATE_RANGES,
 };
-use goodfetch_protocol::foxhound::continuous::CRAWL_SYNDICATION_WEBSUB_MODE;
-use goodfetch_protocol::foxhound::fetch::FETCH_BACKEND;
-use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
-use goodfetch_protocol::foxhound::settings::{PAID_FETCH_CHAIN_RPC_ENDPOINTS, PAID_FETCH_DOMAINS};
-use goodfetch_protocol::foxhound::sink::SINKS;
 use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
 use goodfetch_protocol::log::{OTLP_LOGS_ENDPOINT, OTLP_TRACES_ENDPOINT};
 use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
@@ -66,11 +65,19 @@ use sha2::{Digest as _, Sha256};
 
 use crate::call_error::CallError;
 use crate::dns::HostMapping;
-use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_store::PluginStore;
 use crate::sandbox_probe::SandboxProbe;
 use crate::settings::Resolved;
 use crate::tasks::TaskOwner;
+
+/// Foxhound setting names checked by name so `goodfetch-engine` does not import
+/// `goodfetch_protocol::foxhound` (ADRs 0087 and 0099).
+const CRAWL_SYNDICATION_WEBSUB_MODE_NAME: &str = "crawl.syndication.websub.mode";
+const FETCH_BACKEND_NAME: &str = "fetch.backend";
+const PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME: &str = "paid_fetch.chain_rpc_endpoints";
+const PAID_FETCH_DOMAINS_NAME: &str = "paid_fetch.domains";
+const SESSION_POOL_SOURCES_NAME: &str = "session.pool.sources";
+const SINKS_NAME: &str = "sinks";
 
 /// Pinned canonical `StartInput::Recording` record persisted for
 /// `RecordingMode::StrictReplay` Runs (#4868): pins exact archive content and
@@ -141,8 +148,9 @@ pub struct StrictReplayContext<'a> {
     pub plugin_store: &'a PluginStore,
     /// Engine sandbox/confinement probe for checking Plugin confinement.
     pub sandbox_probe: &'a SandboxProbe,
-    /// Connection-registered SDK handlers (callbacks), when any.
-    pub sdk_handlers: Option<&'a SdkHandlers>,
+    /// Connection-registered SDK handlers (callbacks), keyed by Plugin kind to
+    /// declared handler names, when any.
+    pub sdk_handlers: Option<&'a BTreeMap<String, BTreeSet<String>>>,
     /// Engine task owner for blocking Plugin-store and sandbox-probe reads.
     pub owner: &'a TaskOwner,
 }
@@ -304,14 +312,13 @@ fn check_proxy_and_browser_endpoints(resolved: &Resolved) -> Result<(), CallErro
             "Strict replay refuses `session.source.cdp_url` because an external browser cannot be confined to zero egress.",
         ));
     }
-    if resolved
-        .value(&SESSION_POOL_SOURCES)
+    if effective_value_named(resolved, SESSION_POOL_SOURCES_NAME)
         .as_array()
         .is_some_and(|sources| sources.iter().any(session_source_has_cdp_url))
     {
-        return Err(refuse_setting(
+        return Err(refuse_setting_named(
             resolved,
-            &SESSION_POOL_SOURCES,
+            SESSION_POOL_SOURCES_NAME,
             "cdp_url",
             "Remove `cdp_url` entries from `session.pool.sources` before starting or resuming a `strict_replay` Run.",
             "Strict replay refuses `cdp_url` entries in `session.pool.sources` because an external browser cannot be confined to zero egress.",
@@ -514,22 +521,22 @@ fn check_external_service_endpoints(resolved: &Resolved) -> Result<(), CallError
         "code_source",
         "Clear `code_sources` before starting or resuming a `strict_replay` Run.",
     )?;
-    reject_non_empty_map(
+    reject_non_empty_map_named(
         resolved,
-        &PAID_FETCH_CHAIN_RPC_ENDPOINTS,
+        PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME,
         "paid_fetch",
         "Clear `paid_fetch.chain_rpc_endpoints` before starting or resuming a `strict_replay` Run.",
     )?;
-    reject_non_empty_array(
+    reject_non_empty_array_named(
         resolved,
-        &PAID_FETCH_DOMAINS,
+        PAID_FETCH_DOMAINS_NAME,
         "paid_fetch",
         "Clear `paid_fetch.domains` before starting or resuming a `strict_replay` Run.",
     )?;
-    if resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE) == "on" {
-        return Err(refuse_setting(
+    if effective_value_named(resolved, CRAWL_SYNDICATION_WEBSUB_MODE_NAME).as_str() == Some("on") {
+        return Err(refuse_setting_named(
             resolved,
-            &CRAWL_SYNDICATION_WEBSUB_MODE,
+            CRAWL_SYNDICATION_WEBSUB_MODE_NAME,
             "websub_callback",
             "Set `crawl.syndication.websub.mode: \"off\"` before starting or resuming a `strict_replay` Run.",
             "Strict replay refuses `crawl.syndication.websub.mode: \"on\"` because WebSub subscribes to external hubs.",
@@ -549,10 +556,10 @@ fn check_external_service_endpoints(resolved: &Resolved) -> Result<(), CallError
 /// model calls) and Connection-registered outbound SDK callbacks.
 fn check_sinks_and_callbacks(
     resolved: &Resolved,
-    sdk_handlers: Option<&SdkHandlers>,
+    sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> Result<(), CallError> {
-    if let Some(sinks) = resolved.value(&SINKS).as_object() {
-        let layer = layer_name(resolved, &SINKS);
+    if let Some(sinks) = effective_value_named(resolved, SINKS_NAME).as_object() {
+        let layer = layer_name_named(resolved, SINKS_NAME);
         for (name, config) in sinks {
             let sink_type = config.get("type").and_then(Value::as_str);
             let has_embedding = config.get("embedding").is_some_and(|v| !v.is_null());
@@ -579,8 +586,8 @@ fn check_sinks_and_callbacks(
         }
     }
 
-    if let Some(handlers) = sdk_handlers {
-        check_declared_callbacks(handlers.declared())?;
+    if let Some(declared) = sdk_handlers {
+        check_declared_callbacks(declared)?;
     }
 
     Ok(())
@@ -689,7 +696,7 @@ fn referenced_plugin_names(resolved: &Resolved) -> BTreeSet<String> {
     {
         names.insert(extractor.to_owned());
     }
-    if let Some(backend) = resolved.value(&FETCH_BACKEND).as_str()
+    if let Some(backend) = effective_value_named(resolved, FETCH_BACKEND_NAME).as_str()
         && !backend.is_empty()
         && !matches!(backend, "default" | "built_in")
     {
@@ -814,11 +821,13 @@ fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError
 /// and outbound-service settings for pinning in `StartInput::Recording`
 /// (#4868).
 #[must_use]
-pub fn restrictions_fingerprint(resolved: &Resolved, sdk_handlers: Option<&SdkHandlers>) -> String {
+pub fn restrictions_fingerprint(
+    resolved: &Resolved,
+    sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> String {
     let declared_handlers: Vec<(&str, Vec<&str>)> = sdk_handlers
-        .map(|handlers| {
-            handlers
-                .declared()
+        .map(|declared| {
+            declared
                 .iter()
                 .map(|(kind, names)| {
                     (
@@ -839,12 +848,12 @@ pub fn restrictions_fingerprint(resolved: &Resolved, sdk_handlers: Option<&SdkHa
         "security.resolved_ip_check": resolved.value(&SECURITY_RESOLVED_IP_CHECK),
         "security.browser_sandbox": resolved.value(&SECURITY_BROWSER_SANDBOX),
         "network.resolve": resolved.value(&NETWORK_RESOLVE),
-        "sinks": resolved.value(&SINKS),
+        "sinks": effective_value_named(resolved, SINKS_NAME),
         "notifications.channels": resolved.value(&NOTIFICATIONS_CHANNELS),
         "plugins": resolved.value(&PLUGINS),
         "hooks": resolved.value(&HOOKS),
         "session.source": resolved.value(&SESSION_SOURCE),
-        "session.pool.sources": resolved.value(&SESSION_POOL_SOURCES),
+        "session.pool.sources": effective_value_named(resolved, SESSION_POOL_SOURCES_NAME),
         "clean_up.update": resolved.value(&CLEAN_UP_UPDATE),
         "clean_up.version": resolved.value(&CLEAN_UP_VERSION),
         "clean_up.follow_latest": resolved.value(&CLEAN_UP_FOLLOW_LATEST),
@@ -863,11 +872,11 @@ pub fn restrictions_fingerprint(resolved: &Resolved, sdk_handlers: Option<&SdkHa
         "search.provider": resolved.value(&SEARCH_PROVIDER),
         "challenge.solver": resolved.value(&CHALLENGE_SOLVER),
         "code_sources": resolved.value(&CODE_SOURCES),
-        "paid_fetch.domains": resolved.value(&PAID_FETCH_DOMAINS),
-        "paid_fetch.chain_rpc_endpoints": resolved.value(&PAID_FETCH_CHAIN_RPC_ENDPOINTS),
+        "paid_fetch.domains": effective_value_named(resolved, PAID_FETCH_DOMAINS_NAME),
+        "paid_fetch.chain_rpc_endpoints": effective_value_named(resolved, PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME),
         "content.extractor": resolved.value(&CONTENT_EXTRACTOR),
-        "fetch.backend": resolved.value(&FETCH_BACKEND),
-        "crawl.syndication.websub.mode": resolved.value(&CRAWL_SYNDICATION_WEBSUB_MODE),
+        "fetch.backend": effective_value_named(resolved, FETCH_BACKEND_NAME),
+        "crawl.syndication.websub.mode": effective_value_named(resolved, CRAWL_SYNDICATION_WEBSUB_MODE_NAME),
         "http_listener.public_url": resolved.value(&HTTP_LISTENER_PUBLIC_URL),
         "sdk_handlers": declared_handlers,
     });
@@ -970,50 +979,61 @@ fn reject_non_empty_text(
     Ok(())
 }
 
-fn reject_non_empty_map(
+fn effective_value_named<'a>(resolved: &'a Resolved, name: &str) -> &'a Value {
+    resolved
+        .effective_named(name)
+        .map_or(&Value::Null, |effective| &effective.value)
+}
+
+fn reject_non_empty_map_named(
     resolved: &Resolved,
-    setting: &Setting,
+    name: &str,
     service: &str,
     fix: &str,
 ) -> Result<(), CallError> {
-    if resolved
-        .value(setting)
+    if effective_value_named(resolved, name)
         .as_object()
         .is_some_and(|map| !map.is_empty())
     {
-        return Err(refuse_setting(
+        return Err(refuse_setting_named(
             resolved,
-            setting,
+            name,
             service,
             fix,
             format!(
-                "Strict replay refuses non-empty `{}` (`{service}`) to guarantee zero engine egress.",
-                setting.name
+                "Strict replay refuses non-empty `{name}` (`{service}`) to guarantee zero engine egress."
             ),
         ));
     }
     Ok(())
 }
 
-fn reject_non_empty_array(
+fn reject_non_empty_map(
     resolved: &Resolved,
     setting: &Setting,
     service: &str,
     fix: &str,
 ) -> Result<(), CallError> {
-    if resolved
-        .value(setting)
+    reject_non_empty_map_named(resolved, setting.name, service, fix)
+}
+
+fn reject_non_empty_array_named(
+    resolved: &Resolved,
+    name: &str,
+    service: &str,
+    fix: &str,
+) -> Result<(), CallError> {
+    if effective_value_named(resolved, name)
         .as_array()
         .is_some_and(|items| !items.is_empty())
     {
-        return Err(refuse_setting(
+        return Err(refuse_setting_named(
             resolved,
-            setting,
+            name,
             service,
             fix,
             format!(
-                "Strict replay refuses non-empty `{}` (`{service}`) to guarantee zero engine egress.",
-                setting.name
+                "Strict replay refuses non-empty `{name}` (`{service}`) to guarantee zero engine egress."
             ),
         ));
     }
@@ -1037,7 +1057,11 @@ fn reject_non_default_configured(
 }
 
 fn layer_name(resolved: &Resolved, setting: &Setting) -> Option<String> {
-    resolved.effective(setting).and_then(|effective| {
+    layer_name_named(resolved, setting.name)
+}
+
+fn layer_name_named(resolved: &Resolved, name: &str) -> Option<String> {
+    resolved.effective_named(name).and_then(|effective| {
         serde_json::to_value(effective.layer)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -1051,10 +1075,20 @@ fn refuse_setting(
     fix: &str,
     message: impl Into<String>,
 ) -> CallError {
-    let layer = layer_name(resolved, setting);
+    refuse_setting_named(resolved, setting.name, service, fix, message)
+}
+
+fn refuse_setting_named(
+    resolved: &Resolved,
+    name: &str,
+    service: &str,
+    fix: &str,
+    message: impl Into<String>,
+) -> CallError {
+    let layer = layer_name_named(resolved, name);
     refuse(
         "strict_replay_incompatible",
-        Some(setting.name),
+        Some(name),
         Some(service),
         layer.as_deref(),
         fix,

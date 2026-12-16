@@ -22,7 +22,7 @@ use crate::clock::Clock;
 use crate::mask::{Masks, Scope};
 use crate::response_cache::freshness::CREDENTIALS;
 use crate::response_cache::{CacheRequest, Capture, Capturing, ResponseHead};
-use crate::response_limits::{Decoding, Limits};
+use crate::response_limits::Decoding;
 use crate::run_files::{SaveError, Saving};
 use crate::run_state::{RunState, RunStateTables};
 use crate::sync::Mutex;
@@ -141,27 +141,10 @@ fn maybe_decode(
     body: Bytes,
     truncated: bool,
 ) -> (Vec<(String, String)>, Bytes) {
-    if truncated || body.is_empty() {
+    if truncated {
         return (headers, body);
     }
-    let has_encoding = headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-encoding") && !value.trim().is_empty()
-    });
-    if !has_encoding {
-        return (headers, body);
-    }
-    let mut decoding = Decoding::new(
-        "",
-        headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, value)| value.as_str()),
-        Limits::default(),
-    );
-    if decoding.push(&body).is_err() {
-        return (headers, body);
-    }
-    let Ok(decoded) = decoding.finish() else {
+    let Some(decoded) = Decoding::decode_body_from_headers(&headers, &body) else {
         return (headers, body);
     };
     let stripped = headers

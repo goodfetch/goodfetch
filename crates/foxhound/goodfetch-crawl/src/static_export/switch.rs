@@ -6,10 +6,6 @@
 //! (pre-replacement vs post-replacement `replaced: true, durability:
 //! "uncertain"` on `WriteSide::Program`), or `call_cancelled`, and extracts
 //! metadata from a kept `GFSE` bundle.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "blocking filesystem helpers run exclusively inside TaskOwner::blocking"
-)]
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -121,14 +117,25 @@ pub(super) async fn switch_bundle_to_path(
     let target = PathBuf::from(target_path);
     owner
         .blocking(move || {
-            let mut file =
-                File::open(&bundle_path).map_err(|error| FolderError::InvalidBundle {
-                    message: format!("could not open kept static export bundle: {error}"),
-                })?;
-            unpack_bundle_to_folder(&mut file, &target, &|| token.is_cancelled())
+            switch_bundle_to_path_sync(&bundle_path, &target, &|| token.is_cancelled())
         })
         .await
         .map_err(|error| folder_call_error(error, target_path, run_folder))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking filesystem helper runs exclusively inside TaskOwner::blocking"
+)]
+fn switch_bundle_to_path_sync(
+    bundle_path: &Path,
+    target: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), FolderError> {
+    let mut file = File::open(bundle_path).map_err(|error| FolderError::InvalidBundle {
+        message: format!("could not open kept static export bundle: {error}"),
+    })?;
+    unpack_bundle_to_folder(&mut file, target, cancelled)
 }
 
 /// Inspects a kept `GFSE` bundle file to verify it is a static export bundle
@@ -144,6 +151,10 @@ pub(super) async fn summarize_bundle(
         .await
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking filesystem helper runs exclusively inside TaskOwner::blocking"
+)]
 fn summarize_bundle_sync(bundle_path: &Path) -> io::Result<Option<BundleSummary>> {
     let mut file = File::open(bundle_path)?;
     let mut magic = [0_u8; 6];

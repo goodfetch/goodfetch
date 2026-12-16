@@ -16,10 +16,6 @@
 //! Also carries the `GFSE` framed-bundle encoder and streaming decoder shared
 //! by the engine and Collie's client crate. Its calls block: their callers run
 //! them under their owner's blocking policy.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "ADR 0140: whole-folder staging and switch run under their caller's blocking policy"
-)]
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -151,6 +147,10 @@ impl PartialFolder {
     /// Validates `target` and creates a hidden sibling staging folder beside
     /// it. Refuses unsafe paths, a regular file at `target`, and a symbolic
     /// link at `target` before creating or modifying anything there.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0140: whole-folder staging runs under its caller's blocking policy"
+    )]
     pub fn create(target: &Path) -> Result<Self, FolderError> {
         check_path(target, PathShape::SavePath).map_err(|issue| FolderError::Path {
             reason: "invalid_filename",
@@ -212,6 +212,10 @@ impl PartialFolder {
     /// Opens a brand-new staged file at `rel_path` inside the staging folder,
     /// validating `rel_path` against [`PathShape::RelativePath`] and creating
     /// any staged subdirectories needed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0140: whole-folder staging runs under its caller's blocking policy"
+    )]
     pub fn open_staged_file(&mut self, rel_path: &Path) -> Result<StagedFile, FolderError> {
         check_path(rel_path, PathShape::RelativePath).map_err(|issue| FolderError::Path {
             reason: "invalid_filename",
@@ -257,6 +261,10 @@ impl PartialFolder {
     /// [`PartialFolder::switch`], which does both). Once this returns `Ok`,
     /// the new folder is already installed at `target` and no cleanup guard
     /// will touch `target` again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0140: whole-folder switch runs under its caller's blocking policy"
+    )]
     pub fn install(self) -> Result<PathBuf, FolderError> {
         // Sync staged subdirectories deepest-first, then the staging root.
         let mut dirs: Vec<&PathBuf> = self.staged_dirs.iter().collect();
@@ -331,6 +339,10 @@ impl StagingCleanup {
 }
 
 impl Drop for StagingCleanup {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0140: staging cleanup runs under its caller's blocking policy"
+    )]
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_dir_all(path);
@@ -370,6 +382,10 @@ fn reject_non_directory_target(target: &Path) -> Result<bool, FolderError> {
 /// Atomically exchanges `staging_path` and existing directory `target` where
 /// the OS supports it, falling back to a sibling `.old` swap otherwise.
 /// Disarms `cleanup` the instant `target` holds the new folder.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0140: whole-folder switch runs under its caller's blocking policy"
+)]
 fn replace_existing_directory(
     staging_path: &Path,
     target: &Path,
@@ -397,6 +413,10 @@ fn replace_existing_directory(
 /// Sibling `.old` fallback swap for filesystems/OSes without atomic directory
 /// exchange. Never touches files inside `target`; restores `.old` only if the
 /// second rename fails before publication succeeds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0140: whole-folder switch runs under its caller's blocking policy"
+)]
 fn swap_via_sibling_old(
     staging_path: &Path,
     target: &Path,
@@ -872,6 +892,10 @@ pub fn unpack_bundle_to_folder(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests inspect temporary filesystem fixtures synchronously"
+)]
 mod tests {
     use super::*;
 
@@ -1063,21 +1087,30 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn post_switch_parent_sync_eacces_reports_uncertain_durability_without_rollback() {
+    fn setup_write_only_export_target() -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let root = tempfile::tempdir().unwrap();
         if std::fs::metadata(root.path()).unwrap().uid() == 0 {
-            return;
+            return None;
         }
         let parent = root.path().join("write-only");
         std::fs::create_dir(&parent).unwrap();
         let target = parent.join("export");
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("index.html"), b"v1").unwrap();
-
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        Some((root, parent, target))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_switch_parent_sync_eacces_reports_uncertain_durability_without_rollback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some((_root, parent, target)) = setup_write_only_export_target() else {
+            return;
+        };
 
         let mut folder = PartialFolder::create(&target).unwrap();
         folder.write_file(Path::new("index.html"), b"v2").unwrap();
@@ -1103,19 +1136,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_replacement_is_left_untouched_when_parent_sync_fails() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let root = tempfile::tempdir().unwrap();
-        if std::fs::metadata(root.path()).unwrap().uid() == 0 {
+        let Some((_root, parent, target)) = setup_write_only_export_target() else {
             return;
-        }
-        let parent = root.path().join("write-only");
-        std::fs::create_dir(&parent).unwrap();
-        let target = parent.join("export");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("index.html"), b"v1").unwrap();
-
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        };
 
         let mut first = PartialFolder::create(&target).unwrap();
         first.write_file(Path::new("index.html"), b"v2").unwrap();

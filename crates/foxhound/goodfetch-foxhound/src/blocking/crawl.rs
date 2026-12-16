@@ -1385,8 +1385,10 @@ impl CrawlRun {
     }
 
     /// Export a crawl Run's captures to a sanitized offline static HTML folder
-    /// with hashes and missing report, as [`crate::CrawlRun::export_static`],
-    /// which `send()` sends.
+    /// with hashes and missing report.
+    ///
+    /// Blocking wrapper around [`crate::CrawlRun::export_static`], which
+    /// `send()` sends.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///

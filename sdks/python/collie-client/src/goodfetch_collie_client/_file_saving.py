@@ -18,6 +18,7 @@ TypeScript's `file-saving.ts` is its twin.
 from __future__ import annotations
 
 import binascii
+import contextlib
 import errno
 import os
 import re
@@ -929,10 +930,9 @@ class FolderSaving:
             entry.flush()
             os.fsync(entry.fileno())
         except OSError as error:
-            try:
+            # Staged file sync already failed; the outer sync error is raised next.
+            with contextlib.suppress(OSError):
                 entry.close()
-            except OSError:
-                pass
             _raise_folder(
                 _failure_of(error, "sync a staged file"), self._given, self._call
             )
@@ -1006,7 +1006,7 @@ class FolderSaving:
             os.rename(self._target, old_path)
             moved_old = True
         except FileNotFoundError:
-            pass
+            moved_old = False
         except OSError as error:
             _raise_folder(
                 _failure_of(error, "move the previous folder aside"),
@@ -1017,10 +1017,9 @@ class FolderSaving:
             os.rename(self._partial, self._target)
         except OSError as error:
             if moved_old:
-                try:
+                # Best-effort rollback on switch failure; switch error is raised next.
+                with contextlib.suppress(OSError):
                     os.rename(old_path, self._target)
-                except OSError:
-                    pass
             _raise_folder(
                 _failure_of(error, "switch the staged folder into place"),
                 self._given,
@@ -1044,10 +1043,9 @@ class FolderSaving:
         entry = self._entry_file
         self._entry_file = None
         if entry is not None:
-            try:
+            # Closing a staged file being removed on abort; its bytes no longer matter.
+            with contextlib.suppress(OSError):
                 entry.close()
-            except OSError:
-                pass
         shutil.rmtree(self._partial, ignore_errors=True)
 
 

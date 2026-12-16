@@ -4544,19 +4544,14 @@ impl Runs {
             })
     }
 
-    /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
-    /// `run.inputs` for `run_id` (from `checkpoint` when a local or staged
-    /// path is given, using `None` VFS, otherwise from the Run's `run.sqlite`
-    /// with `self.vfs`), if any (ADR 0096).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses only the answer.
-    pub(crate) async fn recorded_recipe(
+    /// Reads the raw persisted `run.inputs` JSON string for `run_id` from a
+    /// local `checkpoint` (using `None` VFS) or from the Run's `run.sqlite`
+    /// (with `self.vfs`).
+    async fn read_recorded_inputs(
         &self,
         run_id: &RunId,
         checkpoint: Option<&Path>,
-    ) -> Option<crate::settings::RunRecipe> {
+    ) -> Option<String> {
         let (file, vfs) = match checkpoint {
             Some(path) => match path
                 .to_str()
@@ -4578,7 +4573,24 @@ impl Runs {
             .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
             .await
             .ok()??;
-        parse_recorded_recipe(&recorded.inputs)
+        Some(recorded.inputs)
+    }
+
+    /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
+    /// `run.inputs` for `run_id` (from `checkpoint` when a local or staged
+    /// path is given, using `None` VFS, otherwise from the Run's `run.sqlite`
+    /// with `self.vfs`), if any (ADR 0096).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub(crate) async fn recorded_recipe(
+        &self,
+        run_id: &RunId,
+        checkpoint: Option<&Path>,
+    ) -> Option<crate::settings::RunRecipe> {
+        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
+        parse_recorded_recipe(&inputs)
     }
 
     /// Reads the persisted `StartInput::Recording` JSON value recorded in
@@ -4593,29 +4605,9 @@ impl Runs {
         run_id: &RunId,
         checkpoint: Option<&Path>,
     ) -> Option<Value> {
-        let (file, vfs) = match checkpoint {
-            Some(path) => match path
-                .to_str()
-                .map(crate::checkpoint_storage::Location::parse)
-            {
-                Some(Ok(crate::checkpoint_storage::Location::Object(_)) | Err(_)) => return None,
-                Some(Ok(crate::checkpoint_storage::Location::Local(_))) | None => {
-                    (path.to_path_buf(), None)
-                }
-            },
-            None => (
-                self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
-                self.vfs.clone(),
-            ),
-        };
-        let recorded = self
-            .engine
-            .owner()
-            .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
-            .await
-            .ok()??;
-        let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(&recorded.inputs).ok()?;
-        inputs.get(&StartInput::Recording).cloned()
+        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
+        let mut parsed = serde_json::from_str::<BTreeMap<StartInput, Value>>(&inputs).ok()?;
+        parsed.remove(&StartInput::Recording)
     }
 }
 

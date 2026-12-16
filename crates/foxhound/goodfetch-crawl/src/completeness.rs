@@ -113,15 +113,29 @@ pub(crate) fn short_of_scope(connection: &Connection) -> rusqlite::Result<Vec<Co
 /// `sitemap_failures` / `syndication_failures` (all `SkipReason` and
 /// `NotAddedReason` exclusions plus `cursor_pagination`), which stay under
 /// their own rules rather than counting as `source_failed` (#4846).
-const NON_FAILURE_SOURCE_CODES: &str = "(\
-    'out_of_scope', 'domain_policy', 'duplicate', 'robots_txt', \
-    'crawl_delay', 'use_signals', 'hook', 'handler', 'model_allowance', \
-    'content_type', 'max_depth', 'max_requests', 'unsupported_scheme', \
-    'invalid_url', 'max_url_length', 'max_path_segments', \
-    'max_segment_repeats', 'max_sitemap_nesting', 'max_entry_age', \
-    'path_budget', 'trap_path', 'no_rule', 'trap_link', 'link_limit', \
-    'cursor_pagination'\
-)";
+macro_rules! non_failure_source_codes {
+    () => {
+        "(\
+        'out_of_scope', 'domain_policy', 'duplicate', 'robots_txt', \
+        'crawl_delay', 'use_signals', 'hook', 'handler', 'model_allowance', \
+        'content_type', 'max_depth', 'max_requests', 'unsupported_scheme', \
+        'invalid_url', 'max_url_length', 'max_path_segments', \
+        'max_segment_repeats', 'max_sitemap_nesting', 'max_entry_age', \
+        'path_budget', 'trap_path', 'no_rule', 'trap_link', 'link_limit', \
+        'cursor_pagination'\
+    )"
+    };
+}
+
+const COUNT_FAILED_SITEMAPS_SQL: &str = concat!(
+    "SELECT COUNT(DISTINCT url) FROM sitemap_failures WHERE code NOT IN ",
+    non_failure_source_codes!()
+);
+
+const COUNT_FAILED_SYNDICATION_SQL: &str = concat!(
+    "SELECT COUNT(DISTINCT work_item) FROM syndication_failures WHERE code NOT IN ",
+    non_failure_source_codes!()
+);
 
 /// Counts definitively failed admitted discovery sources (sitemaps, nested
 /// sitemaps, and syndication feeds) once per affected source, excluding
@@ -137,11 +151,8 @@ fn failed_admitted_sources(connection: &Connection) -> rusqlite::Result<u64> {
         .optional()?
         .is_some();
     if has_sitemap_failures {
-        let sql = format!(
-            "SELECT COUNT(DISTINCT url) FROM sitemap_failures WHERE code NOT IN {NON_FAILURE_SOURCE_CODES}"
-        );
         let count: i64 = connection
-            .prepare_cached(&sql)?
+            .prepare_cached(COUNT_FAILED_SITEMAPS_SQL)?
             .query_row([], |row| row.get(0))?;
         total = total.saturating_add(u64::try_from(count).unwrap_or(0));
     }
@@ -153,11 +164,8 @@ fn failed_admitted_sources(connection: &Connection) -> rusqlite::Result<u64> {
         .optional()?
         .is_some();
     if has_syndication_failures {
-        let sql = format!(
-            "SELECT COUNT(DISTINCT work_item) FROM syndication_failures WHERE code NOT IN {NON_FAILURE_SOURCE_CODES}"
-        );
         let count: i64 = connection
-            .prepare_cached(&sql)?
+            .prepare_cached(COUNT_FAILED_SYNDICATION_SQL)?
             .query_row([], |row| row.get(0))?;
         total = total.saturating_add(u64::try_from(count).unwrap_or(0));
     }

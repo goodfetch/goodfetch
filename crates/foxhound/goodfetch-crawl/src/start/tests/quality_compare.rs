@@ -1177,3 +1177,51 @@ fn compare_quality_r1_adversarial_regressions() {
         "{unknown_ds}"
     );
 }
+
+/// Passing an empty `thresholds: {}` object with an inaccessible history Run
+/// must suppress conclusions identically to omitting `thresholds` (#4752, #4849).
+#[test]
+fn empty_thresholds_suppresses_inaccessible_history_like_omitted_thresholds() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_| Page::html("<html><body>ok</body></html>"));
+    let engine = engine_with(site.tiers());
+
+    let reply = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            run_records_crawl(
+                client,
+                "cur-empty-thresh",
+                vec![json!({ "title": "A", "price": 10 })],
+                None,
+            )
+            .await;
+
+            client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "cur-empty-thresh",
+                        "dataset": "pages",
+                        "history_run_ids": ["missing-history-run"],
+                        "thresholds": {}
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    )
+    .0;
+
+    let res = &reply["result"];
+    assert_eq!(res["status"], json!("suppressed"), "{res}");
+    assert_eq!(res["incomplete_coverage"], json!(true), "{res}");
+    assert!(
+        res["suppressed_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("inaccessible_history")),
+        "{res}"
+    );
+}

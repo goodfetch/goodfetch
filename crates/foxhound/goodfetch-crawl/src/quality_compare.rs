@@ -20,8 +20,8 @@ use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetai
 use goodfetch_protocol::foxhound::outcomes::RESPONSE_UNAVAILABLE;
 use goodfetch_protocol::foxhound::quality_compare::{
     DEFAULT_QUALITY_WINDOW, MAX_BASIS_POINTS, MAX_QUALITY_WINDOW, QualityErrorBreakdown,
-    QualityPopulation, QualityStatus, RUN_COMPARE_QUALITY, RunCompareQualityParams,
-    RunCompareQualityResult, RunQualityEntry,
+    QualityPopulation, QualityStatus, QualityThresholds, RUN_COMPARE_QUALITY,
+    RunCompareQualityParams, RunCompareQualityResult, RunQualityEntry,
 };
 use goodfetch_protocol::foxhound::report::RequestCounts;
 use goodfetch_protocol::foxhound::yield_check::{
@@ -79,6 +79,7 @@ async fn compare_quality(
     check_cancelled(&context)?;
     let caller = CallerAuthority::from_context(&context);
     let (dataset, current_scan) = inspect_current_run(&context, &params, &caller).await?;
+    check_cancelled(&context)?;
     let mut reads_performed = 1_u64;
 
     let expected_eligibility = params
@@ -682,7 +683,7 @@ fn evaluate_comparison(
     let field_coverage = build_field_coverage(&params.fields, &current, &comparable_history);
     let mut findings = Vec::new();
 
-    if let Some(thresholds) = &params.thresholds {
+    if let Some(thresholds) = params.thresholds.as_ref().filter(|t| has_any_threshold(t)) {
         if let Some(reason) = current_not_finished_reason {
             push_unique(&mut suppressed_reasons, reason);
         } else if !current.entry.comparable {
@@ -723,6 +724,23 @@ fn evaluate_comparison(
         field_coverage,
         findings,
     }
+}
+
+const fn has_any_threshold(thresholds: &QualityThresholds) -> bool {
+    let QualityThresholds {
+        min_field_coverage_bps,
+        max_field_drop_bps,
+        max_volume_drop_bps,
+        max_blocked_bps,
+        max_error_bps,
+        max_unavailable_bps,
+    } = thresholds;
+    min_field_coverage_bps.is_some()
+        || max_field_drop_bps.is_some()
+        || max_volume_drop_bps.is_some()
+        || max_blocked_bps.is_some()
+        || max_error_bps.is_some()
+        || max_unavailable_bps.is_some()
 }
 
 #[cfg(test)]

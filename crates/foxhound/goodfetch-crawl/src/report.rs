@@ -155,45 +155,12 @@ fn note_component_failure(report: &mut RunReport, component: &str, error: &impl 
     });
 }
 
-enum YieldPolicyState {
-    Declared(crate::yield_check::YieldPolicy),
-    NoneDeclared,
-    Unreadable,
-}
-
-fn read_fixed_settings(
-    connection: &Connection,
-    report: &mut RunReport,
-) -> (bool, YieldPolicyState) {
-    let fixed = connection
-        .prepare_cached("SELECT fixed_settings FROM run")
-        .and_then(|mut cached| cached.query_row([], |row| row.get::<_, String>(0)))
-        .and_then(|raw| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).map_err(
-                |error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                },
-            )
-        });
-    match fixed {
-        Ok(fixed) => {
-            let continuous = fixed
-                .get(CRAWL_CONTINUOUS.name)
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            let policy = match crate::yield_check::YieldPolicy::from_fixed_settings(&fixed) {
-                Some(policy) => YieldPolicyState::Declared(policy),
-                None => YieldPolicyState::NoneDeclared,
-            };
-            (continuous, policy)
-        }
+fn read_continuous(connection: &Connection, report: &mut RunReport) -> bool {
+    match run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name) {
+        Ok(continuous) => continuous,
         Err(error) => {
             note_component_failure(report, "fixed_settings", &error);
-            (false, YieldPolicyState::Unreadable)
+            false
         }
     }
 }
@@ -298,15 +265,8 @@ impl ReportPart for CrawlParts {
             }
             Err(error) => note_component_failure(report, "requests_and_records", &error),
         }
-        let (continuous, yield_policy) = read_fixed_settings(connection, report);
+        let continuous = read_continuous(connection, report);
         fill_frontier_parts(connection, continuous, report);
-        match yield_policy {
-            YieldPolicyState::Declared(policy) => {
-                crate::yield_check::apply_report(connection, &policy, report);
-            }
-            YieldPolicyState::NoneDeclared => {}
-            YieldPolicyState::Unreadable => crate::yield_check::apply_without_state(report),
-        }
         fill_nothing_done(connection, report);
         Ok(())
     }
@@ -314,6 +274,27 @@ impl ReportPart for CrawlParts {
     fn fill_without_state(&self, kind: RunKind, report: &mut RunReport) {
         if kind == RunKind::Crawl {
             apply_weakened_verdict(report);
+        }
+    }
+
+    fn finalize(&self, connection: &Connection, report: &mut RunReport) {
+        match run_row::is_of_kind(connection, RunKind::Crawl) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => {
+                crate::yield_check::apply_without_state(report);
+                return;
+            }
+        }
+        match crate::yield_check::YieldPolicy::read_from_run_row(connection) {
+            Ok(Some(policy)) => crate::yield_check::apply_report(connection, &policy, report),
+            Ok(None) => {}
+            Err(_) => crate::yield_check::apply_without_state(report),
+        }
+    }
+
+    fn finalize_without_state(&self, kind: RunKind, report: &mut RunReport) {
+        if kind == RunKind::Crawl {
             crate::yield_check::apply_without_state(report);
         }
     }

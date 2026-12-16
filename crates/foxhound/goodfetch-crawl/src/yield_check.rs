@@ -195,10 +195,14 @@ impl YieldPolicy {
     }
 
     /// Parses the effective policy from the `fixed_settings` JSON map stored on
-    /// the Run row, returning `None` when `crawl.yield.min_documents` is absent.
+    /// the Run row, returning `None` when `crawl.yield.min_documents` is absent
+    /// or zero.
     #[must_use]
     pub(crate) fn from_fixed_settings(fixed: &serde_json::Map<String, Value>) -> Option<Self> {
-        let minimum = fixed.get(CRAWL_YIELD_MIN_DOCUMENTS.name)?.as_u64()?;
+        let minimum = fixed
+            .get(CRAWL_YIELD_MIN_DOCUMENTS.name)?
+            .as_u64()
+            .filter(|&n| n > 0)?;
         let output = fixed
             .get(CRAWL_YIELD_OUTPUT.name)
             .and_then(Value::as_str)
@@ -220,6 +224,25 @@ impl YieldPolicy {
             eligibility,
             normalize_url,
         })
+    }
+
+    /// Reads the persisted [`YieldPolicy`] from `run.fixed_settings` on
+    /// `connection`. Returns `Ok(None)` when `crawl.yield.min_documents` was
+    /// not declared on the Run, and fails closed on SQLite or corrupt JSON
+    /// errors.
+    pub(crate) fn read_from_run_row(connection: &Connection) -> rusqlite::Result<Option<Self>> {
+        let raw: String = connection
+            .prepare_cached("SELECT fixed_settings FROM run")?
+            .query_row([], |row| row.get(0))?;
+        let fixed: serde_json::Map<String, Value> =
+            serde_json::from_str(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        Ok(Self::from_fixed_settings(&fixed))
     }
 
     /// Whether a committed attempt with `label`, per-Dataset `counted` totals,
@@ -729,10 +752,12 @@ fn read_yield_evidence(
     Ok((qualified, identities))
 }
 
-/// Evaluates the Run's yield check inside `CrawlParts::fill` and attaches
-/// `yield_report` to `report.kind_parts`. Never fails the whole report if
-/// reading yield evidence fails: records `YieldStatus::Unavailable` and
-/// `needs_review` instead (unless already `Rejected`).
+/// Evaluates the Run's yield check inside `CrawlParts::finalize` (after every
+/// `ReportPart::fill` and engine-level post-part Verdict checks such as
+/// `UNCERTAIN_EFFECTS`) and attaches `yield_report` to `report.kind_parts`.
+/// Never fails the whole report if reading yield evidence fails: records
+/// `YieldStatus::Unavailable` and `needs_review` instead (unless already
+/// `Rejected`).
 pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report: &mut RunReport) {
     let pre_yield_verdict = report.verdict.clone();
     let raw_prior_endings = read_prior_endings(connection).unwrap_or_default();
@@ -849,7 +874,7 @@ fn filter_self_ending(
 }
 
 /// Applies yield unavailability when run state could not be written or read
-/// (`CrawlParts::fill_without_state`).
+/// (`CrawlParts::finalize_without_state` / `CrawlParts::finalize` fallback).
 pub(crate) fn apply_without_state(report: &mut RunReport) {
     let Some(settings) = report.settings.as_ref() else {
         return;
@@ -858,6 +883,7 @@ pub(crate) fn apply_without_state(report: &mut RunReport) {
         .iter()
         .find(|s| s.key == CRAWL_YIELD_MIN_DOCUMENTS.name)
         .and_then(|s| s.value.as_u64())
+        .filter(|&n| n > 0)
     else {
         return;
     };

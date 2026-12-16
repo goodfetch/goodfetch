@@ -72,6 +72,15 @@ pub trait ReportPart: Send + Sync {
     /// `weakened`) when the Run's end could not be written and its state was
     /// not read (ADR 0029, issue 2549).
     fn fill_without_state(&self, _kind: RunKind, _report: &mut RunReport) {}
+
+    /// Runs after every part's [`fill`](Self::fill) and the engine's own
+    /// post-part Verdict checks (such as uncertain Effects) have settled on
+    /// `report`, so cross-cutting checks observe the final non-yield Verdict.
+    fn finalize(&self, _connection: &Connection, _report: &mut RunReport) {}
+
+    /// Counterpart to [`finalize`](Self::finalize) for [`unwritten`] reports,
+    /// invoked after `END_NOT_WRITTEN` has been recorded on `report`.
+    fn finalize_without_state(&self, _kind: RunKind, _report: &mut RunReport) {}
 }
 
 /// What an area adds to `config.explain` for a live Run (ADR 0103), such
@@ -135,6 +144,9 @@ pub(super) fn unwritten(facts: &EndFacts, parts: &[Arc<dyn ReportPart>]) -> RunR
         count: None,
         call_id: None,
     });
+    for part in parts {
+        part.finalize_without_state(facts.kind, &mut report);
+    }
     report
 }
 
@@ -211,6 +223,9 @@ pub(super) fn assemble(
             count: Some(u64::try_from(uncertain).expect("invariant: a count fits in u64")),
             call_id: None,
         });
+    }
+    for part in parts {
+        part.finalize(connection, &mut report);
     }
     Ok(report)
 }

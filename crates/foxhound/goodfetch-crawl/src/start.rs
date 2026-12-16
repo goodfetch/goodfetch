@@ -2293,6 +2293,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
     let code_free = CodeFree::of(crawl, &crawls, &tiers, run.identity());
+    let yield_policy = crate::yield_check::YieldPolicy::from_resolved(Some(settings.resolved()));
     run.identity().spawn(delivery::drive(delivery::DriveArgs {
         run: Arc::clone(&run),
         context: context.clone(),
@@ -2306,6 +2307,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         choices: TierChoices::default(),
         code_free,
         hooks,
+        yield_policy,
     }));
     Ok(CrawlStarted {
         started,

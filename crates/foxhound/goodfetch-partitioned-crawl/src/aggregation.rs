@@ -625,15 +625,6 @@ fn is_known_needs_review_code(code: &str) -> bool {
 /// reasons (`yield_shortfall` / `yield_evidence_unavailable`), which are
 /// evaluated once globally on the Partition identity union (#4847).
 fn local_non_yield_verdict(report: &RunReport) -> Verdict {
-    if let Some(pre) = report
-        .kind_parts
-        .get("yield_report")
-        .and_then(|raw| serde_json::from_value::<YieldReport>(raw.clone()).ok())
-        .and_then(|yr| yr.pre_yield_verdict)
-    {
-        return pre;
-    }
-
     let had_shortfall = report
         .verdict_reasons
         .iter()
@@ -642,11 +633,25 @@ fn local_non_yield_verdict(report: &RunReport) -> Verdict {
         .verdict_reasons
         .iter()
         .any(|r| r.code == YIELD_EVIDENCE_UNAVAILABLE);
+    if !had_shortfall && !had_unavailable {
+        return report.verdict.clone();
+    }
+
     let non_yield: Vec<&AxisReason> = report
         .verdict_reasons
         .iter()
         .filter(|r| !is_yield_verdict_code(&r.code))
         .collect();
+
+    if let Some(pre) = report
+        .kind_parts
+        .get("yield_report")
+        .and_then(|raw| serde_json::from_value::<YieldReport>(raw.clone()).ok())
+        .and_then(|yr| yr.pre_yield_verdict)
+        && (pre != Verdict::Verified || non_yield.is_empty())
+    {
+        return pre;
+    }
 
     match &report.verdict {
         Verdict::Rejected if had_shortfall => {
@@ -1350,5 +1355,105 @@ mod tests {
             &[p0_future, p1_half],
         );
         assert_eq!(agg_future.verdict, Verdict::NeedsReview);
+    }
+
+    #[test]
+    fn partition_yield_preserves_post_yield_needs_review_despite_stale_verified_pre_yield_verdict()
+    {
+        use goodfetch_protocol::run::AxisReason;
+
+        use super::{REPORT_PART_FAILED, UNCERTAIN_EFFECTS, YieldReport, YieldStatus};
+
+        for code in [UNCERTAIN_EFFECTS, REPORT_PART_FAILED] {
+            // Case A: local `YieldStatus::Shortfall` (global union 90 >= 90 passes) with
+            // stale `pre_yield_verdict: Some(Verdict::Verified)` + post-yield `NeedsReview` reason.
+            let mut p0_shortfall = yield_partition_report(
+                "crawl-p0",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(0..50),
+                YieldStatus::Shortfall,
+            );
+            let mut yr0: YieldReport =
+                serde_json::from_value(p0_shortfall.kind_parts["yield_report"].clone()).unwrap();
+            yr0.pre_yield_verdict = Some(Verdict::Verified);
+            p0_shortfall.kind_parts.insert(
+                "yield_report".to_owned(),
+                serde_json::to_value(yr0).unwrap(),
+            );
+            p0_shortfall.verdict_reasons.push(AxisReason {
+                code: code.to_owned(),
+                message: format!("{code} recorded after yield"),
+                count: Some(1),
+                call_id: None,
+            });
+            let p1_half = yield_partition_report(
+                "crawl-p1",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(40..90),
+                YieldStatus::Shortfall,
+            );
+            let agg_shortfall = aggregate_reports(
+                &RunId::parse("crawl-post-yield-shortfall").unwrap(),
+                &[p0_shortfall, p1_half],
+            );
+            assert_eq!(
+                agg_shortfall.verdict,
+                Verdict::NeedsReview,
+                "post-yield `{code}` under Shortfall must stay NeedsReview, not Verified"
+            );
+            assert!(
+                agg_shortfall.verdict_reasons.iter().any(|r| r.code == code),
+                "post-yield `{code}` reason must be preserved"
+            );
+
+            // Case B: local `YieldStatus::Passed` with `report.verdict == Verdict::NeedsReview`,
+            // stale `pre_yield_verdict: Some(Verdict::Verified)`, and post-yield reason.
+            let mut p0_passed = yield_partition_report(
+                "crawl-p0",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(0..90),
+                YieldStatus::Passed,
+            );
+            let mut yr_passed: YieldReport =
+                serde_json::from_value(p0_passed.kind_parts["yield_report"].clone()).unwrap();
+            yr_passed.pre_yield_verdict = Some(Verdict::Verified);
+            p0_passed.kind_parts.insert(
+                "yield_report".to_owned(),
+                serde_json::to_value(yr_passed).unwrap(),
+            );
+            p0_passed.needs_review(AxisReason {
+                code: code.to_owned(),
+                message: format!("{code} recorded after yield"),
+                count: Some(1),
+                call_id: None,
+            });
+            let p1_passed = yield_partition_report(
+                "crawl-p1",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(0..90),
+                YieldStatus::Passed,
+            );
+            let agg_passed = aggregate_reports(
+                &RunId::parse("crawl-post-yield-passed").unwrap(),
+                &[p0_passed, p1_passed],
+            );
+            assert_eq!(
+                agg_passed.verdict,
+                Verdict::NeedsReview,
+                "post-yield `{code}` under Passed must stay NeedsReview, not Verified"
+            );
+            assert!(
+                agg_passed.verdict_reasons.iter().any(|r| r.code == code),
+                "post-yield `{code}` reason must be preserved"
+            );
+        }
     }
 }

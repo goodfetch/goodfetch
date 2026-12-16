@@ -833,6 +833,7 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
     conn.execute("DROP TABLE learned_rules", []).unwrap();
     goodfetch_engine::runs::ReportPart::fill(&crate::report::CrawlParts, &conn, &mut report)
         .unwrap();
+    goodfetch_engine::runs::ReportPart::finalize(&crate::report::CrawlParts, &conn, &mut report);
     drop(conn);
     let mr = serde_json::to_value(&report).unwrap();
     assert_eq!(mr["verdict"], json!("needs_review"), "{mr}");
@@ -1188,4 +1189,378 @@ fn continuous_crawl_keeps_coverage_across_failed_revisit_forget_after_and_gone()
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!id.contains("item-1") && !id.contains("alice") && !id.contains("secret"));
     }
+}
+
+/// Reopening a crawl via `run.retry_failed({ run_id })` without re-passing
+/// `crawl.yield.*` in `settings` must recover the persisted `YieldPolicy` from
+/// `run.fixed_settings` so retried commits credit `useful_documents` (#4752, #4846).
+#[test]
+fn retry_failed_without_settings_recovers_persisted_yield_policy() {
+    let env = TestEnv::new();
+    let fail_seed3 = Arc::new(AtomicBool::new(true));
+    let fail_seed3_site = Arc::clone(&fail_seed3);
+    let site = MemorySite::new(move |url| {
+        if url.path() == "/3" && fail_seed3_site.load(Ordering::SeqCst) {
+            return Page::new(500, "text/plain", "temporary failure");
+        }
+        Page::html("<html><body>ok</body></html>")
+    });
+    let engine = engine_with(site.tiers());
+
+    let (first_report, retried, second_report) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "retry-yield-recover",
+                        "seeds": [
+                            { "url": "https://site.test/1", "label": "page" },
+                            { "url": "https://site.test/2", "label": "page" },
+                            { "url": "https://site.test/3", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "retry": { "max": 0 },
+                                "yield": { "min_documents": 3 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+
+            let first_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "retry-yield-recover" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        Reply::Records(vec![json!({ "url": url })])
+                    },
+                )
+                .await;
+
+            // Recover seed 3 and call `run.retry_failed` WITHOUT re-passing `settings`.
+            fail_seed3.store(false, Ordering::SeqCst);
+            let retried = client
+                .call(
+                    "run.retry_failed",
+                    json!({ "run_id": "retry-yield-recover" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let second_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "retry-yield-recover" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        Reply::Records(vec![json!({ "url": url })])
+                    },
+                )
+                .await;
+            (first_report, retried, second_report)
+        },
+    )
+    .0;
+
+    let first = &first_report["result"];
+    assert_eq!(first["verdict"], json!("rejected"), "{first}");
+    assert_eq!(
+        first["yield_report"]["status"],
+        json!("shortfall"),
+        "{first}"
+    );
+    assert_eq!(first["yield_report"]["qualified"], json!(2), "{first}");
+
+    assert_eq!(retried["result"]["readmitted"], json!(1), "{retried}");
+
+    let second = &second_report["result"];
+    assert_eq!(second["verdict"], json!("verified"), "{second}");
+    assert_eq!(
+        second["yield_report"]["status"],
+        json!("passed"),
+        "{second}"
+    );
+    assert_eq!(second["yield_report"]["qualified"], json!(3), "{second}");
+}
+
+/// Reopening a stopped crawl via `run.resume({ run_id })` without re-passing
+/// `crawl.yield.*` in `settings` must recover the full persisted `YieldPolicy`
+/// (including non-default `output`, `eligibility`, and `normalize_url`) (#4752, #4846).
+#[test]
+fn resume_without_settings_recovers_persisted_yield_policy() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_| Page::html("<html><body>ok</body></html>"));
+    let engine = engine_with(site.tiers());
+
+    let (aborted, resumed, finished) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-yield-recover",
+                        "seeds": [
+                            { "url": "https://site.test/item-1?page=1", "label": "product" },
+                            { "url": "https://site.test/item-1?page=2", "label": "product" },
+                            { "url": "https://site.test/item-2", "label": "product" },
+                            { "url": "https://site.test/ignore", "label": "other" },
+                        ],
+                        "labels": { "product": {}, "other": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": {
+                                    "min_documents": 2,
+                                    "output": "dataset:pages",
+                                    "eligibility": "label:product",
+                                    "normalize_url": "strip_query",
+                                },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+
+            // Abort before any document finishes so the first ending is below min_documents.
+            let aborted = client
+                .call(
+                    "run.abort",
+                    json!({ "run_id": "resume-yield-recover" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            // Resume WITHOUT re-passing `settings`.
+            let resumed = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "resume-yield-recover" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "resume-yield-recover" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        Reply::Records(vec![json!({ "url": url })])
+                    },
+                )
+                .await;
+            (aborted, resumed, finished)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        aborted["result"]["lifecycle"],
+        json!("stopped"),
+        "{aborted}"
+    );
+    assert_eq!(
+        aborted["result"]["yield_report"]["status"],
+        json!("shortfall"),
+        "{aborted}"
+    );
+    assert!(resumed["error"].is_null(), "{resumed}");
+
+    let report = &finished["result"];
+    assert_eq!(report["verdict"], json!("verified"), "{report}");
+    assert_eq!(
+        report["yield_report"]["status"],
+        json!("passed"),
+        "{report}"
+    );
+    // Exactly 2 distinct `product` URLs (`/item-1?page=1` & `/item-1?page=2` collapse under `strip_query`, `other` label excluded).
+    assert_eq!(report["yield_report"]["qualified"], json!(2), "{report}");
+    assert_eq!(
+        report["yield_report"]["output"],
+        json!("dataset:pages"),
+        "{report}"
+    );
+    assert_eq!(
+        report["yield_report"]["eligibility"],
+        json!("label:product"),
+        "{report}"
+    );
+    assert_eq!(
+        report["yield_report"]["normalize_url"],
+        json!("strip_query"),
+        "{report}"
+    );
+    assert_eq!(
+        report["yield_report"]["prior_endings"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{report}"
+    );
+}
+
+/// Both `YieldPolicy::from_fixed_settings` and `yield_check::apply_without_state`
+/// must ignore `min_documents: 0` (matching `from_resolved`'s `NonZeroU64` guard).
+#[test]
+fn yield_policy_parsers_ignore_zero_min_documents() {
+    use goodfetch_protocol::foxhound::yield_check::CRAWL_YIELD_MIN_DOCUMENTS;
+    use goodfetch_protocol::run::RunReport;
+
+    let mut fixed = serde_json::Map::new();
+    fixed.insert(CRAWL_YIELD_MIN_DOCUMENTS.name.to_owned(), json!(0));
+    assert!(
+        crate::yield_check::YieldPolicy::from_fixed_settings(&fixed).is_none(),
+        "from_fixed_settings must ignore min_documents: 0"
+    );
+
+    let mut report: RunReport = serde_json::from_value(json!({
+        "run_id": "zero-min-without-state",
+        "lifecycle": "finished",
+        "verdict": "verified",
+        "completeness": "complete",
+        "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:01Z",
+        "usage": {
+            "requests": 0,
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "model": {
+                "calls": 0,
+                "tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "price": null
+            }
+        },
+        "settings": [{
+            "key": CRAWL_YIELD_MIN_DOCUMENTS.name,
+            "products": ["foxhound"],
+            "applied": true,
+            "value": 0,
+            "layer": "run",
+            "weakens": false
+        }]
+    }))
+    .unwrap();
+    crate::yield_check::apply_without_state(&mut report);
+    assert_eq!(report.verdict, Verdict::Verified);
+    assert!(report.kind_parts.get("yield_report").is_none());
+}
+
+/// Standalone crawl passing `min_documents: 1` while carrying an uncertain
+/// Effect must evaluate yield in `ReportPart::finalize` after `UNCERTAIN_EFFECTS`
+/// so `pre_yield_verdict`, `comparison.verdict`, and persisted `yield_endings`
+/// all record `needs_review` (#4752, #4846, #4847).
+#[test]
+fn standalone_yield_finalize_observes_post_part_uncertain_effects() {
+    let env = TestEnv::new();
+    let home = env.home().to_owned();
+    let site = MemorySite::new(|_| Page::html("<html><body>ok</body></html>"));
+    let engine = engine_with(site.tiers());
+
+    let reply = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "yield-uncertain-effect",
+                        "seeds": [{ "url": "https://site.test/only", "label": "page" }],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "run_state": { "durability": "full" },
+                            "crawl": { "yield": { "min_documents": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+
+            // Record an uncertain Effect in `effect_journal` before `run.finish`.
+            let db = find_run_sqlite(&home);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO effect_journal (namespace, request_url, request_label, key, repeatable, state, reason, since) \
+                 VALUES ('', NULL, NULL, 'order-1', 0, 'uncertain', 'failed_after_send', '2026-01-05T09:00:00Z')",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "yield-uncertain-effect" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        Reply::Records(vec![json!({ "url": url })])
+                    },
+                )
+                .await
+        },
+    )
+    .0;
+
+    let report = &reply["result"];
+    assert_eq!(report["verdict"], json!("needs_review"), "{report}");
+    assert!(
+        verdict_codes(report).contains(&"uncertain_effects"),
+        "{report}"
+    );
+    assert_eq!(
+        report["yield_report"]["status"],
+        json!("passed"),
+        "{report}"
+    );
+    assert_eq!(report["yield_report"]["qualified"], json!(1), "{report}");
+    assert_eq!(
+        report["yield_report"]["pre_yield_verdict"],
+        json!("needs_review"),
+        "pre_yield_verdict must reflect UNCERTAIN_EFFECTS: {report}"
+    );
+    assert_eq!(
+        report["yield_report"]["comparison"]["verdict"],
+        json!("needs_review"),
+        "comparison.verdict must reflect UNCERTAIN_EFFECTS: {report}"
+    );
+
+    let db = find_run_sqlite(&home);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let ending_raw: String = conn
+        .query_row(
+            "SELECT yield_json FROM yield_endings ORDER BY position DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let ending: Value = serde_json::from_str(&ending_raw).unwrap();
+    assert_eq!(
+        ending["verdict"],
+        json!("needs_review"),
+        "persisted yield_endings row must record needs_review: {ending}"
+    );
 }

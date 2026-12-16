@@ -498,7 +498,12 @@ class ClientConnection:
         return self._info
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        resend: bool = True,
     ) -> object:
         """Sends one call and returns its result as the engine sent it.
 
@@ -518,7 +523,9 @@ class ClientConnection:
             if timeout_setting is None or operation in _RUN_LIFETIME_OPENERS
             else _deadline_of(timeout_setting, wire, allow_setting=True)
         )
-        return await self._call_with_redirect(operation, wire, deadline=deadline)
+        return await self._call_with_redirect(
+            operation, wire, deadline=deadline, resend=resend
+        )
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call `operation` (ADR 0099), unless the Connection is closed.
@@ -551,10 +558,13 @@ class ClientConnection:
         wire: Mapping[str, object],
         *,
         deadline: CallDeadline | None = None,
+        resend: bool = True,
     ) -> object:
         """Sends `operation` and follows a `run_moved` redirect once (ADR 0055)."""
         try:
-            return await self._channel.call(operation, wire, deadline=deadline)
+            return await self._channel.call(
+                operation, wire, deadline=deadline, resend=resend
+            )
         except GoodfetchError as error:
             advertise_url = _run_moved_advertise_url(error)
             if advertise_url is None or self._hello_params is None:

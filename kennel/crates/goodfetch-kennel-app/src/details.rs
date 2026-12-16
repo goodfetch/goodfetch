@@ -355,6 +355,15 @@ fn apply(details: &mut Details, report: Report) {
         }
         Report::Progress(progress) => details.apply(Input::Progress(progress)),
         Report::Listed { generation, rows } => details.apply(Input::Listed { generation, rows }),
+        Report::ChosenRow {
+            generation,
+            run_id,
+            row,
+        } => details.apply(Input::ChosenRow {
+            generation,
+            run_id,
+            row,
+        }),
         Report::RunReport { run_id, report } => details.apply(Input::Report { run_id, report }),
         Report::Usage { run_id, usage } => details.apply(Input::Usage { run_id, usage }),
         Report::Queried { generation, result } => {
@@ -366,8 +375,8 @@ fn apply(details: &mut Details, report: Report) {
         Report::SystemInfo(reading) => details.apply(Input::SystemInfo(reading)),
         Report::SeedsAdded { run_id, added } => details.apply(Input::SeedsAdded { run_id, added }),
         Report::Answered(call, answer) => details.apply(Input::Answered(call, answer)),
-        // The window never asks for the tray's live Runs.
-        Report::LiveRuns(_) => {}
+        // The window never asks for the tray's live or reconciled Runs.
+        Report::LiveRuns(_) | Report::ReconciledRuns(_) => {}
     }
 }
 

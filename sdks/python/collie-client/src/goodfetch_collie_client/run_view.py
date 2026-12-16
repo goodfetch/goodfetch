@@ -244,6 +244,41 @@ class AsyncRunView:
         )
         return result_of(RunReport, raw)
 
+    async def stop(
+        self,
+        *,
+        timeout: int | None = None,
+        expected_instance: str | None = None,
+        resend: bool = True,
+    ) -> RunReport:
+        """Requests an authorized safe-point stop for this Run (`run.stop`).
+
+        Does not take the Run's writer lock. When `expected_instance` is set,
+        the applying owner verifies continuity atomically with the stop so
+        discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+        """
+        warn_entry("run.stop", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._ensure_open("run.stop")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunInstance,
+            RunReport,
+            RunStopParams,
+        )
+
+        params = RunStopParams(run_id=RunId(self._id))
+        if timeout is not None:
+            params.timeout = timeout
+        if expected_instance is not None:
+            params.expected_instance = RunInstance(expected_instance)
+        raw = await self._connection.call(
+            "run.stop",
+            params,
+            timeout_setting="timeout.close" if timeout is not None else None,
+            resend=resend,
+        )
+        return result_of(RunReport, raw)
+
     async def trace(self) -> AsyncRunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
 
@@ -382,6 +417,26 @@ class RunView:
             return self._loop.call(self._view.report)
         except LoopStopped:
             raise closed_error("run.report") from None
+
+    def stop(
+        self,
+        *,
+        timeout: int | None = None,
+        expected_instance: str | None = None,
+        resend: bool = True,
+    ) -> RunReport:
+        """Requests an authorized safe-point stop for this Run (`run.stop`)."""
+        try:
+            return self._loop.call(
+                functools.partial(
+                    self._view.stop,
+                    timeout=timeout,
+                    expected_instance=expected_instance,
+                    resend=resend,
+                )
+            )
+        except LoopStopped:
+            raise closed_error("run.stop") from None
 
     def trace(self) -> RunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).

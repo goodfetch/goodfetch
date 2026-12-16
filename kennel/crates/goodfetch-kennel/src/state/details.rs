@@ -56,8 +56,8 @@ use goodfetch_protocol::settings::SettingsExplanation;
 
 use super::{Daemon, REDRAW_PERIOD, health_text, product_name, refused};
 use crate::client::{
-    Call, CallFailure, ConnectionChange, DaemonEvent, Generation, Listing, Query, SeedsAdded,
-    UsageRead, Wanted,
+    Call, CallFailure, ChosenLookup, ConnectionChange, DaemonEvent, Generation, Listing, Query,
+    SeedsAdded, UsageRead, Wanted,
 };
 use crate::settings::{Settings, SettingsError, Views};
 use crate::text;
@@ -141,6 +141,17 @@ pub enum Input {
         generation: Generation,
         /// The rows.
         rows: Vec<RunIndexRow>,
+    },
+    /// The filter-independent Run index row of the chosen Run, as
+    /// `run.list { run_ids }` answered.
+    ChosenRow {
+        /// The lookup's generation.
+        generation: Generation,
+        /// The Run looked up.
+        run_id: RunId,
+        /// Its row in the authorized Run index, if present (`missing` and
+        /// `erased` rows preserved).
+        row: Option<RunIndexRow>,
     },
     /// A Run's progress, as `run.progress` answered.
     Progress(RunProgress),
@@ -397,6 +408,12 @@ pub struct Details {
     rows: Option<Vec<RunIndexRow>>,
     on_screen: BTreeSet<RunId>,
     chosen: Option<RunId>,
+    /// Bumped each time the chosen Run's row is looked up independently of
+    /// the active filter.
+    chosen_generation: Generation,
+    /// The chosen Run's unfiltered row from the authorized Run index,
+    /// preserving `missing` and `erased` rows even outside the active filter.
+    chosen_row: Option<RunIndexRow>,
     /// The last progress read of each Run followed.
     progress: BTreeMap<RunId, RunProgress>,
     /// Bumped each time the chosen Run's Usage is to be read again.
@@ -447,6 +464,8 @@ impl Details {
             rows: None,
             on_screen: BTreeSet::new(),
             chosen: None,
+            chosen_generation: Generation::default(),
+            chosen_row: None,
             progress: BTreeMap::new(),
             usage_generation: Generation::default(),
             usage: None,
@@ -477,11 +496,18 @@ impl Details {
                 {
                     self.generation.bump();
                 }
-                if events
+                let resynced = events
                     .iter()
-                    .any(|event| matches!(event, DaemonEvent::Resync(_)))
-                {
+                    .any(|event| matches!(event, DaemonEvent::Resync(_)));
+                if resynced {
                     self.resynced = true;
+                    self.chosen_generation.bump();
+                } else if let Some(chosen) = &self.chosen
+                    && events
+                        .iter()
+                        .any(|event| matches!(event, DaemonEvent::RunAxes(axes) if &axes.run_id == chosen))
+                {
+                    self.chosen_generation.bump();
                 }
             }
             Input::Listed { generation, rows } => {
@@ -490,6 +516,15 @@ impl Details {
                     self.progress
                         .retain(|id, _| listed.contains(id) || self.chosen.as_ref() == Some(id));
                     self.rows = Some(rows);
+                }
+            }
+            Input::ChosenRow {
+                generation,
+                run_id,
+                row,
+            } => {
+                if generation == self.chosen_generation && self.chosen.as_ref() == Some(&run_id) {
+                    self.chosen_row = row;
                 }
             }
             Input::Progress(progress) => {
@@ -517,6 +552,8 @@ impl Details {
             Input::Chose(chosen) => {
                 if chosen != self.chosen {
                     self.chosen = chosen;
+                    self.chosen_row = None;
+                    self.chosen_generation.bump();
                     self.report = None;
                     self.usage = None;
                     self.usage_generation.bump();
@@ -703,11 +740,20 @@ impl Details {
         let report = chosen.filter(|_| views.run_report || views.run_usage || failures);
         Wanted {
             live_runs: Generation::default(),
+            reconcile_runs: BTreeSet::new(),
             progress,
             listing: (self.resynced && views.runs).then(|| Listing {
                 generation: self.generation,
                 params: self.filter.params(),
             }),
+            chosen_lookup: self
+                .chosen
+                .as_ref()
+                .filter(|_| self.resynced && views.runs)
+                .map(|run_id| ChosenLookup {
+                    generation: self.chosen_generation,
+                    run_id: run_id.clone(),
+                }),
             report: report.cloned(),
             usage: chosen_runs.filter(|_| views.run_usage).map(|id| UsageRead {
                 run_id: id.clone(),
@@ -824,6 +870,7 @@ impl Details {
         // the resync that starts its subscription.
         self.resynced = false;
         self.rows = None;
+        self.chosen_row = None;
         self.progress.clear();
         self.usage = None;
         self.report = None;
@@ -843,6 +890,11 @@ impl Details {
     }
 
     fn row(&self, id: &RunId) -> Option<&RunIndexRow> {
+        if self.chosen.as_ref() == Some(id)
+            && let Some(row) = self.chosen_row.as_ref().filter(|row| row.run_id == *id)
+        {
+            return Some(row);
+        }
         self.rows.as_deref()?.iter().find(|row| row.run_id == *id)
     }
 

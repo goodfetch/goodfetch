@@ -3,7 +3,7 @@
 //! and the answers it reports. The Client opens a new one for each Daemon
 //! it reaches (`client::follow`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use goodfetch_protocol::connection::{CANCEL, CancelParams, EngineInstance, HelloResult};
@@ -32,8 +32,8 @@ use super::seeds::SeedStream;
 use super::wire::{HELLO_ID, Reader, Writer, connect, hello_request, notification, refusal};
 use super::wire::{request, send};
 use super::{
-    Applied, Batch, CREDITS, Call, CallFailure, DaemonEvent, DaemonIdentity, Generation, Listing,
-    Query, Refusal, Report, UsageRead, Wanted,
+    Applied, Batch, CREDITS, Call, CallFailure, ChosenLookup, DaemonEvent, DaemonIdentity,
+    Generation, Listing, Query, Refusal, Report, UsageRead, Wanted,
 };
 use crate::reports::Reports;
 
@@ -323,8 +323,16 @@ impl Connection {
         let reported = match reads.pending.remove(&id) {
             None => None,
             Some(Pending::LiveRuns) => listed(answer).map(Report::LiveRuns),
+            Some(Pending::ReconcileRuns) => listed(answer).map(Report::ReconciledRuns),
             Some(Pending::Listed(generation)) => {
                 listed(answer).map(|rows| Report::Listed { generation, rows })
+            }
+            Some(Pending::ChosenRow { generation, run_id }) => {
+                listed(answer).map(|rows| Report::ChosenRow {
+                    generation,
+                    run_id,
+                    row: rows.into_iter().next(),
+                })
             }
             Some(Pending::Report(run)) => {
                 if let Some((reported, reading)) = &mut reads.report
@@ -440,12 +448,37 @@ impl Connection {
             self.ask(reads, RUN_LIST.name, &params, Pending::LiveRuns)
                 .await?;
         }
+        if wanted.reconcile_runs != reads.reconcile_runs {
+            reads.reconcile_runs.clone_from(&wanted.reconcile_runs);
+            if !wanted.reconcile_runs.is_empty() {
+                let params = RunListParams {
+                    run_ids: wanted.reconcile_runs.iter().cloned().collect(),
+                    ..RunListParams::default()
+                };
+                self.ask(reads, RUN_LIST.name, &params, Pending::ReconcileRuns)
+                    .await?;
+            }
+        }
         if wanted.listing != reads.listing {
             reads.listing.clone_from(&wanted.listing);
             if let Some(listing) = &wanted.listing {
                 let pending = Pending::Listed(listing.generation);
                 self.ask(reads, RUN_LIST.name, &listing.params, pending)
                     .await?;
+            }
+        }
+        if wanted.chosen_lookup != reads.chosen_lookup {
+            reads.chosen_lookup.clone_from(&wanted.chosen_lookup);
+            if let Some(lookup) = &wanted.chosen_lookup {
+                let params = RunListParams {
+                    run_ids: vec![lookup.run_id.clone()],
+                    ..RunListParams::default()
+                };
+                let pending = Pending::ChosenRow {
+                    generation: lookup.generation,
+                    run_id: lookup.run_id.clone(),
+                };
+                self.ask(reads, RUN_LIST.name, &params, pending).await?;
             }
         }
         if wanted.usage != reads.usage {
@@ -543,8 +576,12 @@ pub(super) struct Reads {
     followed: BTreeMap<RunId, Followed>,
     /// The [`Wanted::live_runs`] last read.
     live_runs: Generation,
+    /// The [`Wanted::reconcile_runs`] last read.
+    reconcile_runs: BTreeSet<RunId>,
     /// The [`Wanted::listing`] last read.
     listing: Option<Listing>,
+    /// The [`Wanted::chosen_lookup`] last read.
+    chosen_lookup: Option<ChosenLookup>,
     /// The [`Wanted::usage`] last read.
     usage: Option<UsageRead>,
     /// The Run whose report is read, with the id of the call that reads
@@ -569,7 +606,9 @@ impl Reads {
             pending: BTreeMap::new(),
             followed: BTreeMap::new(),
             live_runs: first.live_runs,
+            reconcile_runs: BTreeSet::new(),
             listing: first.listing.clone(),
+            chosen_lookup: first.chosen_lookup.clone(),
             usage: first.usage.clone(),
             report: None,
             // A new Connection reads the Records and the settings it is
@@ -592,7 +631,12 @@ impl Reads {
 #[derive(Debug)]
 pub(super) enum Pending {
     LiveRuns,
+    ReconcileRuns,
     Listed(Generation),
+    ChosenRow {
+        generation: Generation,
+        run_id: RunId,
+    },
     Report(RunId),
     Usage(RunId),
     Progress(RunId),

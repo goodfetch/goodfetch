@@ -219,7 +219,7 @@ fn still_stopped(
         let mut holding = None;
         for stored in limits.iter().filter(|stored| names(stored, reached)) {
             let set_since = timestamp(&stored.set_at)
-                .is_some_and(|set_at| SystemTime::from(set_at) > stopped_at);
+                .is_some_and(|set_at| SystemTime::from(set_at) >= stopped_at);
             if !set_since || ledger.left(stored, now)? == 0 {
                 holding = Some(stored);
                 break;

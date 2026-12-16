@@ -8,6 +8,8 @@ export interface CallOptions {
   readonly signal?: AbortSignal | undefined;
   /** The call's own timeout, which also bounds its wait in the Client's queue. */
   readonly deadline?: CallDeadline | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects (ADR 0081). */
+  readonly resend?: boolean | undefined;
 }
 
 /**

@@ -284,6 +284,7 @@ class _Subscribed(Generic[_Model]):
         self._order = order
         self._previous, self._sent = order.hold()
         self._closed = False
+        self._draining_end = False
         self._ended = False
         self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
         self._close_asked = anyio.Event()
@@ -378,12 +379,16 @@ class _Subscribed(Generic[_Model]):
                         sent=sent,
                     )
                 except BaseGoodfetchError as error:
-                    if not self._closed:
-                        self._listening.ended(error)
+                    if not self._closed and not self._draining_end:
+                        self._on_call_error(error)
             group.cancel_scope.cancel()
         await self._called()
         self._sent.set()
         await self._release_close()
+
+    def _on_call_error(self, error: BaseGoodfetchError) -> None:
+        """Reports an arming or stream call failure when not already closed."""
+        self._listening.ended(error)
 
     async def _called(self) -> None:
         """What runs once the call ended, before its close's hold is set."""
@@ -532,6 +537,7 @@ class _Published(_Subscribed[_Model]):
         """The events its queue holds, the one its listener has included."""
         self._lost = 0
         """The events it lost since its queue was full."""
+        self._end_error: BaseGoodfetchError | None = None
         self._left = False
 
     async def _listen(self) -> None:
@@ -562,13 +568,27 @@ class _Published(_Subscribed[_Model]):
         await written.wait()
         self._sent.set()
 
+    def _on_call_error(self, error: BaseGoodfetchError) -> None:
+        """Defers an arming-call error until held events finish draining."""
+        if self._held == 0:
+            if self._lost > 0:
+                self._lost_events()
+            else:
+                self._listening.ended(error)
+            return
+        self._draining_end = True
+        self._end_error = error
+        taken = self._taken
+        if taken is not None:
+            taken.close()
+
     def _take(self, data: object) -> None:
         """Queues one event's payload, or loses it past the bound.
 
         It runs on the reading task, so never blocks.
         """
         taken = self._taken
-        if self._left or self._closed or taken is None:
+        if self._left or self._closed or self._draining_end or taken is None:
             return
         if self._lost > 0 or self._held >= self._bound:
             self._lost += 1
@@ -581,12 +601,22 @@ class _Published(_Subscribed[_Model]):
         self._held += 1
 
     def _shared_ended(self, error: GoodfetchError | None) -> None:
-        """The Subscription ended unasked: the listener goes; its value hears why."""
-        if self._closed:
+        """The Subscription ended unasked: drain held events before ending."""
+        if self._closed or self._draining_end:
             return
-        self.close()
-        if error is not None:
-            self._listening.ended(error)
+        self._draining_end = True
+        self._end_error = error
+        taken = self._taken
+        if taken is not None:
+            taken.close()
+        self._close_asked.set()
+        if self._held == 0:
+            if self._lost > 0:
+                self._lost_events()
+            else:
+                self.close()
+                if error is not None:
+                    self._listening.ended(error)
 
     async def _deliver_taken(self, receive: MemoryObjectReceiveStream[object]) -> None:
         with receive:
@@ -596,8 +626,14 @@ class _Published(_Subscribed[_Model]):
                         await self._heard(data)
                 finally:
                     self._held -= 1
-                if self._held == 0 and self._lost > 0:
-                    self._lost_events()
+                if self._held == 0:
+                    if self._lost > 0:
+                        self._lost_events()
+                    elif self._draining_end:
+                        end_error = self._end_error
+                        self.close()
+                        if end_error is not None:
+                            self._listening.ended(end_error)
 
     def _lost_events(self) -> None:
         """It got what it held once its queue was full: it goes, and hears why."""

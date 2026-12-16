@@ -542,6 +542,8 @@ class _Waiter:
     """Whether its `$/cancel` was written."""
     deadline: _HeldDeadline | None = None
     """Its active queued deadline, updated on reconnect hold for resolved defaults."""
+    resend: bool = True
+    """When False, suppresses automatic transport resend on reconnect (ADR 0081)."""
 
     @property
     def answered(self) -> bool:
@@ -618,7 +620,12 @@ class Channel:
         return self._relinking is not None
 
     async def call(
-        self, method: str, params: object, *, deadline: CallDeadline | None = None
+        self,
+        method: str,
+        params: object,
+        *,
+        deadline: CallDeadline | None = None,
+        resend: bool = True,
     ) -> object:
         """Sends `method` with `params` and returns the engine's result.
 
@@ -634,7 +641,7 @@ class Channel:
                 answered `attempt_ended`, whose class is outside `Exception`
                 (ADR 0093).
         """
-        return await self.stream(method, params, None, deadline=deadline)
+        return await self.stream(method, params, None, deadline=deadline, resend=resend)
 
     async def stream(
         self,
@@ -645,6 +652,7 @@ class Channel:
         sent: Callable[[int], None] | None = None,
         deadline: CallDeadline | None = None,
         resume: Resumable | None = None,
+        resend: bool = True,
     ) -> object:
         """Sends `method` as `call` does; `notified` hears each notification naming it.
 
@@ -681,6 +689,7 @@ class Channel:
             streams=notified is not None,
             resume=resume,
             deadline=held_deadline,
+            resend=resend,
         )
         self._waiting[message_id] = waiter
         if notified is not None:
@@ -1179,6 +1188,8 @@ class Channel:
 
     def _again_of(self, message_id: int, waiter: _Waiter, now: float) -> _Queued | None:
         """What the call is sent again with on the new link, if it may be."""
+        if not waiter.resend:
+            return None
         relinking = self._relinking
         if relinking is None or not relinking.resends(waiter.method):
             return None

@@ -48,6 +48,7 @@ fn row_for(run_id: &str, owner: &str, lifecycle: Lifecycle) -> RunIndexRow {
         progress_message: None,
         stop_reason: None,
         replayed: false,
+        run_instance: None,
     }
 }
 

@@ -354,6 +354,8 @@ export interface ChannelCallOptions {
    * again.
    */
   readonly deadline?: CallDeadline | undefined;
+  /** When `false`, suppresses automatic transport resend on reconnect (ADR 0081). */
+  readonly resend?: boolean | undefined;
 }
 
 /** A call the Client holds back while the engine's cap of calls is in flight. */
@@ -622,9 +624,9 @@ export class Channel {
     id: MessageId,
     method: string,
     request: Uint8Array,
-    { notified, resume }: ChannelOpenOptions,
+    { notified, resume, resend }: ChannelOpenOptions,
   ): (() => Resent) | undefined {
-    if (this.#relinking?.resends(method) !== true) {
+    if (resend === false || this.#relinking?.resends(method) !== true) {
       return undefined;
     }
     if (resume !== undefined) {

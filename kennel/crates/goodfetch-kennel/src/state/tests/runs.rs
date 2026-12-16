@@ -784,3 +784,22 @@ fn the_first_draw_draws_the_icon_and_the_menu() {
         })
     );
 }
+
+#[test]
+fn a_resync_absence_reconciles_unfiltered_without_assuming_terminal_outcome() {
+    let mut state = reached(Product::Foxhound);
+    state.apply(Input::Events(vec![axes("live-crawl", "running")]));
+
+    // Resync omits `live-crawl`: disappearance cannot prove a terminal outcome.
+    state.apply(Input::Events(vec![resync(&[], &[])]));
+    assert_eq!(state.wanted().reconcile_runs, runs(&["live-crawl"]));
+    assert!(
+        state.notices(origin()).send.is_empty(),
+        "disappearance alone must not emit a terminal desktop notice"
+    );
+
+    // Authorized unfiltered Run index confirms it is still running: it returns to live.
+    state.apply(Input::ReconciledRuns(vec![row("live-crawl", &[], None)]));
+    assert_eq!(state.wanted().reconcile_runs, runs(&[]));
+    assert_eq!(state.view().verdict, Verdict::Running);
+}

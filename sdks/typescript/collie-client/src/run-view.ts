@@ -23,6 +23,21 @@ import { Sequence } from "./sequence.ts";
 
 let ensureOpen: (view: RunView, operation: string) => void;
 
+export interface RunViewStopOptions {
+  /** How long the engine waits for the Run to stop at its next safe point, in milliseconds. */
+  readonly timeout?: number | null | undefined;
+  /**
+   * Continuity token (`runInstance`) of the selected Run instance. When set,
+   * the applying owner verifies continuity atomically with the stop so
+   * discard-and-reuse leaves any replacement Run untouched (ADR 0081).
+   */
+  readonly expectedInstance?: string | undefined;
+  /** Cancels the stop request on the client side. */
+  readonly signal?: AbortSignal | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects. */
+  readonly resend?: boolean | undefined;
+}
+
 /** A Run named by its Run ID, opened as a view: its close never stops it. */
 export class RunView implements AsyncDisposable {
   static {
@@ -134,6 +149,35 @@ export class RunView implements AsyncDisposable {
     warnEntry(collieOperations, "run.report");
     this.#ensureOpen("run.report");
     return this.#host.calls.call("run.report", { runId: this.#id }, { signal: options.signal });
+  }
+
+  /**
+   * Requests an authorized safe-point stop for this Run without taking its
+   * writer handle (`run.stop`, ADR 0081 / ADR 0102). When `expectedInstance`
+   * is provided, the applying owner checks continuity atomically with the stop.
+   *
+   * @experimental
+   */
+  async stop(options: RunViewStopOptions = {}): Promise<RunReport> {
+    warnEntry(collieOperations, "run.stop");
+    this.#ensureOpen("run.stop");
+    return this.#host.calls.call(
+      "run.stop",
+      {
+        runId: this.#id,
+        ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+        ...(options.expectedInstance === undefined
+          ? {}
+          : { expectedInstance: options.expectedInstance }),
+      },
+      {
+        signal: options.signal,
+        resend: options.resend,
+        ...(options.timeout === undefined
+          ? {}
+          : { deadline: { key: "timeout.close", value: options.timeout } }),
+      },
+    );
   }
 
   /**

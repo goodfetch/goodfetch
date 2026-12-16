@@ -368,4 +368,61 @@ describe("a listener of published events", () => {
       expect(connected.endings).toEqual([]);
     },
   );
+
+  test("drains held events and reports nonretryable listener_events_lost when the Subscription ends mid-drain (#4833 AC5)", async () => {
+    const stalledGate = Promise.withResolvers<void>();
+    const stalledSeen: unknown[] = [];
+    const fastSeen: unknown[] = [];
+    const connected = connection(undefined, 2);
+
+    connected.listen("session-stalled", async (page) => {
+      stalledSeen.push(page);
+      if (stalledSeen.length === 1) {
+        await stalledGate.promise;
+      }
+    });
+    connected.listen("session-fast", (page) => {
+      fastSeen.push(page);
+    });
+
+    // Push 4 events for the stalled listener (bound=2 -> 2 held, 2 lost) and 2 for the fast listener.
+    connected.publish(
+      opened("s-1", "session-stalled"),
+      opened("f-1", "session-fast"),
+      opened("s-2", "session-stalled"),
+      opened("s-3", "session-stalled"),
+      opened("f-2", "session-fast"),
+      opened("s-4", "session-stalled"),
+    );
+    await settled();
+    // Fast listener is completely unaffected while stalled listener holds event #1.
+    expect(fastSeen).toEqual([
+      { page_id: "f-1", session_id: "session-fast" },
+      { page_id: "f-2", session_id: "session-fast" },
+    ]);
+    expect(stalledSeen).toEqual([{ page_id: "s-1", session_id: "session-stalled" }]);
+
+    // End events.subscribe while the stalled listener is still draining!
+    const subscriptionCall = connected.sent[0];
+    subscriptionCall?.answer();
+    await settled();
+
+    // Release the stalled listener: it MUST receive held event #2 first, then listener_events_lost (lost: 2).
+    stalledGate.resolve();
+    await settled();
+    await settled();
+
+    expect(stalledSeen).toEqual([
+      { page_id: "s-1", session_id: "session-stalled" },
+      { page_id: "s-2", session_id: "session-stalled" },
+    ]);
+    expect(connected.endings).toHaveLength(1);
+    const ending = connected.endings[0];
+    expect(ending).toBeInstanceOf(ListenerEventsLostError);
+    expect(ending).toMatchObject({
+      code: "listener_events_lost",
+      retryable: false,
+      details: { event: "session.page", lost: 2 },
+    });
+  });
 });

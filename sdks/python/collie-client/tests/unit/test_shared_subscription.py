@@ -373,3 +373,50 @@ async def test_logs_a_warning_when_the_engine_fell_behind(
     [warned] = [record for record in caplog.records if record.name == CLIENT_LOGGER]
     assert warned.levelno == logging.WARNING
     assert listeners.endings == []
+
+
+@pytest.mark.anyio
+async def test_drains_held_events_when_subscription_ends_mid_drain() -> None:
+    """Subscription end during drain delivers held events then listener_events_lost."""
+    engine = _Engine()
+    listeners = _Listeners(engine, listener_queue=2)
+    stuck = anyio.Event()
+    stalled_seen: list[str] = []
+    fast_seen: list[str] = []
+
+    async def stalled(opened: _Opened) -> None:
+        stalled_seen.append(opened.page_id)
+        if len(stalled_seen) == 1:
+            await stuck.wait()
+
+    listeners.listen("session-stalled", stalled)
+    listeners.listen("session-fast", lambda opened: fast_seen.append(opened.page_id))
+    await _settled()
+
+    # Bound=2 -> 2 held, 2 lost for session-stalled; session-fast unaffected.
+    engine.publish(
+        "session-stalled",
+        "session-fast",
+        "session-stalled",
+        "session-stalled",
+        "session-fast",
+        "session-stalled",
+    )
+    await _settled()
+    assert fast_seen == ["page-2", "page-5"]
+    assert stalled_seen == ["page-1"]
+
+    # End events.subscribe (call 1) while stalled listener is still draining.
+    engine.answer(1)
+    await _settled()
+
+    # Release stalled listener: drain page-3, then report listener_events_lost.
+    stuck.set()
+    await _settled()
+
+    assert stalled_seen == ["page-1", "page-3"]
+    [ending] = listeners.endings
+    assert isinstance(ending, ListenerEventsLostError)
+    assert ending.code == "listener_events_lost"
+    assert ending.retryable is False
+    assert ending.details == {"event": "session.page", "lost": 2}

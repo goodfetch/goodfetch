@@ -561,12 +561,16 @@ impl ApplicationHandler<UserEvent> for Kennel {
                 effects
             }
             UserEvent::Client(Report::LiveRuns(rows)) => self.state.apply(Input::LiveRuns(rows)),
+            UserEvent::Client(Report::ReconciledRuns(rows)) => {
+                self.state.apply(Input::ReconciledRuns(rows))
+            }
             UserEvent::Client(Report::Progress(progress)) => {
                 self.state.apply(Input::Progress(progress))
             }
             // The details window's reads, which the Tray never asks for.
             UserEvent::Client(
                 Report::Listed { .. }
+                | Report::ChosenRow { .. }
                 | Report::RunReport { .. }
                 | Report::Usage { .. }
                 | Report::Queried { .. }

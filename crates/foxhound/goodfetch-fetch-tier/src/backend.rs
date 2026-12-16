@@ -868,8 +868,23 @@ impl Transport for FetchBackendTransport {
         self.fallback.presents(url)
     }
 
+    fn sign(&self, url: &url::Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.fallback.sign(url)
+    }
+
     fn proxy(&self) -> Option<url::Url> {
         self.fallback.proxy()
+    }
+
+    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+        self.fallback.resend_trace()
+    }
+
+    fn resend_charging(
+        &self,
+        url: &url::Url,
+    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+        self.fallback.resend_charging(url)
     }
 }
 

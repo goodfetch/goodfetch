@@ -64,6 +64,15 @@ fn followed(mut body: Vec<u8>, after: &[u8]) -> Vec<u8> {
     body
 }
 
+/// `bytes` wrapped in `layers` nested gzip streams.
+fn nested_gzip(bytes: &[u8], layers: usize) -> Vec<u8> {
+    let mut current = bytes.to_vec();
+    for _ in 0..layers {
+        current = gzip(&current);
+    }
+    current
+}
+
 #[rstest]
 #[case::gzip(&["gzip"], gzip(b"abc"))]
 #[case::x_gzip(&["x-gzip"], gzip(b"abc"))]
@@ -87,8 +96,13 @@ fn followed(mut body: Vec<u8>, after: &[u8]) -> Vec<u8> {
     body
 })]
 #[case::identity(&["identity"], b"abc".to_vec())]
+#[case::identity_beside_gzip_passes_the_body_through(&["gzip, identity"], b"abc".to_vec())]
 #[case::an_unknown_coding_passes_through(&["utf-8"], b"abc".to_vec())]
 #[case::an_unknown_coding_beside_gzip_passes_the_body_through(&["gzip, utf-8"], b"abc".to_vec())]
+#[case::ten_valid_gzip_layers_decode(
+    &["gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"],
+    nested_gzip(b"abc", 10)
+)]
 #[case::no_coding(&[], b"abc".to_vec())]
 fn a_body_decodes_as_chrome_decodes_its_content_codings(
     #[values(1, 7, 16 * 1024)] chunk: usize,
@@ -122,6 +136,18 @@ fn a_body_decodes_as_chrome_decodes_its_content_codings(
 #[case::a_plain_body_labelled_brotli(&["br"], b"<!doctype html>".to_vec())]
 #[case::bytes_after_a_brotli_stream(&["br"], followed(BROTLI_ABC.to_vec(), b"\n"))]
 #[case::a_plain_body_labelled_zstd(&["zstd"], b"abc".to_vec())]
+#[case::eleven_valid_gzip_layers_exceed_chrome_limit(
+    &["gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"],
+    nested_gzip(b"abc", 11)
+)]
+#[case::eleven_valid_gzip_layers_across_multiple_headers(
+    &["gzip, gzip, gzip, gzip, gzip", "gzip, gzip, gzip, gzip, gzip, gzip"],
+    nested_gzip(b"abc", 11)
+)]
+#[case::eleven_valid_layers_fail_even_when_empty(
+    &["gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"],
+    Vec::new()
+)]
 fn a_body_that_does_not_decode_as_labelled_is_corrupt(
     #[values(1, 7, 16 * 1024)] chunk: usize,
     #[case] codings: &[&str],

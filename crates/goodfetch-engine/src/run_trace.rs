@@ -1166,8 +1166,51 @@ fn ended() -> io::Error {
     io::Error::other("the Run trace's writer has ended with its Run")
 }
 
+/// Name of the Run trace request-log note recording a transport-level resend
+/// of a hop the site never processed (ADR 0118).
+pub const TRANSPORT_RESEND: &str = "fetch.transport_resend";
+
+/// Closed reason enum for [`TransportResend`] (ADR 0118).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportResendReason {
+    /// Remote graceful HTTP/2 `GOAWAY(NO_ERROR)` whose `last_stream_id`
+    /// sits below the request's stream.
+    GoawayUnprocessed,
+    /// HTTP/2 `RST_STREAM(REFUSED_STREAM)`.
+    RefusedStream,
+    /// HTTP/2 `HTTP_1_1_REQUIRED`, retried over HTTP/1.1.
+    #[serde(rename = "http_1_1_required")]
+    Http11Required,
+    /// HTTP `421 Misdirected Request`, retried on a dedicated origin connection.
+    #[serde(rename = "misdirected_request_421")]
+    MisdirectedRequest421,
+    /// Positively proven idle reused HTTP/1.1 connection closed or reset before
+    /// any response byte on an eligible read.
+    ReusedConnectionClosed,
+    /// HTTP/1.1 `408 Request Timeout` on a positively proven idle reused
+    /// connection for an eligible read.
+    #[serde(rename = "reused_http1_408")]
+    ReusedHttp1408,
+}
+
+/// Payload of a `fetch.transport_resend` line in `trace/requests.jsonl` (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportResend {
+    /// The hop's URL.
+    pub url: String,
+    /// Positive non-processing evidence that justified the resend.
+    pub reason: TransportResendReason,
+    /// Wire bytes attributed to the resend (request + any discarded response head).
+    pub bytes: u64,
+    /// The protocol observed on the failed initial attempt (`"h2"`, `"http/1.1"`, or `"http"`).
+    pub protocol: String,
+    /// Whether the failed initial attempt reused a positively proven idle connection.
+    pub reused: bool,
+}
+
 /// The Run trace's request log, through the Run's writer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RequestLog {
     trace: RunTrace,
 }
@@ -1178,6 +1221,20 @@ impl RequestLog {
         Self {
             trace: trace.clone(),
         }
+    }
+
+    /// Whether the Run trace has stopped writing (e.g. tracing off or critical
+    /// storage), so callers can skip payload formatting before logging (`E5`).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.trace.is_stopped()
+    }
+
+    /// Records a transport-level resend of an unprocessed hop (`fetch.transport_resend`,
+    /// ADR 0118) without waiting, obeying `E5` (zero formatting, file opens, or
+    /// spawns when stopped).
+    pub fn transport_resend(&self, resend: &TransportResend) {
+        self.line_now(TRANSPORT_RESEND, resend);
     }
 
     /// Records that a request no call waited for failed, without waiting,

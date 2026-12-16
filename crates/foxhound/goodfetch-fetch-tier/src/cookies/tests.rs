@@ -273,3 +273,219 @@ async fn a_full_jar_makes_room_from_cookies_expired_on_the_clock() {
         Some("after=1")
     );
 }
+
+/// Production [`WithJar`] + [`crate::chain::follow`] on both `Reqwest` and
+/// `Wreq` reject bare-CR `Set-Cookie` and `Location` heads with
+/// `net::ERR_INVALID_HTTP_RESPONSE` without mutating the jar or following the
+/// redirect, while a valid `Set-Cookie` and `302 Location` prove the jar and
+/// redirect follower are non-vacuously active (#4911 disp-B7).
+#[rstest::rstest]
+#[case::reqwest(false)]
+#[case::wreq(true)]
+fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
+    #[case] use_wreq: bool,
+) {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use crate::sync::{AtomicU64, Ordering};
+
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_engine::dns::{HostMapping, ResolverSource};
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_engine::tls::{CertificateExceptions, Trust};
+    use goodfetch_page::page_value::Permit;
+    use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use crate::chain::{FollowRuntime, Following, Gating, HopGate, Stop, follow};
+    use crate::driver::{FetchBounds, Hop, Transport, fetch};
+    use crate::http_profile::HttpProfile;
+    use crate::transports::{Reqwest, TransportConfig, Wreq};
+
+    struct PassGate;
+    impl HopGate for PassGate {
+        fn admit<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, Result<Permit, Stop>> {
+            Box::pin(async { Ok(Permit::new(|| {})) })
+        }
+        fn wait_until<'a>(&'a self, _hop: &'a Hop, _until: SystemTime) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn unparsable_retry_after<'a>(
+            &'a self,
+            _hop: &'a Hop,
+            _status: u16,
+            _value: &'a str,
+        ) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn sending<'a>(&'a self, _hop: &'a Hop, _lead: bool) -> Gating<'a, Result<(), Stop>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn answered<'a>(&'a self, _hop: &'a Hop, _latency: Duration) -> Gating<'a, ()> {
+            Box::pin(async {})
+        }
+        fn reached<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, Result<(), Stop>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP test peer inside unit test"
+    )]
+    async fn bind_loopback() -> tokio::net::TcpListener {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let listener = bind_loopback().await;
+        let addr = listener.local_addr().unwrap();
+        let redirects = Arc::new(AtomicU64::new(0));
+        let seen_cookies = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
+        let s_redirs = Arc::clone(&redirects);
+        let s_cookies = Arc::clone(&seen_cookies);
+        let server = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0_u8; 4096];
+                let n = stream.read(&mut req).await.unwrap();
+                let raw = String::from_utf8_lossy(&req[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if path == "/redirected" {
+                    s_redirs.fetch_add(1, Ordering::SeqCst);
+                }
+                if path == "/control" {
+                    for line in raw.lines() {
+                        if line.to_ascii_lowercase().starts_with("cookie:") {
+                            s_cookies.lock().push(line.to_owned());
+                        }
+                    }
+                }
+                let resp: &[u8] = match path {
+                    "/bare-cr-cookie" => b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    "/bare-cr-redirect" => b"HTTP/1.1 302 Found\r\nX-Note: one\rLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "/control" => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontrol",
+                    "/valid-cookie" => b"HTTP/1.1 200 OK\r\nSet-Cookie: legit=1; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlegit",
+                    "/valid-redirect" => b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "/redirected" => b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nredirected",
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = stream.write_all(resp).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let clock = Clock::system();
+        let cfg = TransportConfig {
+            trust: Trust::default_roots(),
+            exceptions: CertificateExceptions::default(),
+            client_certificates: None,
+            proxy: None,
+            egress: Policy::new(&["*"], &[] as &[&str])
+                .unwrap()
+                .with_private_ranges(&["jar-barecr.test"])
+                .unwrap(),
+            resolve: HostMapping::new(vec![("jar-barecr.test".to_owned(), vec![addr.ip()])]),
+            clock,
+            resolver: ResolverSource::system(),
+            local: None,
+            delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+        };
+        let inner: Arc<dyn Transport> = if use_wreq {
+            Arc::new(Wreq::new(cfg, HttpProfile::default()).unwrap())
+        } else {
+            Arc::new(Reqwest::new(cfg).unwrap())
+        };
+        let jar = Arc::new(Jar::new(clock));
+        let wrapped = super::WithJar {
+            transport: inner,
+            jar: Arc::clone(&jar),
+        };
+        let bounds = FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        };
+        let following = Following {
+            max: 5,
+            refresh: false,
+            refresh_max_delay: None,
+            handled: BTreeSet::new(),
+            retry_after_max: None,
+            conditional_revisit: false,
+        };
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let work = CountedWork::default();
+        let run_follow = |url| {
+            let (wrapped, bounds, clock, following, owner, work) =
+                (&wrapped, &bounds, &clock, &following, &owner, &work);
+            async move {
+                follow(
+                    Hop::get(url),
+                    following,
+                    &PassGate,
+                    FollowRuntime { clock, owner, work },
+                    |hop| async move { fetch(wrapped, &hop, bounds, clock).await },
+                )
+                .await
+            }
+        };
+
+        for path in ["/bare-cr-cookie", "/bare-cr-redirect"] {
+            let url = Url::parse(&format!("http://jar-barecr.test:{}{path}", addr.port())).unwrap();
+            let err = run_follow(url).await.unwrap_err();
+            let Stop::Failed(failure) = err else {
+                panic!("expected Stop::Failed, got {err:?}");
+            };
+            let call_err = failure.into_error();
+            assert_eq!(call_err.code(), "navigation_failed");
+            assert_eq!(
+                call_err.details().unwrap()["error"],
+                serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
+            );
+        }
+
+        let control_url =
+            Url::parse(&format!("http://jar-barecr.test:{}/control", addr.port())).unwrap();
+        let control = run_follow(control_url.clone()).await.unwrap();
+        assert_eq!(control.body.as_ref(), b"control");
+        assert!(jar.cookie(&control_url).is_none());
+        assert!(seen_cookies.lock().is_empty());
+        assert_eq!(redirects.load(Ordering::SeqCst), 0);
+
+        // Positive controls proving WithJar + follow are active.
+        let valid_cookie_url = Url::parse(&format!(
+            "http://jar-barecr.test:{}/valid-cookie",
+            addr.port()
+        ))
+        .unwrap();
+        let _ = run_follow(valid_cookie_url).await.unwrap();
+        assert_eq!(jar.cookie(&control_url).as_deref(), Some("legit=1"));
+        let _ = run_follow(control_url).await.unwrap();
+        assert!(seen_cookies.lock().iter().any(|c| c.contains("legit=1")));
+
+        let valid_redirect_url = Url::parse(&format!(
+            "http://jar-barecr.test:{}/valid-redirect",
+            addr.port()
+        ))
+        .unwrap();
+        let redirected = run_follow(valid_redirect_url).await.unwrap();
+        assert_eq!(redirected.body.as_ref(), b"redirected");
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
+
+        owner.stop().await;
+        server.await.unwrap();
+    });
+}

@@ -386,13 +386,7 @@ pub(crate) struct WithJar {
 }
 
 impl Transport for WithJar {
-    fn tier(&self) -> FetchTier {
-        self.transport.tier()
-    }
-
-    fn proxy(&self) -> Option<Url> {
-        self.transport.proxy()
-    }
+    crate::driver::delegate_transport_meta!(transport);
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
@@ -408,10 +402,6 @@ impl Transport for WithJar {
             headers.push("cookie", cookie);
         }
         headers
-    }
-
-    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
-        self.transport.sign(url)
     }
 }
 

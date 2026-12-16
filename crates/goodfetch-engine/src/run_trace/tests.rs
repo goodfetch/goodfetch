@@ -988,3 +988,104 @@ fn warc_rollback_removes_uncommitted_tail_and_failed_append_latches() {
         });
     }
 }
+
+/// `fetch.transport_resend` serializes all six closed reason values and obeys
+/// `E5`: when the Run trace is stopped, zero lines are written, zero files are
+/// opened, zero tasks are spawned, and zero entries are counted (ADR 0118).
+#[test]
+fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
+    use crate::run_trace::{TRANSPORT_RESEND, TransportResend, TransportResendReason};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let active = trace(&owner, &env, Redaction::On, &work);
+    let requests = RequestLog::new(&active);
+    let reasons = [
+        (
+            TransportResendReason::GoawayUnprocessed,
+            "goaway_unprocessed",
+        ),
+        (TransportResendReason::RefusedStream, "refused_stream"),
+        (TransportResendReason::Http11Required, "http_1_1_required"),
+        (
+            TransportResendReason::MisdirectedRequest421,
+            "misdirected_request_421",
+        ),
+        (
+            TransportResendReason::ReusedConnectionClosed,
+            "reused_connection_closed",
+        ),
+        (TransportResendReason::ReusedHttp1408, "reused_http1_408"),
+    ];
+
+    goodfetch_test_support::runtime().block_on(async {
+        for (reason, _) in reasons {
+            requests.transport_resend(&TransportResend {
+                url: "https://site.test/page".to_owned(),
+                reason,
+                bytes: 128,
+                protocol: "h2".to_owned(),
+                reused: false,
+            });
+        }
+        owner.stop().await;
+    });
+
+    let written: Vec<serde_json::Value> =
+        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(written.len(), reasons.len());
+    let mut seen_reasons = std::collections::BTreeSet::new();
+    for entry in &written {
+        assert_eq!(entry["event"], TRANSPORT_RESEND);
+        assert_eq!(entry["data"]["bytes"], 128);
+        seen_reasons.insert(entry["data"]["reason"].as_str().unwrap().to_owned());
+    }
+    let expected_reasons: std::collections::BTreeSet<String> = reasons
+        .iter()
+        .map(|(_, expected)| (*expected).to_owned())
+        .collect();
+    assert_eq!(seen_reasons, expected_reasons);
+
+    // Stopped trace: zero file opens, zero spawns, zero entries (`E5`).
+    let stopped_env = TestEnv::new();
+    let stopped_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let stopped_work = CountedWork::default();
+    let stopped_trace = trace(&stopped_owner, &stopped_env, Redaction::On, &stopped_work);
+    let stopped_log = RequestLog::new(&stopped_trace);
+    goodfetch_test_support::runtime().block_on(async {
+        stopped_trace
+            .stop_for_storage(
+                stopped_env.folder().to_path_buf(),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        assert!(stopped_log.is_stopped());
+        let sample = TransportResend {
+            url: "https://site.test/off".to_owned(),
+            reason: TransportResendReason::RefusedStream,
+            bytes: 64,
+            protocol: "h2".to_owned(),
+            reused: false,
+        };
+        stopped_log.transport_resend(&sample);
+        stopped_owner.stop().await;
+    });
+
+    assert_eq!(
+        [
+            Row::RunTraceRunFileOpens,
+            Row::RunTraceRunSpawns,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::InterceptedEntries,
+        ]
+        .map(|row| stopped_work.read(row)),
+        [0, 0, 0, 0, 0]
+    );
+    assert!(!stopped_env.folder().join(RUN_TRACE_REQUESTS).exists());
+}

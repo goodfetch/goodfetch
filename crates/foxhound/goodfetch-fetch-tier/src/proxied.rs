@@ -236,7 +236,14 @@ impl Proxied {
             tracing::warn!(%error, "a Session's transport through its proxy could not be built");
             TransportFailure::Other
         })?
-        .presenting(self.presents.clone());
+        .presenting(self.presents.clone())
+        .with_resend_trace(goodfetch_engine::run_trace::RequestLog::new(
+            &self.run.trace,
+        ))
+        .with_resend_charging(
+            self.run.charging.clone(),
+            self.proxy_kind.map(|kind| kind.as_str().to_owned()),
+        );
         Ok(Some(Opened { proxy, transport }))
     }
 
@@ -331,6 +338,21 @@ impl Transport for Proxied {
     fn sign(&self, url: &Url) -> Option<SignedHeaders> {
         self.direct.sign(url)
     }
+
+    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+        self.direct.resend_trace()
+    }
+
+    fn resend_charging(
+        &self,
+        url: &Url,
+    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+        let opened = self.opened.get()?.as_ref()?;
+        if opened.proxy.bypasses(url.as_str()) {
+            return None;
+        }
+        opened.transport.resend_charging(url)
+    }
 }
 
 /// A body through the proxy, holding its hop's Permit until it ends.
@@ -356,5 +378,14 @@ impl Body for Holding {
 
     fn truncated(&mut self) -> Finishing<'_> {
         self.body.truncated()
+    }
+
+    fn abort(&mut self) -> Finishing<'_> {
+        self.permit = None;
+        self.body.abort()
+    }
+
+    fn protocol(&self) -> Option<&'static str> {
+        self.body.protocol()
     }
 }

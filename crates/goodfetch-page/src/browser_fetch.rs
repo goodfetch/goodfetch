@@ -1147,9 +1147,18 @@ impl<'a> Load<'a> {
                     navigating = false;
                     match navigated {
                         // A load that never reached the network, such as
-                        // one to a URL the browser refuses, pauses nothing.
+                        // one to a URL the browser refuses, pauses nothing;
+                        // still consult the relay so a malformed head rejected
+                        // before bytes reached Chromium surfaces
+                        // `net::ERR_INVALID_HTTP_RESPONSE`.
                         Ok(Some(error)) if self.network_id.is_none() => {
-                            return Err(network_error(self.request.url, error.name()));
+                            return Err(translate_network_failure(
+                                self.driver,
+                                &self.chain,
+                                self.request.url,
+                                self.relay_mark,
+                                &error,
+                            ));
                         }
                         Ok(_) => {}
                         Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
@@ -1607,6 +1616,10 @@ impl<'a> Load<'a> {
             Err(BodyFailure::Corrupt) => Err(network_error(
                 &response.url,
                 "net::ERR_CONTENT_DECODING_FAILED",
+            )),
+            Err(BodyFailure::ZstdWindowTooBig) => Err(network_error(
+                &response.url,
+                "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
             )),
             Err(BodyFailure::Cut) => Ok(cut(response, raw)),
         }
@@ -2448,6 +2461,7 @@ mod tests {
         hops: Vec<ScriptedHop>,
         response_received_encoded: f64,
         loading_finished_encoded: f64,
+        loading_failed: Option<&'static str>,
     }
 
     fn request_paused_event(pause_id: &str, network_id: &str, url: &str) -> Value {
@@ -2551,6 +2565,18 @@ mod tests {
         )
     }
 
+    fn loading_failed_event(network_id: &str, error_text: &str) -> Value {
+        replay::event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": network_id,
+                "timestamp": 2.0,
+                "type": "Document",
+                "errorText": error_text
+            }),
+        )
+    }
+
     fn not_found_error(command: &Value) -> Value {
         json!({
             "id": command["id"],
@@ -2623,6 +2649,10 @@ mod tests {
                 }
                 "Fetch.continueResponse" => {
                     let final_hop = &script.hops[hop_index];
+                    let end = match script.loading_failed {
+                        Some(error_text) => loading_failed_event(network_id, error_text),
+                        None => loading_finished_event(network_id, script.loading_finished_encoded),
+                    };
                     played
                         .send(&[
                             replay::answer(&command, json!({})),
@@ -2631,9 +2661,14 @@ mod tests {
                                 final_hop,
                                 script.response_received_encoded,
                             ),
-                            loading_finished_event(network_id, script.loading_finished_encoded),
+                            end,
                         ])
                         .await;
+                    if script.loading_failed.is_some_and(|error| {
+                        goodfetch_engine::net_error::NetError::of(error).fails_to_decode()
+                    }) {
+                        return;
+                    }
                 }
                 "Network.getResponseBody" => {
                     played.send(&[not_found_error(&command)]).await;
@@ -2652,14 +2687,19 @@ mod tests {
         OpenAndRead,
     }
 
-    fn run_scripted(
+    fn run_played<Play, Fut>(
         entry: ScriptedEntry,
+        url: &str,
         limits: Limits,
         max_redirects: u32,
-        script: &ScriptedFetch,
-    ) -> Result<Body, goodfetch_engine::CallError> {
+        play: Play,
+    ) -> Result<Body, goodfetch_engine::CallError>
+    where
+        Play: FnOnce(Played) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         runtime().block_on(async {
-            let ((connection, conn_driver), mut played) = replay::connected();
+            let ((connection, conn_driver), played) = replay::connected();
             let driver = PageDriver::played(connection);
             let reading = driver.reading(None);
             let session = session_side();
@@ -2667,9 +2707,8 @@ mod tests {
             let sender = held
                 .engine_requests()
                 .expect("held page provides engine requests");
-            let url = script.hops[0].url.clone();
             let request = Request {
-                url: &url,
+                url,
                 method: None,
                 headers: None,
                 post_data: None,
@@ -2711,16 +2750,31 @@ mod tests {
                     drop(driver);
                     body
                 },
-                async {
-                    play_scripted_fetch(&mut played, script).await;
-                    played.hold().await;
-                },
+                play(played),
                 async {
                     let _ = tokio::join!(conn_driver.run(), reading);
                 },
             );
             result
         })
+    }
+
+    fn run_scripted(
+        entry: ScriptedEntry,
+        limits: Limits,
+        max_redirects: u32,
+        script: &ScriptedFetch,
+    ) -> Result<Body, goodfetch_engine::CallError> {
+        run_played(
+            entry,
+            &script.hops[0].url,
+            limits,
+            max_redirects,
+            |mut played| async move {
+                play_scripted_fetch(&mut played, script).await;
+                played.hold().await;
+            },
+        )
     }
 
     #[test]
@@ -2754,6 +2808,7 @@ mod tests {
                 reason = "small test header byte count is exact in f64"
             )]
             loading_finished_encoded: (wire_len + 5) as f64,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2790,6 +2845,7 @@ mod tests {
             response_received_encoded: 120.0,
             // 71 B wire headers + 46 B chunked gzip bomb + 5 B terminator = 122 B.
             loading_finished_encoded: 122.0,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2827,6 +2883,7 @@ mod tests {
                     }],
                     response_received_encoded: 200.0,
                     loading_finished_encoded: 205.0,
+                    loading_failed: None,
                 },
             )
             .expect("missing/empty extraInfo headersText must fall back to ResponseReceived");
@@ -2877,6 +2934,7 @@ mod tests {
                 ],
                 response_received_encoded: 90.0,
                 loading_finished_encoded: 150.0,
+                loading_failed: None,
             },
         )
         .err()
@@ -2917,10 +2975,174 @@ mod tests {
                 ],
                 response_received_encoded: 120.0,
                 loading_finished_encoded: 122.0,
+                loading_failed: None,
             },
         )
         .err()
         .expect("hop 2 headersText must override both hop 1 and rewritten ResponseReceived");
         assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    /// Both early refusal (`Send`) and already-returned status followed by a
+    /// failed body read (`OpenAndRead`) distinguish coding diagnostics
+    /// (`ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, `ERR_CONTENT_DECODING_FAILED`) from
+    /// an interrupted stream (`Body::Cut` -> `response_truncated`) (#4913).
+    #[rstest::rstest]
+    #[case::send_zstd_window(ScriptedEntry::Send, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::send_content_decoding(ScriptedEntry::Send, "net::ERR_CONTENT_DECODING_FAILED")]
+    #[case::open_zstd_window(ScriptedEntry::OpenAndRead, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::open_content_decoding(ScriptedEntry::OpenAndRead, "net::ERR_CONTENT_DECODING_FAILED")]
+    fn browser_fetch_distinguishes_coding_diagnostics_from_cut_on_early_and_late_reads(
+        #[case] entry: ScriptedEntry,
+        #[case] net_error: &'static str,
+    ) {
+        let err = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/page".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Encoding", "zstd".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some(net_error),
+            },
+        )
+        .err()
+        .expect("coding failure must fail with navigation_failed, never Body::Cut");
+        assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+        assert_eq!(
+            err.details()
+                .and_then(|details| details.get("error"))
+                .and_then(Value::as_str),
+            Some(net_error)
+        );
+
+        let cut = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/cut".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+            },
+        )
+        .expect("interrupted stream must surface Body::Cut");
+        assert!(
+            matches!(cut, Body::Cut { .. }),
+            "expected Body::Cut for interrupted stream"
+        );
+    }
+
+    /// When the egress relay rejects a malformed bare-CR response head before
+    /// any byte reaches Chromium, `browser_fetch` (`Send` and `OpenAndRead`)
+    /// fails with `navigation_failed` carrying `net::ERR_INVALID_HTTP_RESPONSE`,
+    /// delivers zero response-stage headers/cookies/redirects to the handler,
+    /// and a subsequent control fetch succeeds cleanly (ADRs 0067 and 0118,
+    /// #4911 spec-B4/disp-B7).
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open_and_read(ScriptedEntry::OpenAndRead)]
+    fn browser_fetch_rejects_bare_cr_before_response_delivery_and_keeps_control_clean(
+        #[case] entry: ScriptedEntry,
+    ) {
+        let run_early_fail = |url: &str| {
+            run_played(entry, url, Limits::default(), 5, |mut played| async move {
+                // Drive Navigate -> requestPaused -> continueRequest -> immediate
+                // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
+                // or responseReceived delivery.
+                let mut saw_navigate = false;
+                loop {
+                    let command = played.command().await;
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.navigate" => {
+                            saw_navigate = true;
+                            played
+                                .send(&[
+                                    replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameId": replay::FRAME,
+                                            "loaderId": "loader-1"
+                                        }),
+                                    ),
+                                    request_paused_event("pause-req-0", "req-bare-cr", url),
+                                ])
+                                .await;
+                        }
+                        "Fetch.continueRequest" => {
+                            played
+                                .send(&[
+                                    replay::answer(&command, json!({})),
+                                    loading_failed_event(
+                                        "req-bare-cr",
+                                        "net::ERR_INVALID_HTTP_RESPONSE",
+                                    ),
+                                ])
+                                .await;
+                            break;
+                        }
+                        "Fetch.continueResponse" | "Network.getResponseBody" => {
+                            panic!("unexpected response-stage CDP command: {command}");
+                        }
+                        _ => {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+                assert!(saw_navigate, "expected Page.navigate");
+                played.hold().await;
+            })
+        };
+
+        for hostile_url in [
+            "http://barecr.test/bare-cr-cookie",
+            "http://barecr.test/bare-cr-redirect",
+        ] {
+            let err = run_early_fail(hostile_url)
+                .err()
+                .expect("bare-CR refusal must fail browser_fetch before response delivery");
+            assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("error"))
+                    .and_then(Value::as_str),
+                Some("net::ERR_INVALID_HTTP_RESPONSE")
+            );
+        }
+
+        // Control request succeeds cleanly with zero side effects.
+        let control = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://barecr.test/control".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Length", "0".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 40.0,
+                loading_finished_encoded: 40.0,
+                loading_failed: None,
+            },
+        )
+        .expect("control browser_fetch must succeed cleanly");
+        assert!(matches!(control, Body::Whole(_)));
     }
 }

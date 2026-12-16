@@ -27,14 +27,11 @@ use crate::sync::Mutex;
 use bytes::{Bytes, BytesMut};
 use goodfetch_engine::response_cache::{CacheRequest, Caching, KeptOut, ResponseHead, Source};
 use goodfetch_engine::response_recording::not_recorded_error;
-use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
-use url::Url;
 
 use crate::driver::{
     Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
-use crate::headers::Headers;
 
 /// One completed HTTP response held in memory until Block classification and
 /// Page check pass (ADRs 0006 and 0046, issue 795).
@@ -165,21 +162,7 @@ struct Cached {
 }
 
 impl Transport for Cached {
-    fn tier(&self) -> FetchTier {
-        self.transport.tier()
-    }
-
-    fn proxy(&self) -> Option<Url> {
-        self.transport.proxy()
-    }
-
-    fn presents(&self, url: &Url) -> Headers {
-        self.transport.presents(url)
-    }
-
-    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
-        self.transport.sign(url)
-    }
+    crate::driver::delegate_transport_meta!(transport, presents);
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
@@ -450,6 +433,10 @@ impl Body for Teed {
         Box::pin(async move {
             self.body.abort().await;
         })
+    }
+
+    fn protocol(&self) -> Option<&'static str> {
+        self.body.protocol()
     }
 }
 

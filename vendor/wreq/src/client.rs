@@ -2,6 +2,8 @@
 // certificate verification (`ClientBuilder::tls_custom_verify`).
 // Modified by Goodfetch (2026-11-14): `ClientBuilder::tcp_connector`, the
 // service the client opens its TCP connections through, in place of its own.
+// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
+// post-TLS decrypted bytes read on each established `Conn` per destination URI.
 pub(super) mod body;
 pub(super) mod emulate;
 pub(super) mod future;
@@ -21,7 +23,7 @@ use std::{
     convert::TryInto,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicU64},
     task::{Context, Poll},
     time::Duration,
 };
@@ -64,7 +66,7 @@ use crate::dns::hickory::HickoryDnsResolver;
 use crate::{
     IntoUri, Method, Proxy,
     conn::{
-        BoxedConnectorLayer, BoxedTransportConnector, Conn, Unnameable,
+        BoxedConnectorLayer, BoxedTransportConnector, Conn, ReadObserver, Unnameable,
         connector::{Connector, ConnectorBuilder},
         http::HttpConnect,
         net::SocketBindOptions,
@@ -217,6 +219,7 @@ struct Config {
     connector_layers: Vec<BoxedConnectorLayer>,
     #[cfg(feature = "tokio-rt")]
     tcp_connector: Option<BoxCloneSyncService<http::Uri, tokio::net::TcpStream, BoxError>>,
+    read_observer: Option<ReadObserver>,
     tls_sni: bool,
     tls_info: bool,
     tls_keylog: Option<KeyLog>,
@@ -309,6 +312,7 @@ impl Client {
                 connector_layers: Vec::new(),
                 #[cfg(feature = "tokio-rt")]
                 tcp_connector: None,
+                read_observer: None,
                 tls_sni: true,
                 tls_info: false,
                 tls_keylog: None,
@@ -520,6 +524,7 @@ impl ClientBuilder {
                 .tls_info(config.tls_info)
                 .tcp_nodelay(config.tcp_nodelay)
                 .verbose(config.connection_verbose)
+                .read_observer(config.read_observer)
                 .with_tls(|tls| {
                     tls.alpn_protocol(match config.http_version_pref {
                         HttpVersionPref::Http1 => Some(AlpnProtocol::HTTP1),
@@ -1718,6 +1723,16 @@ impl ClientBuilder {
         S::Future: Send + 'static,
     {
         self.config.tcp_connector = Some(BoxCloneSyncService::new(connector.map_err(Into::into)));
+        self
+    }
+
+    /// Observes decrypted bytes read from each established connection for a
+    /// destination URI.
+    pub fn read_observer<F>(mut self, observer: F) -> ClientBuilder
+    where
+        F: Fn(&http::Uri) -> Arc<AtomicU64> + Send + Sync + 'static,
+    {
+        self.config.read_observer = Some(Arc::new(observer));
         self
     }
 

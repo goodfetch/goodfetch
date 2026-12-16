@@ -344,7 +344,7 @@ pub(crate) fn decode_body<'a>(
                     Refusal::Unreadable(too_large())
                 }
                 BodyFailure::Limit(exceeded) => Refusal::Limit(exceeded),
-                BodyFailure::Corrupt | BodyFailure::Cut => {
+                BodyFailure::Corrupt | BodyFailure::ZstdWindowTooBig | BodyFailure::Cut => {
                     Refusal::Unreadable(Unreadable("its gzip stream does not decode".to_owned()))
                 }
             })?;

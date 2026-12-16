@@ -8,8 +8,12 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use url::Url;
 
-use super::{HTTP1_ORIGINS, Http1Origins, LocalSource, Resolver, TransportConfig, classify};
+use super::{
+    HTTP1_ORIGINS, Http1Origins, LocalSource, OriginPoolState, Resolver, TransportConfig, classify,
+    is_keep_alive_http1,
+};
 use crate::driver::TransportFailure;
+use crate::headers::Headers;
 
 /// A failure no library named.
 #[derive(Debug, thiserror::Error)]
@@ -32,22 +36,77 @@ fn an_unknown_failure_wrapped_in_an_io_error_maps_to_the_generic_case() {
     assert_eq!(failure, TransportFailure::Other);
 }
 
+/// Drives an in-memory HTTP/2 handshake over `tokio::io::duplex` where the
+/// remote server responds to the client's first stream with either a
+/// per-stream `RST_STREAM(reason)` or a connection-level `GOAWAY(reason)`
+/// whose `last_stream_id` includes the request stream.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory h2 duplex peer task in unit test"
+)]
+fn remote_h2_error(reason: h2::Reason, go_away: bool) -> h2::Error {
+    goodfetch_test_support::runtime().block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                if go_away {
+                    conn.abrupt_shutdown(reason);
+                } else {
+                    respond.send_reset(reason);
+                }
+            }
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (mut send_request, conn) = h2::client::handshake(client_io).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .uri("https://site.test/")
+            .body(())
+            .unwrap();
+        let (response, _) = send_request.send_request(request, true).unwrap();
+        let error = response
+            .await
+            .expect_err("peer reset/goaway must fail the stream");
+        drop(send_request);
+        let _ = server.await;
+        let _ = conn_task.await;
+        error
+    })
+}
+
 /// Covers: story:5-127
 #[test]
 fn a_refused_http2_stream_is_the_unprocessed_refusal() {
-    let failure = classify(&h2::Error::from(h2::Reason::REFUSED_STREAM));
-
-    assert_eq!(failure, TransportFailure::RefusedStream);
+    // Only a remote per-stream RST_STREAM(REFUSED_STREAM) qualifies; a local
+    // synthetic error or connection-level GOAWAY fails closed to `Other`.
+    let remote = remote_h2_error(h2::Reason::REFUSED_STREAM, false);
+    assert_eq!(classify(&remote), TransportFailure::RefusedStream);
+    assert_eq!(
+        classify(&h2::Error::from(h2::Reason::REFUSED_STREAM)),
+        TransportFailure::Other
+    );
 }
 
 /// Covers: story:5-127
 #[test]
 fn http_1_1_required_wrapped_in_an_io_error_is_its_own_failure() {
-    let wrapped = std::io::Error::other(h2::Error::from(h2::Reason::HTTP_1_1_REQUIRED));
+    let remote = remote_h2_error(h2::Reason::HTTP_1_1_REQUIRED, false);
+    let wrapped = std::io::Error::other(remote);
+    assert_eq!(classify(&wrapped), TransportFailure::Http11Required);
 
-    let failure = classify(&wrapped);
-
-    assert_eq!(failure, TransportFailure::Http11Required);
+    // Connection-level GOAWAY(HTTP_1_1_REQUIRED) with last_stream_id >= stream_id
+    // and local synthetic errors must NOT trigger non-idempotent resend.
+    let goaway = remote_h2_error(h2::Reason::HTTP_1_1_REQUIRED, true);
+    assert_eq!(classify(&goaway), TransportFailure::Other);
+    assert_eq!(
+        classify(&std::io::Error::other(h2::Error::from(
+            h2::Reason::HTTP_1_1_REQUIRED
+        ))),
+        TransportFailure::Other
+    );
 }
 
 /// A site's HTTP/2 `ENHANCE_YOUR_CALM`, a reset or a `GOAWAY`, is its own
@@ -132,4 +191,133 @@ fn a_sessions_lookups_take_the_engines_resolver_when_it_holds_a_local_address(
     let resolver = Resolver::new(&holding(local)).unwrap();
 
     assert_eq!(resolver.route, route);
+}
+
+use std::sync::Arc;
+
+#[test]
+fn origin_pool_state_proves_idle_reuse_and_fails_closed_when_uncertain() {
+    let pool = OriginPoolState::default();
+    let origin: Arc<str> = Arc::from("http://site.test");
+    let uri: http::Uri = "http://site.test:80/".parse().unwrap();
+
+    // Fresh origin with no completed idle HTTP/1.1 connection fails closed.
+    let fresh = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(!fresh.reused_idle);
+    assert!(!fresh.zero_response_bytes);
+
+    // Without an observed read counter, `zero_response_bytes` fails closed
+    // even when `reused_idle` is true.
+    pool.mark_idle(&origin);
+    let unobserved = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(unobserved.reused_idle);
+    assert!(!unobserved.zero_response_bytes);
+
+    // Once observed, zero decrypted response bytes proves `ClosedAtReuse`,
+    // while even 1 received byte disqualifies `zero_response_bytes`.
+    let counter = pool.read_counter_for_uri(&uri);
+    pool.mark_idle(&origin);
+    let zero_bytes = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(zero_bytes.reused_idle);
+    assert!(zero_bytes.zero_response_bytes);
+
+    pool.mark_idle(&origin);
+    let partial_head = pool.checkout(Arc::clone(&origin));
+    counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let partial_outcome = partial_head.finish_head();
+    assert!(partial_outcome.reused_idle);
+    assert!(!partial_outcome.zero_response_bytes);
+
+    // A connect observed during checkout fails closed even if idle_http1 > 0.
+    pool.mark_idle(&origin);
+    let checkout = pool.checkout(Arc::clone(&origin));
+    pool.note_connect();
+    assert!(!checkout.finish_head().reused_idle);
+
+    // Concurrent checkouts on the same origin taint both sides (fail closed).
+    pool.mark_idle(&origin);
+    pool.mark_idle(&origin);
+    let first = pool.checkout(Arc::clone(&origin));
+    let second = pool.checkout(Arc::clone(&origin));
+    assert!(!first.finish_head().reused_idle);
+    assert!(!second.finish_head().reused_idle);
+
+    // Dropped (cancelled) checkout frees `in_flight` cleanly.
+    pool.mark_idle(&origin);
+    let cancelled = pool.checkout(Arc::clone(&origin));
+    drop(cancelled);
+    pool.mark_idle(&origin);
+    let recovered = pool.checkout(Arc::clone(&origin)).finish_head();
+    assert!(recovered.reused_idle);
+    assert!(recovered.zero_response_bytes);
+}
+
+#[test]
+fn keep_alive_http1_requires_http11_framed_or_bodiless_without_close() {
+    let framed: Headers = [("content-length", "5")].into_iter().collect();
+    let chunked: Headers = [("transfer-encoding", "chunked")].into_iter().collect();
+    let closing: Headers = [("content-length", "5"), ("connection", "close")]
+        .into_iter()
+        .collect();
+    let request_close: Headers = [("connection", "close")].into_iter().collect();
+    let empty = Headers::new();
+
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        200,
+        http::Version::HTTP_11,
+        &framed
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        200,
+        http::Version::HTTP_11,
+        &chunked
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::HEAD,
+        &empty,
+        200,
+        http::Version::HTTP_11,
+        &empty
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        204,
+        http::Version::HTTP_11,
+        &empty
+    ));
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        200,
+        http::Version::HTTP_2,
+        &framed
+    ));
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        200,
+        http::Version::HTTP_11,
+        &closing
+    ));
+    // Request `Connection: close` also prevents returning the connection to the idle pool.
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        &request_close,
+        200,
+        http::Version::HTTP_11,
+        &framed
+    ));
+    // Close-delimited HTTP/1.1 response never returns to the pool.
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        &empty,
+        200,
+        http::Version::HTTP_11,
+        &empty
+    ));
 }

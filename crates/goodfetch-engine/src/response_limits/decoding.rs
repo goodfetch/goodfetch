@@ -39,6 +39,14 @@ use super::{LimitExceeded, Limits};
 /// (RFC 9659, and Chromium's `windowLogMax`).
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
+/// The most nested `Content-Encoding` layers decoded (ADR 0119; Chromium's
+/// `kMaxFilterCount`). Eleven valid layers fail with
+/// `net::ERR_CONTENT_DECODING_FAILED`.
+const MAX_CONTENT_CODINGS: usize = 10;
+
+/// The error text libzstd maps `ZSTD_error_frameParameter_windowTooLarge` to.
+const ZSTD_WINDOW_TOO_LARGE_ERROR: &str = "Frame requires too much memory for decoding";
+
 /// The bytes a decoder writes out at once.
 const DECODER_BUFFER: usize = 32 * 1024;
 
@@ -53,8 +61,12 @@ pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 pub enum BodyFailure {
     /// It passed one of the limits.
     Limit(LimitExceeded),
-    /// It is no stream of the codings it names.
+    /// It is no stream of the codings it names, or lists more than
+    /// [`MAX_CONTENT_CODINGS`] nested codings.
     Corrupt,
+    /// A zstd frame asked for a window past 8 MiB (RFC 9659;
+    /// `net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG`).
+    ZstdWindowTooBig,
     /// A stream of its codings stops before its end: the body was cut
     /// (ADR 0118).
     Cut,
@@ -102,16 +114,22 @@ impl Decoding {
     /// A body of `url` under `codings`, each a `Content-Encoding` field's
     /// value in order, read under `limits`.
     pub fn new<'a>(url: &str, codings: impl Iterator<Item = &'a str>, limits: Limits) -> Self {
-        // The last coding applied is the first decoded.
-        let stages = ContentCoding::listed(codings)
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .map(|coding| Stage {
-                decoder: Decoder::of(coding),
-                produced: 0,
-            })
-            .collect();
+        let listed = ContentCoding::listed(codings).unwrap_or_default();
+        // The last coding applied is the first decoded; more than 10 nested
+        // codings fail as Chrome fails them (ADR 0119).
+        let (stages, state) = if listed.len() > MAX_CONTENT_CODINGS {
+            (Vec::new(), State::Failed(BodyFailure::Corrupt))
+        } else {
+            let stages = listed
+                .into_iter()
+                .rev()
+                .map(|coding| Stage {
+                    decoder: Decoder::of(coding),
+                    produced: 0,
+                })
+                .collect();
+            (stages, State::Reading)
+        };
         Self {
             url: url.to_owned(),
             limits,
@@ -121,7 +139,7 @@ impl Decoding {
                 bytes: Vec::new(),
                 keep: None,
             },
-            state: State::Reading,
+            state,
         }
     }
 
@@ -140,8 +158,10 @@ impl Decoding {
     /// # Errors
     ///
     /// [`BodyFailure::Limit`] once the decoded bytes pass a limit;
-    /// [`BodyFailure::Corrupt`] once they show no stream of their coding.
-    /// A failed decoding gives its failure again on each later push.
+    /// [`BodyFailure::ZstdWindowTooBig`] once a zstd frame requests a window
+    /// past 8 MiB; [`BodyFailure::Corrupt`] once they show no stream of their
+    /// coding or exceed [`MAX_CONTENT_CODINGS`] layers. A failed decoding gives
+    /// its failure again on each later push.
     pub fn push(&mut self, received: &[u8]) -> Result<(), BodyFailure> {
         match &self.state {
             State::Reading => {}
@@ -821,10 +841,16 @@ impl Zstd {
         loop {
             let mut output = OutBuffer::around(&mut self.buffer[..]);
             let before = input.pos();
-            // A frame past the window, as any other error, does not decode.
-            let hint = decoder
-                .run(&mut input, &mut output)
-                .map_err(|_| BodyFailure::Corrupt)?;
+            // A frame past the 8 MiB window reports `ZstdWindowTooBig`
+            // (Chromium's `ERR_ZSTD_WINDOW_SIZE_TOO_BIG`); any other error
+            // is a corrupt stream.
+            let hint = decoder.run(&mut input, &mut output).map_err(|error| {
+                if error.to_string() == ZSTD_WINDOW_TOO_LARGE_ERROR {
+                    BodyFailure::ZstdWindowTooBig
+                } else {
+                    BodyFailure::Corrupt
+                }
+            })?;
             let produced = output.pos();
             // A frame that ended stays whole until a byte of another is
             // read: a call past its end asks for the next frame's header.

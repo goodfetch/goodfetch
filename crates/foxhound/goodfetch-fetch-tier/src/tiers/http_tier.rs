@@ -236,6 +236,8 @@ pub(super) struct SessionTransports {
     /// The host's `LANG` captured at engine start (ADR 0059), for Sessions
     /// whose `browser.locale` is unset.
     host_lang: Option<String>,
+    /// The Run's request log for transport-level resend entries (ADR 0118).
+    resend_trace: Option<goodfetch_engine::run_trace::RequestLog>,
     built: Mutex<Built>,
 }
 
@@ -269,6 +271,7 @@ impl SessionTransports {
             config,
             presents,
             host_lang,
+            resend_trace: None,
             built: Mutex::new(Built::default()),
         }
     }
@@ -282,12 +285,14 @@ impl SessionTransports {
         config: TransportConfig,
         presents: Option<TransportIdentity>,
         host_lang: Option<String>,
+        resend_trace: Option<goodfetch_engine::run_trace::RequestLog>,
         owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
         Self {
             config,
             presents,
             host_lang,
+            resend_trace,
             built: Mutex::owned(Built::default(), owner),
         }
     }
@@ -344,12 +349,15 @@ impl SessionTransports {
             );
             return Ok(transport);
         }
-        let transport = Reqwest::new(TransportConfig {
+        let mut transport = Reqwest::new(TransportConfig {
             local: Some(local.clone()),
             ..self.config.clone()
         })
         .map_err(|error| error.to_string())?
         .presenting(self.presents.clone());
+        if let Some(log) = &self.resend_trace {
+            transport = transport.with_resend_trace(log.clone());
+        }
         let upstream = Arc::new(SessionUpstream {
             addresses: transport.address_check(),
             bridge_upstream: transport.bridge_upstream(),
@@ -508,6 +516,17 @@ impl Transport for WithLocale {
     fn tier(&self) -> FetchTier {
         self.transport.tier()
     }
+
+    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+        self.transport.resend_trace()
+    }
+
+    fn resend_charging(
+        &self,
+        url: &Url,
+    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+        self.transport.resend_charging(url)
+    }
 }
 
 /// Builds the Run's Response-cache wrapper, carrying its Secret masks and
@@ -610,9 +629,11 @@ impl HttpTier {
         let presents = transport_identity(browser, run, context, engine.host_lang(), settings)
             .await
             .map_err(BuiltError::Call)?;
+        let resend_trace = goodfetch_engine::run_trace::RequestLog::new(&run.trace);
         let reqwest = Reqwest::new(config.clone())
             .map_err(|error| BuiltError::Unavailable(error.to_string()))?
-            .presenting(presents.clone());
+            .presenting(presents.clone())
+            .with_resend_trace(resend_trace.clone());
         let addresses = reqwest.address_check();
         let bridge_upstream = reqwest.bridge_upstream();
         let (site_transport, proxies): (Arc<dyn Transport>, _) = match transport_override {
@@ -655,6 +676,7 @@ impl HttpTier {
                 config,
                 presents,
                 engine.host_lang().map(str::to_owned),
+                Some(resend_trace),
                 state_owner,
             ),
             jars: Jars::new(identity.clock()),

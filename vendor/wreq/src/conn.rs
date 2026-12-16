@@ -1,3 +1,5 @@
+// Modified by Goodfetch (2026-12-16): `ReadObserver` on `Conn`, counting
+// post-TLS decrypted bytes read on each established connection per destination URI.
 mod timeout;
 mod tls_info;
 mod verbose;
@@ -15,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
 };
@@ -40,6 +42,10 @@ use crate::{
 
 /// HTTP connector with dynamic DNS resolver.
 pub type HttpConnector = http::HttpConnector<DynResolver, TcpConnector>;
+
+/// Observes decrypted bytes read from each established connection for a
+/// destination URI.
+pub(crate) type ReadObserver = Arc<dyn Fn(&::http::Uri) -> Arc<AtomicU64> + Send + Sync>;
 
 /// Type-erased transport service retained after custom connector layers are composed.
 pub type BoxedTransportConnector = BoxCloneSyncService<Unnameable, Conn, BoxError>;
@@ -81,6 +87,7 @@ pin_project! {
     pub struct Conn {
         tls_info: bool,
         proxy: Option<Intercept>,
+        pub(super) read_bytes: Option<Arc<AtomicU64>>,
         #[pin]
         stream: Box<dyn AsyncConnWithInfo>,
     }
@@ -185,7 +192,18 @@ impl AsyncRead for Conn {
         cx: &mut Context,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(self.project().stream, cx, buf)
+        let this = self.project();
+        let before = buf.filled().len();
+        let poll = AsyncRead::poll_read(this.stream, cx, buf);
+        if let Poll::Ready(Ok(())) = &poll
+            && let Some(counter) = this.read_bytes.as_ref()
+        {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                counter.fetch_add(delta as u64, Ordering::Release);
+            }
+        }
+        poll
     }
 }
 

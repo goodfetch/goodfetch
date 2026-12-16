@@ -401,6 +401,14 @@ fn a_hop_is_a_read_for_an_idempotent_method_alone() {
 /// shutdowns), HTTP/2 `408` refusal, fresh HTTP/1.1 `408` refusal, concurrent
 /// uncertain HTTP/1.1 reuse fail-closed, and dedicated-origin `421` resend
 /// with `fetch.transport_resend` Run trace verification on both `Reqwest` and `Wreq`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback HTTP/1.1 and HTTP/2 test peer inside integration test"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "loopback test peer spawns tasks and reads Run trace file after stopping the task owner"
+)]
 mod positive_evidence_loopback {
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -474,8 +482,11 @@ mod positive_evidence_loopback {
 
     fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
         let len = payload.len();
+        let len_bytes = u32::try_from(len)
+            .expect("test H2 frame length fits in u32")
+            .to_be_bytes();
         let mut out = Vec::with_capacity(9 + len);
-        out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        out.extend_from_slice(&len_bytes[1..]);
         out.push(kind);
         out.push(flags);
         out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());

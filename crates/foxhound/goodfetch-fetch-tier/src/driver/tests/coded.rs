@@ -210,24 +210,10 @@ async fn content_encoding_enforces_ten_layer_bound(
     #[case] layers: usize,
     #[case] expected: Result<usize, (&'static str, Option<String>)>,
 ) {
-    let mut payload = b"hello".to_vec();
-    for _ in 0..layers {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&payload).unwrap();
-        payload = encoder.finish().unwrap();
-    }
-    let encoding = if layers == 10 {
-        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
-    } else {
-        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
-    };
-    let sends = std::sync::atomic::AtomicUsize::new(0);
-    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let truncated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     struct TrackedChunks {
         chunks: VecDeque<Bytes>,
-        finished: Arc<std::sync::atomic::AtomicUsize>,
-        truncated: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<crate::sync::AtomicU64>,
+        truncated: Arc<crate::sync::AtomicU64>,
     }
     impl Body for TrackedChunks {
         fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
@@ -235,27 +221,25 @@ async fn content_encoding_enforces_ten_layer_bound(
         }
 
         fn finish(&mut self) -> crate::driver::Finishing<'_> {
-            self.finished
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.finished.fetch_add(1, crate::sync::Ordering::SeqCst);
             Box::pin(async {})
         }
 
         fn truncated(&mut self) -> crate::driver::Finishing<'_> {
-            self.truncated
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.truncated.fetch_add(1, crate::sync::Ordering::SeqCst);
             Box::pin(async {})
         }
     }
     struct CountingCoded {
         encoding: &'static str,
         payload: Bytes,
-        sends: std::sync::atomic::AtomicUsize,
-        finished: Arc<std::sync::atomic::AtomicUsize>,
-        truncated: Arc<std::sync::atomic::AtomicUsize>,
+        sends: crate::sync::AtomicU64,
+        finished: Arc<crate::sync::AtomicU64>,
+        truncated: Arc<crate::sync::AtomicU64>,
     }
     impl Transport for CountingCoded {
         fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
-            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.sends.fetch_add(1, crate::sync::Ordering::SeqCst);
             let payload = self.payload.clone();
             let finished = Arc::clone(&self.finished);
             let truncated = Arc::clone(&self.truncated);
@@ -283,6 +267,20 @@ async fn content_encoding_enforces_ten_layer_bound(
             })
         }
     }
+    let mut payload = b"hello".to_vec();
+    for _ in 0..layers {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        payload = encoder.finish().unwrap();
+    }
+    let encoding = if layers == 10 {
+        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
+    } else {
+        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
+    };
+    let sends = crate::sync::AtomicU64::new(0);
+    let finished = Arc::new(crate::sync::AtomicU64::new(0));
+    let truncated = Arc::new(crate::sync::AtomicU64::new(0));
     let transport = CountingCoded {
         encoding,
         payload: Bytes::from(payload),
@@ -307,17 +305,17 @@ async fn content_encoding_enforces_ten_layer_bound(
 
     assert_eq!(answer, expected);
     assert_eq!(
-        transport.sends.load(std::sync::atomic::Ordering::SeqCst),
+        transport.sends.load(crate::sync::Ordering::SeqCst),
         1,
         "coding failure must never trigger a transport resend"
     );
     assert_eq!(
-        finished.load(std::sync::atomic::Ordering::SeqCst),
-        usize::from(layers == 10),
+        finished.load(crate::sync::Ordering::SeqCst),
+        u64::from(layers == 10),
         "only the valid decoded control commits finish() for caching"
     );
     assert_eq!(
-        truncated.load(std::sync::atomic::Ordering::SeqCst),
+        truncated.load(crate::sync::Ordering::SeqCst),
         0,
         "coding failure must never be marked truncated"
     );

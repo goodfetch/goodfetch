@@ -1147,9 +1147,18 @@ impl<'a> Load<'a> {
                     navigating = false;
                     match navigated {
                         // A load that never reached the network, such as
-                        // one to a URL the browser refuses, pauses nothing.
+                        // one to a URL the browser refuses, pauses nothing;
+                        // still consult the relay so a malformed head rejected
+                        // before bytes reached Chromium surfaces
+                        // `net::ERR_INVALID_HTTP_RESPONSE`.
                         Ok(Some(error)) if self.network_id.is_none() => {
-                            return Err(network_error(self.request.url, error.name()));
+                            return Err(translate_network_failure(
+                                self.driver,
+                                &self.chain,
+                                self.request.url,
+                                self.relay_mark,
+                                &error,
+                            ));
                         }
                         Ok(_) => {}
                         Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
@@ -1997,6 +2006,20 @@ impl<'a> Load<'a> {
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
         went(self.page.fail(id, reason).await);
     }
+}
+
+/// Checks whether `driver` can enforce the raw HTTP/1.x response-head boundary
+/// for `url` before Chromium parses response headers, returning an explicit
+/// `navigation_failed` refusal on unsupported paths (Borrowed browser,
+/// `security.raw_cdp_egress_proxy: false`, or non-terminated HTTPS tunnel;
+/// ADRs 0067 and 0118, #4911).
+#[expect(
+    dead_code,
+    reason = "explicit unsupported-path boundary guard consumed by #4911 callers and tests"
+)]
+pub(crate) fn response_head_boundary(driver: &PageDriver, url: &str) -> Result<(), CallError> {
+    crate::egress_relay::response_head_boundary(driver.relay(), driver.access_info().borrowed, url)
+        .map_err(|unsupported| unsupported.error(url))
 }
 
 /// Translates a browser network failure `error` on `driver` into the

@@ -47,8 +47,8 @@ use super::authority::Authority;
 use super::client_hello::{self, ClientHello};
 use super::serve::{Met, Network, Observe, Relaying, Resolved, Served, Unreached, Upstream, serve};
 use super::terminate::{
-    Mirror, Stop, Terminated, Terminating, failure_of, mirrors, request_trust_anchors, terminate,
-    upstream,
+    Mirror, Stop, TerminateEvents, Terminated, TerminatedPeer, Terminating, failure_of, mirrors,
+    request_trust_anchors, terminate, upstream,
 };
 
 /// The person whose pins the tests keep.
@@ -345,10 +345,16 @@ fn through_sending(
             terminate(
                 relay_browser,
                 relay_site,
-                (Vec::new(), host),
+                TerminatedPeer {
+                    rest: Vec::new(),
+                    host,
+                },
                 &terminating,
-                passed,
-                |stop: &Stop| *told.lock().unwrap() = Some(stop.clone())
+                TerminateEvents {
+                    passed,
+                    stopped: |stop: &Stop| *told.lock().unwrap() = Some(stop.clone()),
+                    invalid_response: || {},
+                },
             ),
             browser_sending(browser_end, host, sent),
             site(site_end, certificate, &received),
@@ -1123,10 +1129,16 @@ fn kept_through(host: &str, terminating: &Terminating, acceptor: &SslAcceptor) -
             terminate(
                 relay_browser,
                 relay_site,
-                (Vec::new(), host),
+                TerminatedPeer {
+                    rest: Vec::new(),
+                    host,
+                },
                 terminating,
-                |_: Option<&ExceptionUsed>| {},
-                |_: &Stop| {}
+                TerminateEvents {
+                    passed: |_: Option<&ExceptionUsed>| {},
+                    stopped: |_: &Stop| {},
+                    invalid_response: || {},
+                },
             ),
             alps_browser(browser_end, host),
             keeping_site(site_end, acceptor),
@@ -1303,11 +1315,17 @@ fn mtls_server_abort_after_pin_withholds_client_cert_reports_changed_or_refused(
                 terminate(
                     relay_browser,
                     relay_site,
-                    (Vec::new(), host),
+                    TerminatedPeer {
+                        rest: Vec::new(),
+                        host,
+                    },
                     &terminating,
-                    |_: Option<&ExceptionUsed>| {},
-                    |stop: &Stop| {
-                        *told.lock().unwrap() = Some(stop.clone());
+                    TerminateEvents {
+                        passed: |_: Option<&ExceptionUsed>| {},
+                        stopped: |stop: &Stop| {
+                            *told.lock().unwrap() = Some(stop.clone());
+                        },
+                        invalid_response: || {},
                     },
                 ),
                 browser(browser_end, host),
@@ -1343,4 +1361,135 @@ fn mtls_server_abort_after_pin_withholds_client_cert_reports_changed_or_refused(
             panic!("expected Stop::ClientCertificate(secret_input_refused), got {other_stop:?}")
         }
     }
+}
+
+/// TLS-terminated HTTP/1.1 rejects a bare-CR response head before writing a
+/// single byte to the browser and notifies `invalid_response` before closing,
+/// while accepting lone-LF and folded response heads (ADRs 0067 and 0118, #4911).
+#[test]
+fn terminated_http1_rejects_bare_cr_before_forwarding_and_keeps_folded_and_lone_lf() {
+    async fn http1_site(
+        stream: DuplexStream,
+        (certificate, key): (Vec<u8>, Vec<u8>),
+        reply: Vec<u8>,
+    ) {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder
+            .set_certificate(&X509::from_der(&certificate).unwrap())
+            .unwrap();
+        builder
+            .set_private_key(&PKey::private_key_from_pkcs8(&key).unwrap())
+            .unwrap();
+        builder.set_alpn_select_callback(|_, offered| {
+            btls::ssl::select_next_proto(b"\x08http/1.1", offered)
+                .ok_or(btls::ssl::AlpnError::NOACK)
+        });
+        let acceptor = builder.build();
+        let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
+        let mut stream = tokio_btls::SslStream::new(ssl, stream).unwrap();
+        if std::pin::Pin::new(&mut stream).accept().await.is_err() {
+            return;
+        }
+        let mut req = [0_u8; 512];
+        let _ = stream.read(&mut req).await;
+        let _ = stream.write_all(&reply).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn http1_browser(stream: DuplexStream, host: &str) -> Vec<u8> {
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_alpn_protos(b"\x08http/1.1").unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        let ssl = builder.build().configure().unwrap().into_ssl(host).unwrap();
+        let mut stream = tokio_btls::SslStream::new(ssl, stream).unwrap();
+        if std::pin::Pin::new(&mut stream).connect().await.is_err() {
+            return Vec::new();
+        }
+        let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        response
+    }
+
+    let trusted = authority("Site authority");
+    let host = "headers.listed.test";
+    let certificate = site_certificate(host, Made::Valid, &trusted);
+    let terminating = Terminating {
+        authority: Arc::new(Authority::new(vec![host.to_owned()]).unwrap()),
+        exceptions: CertificateExceptions::default(),
+        trust: trust(&trusted),
+        client_certificates: ClientCertificates::default(),
+        examiner: Arc::new(trust(&trusted).examiner(Clock::system())),
+        application_settings: Arc::new(ApplicationSettings::default()),
+        sessions: Arc::default(),
+    };
+
+    let run = |reply: &[u8]| {
+        let invalid_saw_ended = Arc::new(Mutex::new(None::<bool>));
+        let ended = Arc::new(AtomicBool::new(false));
+        let invalid_flag = Arc::clone(&invalid_saw_ended);
+        let ended_flag = Arc::clone(&ended);
+        let reply = reply.to_vec();
+        let cert = certificate.clone();
+        let (terminated, received) = runtime().block_on(async {
+            let (browser_end, relay_browser) = duplex(1 << 16);
+            let relay_browser = BrowserEnd {
+                stream: relay_browser,
+                ended: Arc::clone(&ended),
+            };
+            let (relay_site, site_end) = duplex(1 << 16);
+            let (terminated, received, ()) = tokio::join!(
+                terminate(
+                    relay_browser,
+                    relay_site,
+                    TerminatedPeer {
+                        rest: Vec::new(),
+                        host,
+                    },
+                    &terminating,
+                    TerminateEvents {
+                        passed: |_: Option<&ExceptionUsed>| {},
+                        stopped: |_: &Stop| {},
+                        invalid_response: || {
+                            *invalid_flag.lock().unwrap() = Some(ended_flag.load(Ordering::SeqCst));
+                        },
+                    },
+                ),
+                http1_browser(browser_end, host),
+                http1_site(site_end, cert, reply),
+            );
+            (terminated, received)
+        });
+        (terminated, received, *invalid_saw_ended.lock().unwrap())
+    };
+
+    // Hostile bare CR must write zero bytes to browser and notify before close.
+    let (terminated, received, saw_ended) = run(
+        b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    assert!(matches!(terminated, Terminated::Stopped));
+    assert!(
+        received.is_empty(),
+        "zero bytes may reach browser on bare CR, got: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+    assert_eq!(
+        saw_ended,
+        Some(false),
+        "invalid_response must be recorded before browser stream closes"
+    );
+
+    // Folded header (obs-fold) and lone LF pass through intact.
+    let folded = b"HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let (terminated, received, saw_ended) = run(folded);
+    assert!(matches!(terminated, Terminated::Relayed { .. }));
+    assert_eq!(received, folded);
+    assert_eq!(saw_ended, None);
+
+    let lone_lf = b"HTTP/1.1 200 OK\nX-Note: one\nContent-Length: 2\nConnection: close\n\nok";
+    let (terminated, received, saw_ended) = run(lone_lf);
+    assert!(matches!(terminated, Terminated::Relayed { .. }));
+    assert_eq!(received, lone_lf);
+    assert_eq!(saw_ended, None);
 }

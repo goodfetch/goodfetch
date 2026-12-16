@@ -7,6 +7,14 @@
 //! as the `headers` family asks. Browser-fetch, which sends from a
 //! Session's browser context, runs the gate on Foxhound's executable
 //! (`goodfetch-foxhound`'s `tests/it/browser_fetch.rs`).
+#![expect(
+    clippy::disallowed_types,
+    reason = "loopback test servers inside integration tests"
+)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "loopback test servers spawn accept loops inside integration tests"
+)]
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
@@ -413,6 +421,137 @@ fn distinguishes_coding_failure_ten_layer_bound_mixed_codings_and_cut_over_http(
         hits.load(Ordering::SeqCst),
         5,
         "each case must send exactly once with zero transport resends"
+    );
+    runtime.block_on(server).unwrap();
+}
+
+/// Both HTTP transports reject bare CR (including cookie-injection and
+/// redirect-injection variants), NUL, and missing-colon heads with
+/// `navigation_failed` (`net::ERR_INVALID_HTTP_RESPONSE`), leave zero cookies
+/// or redirect visits on the subsequent request, and accept lone-LF, folded,
+/// and ordinary control responses (ADRs 0067 and 0118, #4911).
+#[rstest]
+#[case::reqwest(Stack::Reqwest)]
+#[case::wreq(Stack::Wreq)]
+fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_lf_and_folded(
+    #[case] stack: Stack,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::dns::{HostMapping, ResolverSource};
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::tls::{CertificateExceptions, Trust};
+    use goodfetch_fetch_tier::TransportConfig;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let runtime = running_clock_runtime();
+    let (addr, redirect_hits, seen_cookies, server) = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let seen_cookies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_redirects = Arc::clone(&redirect_hits);
+        let server_cookies = Arc::clone(&seen_cookies);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0_u8; 4096];
+                let n = stream.read(&mut req).await.unwrap();
+                let raw_req = String::from_utf8_lossy(&req[..n]);
+                let path = raw_req
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if path == "/redirected" {
+                    server_redirects.fetch_add(1, Ordering::SeqCst);
+                }
+                if path == "/control" {
+                    for line in raw_req.lines() {
+                        if line.to_ascii_lowercase().starts_with("cookie:") {
+                            server_cookies.lock().unwrap().push(line.to_owned());
+                        }
+                    }
+                }
+                let response: &[u8] = match path {
+                    "/bare-cr-cookie" => b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    "/bare-cr-redirect" => b"HTTP/1.1 302 Found\r\nX-Note: one\rLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "/nul" => b"HTTP/1.1 200 OK\r\nX-Note: one\0two\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    "/no-colon" => b"HTTP/1.1 200 OK\r\nX-Note one two\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    "/lone-lf" => b"HTTP/1.1 200 OK\nX-Note: one\nContent-Length: 7\nConnection: close\n\nlone-lf",
+                    "/folded" => b"HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfolded",
+                    "/control" => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontrol",
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, redirect_hits, seen_cookies, server)
+    });
+
+    let config = TransportConfig {
+        trust: Trust::default_roots(),
+        exceptions: CertificateExceptions::default(),
+        client_certificates: None,
+        proxy: None,
+        egress: Policy::new(&["*"], &[] as &[&str])
+            .unwrap()
+            .with_private_ranges(&["barecr.test"])
+            .unwrap(),
+        resolve: HostMapping::new(vec![("barecr.test".to_owned(), vec![addr.ip()])]),
+        clock: Clock::system(),
+        resolver: ResolverSource::system(),
+        local: None,
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+    };
+    let transport = crate::built(stack, config);
+    let bounds = FetchBounds {
+        first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+        navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+        limits: Limits::default(),
+    };
+    let call = |path: &str| {
+        let url = Url::parse(&format!("http://barecr.test:{}{path}", addr.port())).unwrap();
+        let hop = Hop::get(url);
+        runtime
+            .block_on(fetch(transport.as_ref(), &hop, &bounds, &Clock::system()))
+            .map_err(FetchFailure::into_error)
+    };
+
+    for path in ["/bare-cr-cookie", "/bare-cr-redirect", "/nul", "/no-colon"] {
+        assert_eq!(
+            call(path).map_err(|e| code_and_network_error(&e)),
+            Err((
+                "navigation_failed".to_owned(),
+                Some("net::ERR_INVALID_HTTP_RESPONSE".to_owned())
+            )),
+            "path {path} must fail with ERR_INVALID_HTTP_RESPONSE"
+        );
+    }
+
+    // Subsequent control request must carry zero injected cookies, while
+    // lone-LF and folded responses succeed cleanly.
+    assert_eq!(call("/control").unwrap().body.as_ref(), b"control");
+    assert_eq!(call("/lone-lf").unwrap().body.as_ref(), b"lone-lf");
+    let folded = call("/folded").unwrap();
+    assert_eq!(folded.body.as_ref(), b"folded");
+    assert_eq!(call("/control").unwrap().body.as_ref(), b"control");
+
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "bare-CR redirect must never be followed"
+    );
+    assert!(
+        seen_cookies.lock().unwrap().is_empty(),
+        "no injected cookie may appear on subsequent requests: {:?}",
+        seen_cookies.lock().unwrap()
     );
     runtime.block_on(server).unwrap();
 }

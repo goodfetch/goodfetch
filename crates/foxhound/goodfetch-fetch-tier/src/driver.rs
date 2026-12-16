@@ -665,12 +665,12 @@ async fn answer(
         }
         Ok(sent) => return Ok(sent),
     };
-    account_resend(
+    Box::pin(account_resend(
         hop,
         &plan,
         transport.resend_trace(),
         transport.resend_charging(),
-    )
+    ))
     .await;
     transport.send(hop, plan.next_reuse).await
 }

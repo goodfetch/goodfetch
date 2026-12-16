@@ -368,6 +368,10 @@ mod resend_matrix {
             *transport.seen_reuse.lock(),
             vec![Reuse::Allowed, expected_second_reuse]
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test reads the Run trace file after stopping the task owner"
+        )]
         let raw = std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS)).unwrap();
         let entries: Vec<serde_json::Value> = raw
             .lines()

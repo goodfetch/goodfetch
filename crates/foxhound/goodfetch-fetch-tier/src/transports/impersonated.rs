@@ -61,7 +61,7 @@ use url::Url;
 
 use super::{
     AddressCheck, DECISIONS, Http1Origins, MarkConnects, OriginPoolState, PoolCheckout,
-    ResendCharging, Resolver, TransportConfig, TransportUnavailable, is_keep_alive_http1,
+    ResendAccounting, Resolver, TransportConfig, TransportUnavailable, is_keep_alive_http1,
     protocol_name,
 };
 use crate::driver::{
@@ -92,10 +92,8 @@ pub struct Wreq {
     /// trust scope and the listed domain of the hosts they serve, built
     /// when a host of the domain is first reached.
     presenting: Presenting,
-    /// Optional Run trace request log for `fetch.transport_resend` (ADR 0118).
-    resend_trace: Option<RequestLog>,
-    /// Optional Usage charging for resend wire bytes (`PROXY_BYTES`, ADR 0118).
-    resend_charging: Option<ResendCharging>,
+    /// Optional Run trace + Usage accounting for transport-level resends (ADR 0118).
+    resend: ResendAccounting,
 }
 
 /// What builds a [`Wreq`]'s clients: every one presents the same profile,
@@ -220,8 +218,7 @@ impl Wreq {
             client_certificates: config.client_certificates,
             builder,
             presenting: Presenting::default(),
-            resend_trace: None,
-            resend_charging: None,
+            resend: ResendAccounting::default(),
         })
     }
 
@@ -229,7 +226,7 @@ impl Wreq {
     /// (`fetch.transport_resend`, ADR 0118).
     #[must_use]
     pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
-        self.resend_trace = Some(log);
+        self.resend.set_trace(log);
         self
     }
 
@@ -241,10 +238,7 @@ impl Wreq {
         charging: RunCharging,
         proxy_kind: Option<String>,
     ) -> Self {
-        self.resend_charging = Some(ResendCharging {
-            charging,
-            proxy_kind,
-        });
+        self.resend.set_charging(charging, proxy_kind);
         self
     }
 
@@ -338,33 +332,31 @@ impl Wreq {
         presenting: Option<&ScopeClients>,
     ) -> Result<wreq::Client, TransportFailure> {
         let http1_only = self.http1_origins.contains(&hop.url);
-        match presenting {
-            Some(presenting) => self
-                .builder
+        if let Some(presenting) = presenting {
+            self.builder
                 .client(
                     &presenting.authorities,
                     presenting.identity.as_ref(),
                     http1_only,
                     None,
                 )
-                .map_err(|_| TransportFailure::Other),
-            None => {
-                let scope = hop
-                    .url
-                    .host_str()
-                    .and_then(|host| self.trust.scope_of(host))
-                    .map(str::to_owned);
-                let authorities = self
-                    .trust
-                    .scopes()
-                    .into_iter()
-                    .find(|candidate| candidate.domain == scope)
-                    .map(|candidate| candidate.authorities)
-                    .unwrap_or_default();
-                self.builder
-                    .client(&authorities, None, http1_only, None)
-                    .map_err(|_| TransportFailure::Other)
-            }
+                .map_err(|_| TransportFailure::Other)
+        } else {
+            let scope = hop
+                .url
+                .host_str()
+                .and_then(|host| self.trust.scope_of(host))
+                .map(str::to_owned);
+            let authorities = self
+                .trust
+                .scopes()
+                .into_iter()
+                .find(|candidate| candidate.domain == scope)
+                .map(|candidate| candidate.authorities)
+                .unwrap_or_default();
+            self.builder
+                .client(&authorities, None, http1_only, None)
+                .map_err(|_| TransportFailure::Other)
         }
     }
 }
@@ -472,13 +464,11 @@ impl Transport for Wreq {
     }
 
     fn resend_trace(&self) -> Option<&RequestLog> {
-        self.resend_trace.as_ref()
+        self.resend.trace()
     }
 
     fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
-        self.resend_charging
-            .as_ref()
-            .map(|entry| (&entry.charging, entry.proxy_kind.as_deref()))
+        self.resend.charging()
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {

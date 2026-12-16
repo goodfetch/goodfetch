@@ -273,19 +273,41 @@ pub enum TransportIdentity {
     },
 }
 
-/// Usage charging attached to a transport for resend wire bytes (ADR 0118).
-#[derive(Clone)]
-pub(super) struct ResendCharging {
-    pub(super) charging: RunCharging,
-    pub(super) proxy_kind: Option<String>,
+/// Run trace and Usage accounting attached to a transport for transport-level
+/// resends (`fetch.transport_resend` + `PROXY_BYTES`, ADR 0118).
+#[derive(Clone, Default)]
+pub(super) struct ResendAccounting {
+    trace: Option<RequestLog>,
+    charging: Option<(RunCharging, Option<String>)>,
 }
 
-impl fmt::Debug for ResendCharging {
+impl ResendAccounting {
+    pub(super) fn set_trace(&mut self, log: RequestLog) {
+        self.trace = Some(log);
+    }
+
+    pub(super) fn set_charging(&mut self, charging: RunCharging, proxy_kind: Option<String>) {
+        self.charging = Some((charging, proxy_kind));
+    }
+
+    pub(super) fn trace(&self) -> Option<&RequestLog> {
+        self.trace.as_ref()
+    }
+
+    pub(super) fn charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+        self.charging
+            .as_ref()
+            .map(|(charging, kind)| (charging, kind.as_deref()))
+    }
+}
+
+impl fmt::Debug for ResendAccounting {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ResendCharging")
-            .field("proxy_kind", &self.proxy_kind)
-            .finish_non_exhaustive()
+            .debug_struct("ResendAccounting")
+            .field("has_trace", &self.trace.is_some())
+            .field("has_charging", &self.charging.is_some())
+            .finish()
     }
 }
 
@@ -311,10 +333,8 @@ pub struct Reqwest {
     /// The identity its Session presents on each hop; none for a transport
     /// that presents none.
     identity: Option<TransportIdentity>,
-    /// Optional Run trace request log for `fetch.transport_resend` (ADR 0118).
-    resend_trace: Option<RequestLog>,
-    /// Optional Usage charging for resend wire bytes (`PROXY_BYTES`, ADR 0118).
-    resend_charging: Option<ResendCharging>,
+    /// Optional Run trace + Usage accounting for transport-level resends (ADR 0118).
+    resend: ResendAccounting,
 }
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
@@ -391,8 +411,7 @@ impl Reqwest {
             trust,
             client_certificates: config.client_certificates.clone(),
             proxy: config.proxy.clone(),
-            resend_trace: None,
-            resend_charging: None,
+            resend: ResendAccounting::default(),
         };
         let unscoped = transport.scope_clients(None)?;
         transport
@@ -406,7 +425,7 @@ impl Reqwest {
     /// (`fetch.transport_resend`, ADR 0118).
     #[must_use]
     pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
-        self.resend_trace = Some(log);
+        self.resend.set_trace(log);
         self
     }
 
@@ -418,10 +437,7 @@ impl Reqwest {
         charging: RunCharging,
         proxy_kind: Option<String>,
     ) -> Self {
-        self.resend_charging = Some(ResendCharging {
-            charging,
-            proxy_kind,
-        });
+        self.resend.set_charging(charging, proxy_kind);
         self
     }
 
@@ -802,13 +818,11 @@ impl Transport for Reqwest {
     }
 
     fn resend_trace(&self) -> Option<&RequestLog> {
-        self.resend_trace.as_ref()
+        self.resend.trace()
     }
 
     fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
-        self.resend_charging
-            .as_ref()
-            .map(|entry| (&entry.charging, entry.proxy_kind.as_deref()))
+        self.resend.charging()
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {

@@ -168,14 +168,23 @@ pub(crate) struct RelayTls {
     pub(crate) application_settings: Arc<ApplicationSettings>,
 }
 
+/// Chromium's network error name for a malformed HTTP response head
+/// (ADRs 0067 and 0118).
+pub(crate) const INVALID_HTTP_RESPONSE: &str = "net::ERR_INVALID_HTTP_RESPONSE";
+
 /// A connection the relay refused or stopped before any byte of the
-/// browser's left for its site, kept for the call whose load it failed.
+/// browser's left for its site, or whose malformed response head was rejected
+/// before any byte reached the browser, kept for the call whose load it failed.
 #[derive(Clone, Debug)]
 pub(crate) enum Refusal {
     /// The egress policy refused it.
     Egress(Refused),
     /// The terminating mode stopped it on its certificate.
     Certificate(Stop),
+    /// The site's HTTP/1.x response head was malformed (e.g. bare CR, NUL,
+    /// missing colon, or conflicting `Content-Length`) and was rejected before
+    /// any byte reached the browser (ADRs 0067 and 0118).
+    InvalidResponse { url: String },
 }
 
 impl Refusal {
@@ -186,6 +195,14 @@ impl Refusal {
             Self::Certificate(Stop::Changed(changed)) => changed.error(),
             Self::Certificate(Stop::Invalid(invalid)) => invalid.error(),
             Self::Certificate(Stop::ClientCertificate(error)) => error.clone(),
+            Self::InvalidResponse { url } => CallError::new(
+                &goodfetch_protocol::page::NAVIGATION_FAILED,
+                format!("the navigation to {url} failed: {INVALID_HTTP_RESPONSE}"),
+                &goodfetch_protocol::page::NavigationFailedDetails {
+                    url: Some(url.clone()),
+                    error: Some(INVALID_HTTP_RESPONSE.to_owned()),
+                },
+            ),
         }
     }
 
@@ -193,7 +210,7 @@ impl Refusal {
     fn failure(&self) -> ErrorData {
         match self {
             Self::Egress(refused) => refused.failure(),
-            Self::Certificate(_) => {
+            Self::Certificate(_) | Self::InvalidResponse { .. } => {
                 let error = self.error();
                 ErrorData {
                     code: error.code().to_owned(),
@@ -202,6 +219,97 @@ impl Refusal {
                 }
             }
         }
+    }
+}
+
+/// Why a browser path cannot enforce the raw HTTP/1.x response-head boundary
+/// (rejecting bare CR before Chromium parses headers and mutates Session state;
+/// ADRs 0067 and 0118, #4911).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsupportedResponseBoundary {
+    /// The page runs on a Borrowed browser that bypasses the engine's egress
+    /// relay.
+    BorrowedBrowser,
+    /// The Session has no egress relay (`security.raw_cdp_egress_proxy: false`).
+    NoEgressRelay,
+    /// The URL uses `https:` on a host the egress relay passes through as an
+    /// opaque TLS tunnel rather than terminating.
+    NonTerminatedHttps,
+}
+
+impl UnsupportedResponseBoundary {
+    /// Human-readable explanation of why the boundary cannot be enforced.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::BorrowedBrowser => {
+                "a Borrowed browser bypasses the egress relay and cannot reject bare CR before Chromium parses response headers"
+            }
+            Self::NoEgressRelay => {
+                "security.raw_cdp_egress_proxy is off, so the Session has no egress relay to inspect raw HTTP response heads before Chromium"
+            }
+            Self::NonTerminatedHttps => {
+                "a non-terminated HTTPS tunnel passes ciphertext directly to Chromium without inspecting raw HTTP/1.x response heads"
+            }
+        }
+    }
+
+    /// The typed `navigation_failed` refusal surfaced when the unsupported
+    /// path is explicitly refused.
+    pub(crate) fn error(self, url: &str) -> CallError {
+        CallError::new(
+            &goodfetch_protocol::page::NAVIGATION_FAILED,
+            format!(
+                "cannot enforce the received-header boundary for {url}: {}",
+                self.reason()
+            ),
+            &goodfetch_protocol::page::NavigationFailedDetails {
+                url: Some(url.to_owned()),
+                error: Some(INVALID_HTTP_RESPONSE.to_owned()),
+            },
+        )
+    }
+}
+
+/// Classifies whether a browser path with `relay` and `borrowed` can enforce
+/// the raw HTTP/1.x response-head boundary for `url` before Chromium parses
+/// response headers (ADRs 0067 and 0118, #4911).
+pub(crate) fn response_head_boundary(
+    relay: Option<&EgressRelay>,
+    borrowed: bool,
+    url: &str,
+) -> Result<(), UnsupportedResponseBoundary> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(());
+    };
+    match parsed.scheme() {
+        "http" => {
+            if borrowed {
+                return Err(UnsupportedResponseBoundary::BorrowedBrowser);
+            }
+            if relay.is_none() {
+                return Err(UnsupportedResponseBoundary::NoEgressRelay);
+            }
+            Ok(())
+        }
+        "https" => {
+            if borrowed {
+                return Err(UnsupportedResponseBoundary::BorrowedBrowser);
+            }
+            let Some(relay) = relay else {
+                return Err(UnsupportedResponseBoundary::NoEgressRelay);
+            };
+            let host = match parsed.host() {
+                Some(url::Host::Ipv6(address)) => address.to_string(),
+                Some(host) => host.to_string(),
+                None => return Err(UnsupportedResponseBoundary::NonTerminatedHttps),
+            };
+            if relay.terminates(&host) {
+                Ok(())
+            } else {
+                Err(UnsupportedResponseBoundary::NonTerminatedHttps)
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -572,6 +680,17 @@ impl EgressRelay {
                 ..refused
             }),
             certificate @ Refusal::Certificate(_) => certificate,
+            Refusal::InvalidResponse { url: refused_url } => {
+                let resolved_url = if authority_of(&refused_url) == authority
+                    && refused_url.ends_with('/')
+                    && url.len() > refused_url.len()
+                {
+                    url.to_owned()
+                } else {
+                    refused_url
+                };
+                Refusal::InvalidResponse { url: resolved_url }
+            }
         })
     }
 
@@ -599,6 +718,14 @@ impl EgressRelay {
         self.terminating
             .as_deref()
             .is_some_and(|terminating| terminating.exceptions.covers(host))
+    }
+
+    /// Whether the relay terminates `host`'s TLS connections (via certificate
+    /// exception, `tls.trusted_cas`, or `tls.client_certificates`).
+    pub(crate) fn terminates(&self, host: &str) -> bool {
+        self.terminating
+            .as_deref()
+            .is_some_and(|terminating| terminating.terminates(host))
     }
 
     /// Whether the relay terminates `host`'s connections under a custom TLS
@@ -807,6 +934,21 @@ impl Observe for Record {
     fn stopped(&self, url: &str, method: &str, stop: &Stop) {
         tracing::debug!(?stop, "the egress relay stopped a terminated connection");
         self.keep(url, method, Refusal::Certificate(stop.clone()));
+    }
+
+    fn invalid_response(&self, url: &str, method: &str) {
+        tracing::debug!(
+            url,
+            method,
+            "the egress relay rejected a malformed HTTP response head before forwarding it"
+        );
+        self.keep(
+            url,
+            method,
+            Refusal::InvalidResponse {
+                url: url.to_owned(),
+            },
+        );
     }
 
     fn upstream(&self, authority: &str, met: Met) {

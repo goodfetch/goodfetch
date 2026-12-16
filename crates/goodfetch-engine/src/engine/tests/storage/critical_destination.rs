@@ -69,8 +69,41 @@ async fn keep_now(params: Value, context: CallContext) -> Result<Value, CallErro
     }))
 }
 
+const KEEP_EXPORT_NOW: Operation = Operation {
+    name: "test.keep_export_now",
+    description: "Calls `runs.keep_export` immediately for storage-refusal verification.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+async fn keep_export_now(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = context.runs().live(run_id.clone()).await.unwrap();
+    let kept = context
+        .runs()
+        .keep_export(run_id.clone(), 1, Cursor::new(b"export-payload".to_vec()))
+        .await
+        .map_err(|error| keep_error(&run_id, run.identity.folder(), error))?;
+    Ok(json!({
+        "sha256": kept.sha256,
+        "size": kept.size,
+    }))
+}
+
 fn keep_contribution() -> Contribution {
-    Contribution::new("test-keep-now").with_handler(Handler::new(&KEEP_NOW, keep_now))
+    Contribution::new("test-keep-now")
+        .with_handler(Handler::new(&KEEP_NOW, keep_now))
+        .with_handler(Handler::new(&KEEP_EXPORT_NOW, keep_export_now))
 }
 
 fn dir_entries(path: &Path) -> Vec<String> {
@@ -243,6 +276,73 @@ fn keep_file_refuses_immediately_when_filesystem_turns_critical_between_ticks() 
         dir_entries(&files_dir).is_empty(),
         "zero temp or kept files may be written on critical refusal: {:?}",
         dir_entries(&files_dir)
+    );
+}
+
+/// `Runs::keep_export` probes `governor.storage_at` afresh so a filesystem
+/// turning critical between governor sample ticks is refused immediately with
+/// zero temp files, `side: "engine"`, `reason: "storage_full"`, `os_code: None`.
+#[test]
+fn keep_export_refuses_immediately_when_filesystem_turns_critical_between_ticks() {
+    let env = TestEnv::new();
+    let folder = env.home().join("1");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("configuration.toml"),
+        format!("version = \"0.1\"\n\n[settings]\ngovernor.sample_interval = 60000\n{LEVELS}"),
+    )
+    .unwrap();
+
+    let view = DiskView::default();
+    let home_disk = view.mount(env.home(), 100 * MB, 50 * MB);
+    let flipped = view.clone();
+
+    let refused = attached_on(
+        &engine_with(Product::Collie, Some(keep_contribution())).with_governor(view.system()),
+        &env,
+        |mut client| async move {
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "keep-export-crit" }),
+            )
+            .await;
+            flipped.set_free(home_disk, MB / 2);
+            call(
+                &mut client,
+                2,
+                "test.keep_export_now",
+                json!({ "run_id": "keep-export-crit" }),
+            )
+            .await
+        },
+    );
+
+    let data = &refused["error"]["data"];
+    assert_eq!(
+        (
+            &data["code"],
+            &data["retryable"],
+            &data["side"],
+            &data["reason"],
+            &data["os_code"],
+        ),
+        (
+            &json!("file_write_failed"),
+            &json!(false),
+            &json!("engine"),
+            &json!("storage_full"),
+            &Value::Null,
+        ),
+        "refused={refused}"
+    );
+    let exports_dir = run_folder(&env, "keep-export-crit").join("exports");
+    assert!(
+        dir_entries(&exports_dir).is_empty(),
+        "zero temp or export files may be written on critical refusal: {:?}",
+        dir_entries(&exports_dir)
     );
 }
 

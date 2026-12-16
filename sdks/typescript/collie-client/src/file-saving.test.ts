@@ -569,8 +569,12 @@ describe("saveFile", () => {
     expect(queue.length).toBe(0);
   });
 
-  test("omits path for both local and remote Daemons and streams credited chunks via public Checkpoint and RunTrace", async () => {
-    for (const reached of [LOCAL_DAEMON, REMOTE_DAEMON]) {
+  test.for([
+    ["local daemon", LOCAL_DAEMON],
+    ["remote daemon", REMOTE_DAEMON],
+  ] as const)(
+    "omits path for %s and streams credited chunks via public Checkpoint and RunTrace",
+    async ([, reached]) => {
       const engine = playedEngine();
       const connection = await connected(engine, reached);
       const cpPath = join(folder, reached.kind, "cp.sqlite");
@@ -654,8 +658,8 @@ describe("saveFile", () => {
       expect(await readFile(tracePath, "utf8")).toBe("trace-bytes");
       expect(await namesIn(join(folder, reached.kind))).toEqual(["cp.sqlite", "trace.zip"]);
       await connection.close();
-    }
-  });
+    },
+  );
 
   test.skipIf(runsAsRoot || process.platform === "win32")(
     "reports replaced=true and durability=uncertain as nonretryable file_write_failed on post-install dir-open EACCES",
@@ -821,23 +825,22 @@ describe("saveFile", () => {
     await connection.close();
   });
 
-  test("ignores only documented unsupported dir-sync codes on fsync", () => {
-    for (const unsupported of ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]) {
-      expect(isUnsupportedDirSyncCode(unsupported)).toBe(true);
-    }
-    for (const real of [
-      "EIO",
-      "ENOSPC",
-      "EDQUOT",
-      "EROFS",
-      "EACCES",
-      "EPERM",
-      "EBADF",
-      "ENOENT",
-      undefined,
-    ]) {
-      expect(isUnsupportedDirSyncCode(real)).toBe(false);
-    }
+  test.for([
+    ["EINVAL", true],
+    ["ENOTSUP", true],
+    ["EOPNOTSUPP", true],
+    ["ENOSYS", true],
+    ["EIO", false],
+    ["ENOSPC", false],
+    ["EDQUOT", false],
+    ["EROFS", false],
+    ["EACCES", false],
+    ["EPERM", false],
+    ["EBADF", false],
+    ["ENOENT", false],
+    [undefined, false],
+  ] as const)("classifies dir-sync code %s as unsupported=%s", ([code, expected]) => {
+    expect(isUnsupportedDirSyncCode(code)).toBe(expected);
   });
 
   test.skipIf(process.platform === "win32")(

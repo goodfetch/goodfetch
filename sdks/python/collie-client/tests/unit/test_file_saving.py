@@ -706,114 +706,117 @@ def test_iter_decoded_base64_chunks_matches_b64decode_across_edge_cases() -> Non
         assert b"".join(iter_decoded_base64_chunks(wrapped, slice_chars=8)) == raw
 
 
-async def test_omits_path_for_local_and_remote_daemons_via_checkpoint_and_trace(
+@pytest.mark.parametrize(
+    "reached",
+    [
+        pytest.param(LOCAL_DAEMON, id="local-daemon"),
+        pytest.param(REMOTE_DAEMON, id="remote-daemon"),
+    ],
+)
+async def test_omits_path_for_daemon_via_checkpoint_and_trace(
     tmp_path: Path,
+    reached: Reached,
 ) -> None:
     """Local and remote Daemons receive no `path` and stream credited chunks."""
-    for reached in (LOCAL_DAEMON, REMOTE_DAEMON):
-        engine = PlayedEngine()
-        connection = await connected(engine, reached=reached)
-        cp_path = tmp_path / reached.kind / "cp.sqlite"
-        trace_path = tmp_path / reached.kind / "trace.zip"
+    engine = PlayedEngine()
+    connection = await connected(engine, reached=reached)
+    cp_path = tmp_path / reached.kind / "cp.sqlite"
+    trace_path = tmp_path / reached.kind / "trace.zip"
 
-        checkpoint = AsyncCheckpoint(
-            connection,
-            WireCheckpoint(
-                run_id=RunId("run-1"),
-                location="/engine/cp.sqlite",
-                size=8,
-                digest="0" * 64,
-                run_epoch=1,
-                journal_position=2,
-                time=datetime(2026, 12, 15, tzinfo=UTC),
-            ),
-        )
-        cp_call: dict[str, object] = {}
+    checkpoint = AsyncCheckpoint(
+        connection,
+        WireCheckpoint(
+            run_id=RunId("run-1"),
+            location="/engine/cp.sqlite",
+            size=8,
+            digest="0" * 64,
+            run_epoch=1,
+            journal_position=2,
+            time=datetime(2026, 12, 15, tzinfo=UTC),
+        ),
+    )
+    cp_call: dict[str, object] = {}
 
-        async def save_cp(
-            cp: AsyncCheckpoint = checkpoint, target: Path = cp_path
-        ) -> None:
-            saved = await cp.save_as(target)
-            assert saved.written is False
+    async def save_cp(cp: AsyncCheckpoint = checkpoint, target: Path = cp_path) -> None:
+        saved = await cp.save_as(target)
+        assert saved.written is False
 
-        async with anyio.create_task_group() as group:
-            group.start_soon(save_cp)
-            cp_call = await engine.next()
-            credit = await engine.next()
-            assert credit["params"] == {"id": cp_call["id"], "credits": CHUNKS_AHEAD}
-            await engine.play(chunk(cp_call["id"], 0, b"cp-bytes"))
-            assert (await engine.next())["params"] == {
+    async with anyio.create_task_group() as group:
+        group.start_soon(save_cp)
+        cp_call = await engine.next()
+        credit = await engine.next()
+        assert credit["params"] == {"id": cp_call["id"], "credits": CHUNKS_AHEAD}
+        await engine.play(chunk(cp_call["id"], 0, b"cp-bytes"))
+        assert (await engine.next())["params"] == {
+            "id": cp_call["id"],
+            "credits": 1,
+        }
+        await engine.play(
+            {
                 "id": cp_call["id"],
-                "credits": 1,
+                "result": {
+                    "size": 8,
+                    "digest": "0" * 64,
+                    "run_epoch": 1,
+                    "written": False,
+                },
             }
-            await engine.play(
-                {
-                    "id": cp_call["id"],
-                    "result": {
-                        "size": 8,
-                        "digest": "0" * 64,
-                        "run_epoch": 1,
-                        "written": False,
-                    },
-                }
-            )
-
-        assert cp_call["method"] == "checkpoint.save_as"
-        assert cp_call["params"] == {
-            "run_id": "run-1",
-            "location": "/engine/cp.sqlite",
-        }
-        assert cp_path.read_bytes() == b"cp-bytes"
-
-        trace = AsyncRunTrace(
-            connection,
-            WireRunTrace(
-                run_id=RunId("run-1"),
-                location="/engine/trace.zip",
-                size=11,
-                digest="1" * 64,
-            ),
         )
-        trace_call: dict[str, object] = {}
 
-        async def save_trace(
-            tr: AsyncRunTrace = trace, target: Path = trace_path
-        ) -> None:
-            saved = await tr.save_as(target)
-            assert saved.written is False
+    assert cp_call["method"] == "checkpoint.save_as"
+    assert cp_call["params"] == {
+        "run_id": "run-1",
+        "location": "/engine/cp.sqlite",
+    }
+    assert cp_path.read_bytes() == b"cp-bytes"
 
-        async with anyio.create_task_group() as group:
-            group.start_soon(save_trace)
-            trace_call = await engine.next()
-            credit = await engine.next()
-            assert credit["params"] == {
-                "id": trace_call["id"],
-                "credits": CHUNKS_AHEAD,
-            }
-            await engine.play(chunk(trace_call["id"], 0, b"trace-bytes"))
-            assert (await engine.next())["params"] == {
-                "id": trace_call["id"],
-                "credits": 1,
-            }
-            await engine.play(
-                {
-                    "id": trace_call["id"],
-                    "result": {
-                        "size": 11,
-                        "digest": "1" * 64,
-                        "written": False,
-                    },
-                }
-            )
+    trace = AsyncRunTrace(
+        connection,
+        WireRunTrace(
+            run_id=RunId("run-1"),
+            location="/engine/trace.zip",
+            size=11,
+            digest="1" * 64,
+        ),
+    )
+    trace_call: dict[str, object] = {}
 
-        assert trace_call["method"] == "trace.save_as"
-        assert trace_call["params"] == {
-            "run_id": "run-1",
-            "location": "/engine/trace.zip",
+    async def save_trace(tr: AsyncRunTrace = trace, target: Path = trace_path) -> None:
+        saved = await tr.save_as(target)
+        assert saved.written is False
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(save_trace)
+        trace_call = await engine.next()
+        credit = await engine.next()
+        assert credit["params"] == {
+            "id": trace_call["id"],
+            "credits": CHUNKS_AHEAD,
         }
-        assert trace_path.read_bytes() == b"trace-bytes"
-        assert names_in(tmp_path / reached.kind) == ["cp.sqlite", "trace.zip"]
-        await connection.close()
+        await engine.play(chunk(trace_call["id"], 0, b"trace-bytes"))
+        assert (await engine.next())["params"] == {
+            "id": trace_call["id"],
+            "credits": 1,
+        }
+        await engine.play(
+            {
+                "id": trace_call["id"],
+                "result": {
+                    "size": 11,
+                    "digest": "1" * 64,
+                    "written": False,
+                },
+            }
+        )
+
+    assert trace_call["method"] == "trace.save_as"
+    assert trace_call["params"] == {
+        "run_id": "run-1",
+        "location": "/engine/trace.zip",
+    }
+    assert trace_path.read_bytes() == b"trace-bytes"
+    assert names_in(tmp_path / reached.kind) == ["cp.sqlite", "trace.zip"]
+    await connection.close()
 
 
 async def test_post_install_dir_open_eacces_reports_replaced_durability_uncertain(
@@ -1072,33 +1075,43 @@ def test_sync_checkpoint_and_run_trace_over_daemon(tmp_path: Path) -> None:
         loop.stop()
 
 
-def test_unsupported_dir_sync_errno_filter_and_real_os_controls(tmp_path: Path) -> None:
-    """Only documented unsupported fsync errnos are ignored; open errors propagate."""
-    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"):
-        code = getattr(errno, name, None)
-        if isinstance(code, int):
-            assert is_unsupported_dir_sync_errno(code) is True
-    for name in (
-        "EIO",
-        "ENOSPC",
-        "EDQUOT",
-        "EROFS",
-        "EACCES",
-        "EPERM",
-        "EBADF",
-        "ENOENT",
-    ):
-        code = getattr(errno, name, None)
-        if isinstance(code, int):
-            assert is_unsupported_dir_sync_errno(code) is False
-    assert is_unsupported_dir_sync_errno(None) is False
+_DIR_SYNC_ERRNO_CASES = [
+    pytest.param(code, expected, id=name)
+    for name, expected in (
+        ("EINVAL", True),
+        ("ENOTSUP", True),
+        ("EOPNOTSUPP", True),
+        ("ENOSYS", True),
+        ("EIO", False),
+        ("ENOSPC", False),
+        ("EDQUOT", False),
+        ("EROFS", False),
+        ("EACCES", False),
+        ("EPERM", False),
+        ("EBADF", False),
+        ("ENOENT", False),
+    )
+    if isinstance(code := getattr(errno, name, None), int)
+] + [pytest.param(None, False, id="none")]
 
-    if sys.platform != "win32":
-        # Real OS control: fsync on /dev/null raises EINVAL, ignored as unsupported.
-        sync_folder(Path("/dev/null"))
-        # Real OS control: os.open on missing directory propagates FileNotFoundError.
-        with pytest.raises(FileNotFoundError):
-            sync_folder(tmp_path / "missing-dir")
+
+@pytest.mark.parametrize(("code", "expected"), _DIR_SYNC_ERRNO_CASES)
+def test_unsupported_dir_sync_errno_filter(
+    code: int | None,
+    expected: bool,
+) -> None:
+    """Only documented unsupported fsync errnos are ignored."""
+    assert is_unsupported_dir_sync_errno(code) is expected
+
+
+def test_sync_folder_real_os_controls(tmp_path: Path) -> None:
+    """Real OS controls: EINVAL on /dev/null is ignored; open errors propagate."""
+    if sys.platform == "win32":
+        sync_folder(tmp_path)
+        return
+    sync_folder(Path("/dev/null"))
+    with pytest.raises(FileNotFoundError):
+        sync_folder(tmp_path / "missing-dir")
 
 
 async def test_bounded_wire_messages_across_three_credited_daemon_saves_and_control(

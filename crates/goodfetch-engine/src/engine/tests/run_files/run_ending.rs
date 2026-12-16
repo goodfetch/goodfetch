@@ -90,135 +90,68 @@ fn is_root(dir: &Path) -> bool {
 /// the ending call raises `path_not_writable`, `run.report` retains a
 /// `RunWarning` carrying `path` and `details`, and `recording.save_as`
 /// recovers the recording to a writable path without re-running the Run.
-#[test]
-fn attached_clean_recording_endings_raise_error_retain_warning_and_recover() {
+#[rstest::rstest]
+#[case::finish("run.finish", "rec-finish")]
+#[case::stop("run.stop", "rec-stop")]
+#[case::abort("run.abort", "rec-abort")]
+fn attached_clean_recording_ending_raises_error_retains_warning_and_recovers(
+    #[case] ending_op: &str,
+    #[case] run_id: &str,
+) {
     let env = TestEnv::new();
     let dir_target = env.folder().join("blocked-dir");
     std::fs::create_dir(&dir_target).unwrap();
     let recovered = env.folder().join("recovered.warc");
     let engine = ending_engine(None);
 
-    let (finish_err, finish_report, stop_err, stop_report, abort_err, abort_report, saved) =
-        attached_on(&engine, &env, |mut client| {
-            let dir_str = dir_target.display().to_string();
-            let rec_str = recovered.display().to_string();
-            async move {
-                client.send(&[hello("collie", "0.1")]).await;
-                client.next().await;
+    let (ending_err, report, saved) = attached_on(&engine, &env, |mut client| {
+        let dir_str = dir_target.display().to_string();
+        let rec_str = recovered.display().to_string();
+        let ending_op = ending_op.to_owned();
+        let run_id = run_id.to_owned();
+        async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
 
-                // 1. Clean `run.finish` with pre-replacement failure.
-                call(
-                    &mut client,
-                    1,
-                    "run.start",
-                    json!({
-                        "run_id": "rec-finish",
-                        "recording": { "mode": "record", "path": dir_str },
-                    }),
-                )
-                .await;
-                let finish_err = call(
-                    &mut client,
-                    2,
-                    "run.finish",
-                    json!({ "run_id": "rec-finish" }),
-                )
-                .await;
-                let finish_report = call(
-                    &mut client,
-                    3,
-                    "run.report",
-                    json!({ "run_id": "rec-finish" }),
-                )
-                .await;
-
-                // Authorized recovery via `recording.save_as` without re-running the Run.
-                let saved = call(
-                    &mut client,
-                    4,
-                    "recording.save_as",
-                    json!({ "run_id": "rec-finish", "path": rec_str }),
-                )
-                .await;
-
-                // 2. Clean `run.stop` with pre-replacement failure.
-                call(
-                    &mut client,
-                    5,
-                    "run.start",
-                    json!({
-                        "run_id": "rec-stop",
-                        "recording": { "mode": "record", "path": dir_str },
-                    }),
-                )
-                .await;
-                let stop_err =
-                    call(&mut client, 6, "run.stop", json!({ "run_id": "rec-stop" })).await;
-                let stop_report = call(
-                    &mut client,
-                    7,
-                    "run.report",
-                    json!({ "run_id": "rec-stop" }),
-                )
-                .await;
-
-                // 3. Clean `run.abort` (D3) with pre-replacement failure raises the file error.
-                call(
-                    &mut client,
-                    8,
-                    "run.start",
-                    json!({
-                        "run_id": "rec-abort",
-                        "recording": { "mode": "record", "path": dir_str },
-                    }),
-                )
-                .await;
-                let abort_err = call(
-                    &mut client,
-                    9,
-                    "run.abort",
-                    json!({ "run_id": "rec-abort" }),
-                )
-                .await;
-                let abort_report = call(
-                    &mut client,
-                    10,
-                    "run.report",
-                    json!({ "run_id": "rec-abort" }),
-                )
-                .await;
-
-                (
-                    finish_err,
-                    finish_report,
-                    stop_err,
-                    stop_report,
-                    abort_err,
-                    abort_report,
-                    saved,
-                )
-            }
-        });
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": run_id,
+                    "recording": { "mode": "record", "path": dir_str },
+                }),
+            )
+            .await;
+            let ending_err = call(&mut client, 2, &ending_op, json!({ "run_id": run_id })).await;
+            let report = call(&mut client, 3, "run.report", json!({ "run_id": run_id })).await;
+            let saved = call(
+                &mut client,
+                4,
+                "recording.save_as",
+                json!({ "run_id": run_id, "path": rec_str }),
+            )
+            .await;
+            (ending_err, report, saved)
+        }
+    });
 
     let dir_str = dir_target.display().to_string();
-    for (label, err, report) in [
-        ("finish", &finish_err, &finish_report),
-        ("stop", &stop_err, &stop_report),
-        ("abort", &abort_err, &abort_report),
-    ] {
-        assert_eq!(
-            err["error"]["data"]["code"],
-            json!("path_not_writable"),
-            "{label}: {err}"
-        );
-        assert_eq!(err["error"]["data"]["reason"], json!("is_a_directory"));
-        let warnings = report["result"]["warnings"].as_array().unwrap();
-        assert_eq!(warnings.len(), 1, "{label}: {report}");
-        assert_eq!(warnings[0]["code"], json!("path_not_writable"));
-        assert_eq!(warnings[0]["path"], json!(dir_str));
-        assert_eq!(warnings[0]["details"]["reason"], json!("is_a_directory"));
-        assert!(warnings[0]["details"].get("replaced").is_none());
-    }
+    assert_eq!(
+        ending_err["error"]["data"]["code"],
+        json!("path_not_writable"),
+        "{ending_op}: {ending_err}"
+    );
+    assert_eq!(
+        ending_err["error"]["data"]["reason"],
+        json!("is_a_directory")
+    );
+    let warnings = report["result"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{ending_op}: {report}");
+    assert_eq!(warnings[0]["code"], json!("path_not_writable"));
+    assert_eq!(warnings[0]["path"], json!(dir_str));
+    assert_eq!(warnings[0]["details"]["reason"], json!("is_a_directory"));
+    assert!(warnings[0]["details"].get("replaced").is_none());
     assert_eq!(saved["result"]["written"], json!(true), "{saved}");
     assert!(
         std::fs::read(&recovered)
@@ -227,14 +160,19 @@ fn attached_clean_recording_endings_raise_error_retain_warning_and_recover() {
     );
 }
 
-/// On Unix, a post-installation directory-open `EACCES` (`0o300`) during an
-/// Attached recording Run's ending raises `file_write_failed` with
-/// `replaced: true, durability: "uncertain"` on clean `run.finish` and
-/// `run.abort`, while a failed Run raises its own error and retains a separate
-/// `RunWarning` distinguishing unchanged output from installed-uncertain bytes.
+/// On Unix, a post-installation directory-open `EACCES` (`0o300`) during a
+/// clean Attached recording Run's ending (`run.finish` or `run.abort` [D3])
+/// raises `file_write_failed` with `replaced: true, durability: "uncertain"`
+/// and retains a matching `RunWarning` while keeping the installed WARC bytes.
 #[cfg(unix)]
-#[test]
-fn attached_post_install_and_failed_run_endings_keep_distinct_error_and_warning() {
+#[rstest::rstest]
+#[case::finish("run.finish", "post-clean", "clean.warc")]
+#[case::abort("run.abort", "post-abort", "abort.warc")]
+fn attached_clean_post_install_recording_ending_reports_replaced_uncertain(
+    #[case] ending_op: &str,
+    #[case] run_id: &str,
+    #[case] file_name: &str,
+) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let env = TestEnv::new();
@@ -243,13 +181,66 @@ fn attached_post_install_and_failed_run_endings_keep_distinct_error_and_warning(
     }
     let write_only = env.folder().join("write-only");
     std::fs::create_dir(&write_only).unwrap();
-    let clean_warc = write_only.join("clean.warc");
-    let abort_warc = write_only.join("abort.warc");
+    let target = write_only.join(file_name);
+    std::fs::write(&target, b"prior-bytes").unwrap();
+    std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let _guard = RestoreMode {
+        dir: write_only.clone(),
+    };
+
+    let engine = ending_engine(None);
+    let (err, rep) = attached_on(&engine, &env, |mut client| {
+        let target_s = target.display().to_string();
+        let ending_op = ending_op.to_owned();
+        let run_id = run_id.to_owned();
+        async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": run_id, "recording": { "mode": "record", "path": target_s } }),
+            )
+            .await;
+            let err = call(&mut client, 2, &ending_op, json!({ "run_id": run_id })).await;
+            let rep = call(&mut client, 3, "run.report", json!({ "run_id": run_id })).await;
+            (err, rep)
+        }
+    });
+
+    assert_eq!(
+        err["error"]["data"]["code"],
+        json!("file_write_failed"),
+        "{ending_op}: {err}"
+    );
+    assert_eq!(err["error"]["data"]["replaced"], json!(true));
+    assert_eq!(err["error"]["data"]["durability"], json!("uncertain"));
+    assert_eq!(err["error"]["data"]["os_code"], json!("EACCES"));
+    let warning = &rep["result"]["warnings"][0];
+    assert_eq!(warning["code"], json!("file_write_failed"));
+    assert_eq!(warning["path"], json!(target.display().to_string()));
+    assert_eq!(warning["details"]["replaced"], json!(true));
+    assert_eq!(warning["details"]["durability"], json!("uncertain"));
+    assert!(std::fs::read(&target).unwrap().starts_with(b"WARC/1.1\r\n"));
+}
+
+/// On Unix, a failed Attached recording Run that hits post-installation
+/// directory-open `EACCES` (`0o300`) raises its own Run error and retains a
+/// separate `RunWarning` marking `replaced: true, durability: "uncertain"`.
+#[cfg(unix)]
+#[test]
+fn attached_failed_run_post_install_recording_error_keeps_run_error_and_replaced_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = TestEnv::new();
+    if is_root(env.folder()) {
+        return;
+    }
+    let write_only = env.folder().join("write-only");
+    std::fs::create_dir(&write_only).unwrap();
     let failed_post_warc = write_only.join("failed-post.warc");
-    let failed_pre_dir = env.folder().join("failed-pre-dir");
-    std::fs::create_dir(&failed_pre_dir).unwrap();
-    std::fs::write(&clean_warc, b"prior-clean").unwrap();
-    std::fs::write(&abort_warc, b"prior-abort").unwrap();
     std::fs::write(&failed_post_warc, b"prior-failed-post").unwrap();
     std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
     let _guard = RestoreMode {
@@ -257,168 +248,44 @@ fn attached_post_install_and_failed_run_endings_keep_distinct_error_and_warning(
     };
 
     let engine = ending_engine(None);
-    let (
-        clean_err,
-        clean_rep,
-        abort_err,
-        abort_rep,
-        failed_post_err,
-        failed_post_rep,
-        failed_pre_err,
-        failed_pre_rep,
-    ) = attached_on(&engine, &env, |mut client| {
-        let clean_s = clean_warc.display().to_string();
-        let abort_s = abort_warc.display().to_string();
+    let (failed_post_err, failed_post_rep) = attached_on(&engine, &env, |mut client| {
         let failed_post_s = failed_post_warc.display().to_string();
-        let failed_pre_s = failed_pre_dir.display().to_string();
         async move {
             client.send(&[hello("collie", "0.1")]).await;
             client.next().await;
 
-            // 1. Clean `run.finish` -> post-install EACCES.
             call(
                 &mut client,
                 1,
-                "run.start",
-                json!({ "run_id": "post-clean", "recording": { "mode": "record", "path": clean_s } }),
-            )
-            .await;
-            let clean_err = call(
-                &mut client,
-                2,
-                "run.finish",
-                json!({ "run_id": "post-clean" }),
-            )
-            .await;
-            let clean_rep = call(
-                &mut client,
-                3,
-                "run.report",
-                json!({ "run_id": "post-clean" }),
-            )
-            .await;
-
-            // 2. Clean `run.abort` (D3) -> post-install EACCES.
-            call(
-                &mut client,
-                4,
-                "run.start",
-                json!({ "run_id": "post-abort", "recording": { "mode": "record", "path": abort_s } }),
-            )
-            .await;
-            let abort_err = call(
-                &mut client,
-                5,
-                "run.abort",
-                json!({ "run_id": "post-abort" }),
-            )
-            .await;
-            let abort_rep = call(
-                &mut client,
-                6,
-                "run.report",
-                json!({ "run_id": "post-abort" }),
-            )
-            .await;
-
-            // 3. Failed Run + post-install EACCES -> Run's own error raised, warning has replaced=true.
-            call(
-                &mut client,
-                7,
                 "run.start",
                 json!({ "run_id": "failed-post", "recording": { "mode": "record", "path": failed_post_s } }),
             )
             .await;
             call(
                 &mut client,
-                8,
+                2,
                 "test.fail_run",
                 json!({ "run_id": "failed-post", "code": "limit_reached", "message": "budget spent" }),
             )
             .await;
-            let failed_post_err = call(
+            let err = call(
                 &mut client,
-                9,
+                3,
                 "run.finish",
                 json!({ "run_id": "failed-post" }),
             )
             .await;
-            let failed_post_rep = call(
+            let rep = call(
                 &mut client,
-                10,
+                4,
                 "run.report",
                 json!({ "run_id": "failed-post" }),
             )
             .await;
-
-            // 4. Failed Run + pre-replacement dir error -> Run's own error raised, warning shows unchanged.
-            call(
-                &mut client,
-                11,
-                "run.start",
-                json!({ "run_id": "failed-pre", "recording": { "mode": "record", "path": failed_pre_s } }),
-            )
-            .await;
-            call(
-                &mut client,
-                12,
-                "test.fail_run",
-                json!({ "run_id": "failed-pre", "code": "limit_reached", "message": "budget spent" }),
-            )
-            .await;
-            let failed_pre_err = call(
-                &mut client,
-                13,
-                "run.finish",
-                json!({ "run_id": "failed-pre" }),
-            )
-            .await;
-            let failed_pre_rep = call(
-                &mut client,
-                14,
-                "run.report",
-                json!({ "run_id": "failed-pre" }),
-            )
-            .await;
-
-            (
-                clean_err,
-                clean_rep,
-                abort_err,
-                abort_rep,
-                failed_post_err,
-                failed_post_rep,
-                failed_pre_err,
-                failed_pre_rep,
-            )
+            (err, rep)
         }
     });
 
-    for (label, err, rep, expected_path) in [
-        ("clean finish", &clean_err, &clean_rep, &clean_warc),
-        ("clean abort", &abort_err, &abort_rep, &abort_warc),
-    ] {
-        assert_eq!(
-            err["error"]["data"]["code"],
-            json!("file_write_failed"),
-            "{label}: {err}"
-        );
-        assert_eq!(err["error"]["data"]["replaced"], json!(true));
-        assert_eq!(err["error"]["data"]["durability"], json!("uncertain"));
-        assert_eq!(err["error"]["data"]["os_code"], json!("EACCES"));
-        let w = &rep["result"]["warnings"][0];
-        assert_eq!(w["code"], json!("file_write_failed"));
-        assert_eq!(w["path"], json!(expected_path.display().to_string()));
-        assert_eq!(w["details"]["replaced"], json!(true));
-        assert_eq!(w["details"]["durability"], json!("uncertain"));
-        assert!(
-            std::fs::read(expected_path)
-                .unwrap()
-                .starts_with(b"WARC/1.1\r\n")
-        );
-    }
-
-    // Failed Run + post-install: Run's own error wins; warning shows replaced + uncertain durability.
     assert_eq!(
         failed_post_err["error"]["data"]["code"],
         json!("limit_reached")
@@ -440,8 +307,55 @@ fn attached_post_install_and_failed_run_endings_keep_distinct_error_and_warning(
             .unwrap()
             .starts_with(b"WARC/1.1\r\n")
     );
+}
 
-    // Failed Run + pre-replacement: Run's own error wins; warning shows unchanged pre-replacement failure.
+/// A failed Attached recording Run whose pre-replacement write fails raises
+/// its own Run error and retains a separate `RunWarning` without `replaced`.
+#[test]
+fn attached_failed_run_pre_replacement_recording_error_keeps_run_error_and_unchanged_warning() {
+    let env = TestEnv::new();
+    let failed_pre_dir = env.folder().join("failed-pre-dir");
+    std::fs::create_dir(&failed_pre_dir).unwrap();
+
+    let engine = ending_engine(None);
+    let (failed_pre_err, failed_pre_rep) = attached_on(&engine, &env, |mut client| {
+        let failed_pre_s = failed_pre_dir.display().to_string();
+        async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "failed-pre", "recording": { "mode": "record", "path": failed_pre_s } }),
+            )
+            .await;
+            call(
+                &mut client,
+                2,
+                "test.fail_run",
+                json!({ "run_id": "failed-pre", "code": "limit_reached", "message": "budget spent" }),
+            )
+            .await;
+            let err = call(
+                &mut client,
+                3,
+                "run.finish",
+                json!({ "run_id": "failed-pre" }),
+            )
+            .await;
+            let rep = call(
+                &mut client,
+                4,
+                "run.report",
+                json!({ "run_id": "failed-pre" }),
+            )
+            .await;
+            (err, rep)
+        }
+    });
+
     assert_eq!(
         failed_pre_err["error"]["data"]["code"],
         json!("limit_reached")
@@ -537,6 +451,95 @@ fn daemon_recording_report_write_failure_persists_idempotently_and_validates_cod
     assert_eq!(warnings[0]["path"], json!("/tmp/out.warc"));
     assert_eq!(warnings[0]["details"]["replaced"], json!(true));
     assert_eq!(warnings[0]["details"]["durability"], json!("uncertain"));
+}
+
+/// `recording.report_write_failure` on an ended Daemon Run masks active
+/// engine secrets in `message`, `path`, and `details` (`Scope::Kept`) before
+/// writing to SQLite `warnings` and `run.report` JSON (ADRs 0014 and 0148).
+#[test]
+fn daemon_recording_report_write_failure_masks_active_secrets_before_sqlite_write() {
+    let env = TestEnv::new();
+    let engine = ending_engine(None);
+    let secret = "secret-token-4881-report";
+    let run_mask = engine.masks().for_run(crate::mask::Redaction::On);
+    run_mask.join(
+        "api_key",
+        &secrecy::SecretString::from(secret.to_owned()),
+        crate::mask::Reach::Value,
+    );
+
+    let report = super::super::layout::per_install_on(&engine, &env, |mut talk| {
+        let secret = secret.to_owned();
+        async move {
+            talk.ok(1, "run.start", json!({ "run_id": "daemon-mask-4881" }))
+                .await;
+            let _ = talk
+                .reply(2, "run.finish", json!({ "run_id": "daemon-mask-4881" }))
+                .await;
+            let ack = talk
+                .reply(
+                    3,
+                    "recording.report_write_failure",
+                    json!({
+                        "run_id": "daemon-mask-4881",
+                        "code": "file_write_failed",
+                        "message": format!("could not sync /tmp/{secret}/out.warc"),
+                        "path": format!("/tmp/{secret}/out.warc"),
+                        "details": {
+                            "reason": "permission_denied",
+                            "os_code": "EACCES",
+                            "path": format!("/tmp/{secret}/out.warc"),
+                            "note": format!("holder={secret}"),
+                            "side": "program",
+                            "replaced": true,
+                            "durability": "uncertain",
+                        },
+                    }),
+                )
+                .await;
+            assert_eq!(ack["result"]["run_id"], json!("daemon-mask-4881"), "{ack}");
+            talk.ok(4, "run.report", json!({ "run_id": "daemon-mask-4881" }))
+                .await
+        }
+    });
+    drop(run_mask);
+
+    let report_json = report.to_string();
+    assert!(
+        !report_json.contains(secret),
+        "secret leaked into run.report reply: {report_json}"
+    );
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert_eq!(
+        warnings[0]["message"],
+        json!("could not sync /tmp/%api_key%/out.warc")
+    );
+    assert_eq!(warnings[0]["path"], json!("/tmp/%api_key%/out.warc"));
+    assert_eq!(
+        warnings[0]["details"]["path"],
+        json!("/tmp/%api_key%/out.warc")
+    );
+    assert_eq!(warnings[0]["details"]["note"], json!("holder=%api_key%"));
+
+    // Inspect the persisted per-install SQLite database bytes directly to prove
+    // zero raw secret bytes hit disk (warnings table or stored run.report JSON).
+    let install_db = env.home().join("1").join("run-state.sqlite");
+    let raw_bytes = std::fs::read(&install_db).unwrap();
+    assert!(
+        !raw_bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes()),
+        "raw secret leaked into persisted SQLite database `{}`",
+        install_db.display()
+    );
+    assert!(
+        raw_bytes
+            .windows(b"%api_key%".len())
+            .any(|window| window == b"%api_key%"),
+        "masked placeholder missing from persisted SQLite database `{}`",
+        install_db.display()
+    );
 }
 
 /// Exercises the common `Saving` writer with serialized Plan JSON bytes and an

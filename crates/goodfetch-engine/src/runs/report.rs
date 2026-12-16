@@ -695,6 +695,39 @@ pub(super) fn count(
     Ok(())
 }
 
+/// Masks `warning`'s `message`, `path`, and `details` in place as `Scope::Kept`,
+/// returning `false` without panicking if an earlier panic interrupted `masks`
+/// (ADR 0148).
+pub(super) fn mask_warning_if_live(warning: &mut RunWarning, masks: &Masks) -> bool {
+    if masks.is_interrupted() {
+        return false;
+    }
+    let Some(message) = masks.apply_if_live(&warning.message, Scope::Kept) else {
+        return false;
+    };
+    if let Cow::Owned(message) = message {
+        warning.message = message;
+    }
+    if let Some(path) = &mut warning.path {
+        let Some(masked) = masks.apply_if_live(path, Scope::Kept) else {
+            return false;
+        };
+        if let Cow::Owned(masked) = masked {
+            *path = masked;
+        }
+    }
+    if let Some(details) = &mut warning.details {
+        let mut value = serde_json::Value::Object(std::mem::take(details));
+        if !masks.apply_value_if_live(&mut value, Scope::Kept) {
+            return false;
+        }
+        if let serde_json::Value::Object(map) = value {
+            *details = map;
+        }
+    }
+    true
+}
+
 /// As [`masked`], returning `None` without panicking if an earlier panic
 /// interrupted `masks` (ADR 0148), so engine shutdown never emits an unmasked
 /// report or panics while stopping Runs.
@@ -714,9 +747,9 @@ pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunRepo
     } else {
         let mut report = report;
         for warning in &mut report.warnings {
-            warning.message = masks
-                .apply_if_live(&warning.message, Scope::Kept)?
-                .into_owned();
+            if !mask_warning_if_live(warning, masks) {
+                return None;
+            }
         }
         Some(report)
     }
@@ -845,15 +878,8 @@ impl ReportWarnings {
         &self,
         mut warning: RunWarning,
     ) -> Result<(), RunStateError> {
-        let Some(masked) = self
-            .mask
-            .masks()
-            .apply_if_live(&warning.message, Scope::Kept)
-        else {
+        if !mask_warning_if_live(&mut warning, self.mask.masks()) {
             return Ok(());
-        };
-        if let Cow::Owned(message) = masked {
-            warning.message = message;
         }
         self.write_once_masked(Syncing::Required, warning).await
     }
@@ -962,8 +988,10 @@ pub(super) fn warn(connection: &Connection, warning: &RunWarning) -> rusqlite::R
 
 /// Appends `warning` to an ended Run's persisted `warnings` table and stored
 /// `report` JSON, idempotently: if `report.warnings` already holds an identical
-/// warning, writes nothing. Returns `true` when the ended Run's stored report
-/// was found, `false` when no ended report is stored yet.
+/// warning, writes nothing. Masks `warning`'s `message`, `path`, and `details`
+/// against `masks` at `Scope::Kept` before persisting; returns `Ok(false)`
+/// without writing if `masks` were interrupted (ADR 0148) or if no ended report
+/// is stored yet.
 ///
 /// # Errors
 ///
@@ -971,7 +999,12 @@ pub(super) fn warn(connection: &Connection, warning: &RunWarning) -> rusqlite::R
 pub(super) fn append_ended_warning(
     connection: &Connection,
     warning: &RunWarning,
+    masks: &Masks,
 ) -> rusqlite::Result<bool> {
+    let mut masked = warning.clone();
+    if !mask_warning_if_live(&mut masked, masks) {
+        return Ok(false);
+    }
     let stored: Option<String> = connection
         .prepare_cached("SELECT report FROM run WHERE ended_at IS NOT NULL")?
         .query_row([], |row| row.get(0))
@@ -982,11 +1015,11 @@ pub(super) fn append_ended_warning(
     };
     let mut report: RunReport = serde_json::from_str(&raw)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    if report.warnings.contains(warning) {
+    if report.warnings.contains(&masked) {
         return Ok(true);
     }
-    warn(connection, warning)?;
-    report.warnings.push(warning.clone());
+    warn(connection, &masked)?;
+    report.warnings.push(masked);
     let updated = serde_json::to_string(&report).expect("invariant: a Run report encodes");
     connection
         .prepare_cached("UPDATE run SET report = ?1 WHERE ended_at IS NOT NULL")?
@@ -1302,5 +1335,160 @@ mod tests {
         assert_eq!(units[0].plugin, "warehouse");
         assert_eq!(units[0].unit, "container_ms");
         assert_eq!(units[0].quantity, 250);
+    }
+
+    fn ended_warning_db(
+        dir: &std::path::Path,
+    ) -> (rusqlite::Connection, goodfetch_protocol::run::RunReport) {
+        let db = dir.join("ended-warning.sqlite");
+        let connection = crate::sqlite_store::File::new(&db, None)
+            .connect(crate::sqlite_store::Access::Create)
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE run (
+                    ended_at TEXT,
+                    report TEXT
+                ) STRICT;
+                CREATE TABLE warnings (
+                    position INTEGER NOT NULL PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    sessions TEXT NOT NULL,
+                    folder TEXT,
+                    path TEXT,
+                    details TEXT
+                ) STRICT;",
+            )
+            .unwrap();
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let report = goodfetch_protocol::run::RunReport {
+            run_id: goodfetch_protocol::run::RunId::parse("run-ended-mask").unwrap(),
+            lifecycle: goodfetch_protocol::run::Lifecycle::Finished,
+            stop_reason: None,
+            verdict: goodfetch_protocol::run::Verdict::Verified,
+            verdict_reasons: Vec::new(),
+            completeness: goodfetch_protocol::run::Completeness::Complete,
+            completeness_reasons: Vec::new(),
+            started_at: now,
+            ended_at: now,
+            usage: goodfetch_protocol::run::RunUsage::default(),
+            weakened: Vec::new(),
+            plan: None,
+            policy_version: None,
+            settings: None,
+            plugins: None,
+            warnings: Vec::new(),
+            recording: None,
+            clean_up_rules: None,
+            cache_mode: None,
+            checkpoint: None,
+            nothing_done: None,
+            redone: None,
+            uncertain_effects: None,
+            error: None,
+            kind_parts: serde_json::Map::new(),
+        };
+        let raw = serde_json::to_string(&report).unwrap();
+        connection
+            .prepare_cached("INSERT INTO run (ended_at, report) VALUES (?1, ?2)")
+            .unwrap()
+            .execute(("2026-12-16T00:00:00Z", raw))
+            .unwrap();
+        (connection, report)
+    }
+
+    #[test]
+    fn append_ended_warning_masks_message_path_and_details_before_sqlite_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (connection, _) = ended_warning_db(dir.path());
+        let masks = crate::mask::Masks::new();
+        let run_mask = masks.for_run(crate::mask::Redaction::On);
+        let secret = "super-secret-token-4881";
+        run_mask.join(
+            "api_key",
+            &secrecy::SecretString::from(secret.to_owned()),
+            crate::mask::Reach::Value,
+        );
+
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "path".to_owned(),
+            serde_json::json!(format!("/tmp/{secret}/out.warc")),
+        );
+        details.insert("reason".to_owned(), serde_json::json!("permission_denied"));
+        details.insert(
+            "note".to_owned(),
+            serde_json::json!(format!("leak={secret}")),
+        );
+        let warning = goodfetch_protocol::run::RunWarning {
+            code: "file_write_failed".to_owned(),
+            message: format!("failed writing /tmp/{secret}/out.warc"),
+            sessions: Vec::new(),
+            folder: None,
+            path: Some(format!("/tmp/{secret}/out.warc")),
+            details: Some(details),
+        };
+
+        assert!(super::append_ended_warning(&connection, &warning, &masks).unwrap());
+
+        let rows = super::warnings(&connection).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "failed writing /tmp/%api_key%/out.warc");
+        assert_eq!(rows[0].path.as_deref(), Some("/tmp/%api_key%/out.warc"));
+        let stored_details = rows[0].details.as_ref().unwrap();
+        assert_eq!(
+            stored_details.get("path"),
+            Some(&serde_json::json!("/tmp/%api_key%/out.warc"))
+        );
+        assert_eq!(
+            stored_details.get("note"),
+            Some(&serde_json::json!("leak=%api_key%"))
+        );
+
+        let raw_report: String = connection
+            .prepare_cached("SELECT report FROM run")
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
+        assert!(
+            !raw_report.contains(secret),
+            "secret leaked into run.report: {raw_report}"
+        );
+        assert!(
+            raw_report.contains("%api_key%"),
+            "masked placeholder missing: {raw_report}"
+        );
+    }
+
+    #[test]
+    fn append_ended_warning_skips_write_when_masks_are_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (connection, _) = ended_warning_db(dir.path());
+        let masks = crate::mask::Masks::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            masks.write_for_test(|| panic!("simulated panic interrupting masks"));
+        }));
+        assert!(masks.is_interrupted());
+
+        let warning = goodfetch_protocol::run::RunWarning {
+            code: "file_write_failed".to_owned(),
+            message: "unmasked-secret-value".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+            path: Some("/tmp/unmasked-secret-value.warc".to_owned()),
+            details: None,
+        };
+        assert!(!super::append_ended_warning(&connection, &warning, &masks).unwrap());
+        assert_eq!(
+            super::warnings(&connection).unwrap(),
+            Vec::<goodfetch_protocol::run::RunWarning>::new()
+        );
+        let raw_report: String = connection
+            .prepare_cached("SELECT report FROM run")
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
+        assert!(!raw_report.contains("unmasked-secret-value"));
     }
 }

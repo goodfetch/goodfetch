@@ -1323,12 +1323,23 @@ mod saver {
             ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
         };
 
+        let regrant_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = std::sync::Arc::clone(&regrant_seen);
         let (dropped_err, saved, revoked_err) = crate::reconnect::play_corpus_in_memory(
             "connect/remote-drop-interrupts-credited-save.json",
             hello,
+            move |entry| {
+                if entry.pointer("/from") == Some(&json!("client"))
+                    && entry.pointer("/message/method") == Some(&json!("$/credit"))
+                    && entry.pointer("/message/params/credits") == Some(&json!(1))
+                {
+                    signal.notify_one();
+                }
+            },
             |network, endpoint, hello| {
                 let target = target.clone();
                 let dir = folder.path().to_owned();
+                let regrant_seen = std::sync::Arc::clone(&regrant_seen);
                 async move {
                     let (connection, _) = ClientConnection::open(
                         ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -1345,8 +1356,9 @@ mod saver {
                     //    the read resends after reconnect while the credited save fails with
                     //    connection_lost, is never auto-resent, keeps prior bytes and zero .partial.
                     let (dropped, listed) = tokio::join!(cp.save_as(&target), async {
-                        // Yield so `checkpoint.save_as` and its first chunk arrive before `run.list`.
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        // Wait deterministically until the scripted engine has consumed the
+                        // first chunk's `$/credit (1)` before issuing `run.list`.
+                        regrant_seen.notified().await;
                         connection.raw_call("run.list").await
                     });
                     let dropped_err = dropped.unwrap_err();

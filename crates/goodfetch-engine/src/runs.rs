@@ -4141,7 +4141,11 @@ impl Runs {
     }
 
     /// Appends `warning` to an ended Run's persisted `warnings` table and
-    /// stored `report` JSON idempotently (ADRs 0105 and 0116).
+    /// stored `report` JSON idempotently (ADRs 0105, 0116, and 0148).
+    ///
+    /// Masks `warning`'s `message`, `path`, and `details` against `masks` at
+    /// `Scope::Kept` before persisting. Returns `Ok(false)` without writing
+    /// when `masks` were interrupted by an earlier panic (ADR 0148).
     ///
     /// # Errors
     ///
@@ -4154,9 +4158,14 @@ impl Runs {
         &self,
         run_id: RunId,
         warning: RunWarning,
+        masks: &Masks,
     ) -> Result<bool, RunError> {
+        if masks.is_interrupted() {
+            return Ok(false);
+        }
+        let masks = masks.clone();
         self.update_ended(run_id, move |connection| {
-            report::append_ended_warning(connection, &warning)
+            report::append_ended_warning(connection, &warning, &masks)
         })
         .await
     }

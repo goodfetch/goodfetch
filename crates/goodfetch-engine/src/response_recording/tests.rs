@@ -482,7 +482,9 @@ async fn recording_redacts_credentials_masks_secrets_and_replays_both_halves_and
     let secret = "gf-secret-token-9876543210";
     run_mask.join("api_key", &SecretString::from(secret), Reach::Value);
 
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -619,7 +621,9 @@ fn assert_recorded_warc_redacted_and_replays(
 #[tokio::test]
 async fn recording_to_directory_returns_path_not_writable_and_leaves_existing_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -652,7 +656,9 @@ async fn recording_to_directory_returns_path_not_writable_and_leaves_existing_un
 #[tokio::test(start_paused = true)]
 async fn failed_run_keeps_its_own_error_and_records_write_failure_as_warning() {
     let dir = tempfile::tempdir().unwrap();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
@@ -998,7 +1004,9 @@ async fn post_install_dir_open_eacces_preserves_run_error_and_records_replaced_w
     std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
     let _restore = Restore(write_only.clone());
 
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let connection = crate::sqlite_store::File::new(&dir.path().join("state.sqlite"), None)
+        .connect(crate::sqlite_store::Access::Create)
+        .unwrap();
     for statement in super::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }

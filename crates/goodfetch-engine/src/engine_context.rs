@@ -1706,7 +1706,8 @@ impl EngineContext {
         }
     }
 
-    #[cfg(test)]
+    /// The engine's shared [`Masks`], which redacts secrets in every kept
+    /// output and report (ADR 0014).
     pub(crate) fn masks(&self) -> &Masks {
         &self.held.masks
     }

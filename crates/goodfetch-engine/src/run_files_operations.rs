@@ -289,7 +289,7 @@ async fn recording_report_write_failure(
     } else {
         context
             .runs()
-            .append_ended_warning(params.run_id.clone(), warning)
+            .append_ended_warning(params.run_id.clone(), warning, context.engine().masks())
             .await
             .map_err(|error| run_error(error, &context))?;
     }

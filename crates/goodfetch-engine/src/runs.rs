@@ -2024,6 +2024,8 @@ pub struct Runs {
     collie_recipes: Arc<crate::sync::AtomicU64>,
     /// The SQLite VFS run files open through (for read-only pre-resume probes).
     vfs: Option<String>,
+    /// The per-user Politeness file/store shared across Runs and read-only operations.
+    politeness: Arc<SharedPoliteness>,
     /// Becomes `true` once the registry finishes its startup writes
     /// (`write_managed`) and dead-run Slice reclaim.
     startup_done: watch::Receiver<bool>,
@@ -2419,6 +2421,20 @@ impl Runs {
             daemon: matches!(setup.reached_at, Some(RunOwner::Daemon(_)))
                 .then(|| setup.version.line().to_string()),
         };
+        let mut politeness_options = setup.politeness.clone();
+        if politeness_options.metrics.is_none() {
+            politeness_options.metrics = Some(setup.metrics.clone());
+        }
+        let politeness = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+            path: setup.engine.home().politeness_file(),
+            options: politeness_options,
+            tables: setup.politeness_tables.clone(),
+            holder_gone,
+            engine: format!("{:016x}", setup.entropy.next_u64()),
+            clock: setup.engine.clock(),
+            secrets: setup.secrets.clone(),
+            owner: owner.part("Politeness store"),
+        }));
         let runs = Self {
             commands,
             engine: setup.engine.clone(),
@@ -2437,22 +2453,9 @@ impl Runs {
             live,
             collie_recipes: Arc::clone(&collie_recipes),
             vfs: setup.run_state.vfs.clone(),
+            politeness: Arc::clone(&politeness),
             startup_done,
         };
-        let mut politeness_options = setup.politeness.clone();
-        if politeness_options.metrics.is_none() {
-            politeness_options.metrics = Some(setup.metrics.clone());
-        }
-        let politeness = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
-            path: setup.engine.home().politeness_file(),
-            options: politeness_options,
-            tables: setup.politeness_tables.clone(),
-            holder_gone,
-            engine: format!("{:016x}", setup.entropy.next_u64()),
-            clock: setup.engine.clock(),
-            secrets: setup.secrets.clone(),
-            owner: owner.part("Politeness store"),
-        }));
         let for_one_run = owner.child_for(OwnerKind::Run);
         let registry = Registry {
             setup,
@@ -2506,6 +2509,12 @@ impl Runs {
     /// Run exists records in (ADR 0050).
     pub fn counted_work(&self) -> goodfetch_counted_work::CountedWork {
         self.metrics.counted_work().clone()
+    }
+
+    /// The engine's shared Politeness file/store handle, reused by read-only
+    /// operations (such as `crawl.map`) that share cached `robots.txt` state.
+    pub fn shared_politeness(&self) -> &Arc<SharedPoliteness> {
+        &self.politeness
     }
 
     /// Lets each area that registered an [`ExplainPart`] annotate a live Run's

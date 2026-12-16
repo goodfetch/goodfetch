@@ -160,6 +160,7 @@ details! {
     crate::egress::LocalAddressUnavailableDetails => ErrorCode::LOCAL_ADDRESS_UNAVAILABLE,
     crate::events::ListenerEventsLostDetails => ErrorCode::LISTENER_EVENTS_LOST,
     crate::executables::ExecutableBlockedBySmartAppControlDetails => ErrorCode::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL,
+    crate::foxhound::batch::CursorInvalidDetails => foxhound::CURSOR_INVALID,
     crate::foxhound::crawl::AttemptEndedDetails => foxhound::ATTEMPT_ENDED,
     crate::foxhound::crawl::CrawlNotImportableDetails => foxhound::CRAWL_NOT_IMPORTABLE,
     crate::foxhound::crawl::HandlerFailedDetails => foxhound::HANDLER_FAILED,

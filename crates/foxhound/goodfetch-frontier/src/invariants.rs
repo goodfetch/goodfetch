@@ -289,6 +289,39 @@ impl Invariants {
         Ok(Some(reason))
     }
 
+    /// Read-only learned-rule refusal check against live `connection` state
+    /// (spec #4753, #4822): observes rule mutations immediately and writes
+    /// nothing to `learned_merges`.
+    pub(crate) fn rule_refuses_readonly(
+        &self,
+        connection: &Connection,
+        fixed: &identity::Fixed,
+    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        Ok(fixed
+            .rule_refusal(connection, self.bounds.learning, None)?
+            .map(|(reason, _)| reason))
+    }
+
+    /// Read-only Bounds check against live `connection` and unwritten counts
+    /// (spec #4753, #4822): never writes refusal counts.
+    pub(crate) fn check_bounds_readonly(
+        &self,
+        connection: &Connection,
+        check: BoundsCheck<'_>,
+        holding: Option<&mut Holding<'_>>,
+    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        let budget = check.budget_at.and_then(|at| self.budgets.get(at));
+        Ok(self
+            .bounds
+            .past_readonly(connection, check.depth, budget, holding)?
+            .or_else(|| check.shape.cloned()))
+    }
+
+    /// The Run's Bounds.
+    pub(crate) fn bounds(&self) -> &Bounds {
+        &self.bounds
+    }
+
     /// Checks whether a candidate at `depth`, matching `budget_at`, with
     /// pre-measured `shape` refusal is past the Run's Bounds, recording the
     /// refusal count when refused and returning the matched [`PathBudget`]

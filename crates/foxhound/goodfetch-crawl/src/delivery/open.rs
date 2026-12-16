@@ -403,39 +403,8 @@ pub(crate) async fn resume(args: ResumeArgs) {
     } = args;
     let policy = CrawlPolicy::of(settings.resolved());
     let retry_max = policy.retry_max;
-    let bounds = Bounds::of_settings(settings.resolved());
-    let resolved = settings.resolved().clone();
-    let lost = Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
     let resumed_at = run.identity().point_in_time();
-    let left = run
-        .state()
-        .write(move |connection| {
-            bounds.record(connection)?;
-            goodfetch_frontier::payload::record_max_size(connection, &resolved)?;
-            // The crawl's Run state opens after this job, and counts its
-            // requests on from what the run file then holds.
-            let recovered = &mut Changed::default();
-            let recovered_leases =
-                work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
-            let fragments = labels::Fragments::read(connection)?;
-            let invariants = Invariants::read(connection, fragments.clone())?;
-            invariants.configure_continuous(&resolved);
-            let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
-                && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
-            Ok((
-                work_items::left(connection)?,
-                (recovered_leases, has_scheduled_revisits),
-                labels::read(connection)?,
-                fragments,
-                tier_choice::read(connection)?,
-                (
-                    code_free::read(connection)?,
-                    Datasets::read(connection)?,
-                    invariants,
-                ),
-            ))
-        })
-        .await;
+    let left = recover_resumed_state(&run, &settings, retry_max, resumed_at).await;
     let left = left.map(
         |(
             left,
@@ -492,6 +461,57 @@ pub(crate) async fn resume(args: ResumeArgs) {
         hooks,
     }))
     .await;
+}
+
+type RecoveredResumedState = (
+    u64,
+    (u64, bool),
+    std::collections::BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    labels::Fragments,
+    tier_choice::TierChoices,
+    (Option<code_free::CodeFreeCrawl>, Datasets, Invariants),
+);
+
+async fn recover_resumed_state(
+    run: &CrawlRun,
+    settings: &RunSettings,
+    retry_max: u32,
+    resumed_at: std::time::SystemTime,
+) -> Result<RecoveredResumedState, goodfetch_engine::run_state::RunStateError> {
+    let bounds = Bounds::of_settings(settings.resolved());
+    let resolved = settings.resolved().clone();
+    let lost = Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
+    run.state()
+        .write(move |connection| {
+            bounds.record(connection)?;
+            goodfetch_frontier::payload::record_max_size(connection, &resolved)?;
+            // The crawl's Run state opens after this job, and counts its
+            // requests on from what the run file then holds.
+            let recovered = &mut Changed::default();
+            let recovered_leases =
+                work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
+            if recovered_leases > 0 && crate::batch_ledger::is_batch_run(connection)? {
+                crate::batch_ledger::record_missing_outcomes(connection)?;
+            }
+            let fragments = labels::Fragments::read(connection)?;
+            let invariants = Invariants::read(connection, fragments.clone())?;
+            invariants.configure_continuous(&resolved);
+            let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
+                && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
+            Ok((
+                work_items::left(connection)?,
+                (recovered_leases, has_scheduled_revisits),
+                labels::read(connection)?,
+                fragments,
+                tier_choice::read(connection)?,
+                (
+                    code_free::read(connection)?,
+                    Datasets::read(connection)?,
+                    invariants,
+                ),
+            ))
+        })
+        .await
 }
 
 /// Records the redone-lease count and `nothingDone` warning for a resumed crawl.

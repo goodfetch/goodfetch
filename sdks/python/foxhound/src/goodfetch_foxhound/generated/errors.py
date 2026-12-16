@@ -15,7 +15,7 @@ from goodfetch_collie_client.caller import details_of
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import RunDetails
-    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -66,6 +66,19 @@ class CrawlNotImportableError(ProgramError):
         super().__init__(message, code="crawl_not_importable", group="program", retryable=False, **fields)
         from .models import CrawlNotImportableDetails
         self.typed_details = details_of(CrawlNotImportableDetails, self.details)
+
+
+class CursorInvalidError(ProgramError):
+    """The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery)."""
+
+    typed_details: CursorInvalidDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="cursor_invalid", group="program", retryable=False, **fields)
+        from .models import CursorInvalidDetails
+        self.typed_details = details_of(CursorInvalidDetails, self.details)
 
 
 class DatasetDuplicateError(ProgramError):
@@ -483,6 +496,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "browser_required": BrowserRequiredError,
     "client_gone": ClientGoneError,
     "crawl_not_importable": CrawlNotImportableError,
+    "cursor_invalid": CursorInvalidError,
     "dataset_duplicate": DatasetDuplicateError,
     "dataset_key_invalid": DatasetKeyInvalidError,
     "dataset_unknown": DatasetUnknownError,

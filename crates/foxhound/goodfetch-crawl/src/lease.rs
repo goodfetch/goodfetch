@@ -294,6 +294,11 @@ pub(crate) struct Commit {
 }
 
 impl Commit {
+    /// The work item ID this commit belongs to.
+    pub(crate) fn work_item(&self) -> &str {
+        &self.work_item
+    }
+
     /// Writes it in `connection`'s transaction: `None` when the run file no
     /// longer holds its lease, or what it committed, which `changed` counts
     /// among the crawl's requests by state.

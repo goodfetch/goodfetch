@@ -375,6 +375,10 @@ impl Served {
         self.transport.is_some()
     }
 
+    pub(super) fn transport_override(&self) -> Option<Arc<dyn Transport>> {
+        self.transport.clone()
+    }
+
     pub(super) fn build_http_tier<'a>(
         &'a self,
         run: &'a Arc<BrowserRun>,

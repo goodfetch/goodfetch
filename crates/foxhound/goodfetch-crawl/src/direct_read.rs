@@ -1,0 +1,352 @@
+//! Direct read (`crawl.read`, spec #4753, #4816): runs one URL as a
+//! single-seed code-free crawl with [`ExtractionFollow::None`], refusing
+//! `dataset.records: false` before any Run or network traffic begins, then
+//! reads the committed `pages` Record and request outcome once without copying
+//! format payloads.
+
+use std::collections::BTreeMap;
+
+use goodfetch_engine::run::run_error;
+use goodfetch_engine::runs::RunError;
+use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::{CallContext, CallError};
+use goodfetch_protocol::foxhound::crawl::{
+    CODE_FREE_DATASET, CODE_FREE_LABEL, CrawlExtraction, CrawlStartParams, CrawlStarted,
+    ExtractionFollow, RequestSeed, Seed, Seeds,
+};
+use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReason};
+use goodfetch_protocol::foxhound::outcomes::CrawlRequestOutcome;
+use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
+use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
+use goodfetch_protocol::page::{
+    Asked, Contacts, FormatsRequest, Image, Link, MainContent, MarkdownFormat, Media, Metadata,
+    Table,
+};
+use goodfetch_protocol::point_in_time;
+use goodfetch_protocol::settings::{
+    SETTING_NOT_APPLICABLE, SettingNotApplicableDetails, SettingsLayer,
+};
+use rusqlite::{Connection, OptionalExtension as _};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+/// What `crawl.read` prepared before calling `start_with_options`, carried into
+/// [`finish`] once the single-seed Run ends.
+pub(crate) struct PreparedRead {
+    pub(crate) source_url: String,
+    requested_formats: FormatsRequest,
+    effective_formats: FormatsRequest,
+}
+
+/// Converts [`CrawlReadParams`] into a single-seed code-free
+/// [`CrawlStartParams`] with [`ExtractionFollow::None`] and the state needed
+/// by [`finish`].
+///
+/// Requests `metadata` internally so `CrawlReadResult::title` is populated
+/// separately from raw `markdown` bytes unless the caller already declared a
+/// custom field named `"metadata"`.
+pub(crate) fn prepare(params: CrawlReadParams) -> (CrawlStartParams, PreparedRead) {
+    let requested_formats = params.formats.unwrap_or_else(|| {
+        if params.fields.is_empty() {
+            FormatsRequest {
+                markdown: Some(MarkdownFormat::Asked(Asked)),
+                ..FormatsRequest::default()
+            }
+        } else {
+            FormatsRequest::default()
+        }
+    });
+    let mut effective_formats = requested_formats;
+    if effective_formats.metadata.is_none() && !params.fields.by_name().contains_key("metadata") {
+        effective_formats.metadata = Some(Asked);
+    }
+    let source_url = params.url;
+    let seed = Seed::Request(RequestSeed {
+        url: source_url.clone(),
+        label: CODE_FREE_LABEL.to_owned(),
+        payload: None,
+        priority: 0,
+        forefront: false,
+        method: HttpMethod::default(),
+        headers: BTreeMap::new(),
+        secret_headers: BTreeMap::new(),
+        body: None,
+        key: None,
+    });
+    let start_params = CrawlStartParams {
+        run_id: params.run_id,
+        checkpoint: None,
+        tags: params.tags,
+        seeds: Seeds::new(vec![seed]).expect("invariant: direct read always passes one seed"),
+        labels: BTreeMap::new(),
+        datasets: Vec::new(),
+        extraction: Some(CrawlExtraction {
+            formats: effective_formats,
+            follow: ExtractionFollow::None,
+            fields: params.fields,
+        }),
+        declaration: None,
+        hooks: Vec::new(),
+        settings: params.settings,
+        project: params.project,
+        limits: params.limits,
+        timeout: params.timeout,
+        recording: params.recording,
+        recording_bytes: params.recording_bytes,
+        detached: false,
+        group_member: None,
+        partitions: None,
+    };
+    (
+        start_params,
+        PreparedRead {
+            source_url,
+            requested_formats,
+            effective_formats,
+        },
+    )
+}
+
+/// Refuses `crawl.read` before any Run opens or any network request is made
+/// when resolved `dataset.records` is `false` (spec #4753, #4816).
+///
+/// # Errors
+///
+/// `setting_not_applicable` naming `dataset.records`.
+pub(crate) fn require_records_enabled(resolved: &Resolved) -> Result<(), CallError> {
+    if resolved.get::<bool>(&DATASET_RECORDS) {
+        return Ok(());
+    }
+    let layer = resolved
+        .effective(&DATASET_RECORDS)
+        .map_or(SettingsLayer::Run, |effective| effective.layer);
+    Err(CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        format!(
+            "`crawl.read` requires `{}` to be enabled so it can commit and return the page's Record in `pages`: enable `{}` or leave it at its default `true`.",
+            DATASET_RECORDS.name, DATASET_RECORDS.name
+        ),
+        &SettingNotApplicableDetails {
+            key: DATASET_RECORDS.name.to_owned(),
+            layer,
+            fix: format!("`{}: true`", DATASET_RECORDS.name),
+        },
+    ))
+}
+
+/// Waits for the single-seed Run `started` to end, reads its committed `pages`
+/// Record and outcome in one read transaction, and assembles the flat
+/// [`CrawlReadResult`] without cloning large format payloads.
+///
+/// # Errors
+///
+/// The engine's Run errors if waiting for or reading the Run fails.
+pub(crate) async fn finish(
+    prepared: PreparedRead,
+    started: CrawlStarted,
+    context: &CallContext,
+) -> Result<CrawlReadResult, CallError> {
+    let run_id = started.started.run_id;
+    let seed = started
+        .seeds
+        .into_iter()
+        .next()
+        .unwrap_or(Enqueued::NotAdded {
+            reason: NotAddedReason::InvalidUrl,
+            url: prepared.source_url.clone(),
+        });
+    let failed = |error: RunError| run_error(error, context);
+    let _report = context.runs().ended(run_id.clone()).await.map_err(failed)?;
+    let mut reader = context
+        .runs()
+        .reader(run_id.clone())
+        .await
+        .map_err(failed)?;
+    let (outcome, record_json) = reader.read(read_outcome_and_record).await.map_err(failed)?;
+    Ok(assemble(
+        run_id,
+        prepared.source_url,
+        seed,
+        outcome,
+        record_json,
+        prepared.requested_formats,
+        prepared.effective_formats,
+    ))
+}
+
+/// Reads the single crawl request outcome and the committed `pages` Record
+/// JSON text in one SQLite read transaction.
+fn read_outcome_and_record(
+    connection: &Connection,
+) -> rusqlite::Result<(Option<CrawlRequestOutcome>, Option<String>)> {
+    let transaction = connection.unchecked_transaction()?;
+    let outcome = if table_exists(&transaction, "outcomes")? {
+        let raw: Option<String> = transaction
+            .prepare_cached("SELECT outcome FROM outcomes ORDER BY position DESC LIMIT 1")?
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        raw.map(|text| {
+            serde_json::from_str::<CrawlRequestOutcome>(&text).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()?
+    } else {
+        None
+    };
+    let record_json = if table_exists(&transaction, "records")? {
+        transaction
+            .prepare_cached(
+                "SELECT data FROM records WHERE dataset = ?1 ORDER BY number DESC LIMIT 1",
+            )?
+            .query_row([CODE_FREE_DATASET], |row| row.get::<_, String>(0))
+            .optional()?
+    } else {
+        None
+    };
+    transaction.finish()?;
+    Ok((outcome, record_json))
+}
+
+fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
+        .query_row([table], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Assembles [`CrawlReadResult`] from the single committed `pages` Record JSON
+/// (parsed once into a map and moved field-by-field with zero clones of
+/// `markdown`/`html`/`text`) and the request outcome.
+fn assemble(
+    run_id: goodfetch_protocol::run::RunId,
+    source_url: String,
+    seed: Enqueued,
+    outcome: Option<CrawlRequestOutcome>,
+    record_json: Option<String>,
+    requested: FormatsRequest,
+    effective: FormatsRequest,
+) -> CrawlReadResult {
+    let mut map = record_json
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
+        .unwrap_or_default();
+
+    let final_url = take_string(&mut map, "url");
+    let base_url = take_string(&mut map, "base_url");
+    let status = map
+        .remove("status")
+        .and_then(|value| value.as_u64())
+        .and_then(|code| u16::try_from(code).ok())
+        .or_else(|| status_from_outcome(outcome.as_ref()));
+    let fetched_at = take_string(&mut map, "fetched_at")
+        .and_then(|text| point_in_time::from_rfc3339(&text).ok());
+
+    let main_content = if effective.reads_main_content() {
+        take_typed::<MainContent>(&mut map, "main_content")
+    } else {
+        None
+    };
+    let markdown = if requested.markdown.is_some() {
+        take_string(&mut map, "markdown")
+    } else {
+        None
+    };
+    let html = if requested.html.is_some() {
+        take_string(&mut map, "html")
+    } else {
+        None
+    };
+    let text = if requested.text.is_some() {
+        take_string(&mut map, "text")
+    } else {
+        None
+    };
+    let links = if requested.links.is_some() {
+        take_typed::<Vec<Link>>(&mut map, "links")
+    } else {
+        None
+    };
+    let images = if requested.images.is_some() {
+        take_typed::<Vec<Image>>(&mut map, "images")
+    } else {
+        None
+    };
+    let media = if requested.media.is_some() {
+        take_typed::<Vec<Media>>(&mut map, "media")
+    } else {
+        None
+    };
+    let tables = if requested.tables.is_some() {
+        take_typed::<Vec<Table>>(&mut map, "tables")
+    } else {
+        None
+    };
+    let contacts = if requested.contacts.is_some() {
+        take_typed::<Contacts>(&mut map, "contacts")
+    } else {
+        None
+    };
+
+    let (title, metadata) = if effective.metadata.is_some() {
+        match take_typed::<Metadata>(&mut map, "metadata") {
+            Some(meta) if requested.metadata.is_some() => (meta.title.clone(), Some(meta)),
+            Some(meta) => (meta.title, None),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    CrawlReadResult {
+        run_id,
+        source_url,
+        final_url,
+        base_url,
+        status,
+        fetched_at,
+        title,
+        main_content,
+        markdown,
+        html,
+        text,
+        links,
+        images,
+        media,
+        tables,
+        metadata,
+        contacts,
+        fields: map,
+        seed,
+        outcome,
+    }
+}
+
+fn take_string(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match map.remove(key)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn take_typed<T: DeserializeOwned>(map: &mut Map<String, Value>, key: &str) -> Option<T> {
+    let value = map.remove(key)?;
+    if value.is_null() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+fn status_from_outcome(outcome: Option<&CrawlRequestOutcome>) -> Option<u16> {
+    outcome?
+        .errors
+        .last()?
+        .details
+        .get("status")?
+        .as_u64()
+        .and_then(|code| u16::try_from(code).ok())
+}

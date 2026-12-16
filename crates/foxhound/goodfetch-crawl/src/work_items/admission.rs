@@ -469,6 +469,35 @@ pub(crate) fn admit(
     Ok(enqueued)
 }
 
+/// Admits `candidate` through the Frontier as [`admit`] does, additionally
+/// returning the proven [`goodfetch_frontier::DuplicateProof`] when the
+/// Frontier matches an already-admitted identity (ADR 0103, spec #4753).
+///
+/// Used only by indexed batch admission (`batch.start` / `batch.append`);
+/// regular crawls keep using [`admit`] with zero extra allocation.
+pub(crate) fn admit_with_proof(
+    connection: &Connection,
+    positions: &mut Positions,
+    invariants: &Invariants,
+    policy: &Policy,
+    candidate: Candidate<'_>,
+    adding: Adding<'_>,
+) -> rusqlite::Result<goodfetch_frontier::AdmittedWithProof> {
+    let (given, keyed, entering) =
+        goodfetch_frontier::key_candidate(invariants.frontier(), policy, candidate);
+    let mut admitting = std::mem::take(&mut positions.admitting);
+    let answer = goodfetch_frontier::admit_keyed_with_proof(
+        connection,
+        invariants.frontier(),
+        (given, &keyed),
+        entering,
+        &mut admitting,
+        |url| add(connection, positions, url, adding),
+    );
+    positions.admitting = admitting;
+    answer
+}
+
 /// Whether a link admitted through [`admit_keyed`] was judged by
 /// `trap_links` (`crawl.trap_links.avoid` on) or left unjudged (off, so
 /// nothing of `trap_links` is read or written).

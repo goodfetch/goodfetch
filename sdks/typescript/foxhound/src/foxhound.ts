@@ -32,16 +32,20 @@ import {
   type Transport,
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
+import { BatchView, startBatchRun, type BatchRun, type StartBatchOptions } from "./batch.ts";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
 import { attachWorkers, CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
   foxhoundOperations,
+  type BatchInput,
   type CrawlDeclaration,
   type CrawlExtraction,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
+  type CrawlMapResult,
+  type CrawlReadResult,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
   type CrawlRunHandlerParams,
@@ -61,6 +65,8 @@ import {
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
+import { mapSite, type MapOptions } from "./map.ts";
+import { readUrl, type ReadOptions } from "./read.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
 /**
@@ -275,6 +281,52 @@ export class Foxhound extends BaseConnection<
    */
   static async connect(options: FoxhoundConnectOptions = {}): Promise<Foxhound> {
     return open(await openEngine(foxhound, options, foxhoundExtraHandlers(options)));
+  }
+
+  /**
+   * Reads one URL directly as a single-seed code-free crawl without following
+   * links, committing its Record to the Run's `pages` Dataset and answering
+   * its metadata, requested formats, extracted fields and outcome in one round
+   * trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level
+   * fields and invalid XPath expressions before visiting the URL.
+   *
+   * @experimental
+   */
+  read(url: string, options: ReadOptions = {}): Promise<CrawlReadResult> {
+    return readUrl(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Maps allowed sitemaps and seed HTML without visiting candidates, returning
+   * classified candidates, source statuses, and bounded omissions.
+   *
+   * @experimental
+   */
+  map(url: string, options: MapOptions = {}): Promise<CrawlMapResult> {
+    return mapSite(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Starts an indexed batch Run with an immutable input position per input,
+   * returning outcomes in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  startBatch(inputs: readonly BatchInput[], options: StartBatchOptions = {}): Promise<BatchRun> {
+    return startBatchRun(this.#connection, this.#crawlHost, inputs, options);
+  }
+
+  /**
+   * Opens a read-only view of the indexed batch Run `runId` names, with no
+   * round trip and no writer lock (ADR 0103). Reads committed deliveries and
+   * pinned snapshots without starting or resuming execution. Fails with
+   * `closed` once the Connection is closed.
+   */
+  openBatch(runId: string): Promise<BatchView> {
+    return this.#connection.openRunWith(
+      "openBatch",
+      (host) => new BatchView(host, runId, this.#crawlHost),
+    );
   }
 
   /**

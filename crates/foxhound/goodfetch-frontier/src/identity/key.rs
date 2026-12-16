@@ -68,6 +68,20 @@ impl<'a> Identities<'a> {
         &self.plain
     }
 
+    /// Consumes `self`, returning its fixed identity string.
+    pub(crate) fn into_plain(self) -> String {
+        self.plain.into_owned()
+    }
+
+    /// Consumes `self`, returning its learned identity when present or its
+    /// fixed identity otherwise.
+    pub(crate) fn into_learned_or_plain(self) -> String {
+        match self.learned {
+            Some((learned, _)) => learned,
+            None => self.plain.into_owned(),
+        }
+    }
+
     /// Its learned identity, with the rule that took the last parameter
     /// away, when the learned rules changed it.
     pub(super) fn learned(&self) -> Option<(&str, i64)> {

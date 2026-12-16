@@ -8,6 +8,49 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
   "tools": [
     {
       "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "limit",
+        "map_limits",
+        "max_bytes",
+        "priority",
+        "project",
+        "settings",
+        "sources",
+        "timeout",
+        "url"
+      ],
+      "name": "crawl_map",
+      "operation": "crawl.map"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "fields",
+        "formats",
+        "limits",
+        "project",
+        "recording",
+        "recording_bytes",
+        "run_id",
+        "settings",
+        "tags",
+        "timeout",
+        "url"
+      ],
+      "name": "crawl_read",
+      "operation": "crawl.read"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": true,
@@ -909,5 +952,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 163113
+  "tools_list_bytes": 169016
 }

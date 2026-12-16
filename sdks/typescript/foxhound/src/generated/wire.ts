@@ -7,14 +7,33 @@ import type { FoxhoundOperationTypes } from "./operations.ts";
 /** The names of the types Foxhound's table holds. */
 export type FoxhoundWireType =
   | CollieWireType
+  | "AdmissionIdentityProof"
   | "AttemptEnd"
   | "AttemptEndedDetails"
+  | "BatchAppendParams"
+  | "BatchAppended"
+  | "BatchDeliverParams"
+  | "BatchDeliveriesPage"
+  | "BatchDeliveryItem"
+  | "BatchInputReceipt"
+  | "BatchRetried"
+  | "BatchRetryParams"
+  | "BatchSnapshotEntry"
+  | "BatchSnapshotPage"
+  | "BatchSnapshotParams"
+  | "BatchStartParams"
+  | "BatchStarted"
+  | "CandidateSourceOccurrence"
   | "CertificateExceptionMark"
   | "CrawlConcurrency"
   | "CrawlDeclaration"
   | "CrawlExtraction"
   | "CrawlHookHandleParams"
   | "CrawlHookHandled"
+  | "CrawlMapParams"
+  | "CrawlMapResult"
+  | "CrawlReadParams"
+  | "CrawlReadResult"
   | "CrawlRequestEnqueueLinksByClickingElementsParams"
   | "CrawlRequestEnqueueLinksParams"
   | "CrawlRequestEnqueueParams"
@@ -62,10 +81,15 @@ export type FoxhoundWireType =
   | "InFlightRequest"
   | "LastmodTrustHost"
   | "LearnedRule"
+  | "MapCandidate"
+  | "MapLimits"
+  | "MapOmission"
+  | "MapSourceStatus"
   | "NotAddedAtCommit"
   | "PayloadInvalidDetails"
   | "PayloadSchemaChangedDetails"
   | "PaymentMark"
+  | "PositionCorrelation"
   | "RecordProvenance"
   | "RecordSearchResult"
   | "RejectedRecord"
@@ -119,14 +143,33 @@ export type FoxhoundWireType =
 export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof FoxhoundEventPayloads & string, FoxhoundWireType> = {
   types: {
     ...collieWire.types,
+    "AdmissionIdentityProof": { fields: { "matched_identity": "matchedIdentity" } },
     "AttemptEnd": { union: { tag: "kind", known: ["returned", "skipped", "retry_requested", "escalated", "blocked", "failed"] } },
     "AttemptEndedDetails": { fields: { "crawl_request_id": "crawlRequestId" } },
+    "BatchAppendParams": { fields: { "run_id": "runId" } },
+    "BatchAppended": { fields: { "accepted_positions": "acceptedPositions", "first_position": "firstPosition", "positions": ["positions", { items: { type: "BatchInputReceipt" } }], "run_id": "runId" } },
+    "BatchDeliverParams": { fields: { "max_bytes": "maxBytes", "run_id": "runId" } },
+    "BatchDeliveriesPage": { fields: { "items": ["items", { items: { type: "BatchDeliveryItem" } }], "run_id": "runId" } },
+    "BatchDeliveryItem": { fields: { "attempt_superseded": "attemptSuperseded", "correlation": ["correlation", { type: "PositionCorrelation" }], "delivery_seq": "deliverySeq", "input_url": "inputURL", "outcome": ["outcome", { type: "CrawlRequestOutcome" }], "record_refs": "recordRefs" } },
+    "BatchInputReceipt": { fields: { "correlation": ["correlation", { type: "PositionCorrelation" }], "input_url": "inputURL" } },
+    "BatchRetried": { fields: { "retried_positions": "retriedPositions", "retried_requests": "retriedRequests", "run_id": "runId" } },
+    "BatchRetryParams": { fields: { "run_id": "runId" } },
+    "BatchSnapshotEntry": { fields: { "attempt_superseded": "attemptSuperseded", "correlation": ["correlation", { type: "PositionCorrelation" }], "delivery_seq": "deliverySeq", "input_url": "inputURL", "outcome": ["outcome", { type: "CrawlRequestOutcome" }], "record_refs": "recordRefs" } },
+    "BatchSnapshotPage": { fields: { "entries": ["entries", { items: { type: "BatchSnapshotEntry" } }], "next_after_position": "nextAfterPosition", "run_id": "runId", "through_delivery": "throughDelivery", "through_digest": "throughDigest", "total_positions": "totalPositions" } },
+    "BatchSnapshotParams": { fields: { "after_position": "afterPosition", "max_bytes": "maxBytes", "run_id": "runId", "through_delivery": "throughDelivery", "through_digest": "throughDigest", "through_positions": "throughPositions" } },
+    "BatchStartParams": { fields: { "extraction": ["extraction", { type: "CrawlExtraction" }], "limits": ["limits", { items: { type: "RunLimit" } }], "recording_bytes": "recordingBytes", "run_id": "runId" } },
+    "BatchStarted": { fields: { "accepted_positions": "acceptedPositions", "initial_upper_bound": "initialUpperBound", "positions": ["positions", { items: { type: "BatchInputReceipt" } }], "run_epoch": "runEpoch", "run_id": "runId" } },
+    "CandidateSourceOccurrence": { fields: { "document_order": "documentOrder", "source_url": "sourceURL" } },
     "CertificateExceptionMark": { fields: { "spki_sha256": "spkiSha256" } },
     "CrawlConcurrency": { fields: { "allowance_set_by": "allowanceSetBy", "handler_concurrency": "handlerConcurrency", "handler_concurrency_layer": "handlerConcurrencyLayer", "open_pages": "openPages", "page_allowance": "pageAllowance" } },
     "CrawlDeclaration": { fields: { "labels": ["labels", { items: { type: "DeclaredLabel" } }], "seeds": ["seeds", { items: { type: "Seed" } }] } },
     "CrawlExtraction": { fields: { "fields": ["fields", { values: { type: "PageField" } }] } },
     "CrawlHookHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page": ["page", { type: "HookPageRef" }], "previous_error": "previousError", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "secret_headers": "secretHeaders" } },
     "CrawlHookHandled": { fields: { "secret_headers": "secretHeaders" } },
+    "CrawlMapParams": { fields: { "map_limits": ["mapLimits", { type: "MapLimits" }], "max_bytes": "maxBytes" } },
+    "CrawlMapResult": { fields: { "candidates": ["candidates", { items: { type: "MapCandidate" } }], "final_seed_url": "finalSeedURL", "limits_applied": ["limitsApplied", { type: "MapLimits" }], "omissions": ["omissions", { items: { type: "MapOmission" } }], "seed_url": "seedURL", "sources_read": ["sourcesRead", { items: { type: "MapSourceStatus" } }] } },
+    "CrawlReadParams": { fields: { "fields": ["fields", { values: { type: "PageField" } }], "limits": ["limits", { items: { type: "RunLimit" } }], "recording_bytes": "recordingBytes", "run_id": "runId" } },
+    "CrawlReadResult": { fields: { "base_url": "baseURL", "fetched_at": ["fetchedAt", "time"], "final_url": "finalURL", "main_content": "mainContent", "metadata": ["metadata", { type: "Metadata" }], "outcome": ["outcome", { type: "CrawlRequestOutcome" }], "run_id": "runId", "source_url": "sourceURL", "tables": ["tables", { items: { type: "Table" } }] } },
     "CrawlRequestEnqueueLinksByClickingElementsParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueLinksParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "page_id": "pageId", "run_id": "runId", "secret_headers": "secretHeaders" } },
@@ -174,10 +217,15 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "InFlightRequest": { fields: { "request_id": "requestId", "started_at": ["startedAt", "time"] } },
     "LastmodTrustHost": { fields: { "claims_judged": "claimsJudged", "false_claims": "falseClaims" } },
     "LearnedRule": { fields: { "merged_total": "mergedTotal" } },
+    "MapCandidate": { fields: { "canonical_url": "canonicalURL", "priority_score": "priorityScore", "sources": ["sources", { items: { type: "CandidateSourceOccurrence" } }] } },
+    "MapLimits": { fields: { "max_candidates": "maxCandidates", "max_sitemap_bytes": "maxSitemapBytes", "max_sitemap_depth": "maxSitemapDepth", "max_sitemap_requests": "maxSitemapRequests" } },
+    "MapOmission": { fields: { "sample_urls": "sampleUrls" } },
+    "MapSourceStatus": { fields: { "bytes_read": "bytesRead", "candidates_found": "candidatesFound" } },
     "NotAddedAtCommit": { fields: { "duplicate_of": "duplicateOf" } },
     "PayloadInvalidDetails": { fields: { "max_size": "maxSize" } },
     "PayloadSchemaChangedDetails": { fields: { "crawl_request_id": "crawlRequestId" } },
     "PaymentMark": { fields: { "payee_domain": "payeeDomain" } },
+    "PositionCorrelation": { fields: { "crawl_request_id": "crawlRequestId", "original_crawl_request_id": "originalCrawlRequestId", "original_position": "originalPosition", "proof": ["proof", { type: "AdmissionIdentityProof" }] } },
     "RecordProvenance": { fields: { "certificate_exception": ["certificateException", { type: "CertificateExceptionMark" }], "clean_up_rules": "cleanUpRules", "origin": ["origin", { type: "ResponseOrigin" }], "payment": ["payment", { type: "PaymentMark" }], "request_id": "requestId", "robots_txt": "robotsTxt", "tier": ["tier", { type: "TierProvenance" }], "unread_fields": "unreadFields", "value_transforms": ["valueTransforms", { items: { type: "TransformProvenance" } }] } },
     "RecordSearchResult": { fields: { "records": ["records", { items: { type: "FoundRecord" } }] } },
     "RejectedRecord": { fields: { "request_id": "requestId" } },
@@ -228,6 +276,13 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "WaitGroup": { fields: { "domains": ["domains", { items: { type: "HeldDomain" } }], "more_domains": "moreDomains" } },
   },
   params: {
+    "batch.append": { type: "BatchAppendParams" },
+    "batch.deliver": { type: "BatchDeliverParams" },
+    "batch.retry": { type: "BatchRetryParams" },
+    "batch.snapshot": { type: "BatchSnapshotParams" },
+    "batch.start": { type: "BatchStartParams" },
+    "crawl.map": { type: "CrawlMapParams" },
+    "crawl.read": { type: "CrawlReadParams" },
     "crawl.run_handler": { type: "CrawlRunHandlerParams" },
     "crawl.run_hook": { type: "CrawlRunHookParams" },
     "crawl.serve": { type: "RunParams" },
@@ -258,6 +313,13 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "sink.list": { type: "SinkListParams" },
   },
   results: {
+    "batch.append": { type: "BatchAppended" },
+    "batch.deliver": { type: "BatchDeliveriesPage" },
+    "batch.retry": { type: "BatchRetried" },
+    "batch.snapshot": { type: "BatchSnapshotPage" },
+    "batch.start": { type: "BatchStarted" },
+    "crawl.map": { type: "CrawlMapResult" },
+    "crawl.read": { type: "CrawlReadResult" },
     "crawl.run_handler": { type: "CrawlRunHandlerResult" },
     "crawl.run_hook": { type: "CrawlRunHookResult" },
     "crawl.serve": { type: "CrawlRunReport" },

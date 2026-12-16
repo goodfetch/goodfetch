@@ -26,6 +26,79 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "limit",
+        "max_bytes",
+        "run_id",
+        "wait"
+      ],
+      "name": "batch_deliver",
+      "operation": "batch.deliver"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "blocked",
+        "positions",
+        "project",
+        "run_id",
+        "settings"
+      ],
+      "name": "batch_retry",
+      "operation": "batch.retry"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after_position",
+        "limit",
+        "max_bytes",
+        "run_id",
+        "through_delivery",
+        "through_digest",
+        "through_positions"
+      ],
+      "name": "batch_snapshot",
+      "operation": "batch.snapshot"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "checkpoint",
+        "detached",
+        "extraction",
+        "inputs",
+        "limits",
+        "project",
+        "recording",
+        "recording_bytes",
+        "run_id",
+        "settings",
+        "tags",
+        "timeout"
+      ],
+      "name": "batch_start",
+      "operation": "batch.start"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false,
@@ -108,6 +181,49 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "config_explain",
       "operation": "config.explain"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "limit",
+        "map_limits",
+        "max_bytes",
+        "priority",
+        "project",
+        "settings",
+        "sources",
+        "timeout",
+        "url"
+      ],
+      "name": "crawl_map",
+      "operation": "crawl.map"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "fields",
+        "formats",
+        "limits",
+        "project",
+        "recording",
+        "recording_bytes",
+        "run_id",
+        "settings",
+        "tags",
+        "timeout",
+        "url"
+      ],
+      "name": "crawl_read",
+      "operation": "crawl.read"
     },
     {
       "annotations": {
@@ -1794,5 +1910,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 240109
+  "tools_list_bytes": 252349
 }

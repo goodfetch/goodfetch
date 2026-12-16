@@ -39,6 +39,7 @@
 //! ```
 #![warn(missing_docs)]
 
+mod batch;
 pub mod blocking;
 mod composition;
 mod crawl;
@@ -46,6 +47,8 @@ mod crawl_requests;
 #[cfg(feature = "executable")]
 pub mod executable;
 mod foxhound;
+mod map;
+mod read;
 mod sample;
 mod selection;
 pub mod settings;
@@ -53,6 +56,10 @@ mod sync;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
+pub use batch::{
+    AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
+    StartBatch,
+};
 pub use composition::{composition, composition_with};
 pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
@@ -77,6 +84,15 @@ pub use goodfetch_collie_client::{
     UsageKind, VerifyWebhookOptions, events, inspect_runs, logging, new_planned_run_id, schemars,
     secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
+pub use goodfetch_protocol::foxhound::batch::{
+    AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,
+    BATCH_DEFAULT_MAX_BYTES, BATCH_DEFAULT_PAGE_LIMIT, BATCH_MAX_PAGE_LIMIT, BatchAppendParams,
+    BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchDeliveryItem, BatchDeliveryKind,
+    BatchInput, BatchInputReceipt, BatchRetried, BatchRetryParams, BatchSnapshotEntry,
+    BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlRequestId,
+    CursorInvalidDetails, DatasetRecordRef, DatasetSequence, DeliveryCursor, InputPosition,
+    PositionCorrelation,
+};
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;
 pub use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
@@ -93,6 +109,11 @@ pub use goodfetch_protocol::foxhound::frontier::{
     NotAddedReason, PathBudget,
 };
 pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;
+pub use goodfetch_protocol::foxhound::map::{
+    AdmissionDecision, CandidateSourceOccurrence, CrawlMapParams, CrawlMapResult, MapCandidate,
+    MapLimits, MapOmission, MapOmissionKind, MapPriority, MapPriorityRule, MapSourceKind,
+    MapSourceOutcome, MapSourceStatus, MapSources, MapStatus,
+};
 /// Foxhound's Notification events, each a value of [`NotificationEvent`]
 /// (ADR 0095).
 pub use goodfetch_protocol::foxhound::notifications as notification_event;
@@ -102,6 +123,7 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 };
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+pub use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
     CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar, SinkReport,
@@ -133,6 +155,8 @@ pub use goodfetch_protocol::schedule::{
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
 };
+pub use map::MapSite;
+pub use read::ReadUrl;
 pub use selection::{
     CrawlSelection, CrawlSelectionReview, PlannedCrawl, SelectedCrawlSpec, StartCrawlOutcome,
     StartCrawlSelectionOptions,

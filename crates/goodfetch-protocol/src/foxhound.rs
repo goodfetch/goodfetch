@@ -86,6 +86,7 @@ macro_rules! request_counts_struct {
 
 pub(crate) use request_counts_struct;
 
+pub mod batch;
 pub mod block;
 pub mod continuous;
 pub mod crawl;
@@ -98,11 +99,13 @@ pub mod export;
 pub mod fetch;
 pub mod frontier;
 pub mod hook;
+pub mod map;
 pub mod mcp;
 pub mod notifications;
 pub mod outcomes;
 pub mod progress;
 pub mod provenance;
+pub mod read;
 pub mod record;
 pub mod rejections;
 pub mod report;

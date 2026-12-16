@@ -21,11 +21,14 @@
 //! run file, and reads of them.
 
 mod attempt_outcome;
+mod batch;
+mod batch_ledger;
 mod code_free;
 mod completeness;
 mod crawl_run;
 mod dataset_list;
 mod delivery;
+mod direct_read;
 mod enqueue;
 mod ephemeral;
 mod hooks;
@@ -34,6 +37,7 @@ mod invariants;
 mod kept_responses;
 mod labels;
 mod lease;
+mod map;
 mod outcomes;
 pub mod partition;
 mod policy;

@@ -220,7 +220,26 @@ impl Outcome {
     /// # Errors
     ///
     /// The run state's: the job's savepoint then rolls it back whole.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tests call the non-batch shorthand")
+    )]
     pub(crate) fn write(self, connection: &Connection) -> rusqlite::Result<Written> {
+        self.write_with_batch(connection, false)
+    }
+
+    /// Writes it in `connection`'s transaction, additionally emitting
+    /// `batch_deliveries` rows in the same transaction when `batch_enabled` is
+    /// true (zero SQL and zero allocation cost when `false`).
+    ///
+    /// # Errors
+    ///
+    /// The run state's: the job's savepoint then rolls it back whole.
+    pub(crate) fn write_with_batch(
+        self,
+        connection: &Connection,
+        batch_enabled: bool,
+    ) -> rusqlite::Result<Written> {
         let Self {
             scored,
             chosen,
@@ -239,29 +258,14 @@ impl Outcome {
         }
         let mut changed = Changed::default();
         let ended = match ending {
-            Ending::Commit(commit) => match commit.write(connection, &mut changed)? {
-                Some(mut committed) => {
-                    if let Some(row) = revisit {
-                        write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
-                    }
-                    if let Some(discovered) = discovered_feeds {
-                        let added = work_items::admit_discovered_feeds(
-                            connection,
-                            &discovered.invariants,
-                            &discovered.egress,
-                            &discovered.feeds,
-                            &discovered.label,
-                            (&discovered.keys, &mut changed),
-                        )?;
-                        committed.bytes = committed
-                            .bytes
-                            .saturating_add(crate::lease::leasable_bytes(&added));
-                        committed.keyed.extend(added);
-                    }
-                    Ended::Committed(committed)
-                }
-                None => Ended::LeaseLost,
-            },
+            Ending::Commit(commit) => write_commit_ending(
+                connection,
+                commit,
+                batch_enabled,
+                revisit.map(|row| (row, touch_visited, claim_judgement)),
+                discovered_feeds,
+                &mut changed,
+            )?,
             Ending::End {
                 work_item,
                 lease_epoch,
@@ -277,6 +281,18 @@ impl Outcome {
                     AttemptKey::new(&work_item, lease_epoch),
                     unsuccessful,
                 )?;
+                if batch_enabled
+                    && matches!(
+                        ended,
+                        Ended::Unsuccessful {
+                            ended: true,
+                            again: Again::Not,
+                            ..
+                        }
+                    )
+                {
+                    crate::batch_ledger::record_work_item_outcome(connection, &work_item)?;
+                }
                 if matches!(ended, Ended::Unsuccessful { ended: true, .. })
                     && let Some(row) = revisit
                 {
@@ -307,21 +323,58 @@ impl Outcome {
             )?,
         };
         record_warc_if_committed(connection, &ended, &warc_files)?;
-        let bytes = match &ended {
-            Ended::Committed(committed) => committed.bytes,
-            Ended::SitemapRead {
-                added: Some(added), ..
-            } => crate::lease::leasable_bytes(added),
-            Ended::LeaseLost
-            | Ended::Unsuccessful { .. }
-            | Ended::SitemapRead { added: None, .. } => 0,
-        };
+        let bytes = ended_leasable_bytes(&ended);
         Ok(Written {
             ended,
             changed: changed.with_sitemaps(connection)?,
             bytes,
         })
     }
+}
+
+fn ended_leasable_bytes(ended: &Ended) -> u64 {
+    match ended {
+        Ended::Committed(committed) => committed.bytes,
+        Ended::SitemapRead {
+            added: Some(added), ..
+        } => crate::lease::leasable_bytes(added),
+        Ended::LeaseLost | Ended::Unsuccessful { .. } | Ended::SitemapRead { added: None, .. } => 0,
+    }
+}
+
+fn write_commit_ending(
+    connection: &Connection,
+    commit: Commit,
+    batch_enabled: bool,
+    revisit: Option<(RevisitRow, bool, Option<ClaimJudgement>)>,
+    discovered_feeds: Option<DiscoveredFeeds>,
+    changed: &mut Changed,
+) -> rusqlite::Result<Ended> {
+    let batch_work_item = batch_enabled.then(|| commit.work_item().to_owned());
+    let Some(mut committed) = commit.write(connection, changed)? else {
+        return Ok(Ended::LeaseLost);
+    };
+    if let Some(work_item) = batch_work_item.as_deref() {
+        crate::batch_ledger::record_work_item_outcome(connection, work_item)?;
+    }
+    if let Some((row, touch_visited, claim_judgement)) = revisit {
+        write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
+    }
+    if let Some(discovered) = discovered_feeds {
+        let added = work_items::admit_discovered_feeds(
+            connection,
+            &discovered.invariants,
+            &discovered.egress,
+            &discovered.feeds,
+            &discovered.label,
+            (&discovered.keys, changed),
+        )?;
+        committed.bytes = committed
+            .bytes
+            .saturating_add(crate::lease::leasable_bytes(&added));
+        committed.keyed.extend(added);
+    }
+    Ok(Ended::Committed(committed))
 }
 
 fn record_warc_if_committed(

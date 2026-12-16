@@ -10,6 +10,7 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+mod nullable;
 mod schema;
 pub use schema::input_schema_for;
 
@@ -37,6 +38,9 @@ pub const OMITTED_HANDLER_PARAMS: &[(&str, &str)] = &[
     ("crawl.start", "hooks"),
     ("crawl.start", "labels"),
     ("crawl.start", "datasets"),
+    ("batch.start", "hooks"),
+    ("batch.start", "labels"),
+    ("batch.start", "datasets"),
 ];
 
 /// Operations kept off every MCP profile and Framework adapter regardless of
@@ -365,7 +369,12 @@ pub fn is_open_world(operation: &Operation) -> bool {
     if namespace == "sink" && name != "sink.list" {
         return true;
     }
-    if name == "run.research" || name == "catalog_run.start" || name == "recipe.start" {
+    if name == "run.research"
+        || name == "catalog_run.start"
+        || name == "recipe.start"
+        || name == "batch.start"
+        || name == "batch.retry"
+    {
         return true;
     }
     if namespace == "page" {
@@ -501,6 +510,8 @@ fn in_crawl_profile(operation: &Operation) -> bool {
         || matches!(
             operation.name,
             "crawl.start"
+                | "crawl.read"
+                | "crawl.map"
                 | "run.outcomes"
                 | "run.failed_requests"
                 | "run.retry_failed"

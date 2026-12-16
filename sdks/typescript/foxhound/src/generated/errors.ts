@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -64,6 +64,22 @@ export class CrawlNotImportableError extends ProgramError<"crawl_not_importable"
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CrawlNotImportableError", code: "crawl_not_importable", group: "program", retryable: false });
     this.typedDetails = detailsOf<CrawlNotImportableDetails>(fields.details, []);
+  }
+}
+
+/**
+ * The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).
+ */
+export class CursorInvalidError extends ProgramError<"cursor_invalid"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<CursorInvalidDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "CursorInvalidError", code: "cursor_invalid", group: "program", retryable: false });
+    this.typedDetails = detailsOf<CursorInvalidDetails>(fields.details, ["reason"]);
   }
 }
 
@@ -596,6 +612,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   browser_required: BrowserRequiredError,
   client_gone: ClientGoneError,
   crawl_not_importable: CrawlNotImportableError,
+  cursor_invalid: CursorInvalidError,
   dataset_duplicate: DatasetDuplicateError,
   dataset_key_invalid: DatasetKeyInvalidError,
   dataset_unknown: DatasetUnknownError,
@@ -641,6 +658,7 @@ export type FoxhoundErrorCode =
   | "browser_required"
   | "client_gone"
   | "crawl_not_importable"
+  | "cursor_invalid"
   | "dataset_duplicate"
   | "dataset_key_invalid"
   | "dataset_unknown"
@@ -688,6 +706,7 @@ export type FoxhoundError =
   | BrowserRequiredError
   | ClientGoneError
   | CrawlNotImportableError
+  | CursorInvalidError
   | DatasetDuplicateError
   | DatasetKeyInvalidError
   | DatasetUnknownError

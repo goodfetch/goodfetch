@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 93] = [
+pub const MODULES: [&Entries; 96] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -90,6 +90,9 @@ pub const MODULES: [&Entries; 93] = [
     &foxhound::ENTRIES,
     &foxhound::continuous::ENTRIES,
     &foxhound::crawl::ENTRIES,
+    &foxhound::read::ENTRIES,
+    &foxhound::map::ENTRIES,
+    &foxhound::batch::ENTRIES,
     &foxhound::fetch::ENTRIES,
     &foxhound::frontier::ENTRIES,
     &foxhound::hook::ENTRIES,
@@ -879,6 +882,13 @@ mod tests {
                     "crawl.serve",
                     "crawl_request.kept_response",
                     "crawl_request.kept_responses",
+                    "crawl.read",
+                    "crawl.map",
+                    "batch.start",
+                    "batch.append",
+                    "batch.deliver",
+                    "batch.snapshot",
+                    "batch.retry",
                     "run.seeds",
                     "run.add_seed",
                     "run.add_seeds",

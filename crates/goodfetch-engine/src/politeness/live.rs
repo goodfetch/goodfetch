@@ -313,6 +313,33 @@ impl SharedPoliteness {
     fn serve_own(&self, own: OwnPoliteness) -> Result<(), PolitenessError> {
         own.serve_on(&self.owner)
     }
+
+    /// Opens the Politeness handle matching `settings` for a read-only
+    /// operation outside any live Run (such as `crawl.map`), reusing the
+    /// engine's shared Politeness file or store without adding extra opens.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future while opening the shared file or store
+    /// leaves the shared slot untouched so subsequent callers can open or
+    /// reuse it cleanly.
+    ///
+    /// # Errors
+    ///
+    /// When the Politeness file or store cannot be opened.
+    pub async fn open_shared(&self, settings: &Resolved) -> Result<Politeness, PolitenessError> {
+        let sharing = settings.get::<&str>(&POLITENESS_SHARING);
+        if sharing == "run" {
+            return self.open_in_memory(settings);
+        }
+        let store_value = settings.value(&POLITENESS_STORE);
+        if sharing == "shared" && !store_value.is_null() {
+            let config =
+                PolitenessStoreConfiguration::read(store_value).map_err(PolitenessError::Store)?;
+            return self.store(&config, settings).await;
+        }
+        self.file().await
+    }
 }
 
 /// A Run's Politeness of its own (`politeness.sharing = run`), as its

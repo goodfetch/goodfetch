@@ -602,6 +602,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
+      "details": {
+        "$ref": "#/$defs/CursorInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "cursor_invalid",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.",
       "details": {
         "$ref": "#/$defs/DaemonDrainingDetails"
@@ -4462,6 +4475,101 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.append",
+      "params": {
+        "$ref": "#/$defs/BatchAppendParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/BatchAppended"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.deliver",
+      "params": {
+        "$ref": "#/$defs/BatchDeliverParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchDeliveriesPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.retry",
+      "params": {
+        "$ref": "#/$defs/BatchRetryParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchRetried"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.snapshot",
+      "params": {
+        "$ref": "#/$defs/BatchSnapshotParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchSnapshotPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.",
+      "events": [],
+      "kind": "opener",
+      "name": "batch.start",
+      "params": {
+        "$ref": "#/$defs/BatchStartParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchStarted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
@@ -4801,6 +4909,44 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/LogLevelSet"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.map",
+      "params": {
+        "$ref": "#/$defs/CrawlMapParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlMapResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.read",
+      "params": {
+        "$ref": "#/$defs/CrawlReadParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlReadResult"
       },
       "stability": "experimental"
     },
@@ -23785,7 +23931,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
       "name": "crawl",
       "product": "foxhound",
       "type": "mcp_profile"

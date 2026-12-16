@@ -881,6 +881,12 @@ pub(crate) async fn handle_ask(
         Ask::Readmit { answer, .. } => {
             let _ = answer.send(Ok(None));
         }
+        Ask::BatchAppend { answer, .. } => {
+            let _ = answer.send(Ok(None));
+        }
+        Ask::BatchRetry { answer, .. } => {
+            let _ = answer.send(Ok(None));
+        }
         Ask::Hop { answer, .. } => {
             let _ = answer.send(Box::pin(std::future::ready(Ok(
                 goodfetch_frontier::Hop::Follow,

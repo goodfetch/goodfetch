@@ -312,6 +312,16 @@ pub(crate) fn dataset(
         .fields
         .by_name()
         .keys()
+        .find(|name| name.starts_with('#'))
+    {
+        return Err(refused(format!(
+            "The field `{name}` starts with `#`, which is reserved for the engine: rename it."
+        )));
+    }
+    if let Some(name) = extraction
+        .fields
+        .by_name()
+        .keys()
         .find(|name| schema["properties"].get(name.as_str()).is_some())
     {
         return Err(refused(format!(

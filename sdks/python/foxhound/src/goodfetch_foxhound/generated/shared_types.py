@@ -67,7 +67,7 @@ MCPProfile: TypeAlias = CollieMCPProfile | Literal["crawl", "data"]
 Collie's values and Foxhound's own below; a value this package does not know is
 kept as received (ADR 0079).
 
-- `crawl`: Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.
+- `crawl`: Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `crawl_read`, `crawl_map`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.
 - `data`: Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.
 """
 

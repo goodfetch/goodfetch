@@ -51,6 +51,7 @@ use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
     client_start_preflight, resume_run, run_error, run_id, run_layer, settings_error, start_error,
 };
+use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
     Started,
@@ -60,6 +61,7 @@ use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::batch::{BATCH_START, BatchStartParams, BatchStarted};
 use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
 };
@@ -71,6 +73,7 @@ use goodfetch_protocol::foxhound::frontier::{
     CRAWL_TRAP_LINKS_AVOID, Enqueued, PAYLOAD_SCHEMA_CHANGED,
 };
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
+use goodfetch_protocol::foxhound::read::{CRAWL_READ, CrawlReadParams, CrawlReadResult};
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
@@ -88,9 +91,12 @@ use goodfetch_protocol::site_preferences::{
 use goodfetch_sink::Sinks;
 use tokio::sync::mpsc::OwnedPermit;
 
+use crate::batch;
+use crate::batch_ledger;
 use crate::code_free::{self, CodeFree, CodeFreeCrawl};
 use crate::crawl_run::CrawlRun;
 use crate::delivery;
+use crate::direct_read;
 use crate::enqueue;
 use crate::hooks;
 use crate::invariants::Invariants;
@@ -221,6 +227,8 @@ impl CrawlRuntime {
             sinks: self.sinks,
             redeclared: self.redeclared.clone(),
             pages: self.pages.clone(),
+            require_records: false,
+            batch_start: None,
         }));
         future.await.map(|started| started.started)
     }
@@ -913,13 +921,14 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
     let sinks = runtime.sinks;
-    let (starting, serving, resuming) = (tiers.clone(), crawls.clone(), crawls.clone());
-    let context_observer = Arc::clone(&runtime.context_observer);
+    let (starting, serving) = (tiers.clone(), crawls.clone());
     let redeclared = runtime.redeclared.clone();
-    let (redeclaring, redeclared_retry) = (redeclared.clone(), redeclared.clone());
+    let (redeclared_retry, redeclared_batch) = (redeclared.clone(), redeclared.clone());
     let pages = runtime.pages.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
+    let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
+        batch::handlers(&crawls, redeclared_batch);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -930,21 +939,27 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             contribution.with_recorded_weakening(setting, &FEATURE_SWITCHED_OFF, setting.default)
         },
     );
-    contribution
-        .with_handler(Handler::new(&CRAWL_START, {
-            let crawls = crawls.clone();
-            move |params, context| {
-                start(
-                    params,
-                    context,
-                    crawls.clone(),
-                    starting.clone(),
-                    sinks,
-                    redeclared.clone(),
-                    pages.clone(),
-                )
-            }
-        }))
+    let contribution = contribution
+        .with_handler(start_handler(
+            &crawls,
+            &starting,
+            sinks,
+            &redeclared,
+            &pages,
+        ))
+        .with_handler(read_handler(&crawls, &starting, sinks, &redeclared, &pages))
+        .with_handler(batch_start_handler(
+            &crawls,
+            &starting,
+            sinks,
+            &redeclared,
+            &pages,
+        ))
+        .with_handler(batch_append)
+        .with_handler(batch_deliver)
+        .with_handler(batch_snapshot)
+        .with_handler(batch_retry)
+        .with_handler(crate::map::handler(&starting))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
@@ -963,8 +978,20 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
-        .with_handler(crate::report::handler())
+        .with_handler(crate::report::handler());
+    attach_tables_and_driver(contribution, runtime)
+}
+
+fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) -> Contribution {
+    let crawls = runtime.crawls.clone();
+    let tiers = runtime.tiers.clone();
+    let sinks = runtime.sinks;
+    let context_observer = Arc::clone(&runtime.context_observer);
+    let redeclaring = runtime.redeclared.clone();
+    let resuming = crawls.clone();
+    contribution
         .with_run_state_tables(work_items::TABLES)
+        .with_run_state_tables(batch_ledger::TABLES)
         .with_run_state_tables(crate::warc::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
@@ -1008,6 +1035,84 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             }),
             DRIVING,
         )
+}
+
+fn start_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&CRAWL_START, move |params, context| {
+        start(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
+}
+
+fn read_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&CRAWL_READ, move |params, context| {
+        read_direct(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
+}
+
+fn batch_start_handler(
+    crawls: &Crawls,
+    tiers: &FetchTiers,
+    sinks: Sinks,
+    redeclared: &Redeclared,
+    pages: &code_free::Pages,
+) -> Handler {
+    let (crawls, tiers, redeclared, pages) = (
+        crawls.clone(),
+        tiers.clone(),
+        redeclared.clone(),
+        pages.clone(),
+    );
+    Handler::new(&BATCH_START, move |params, context| {
+        start_batch(
+            params,
+            context,
+            crawls.clone(),
+            tiers.clone(),
+            sinks,
+            redeclared.clone(),
+            pages.clone(),
+        )
+    })
 }
 
 /// How a crawl goes, which the engine learns with its driver (ADR 0099):
@@ -1106,8 +1211,65 @@ async fn start(
         sinks,
         redeclared,
         pages,
+        require_records: false,
+        batch_start: None,
     }))
     .await
+}
+
+async fn read_direct(
+    params: CrawlReadParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+) -> Result<CrawlReadResult, CallError> {
+    let (start_params, prepared) = direct_read::prepare(params);
+    let started = Box::pin(start_with_options(StartArgs {
+        params: start_params,
+        override_seeds: None,
+        partition_options: None,
+        context: context.clone(),
+        crawls,
+        tiers,
+        sinks,
+        redeclared,
+        pages,
+        require_records: true,
+        batch_start: None,
+    }))
+    .await?;
+    direct_read::finish(prepared, started, &context).await
+}
+
+async fn start_batch(
+    params: BatchStartParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+) -> Result<BatchStarted, CallError> {
+    let (start_params, batch_init) = batch::prepare_start(params, &context)?;
+    let result_cell = Arc::clone(&batch_init.result);
+    let started = Box::pin(start_with_options(StartArgs {
+        params: start_params,
+        override_seeds: None,
+        partition_options: None,
+        context: context.clone(),
+        crawls,
+        tiers,
+        sinks,
+        redeclared,
+        pages,
+        require_records: false,
+        batch_start: Some(batch_init),
+    }))
+    .await?;
+    batch::finish_start(started, result_cell, &context).await
 }
 
 struct UnpackedPartitionOptions {
@@ -1212,54 +1374,59 @@ struct StartArgs {
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    require_records: bool,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
-async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
-    let mut params = args.params;
-    let (run_id, checkpoint) = parse_start_identity(&mut params)?;
-    client_start_preflight(&params.tags, params.detached, in_program(&params))?;
-    let given_timeout = parse_given_timeout(&params)?;
-    let limits = StartLimits::checked(
-        std::mem::take(&mut params.limits),
-        run_id.as_ref(),
-        &args.context,
-    )
-    .await?;
-    let work = args.context.runs().counted_work();
-    let pages = code_free::declare(&mut params, &args.pages, &work, &args.context).await?;
-    let own_sinks = run_own_sinks(&params.settings);
-    let budget = open_start_budget(&mut params, given_timeout, limits, &args.context).await?;
+struct StartSetup {
+    invariants: Invariants,
+    datasets: Datasets,
+    avoid_trap_links: labels::TrapLinksAvoidance,
+    unpacked: UnpackedPartitionOptions,
+    existing_seeds: Option<Vec<Enqueued>>,
+    declarations: StartDeclarations,
+    recording: RecordingSetup,
+    egress: Policy,
+    param_seeds: Vec<Seed>,
+    tags: goodfetch_protocol::run::Tags,
+    detached: bool,
+    extraction: Option<goodfetch_protocol::foxhound::crawl::CrawlExtraction>,
+}
+
+async fn build_start_setup(
+    params: CrawlStartParams,
+    prep: &mut PreparedStartBudget,
+    sinks: Sinks,
+    partition_options: Option<PartitionStartOptions>,
+    context: &CallContext,
+) -> Result<StartSetup, CallError> {
     let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
         &params,
-        &budget.settings,
-        pages,
-        args.sinks,
-        &own_sinks,
-        &args.context,
+        &prep.budget.settings,
+        prep.pages.take(),
+        sinks,
+        &prep.own_sinks,
+        context,
     )
     .await?;
-    let unpacked = UnpackedPartitionOptions::from_option(args.partition_options);
+    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
-        budget.settings.resolved(),
+        prep.budget.settings.resolved(),
         &params.labels,
         fragments,
         avoid_trap_links.clone(),
     )?
     .with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
-        &args.context,
-        run_id.as_ref(),
-        checkpoint.as_deref(),
+        context,
+        prep.run_id.as_ref(),
+        prep.checkpoint.as_deref(),
         &invariants,
         &datasets,
     )
     .await?;
-    let seeds: Vec<Seed> = args
-        .override_seeds
-        .unwrap_or_else(|| params.seeds.iter().cloned().collect());
-    let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let (recording, egress) =
-        prepare_recording_and_egress(&params, budget.settings.resolved(), &args.context).await?;
+        prepare_recording_and_egress(&params, prep.budget.settings.resolved(), context).await?;
     let declarations = StartDeclarations {
         opening: datasets.clone(),
         declared: params.labels,
@@ -1268,50 +1435,129 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         labels,
         hooks: params.hooks,
     };
-    if let Some(checkpoint) = checkpoint {
-        let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
-        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), params.detached);
-        return resume_from_checkpoint(
-            target,
-            recording,
-            budget,
-            args.redeclared,
-            &args.crawls,
-            declarations,
-            existing_seeds,
-        )
-        .await;
-    }
-    let admitted = admitted_seeds(
-        existing_seeds.is_some(),
-        params.extraction.as_ref(),
-        &invariants,
-        seeds,
-        &work,
-    )?;
-    open_and_finish_start(OpenAndFinishStartArgs {
-        run_id,
-        tags: params.tags,
-        inputs,
-        detached: params.detached,
+    Ok(StartSetup {
         invariants,
         datasets,
         avoid_trap_links,
-        admitted,
         unpacked,
+        existing_seeds,
+        declarations,
         recording,
+        egress,
+        param_seeds: params.seeds.iter().cloned().collect(),
+        tags: params.tags,
+        detached: params.detached,
+        extraction: params.extraction,
+    })
+}
+
+async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
+    let mut params = args.params;
+    let work = args.context.runs().counted_work();
+    let mut prep = prepare_start_budget(
+        &mut params,
+        &args.pages,
+        &work,
+        args.require_records,
+        &args.context,
+    )
+    .await?;
+    let rec_param = params.recording.clone();
+    let setup = build_start_setup(
+        params,
+        &mut prep,
+        args.sinks,
+        args.partition_options,
+        &args.context,
+    )
+    .await?;
+    let seeds = args.override_seeds.unwrap_or(setup.param_seeds);
+    let inputs = seed_inputs(&seeds, rec_param.as_ref());
+    if let Some(checkpoint) = prep.checkpoint {
+        let run_id = prep
+            .run_id
+            .expect("invariant: checkpoint requires run_id, checked above");
+        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), setup.detached);
+        return resume_from_checkpoint(
+            target,
+            setup.recording,
+            prep.budget,
+            args.redeclared,
+            &args.crawls,
+            setup.declarations,
+            setup.existing_seeds,
+        )
+        .await;
+    }
+    let admitted = match args.batch_start {
+        Some(_) => Vec::new(),
+        None => admitted_seeds(
+            setup.existing_seeds.is_some(),
+            setup.extraction.as_ref(),
+            &setup.invariants,
+            seeds,
+            &work,
+        )?,
+    };
+    open_and_finish_start(OpenAndFinishStartArgs {
+        run_id: prep.run_id,
+        tags: setup.tags,
+        inputs,
+        detached: setup.detached,
+        invariants: setup.invariants,
+        datasets: setup.datasets,
+        avoid_trap_links: setup.avoid_trap_links,
+        admitted,
+        unpacked: setup.unpacked,
+        recording: setup.recording,
         context: args.context,
         crawls: args.crawls,
         tiers: args.tiers,
         sinks: args.sinks,
-        own_sinks,
+        own_sinks: prep.own_sinks,
         redeclared: args.redeclared,
-        budget,
-        egress,
-        declarations,
-        existing_seeds,
+        budget: prep.budget,
+        egress: setup.egress,
+        declarations: setup.declarations,
+        existing_seeds: setup.existing_seeds,
+        batch_start: args.batch_start,
     })
     .await
+}
+
+struct PreparedStartBudget {
+    run_id: Option<RunId>,
+    checkpoint: Option<PathBuf>,
+    pages: Option<Datasets>,
+    own_sinks: BTreeSet<String>,
+    budget: StartBudget,
+}
+
+async fn prepare_start_budget(
+    params: &mut CrawlStartParams,
+    pages_pool: &code_free::Pages,
+    work: &goodfetch_counted_work::CountedWork,
+    require_records: bool,
+    context: &CallContext,
+) -> Result<PreparedStartBudget, CallError> {
+    let (run_id, checkpoint) = parse_start_identity(params)?;
+    client_start_preflight(&params.tags, params.detached, in_program(params))?;
+    let given_timeout = parse_given_timeout(params)?;
+    let limits =
+        StartLimits::checked(std::mem::take(&mut params.limits), run_id.as_ref(), context).await?;
+    let pages = code_free::declare(params, pages_pool, work, context).await?;
+    let own_sinks = run_own_sinks(&params.settings);
+    let budget = open_start_budget(params, given_timeout, limits, context).await?;
+    if require_records {
+        direct_read::require_records_enabled(budget.settings.resolved())?;
+    }
+    Ok(PreparedStartBudget {
+        run_id,
+        checkpoint,
+        pages,
+        own_sinks,
+        budget,
+    })
 }
 
 async fn resume_from_checkpoint(
@@ -1376,6 +1622,7 @@ struct OpenAndFinishStartArgs {
     egress: Policy,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
 async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
@@ -1392,6 +1639,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         admitted: args.admitted,
         membership_writer: args.unpacked.membership_writer,
         kept_answers: Arc::clone(&new_answers),
+        batch_start: args.batch_start,
     });
     let started = open_crawl_run(OpenCrawlRunArgs {
         context: &args.context,
@@ -2327,6 +2575,7 @@ struct InitializeArgs {
     admitted: Vec<CheckedSeed>,
     membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
+    batch_start: Option<batch::BatchStartInit>,
 }
 
 /// A new crawl's first rows: its `invariants`, declared Labels, Datasets,
@@ -2345,6 +2594,7 @@ fn initialize(args: InitializeArgs) -> Initialize {
         admitted,
         membership_writer,
         kept_answers,
+        batch_start,
     } = args;
     Box::new(move |connection| {
         invariants.record(connection)?;
@@ -2359,6 +2609,26 @@ fn initialize(args: InitializeArgs) -> Initialize {
             Some(keys) => work_items::Positions::keying(connection, keys)?,
             None => work_items::Positions::of(connection)?,
         };
+        if let Some(batch_init) = batch_start {
+            batch_ledger::init_meta(connection, &batch_init.meta)?;
+            let admitted_batch = batch_ledger::admit_inputs(
+                connection,
+                &mut positions,
+                &invariants,
+                &seeding,
+                &batch_init.work,
+                &batch_init.inputs,
+                &batch_init.default_label,
+            )?;
+            let run_epoch = run_row::epoch(connection)?;
+            goodfetch_frontier::seeds::answered(connection, &[])?;
+            let _ = kept_answers.set(Vec::new());
+            let _ = batch_init.result.set(batch::BatchStartResult {
+                run_epoch,
+                admitted: admitted_batch,
+            });
+            return Ok(());
+        }
         let answers = run_state::admission::admit_seeds(
             connection,
             &mut positions,

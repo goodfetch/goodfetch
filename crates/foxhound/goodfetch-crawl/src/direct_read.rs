@@ -356,3 +356,155 @@ fn status_from_outcome(outcome: Option<&CrawlRequestOutcome>) -> Option<u16> {
         .as_u64()
         .and_then(|code| u16::try_from(code).ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::foxhound::crawl::ExtractionFields;
+    use goodfetch_protocol::page::MarkdownContent;
+    use goodfetch_protocol::page::passages::{
+        ExtractionIdentity, MainContentSource, Passage, PassageKind, PassageRef, RangeUnit,
+    };
+    use goodfetch_protocol::run::{RunId, Tags};
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_passages() -> Passages {
+        let digest = "c".repeat(64);
+        let extraction_id = "dom_smoothie@0.15.0:main:retry:v1".to_owned();
+        Passages {
+            source_sha256: digest.clone(),
+            extraction: ExtractionIdentity {
+                id: extraction_id.clone(),
+                extractor: "dom_smoothie".to_owned(),
+                extractor_version: "0.15.0".to_owned(),
+                content: MarkdownContent::Main,
+                readability: "retry".to_owned(),
+                rules_version: "v1".to_owned(),
+                clean_up_version: None,
+                main_content_source: MainContentSource::Extractor,
+            },
+            passages: vec![Passage {
+                citation: PassageRef {
+                    source_sha256: digest,
+                    extraction: extraction_id,
+                    start: 0,
+                    end: 12,
+                    unit: RangeUnit::Utf8Bytes,
+                    page: None,
+                    excerpt: Some("Direct read!".to_owned()),
+                },
+                kind: PassageKind::Paragraph,
+                heading_path: vec!["Docs".to_owned()],
+                page: None,
+                excerpt: "Direct read!".to_owned(),
+                score: None,
+            }],
+            unavailable_ranges: Vec::new(),
+            chunks: Vec::new(),
+            budget: None,
+        }
+    }
+
+    #[test]
+    fn direct_read_prepare_and_assemble_carries_passages_when_requested() {
+        let params = CrawlReadParams {
+            url: "https://example.test/docs".to_owned(),
+            formats: Some(FormatsRequest {
+                passages: Some(Asked),
+                ..FormatsRequest::default()
+            }),
+            fields: ExtractionFields::default(),
+            run_id: None,
+            tags: Tags::default(),
+            settings: Map::new(),
+            project: None,
+            limits: Vec::new(),
+            timeout: None,
+            recording: None,
+            recording_bytes: None,
+        };
+
+        let (start, prepared) = prepare(params);
+        let extraction = start
+            .extraction
+            .expect("direct read always configures code-free extraction");
+        assert_eq!(extraction.follow, ExtractionFollow::None);
+        assert_eq!(extraction.formats.passages, Some(Asked));
+        assert_eq!(extraction.formats.metadata, Some(Asked));
+        assert_eq!(prepared.requested_formats.passages, Some(Asked));
+        assert!(prepared.effective_formats.reads_main_content());
+
+        let expected = sample_passages();
+        let metadata = Metadata {
+            title: Some("Docs Title".to_owned()),
+            description: None,
+            canonical: None,
+            lang: None,
+            open_graph: Vec::new(),
+            twitter: Vec::new(),
+            json_ld: Vec::new(),
+            microdata: Vec::new(),
+            meta: BTreeMap::new(),
+        };
+        let record_json = serde_json::to_string(&json!({
+            "url": "https://example.test/docs",
+            "base_url": "https://example.test/docs",
+            "status": 200,
+            "main_content": "found",
+            "metadata": metadata,
+            "passages": expected,
+        }))
+        .unwrap();
+
+        let result = assemble(
+            RunId::parse("read-passages").unwrap(),
+            prepared.source_url,
+            Enqueued::Added {
+                id: "req-1".to_owned(),
+                url: "https://example.test/docs".to_owned(),
+            },
+            None,
+            Some(record_json),
+            prepared.requested_formats,
+            prepared.effective_formats,
+        );
+
+        assert_eq!(result.status, Some(200));
+        assert_eq!(result.title.as_deref(), Some("Docs Title"));
+        assert_eq!(result.main_content, Some(MainContent::Found));
+        assert_eq!(result.passages, Some(expected));
+        assert!(result.metadata.is_none());
+        assert!(!result.fields.contains_key("passages"));
+    }
+
+    #[test]
+    fn direct_read_assemble_omits_passages_when_not_requested() {
+        let requested = FormatsRequest {
+            markdown: Some(MarkdownFormat::Asked(Asked)),
+            ..FormatsRequest::default()
+        };
+        let record_json = serde_json::to_string(&json!({
+            "url": "https://example.test/docs",
+            "markdown": "# Hello",
+            "passages": sample_passages(),
+        }))
+        .unwrap();
+
+        let result = assemble(
+            RunId::parse("read-no-passages").unwrap(),
+            "https://example.test/docs".to_owned(),
+            Enqueued::Added {
+                id: "req-1".to_owned(),
+                url: "https://example.test/docs".to_owned(),
+            },
+            None,
+            Some(record_json),
+            requested,
+            requested,
+        );
+
+        assert_eq!(result.markdown.as_deref(), Some("# Hello"));
+        assert!(result.passages.is_none());
+    }
+}

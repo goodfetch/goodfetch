@@ -7466,7 +7466,7 @@ export interface ExtractHandlerFailedDetails {
  */
 export interface ExtractionIdentity {
   /**
-   * Clean-up rules version digest when cosmetic removal ran; `null` when none ran.
+   * Clean-up rules version digest when cosmetic removal ran; omitted when none ran.
    */
   cleanUpVersion?: string;
   /**

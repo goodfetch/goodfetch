@@ -4785,3 +4785,190 @@ fn session_persistence_failed_projects_in_mcp_without_retry_flag() {
     );
     assert_ne!(SESSION_NOT_SAVABLE.name, SESSION_PERSISTENCE_FAILED.name);
 }
+
+#[test]
+fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passage_invalid() {
+    use goodfetch_protocol::page::passages::PASSAGE_INVALID;
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let digest = "b".repeat(64);
+        let extraction_id = "dom_smoothie@0.15.0:main:retry:v1";
+        let citation = json!({
+            "source_sha256": digest,
+            "extraction": extraction_id,
+            "start": 0,
+            "end": 11,
+            "unit": "utf8_bytes",
+            "page": 1,
+            "excerpt": "Hello world",
+        });
+        let selection = json!({
+            "query": "hello",
+            "rank": "keyword",
+            "max_tokens": 120,
+            "token_count": "exact",
+            "numbered_links": true,
+        });
+        let expected_result = json!({
+            "url": "https://example.test/page",
+            "base_url": "https://example.test/page",
+            "main_content": "found",
+            "passages": {
+                "source_sha256": digest,
+                "extraction": {
+                    "id": extraction_id,
+                    "extractor": "dom_smoothie",
+                    "extractor_version": "0.15.0",
+                    "content": "main",
+                    "readability": "retry",
+                    "rules_version": "v1",
+                    "main_content_source": "extractor",
+                },
+                "passages": [{
+                    "citation": citation,
+                    "kind": "paragraph",
+                    "heading_path": ["Intro"],
+                    "page": 1,
+                    "excerpt": "Hello world",
+                    "score": 10000,
+                }],
+            },
+            "resolved": {
+                "source_sha256": digest,
+                "extraction": {
+                    "id": extraction_id,
+                    "extractor": "dom_smoothie",
+                    "extractor_version": "0.15.0",
+                    "content": "main",
+                    "readability": "retry",
+                    "rules_version": "v1",
+                    "main_content_source": "extractor",
+                },
+                "heading_path": ["Intro"],
+                "page": 1,
+                "unit": "utf8_bytes",
+                "start": 0,
+                "end": 11,
+                "excerpt": "Hello world",
+            },
+        });
+
+        let citation_engine = citation.clone();
+        let selection_engine = selection.clone();
+        let result_engine = expected_result.clone();
+        let (client, _recorder, tasks) = start_in_memory(None, move |engine_io| async move {
+            let (r, mut w) = tokio::io::split(engine_io);
+            let mut lines = BufReader::new(r).lines();
+            let Message::Request(hello) = read_message(&mut lines).await else {
+                panic!("expected hello");
+            };
+            write_line(&mut w, &hello_ok(&hello.id)).await;
+
+            // Call 1: page.formats with passages + selection + resolve succeeds
+            let req1 = read_tool_request(&mut lines).await;
+            assert_eq!(req1.method, "page.formats");
+            let params1 = req1.params.expect("page.formats params");
+            assert_eq!(params1["page_id"], "page_1");
+            assert_eq!(params1["formats"], json!({ "passages": true }));
+            assert_eq!(params1["selection"], selection_engine);
+            assert_eq!(params1["resolve"], citation_engine);
+            write_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req1.id,
+                    "result": result_engine,
+                }),
+            )
+            .await;
+
+            // Call 2: page.formats resolve fails with typed PASSAGE_INVALID
+            let req2 = read_tool_request(&mut lines).await;
+            assert_eq!(req2.method, "page.formats");
+            write_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req2.id,
+                    "error": {
+                        "code": PASSAGE_INVALID.group.json_rpc_class(),
+                        "message": "Passage citation extraction does not match.",
+                        "data": {
+                            "code": PASSAGE_INVALID.name,
+                            "retryable": PASSAGE_INVALID.retryable,
+                            "reason": "extraction_mismatch",
+                            "message": "expected dom_smoothie@0.15.0:main:retry:v1",
+                            "fix": "Re-extract passages from the current page before resolving."
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let _ = lines.next_line().await;
+        })
+        .await;
+
+        let ok_args = json!({
+            "page_id": "page_1",
+            "formats": { "passages": true },
+            "selection": selection,
+            "resolve": citation,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let ok_res = client
+            .call_tool(CallToolRequestParams::new("page_formats").with_arguments(ok_args))
+            .await
+            .expect("page_formats succeeded");
+        assert_ne!(ok_res.is_error, Some(true));
+        assert_eq!(ok_res.structured_content, Some(expected_result.clone()));
+        let first_text = ok_res
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .expect("JSON text block");
+        let parsed_text: Value = serde_json::from_str(&first_text.text).unwrap();
+        assert_eq!(parsed_text, expected_result);
+
+        let err_args = json!({
+            "page_id": "page_1",
+            "formats": {},
+            "resolve": citation,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let err_res = client
+            .call_tool(CallToolRequestParams::new("page_formats").with_arguments(err_args))
+            .await
+            .expect("PASSAGE_INVALID projected as MCP tool error");
+        assert_eq!(err_res.is_error, Some(true));
+        let structured = err_res
+            .structured_content
+            .expect("error structuredContent present");
+        assert_eq!(structured["code"], "passage_invalid");
+        assert_eq!(structured["group"], "program");
+        assert_eq!(structured["retryable"], false);
+        assert_eq!(structured["operation"], "page.formats");
+        assert_eq!(structured["reason"], "extraction_mismatch");
+        let err_text = err_res
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .expect("error text block");
+        assert!(
+            err_text
+                .text
+                .starts_with("Re-extract passages from the current page before resolving."),
+            "fix must lead text block: {}",
+            err_text.text
+        );
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}

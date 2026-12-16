@@ -12102,7 +12102,7 @@ class ExtractionIdentity(BaseModel):
         extra="forbid",
     )
     clean_up_version: str | None = None
-    """Clean-up rules version digest when cosmetic removal ran; `null` when none ran."""
+    """Clean-up rules version digest when cosmetic removal ran; omitted when none ran."""
     content: MarkdownContent
     """Markdown content slice (`main`, `full`, or `fit`)."""
     extractor: str

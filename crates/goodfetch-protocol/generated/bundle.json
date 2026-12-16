@@ -13717,7 +13717,7 @@
       "properties": {
         "clean_up_version": {
           "arrived_in": "0.1",
-          "description": "Clean-up rules version digest when cosmetic removal ran; `null` when none ran.",
+          "description": "Clean-up rules version digest when cosmetic removal ran; omitted when none ran.",
           "type": "string"
         },
         "content": {

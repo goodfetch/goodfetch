@@ -294,7 +294,7 @@ if $print_plan; then
   if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
     export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
   fi
-  gate_compute_budget "t3-$mode"
+  gate_compute_budget "t3-$mode" "${GOODFETCH_XTASK_BIN:-}"
   if [[ -z ${GOODFETCH_XTASK_BIN:-} || ! -x ${GOODFETCH_XTASK_BIN:-} ]]; then
     cargo build --locked --bin xtask
     GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
@@ -358,6 +358,22 @@ t3_install_signal_trap() {
   trap 'interrupted=true; t3_signal_active_pids' INT TERM
 }
 
+t3_phase_meta=""
+load_t3_phase_meta() {
+  local cpus_arg=${gate_cores:-32}
+  [[ $cpus_arg =~ ^[1-9][0-9]*$ ]] || cpus_arg=32
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    local out=""
+    if out=$("$GOODFETCH_XTASK_BIN" gate t3 phase-meta \
+      --mode "$mode" --fuzz-mode "$fuzz_mode" --cpus "$cpus_arg" 2>/dev/null) &&
+      [[ $out == *"serial_phases="* && $out == *"junit_phases="* ]]; then
+      t3_phase_meta=$out
+      return 0
+    fi
+  fi
+  return 1
+}
+
 if [[ -n $run_phase_only ]]; then
   # Single-phase execution invoked by `xtask gate t3 schedule`: skip global
   # disk check, cgroup re-exec, quiet-share lock, artifact `rm -rf`, and
@@ -397,6 +413,7 @@ if [[ -n $run_phase_only ]]; then
     gate_derive_runner_grants "$gate_cores" "${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-64}"
     gate_export_runner_grants
   fi
+  load_t3_phase_meta || true
   t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
 else
   # 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
@@ -421,7 +438,7 @@ else
     export GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}"
     export GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}"
   fi
-  gate_compute_budget "t3-$mode"
+  gate_compute_budget "t3-$mode" "${GOODFETCH_XTASK_BIN:-}"
   if [[ $mode == disjoint-cores ]] && ! $dry_run; then
     reexec_args=(--mode "$mode" --schedule "$schedule" --fuzz "$fuzz_mode" --perf "$perf_mode" --records "$records" --target-dir "$target_dir")
     if $no_resume; then
@@ -516,30 +533,45 @@ else
     fi
   fi
 
-  # Build ordered phase list for the selected mode (legacy serial schedule).
-  phases=(
-    "nextest-t3"
-    "ts-python"
-    "journeys"
-    "visual-docs"
-    "docker-sinks"
-    "lazyfs-smoke"
-    "conformance"
-  )
-  if [[ $mode == quiet-window ]]; then
+  # Build ordered phase list for the selected mode (legacy serial schedule),
+  # delegating to `xtask gate t3 phase-meta` when available.
+  load_t3_phase_meta || true
+  phases=()
+  if [[ -n $t3_phase_meta ]]; then
+    meta_k=""
+    meta_v=""
+    while IFS='=' read -r meta_k meta_v; do
+      if [[ $meta_k == serial_phases && -n $meta_v ]]; then
+        IFS=' ' read -r -a phases <<<"$meta_v"
+        break
+      fi
+    done <<<"$t3_phase_meta"
+  fi
+  if ((${#phases[@]} == 0)); then
+    phases=(
+      "nextest-t3"
+      "ts-python"
+      "journeys"
+      "visual-docs"
+      "docker-sinks"
+      "lazyfs-smoke"
+      "conformance"
+    )
+    if [[ $mode == quiet-window ]]; then
+      phases+=(
+        "counts-deep"
+        "perf"
+        "daemon-soak"
+      )
+    fi
     phases+=(
-      "counts-deep"
-      "perf"
-      "daemon-soak"
+      "fuzz-32"
+      "swarm-dst-proptest"
+      "heavy-stress"
+      "constrained-shuffled"
+      "junit-scan"
     )
   fi
-  phases+=(
-    "fuzz-32"
-    "swarm-dst-proptest"
-    "heavy-stress"
-    "constrained-shuffled"
-    "junit-scan"
-  )
 
   echo "T3 safety net ($mode) at $commit (fail-fast=false, schedule=$schedule, cores=$gate_cores, memory_high=${gate_memory_high_gb}G)"
   echo "Scope: fuzz=$fuzz_mode perf=$perf_mode"
@@ -593,6 +625,9 @@ else
     GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
   fi
   export GOODFETCH_XTASK_BIN
+  if [[ -z $t3_phase_meta ]]; then
+    load_t3_phase_meta || true
+  fi
 
   # N-02 + N-18: Resolve active quarantine exclusions once at T3 startup,
   # export GOODFETCH_TEST_QUARANTINE_FILE for ts-python /
@@ -938,6 +973,18 @@ phase_timeout_seconds() {
     printf '%s\n' "$GOODFETCH_T3_PHASE_TIMEOUT_S"
     return 0
   fi
+  local meta_src="${t3_phase_meta:-}" meta_k="" meta_v=""
+  if [[ -z $meta_src && -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    meta_src=$("$GOODFETCH_XTASK_BIN" gate t3 phase-meta 2>/dev/null || true)
+  fi
+  if [[ -n $meta_src ]]; then
+    while IFS='=' read -r meta_k meta_v; do
+      if [[ $meta_k == "timeout.$phase" && $meta_v =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$meta_v"
+        return 0
+      fi
+    done <<<"$meta_src"
+  fi
   case "$phase" in
     nextest-t3) printf '2400\n' ;;
     ts-python) printf '1800\n' ;;
@@ -965,7 +1012,19 @@ phase_kill_after_seconds() {
     printf '%s\n' "$GOODFETCH_GATE_RUNTIME_T3_KILL_AFTER_S"
     return 0
   fi
-  case "$1" in
+  local phase=$1 meta_src="${t3_phase_meta:-}" meta_k="" meta_v=""
+  if [[ -z $meta_src && -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    meta_src=$("$GOODFETCH_XTASK_BIN" gate t3 phase-meta 2>/dev/null || true)
+  fi
+  if [[ -n $meta_src ]]; then
+    while IFS='=' read -r meta_k meta_v; do
+      if [[ $meta_k == "kill_after.$phase" && $meta_v =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$meta_v"
+        return 0
+      fi
+    done <<<"$meta_src"
+  fi
+  case "$phase" in
     fuzz-32 | fuzz-build | fuzz-run) printf '360\n' ;;
     *) printf '30\n' ;;
   esac
@@ -1091,8 +1150,23 @@ write_phase_exit_json() {
 # Lists non-skipped JUnit-producing phases that recorded a `phase-exit.json`
 # under `$t3_junit_dir` (`X-07`). Returns non-zero when none ran.
 junit_producing_phases_recorded() {
-  local p found=()
-  for p in nextest-t3 ts-python visual-docs docker-sinks lazyfs-smoke counts-deep perf daemon-soak swarm-dst-proptest heavy-stress constrained-shuffled; do
+  local p found=() meta_src="${t3_phase_meta:-}" meta_k="" meta_v=""
+  local junit_phases=()
+  if [[ -z $meta_src && -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    meta_src=$("$GOODFETCH_XTASK_BIN" gate t3 phase-meta 2>/dev/null || true)
+  fi
+  if [[ -n $meta_src ]]; then
+    while IFS='=' read -r meta_k meta_v; do
+      if [[ $meta_k == junit_phases && -n $meta_v ]]; then
+        IFS=' ' read -r -a junit_phases <<<"$meta_v"
+        break
+      fi
+    done <<<"$meta_src"
+  fi
+  if ((${#junit_phases[@]} == 0)); then
+    junit_phases=(nextest-t3 ts-python visual-docs docker-sinks lazyfs-smoke counts-deep perf daemon-soak swarm-dst-proptest heavy-stress constrained-shuffled)
+  fi
+  for p in "${junit_phases[@]}"; do
     if [[ -f "$t3_junit_dir/$p/phase-exit.json" ]]; then
       found+=("$p")
     fi
@@ -1249,8 +1323,16 @@ emit_metrology_junit_if_missing() {
     return 0
   fi
   mkdir -p "$dest"
+  local out_file="$dest/metrology-$phase.xml"
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    if "$GOODFETCH_XTASK_BIN" gate t3 write-metrology-junit \
+      --phase "$phase" --status "$status" --out "$out_file" 2>/dev/null &&
+      [[ -s $out_file ]]; then
+      return 0
+    fi
+  fi
   if ((status == 0)); then
-    cat >"$dest/metrology-$phase.xml" <<EOF
+    cat >"$out_file" <<EOF
 <testsuites tests="1" failures="0">
   <testsuite name="t3.metrology" tests="1" failures="0">
     <testcase classname="t3.metrology" name="$phase" time="0"/>
@@ -1258,7 +1340,7 @@ emit_metrology_junit_if_missing() {
 </testsuites>
 EOF
   else
-    cat >"$dest/metrology-$phase.xml" <<EOF
+    cat >"$out_file" <<EOF
 <testsuites tests="1" failures="1">
   <testsuite name="t3.metrology" tests="1" failures="1">
     <testcase classname="t3.metrology" name="$phase" time="0">
@@ -1397,6 +1479,18 @@ realized_fuzz_target_seconds() {
     local cpus=${GOODFETCH_FUZZ_CORES:-${gate_cores:-32}}
     if [[ ! $cpus =~ ^[1-9][0-9]*$ ]]; then
       cpus=32
+    fi
+    if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+      local meta_out="" meta_k="" meta_v=""
+      if meta_out=$("$GOODFETCH_XTASK_BIN" gate t3 phase-meta \
+        --fuzz-mode "$fuzz_mode" --cpus "$cpus" --fuzz-seconds "$total" 2>/dev/null); then
+        while IFS='=' read -r meta_k meta_v; do
+          if [[ $meta_k == fuzz_target_seconds && $meta_v =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$meta_v"
+            return 0
+          fi
+        done <<<"$meta_out"
+      fi
     fi
     local target_count=0 manifest name
     if [[ -n ${root:-} ]] && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

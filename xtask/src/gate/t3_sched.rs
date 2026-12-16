@@ -991,6 +991,79 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
     }
 }
 
+/// Canonical list of all T3 phase names recognized by `phase_meta`.
+pub(crate) const ALL_T3_PHASES: &[&str] = &[
+    "nextest-t3",
+    "ts-python",
+    "journeys",
+    "visual-docs",
+    "docker-sinks",
+    "lazyfs-smoke",
+    "conformance",
+    "counts-deep",
+    "perf",
+    "daemon-soak",
+    "fuzz-32",
+    "fuzz-build",
+    "fuzz-run",
+    "swarm-dst-proptest",
+    "heavy-stress",
+    "constrained-shuffled",
+    "junit-scan",
+];
+
+/// Canonical list of JUnit-producing T3 phases checked by `junit-scan` (`X-07`).
+pub(crate) const JUNIT_PRODUCING_PHASES: &[&str] = &[
+    "nextest-t3",
+    "ts-python",
+    "visual-docs",
+    "docker-sinks",
+    "lazyfs-smoke",
+    "counts-deep",
+    "perf",
+    "daemon-soak",
+    "swarm-dst-proptest",
+    "heavy-stress",
+    "constrained-shuffled",
+];
+
+/// Canonical query inputs for `xtask gate t3 phase-meta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhaseMetaQuery {
+    pub(crate) mode: T3Mode,
+    pub(crate) fuzz_mode: FuzzScope,
+    pub(crate) cpus: usize,
+    pub(crate) fuzz_target_count: usize,
+    pub(crate) caller_fuzz_target_seconds: Option<u64>,
+    pub(crate) caller_fuzz_seconds: Option<u64>,
+}
+
+/// Renders canonical T3 phase lists, timeout/kill-after budgets, and realized
+/// fuzz target count/seconds as `key=value` lines for `ci/t3-run.sh`.
+pub(crate) fn render_phase_meta_kv(query: &PhaseMetaQuery) -> String {
+    let serial = legacy_serial_phases(query.mode).join(" ");
+    let junit = JUNIT_PRODUCING_PHASES.join(" ");
+    let fuzz_secs = base_fuzz_target_seconds(
+        query.fuzz_mode,
+        query.cpus.max(1),
+        query.fuzz_target_count,
+        query.caller_fuzz_target_seconds,
+        query.caller_fuzz_seconds,
+    )
+    .unwrap_or(0);
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "serial_phases={serial}");
+    let _ = writeln!(out, "junit_phases={junit}");
+    for &phase in ALL_T3_PHASES {
+        let meta = phase_meta(phase);
+        let _ = writeln!(out, "timeout.{phase}={}", meta.base_timeout_s);
+        let _ = writeln!(out, "kill_after.{phase}={}", meta.kill_after_s);
+    }
+    let _ = writeln!(out, "fuzz_target_count={}", query.fuzz_target_count);
+    let _ = write!(out, "fuzz_target_seconds={fuzz_secs}");
+    out
+}
+
 /// Legacy exact serial phase order matching `ci/t3-run.sh`.
 pub(crate) fn legacy_serial_phases(mode: T3Mode) -> Vec<&'static str> {
     let mut phases = vec![
@@ -2525,25 +2598,7 @@ fn parse_optional_pos_u64_env(name: &str) -> Result<Option<u64>> {
 
 fn collect_per_phase_timeout_overrides() -> Result<BTreeMap<String, u64>> {
     let mut map = BTreeMap::new();
-    for phase in [
-        "nextest-t3",
-        "ts-python",
-        "journeys",
-        "visual-docs",
-        "docker-sinks",
-        "lazyfs-smoke",
-        "conformance",
-        "counts-deep",
-        "perf",
-        "daemon-soak",
-        "fuzz-32",
-        "fuzz-build",
-        "fuzz-run",
-        "swarm-dst-proptest",
-        "heavy-stress",
-        "constrained-shuffled",
-        "junit-scan",
-    ] {
+    for &phase in ALL_T3_PHASES {
         let suffix = phase.to_ascii_uppercase().replace('-', "_");
         let var = format!("GOODFETCH_T3_TIMEOUT_{suffix}_S");
         if let Some(secs) = parse_optional_pos_u64_env(&var)? {

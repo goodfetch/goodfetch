@@ -453,6 +453,43 @@ pub(crate) enum Command {
         #[arg(long = "phase-exit", value_parser = parse_phase_exit_arg)]
         phase_exits: Vec<(String, i32)>,
     },
+    /// Prints canonical T3 phase lists, timeout/kill-after budgets, and
+    /// realized fuzz target count/seconds as `key=value` lines for
+    /// `ci/t3-run.sh`.
+    PhaseMeta(PhaseMetaArguments),
+    /// Writes a minimal single-suite JUnit XML report for a T3 metrology phase
+    /// (`counts-deep`, `perf`) via `junit::write::render_single_suite` (`#4457`).
+    WriteMetrologyJunit {
+        /// Metrology phase name (`counts-deep` or `perf`).
+        #[arg(long)]
+        phase: String,
+        /// Process exit status (`0` = pass, non-zero = failure).
+        #[arg(long)]
+        status: i32,
+        /// Destination JUnit XML file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+/// CLI arguments for `xtask gate t3 phase-meta`.
+#[derive(clap::Args)]
+pub(crate) struct PhaseMetaArguments {
+    /// Execution mode (`quiet-window` or `disjoint-cores`).
+    #[arg(long, value_enum, default_value = "quiet-window")]
+    mode: T3Mode,
+    /// Fuzzing mode (`off`, `replay`, `quick`, or `deep`).
+    #[arg(long, value_enum, default_value = "deep")]
+    fuzz_mode: super::t3_sched::FuzzScope,
+    /// Granted CPU count used for deep-mode fuzz budget calculation.
+    #[arg(long)]
+    cpus: Option<usize>,
+    /// Optional explicit per-target fuzz duration (`GOODFETCH_FUZZ_TARGET_SECONDS`).
+    #[arg(long)]
+    fuzz_target_seconds: Option<u64>,
+    /// Optional total deep-mode fuzz budget (`GOODFETCH_FUZZ_SECONDS`).
+    #[arg(long)]
+    fuzz_seconds: Option<u64>,
 }
 
 /// Companion advisory lock filename for `t3-state.json` RMW serialization (`N-09`).
@@ -709,24 +746,15 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             fuzz_mode,
             now,
             threshold,
-        } => {
-            let Some(tier) = fuzz_mode.green_tier() else {
-                anyhow::bail!(
-                    "record-fuzz-green requires --fuzz-mode `quick` or `deep` (got `{}`)",
-                    match fuzz_mode {
-                        FuzzMode::Off => "off",
-                        FuzzMode::Replay => "replay",
-                        FuzzMode::Quick => "quick",
-                        FuzzMode::Deep => "deep",
-                    }
-                );
-            };
-            ensure_clean_worktree_at_commit(root, &commit, "t3 record-fuzz-green")?;
-            let state_path = state_path_in(&environment.path(&records));
-            let timestamp = now.unwrap_or_else(utc_now_iso);
-            let report = record_fuzz_green(&state_path, &commit, tier, &timestamp, threshold)?;
-            output::line(&report.summary_line());
-        }
+        } => run_record_fuzz_green(
+            root,
+            &records,
+            &commit,
+            fuzz_mode,
+            now.as_deref(),
+            threshold,
+            environment,
+        )?,
         Command::LastGreen { records } => {
             let state_path = state_path_in(&environment.path(&records));
             let state = load_state(&state_path)?;
@@ -758,8 +786,72 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 &phase_map,
             )?;
         }
+        Command::PhaseMeta(args) => run_phase_meta(root, &args),
+        Command::WriteMetrologyJunit { phase, status, out } => {
+            let resolved = environment.path(&out);
+            write_metrology_junit(&phase, status, &resolved)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_record_fuzz_green(
+    root: &Path,
+    records: &Path,
+    commit: &str,
+    fuzz_mode: FuzzMode,
+    now: Option<&str>,
+    threshold: u64,
+    environment: &Environment,
+) -> Result<()> {
+    let Some(tier) = fuzz_mode.green_tier() else {
+        anyhow::bail!(
+            "record-fuzz-green requires --fuzz-mode `quick` or `deep` (got `{}`)",
+            match fuzz_mode {
+                FuzzMode::Off => "off",
+                FuzzMode::Replay => "replay",
+                FuzzMode::Quick => "quick",
+                FuzzMode::Deep => "deep",
+            }
+        );
+    };
+    ensure_clean_worktree_at_commit(root, commit, "t3 record-fuzz-green")?;
+    let state_path = state_path_in(&environment.path(records));
+    let timestamp = now.map_or_else(utc_now_iso, str::to_owned);
+    let report = record_fuzz_green(&state_path, commit, tier, &timestamp, threshold)?;
+    output::line(&report.summary_line());
+    Ok(())
+}
+
+fn run_phase_meta(root: &Path, args: &PhaseMetaArguments) {
+    let query = super::t3_sched::PhaseMetaQuery {
+        mode: args.mode,
+        fuzz_mode: args.fuzz_mode,
+        cpus: args
+            .cpus
+            .unwrap_or(super::t3_sched::REFERENCE_HOST_CORES)
+            .max(1),
+        fuzz_target_count: super::t3_sched::discover_fuzz_target_count(root),
+        caller_fuzz_target_seconds: args.fuzz_target_seconds,
+        caller_fuzz_seconds: args.fuzz_seconds,
+    };
+    output::line(&super::t3_sched::render_phase_meta_kv(&query));
+}
+
+/// Writes a minimal single-suite JUnit XML report for a T3 metrology phase.
+pub(crate) fn write_metrology_junit(phase: &str, status: i32, out: &Path) -> Result<()> {
+    let phase = phase.trim();
+    ensure!(!phase.is_empty(), "metrology phase name must be non-empty");
+    let failure_msg =
+        (status != 0).then(|| format!("T3 metrology phase {phase} exited with status {status}"));
+    let case = junit::write::SyntheticTestCase {
+        classname: "t3.metrology",
+        name: phase,
+        time: Some("0"),
+        failure_message: failure_msg.as_deref(),
+    };
+    let xml = junit::write::render_single_suite("t3.metrology", &[case])?;
+    super::store_fs::atomic_write_file(out, xml.as_bytes())
 }
 
 fn resolve_order_seed(explicit: Option<&str>, environment: &Environment) -> Option<String> {
@@ -4288,5 +4380,35 @@ mod tests {
             "collie L2 attempt must record exit_status=1 when ::unowned fails with exit 0"
         );
         assert!(!journal.allows_l1_promotion());
+    }
+
+    #[test]
+    fn write_metrology_junit_renders_pass_fail_and_rejects_empty_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let pass_path = dir.path().join("counts-deep/metrology-counts-deep.xml");
+        write_metrology_junit("counts-deep", 0, &pass_path).unwrap();
+        let pass_xml = std::fs::read_to_string(&pass_path).unwrap();
+        let pass_cases = junit::test_cases("metrology", &pass_xml).unwrap();
+        assert_eq!(pass_cases.len(), 1);
+        assert_eq!(pass_cases[0].suite, "t3.metrology");
+        assert_eq!(pass_cases[0].test, "t3.metrology counts-deep");
+        assert_eq!(pass_cases[0].ending, Ending::Passed);
+
+        let fail_path = dir.path().join("perf/metrology-perf.xml");
+        write_metrology_junit("perf", 2, &fail_path).unwrap();
+        let fail_xml = std::fs::read_to_string(&fail_path).unwrap();
+        let fail_cases = junit::test_cases("metrology", &fail_xml).unwrap();
+        assert_eq!(fail_cases.len(), 1);
+        assert_eq!(fail_cases[0].test, "t3.metrology perf");
+        assert_eq!(fail_cases[0].ending, Ending::Failed);
+        assert_eq!(
+            fail_cases[0]
+                .first_failure
+                .as_ref()
+                .and_then(|f| f.message.as_deref()),
+            Some("T3 metrology phase perf exited with status 2")
+        );
+
+        assert!(write_metrology_junit("   ", 0, &fail_path).is_err());
     }
 }
